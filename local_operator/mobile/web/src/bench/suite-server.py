@@ -7,6 +7,7 @@
 POST, and copying numbers by hand out of a browser read is how a benchmark table
 drifts from its raw output. Loopback only; the name is reduced to [A-Za-z0-9._-].
 """
+
 import http.server
 import pathlib
 import re
@@ -27,7 +28,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         query = urllib.parse.urlparse(self.path)
-        name = re.sub(r"[^A-Za-z0-9._-]", "_", urllib.parse.parse_qs(query.query).get("name", ["suite"])[0])
+        raw_name = urllib.parse.parse_qs(query.query).get("name", ["suite"])[0]
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
         length = int(self.headers.get("content-length", 0))
         if not 0 <= length <= MAX_BODY:
             self.send_response(413)
