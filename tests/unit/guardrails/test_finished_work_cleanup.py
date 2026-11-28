@@ -1999,10 +1999,9 @@ def test_tool_caches_shed_on_every_cleanup_route(
     """Field case (guard 0.113.2, 2026-11-25, ``.worktrees/eval-budget-stop-cause``,
     PR #4580 merged): plain ``git worktree remove <path>`` held for "3 ignored
     entries the guard cannot prove regenerable" — the three CHILDREN Git lists
-    under ruff's self-ignoring ``.ruff_cache``. A content-verified tool cache
-    (``_TOOL_CACHE_DIRS``) now sheds on plain AND ``--force``, merged or not,
-    whoever made the tree; a nested repo, a file under the name or an untagged
-    directory still holds.
+    under ruff's self-ignoring ``.ruff_cache``. Verified caches shed on plain
+    and on the finished-tree ``--force`` route. An unmerged force request
+    still requires exact creator attribution and verified branch activity.
     """
     name = f"tc-{payload}-{merged}-{force}"
     wt = _branch_tree(home, repo, name)
@@ -2010,6 +2009,7 @@ def test_tool_caches_shed_on_every_cleanup_route(
         # Unmerged commits are only safe to drop for their creator (the branch
         # ref survives): the unmerged row is this session's own tree.
         _record(home, wt, creator=ME)
+    stamp_at_record = prov.creation_stamp(wt.stat())
     if merged:
         _git("merge", "--ff-only", f"fix/{name}", cwd=repo)
         _git("push", "-q", "origin", "main", cwd=repo)
@@ -2033,11 +2033,15 @@ def test_tool_caches_shed_on_every_cleanup_route(
         assert ranked.risk is not Risk.LOW, ranked.reasons
         return
     if force and not merged:
-        # Own unmerged tree: the payload sheds (``_own_tree_sheds``), and the
-        # remaining hold is the forge's branch activity (gh is down in this
-        # fixture) — unrelated to the caches.
+        # The own-tree payload still sheds, but neither platform may rank an
+        # unmerged force request LOW. Linux root ctime drift fails exact
+        # attribution before the branch-activity hold seen with birth time.
+        assert ranked.risk is Risk.HIGH and ranked.targets[0].cleanup_hold, reasons
         assert "preservation check failed" not in reasons, reasons
-        assert "branch activity could not be verified" in reasons, reasons
+        if prov.creation_stamp(wt.stat()) != stamp_at_record:
+            assert "ownership could not be verified" in reasons, reasons
+        else:
+            assert "branch activity could not be verified" in reasons, reasons
         return
     if force:
         # Foreign finished tree, ``--force``: ONLY the content witness sheds
@@ -2052,6 +2056,51 @@ def test_tool_caches_shed_on_every_cleanup_route(
         assert ranked.risk is not Risk.LOW, ranked.reasons
     else:
         assert ranked.risk is Risk.LOW, ranked.reasons
+
+
+@pytest.mark.parametrize("payload", ["caches", "ruff-notes", "ruff-repo"])
+def test_finished_force_uses_merge_proof_after_creator_ctime_drift(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, payload: str
+) -> None:
+    """Exercise the Linux stamp fallback even on macOS, without removing a tree."""
+    monkeypatch.setattr(prov, "creation_stamp", lambda st: st.st_ctime_ns)
+    monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+    monkeypatch.setattr(registry, "scan", lambda *_args, **_kwargs: [])
+    wt = repo / ".worktrees" / "ctime-drift"
+    wt.parent.mkdir()
+    command = f"git worktree add -b fix/ctime-drift {shlex.quote(str(wt))} origin/main"
+    pending = prov.plan_creations(command, cwd=str(repo), env=_env(home))
+    assert pending is not None
+    _git("worktree", "add", "-qb", "fix/ctime-drift", str(wt), "origin/main", cwd=repo)
+    real = os.path.realpath(wt)
+    gitfile = str(Path(real) / ".git")
+    recorded = prov.commit_creations(pending, session_id=DONE, env=_env(home), scratchpad=None)
+    assert {real, gitfile} <= set(recorded)
+    assert prov.worktree_creators(real) == {DONE}
+    before = wt.stat().st_ctime_ns
+    gitfile_before = Path(gitfile).stat()
+
+    # The root's ctime moves with cache creation; the production ledger and
+    # its unchanged .git companion must remain exactly as first recorded.
+    with (repo / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write("__pycache__/\n.pytest_cache/\n.DS_Store\n")
+    _tool_caches(wt, payload)
+    (wt / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1" + b"\x00" * 64)
+    if payload == "ruff-notes":
+        (wt / ".ruff_cache" / "notes.md").write_text("hand-written notes\n")
+    assert wt.stat().st_ctime_ns > before
+    assert Path(gitfile).stat().st_ctime_ns == gitfile_before.st_ctime_ns
+    with pytest.raises(prov.UnattributedWorktree):
+        prov.worktree_creators(real)
+
+    ranked = _rank(home, f"git -C {repo} worktree remove --force -- {wt}")
+    if payload == "caches":
+        assert prov.owned_record(real, DONE) is not None  # companion still matches
+        assert ranked.risk is Risk.LOW, ranked.reasons
+        assert "finished, merged" in ranked.targets[0].reason
+    else:
+        assert ranked.risk is Risk.HIGH and ranked.targets[0].cleanup_hold, ranked.reasons
+    assert wt.is_dir()
 
 
 @pytest.mark.parametrize("force", [False, True], ids=["plain", "force"])

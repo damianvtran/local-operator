@@ -3228,12 +3228,6 @@ def _interrupted_cleanup_state(
     if status is None:
         return "unknown"
     deleted = False
-    # PR #4590 QA Q2: the operator's field tree carries Finder ``.DS_Store``
-    # beside its caches, and ``--force`` on it stayed HIGH. OS folder metadata
-    # (regular files only, :func:`_os_metadata_file`) is accepted on this route
-    # only BESIDE a tool-shaped cache, so a metadata-only foreign tree keeps
-    # #4503 R1/Q1's base hold; an own tree sheds it via ``_own_tree_sheds``.
-    metadata_pending = cache_seen = False
     rows = status.split("\0")
     if facts is not None:
         facts["ignored"] = any(row.startswith("!! ") for row in rows)
@@ -3265,16 +3259,9 @@ def _interrupted_cleanup_state(
         # regenerable names and links as plain removal (#4493 QA Q-R4-1).
         if _shared_dependencies_link(real, entry):
             continue
-        # 2026-11-25 field case (``_TOOL_CACHE_DIRS``): a CONTENT-verified tool
-        # cache is a witness on every cleanup route, whoever made the tree,
-        # so ``--force`` agrees with plain removal for caches; the walk inside
-        # still refuses a nested repository, unreadable directory or overflow.
-        if _verified_cache_dir(real, entry, tool_shaped=True):
-            cache_seen = True
-            continue
-        if _os_metadata_file(real, entry):
-            metadata_pending = True
-            continue
+        # Leave foreign cache and metadata witnesses to the finished-force
+        # proof (#4565). Accepting them here routes finished trees through
+        # strict creator attribution, which Linux root ctime drift can break.
         # 2026-11-24 field case: the ignored-symlink and ``next-env.d.ts``
         # witnesses are deliberately NOT added here for foreign trees, as with
         # ``.DS_Store`` (#4503 R1/Q1): ``--force`` stays as on base. An own tree
@@ -3283,8 +3270,6 @@ def _interrupted_cleanup_state(
         # the owner's supported spelling.
         if own_regenerable and _own_tree_sheds(physical):
             continue
-        return "dirty"
-    if metadata_pending and not cache_seen and not own_regenerable:
         return "dirty"
     if _nested_repository(real, worktrees=True, linked_root=True) is not None:
         return "dirty"
