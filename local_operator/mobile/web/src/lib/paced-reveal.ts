@@ -83,6 +83,57 @@ function wordEnd(text: string, from: number): number {
 	return JOINING_START.test(text.slice(at, at + 2)) ? -1 : at;
 }
 
+// The parser's own table-row and delimiter tests (`components/markdown.tsx`
+// TABLE_ROW / TABLE_DELIM), kept in step on purpose: a row the pacer releases
+// must be one the parser accepts, or the half row paints as a dim literal
+// `| cell |` paragraph and then snaps into the grid.
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+const TABLE_DELIM = /^\s*\|?[\s:|-]+\|[\s:|-]*$/;
+const TABLE_ROW_START = /^[ \t]*\|/;
+
+/** The line starting at `from` and where it ends (-1 when its newline has not arrived). */
+function lineAt(text: string, from: number): { line: string; end: number } {
+	const nl = text.indexOf("\n", from);
+	return { line: text.slice(from, nl < 0 ? text.length : nl), end: nl };
+}
+
+/**
+ * A TABLE ROW TRAVELS AS ONE UNIT, like `## ` travels with its word. Released
+ * word by word, a row is a paragraph of raw pipes until its closing `|` arrives
+ * and a header is a paragraph until its delimiter row does: ~100-200 ms per row
+ * of literal `| cell |` text that then reflows into the grid (design review D2).
+ * So a row is released only once the parser would accept it (closed by `|`,
+ * newline or end of text), and a header row (no table row above it) goes with
+ * its delimiter row (the pair the parser needs to open a table at all) AND the
+ * first body row (the pair alone draws a box with a header and an empty body).
+ *
+ * Returns undefined when `from` does not start a table row (the word rules
+ * apply), -1 while the row (or its delimiter) is still incomplete: the
+ * first-word fallback and the lag bound then show what has arrived, so a line
+ * that only looks like a row is never held longer than `MAX_LAG_MS`.
+ */
+function tableRowEnd(text: string, from: number): number | undefined {
+	if ((from > 0 && text[from - 1] !== "\n") || !TABLE_ROW_START.test(text.slice(from, from + 40))) return undefined;
+	const head = lineAt(text, from);
+	// Not closed by a pipe: a half row while its newline is missing, else a plain line.
+	if (!TABLE_ROW.test(head.line)) return head.end < 0 ? -1 : undefined;
+	const afterHead = head.end < 0 ? text.length : head.end + 1;
+	const above = from > 0 ? text.lastIndexOf("\n", from - 2) + 1 : -1;
+	if (above >= 0 && TABLE_ROW.test(text.slice(above, from - 1))) return afterHead;
+	// A header row: it opens a table only together with its delimiter row.
+	if (afterHead >= text.length) return -1;
+	const next = lineAt(text, afterHead);
+	if (!TABLE_DELIM.test(next.line)) return next.end < 0 ? -1 : afterHead;
+	// The parser draws header + delimiter as a table with an EMPTY body (a box
+	// with a header and no rows) until the first row arrives; take that row too.
+	if (next.end < 0) return -1;
+	const afterDelim = next.end + 1;
+	if (afterDelim >= text.length) return -1;
+	const first = lineAt(text, afterDelim);
+	if (TABLE_ROW.test(first.line)) return first.end < 0 ? text.length : first.end + 1;
+	return first.end < 0 ? -1 : afterDelim;
+}
+
 /**
  * The end of the unit starting at `from`, or -1 when no complete unit is there.
  * A unit is a word plus the whitespace after it (the space travels with the word
@@ -97,6 +148,8 @@ function wordEnd(text: string, from: number): number {
  * caller's first-word fallback or the lag bound shows what has arrived.
  */
 export function unitEnd(text: string, from: number): number {
+	const row = tableRowEnd(text, from);
+	if (row !== undefined) return row;
 	let at = from;
 	for (;;) {
 		const end = wordEnd(text, at);
@@ -150,6 +203,10 @@ export class PacedReveal {
 	/** Record what the stream has delivered so far. Idempotent for equal text. */
 	push(text: string, now: number): void {
 		if (text === this.text) return;
+		// An idle pacer has not ticked for as long as the stream was quiet: without
+		// this the next tick would see a huge `dt` (capped at 100 ms) and release
+		// ~40% of a fresh burst at once instead of one tick's share.
+		if (this.idle()) this.lastTick = now;
 		if (!text.startsWith(this.text)) {
 			// A correction rewrote the answer: show it, do not replay it.
 			this.text = text;

@@ -38,9 +38,23 @@ function reveal(node: HTMLElement | null, fade: { from: number; duration: number
 export const revealText = (node: HTMLElement | null, settled?: () => void) => reveal(node, TEXT_FADE, settled);
 export const revealRow = (node: HTMLElement | null) => reveal(node, ROW_FADE);
 
+/**
+ * Marks a message that turned final but is still draining its held-back tail
+ * (`use-paced-text.ts`, design review D1). Every settle in the app (the
+ * transcript's on a final row and on the end of the stream, the message's own)
+ * answers "this row is complete, stop animating"; for a draining message that
+ * would cancel the ramps still running on the words just before the tail, so
+ * they jump to full ink in one frame. A fade under this marker is left to finish
+ * (no fill mode: it ends in the element's natural style by itself).
+ */
+export const DRAINING_ATTRIBUTE = "data-paced-draining";
+
 export function settleReveals(root: Element | null, subtree = true): void {
 	for (const animation of root?.getAnimations?.({ subtree }) ?? []) {
-		if (animation.id === REVEAL_ID) animation.cancel();
+		if (animation.id !== REVEAL_ID) continue;
+		const target = (animation.effect as KeyframeEffect | null)?.target;
+		if (target?.closest?.(`[${DRAINING_ATTRIBUTE}]`)) continue;
+		animation.cancel();
 	}
 }
 

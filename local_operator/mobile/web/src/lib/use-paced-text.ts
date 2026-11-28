@@ -1,4 +1,5 @@
-import { type RefObject, useEffect, useReducer, useRef } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useReducer, useRef } from "react";
+import { PACED_GROWTH_EVENT } from "./content-resized";
 import { PacedReveal, TICK_MS } from "./paced-reveal";
 import { allowsReveal } from "./stream-reveal";
 
@@ -27,10 +28,20 @@ function selectsWithin(root: Element | null): boolean {
  * no timer.
  *
  * `paced` says whether this message is in a continuous live stream
- * (`Transcript`'s `motion`). It is the only switch: when it is false (a final
- * row, a reconnect seed, a correction, reduced motion) the received text is
- * returned unchanged and any held backlog is released, so the settled text is
- * byte-identical to what arrived.
+ * (`Transcript`'s `motion`). When it is false (a reconnect seed, a correction,
+ * reduced motion) the received text is returned unchanged and any held backlog
+ * is released, so the settled text is byte-identical to what arrived.
+ *
+ * THE END OF AN ANSWER DRAINS TOO (design review D1). When a row turns final
+ * with text still held back (76 chars typical, 210 worst on the bench), dumping
+ * it at once made the last two lines the only text of the answer to appear
+ * unfaded, and settling cancelled the fades still running on the words before
+ * it. So a row that turns final KEEPS draining its backlog on the same pacer,
+ * still bounded by `MAX_LAG_MS` from the snapshot that delivered each piece, and
+ * `draining` tells `Markdown` to keep fading what it appends. The text still
+ * converges on exactly what was received, and the timer stops when it does.
+ * Reduced motion, a hidden tab and a selection still release at once: those
+ * are correctness events with no one watching a ramp.
  *
  * `hold` initial text only on the FIRST render of an instance. A row that
  * appears with its stream is paced from its first word; a cell that mounts
@@ -43,7 +54,7 @@ function selectsWithin(root: Element | null): boolean {
  * backlog at once on the next tick, and `MAX_LAG_MS` bounds any held text
  * regardless of how late a tick runs.
  */
-export function usePacedText(text: string, paced: boolean, root: RefObject<Element | null>): string {
+export function usePacedText(text: string, paced: boolean, root: RefObject<Element | null>): { text: string; draining: boolean } {
 	const [, render] = useReducer((version: number) => version + 1, 0);
 	const held = useRef<PacedReveal | null>(null);
 	const mounted = useRef(false);
@@ -63,21 +74,41 @@ export function usePacedText(text: string, paced: boolean, root: RefObject<Eleme
 	if (asked.current) asked.current = false;
 	else drawn.current = true;
 	owed.current = false;
-	const enabled = paced && allowsReveal();
+	// The commit that last drew text, to recognise the render that shows the
+	// LAST piece of a final drain (the pacer is idle by then, but that tail is
+	// still new on screen and must fade). Written after commit, never during
+	// render, so a StrictMode replay of the render sees the same value.
+	const drewLength = useRef(0);
+	// Push BEFORE judging whether a final row still drains: the final snapshot
+	// usually carries the answer's last lump itself, and an idle pacer that has
+	// not seen it yet would read as "nothing held back". Idempotent: `push` is a
+	// no-op for equal text and a PacedReveal only moves forward, so a discarded
+	// or replayed render (StrictMode, concurrent) leaves it correct.
+	held.current?.push(text, clock());
+	const finishing = !paced && allowsReveal() && held.current !== null &&
+		(!held.current.idle() || held.current.shown().length > drewLength.current);
+	const enabled = (paced || finishing) && allowsReveal();
 	if (enabled && held.current === null) {
 		held.current = new PacedReveal(text, clock(), !mounted.current);
 	}
 	mounted.current = true;
 	const reveal = held.current;
-	if (reveal !== null) {
-		// Idempotent render-time writes: `push` is a no-op for equal text and a
-		// PacedReveal only moves forward, so a discarded or replayed render
-		// (StrictMode, concurrent) leaves it correct.
-		reveal.push(text, clock());
-		if (!enabled) reveal.flush();
-	}
+	if (reveal !== null && !enabled) reveal.flush();
 	if (!enabled) held.current = null;
 	const running = enabled && reveal !== null && !reveal.idle();
+	const shown = reveal === null ? text : reveal.shown();
+	// PINNED READERS FOLLOW PACED GROWTH. The transcript follows its tail on the
+	// RECEIVED text's length, which moves once per snapshot; the rest of a lump
+	// grows here, in this component's own commits between snapshots, where
+	// nothing scrolled (`overflow-anchor: none`), so the newest lines sat below
+	// the fold until the next snapshot (measured 49.5 px p95 / 89.5 px max from
+	// the bottom). Say so after each commit that grew the text; the transcript
+	// decides whether the reader is pinned (and does nothing otherwise).
+	useLayoutEffect(() => {
+		const grew = shown.length > drewLength.current;
+		drewLength.current = shown.length;
+		if (grew && reveal !== null) root.current?.dispatchEvent(new Event(PACED_GROWTH_EVENT, { bubbles: true }));
+	}, [shown, reveal, root]);
 
 	useEffect(() => {
 		if (!running || reveal === null) return;
@@ -101,5 +132,5 @@ export function usePacedText(text: string, paced: boolean, root: RefObject<Eleme
 		return () => clearInterval(timer);
 	}, [running, reveal, root]);
 
-	return reveal === null ? text : reveal.shown();
+	return { text: shown, draining: finishing };
 }

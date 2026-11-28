@@ -22,7 +22,7 @@ import { ToolRow } from "./tool-row"
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
-import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
+import { CONTENT_RESIZED_EVENT, PACED_GROWTH_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
 import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
@@ -1063,6 +1063,17 @@ export function Transcript({
 			else setContentResized((n) => n + 1);
 		};
 		el.addEventListener(CONTENT_RESIZED_EVENT, onContentResized);
+		/* A streaming answer's paced text grows between snapshots, in its own
+		   commits (`lib/use-paced-text.ts`), where the follow effect above (keyed on
+		   the RECEIVED length) does not run and, with native anchoring off, nothing
+		   else scrolls: the newest lines sat below the fold (QA round 1, Q1). The
+		   pinned reader follows it here, in the layout phase of the growing commit
+		   so no frame paints the drift. Unlike the event above there is NO state
+		   for a reader in history: nothing to hold, no re-render at tick rate. */
+		const onPacedGrowth = () => {
+			if (pinnedRef.current) el.scrollTop = el.scrollHeight;
+		};
+		el.addEventListener(PACED_GROWTH_EVENT, onPacedGrowth);
 		/* A message's own "Show more / Show less" is about to change that message's
 		   height. Hold the PRESSED CONTROL, the way a condensed bar is held: read
 		   its top now (the event's target is the control, still where the finger
@@ -1100,6 +1111,7 @@ export function Transcript({
 		return () => {
 			ro.disconnect();
 			el.removeEventListener(CONTENT_RESIZED_EVENT, onContentResized);
+			el.removeEventListener(PACED_GROWTH_EVENT, onPacedGrowth);
 			el.removeEventListener(MESSAGE_PRESSED_EVENT, onMessagePressed);
 		};
 	}, []);

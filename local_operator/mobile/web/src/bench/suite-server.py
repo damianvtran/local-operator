@@ -13,6 +13,10 @@ import re
 import sys
 import urllib.parse
 
+# A suite result is a few KB of JSON lines; refuse anything past this rather
+# than let a stray POST make the dev server buffer an arbitrary body in memory.
+MAX_BODY = 1 << 20
+
 port, root, out = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
 out.mkdir(parents=True, exist_ok=True)
 
@@ -24,7 +28,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         query = urllib.parse.urlparse(self.path)
         name = re.sub(r"[^A-Za-z0-9._-]", "_", urllib.parse.parse_qs(query.query).get("name", ["suite"])[0])
-        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        length = int(self.headers.get("content-length", 0))
+        if not 0 <= length <= MAX_BODY:
+            self.send_response(413)
+            self.end_headers()
+            return
+        body = self.rfile.read(length)
         (out / f"{name}.jsonl").write_bytes(body)
         self.send_response(204)
         self.end_headers()

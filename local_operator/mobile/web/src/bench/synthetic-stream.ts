@@ -1,6 +1,7 @@
 /**
  * A deterministic, recorded-style synthetic assistant stream for the relay's
- * streaming benchmark (`streaming-bench.tsx`) and its unit test.
+ * streaming benchmark (`streaming-bench.tsx`). It has no test of its own: the
+ * benchmark asserts `textIntact` on every run, which is its check.
  *
  * WHY SYNTHETIC: a benchmark that is only reproducible against a live model is
  * not a benchmark. The same seed always yields the same text AND the same

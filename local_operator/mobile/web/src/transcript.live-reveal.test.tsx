@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 // release that now sits in front of those mechanics has its own suite
 // (`transcript.paced-reveal.test.tsx`); mocked to a pass-through here so each
 // frame's whole appended suffix is what the fade machinery sees, as before.
-vi.mock("./lib/use-paced-text", () => ({ usePacedText: (text: string) => text }));
+vi.mock("./lib/use-paced-text", () => ({ usePacedText: (text: string) => ({ text, draining: false }) }));
 import { Transcript } from "./components/transcript";
 import { FetchStreamFixture as Stream, settleStream } from "./sse-test-fixture";
 import { projectionRevealEpoch, retainProjectionStream, useProjection } from "./store";

@@ -19,6 +19,13 @@
  *              animation on every frame (the visible-fade proof). Kept out of
  *              `perf` because `getComputedStyle` per animation per frame is
  *              itself main-thread work that would colour the perf numbers.
+ *   scroll=1   puts the transcript in a bounded 390x844 column (its real scroller,
+ *              pinned at the tail) and samples, after every frame has painted, how
+ *              far the newest text sits below the bottom edge. This is the check
+ *              that a paced reveal keeps a pinned reader at the tail between
+ *              snapshots (`scroll` in the result: px from the bottom p50/p95/max,
+ *              samples over the 48 px pin threshold). Use rows=14 so the answer
+ *              overflows the column.
  *   burn=N     busy-waits N ms inside every animation frame: a crude stand-in
  *              for a slower CPU, because the harness browser exposes no CDP
  *              `Emulation.setCPUThrottlingRate`. It adds a constant per frame;
@@ -53,6 +60,7 @@ const LABEL = params.get("label") ?? "";
  *  every settled row (hypothesis (c)). */
 const ROWS = Math.max(1, Number(params.get("rows") ?? 1));
 const REVEAL_ID = "lop-live-transcript";
+const SCROLL = params.get("scroll") === "1";
 /** freeze=<ms>: stop the replay at that point of the (speed-scaled) timeline and
  *  hold the picture mid-fade for a still: every live reveal animation is paused
  *  where it stands and every `setInterval` callback (the paced reveal's timer)
@@ -96,7 +104,9 @@ function Probe() {
 		<Profiler id="transcript" onRender={onRender}>
 			{/* Inline style, not Tailwind classes: `index.css` scans every tsx under src, so a
 			    class named only here would add a rule to the SHIPPED stylesheet. */}
-			<div style={{ margin: "0 auto", maxWidth: 390, padding: "0 12px" }}>
+			<div style={SCROLL
+				? { margin: "0 auto", width: 390, height: 844, display: "flex", flexDirection: "column", overflow: "hidden" }
+				: { margin: "0 auto", maxWidth: 390, padding: "0 12px" }}>
 				<Transcript pid={SID} entries={projection.transcript} streaming={projection.streaming}
 					revealEpoch={projectionRevealEpoch(projection, connected)} />
 			</div>
@@ -159,8 +169,16 @@ async function run() {
 	const frameShown: number[] = [];
 	const ramps = new Map<Animation, Ramp>();
 	let sampling = true;
+	/* Distance below the bottom edge, read in a task queued from the frame so it
+	   sees the PAINTED state (after React's commit, the layout effects and any
+	   scroll write of that frame). */
+	const scroller = SCROLL ? document.querySelector<HTMLElement>(".lo-scroll") : null;
+	const drift: number[] = [];
+	const channel = new MessageChannel();
+	channel.port1.onmessage = () => { if (scroller) drift.push(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight); };
 	const sample = (now: number) => {
 		if (!sampling) return;
+		if (scroller) channel.port2.postMessage(0);
 		if (BURN > 0) { const end = performance.now() + BURN; while (performance.now() < end) { /* busy */ } }
 		frameT.push(now);
 		frameShown.push(answer()?.textContent?.length ?? 0);
@@ -306,6 +324,10 @@ async function run() {
 			charsPerStepMax: Math.max(0, ...perFrame), stepsOver40Chars: perFrame.filter((d) => d > 40).length,
 		},
 		lagMs: { p50: r1(pct(lags, 50)), p95: r1(pct(lags, 95)), max: r1(Math.max(0, ...lags)) },
+		scroll: scroller ? {
+			samples: drift.length, p50: r1(pct(drift, 50)), p95: r1(pct(drift, 95)), max: r1(Math.max(0, ...drift)),
+			over4px: drift.filter((d) => d > 4).length, over48px: drift.filter((d) => d > 48).length,
+		} : undefined,
 		completeAfterFinalMs: r1(completeAt ? completeAt - finalEmit : -1),
 		completeAfterLastChunkMs: r1(completeAt ? completeAt - lastEmit : -1),
 		fade: MODE === "fade" ? {
