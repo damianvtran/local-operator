@@ -5,9 +5,10 @@ leftovers): ``git worktree remove`` of a clean, merged ``local-operator-ui``
 tree failed "Directory not empty" (Finder/a watcher wrote mid-delete). Git had
 already deleted the admin directory, so the folder was a remnant; it still held
 ``node_modules`` (a pnpm symlink farm), ``.pnpm-store``, ``.cache`` and
-``build`` (``build`` is no longer shed unread, see round 2 below). The blob walk in ``classify._removed_worktree_remnant`` returns False
-on ANY symlink, so the remnant ranked HIGH "a git repository root" and an
-agent could not delete its own finished work without an approval.
+``build`` (``build`` is no longer shed unread, see round 2 below). The blob
+walk in ``classify._removed_worktree_remnant`` returns False on ANY symlink, so
+the remnant ranked HIGH "a git repository root" and an agent could not delete
+its own finished work without an approval.
 
 Review round 1 of #4669 (S1-S3) made the shed conditional on EVIDENCE, not a
 name: the ``.git`` pointer file exists, Git ignores the entry by the remnant's
@@ -35,8 +36,8 @@ from typing import Any
 
 import pytest
 
-from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
 from local_operator.guardrails import classify as cl
+from local_operator.guardrails.check import CallContext, GuardSettings, check_tool_call
 from local_operator.guardrails.classify import (
     REMNANT_REASON,
     REMNANT_SHED_REASON,
@@ -317,9 +318,7 @@ def test_a_listed_top_level_link_is_unlinked_never_followed(repo: Path, tmp_path
     assert _rank(repo, wt).risk is Risk.LOW
 
 
-def test_a_live_owner_inside_shed_output_holds(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_live_owner_inside_shed_output_holds(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The REAL process table (the autouse pin is lifted for this test)."""
     from local_operator.guardrails import provenance as prov
 

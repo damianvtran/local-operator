@@ -2735,9 +2735,7 @@ def _rank_target(
     if worktree_note:
         # Never discard the worktree state the branch above recorded.
         return RankedTarget(target, Risk.LOW, f"ordinary path; {worktree_note}")
-    proof = (
-        _remnant_proof(path) if target.op in _DESTROYING_OPS and os.path.isdir(path) else None
-    )
+    proof = _remnant_proof(path) if target.op in _DESTROYING_OPS and os.path.isdir(path) else None
     if proof == PROOF_LOSSLESS:
         # Named, so ``check`` can tell a LOSSLESS LOW from an ordinary one:
         # an unanswered ask about this path protects nothing (see
