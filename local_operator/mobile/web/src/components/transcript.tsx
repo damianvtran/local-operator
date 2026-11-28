@@ -22,7 +22,7 @@ import { ToolRow } from "./tool-row"
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
-import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
+import { CONTENT_RESIZED_EVENT, PACED_GROWTH_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
 import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
@@ -716,6 +716,14 @@ export function Transcript({
 				   error and command controls never enter an arrival animation. */
 				if (!before && (!tail || (seam >= 0 && index > seam)) &&
 					(row.kind === "tool" || (row.kind === "assistant" && !row.final && row.text))) arrivals.push(row.id);
+				/* A NEW ASSISTANT ROW IS PACED FROM ITS FIRST WORD too: its first burst
+				   can be a hundred characters, and showing that lump at once is the
+				   "chunk appears" look the paced reveal removes. Membership here is
+				   what makes `Markdown` release the words at its own cadence; the
+				   whole-row arrival fade above stays (it only softens the first word
+				   for ~120 ms) and the words that follow fade themselves. */
+				if (!before && row.kind === "assistant" && !row.final && row.text &&
+					(!tail || (seam >= 0 && index > seam))) liveTextIds.add(key);
 			});
 		}
 		return { liveTextIds, arrivals, settle, advanced, continuous };
@@ -1055,6 +1063,17 @@ export function Transcript({
 			else setContentResized((n) => n + 1);
 		};
 		el.addEventListener(CONTENT_RESIZED_EVENT, onContentResized);
+		/* A streaming answer's paced text grows between snapshots, in its own
+		   commits (`lib/use-paced-text.ts`), where the follow effect above (keyed on
+		   the RECEIVED length) does not run and, with native anchoring off, nothing
+		   else scrolls: the newest lines sat below the fold (QA round 1, Q1). The
+		   pinned reader follows it here, in the layout phase of the growing commit
+		   so no frame paints the drift. Unlike the event above there is NO state
+		   for a reader in history: nothing to hold, no re-render at tick rate. */
+		const onPacedGrowth = () => {
+			if (pinnedRef.current) el.scrollTop = el.scrollHeight;
+		};
+		el.addEventListener(PACED_GROWTH_EVENT, onPacedGrowth);
 		/* A message's own "Show more / Show less" is about to change that message's
 		   height. Hold the PRESSED CONTROL, the way a condensed bar is held: read
 		   its top now (the event's target is the control, still where the finger
@@ -1092,6 +1111,7 @@ export function Transcript({
 		return () => {
 			ro.disconnect();
 			el.removeEventListener(CONTENT_RESIZED_EVENT, onContentResized);
+			el.removeEventListener(PACED_GROWTH_EVENT, onPacedGrowth);
 			el.removeEventListener(MESSAGE_PRESSED_EVENT, onMessagePressed);
 		};
 	}, []);

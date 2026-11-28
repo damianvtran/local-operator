@@ -20,7 +20,8 @@ import { diagramKey, shouldDrawDiagram } from "../lib/diagram-fence";
 import { DiagramBlock } from "./diagram-block";
 import { AskIdChip } from "./ask-id";
 import { askIdSegments, isAskId } from "../lib/ask-chip";
-import { allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
+import { usePacedText } from "../lib/use-paced-text";
+import { DRAINING_ATTRIBUTE, allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
 
 /* ------------------------------------------------------------------ */
 /* Inline                                                             */
@@ -793,20 +794,33 @@ function diagramOwner(block: Block) {
 	return owner;
 }
 
-export const Markdown = memo(function Markdown({ text, live = false, askChips = false }: { text: string; live?: boolean; askChips?: boolean }) {
+/**
+ * `live` marks the answer that is still streaming. It does two things: the
+ * received `text` is released at a word-by-word pace (`usePacedText`) instead of
+ * in the lumps the transport delivers, and each appended suffix fades in
+ * (`stream-reveal.ts`). Everything below renders `shown`, a prefix of `text`
+ * that becomes `text` itself the moment `live` goes false, so settled output is
+ * byte-identical to the received text.
+ */
+export const Markdown = memo(function Markdown({ text: received, live = false, askChips = false }: { text: string; live?: boolean; askChips?: boolean }) {
 	const root = useRef<HTMLDivElement>(null);
+	const { text, draining } = usePacedText(received, live, root);
+	// A row that turned final still fading in the tail it had held back keeps the
+	// reveal on: `live` alone would dump that tail unfaded and cancel the ramps
+	// still running on the words just before it (design review D1).
+	const revealing = live || draining;
 	const committed = useRef<ParsedMarkdown | null>(null);
 	const previous = committed.current;
 	const blocks = parseMarkdown(text, previous);
 	const append = previous && text.startsWith(previous.text);
 	const grew = !!append && previous.text.length < text.length;
-	const from = live && grew && allowsReveal() ? previous.text.length : undefined;
+	const from = revealing && grew && allowsReveal() ? previous.text.length : undefined;
 	useLayoutEffect(() => {
-		if (!live || (previous && !append)) settleReveals(root.current);
+		if (!revealing || (previous && !append)) settleReveals(root.current);
 		committed.current = { text, blocks };
-	}, [text, live, blocks, previous, append]);
+	}, [text, revealing, blocks, previous, append]);
 	const diagramSeen = new Map<string, number>();
-	return <div ref={root} className="flex min-w-0 flex-col gap-1.5 break-words">
+	return <div ref={root} className="flex min-w-0 flex-col gap-1.5 break-words" {...(draining ? { [DRAINING_ATTRIBUTE]: "" } : {})}>
 		<SelectionGuard scope={() => grew ? root.current : null}>
 			{/* A burst can complete pages in one snapshot. Reveal the tail, not a
 			    separate animation on every just-arrived block or line. */}
