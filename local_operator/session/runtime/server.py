@@ -11428,10 +11428,11 @@ class RuntimeServer:
         """Send the streaming row's growth now, then at most once per interval.
 
         Leading edge first (a quiet stream's first token goes out on the next
-        loop turn), then at most one pass per ``STREAM_TEXT_MIN_INTERVAL_S``: the frame rate is
-        bounded by the display, not by the provider's token rate. The row text is read straight off the projection
-        (no cap, no serialization, no thread hop); the full snapshot that
-        follows on its own cadence stays the source of truth.
+        loop turn), then at most one pass per ``STREAM_TEXT_MIN_INTERVAL_S``:
+        the frame rate is bounded by the display, not by the provider's token
+        rate. The row text is read straight off the projection (no cap, no
+        serialization, no thread hop); the full snapshot that follows on its
+        own cadence stays the source of truth.
         """
         while not self._closed.is_set():
             self._stream_text_dirty = False
