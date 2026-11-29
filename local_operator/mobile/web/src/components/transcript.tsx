@@ -22,7 +22,7 @@ import { ToolRow } from "./tool-row"
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
-import { CONTENT_RESIZED_EVENT, PACED_GROWTH_EVENT } from "../lib/content-resized";
+import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
 import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
@@ -45,7 +45,7 @@ import { firstHistoryCursor, projectionHeadPinned } from "../lib/history-cursor"
 import { UserText } from "./user-text";
 import { composeCondensedEntries, type CondenseEntry } from "../lib/condense-view";
 import { FoldBar, TurnBar } from "./condense-rows";
-import { listenForReducedMotion, revealRow, settleReveals } from "../lib/stream-reveal";
+import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
 
 const PAGE = 120;
 
@@ -691,53 +691,58 @@ export function Transcript({
 	const userPagedRef = useRef(false);
 	const pressedHeaderRef = useRef<{ id: string; top: number; sel?: string } | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
-	const paintedFrame = useRef<{ entries: TranscriptEntry[]; epoch?: object; scrollKey: string } | null>(null);
+	const paintedFrame = useRef<{ entries: TranscriptEntry[]; epoch?: object; scrollKey: string; streaming: boolean } | null>(null);
 	const motion = useMemo(() => {
 		const prev = paintedFrame.current;
 		const liveTextIds = new Set<string>();
 		const arrivals: string[] = [];
-		const settle: string[] = [];
-		const advanced: string[] = [];
+		const rewritten: string[] = [];
+		const settleRow: string[] = [];
+		const finished = new Set<string>();
 		const continuous = !!revealEpoch && prev?.epoch === revealEpoch && prev.scrollKey === scrollKey;
-		if (continuous && streaming && prev) {
+		const ending = continuous && prev?.streaming === true && !streaming;
+		if (continuous && prev && (streaming || ending)) {
 			const old = new Map(prev.entries.map((row) => [rowKey(row), row]));
 			const tail = prev.entries.at(-1);
 			const seam = tail ? entries.findIndex((row) => rowKey(row) === rowKey(tail)) : -1;
 			entries.forEach((row, index) => {
 				const key = rowKey(row);
 				const before = old.get(key);
-				if (row.kind === "assistant" && !row.final && before?.final === false) {
-					liveTextIds.add(key);
-					if (row.text.length > before.text.length) advanced.push(row.id);
+				if (row.kind === "assistant" && before) {
+					const append = row.text.startsWith(before.text);
+					if (ending) {
+						if (row.final && append) finished.add(row.id);
+					} else if (!append) rewritten.push(row.id);
+					else if (!before.final) {
+						if (!row.final) liveTextIds.add(key);
+						if (row.final || row.text.length > before.text.length) settleRow.push(row.id);
+					}
 				}
-				if (row.kind === "assistant" && before && !before.final &&
-					(row.final || !row.text.startsWith(before.text))) settle.push(row.id);
 				/* Unknown overlap is a replacement, not evidence of append. Ask,
 				   error and command controls never enter an arrival animation. */
-				if (!before && (!tail || (seam >= 0 && index > seam)) &&
+				if (streaming && !before && (!tail || (seam >= 0 && index > seam)) &&
 					(row.kind === "tool" || (row.kind === "assistant" && !row.final && row.text))) arrivals.push(row.id);
-				/* A NEW ASSISTANT ROW IS PACED FROM ITS FIRST WORD too: its first burst
-				   can be a hundred characters, and showing that lump at once is the
-				   "chunk appears" look the paced reveal removes. Membership here is
-				   what makes `Markdown` release the words at its own cadence; the
-				   whole-row arrival fade above stays (it only softens the first word
-				   for ~120 ms) and the words that follow fade themselves. */
-				if (!before && row.kind === "assistant" && !row.final && row.text &&
-					(!tail || (seam >= 0 && index > seam))) liveTextIds.add(key);
 			});
 		}
-		return { liveTextIds, arrivals, settle, advanced, continuous };
+		return { liveTextIds, arrivals, rewritten, settleRow, finished, continuous, ending };
 	}, [entries, revealEpoch, scrollKey, streaming]);
 	useLayoutEffect(() => {
 		const root = scrollRef.current;
-		paintedFrame.current = { entries, epoch: revealEpoch, scrollKey };
-		if (!motion.continuous || !streaming) settleReveals(root);
+		paintedFrame.current = { entries, epoch: revealEpoch, scrollKey, streaming };
+		if (!motion.continuous) settleReveals(root);
+		else if (motion.ending) settleReveals(root, { keep: (target) => {
+			// Only suffixes in a confirmed append-compatible final may finish
+			// naturally. Row arrivals and interrupted/unknown rows still cancel.
+			const row = target.closest<HTMLElement>("[data-completion-anchor]");
+			const id = row?.dataset.completionAnchor;
+			return id !== undefined && row !== target && motion.finished.has(id);
+		} });
 		if (!root) return;
 		const anchor = (id: string) => root.querySelector<HTMLElement>(`[data-completion-anchor="${CSS.escape(id)}"]`);
-		for (const id of motion.settle) settleReveals(anchor(id));
-		// Once there is a distinct suffix, don't multiply its opacity by the
-		// initial whole-row arrival. Existing inline fades keep their timing.
-		for (const id of motion.advanced) settleReveals(anchor(id), false);
+		for (const id of motion.rewritten) settleReveals(anchor(id));
+		// Don't multiply a suffix by the initial row fade or carry that row
+		// effect past final. Already-started suffixes keep their own timing.
+		for (const id of motion.settleRow) settleReveals(anchor(id), { subtree: false });
 		for (const id of motion.arrivals) revealRow(anchor(id));
 	}, [entries, motion, revealEpoch, scrollKey, streaming]);
 	useLayoutEffect(() => {
@@ -746,7 +751,7 @@ export function Transcript({
 			revealRow(scrollRef.current?.querySelector<HTMLElement>(`[data-completion-anchor="${CSS.escape(id)}"]`) ?? null);
 		}
 	}, [journalArrivals, streaming]);
-	useLayoutEffect(() => listenForReducedMotion(() => scrollRef.current), []);
+	useLayoutEffect(() => listenForRevealInterrupts(() => scrollRef.current), []);
 
 	const scrollCue = useScrollCues();
 	const pinnedRef = useRef(true);
@@ -779,19 +784,30 @@ export function Transcript({
 		});
 	}, [scrollKey]);
 
-	/* The auto-scroll trigger. It must fire ONLY when the transcript actually
-	   grew or the tail streamed more text — never on a same-content re-render.
-	   The projection SSE sends a fresh `entries` array identity on every
-	   repaint, so an effect that depends on the array runs constantly; an
-	   expansion that re-rendered then snapped scrollTop to the very bottom
-	   and the tapped row flew off-screen (read as "the screen went blank"). */
+	/* Fire only on content growth, never on a same-content re-render. SSE
+	   sends a fresh `entries` array identity on every repaint. Depending on
+	   it let a tapped expansion snap the reader to the bottom and throw the
+	   expanded row off-screen (read as "the screen went blank"). */
 	const tail = entries[entries.length - 1];
+	/* A tool can become the tail while the fold is still appending to the
+	   assistant above it. Read just the latest assistant's length from this
+	   snapshot, not held history. Keep it through finalization: an equal-text
+	   final above the tool must not trigger another follow. */
+	let assistantLength = 0;
+	if (tail?.kind !== "assistant") {
+		for (let i = entries.length - 2; i >= 0; i -= 1) {
+			const entry = entries[i];
+			if (entry.kind !== "assistant") continue;
+			assistantLength = entry.text?.length ?? 0;
+			break;
+		}
+	}
 	/* The pending row is part of the tail for the SAME reason a new entry is: a
 	   row that appeared below the fold with no scroll is a send the user watches
 	   happen off-screen. Keyed by id, so resolution (which swaps the pending row
 	   for the real one, one entry longer) is a change here too. */
 	const pendingKey = pending.map((echo) => echo.commandId).join(",");
-	const growthSignal = `${entries.length}:${tail?.id ?? ""}:${tail?.text?.length ?? 0}:${tail?.final ?? ""}:${pendingKey}`;
+	const growthSignal = `${entries.length}:${tail?.id ?? ""}:${tail?.text?.length ?? 0}:${tail?.final ?? ""}:${assistantLength}:${pendingKey}`;
 	/* THE WAY BACK TO THE TAIL, and the two states it is decided from. `seen` is
 	   the content key at the reader's last pinned frame: the chip is offered when
 	   `growthSignal` moves away from it while they are NOT pinned (`jumpOffered`,
@@ -1063,17 +1079,6 @@ export function Transcript({
 			else setContentResized((n) => n + 1);
 		};
 		el.addEventListener(CONTENT_RESIZED_EVENT, onContentResized);
-		/* A streaming answer's paced text grows between snapshots, in its own
-		   commits (`lib/use-paced-text.ts`), where the follow effect above (keyed on
-		   the RECEIVED length) does not run and, with native anchoring off, nothing
-		   else scrolls: the newest lines sat below the fold (QA round 1, Q1). The
-		   pinned reader follows it here, in the layout phase of the growing commit
-		   so no frame paints the drift. Unlike the event above there is NO state
-		   for a reader in history: nothing to hold, no re-render at tick rate. */
-		const onPacedGrowth = () => {
-			if (pinnedRef.current) el.scrollTop = el.scrollHeight;
-		};
-		el.addEventListener(PACED_GROWTH_EVENT, onPacedGrowth);
 		/* A message's own "Show more / Show less" is about to change that message's
 		   height. Hold the PRESSED CONTROL, the way a condensed bar is held: read
 		   its top now (the event's target is the control, still where the finger
@@ -1111,7 +1116,6 @@ export function Transcript({
 		return () => {
 			ro.disconnect();
 			el.removeEventListener(CONTENT_RESIZED_EVENT, onContentResized);
-			el.removeEventListener(PACED_GROWTH_EVENT, onPacedGrowth);
 			el.removeEventListener(MESSAGE_PRESSED_EVENT, onMessagePressed);
 		};
 	}, []);
