@@ -358,6 +358,7 @@ from local_operator.session.transcript import (
     CUSTOM_KIND_CUSTOM,
     ENTRY_CUSTOM,
     ENTRY_MESSAGE,
+    HELD_JOB_RESULT_RETIRED,
     HELD_JOB_RESULT_SEEN,
     INLINE_UI_HEAD_LATCH_CUSTOM_TYPE,
     PROFILE_TRUST_CUSTOM_TYPE,
@@ -4940,9 +4941,11 @@ class Session:
         self._leaving_deliveries = False
         # Only a serving build replacement promises another owner. Intentional
         # exit and print mode still journal their cards without owing a turn.
-        self._handoff_held_job_results = False
+        self._held_job_handoff_epoch: int | None = None
         self._holding_job_results = 0
         self._tracked_held_job_results: set[str] = set()
+        self._pending_held_job_stops: set[str] = set()
+        self._held_job_receipt_lock = asyncio.Lock()
         #: One-shot wake fires a leaving runtime handed to its LIVE turn, by
         #: ``(wake_id, occurrence)``, so a fire left parked past the turn's last
         #: boundary is re-armed rather than spooled as text
@@ -6286,6 +6289,7 @@ class Session:
         # behaviour is exactly what it was before this was configurable.
         self.jobs = AsyncJobManager(
             on_job_complete=self._on_job_completed,
+            on_wait_consumed=self._retire_waited_job_result,
             on_file_completed=self._file_job_completed,
             # One mutation seam persists resumability and publishes the live
             # canonical roster, including progress/cost/status changes.
@@ -20043,6 +20047,10 @@ class Session:
         ``_cut_off_cause``.
         """
         self._deliberate_stop_noted = True
+        # Snapshot the exact obligations at the stop, including references whose
+        # spool write is still in flight. A provider's sticky abort flag cannot
+        # make this decision, and unrelated inbox rows have no tracked card ID.
+        self._pending_held_job_stops.update(self._tracked_held_job_results)
         self._cut_off_cause = ""
         self._cut_off_detail = ""
 
@@ -24982,42 +24990,52 @@ class Session:
                         # Injected streams keep the original first-iteration
                         # witness and need not accept an extra argument.
                         mark_dispatch()
-                    async for event in inner:
-                        if carried_job_ids and (
-                            isinstance(
-                                event,
-                                (
-                                    StreamStartEvent,
-                                    StreamTextDelta,
-                                    StreamReasoningDelta,
-                                    StreamToolCallDelta,
-                                ),
-                            )
-                            or (
-                                isinstance(event, StreamEndEvent)
-                                and event.stop_reason not in {"error", "aborted"}
-                            )
-                        ):
-                            # Provider evidence, not the dispatch attempt or
-                            # journal order: the preceding request may have
-                            # started before the card landed.
-                            await self._settle_held_job_results(carried_job_ids)
-                            carried_job_ids.clear()
-                        if (
-                            binding is not None
-                            and evidence is not None
-                            and isinstance(event, StreamEndEvent)
-                        ):
-                            selected, usage = binding.selected, event.usage
+                    try:
+                        async for event in inner:
+                            if carried_job_ids:
+                                if (
+                                    isinstance(event, StreamEndEvent)
+                                    and event.stop_reason == "error"
+                                ):
+                                    await self._defer_failed_held_job_request(carried_job_ids)
+                                    carried_job_ids.clear()
+                                elif isinstance(
+                                    event,
+                                    (
+                                        StreamStartEvent,
+                                        StreamTextDelta,
+                                        StreamReasoningDelta,
+                                        StreamToolCallDelta,
+                                    ),
+                                ) or (
+                                    isinstance(event, StreamEndEvent)
+                                    and event.stop_reason != "aborted"
+                                ):
+                                    # The preceding request may have started before
+                                    # the card landed; only a response is evidence.
+                                    await self._settle_held_job_results(carried_job_ids)
+                                    carried_job_ids.clear()
                             if (
-                                selected is not None
-                                and event.stop_reason in ("toolUse", "stop")
-                                and usage is not None
-                                and usage.provider == "bedrock"
-                                and usage.model_id == selected.model_id
+                                binding is not None
+                                and evidence is not None
+                                and isinstance(event, StreamEndEvent)
                             ):
-                                evidence.main = selected
-                        yield event
+                                selected, usage = binding.selected, event.usage
+                                if (
+                                    selected is not None
+                                    and event.stop_reason in ("toolUse", "stop")
+                                    and usage is not None
+                                    and usage.provider == "bedrock"
+                                    and usage.model_id == selected.model_id
+                                ):
+                                    evidence.main = selected
+                            yield event
+                    except Exception:
+                        if carried_job_ids and not (
+                            stream_signal is not None and stream_signal.aborted
+                        ):
+                            await self._defer_failed_held_job_request(carried_job_ids)
+                        raise
 
                 return witness()
 
@@ -29229,15 +29247,15 @@ class Session:
         """
         # An abandoned drain may release the latch while the journal write is
         # in flight. That arrival is still owed to the owner that kept serving.
-        handoff = self._handoff_held_job_results
-        if handoff:
+        handoff_epoch = self._held_job_handoff_epoch
+        if handoff_epoch is not None:
             # The job manager marks a child settled before awaiting this hook.
             # Until both writes finish, a clean idle exit would lose the handoff.
             self._holding_job_results += 1
         try:
-            await self._journal_held_job_results(results, messages, handoff=handoff)
+            await self._journal_held_job_results(results, messages, handoff_epoch=handoff_epoch)
         finally:
-            if handoff:
+            if handoff_epoch is not None:
                 self._holding_job_results -= 1
 
     async def _journal_held_job_results(
@@ -29245,7 +29263,7 @@ class Session:
         results: list[tuple[str, str, Any]],
         messages: list[CustomMessage],
         *,
-        handoff: bool,
+        handoff_epoch: int | None,
     ) -> None:
         failed: list[tuple[str, str]] = []
         reason = ""
@@ -29273,8 +29291,8 @@ class Session:
                     reason = reason or (str(exc) or exc.__class__.__name__)
                     continue
             self._append_or_park_journal(message)
-            if handoff and not getattr(job, "consumed", False):
-                await self._spool_held_job_result(message)
+            if not getattr(job, "consumed", False):
+                await self._spool_held_job_result(message, handoff_epoch)
         if failed:
             await self._journal_held_delivery_failure(failed, reason)
 
@@ -29295,7 +29313,7 @@ class Session:
         raising: a hold that raises inside a spawned task would strand the
         arrival without the durability this arm exists to give it.
         """
-        handoff = self._handoff_held_job_results
+        handoff_epoch = self._held_job_handoff_epoch
         for message in initial:
             try:
                 if not self._transcript.has_entry(getattr(message, "id", "")):
@@ -29315,17 +29333,22 @@ class Session:
             # row never disagree about what the user said.
             if isinstance(message, CustomMessage):
                 self._append_or_park_journal(message)
-                if handoff and message.custom_type == JOB_RESULT_MESSAGE_TYPE:
+                if handoff_epoch is not None and message.custom_type == JOB_RESULT_MESSAGE_TYPE:
                     job = self.jobs.get(str(message.details.get("job_id") or ""))
                     if not getattr(job, "consumed", False):
-                        await self._spool_held_job_result(message)
+                        await self._spool_held_job_result(message, handoff_epoch)
 
     def arm_held_job_result_handoff(self) -> None:
         """This retirement is a serving build replacement, not an intentional stop."""
-        self._handoff_held_job_results = True
+        if self._held_job_handoff_epoch is None:
+            self._held_job_handoff_epoch = self._abort_epoch
 
-    async def _spool_held_job_result(self, message: CustomMessage) -> None:
-        if self._one_shot_exit or self._abort_requested:
+    async def _spool_held_job_result(
+        self, message: CustomMessage, handoff_epoch: int | None
+    ) -> None:
+        # A stop before registration prevents publication; a stop after
+        # registration snapshots the exact ID even if the append has not landed.
+        if handoff_epoch != self._abort_epoch or self._one_shot_exit or self._deliberate_stop_noted:
             return
         from local_operator.session.runtime.inbox import (
             SOURCE_HELD_JOB_RESULT,
@@ -29359,41 +29382,82 @@ class Session:
             return
         logger.warning("could not hand off held job result %s", message.id)
 
-    def track_held_job_results(self, ids: Iterable[str]) -> None:
-        self._tracked_held_job_results.update(
-            row_id
-            for row_id in ids
-            if row_id and not self._transcript.has_entry(f"{HELD_JOB_RESULT_SEEN}:{row_id}")
+    def held_job_result_settled(self, row_id: str) -> bool:
+        return any(
+            self._transcript.has_entry(f"{receipt}:{row_id}")
+            for receipt in (HELD_JOB_RESULT_SEEN, HELD_JOB_RESULT_RETIRED)
         )
 
-    async def _settle_held_job_results(self, ids: set[str]) -> None:
-        # The per-card receipt outlives the inbox lease: if a real turn wins
-        # but the inbox commit does not, a later reader must not pay twice.
-        for row_id in ids:
-            key = f"{HELD_JOB_RESULT_SEEN}:{row_id}"
-            if not self._transcript.has_entry(key):
-                try:
-                    await self._transcript.append_custom(
-                        HELD_JOB_RESULT_SEEN,
-                        {"message_id": row_id},
-                        preserve_mtime=True,
-                        entry_id=key,
-                    )
-                except Exception:  # noqa: BLE001 — a receipt may not fail the provider stream
-                    logger.warning("could not settle held job result %s", row_id, exc_info=True)
-                    continue
-            self._tracked_held_job_results.discard(row_id)
+    def track_held_job_results(self, ids: Iterable[str]) -> None:
+        self._tracked_held_job_results.update(
+            row_id for row_id in ids if row_id and not self.held_job_result_settled(row_id)
+        )
 
-    async def resume_held_job_results(self, ids: list[str]) -> None:
-        """Let one available serving owner run the batch, using only real cards."""
+    async def _settle_held_job_results(self, ids: set[str], *, retired: bool = False) -> None:
+        # Receipts outlive the inbox lease. Serialize the check and append so
+        # a stop/wait and a concurrent provider receipt can't settle twice.
+        receipt = HELD_JOB_RESULT_RETIRED if retired else HELD_JOB_RESULT_SEEN
+        async with self._held_job_receipt_lock:
+            for row_id in ids:
+                if not retired and row_id in self._pending_held_job_stops:
+                    continue
+                if not self.held_job_result_settled(row_id):
+                    try:
+                        await self._transcript.append_custom(
+                            receipt,
+                            {"message_id": row_id},
+                            preserve_mtime=True,
+                            entry_id=f"{receipt}:{row_id}",
+                        )
+                    except Exception:  # noqa: BLE001 — don't fail the provider stream
+                        logger.warning("could not settle held job result %s", row_id, exc_info=True)
+                        continue
+                self._tracked_held_job_results.discard(row_id)
+                self._pending_held_job_stops.discard(row_id)
+
+    async def flush_held_job_stops(self) -> None:
+        if self._pending_held_job_stops:
+            await self._settle_held_job_results(set(self._pending_held_job_stops), retired=True)
+
+    async def _defer_failed_held_job_request(self, ids: set[str]) -> None:
+        # A person's queued prompt can take first refusal just like the
+        # prompt-free follow-up. Back off here, before its failed request can
+        # fall straight through to an automatic attempt in the inbox drain.
+        from local_operator.wakes.spooled import await_spool_write, note_attempt
+
+        directory = self._transcript.directory
+        if (
+            directory is not None
+            and (ids & self._tracked_held_job_results) - self._pending_held_job_stops
+        ):
+            try:
+                await await_spool_write(
+                    note_attempt,
+                    self._config_dir,
+                    directory.name,
+                    error="held job-result request failed",
+                )
+            except Exception:  # noqa: BLE001 — don't replace the provider's own outcome
+                logger.warning("could not back off held job-result request", exc_info=True)
+
+    async def _retire_waited_job_result(self, job_id: str) -> None:
+        # `wait` owns the disposition only for explicitly tracked handoff
+        # references to this job, never for historical held cards or its peers.
+        cards = await self._resolve_held_job_cards(self._tracked_held_job_results)
+        ids = {card.id for card in cards if card.details.get("job_id") == job_id}
+        if ids:
+            await self._settle_held_job_results(ids, retired=True)
+            if not all(self.held_job_result_settled(row_id) for row_id in ids):
+                from local_operator.wakes.spooled import SpoolWriteError
+
+                raise SpoolWriteError("wait could not retire a held job-result reference")
+
+    async def _resolve_held_job_cards(self, ids: Iterable[str]) -> list[CustomMessage]:
         from local_operator.session.transcript import read_entry_by_id, replay_entries
         from local_operator.wakes.spooled import SpoolWriteError
 
-        if self._leaving_deliveries or self._disposed:
-            raise SpoolWriteError("this runtime cannot accept a held job-result handoff")
-        if self._one_shot_exit or self._abort_requested:
-            self._tracked_held_job_results.difference_update(ids)
-            return
+        if not self._tracked_held_job_results:
+            return []
         directory = self._transcript.directory
         if directory is None:
             raise SpoolWriteError("held job-result handoff needs its transcript")
@@ -29405,6 +29469,8 @@ class Session:
             for row_id in dict.fromkeys(ids)
             if row_id in self._tracked_held_job_results and self._transcript.has_entry(row_id)
         ]
+        if not unread_ids:
+            return []
 
         def resolve_cards() -> list[CustomMessage]:
             cards: list[CustomMessage] = []
@@ -29420,20 +29486,42 @@ class Session:
                         cards.append(message)
             return cards
 
-        cards = await asyncio.to_thread(resolve_cards)
+        return await asyncio.to_thread(resolve_cards)
+
+    async def resume_held_job_results(self, ids: list[str]) -> set[str]:
+        """Try one owned follow-up; return references conclusively invalid for replay."""
+        from local_operator.wakes.spooled import SpoolWriteError
+
+        if self._leaving_deliveries or self._disposed:
+            return set()
+        if self._one_shot_exit:
+            return set(ids)
+        arrived_at_epoch = self._abort_epoch
+        await self.flush_held_job_stops()
+        if self._pending_held_job_stops.intersection(ids):
+            raise SpoolWriteError("held job-result stop is not yet durable")
+        cards = await self._resolve_held_job_cards(ids)
+        invalid = set(ids) - {card.id for card in cards}
+        self._tracked_held_job_results.difference_update(invalid)
         moved: list[tuple[int, AgentMessage]] = []
+        attempted = False
 
         def actionable(card: CustomMessage) -> bool:
-            # The retained owner still has its live wait/consume state. An
-            # already-taken result must not wake it after an abandoned move.
-            job = self.jobs.get(str(card.details.get("job_id") or ""))
-            if job is not None and job.consumed:
-                self._tracked_held_job_results.discard(card.id)
-            return card.id in self._tracked_held_job_results
+            return (
+                card.id in self._tracked_held_job_results
+                and card.id not in self._pending_held_job_stops
+            )
 
         def take_unread() -> list[AgentMessage]:
+            nonlocal attempted
             self._flush_context_journal()
             unread = [card for card in cards if actionable(card)]
+            # A failed provider can leave the continuation flag sticky with no
+            # stop epoch. The guard checked the real stop decision under the
+            # turn lock; this is a retry, not residue from a stopped turn.
+            attempted = bool(unread)
+            if attempted:
+                self._abort_requested = False
             ids_to_move = {card.id for card in unread}
             history = self._context.messages
             moved.extend((i, msg) for i, msg in enumerate(history) if msg.id in ids_to_move)
@@ -29444,7 +29532,8 @@ class Session:
             await self._prompt_messages(
                 [],
                 initial_after_guard=take_unread,
-                guard=lambda: not (self._abort_requested or self._person_is_waiting())
+                guard=lambda: self._abort_epoch == arrived_at_epoch
+                and not self._person_is_waiting()
                 and any(actionable(card) for card in cards),
                 guard_note="held job-result handoff already covered or stopped",
             )
@@ -29456,14 +29545,9 @@ class Session:
             for index, message in moved:
                 if message.id not in live:
                     history.insert(index, message)
-        if self._abort_requested or self._one_shot_exit:
-            self._tracked_held_job_results.difference_update(ids)
-            return
-        if any(actionable(card) for card in cards):
-            # A queued person, interrupted dispatch or lost owner has not
-            # taken the hint. Leave it with the existing inbox retry path.
+        if attempted and any(actionable(card) for card in cards):
             raise SpoolWriteError("held job-result handoff is still owed")
-        self._tracked_held_job_results.difference_update(ids)
+        return invalid
 
     async def _journal_held_delivery_failure(
         self, jobs: list[tuple[str, str]], reason: str
@@ -29611,7 +29695,7 @@ class Session:
         inbox drain, just as they would be for a replacement runtime.
         """
         self._leaving_deliveries = False
-        self._handoff_held_job_results = False
+        self._held_job_handoff_epoch = None
 
     @staticmethod
     def _job_result_message(
@@ -42074,6 +42158,9 @@ class Session:
             # rung uses: bounded by the store's own retry, idempotent by token,
             # under the publish lock, and it never raises into teardown.
             await self._flush_pending_attention_republish()
+            # Keyboard stop and /stop can reach here without an async abort
+            # acknowledgement. Join their receipts before releasing the writer.
+            await self.flush_held_job_stops()
             # Coalesced notes may not have reached any model boundary before
             # shutdown. Persist them WITHOUT a provider call; the normal aside
             # drain and transcript identity guard keep this write idempotent.

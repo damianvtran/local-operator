@@ -899,6 +899,7 @@ def settle_owed_turn(session_dir: Path, *, cwd: str = "") -> None:
         SpoolWriteError,
         _note_locked,
         _raise_reader,
+        _raw_read,
         _session_lock,
         clear_if_no_owed_turn,
         read_spooled_turn,
@@ -912,7 +913,9 @@ def settle_owed_turn(session_dir: Path, *, cwd: str = "") -> None:
     # both drain owners. Clear separately reacquires NB and rechecks authority.
     with _session_lock(root, session_id):
         if spool_owes_turn(session_dir):
-            if not _note_locked(root, session_id, cwd=cwd):
+            # Rereading a retained row is not fresh work. Rewriting an existing
+            # record here would shorten its backoff on every no-op drain.
+            if _raw_read(root, session_id) is None and not _note_locked(root, session_id, cwd=cwd):
                 raise SpoolWriteError("could not rearm owed turn")
             raised = True
     if raised:

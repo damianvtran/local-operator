@@ -6562,6 +6562,11 @@ class ServingSessionHandle(SessionHandle):
         self._session.abort("stopped from mobile")
         before = self._running_children()
         self._cancel_children("stopped from mobile")
+        flush_held_job_stops: Callable[[], Awaitable[None]] | None = getattr(
+            self._session, "flush_held_job_stops", None
+        )
+        if flush_held_job_stops is not None:
+            await flush_held_job_stops()
         remaining = await self._settled_children(before)
         return self._abort_receipt(
             stopped=max(before - remaining, 0),

@@ -5422,19 +5422,55 @@ async def _drain_inbox_into_claimed(
                 )
             else:
                 logger.warning("spooled message could not be delivered", exc_info=True)
-    # Coalesce all hints into one possible turn, AFTER real admissions had
-    # first refusal. A live turn keeps its lock; the existing watcher gets
-    # another pass when it ends and can settle cards that request already read.
-    if job_hints and allow_job_followup and not hold_owner_prompts and not _turn_in_flight(handle):
+    if job_hints:
+        from local_operator.paths import config_dir
+        from local_operator.wakes.spooled import (
+            SpoolWriteError,
+            await_spool_write,
+            note_attempt,
+            spooled_turn_due,
+        )
+
+        root = config_dir()
+        invalid: set[str] = set()
+        pending = [
+            line.message_id
+            for line in job_hints
+            if not session.held_job_result_settled(line.message_id)
+        ]
+        # Real admissions get first refusal. The same persisted deadline gates
+        # this fallback whether invoked by the watcher or the pre-retire pass.
         try:
-            await admit_batch_row(
-                batch,
-                tuple(index for line in job_hints for index in ordinals[id(line)]),
-                session.resume_held_job_results([line.message_id for line in job_hints]),
-            )
-            delivered += len(job_hints)
-        except Exception:  # noqa: BLE001 — the lease keeps an unaccepted hint
+            if (
+                pending
+                and allow_job_followup
+                and not hold_owner_prompts
+                and not _turn_in_flight(handle)
+                and await asyncio.to_thread(spooled_turn_due, root, directory.name)
+            ):
+                invalid = cast(
+                    set[str],
+                    await admit_batch_row(batch, (), session.resume_held_job_results(pending)),
+                )
+        except SpoolWriteError:
+            # The provider boundary records its own failures, including ones
+            # from a real prompt. Count a reconciliation fault only if no
+            # earlier attempt already deferred the obligation.
+            if await asyncio.to_thread(spooled_turn_due, root, directory.name):
+                await await_spool_write(
+                    note_attempt,
+                    root,
+                    directory.name,
+                    error="held job-result handoff is still owed",
+                )
             logger.warning("held job-result handoff could not be reconciled", exc_info=True)
+        finally:
+            # Keep only the exact unseen references, including when a cancelled
+            # lease still joined an admission that received a partial receipt.
+            for line in job_hints:
+                if line.message_id in invalid or session.held_job_result_settled(line.message_id):
+                    batch.handled.update(ordinals[id(line)])
+                    delivered += 1
     if delivered:
         logger.info("delivered %d spooled message(s) at open", delivered)
     # THE DRAIN THAT EMPTIES THE SPOOL RETIRES THE OBLIGATION (``wakes.spooled``):

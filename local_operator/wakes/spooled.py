@@ -510,6 +510,12 @@ def next_attempt_at_ms(record: Mapping[str, Any]) -> int:
     return 0
 
 
+def spooled_turn_due(config_dir: Path, session_id: str) -> bool:
+    """An owner spending the turn honors the same durable walk as a raise."""
+    record = read_spooled_turn(config_dir, session_id)
+    return record is None or next_attempt_at_ms(record) <= _now_ms()
+
+
 def spool_has_owner_row(session_dir: Path) -> bool:
     """Whether this session's spool holds the OWNER's own words, which always run.
 

@@ -963,11 +963,13 @@ class AsyncJobManager:
         on_roster_change: Callable[[], None] | None = None,
         on_job_change: Callable[[], None] | None = None,
         on_file_completed: Callable[[Any, Any], Awaitable[None]] | None = None,
+        on_wait_consumed: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._max_running = max_running
         self._retention_ms = retention_ms
         self._on_job_complete = on_job_complete
         self._on_file_completed = on_file_completed
+        self._on_wait_consumed = on_wait_consumed
         # Fired (best-effort, synchronously) whenever the SET of ``task`` rows
         # or one of their statuses changes, so the session can re-snapshot the
         # roster to disk without the manager knowing what a transcript is. Kept
@@ -1592,6 +1594,15 @@ class AsyncJobManager:
         job = self.get(job_id)
         if job is not None:
             job.consumed = True
+
+    async def consume_for_wait(self, job_id: str) -> None:
+        """Join any session-owned handoff disposition before wait returns the result."""
+        # Close the in-process delivery gate before the hook can yield. A
+        # completion that already passed it has registered its card ID, so
+        # the session can settle that reference even during its spool write.
+        self.mark_consumed(job_id)
+        if self._on_wait_consumed is not None:
+            await self._on_wait_consumed(job_id)
 
     def register_delivery_sink(self, registrant_id: str, sink: DeliverySink) -> Callable[[], None]:
         """Route completions registered by ``registrant_id`` to ``sink``.
