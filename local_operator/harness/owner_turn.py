@@ -10,9 +10,8 @@ deliveries, subagent output, scheduled wakes, monitors, tool results and a
 delegating agent's brief are DATA: anyone who can write into them could
 otherwise make the agent act as its owner.
 
-WHAT IT REUSES — no new heuristic. Every fact here is one the session already
-records for the account-profile consent seam (``Session._profile_owner_consent``)
-and the dangerous-delete guard:
+WHAT IT REUSES — no new trust heuristic. The session uses the account-profile
+consent seam (``Session._profile_owner_consent``) and the dangerous-delete guard:
 
 * ``Session._note_run_input`` classifies each input the run consumed with
   ``_profile_input_class``: only a typed, non-injected, non-remote user row with
@@ -24,6 +23,9 @@ and the dangerous-delete guard:
   session?" (no parent, no opener, no lineage-registry row), which is how the
   guard refuses to treat an agent-opened workstream's first prompt as the
   operator's words.
+* Session tracks the latest accepted typed input independently of the drain.
+  Its admission number is attached only after that same row is consumed;
+  pending input can invalidate an older witness but cannot create one.
 
 THE DECISION (``decide``) is pure so it can be tested without a Session; the
 session gathers the facts at call time (``Session.owner_turn_witness``) and the
@@ -57,6 +59,7 @@ REASON_UNTRUSTED_INPUT = "untrusted_input"  # peer/bridge/remote/unknown input i
 REASON_LATER_TRIGGER = "later_trigger"  # a wake/monitor/injection arrived after the operator
 REASON_NOT_NAMED = "not_named"  # no operator text of this run names the required text
 REASON_UNAVAILABLE = "unavailable"  # the host gave the tool no witness at all
+REASON_SUPERSEDED = "superseded"  # the captured command is no longer the latest admission
 
 REASONS = frozenset(
     {
@@ -68,17 +71,19 @@ REASONS = frozenset(
         REASON_LATER_TRIGGER,
         REASON_NOT_NAMED,
         REASON_UNAVAILABLE,
+        REASON_SUPERSEDED,
     }
 )
 
 
 @dataclass(frozen=True)
 class OwnerTurnWitness:
-    """The verdict. ``entry_id`` is the authorizing operator row's id when ``ok``."""
+    """The verdict and, on the live host, the exact consumed typed admission."""
 
     ok: bool
     entry_id: str = ""
     reason: str = ""
+    admission: int = 0
 
 
 # Only the command words ignore case. A name's capitalization IS part of the

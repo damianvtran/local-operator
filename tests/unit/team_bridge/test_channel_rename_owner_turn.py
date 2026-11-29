@@ -14,35 +14,41 @@ These tests drive a REAL ``Session`` (its ``_note_run_input`` classification and
 
 from __future__ import annotations
 
+import asyncio
 import json
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from local_operator import settings_io
 from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+from local_operator.config import ConfigManager
 from local_operator.harness import owner_turn
 from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE
 from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
 )
-from local_operator.harness.types import CustomMessage, Message, ModelSpec, ToolContext
+from local_operator.harness.types import CustomMessage, Message, ModelSpec, ToolContext, ToolResult
 from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
-from local_operator.session.session import REMOTE_PROMPT_KEY, Session
+from local_operator.session.session import REMOTE_PROMPT_KEY, Session, stamp_tui_composer_steer
 from local_operator.session.transcript import Transcript
 from local_operator.team_bridge import client as tb_client
 from local_operator.team_bridge import host as host_mod
-from local_operator.team_bridge.client import TeamBridgeClient
+from local_operator.team_bridge.authority import authority_fence
+from local_operator.team_bridge.client import OAuthAccess, TeamBridgeClient
 from local_operator.team_bridge.rename_audit import rename_audit_path
-from local_operator.team_bridge.store import OwnerSnapshot
+from local_operator.team_bridge.store import OwnerReceipt, OwnerSnapshot, Store
 from local_operator.team_bridge.tool import (
     OWNER_CONFIRMATION_REQUIRED,
     BridgeRuntime,
     build_bridge_tool,
     execute_bridge,
 )
+from local_operator.tools.registry import create_tools
 from tests.unit.team_bridge.test_client import FakeStore, _err, _ok
 
 TENANT = "ten_1"
@@ -86,12 +92,15 @@ def _start_run(session: Session, *inputs: Any) -> None:
     session._run_owner_texts = []
     session._run_owner_text_bindings = []
     session._run_owner_entry_ids = []
+    session._run_owner_turn_admission = None
     session._run_owner_consent = False
     session._run_untrusted_input = False
     session._run_typed_user = False
     session._run_last_trigger = None
     session._run_triggers = set()
     for message in inputs:
+        if isinstance(message, Message):
+            session._admit_owner_turn_input(message)
         session._note_run_input(message)
 
 
@@ -123,7 +132,7 @@ def _runtime(tmp_path: Path, hub: Hub, *, session_id: str = "s_operator") -> Bri
             account_id="acc_1",
             tenant_id=TENANT,
             endpoint_id="bep_1",
-            canonical_base_url="https://hub.example",
+            canonical_base_url=client.base_url,
             enrollment_generation=1,
         ),
         session_id=session_id,
@@ -140,6 +149,165 @@ def _audit_rows(tmp_path: Path) -> list[dict[str, Any]]:
 
 def _args(**extra: Any) -> dict[str, Any]:
     return {"op": "channel_rename", "channel_id": CONV, "name": NEW_NAME, **extra}
+
+
+@pytest.mark.parametrize(
+    ("delivery", "replacement", "retry", "consume_while_paused"),
+    [
+        pytest.param("queue", None, False, False, id="queued-cancellation-zero-posts"),
+        pytest.param("both", "Different Room", False, False, id="pending-replacement-no-grant"),
+        pytest.param("both", NEW_NAME, False, True, id="new-identical-witness-is-not-old-consent"),
+        pytest.param("queue", "Different Room", True, False, id="401-retry-blocked"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_newer_typed_admission_stops_rename_at_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+    replacement: str | None,
+    retry: bool,
+    consume_while_paused: bool,
+) -> None:
+    """Use the Session drain and registered tool against a disposable TCP hub."""
+    wire: list[tuple[str, dict[str, Any], HTTPStatus]] = []
+    config_dir = tmp_path / "config"
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("ascii").split("\r\n")
+            headers = dict(line.lower().split(":", 1) for line in head[1:] if line)
+            payload = json.loads(await reader.readexactly(int(headers["content-length"])))
+            status = HTTPStatus.UNAUTHORIZED if retry and not wire else HTTPStatus.OK
+            wire.append((head[0], payload, status))
+            answer = json.dumps(
+                {"msg": "ok", "result": {"id": CONV, "kind": "channel", "name": payload["name"]}}
+            ).encode()
+            writer.write(
+                f"HTTP/1.1 {status.value} {status.phrase}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(answer)}\r\nConnection: close\r\n\r\n".encode() + answer
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(respond, "127.0.0.1", 0) as server:
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        owner = OwnerSnapshot(1, "acc_1", TENANT, "bep_1", base, 1)
+        settings_io.write_setting(
+            ConfigManager(config_dir), settings_io.BY_KEY["team_bridge.enabled"], True
+        )
+        Store(config_dir).commit_enrollment(
+            owner, OwnerReceipt("bridge_consent_v1", "fixture"), cos_session_id="s_operator"
+        )
+        monkeypatch.setattr(host_mod, "owner_fence_refusal", authority_fence)
+        store = FakeStore(refresh={"access": "token-2"})
+        client = TeamBridgeClient(config_dir, base_url=base, store=store, credential_id=1)
+        session = _session(tmp_path)
+        session.bridge_runtime = BridgeRuntime(
+            client, config_dir, TENANT, owner, "s_operator", admission="admitted"
+        )
+        # Use the busy input door and actual consumption for both witnesses,
+        # without a provider or an unrelated turn waking up the test session.
+        session._is_streaming = True
+        session.steer(f"rename {CONV} to {NEW_NAME}", delivery="queue")
+        [prior] = await session._drain_steering()
+        context = session._build_tool_context()
+        [tool] = create_tools(context, enabled=["bridge"])
+        assert session.owner_turn_witness(f"rename {CONV} to {NEW_NAME}").entry_id == prior.id
+        pause = asyncio.Event()
+        release = asyncio.Event()
+        access = client.current_access
+        refresh = client._refreshed_access
+
+        async def pause_access() -> OAuthAccess:
+            pause.set()
+            await release.wait()
+            return await access()
+
+        async def pause_refresh(pinned: OAuthAccess) -> OAuthAccess:
+            pause.set()
+            await release.wait()
+            return await refresh(pinned)
+
+        if retry:
+            monkeypatch.setattr(client, "_refreshed_access", pause_refresh)
+        else:
+            monkeypatch.setattr(client, "current_access", pause_access)
+
+        route = f"POST /v1/messaging/conversations/{CONV}/rename HTTP/1.1"
+        initial_wire = (
+            [(route, {"name": NEW_NAME, "tenant_id": TENANT}, HTTPStatus.UNAUTHORIZED)]
+            if retry
+            else []
+        )
+
+        async def execute_prior() -> ToolResult:
+            return await tool.execute("prior", _args(), None, None, context)
+
+        latest_id = ""
+        async with asyncio.TaskGroup() as pending:
+            stale = pending.create_task(execute_prior())
+            await asyncio.wait_for(pause.wait(), timeout=5)
+            assert wire == initial_wire
+            assert [row["outcome"] for row in _audit_rows(tmp_path)] == ["authorized"]
+            text = f"rename {CONV} to {replacement}" if replacement else "Cancel that rename."
+            if delivery == "both":
+                message = Message.user(text)
+                stamp_tui_composer_steer(message)
+                session.steer_message(message, delivery=delivery)
+            else:
+                session.steer(text, delivery=delivery)
+            assert not session._has_urgent_steering()
+            if replacement is not None:
+                # An exact pending command still cannot grant a fresh call.
+                refused = await tool.execute(
+                    "pending", _args(name=replacement), None, None, context
+                )
+                assert refused.is_error and refused.details is not None
+                assert refused.details["code"] == OWNER_CONFIRMATION_REQUIRED
+                assert wire == initial_wire
+            if consume_while_paused:
+                [latest] = await session._drain_steering()
+                latest_id = latest.id
+            release.set()
+
+        blocked = stale.result()
+        assert blocked.is_error and blocked.details is not None
+        assert blocked.details["code"] == OWNER_CONFIRMATION_REQUIRED
+        assert blocked.details["error"].endswith(
+            "The initial POST returned HTTP 401; no retry was sent."
+            if retry
+            else "No rename POST was sent."
+        )
+        assert wire == initial_wire
+        rows = _audit_rows(tmp_path)
+        assert rows[0]["authorized_by_entry_id"] == prior.id
+        if replacement is not None:
+            assert rows[1]["outcome"] == OWNER_CONFIRMATION_REQUIRED
+            assert rows[1]["authorized_by_entry_id"] is None
+        assert rows[-1]["outcome"] == ("retry_blocked" if retry else "dispatch_blocked")
+        assert rows[-1]["authorized_by_entry_id"] == (prior.id if retry else None)
+        assert rows[-1].get("http_status") == (401 if retry else None)
+        assert rows[-1]["reason"] == owner_turn.REASON_SUPERSEDED
+        assert [call for call in store.refresh_calls if call[1]] == ([(1, True)] if retry else [])
+
+        if not consume_while_paused:
+            [latest] = await session._drain_steering()
+            latest_id = latest.id
+        if replacement is not None:
+            assert latest_id
+            renamed = await tool.execute("current", _args(name=replacement), None, None, context)
+            assert not renamed.is_error, renamed
+            assert wire == [
+                *initial_wire, (route, {"name": replacement, "tenant_id": TENANT}, HTTPStatus.OK)
+            ]
+            final_rows = _audit_rows(tmp_path)[-2:]
+            assert [(row["outcome"], row["authorized_by_entry_id"]) for row in final_rows] == [
+                ("authorized", latest_id),
+                ("renamed", latest_id),
+            ]
 
 
 # -- 1. the operator's own typed turn renames ----------------------------------
@@ -228,6 +396,7 @@ async def test_latest_typed_steering_supersedes_the_prior_rename(
     # Like consumed steering: append within the SAME run, without resetting its
     # owner rows. The previous command must no longer authorize an owner POST.
     latest = Message.user(latest_text)
+    session._admit_owner_turn_input(latest)
     session._note_run_input(latest)
     hub = Hub()
     runtime = _runtime(tmp_path, hub)

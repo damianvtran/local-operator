@@ -3303,12 +3303,12 @@ async def _channel_rename(
     (``ToolContext.owner_turn_witness``, ``harness/owner_turn.py``) says the
     operator's own typed message in THIS run of THIS session gave the exact
     command ``rename <bcv_id> to <new name>`` (optional leading ``please``).
-    Anything else is ``owner_confirmation_required`` with zero hub calls.
+    No matching witness marks the call ``owner_confirmation_required``.
 
-    ORDER. Strict fence (a drifted runtime does nothing) -> local id and name
-    shape -> credential scan of the name -> operator witness -> admission ->
-    the ``authorized`` audit row (fail closed) -> the POST -> the result row.
-    Every refusal on the way writes its own audit row (``rename_audit``).
+    ORDER. Strict fence -> local validation -> witness -> admission -> audit
+    intent (fail closed) -> recheck at each POST boundary -> result audit.
+    A blocked retry does not erase the first POST's 401 or imply dispatch of
+    the retry. See ``rename_audit`` for the two blocked outcomes.
     """
 
     from . import rename_audit
@@ -3331,24 +3331,29 @@ async def _channel_rename(
     # strict fence still run before the authorization check or any hub request.
     from local_operator.harness import owner_turn as owner_turn_mod
 
-    witness: Any = None
-    if callable(owner_turn):
-        try:
-            witness = owner_turn(f"rename {conversation_id} to {name}")
-        except Exception:  # noqa: BLE001 — a failing witness is no witness
-            logger.warning("bridge channel_rename: owner-turn witness raised", exc_info=True)
-            witness = None
-    entry_id = (
-        witness.entry_id
-        if isinstance(witness, owner_turn_mod.OwnerTurnWitness) and witness.ok
-        else ""
-    )
+    required_text = f"rename {conversation_id} to {name}"
+
+    def _read_witness() -> owner_turn_mod.OwnerTurnWitness:
+        if callable(owner_turn):
+            try:
+                current = owner_turn(required_text)
+                if isinstance(current, owner_turn_mod.OwnerTurnWitness):
+                    if not current.ok or (current.entry_id and current.admission > 0):
+                        return current
+            except Exception:  # noqa: BLE001 — a failing witness is no witness
+                logger.warning("bridge channel_rename: owner-turn witness raised", exc_info=True)
+        return owner_turn_mod.OwnerTurnWitness(False, reason=owner_turn_mod.REASON_UNAVAILABLE)
+
+    witness = _read_witness()
+    entry_id = witness.entry_id if witness.ok else ""
+    config_dir = runtime.config_dir
+    session_id = runtime.session_id
 
     def _audit(outcome: str, *, reason: str = "", **extra: Any) -> None:
         extra.setdefault("authorized_by_entry_id", entry_id)
         rename_audit.record(
-            config_dir=runtime.config_dir,
-            session_id=runtime.session_id,
+            config_dir=config_dir,
+            session_id=session_id,
             conversation_id=audit_id,
             name=recorded_name,
             outcome=outcome,
@@ -3406,16 +3411,8 @@ async def _channel_rename(
             pass  # the refusal below already sends nothing
         return secret
 
-    if (
-        not isinstance(witness, owner_turn_mod.OwnerTurnWitness)
-        or not witness.ok
-        or not witness.entry_id
-    ):
-        reason = (
-            witness.reason
-            if isinstance(witness, owner_turn_mod.OwnerTurnWitness)
-            else owner_turn_mod.REASON_UNAVAILABLE
-        )
+    if not witness.ok:
+        reason = witness.reason
         return _refuse(
             "channel_rename acts as your owner and runs only when your operator typed "
             "this exact command in this session's current turn: "
@@ -3426,25 +3423,86 @@ async def _channel_rename(
             OWNER_CONFIRMATION_REQUIRED,
             reason=reason,
         )
-    entry_id = witness.entry_id
 
     refusal = admission_refusal(runtime, is_read=False)
     if refusal is not None:
         admit_soon(runtime)
         return _refuse(refusal["error"], refusal["code"], reason="admission")
 
+    client, owner, tenant_id = runtime.client, runtime.owner, runtime.tenant_id
+    expected_account_id = str(getattr(owner, "account_id", "") or "") or None
+    attempt_started = False
+
+    class DispatchRefused(Exception):
+        def __init__(self, message: str, code: str, reason: str) -> None:
+            super().__init__(message)
+            self.code = code
+            self.reason = reason
+
+    def pre_http_guard() -> None:
+        nonlocal attempt_started
+        # The client already pinned its bearer against the captured account.
+        # The strict local designation/tenant fence must still hold for the
+        # *same* route, not a newly bound runtime after the await.
+        if (
+            runtime.client is not client
+            or runtime.owner is not owner
+            or client.base_url != owner.canonical_base_url
+            or runtime.tenant_id != tenant_id
+            or runtime.session_id != session_id
+            or runtime.config_dir != config_dir
+        ):
+            raise DispatchRefused(
+                "the bound rename route changed", "owner_changed", "owner_changed"
+            )
+        refusal = owner_fence_refusal(runtime) or admission_refusal(runtime, is_read=False)
+        if refusal is not None:
+            raise DispatchRefused(refusal["error"], refusal["code"], refusal["code"])
+        # Compare the entire captured witness: even a newly consumed instruction
+        # for the same target/name cannot replace consent for this tool call.
+        current = _read_witness()
+        if current != witness:
+            reason = current.reason if not current.ok else owner_turn_mod.REASON_SUPERSEDED
+            raise DispatchRefused(
+                f"the captured operator command no longer authorizes the rename (reason: {reason})",
+                OWNER_CONFIRMATION_REQUIRED,
+                reason,
+            )
+        attempt_started = True
+
     try:
+        # This records intent, not proof of dispatch or mutation. Authority
+        # may still be revoked while the client is resolving its access.
         _audit("authorized", authorized_by_entry_id=entry_id)
     except rename_audit.RenameAuditUnavailable as failure:
         return _error(str(failure), code="audit_unavailable")
 
     try:
-        result = await runtime.client.conversation_rename(
+        result = await client.conversation_rename(
             conversation_id,
             name,
-            tenant_id=runtime.tenant_id,
-            expected_account_id=str(getattr(runtime.owner, "account_id", "") or "") or None,
+            tenant_id=tenant_id,
+            expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
         )
+    except DispatchRefused as failure:
+        # The client only re-enters this guard after a 401. Never claim zero
+        # HTTP attempts or erase the original attempt's citation on that path.
+        detail = (
+            "The initial POST returned HTTP 401; no retry was sent."
+            if attempt_started
+            else "No rename POST was sent."
+        )
+        try:
+            _audit(
+                "retry_blocked" if attempt_started else "dispatch_blocked",
+                reason=failure.reason,
+                authorized_by_entry_id=entry_id if attempt_started else "",
+                http_status=401 if attempt_started else None,
+            )
+        except rename_audit.RenameAuditUnavailable:
+            detail += " The local audit result could not be written."
+        return _error(f"{failure}. {detail}", code=failure.code)
     except Exception as failure:
         # The hub's refusal surfaces UNCHANGED: its own code (409
         # conversation_name_taken, 403 conversation_not_permitted, 400

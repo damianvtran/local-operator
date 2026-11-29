@@ -4191,6 +4191,7 @@ class TeamBridgeClient:
         tenant_id: str | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
+        pre_http_guard: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Rename a channel or group; answers the updated conversation.
 
@@ -4220,6 +4221,8 @@ class TeamBridgeClient:
         ignored and a multi-org caller is refused ``tenant_id required``.
         Human acts only: no ``actor_endpoint_id`` (an agent act is a server
         ``400 invalid_request`` with ``details.rule=not_allowed`` in v1).
+        ``pre_http_guard`` is host-only and runs before each POST, including
+        after a same-account refresh. Desktop callers use their own consent seam.
         """
 
         body: dict[str, Any] = {"name": name.strip(" \t")}
@@ -4231,6 +4234,7 @@ class TeamBridgeClient:
             body=body,
             access=access,
             expected_account_id=expected_account_id,
+            pre_http_guard=pre_http_guard,
         )
 
     async def conversation_update(

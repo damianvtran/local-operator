@@ -65,7 +65,7 @@ def _owner() -> OwnerSnapshot:
         account_id="acc_1",
         tenant_id=TENANT,
         endpoint_id="bep_1",
-        canonical_base_url="https://hub.example",
+        canonical_base_url="https://hub.example/v1",
         enrollment_generation=1,
     )
 

@@ -19,8 +19,11 @@ never the operator's words, never a token or credential. The file is private
 log beside it.
 
 FAIL CLOSED. ``record`` raises :class:`RenameAuditUnavailable` when the row
-cannot be written; the caller writes the ``authorized`` row BEFORE sending, so
-an unrecordable rename is never sent.
+cannot be written; the caller writes the ``authorized`` intent BEFORE sending,
+so an unrecordable rename is never sent. That row proves only that intent was
+recorded, not that a POST left. ``dispatch_blocked`` records no rename POST and
+cites no authority; ``retry_blocked`` cites the original attempt and its 401,
+with no second POST. Neither outcome is a successful rename.
 """
 
 from __future__ import annotations

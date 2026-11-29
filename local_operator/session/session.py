@@ -4608,6 +4608,12 @@ class Session:
         #: that acts AS the owner can cite, in its audit line, the exact operator
         #: turn that authorized it. Reset at the pipeline head with the texts.
         self._run_owner_entry_ids: list[str] = []
+        # Rename freshness is separate from delivery urgency and profile trust:
+        # accepting a newer typed input revokes the older command immediately,
+        # but only consumption of the exact admitted row can grant authority.
+        self._owner_turn_admission = 0
+        self._owner_turn_admitted_input: weakref.ReferenceType[Message] | None = None
+        self._run_owner_turn_admission: int | None = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal
@@ -11959,6 +11965,7 @@ class Session:
                     **(user.provider_payload or {}),
                     RENDERED_INJECTION_KEY: True,
                 }
+            self._admit_owner_turn_input(user)
             initial: list[AgentMessage] = [catchup, user] if catchup is not None else [user]
             # PARKED WAKES FOLD HERE, beside the catch-up fold above: a wake that
             # fired during the operator's conversation was held rather than
@@ -12172,6 +12179,7 @@ class Session:
                 RENDERED_INJECTION_KEY: True,
             }
         self._steering_queue.put_nowait(message)
+        self._admit_owner_turn_input(message)
         if producer_command_id is not None:
             self._steering_producers[id(message)] = producer_command_id
         self._record_steer_delivery(message, delivery)
@@ -12218,6 +12226,10 @@ class Session:
         the composer's other spelling.
         """
         self._steering_queue.put_nowait(message)
+        # This Message-shaped seam also carries parent-agent steers. Only the
+        # in-process TUI composer stamps its own input with this capability.
+        if message._inline_ui_viewer_capable:
+            self._admit_owner_turn_input(message)
         self._record_steer_delivery(message, delivery)
         self.refresh_frontend_state()
         self._ensure_steering_wake()
@@ -18491,15 +18503,24 @@ class Session:
                 return False
         return True
 
+    def _admit_owner_turn_input(self, message: Message) -> None:
+        """Track typed prompt/steer acceptance without licensing a pending row."""
+        if _profile_input_class(message) == "owner":
+            # Prompt and steer admission run synchronously on the session loop.
+            # Use row identity, not a producer-chosen id. A weak reference
+            # neither retains discarded input nor rolls back its watermark.
+            self._owner_turn_admission += 1
+            self._owner_turn_admitted_input = weakref.ref(message)
+
     def owner_turn_witness(self, required_text: str) -> Any:
         """Host-only: did the operator's OWN typed turn in THIS run name ``required_text``?
 
         For tool ops that act AS the human owner (the bridge ``channel_rename``).
         Returns a ``harness.owner_turn.OwnerTurnWitness``; the decision and its
-        rationale live in that module. Every fact is one this session already
-        records for the account-profile seam (``_note_run_input``), plus the
-        dangerous-delete guard's ``session_lineage`` answer to "did a person
-        open this session?" -- so a peer message, a Team Bridge delivery, a
+        rationale live in that module. Besides the live admission watermark,
+        it reads the account-profile input class and the dangerous-delete guard's
+        ``session_lineage`` answer to "did a person open this session?" -- so a
+        peer message, a Team Bridge delivery, a
         remote prompt, a wake, a monitor, a subagent, a tool result or an
         agent-opened workstream's brief can never stand in for the operator.
         Fails closed: an unreadable lineage is "not operator-opened".
@@ -18513,7 +18534,7 @@ class Session:
         except Exception:  # noqa: BLE001 -- unknown lineage is not operator-opened
             logger.debug("owner_turn_witness: lineage unreadable", exc_info=True)
             operator_opened = False
-        return owner_turn.decide(
+        verdict = owner_turn.decide(
             owner_host=self._owner_prompt_consent,
             is_subagent=bool(self._parent_session_id),
             operator_opened=operator_opened,
@@ -18522,6 +18543,12 @@ class Session:
             last_trigger_typed=self._run_last_trigger == TRIGGER_TYPED,
             required_text=required_text,
         )
+        if not verdict.ok:
+            return verdict
+        admission = self._run_owner_turn_admission
+        if admission is None or admission != self._owner_turn_admission:
+            return owner_turn.OwnerTurnWitness(False, reason=owner_turn.REASON_SUPERSEDED)
+        return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=admission)
 
     def _profile_owner_consent(self) -> bool:
         """Only a top-level owner's clean run may authorize account writes."""
@@ -20761,6 +20788,14 @@ class Session:
                     self._run_owner_texts.append(str(getattr(message, "text", "") or ""))
                     self._run_owner_text_bindings.append(self._last_displayed_profile_proposal)
                     self._run_owner_entry_ids.append(str(getattr(message, "id", "") or ""))
+                    pending = self._owner_turn_admitted_input
+                    if pending is not None and message is pending():
+                        self._run_owner_turn_admission = self._owner_turn_admission
+                        self._owner_turn_admitted_input = None
+                    else:
+                        # Draining an older row cannot advance the watermark to
+                        # a newer instruction still queued, dropped or recalled.
+                        self._run_owner_turn_admission = None
 
     def _turn_is_user_directed(self) -> bool:
         """Whether a person's own message drives this run (body-exclusion gate).
@@ -23723,6 +23758,7 @@ class Session:
         self._run_owner_texts = []
         self._run_owner_text_bindings = []
         self._run_owner_entry_ids = []
+        self._run_owner_turn_admission = None
         self._run_owner_consent = False
         self._run_untrusted_input = False
         #: This run DISPLAYED an untrusted-origin proposal (``profile_proposal

@@ -196,7 +196,7 @@ OP_ARGS: dict[str, dict[str, Any]] = {
 def _rename_witness(required_text: str) -> owner_turn.OwnerTurnWitness:
     """Bind the driver to the latest operator row, never bless arbitrary args."""
 
-    return owner_turn.decide(
+    verdict = owner_turn.decide(
         owner_host=True,
         is_subagent=False,
         operator_opened=True,
@@ -208,6 +208,9 @@ def _rename_witness(required_text: str) -> owner_turn.OwnerTurnWitness:
         last_trigger_typed=True,
         required_text=required_text,
     )
+    if verdict.ok:
+        return owner_turn.OwnerTurnWitness(True, entry_id=verdict.entry_id, admission=2)
+    return verdict
 
 
 class TrippedClient(TeamBridgeClient):
@@ -312,7 +315,7 @@ async def test_no_bridge_tool_op_reaches_the_owner_audit(tmp_path: Path) -> None
             account_id="acc_1",
             tenant_id=TENANT,
             endpoint_id="bep_1",
-            canonical_base_url="https://hub.example",
+            canonical_base_url=client.base_url,
             enrollment_generation=1,
         ),
         session_id="sess_1",
