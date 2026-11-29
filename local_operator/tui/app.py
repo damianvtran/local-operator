@@ -42124,6 +42124,8 @@ class OperatorApp(App[None]):
         Only installed profile rows are editable. A packaged starter is a
         discoverable template, not permission to create a shadow registry row.
         """
+        from dataclasses import fields
+
         from local_operator.agent_profiles import is_role, is_specialist, load_seed
         from local_operator.harness.subagent import configured_effort_tiers
         from local_operator.hub_sync.definition import definition_revision
@@ -42159,13 +42161,11 @@ class OperatorApp(App[None]):
                 return
             assert data is not None
             revision = definition_revision("agent", str(row.id), data)
-            initial = AgentDraft(
-                **{
-                    **data,
-                    "tools": ", ".join(data["tools"] or []),
-                    "effort": data["effort"] or "inherit",
-                }
-            )
+            # CAS signs the whole definition, including metadata this form cannot edit.
+            draft_fields = {field.name: data[field.name] for field in fields(AgentDraft)}
+            draft_fields["tools"] = ", ".join(data["tools"] or [])
+            draft_fields["effort"] = data["effort"] or "inherit"
+            initial = AgentDraft(**draft_fields)
         if self._agent_form is not None:
             # Do not discard an existing draft when an integration invokes a
             # second command while the full-page editor owns the keyboard.

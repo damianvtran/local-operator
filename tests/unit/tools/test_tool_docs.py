@@ -323,7 +323,7 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1562 -> 1632 (+70): main's summary-plus-id ask clause folded into the
     # notes line, the ``field``/``part`` show params, and the notes line now
     # naming paged reads; ``team`` the same params plus ``project`` (1646).
-    "agent": 1632,
+    "agent": 1689,
     # RE-MEASURED (ask/notify dedupe, asks/dedupe.py): 1079 -> 1078. The
     # restraint now says "decide, never for FYI" and "asking notifies: never
     # also `notify` it"; trims elsewhere in the same paragraph pay for it so
@@ -989,7 +989,7 @@ MEASURED_TOKENS: dict[str, int] = {
 #: 1500 -> 1591, the same +91 params/notes as the canonical arm; ``task`` 764.
 #: RE-MEASURED (merge of main #3777 + paged show, PR #3804 round 1): agent
 #: 1591 -> 1661, the same +70 as the canonical arm; ``task`` stays 764.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1661, "task": 764}
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1718, "task": 764}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:

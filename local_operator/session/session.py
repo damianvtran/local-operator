@@ -40,6 +40,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -4005,9 +4006,15 @@ def _with_tier_effort(spec: ModelSpec, effort: str | None) -> ModelSpec:
     if effort is None:
         return spec
     clamped = resolve_effort_in(spec.reasoning_efforts, spec.reasoning_default_effort, effort)
-    if clamped is None or clamped == spec.reasoning_effort:
+    if clamped is None or (
+        clamped == spec.reasoning_effort and not spec.reasoning_effort_model_only
+    ):
         return spec
-    return spec.model_copy(update={"reasoning_effort": clamped})
+    # The roster/tier owns this choice even if it picked the inherited rung.
+    # Only the suggestion branch may mark depth as exclusive to its model.
+    return spec.model_copy(
+        update={"reasoning_effort": clamped, "reasoning_effort_model_only": False}
+    )
 
 
 def _dispose_hook_failure_label(hook: object, exc: BaseException) -> str:
@@ -18166,6 +18173,7 @@ class Session:
             # can be granted by it.
             return await self._authorize_hub_pull(intent)
         run_ms = int(self._run_started_at * 1000)
+        operator_only = intent.operator_only
         # Skills are in this rung too (create/update only: the skill tool has
         # no revert, and ``remove_paths`` is a ``delete`` that keeps its card).
         # Its writes stay LOCAL like the agent/team rows: the skill tool never
@@ -18173,13 +18181,14 @@ class Session:
         if (
             intent.operation in {"create", "update", "revert"}
             and intent.kind in {"agent", "team", "skill"}
+            and not operator_only
             and not self.profile_lineage()[1]
         ):
             # ``local-agent:`` (not ``owner-prompt:``) so the audit trail says
             # WHO decided: the agent, under the clean-lineage rule above.
             return f"local-agent:{self._session_id or 'session'}@{run_ms}"
         consent = self._profile_owner_consent()
-        if consent and intent.operation in {"create", "update", "revert"}:
+        if consent and not operator_only and intent.operation in {"create", "update", "revert"}:
             names = (
                 [intent.name]
                 if intent.kind == "skill"
@@ -18194,7 +18203,7 @@ class Session:
                 for text in self._run_owner_texts
             ):
                 return f"owner-prompt:{self._session_id or 'session'}@{run_ms}"
-        if intent.proposal is not None:
+        if intent.proposal is not None and not operator_only:
             from local_operator import profile_proposals
             from local_operator.harness.types import ProposedProfileWrite
 
@@ -18269,14 +18278,36 @@ class Session:
         changed = profile_proposals.save_changes_line(
             profile_field_label(field) for field in intent.changes
         )
-        card = (
-            f"Save {intent.kind} {intent.name!r} in your account ({intent.operation}).\n"
-            f"{changed}."
-        )
+        where = "your account" if intent.scope == "global" else "this conversation"
+        # Routing cannot borrow an owner's unrelated request to edit this same
+        # role (or queue an autonomously applyable proposal). Show the actual
+        # provider/depth change on an explicit approval card instead.
+        card = f"Save {intent.kind} {intent.name!r} in {where} ({intent.operation}).\n{changed}."
+        if intent.routing_summary:
+            # Selectors and depth have their own domain bounds. A prose edit
+            # must not consume the space that tells the user where work is sent.
+            routing = "\n".join(intent.routing_summary)
+            if self._variables is not None:
+                routing = self._redact_tool_arguments_text(routing)
+            card += "\n\n" + routing
         if intent.summary.strip():
-            card += "\n\n" + profile_proposals.clip_save_detail(intent.summary)
+            summary = intent.summary
+            if intent.operator_only and self._variables is not None:
+                # Mask before clipping; a secret straddling the excerpt's
+                # boundary would no longer match its complete stored value.
+                summary = self._redact_tool_arguments_text(summary)
+            card += "\n\n" + profile_proposals.clip_save_detail(summary)
         if await ask_approval(gate, ACCOUNT_PROFILE_GATE, card, None):
-            return f"approval:{intent.base_revision or 'new'}"
+            revision = intent.base_revision or "new"
+            if intent.operator_only:
+                # A later, independently approved save after a revert can have
+                # the same base and patch. Distinguish cards without allowing
+                # a replay of the same tool call to re-consume its grant.
+                call = hashlib.sha256(
+                    f"{self._session_id}:{intent.tool_call_id}".encode()
+                ).hexdigest()
+                return f"approval:{revision}:{call}"
+            return f"approval:{revision}"
         return None
 
     def profile_lineage(self) -> tuple[bool, bool]:
@@ -26759,6 +26790,7 @@ class Session:
             browser=self._browser,
             web_io=self._web_io,
             subagent_launcher=self._launch_subagent,
+            subagent_suggestion_selector=self._subagent_suggestion_selector,
             # DERIVED from the live inventory every turn, never configured.
             # ``task`` is the signal and ``subagent_launcher`` above is not: the
             # launcher is installed unconditionally, while the prune in
@@ -26823,6 +26855,40 @@ class Session:
                 tool.name: tool for tool in self._tools if tool.name.startswith("mcp__")
             },
         )
+
+    def _subagent_suggestion_selector(self, agent: str) -> str | None:
+        """Snapshot the already-authorized candidate before worker validation.
+
+        The normal launch resolves again on the owner loop. If the selector
+        changed while awaiting model metadata, the prepared scope refuses to
+        register rather than performing a new blocking provider read.
+        """
+        from local_operator.harness.subagent import (
+            resolve_launch_target,
+            resolve_member_model,
+            team_slot_name,
+        )
+
+        if (
+            not agent
+            or agent == "task"
+            or self._unresolved_team
+            or self._disposed
+            or self._owned_work_closing
+        ):
+            return None
+        target = resolve_launch_target(agent, self)
+        try:
+            return resolve_member_model(
+                target.role,
+                agent_registry=self.agent_registry,
+                roster=target.roster,
+                slot_kind="team" if target.is_team_launch else "agent",
+                slot_role=team_slot_name(agent, target.is_team_launch),
+                bound_authority=target.authority,
+            ).suggestion
+        except Exception:  # noqa: BLE001 — strict registration reports unreadable routing
+            return None
 
     def _launch_subagent(
         self,
@@ -27593,6 +27659,7 @@ class Session:
         strict: bool = False,
         model: str | None = None,
         apply_tier_effort: bool = True,
+        allow_suggestion: bool = False,
         roster: Any = None,
         slot_kind: str = "agent",
         slot_role: str | None = None,
@@ -27673,6 +27740,7 @@ class Session:
             strict=strict,
             model=model,
             apply_tier_effort=apply_tier_effort,
+            allow_suggestion=allow_suggestion,
             roster=roster,
             slot_kind=slot_kind,
             slot_role=slot_role,
@@ -27687,6 +27755,7 @@ class Session:
         strict: bool = False,
         model: str | None = None,
         apply_tier_effort: bool = True,
+        allow_suggestion: bool = True,
         roster: Any = None,
         slot_kind: str = "agent",
         slot_role: str | None = None,
@@ -27711,7 +27780,8 @@ class Session:
         Sources: ``explicit_inherit`` and ``explicit_model`` for a per-run
         ``model``, ``team`` when a ``TeamMember`` ``tier``/``effort`` decided
         either field, ``effort`` for the caller's own tier argument, ``role`` for
-        the row's ``effort:`` tag, ``parent`` for no pin at all, and
+        the row's ``effort:`` tag, ``role_suggestion`` for an eligible local
+        profile suggestion, ``parent`` for no pin at all, and
         ``role_inherit`` when the row's pin IS the inherit sentinel and that
         absolute pin decided the model (which is why it outranks ``effort`` and
         ``team`` here, and why a caller whose tier was passed but not applied
@@ -27728,11 +27798,15 @@ class Session:
             SubagentModelUnavailable,
             _bound_team_authority,
             local_missing_tier_remedy,
+            qualify_member_suggestion,
             resolve_member_model,
         )
         from local_operator.network.move_team import TeamAuthority
 
         bound = authority if isinstance(authority, TeamAuthority) else _bound_team_authority(self)
+        # Held/moved sessions have no local authority until their recorded team
+        # attaches; don't turn a missing binding into a fresh provider choice.
+        unresolved_team = bool(getattr(self, "_unresolved_team", ""))
 
         def _resolved(registry: Any) -> Any:
             resolution = resolve_member_model(
@@ -27743,9 +27817,8 @@ class Session:
                 launch_tier=effort,
                 agent_registry=registry,
                 bound_authority=bound,
+                allow_suggestion=allow_suggestion and model is None and not unresolved_team,
             )
-            if notes is not None:
-                notes.extend(resolution.held_back)
             return resolution
 
         def _role_resolution() -> Any:
@@ -27804,6 +27877,8 @@ class Session:
             # not be a pin. The role's own row is the only place the decision
             # can be stated or withdrawn.
             role_resolution = _role_resolution()
+            if notes is not None:
+                notes.extend(role_resolution.held_back)
             if role_resolution.role_pins_inherit:
                 requested = role_resolution.effort if apply_tier_effort else None
                 return (
@@ -27825,7 +27900,16 @@ class Session:
             if apply_tier_effort and member.effort_source == "team":
                 chosen = _with_tier_effort(chosen, _member_reasoning_effort(chosen, member.effort))
             return chosen, "explicit_model"
-        resolution = _role_resolution()
+        resolution = qualify_member_suggestion(_role_resolution())
+        if notes is not None:
+            notes.extend(resolution.held_back)
+        if resolution.suggestion_spec is not None:
+            chosen = resolution.suggestion_spec
+            requested = resolution.effort if apply_tier_effort else None
+            chosen = _with_tier_effort(chosen, _member_reasoning_effort(chosen, requested))
+            if requested is not None and resolution.effort_source == "role_suggestion":
+                chosen = chosen.model_copy(update={"reasoning_effort_model_only": True})
+            return chosen, "role_suggestion"
         wanted = resolution.tier
         source = (
             # The role's ABSOLUTE pin decides first: it outranks both the
@@ -27854,17 +27938,21 @@ class Session:
                 # ``subagents: {}`` hits for every tier-pinned role; the refusal
                 # names the fix so the delegating model reports it instead of
                 # silently relaunching on ``model=inherit`` or as a session.
+                tier = str(wanted)
                 raise SubagentModelUnavailable(
-                    wanted,
+                    tier,
                     reason,
-                    remedy=local_missing_tier_remedy(str(wanted)) if quiet else "",
+                    remedy=local_missing_tier_remedy(tier) if quiet else "",
                 )
             if not quiet:
                 logger.warning("subagent model tier %r: %s; using session model", wanted, reason)
             return None
 
         if resolution.unavailable:
-            _unavailable(resolution.unavailable, quiet=resolution.unavailable_quiet)
+            reason = resolution.unavailable
+            if resolution.suggestion_status:
+                reason = f"role suggestion not applied ({resolution.suggestion_status}); {reason}"
+            _unavailable(reason, quiet=resolution.unavailable_quiet)
             return None, source
         selector = resolution.selector
         # ``apply_tier_effort=False`` returns the model at ITS OWN default: the

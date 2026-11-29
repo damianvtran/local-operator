@@ -36090,6 +36090,8 @@ def _selection_note_line(source: str, note: str) -> str:
     if not source or not note:
         return ""
     # i18n: ignore model-facing tool output, English-only
+    if note.startswith("skipped role suggestion "):
+        return f"\n  {note}"
     return f"\n{SELECTION_NOTE_LEAD}{note}"
 
 
@@ -36290,7 +36292,14 @@ async def execute_task(
             from local_operator.mobile.peer_model import prepared_subagent_selections
 
             selectors = [item.model] if item.model is not None and item.model != "inherit" else []
-            async with prepared_subagent_selections(selectors):
+            suggestion = None
+            if item.model is None and item.effort is None and context is not None:
+                choose = context.subagent_suggestion_selector
+                if choose is not None:
+                    suggestion = choose(item.agent)
+            async with prepared_subagent_selections(
+                selectors, suggestions=(suggestion,) if suggestion else ()
+            ):
                 job_id = launcher(item.label, _full_prompt(item), **options)
         except Exception as exc:  # noqa: BLE001 — engine failure surfaces as an error result
             # An unavailable tier is the one launch failure the model is

@@ -6,7 +6,7 @@ import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from local_operator.agent_profiles import (
     MAX_INSTRUCTIONS_CHARS,
@@ -68,7 +68,28 @@ class ProfileSync(Input):
     confirm_replace: bool = False
 
 
-class ProfileEdit(Input):
+class _ProfileAuthoringInput(Input):
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_routing(cls, value: Any) -> Any:
+        from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+        # No conversation backup/revert owner here: expose routing only on
+        # reads, and refuse before schema errors can quote the submitted value.
+        if isinstance(value, dict) and value.keys() & set(ROLE_SUGGESTION_FIELDS):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "profile_routing_read_only",
+                    "tool": "agent",
+                    "operation": "update",
+                    "approval_required": True,
+                },
+            )
+        return value
+
+
+class ProfileEdit(_ProfileAuthoringInput):
     request_id: RequestID
     #: Opaque token from the profile detail this edit was based on. Absent/null
     #: is the documented legacy unconditional write; stale/malformed is refused
@@ -96,7 +117,7 @@ class ProfileEdit(Input):
     label: str | None = None
 
 
-class ProfileCreate(Input):
+class ProfileCreate(_ProfileAuthoringInput):
     request_id: RequestID
     name: str = Field(min_length=1, max_length=128)
     kind: Literal["role", "specialist"] = "role"

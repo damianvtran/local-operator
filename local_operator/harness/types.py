@@ -2389,10 +2389,10 @@ class QueuedHubPull:
 
 @dataclass(frozen=True)
 class DurableWriteIntent:
-    """One TOOL-proposed write that would change the user's ACCOUNT store.
+    """One TOOL-proposed account write or operator-only local routing edit.
 
     The host's consent seam (:attr:`ToolContext.authorize_durable_write`) is
-    handed this value so it can show the user WHAT would become account-wide
+    handed this value so it can show the user WHAT the tool will change
     before answering. It is deliberately a description and carries no authority:
     a model cannot construct one on the wire, and the origin string the seam
     returns is audit only.
@@ -2436,10 +2436,9 @@ class DurableWriteIntent:
         "hub_pull",
     ]
     name: str
-    #: Always ``global`` today: a conversation-scoped write never asks. Kept
-    #: explicit so a future scope cannot be read as "no consent needed" by
-    #: omission.
-    scope: Literal["global"] = "global"
+    #: Usually global. Conversation-local routing choices also need the
+    #: operator: a session scope does not make provider selection harmless.
+    scope: Literal["global", "session"] = "global"
     #: The fields this call would change, in the tool's vocabulary, and a short
     #: human diff summary of them. DESCRIPTION ONLY, like the rest of this type:
     #: the seam renders them on the approval card so the person approves the
@@ -2455,6 +2454,10 @@ class DurableWriteIntent:
     #: binds session/anchor/expiry when filing the signed operation request.
     proposal: dict[str, Any] | None = None
     tool_call_id: str = ""
+    #: Provider selection is the operator's, not an autonomous profile edit.
+    operator_only: bool = False
+    #: Validated selector/depth changes, separate from the clip-able prose diff.
+    routing_summary: tuple[str, ...] = ()
     #: ``hub_pull`` only: the HOST-COMPUTED plan (tenant, kinds, new items,
     #: linked items with an available update and their revisions, links to
     #: re-subscribe). Built by the tool from the catalogue and the sync check,
@@ -2808,6 +2811,9 @@ class ToolContext(BaseModel):
     # (createIf) rather than advertised and always failing — the same
     # convention ``wake_scheduler`` uses.
     subagent_launcher: "SubagentLauncher | None" = None
+    # A scoped preflight for delegated model defaults before tool registration.
+    # Reduced hosts with a sync-only launcher keep their existing behavior.
+    subagent_suggestion_selector: Callable[[str], str | None] | None = None
     # Whether THIS session's live tool inventory holds ``task`` — i.e. whether
     # its role may delegate at all. DERIVED, never configured: the session sets
     # it in ``Session._build_tool_context`` from ``self._tools``, and the
@@ -4762,6 +4768,9 @@ class ModelSpec(BaseModel):
     # request would silently drop.
     reasoning_efforts: tuple[str, ...] = ()
     reasoning_effort: str | None = None
+    # A role-local default is not a portable session preference: another
+    # model in the retry chain must not pick up the suggestion's depth.
+    reasoning_effort_model_only: bool = Field(default=False, exclude=True)
     # The level this model runs at when nothing is chosen — what ``/effort auto``
     # RESTORES, as distinct from ``reasoning_effort`` above, which is what is
     # selected right now. Carried on the spec rather than re-derived by the

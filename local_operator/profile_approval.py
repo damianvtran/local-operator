@@ -18,7 +18,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from local_operator.definition_transaction import commitment, definition_lock, transact
 from local_operator.network import approval_ops
@@ -53,6 +61,36 @@ class AgentImage(_Closed):
     categories: list[Annotated[str, Field(max_length=128)]] = Field(max_length=32)
     model: str | None = Field(max_length=512)
     instructions: Text
+    suggested_model: str = Field(default="", max_length=512)
+    suggested_effort: str = Field(default="", max_length=8)
+
+    @field_validator("suggested_model")
+    @classmethod
+    def _selector(cls, value: str) -> str:
+        from local_operator.model.suggestion import role_suggestion_selector
+
+        return role_suggestion_selector(value) if value else ""
+
+    @field_validator("suggested_effort")
+    @classmethod
+    def _depth(cls, value: str) -> str:
+        from local_operator.model.effort import TIER_EFFORTS
+
+        if value and value not in TIER_EFFORTS:
+            raise ValueError("unrecognized suggested_effort")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _authored(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        image = handler(self)
+        # Do not change a pending signed image or its CAS commitment simply
+        # because this build knows two optional columns older builds did not.
+        from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+        for field in ROLE_SUGGESTION_FIELDS:
+            if not image.get(field):
+                image.pop(field, None)
+        return image
 
 
 class TeamImage(_Closed):
@@ -423,7 +461,12 @@ def write_image(
             if current is not None:
                 r.delete_agent(target_id)
             return
-        fields = {key: None for key in AgentEditFields.model_fields}
+        # An authored image is a replacement, not a patch. Omitted routing
+        # fields mean unset in a canonical image (including pre-feature reverts).
+        fields: dict[str, Any] = dict.fromkeys(AgentEditFields.model_fields) | {
+            "suggested_model": "",
+            "suggested_effort": "",
+        }
         fields.update(
             {key: value for key, value in image.items() if key not in {"id", "instructions"}}
         )
@@ -449,6 +492,8 @@ def write_image(
                 tags=list(image["tags"]),
                 categories=list(image["categories"]),
                 model=image["model"] or "",
+                suggested_model=image.get("suggested_model", ""),
+                suggested_effort=image.get("suggested_effort", ""),
                 # pyright reads AgentData's Field(...) defaults as required
                 # parameters, so the unauthored fields are spelled out as
                 # create_agent spells them.
@@ -743,6 +788,8 @@ def applied_tool_result(root: Path, receipt_id: str, session_id: str):
                 tags=data["tags"],
                 model=data["model"],
                 hosting=data["hosting"],
+                suggested_model=data.get("suggested_model", ""),
+                suggested_effort=data.get("suggested_effort", ""),
                 instructions=data["instructions"],
                 agent_id=data["id"],
             )
@@ -754,6 +801,8 @@ def applied_tool_result(root: Path, receipt_id: str, session_id: str):
             "instructions": "instructions",
             "model": "model",
             "effort": "effort",
+            "suggested_model": "suggested_model",
+            "suggested_effort": "suggested_effort",
             "tools": "tools",
             "may_delegate": "delegate",
             "saver": "saver",

@@ -1339,6 +1339,8 @@ def test_the_narrow_writer_preserves_user_owned_row_data(scratch_seeds, tmp_path
         _edit_fields(
             label="My Reviewer",
             model="gpt-test-pin",
+            suggested_model="test/delegate-pin",
+            suggested_effort="low",
             tags=[*row.tags, "favourite"],
         ),
     )
@@ -1351,6 +1353,7 @@ def test_the_narrow_writer_preserves_user_owned_row_data(scratch_seeds, tmp_path
     assert after is not None
     assert after.label == "My Reviewer"
     assert after.model == "gpt-test-pin"
+    assert (after.suggested_model, after.suggested_effort) == ("test/delegate-pin", "low")
     assert "favourite" in after.tags
     assert "seed_version:2.0.0" in after.tags
     assert registry.get_agent_system_prompt(after.id).strip() == "REVIEWER v2 GUIDANCE"

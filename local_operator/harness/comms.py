@@ -280,12 +280,12 @@ DeliveryOutcome = Literal["injected", "queued", "cancelled", "paused", "switched
 #: not be collapsed onto its manager's model by a manager's ``inherit``.
 #: ``effort``/``explicit_model`` were the delegating model's own picks, so the
 #: same caller may move them.
-ROLE_PIN_SOURCES = frozenset({"role", "team", "role_inherit"})
+ROLE_PIN_SOURCES = frozenset({"role", "team", "role_inherit", "role_suggestion"})
 
 #: Selection sources that PIN a model (``role_inherit`` pins the inherit
 #: sentinel, i.e. no model). Only the roster wording reads this, and only
 #: for rows without ``owns_model`` (see ``SubagentComms.model_pinned``).
-PINNING_SOURCES = frozenset({"role", "team", "effort", "explicit_model"})
+PINNING_SOURCES = frozenset({"role", "team", "effort", "explicit_model", "role_suggestion"})
 
 #: The instruction a paused subtree's children are resumed with when their
 #: paused parent resumes (``SubagentComms.pause`` / ``attach``). They were
@@ -2825,11 +2825,18 @@ class SubagentComms:
         choice: object = EFFORT_CHOICE_UNSET
         applied = ""
         if effort == "auto":
-            spec = spec.model_copy(update={"reasoning_effort": spec.reasoning_default_effort})
+            spec = spec.model_copy(
+                update={
+                    "reasoning_effort": spec.reasoning_default_effort,
+                    "reasoning_effort_model_only": False,
+                }
+            )
             choice, applied = None, "effort auto (model default)"
         elif effort:
             rung = resolve_effort_in(spec.reasoning_efforts, spec.reasoning_default_effort, effort)
-            spec = spec.model_copy(update={"reasoning_effort": rung})
+            spec = spec.model_copy(
+                update={"reasoning_effort": rung, "reasoning_effort_model_only": False}
+            )
             choice = rung or effort
             applied = f"effort {rung}" if rung else f"effort {effort}: no levels on this model"
         elif tier is not None:
@@ -2894,7 +2901,7 @@ class SubagentComms:
         owns = getattr(record.job_ref, "owns_model", None)
         return owns if isinstance(owns, bool) else record.owns_model
 
-    def _record_target(self, record: _ChildRecord) -> Any:
+    def _record_target(self, record: _ChildRecord, *, parent: Any = None) -> Any:
         """The launch target ``record`` was born under, rebuilt LENIENTLY.
 
         One derivation for the three readers below, because the roster a member
@@ -2910,7 +2917,7 @@ class SubagentComms:
         try:
             return resolve_launch_target(
                 record.agent_role or "task",
-                self._session,
+                self._session if parent is None else parent,
                 carried=self._carried_launch(record),
             )
         except Exception:  # noqa: BLE001 — an unreadable launch is "no pin"
@@ -2958,10 +2965,38 @@ class SubagentComms:
         these readers made before the roster existed, so a record whose launch
         cannot be reconstructed behaves as it always did.
         """
+        return self._resolution_for_target(record, self._record_target(record))
+
+    def _resolution_for_target(
+        self, record: _ChildRecord, target: Any
+    ) -> tuple[str, dict[str, Any]]:
         token = record.agent_role or "task"
-        target = self._record_target(record)
         role = str(getattr(target, "role", "") or token) or "task"
         return role, self._target_kwargs(target, token)
+
+    def _resume_suggestion(self, record: _ChildRecord) -> str | None:
+        from local_operator.harness.subagent import resolve_member_model
+
+        registry = getattr(self._session, "agent_registry", None)
+        if (
+            registry is None
+            or not record.agent_role
+            or record.agent_role == "task"
+            or getattr(self._session, "_unresolved_team", "")
+            or self._is_running(record)
+            or record.session_dir is None
+        ):
+            return None
+        target = self._record_target(record, parent=self._launch_parent(record))
+        if target is None:
+            return None
+        role, kwargs = self._resolution_for_target(record, target)
+        try:
+            return resolve_member_model(
+                role, agent_registry=registry, bound_authority=target.authority, **kwargs
+            ).suggestion
+        except Exception:  # noqa: BLE001 — let strict resume report unreadable routing
+            return None
 
     def _record_pinned(self, record: _ChildRecord) -> bool:
         """Whether ``record``'s role OR its roster slot chooses its model.
@@ -2979,6 +3014,8 @@ class SubagentComms:
             return False
         role, kwargs = self._record_resolution(record)
         try:
+            # Legacy records never ran on this preference: don't infer they
+            # owned a model from a setting that may have been added since then.
             return isinstance(resolve(role, None, **kwargs), ModelSpec)
         except Exception:  # noqa: BLE001 — an unreadable profile is "no pin"
             return False
@@ -2996,6 +3033,10 @@ class SubagentComms:
         gave it -- the same pin, read from the wrong layer.
         """
         resolve = getattr(self._session, "_resolve_subagent_model", None)
+        if record.model_selection_source == "role_suggestion":
+            # The nearest settled ancestor's owned model follows the existing
+            # recorded-model fallback: it is not a new launch of that persona.
+            return _spec_from_label(self.last_model_label(record.job_id))
         if callable(resolve):
             role, kwargs = self._record_resolution(record)
             try:
@@ -3573,14 +3614,35 @@ class SubagentComms:
             owner = item.subtree_paused_by
             if not owner or self._aliases.get(owner, owner) != current:
                 continue
-            new_id, error = self.resume(item.job_id, SUBTREE_RESUME_MESSAGE)
-            if error is not None:
-                logger.warning("subtree resume of %s failed: %s", item.job_id, error)
+            spawn = getattr(self._session, "_spawn_background", None)
+            if callable(spawn):
+                # A real session tracks this work through shutdown; the async
+                # path prepares provider metadata without blocking the loop.
+                spawn(self._resume_paused_child(item.job_id, owner, current))
             else:
-                logger.info("subtree resume: %s -> %s", item.job_id, new_id)
+                new_id, error = self.resume(item.job_id, SUBTREE_RESUME_MESSAGE)
+                self._log_subtree_resume(item.job_id, new_id, error)
+
+    async def _resume_paused_child(self, job_id: str, owner: str, attempt: str) -> None:
+        new_id, error = await self.resume_async(
+            job_id, SUBTREE_RESUME_MESSAGE, _subtree_pause=(owner, attempt)
+        )
+        self._log_subtree_resume(job_id, new_id, error)
+
+    @staticmethod
+    def _log_subtree_resume(job_id: str, new_id: str | None, error: str | None) -> None:
+        if error is not None:
+            logger.warning("subtree resume of %s failed: %s", job_id, error)
+        else:
+            logger.info("subtree resume: %s -> %s", job_id, new_id)
 
     async def resume_async(
-        self, job_id: str, message: str, *, model: str | None = None
+        self,
+        job_id: str,
+        message: str,
+        *,
+        model: str | None = None,
+        _subtree_pause: tuple[str, str] | None = None,
     ) -> tuple[str | None, str | None]:
         """Prepare exact selectors before the loop-owned resume transaction."""
         from local_operator.mobile.peer_model import prepared_subagent_selections
@@ -3592,9 +3654,33 @@ class SubagentComms:
                 return None, "specific task models require subagents.model_choice=model"
         selectors: list[str] = []
         record = self._record(job_id)
+
+        def still_paused_for_attempt() -> bool:
+            if _subtree_pause is None:
+                return True
+            owner, attempt = _subtree_pause
+            parent = self._record(owner)
+            return (
+                record is not None
+                and record.job_id == job_id
+                and self._record(job_id) is record
+                and record.paused
+                and record.subtree_paused_by == owner
+                and parent is not None
+                and parent.job_id == attempt
+                and not parent.settled
+                and not parent.paused
+                and parent.child is not None
+            )
+
+        if not still_paused_for_attempt():
+            return None, "subtree pause no longer belongs to this parent attempt"
         selector = model if model is not None else record.model_selector if record else None
+        suggestion = None
         if selector is not None and selector != "inherit":
             selectors.append(selector)
+        elif selector is None and record is not None and not record.effort:
+            suggestion = self._resume_suggestion(record)
         # Snapshot selectors here, not mutable comms records in a worker:
         # a settled owning ancestor can require metadata resolution too.
         seen: set[str] = set()
@@ -3607,9 +3693,14 @@ class SubagentComms:
             if ancestor.model_selector is not None and ancestor.model_selector != "inherit":
                 selectors.append(ancestor.model_selector)
             ancestor_id = ancestor.parent_job_id
-        async with prepared_subagent_selections(selectors):
-            # Status, policy, lineage and transcript presence are rechecked
-            # after the await on the loop that registers/folds the job rows.
+        async with prepared_subagent_selections(
+            selectors, suggestions=(suggestion,) if suggestion else ()
+        ):
+            # Provider validation may have yielded to cancel or another parent
+            # attempt. Unlike an explicit resume, the cascade has no authority
+            # to revive that superseded pause. No await before registration.
+            if not still_paused_for_attempt():
+                return None, "subtree pause no longer belongs to this parent attempt"
             return self.resume(job_id, message, model=model)
 
     def resume(

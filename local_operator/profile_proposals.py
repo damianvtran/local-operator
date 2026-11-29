@@ -196,7 +196,12 @@ def _changed_fields(
         new_files = after["files"]
         return sorted(p for p in {*old_files, *new_files} if old_files.get(p) != new_files.get(p))
     old = before or {}
-    return [key for key in after if key not in {"id", "name"} and old.get(key) != after[key]]
+    # Canonical agent images omit unset routing fields, including a clear.
+    return [
+        key
+        for key in dict.fromkeys((*after, *old))
+        if key not in {"id", "name"} and old.get(key) != after.get(key)
+    ]
 
 
 def _snapshot(root: Path, kind: str, target_id: str) -> dict[str, Any] | None:
@@ -960,6 +965,13 @@ def apply(
             return _apply_skill(
                 root, record, after, fingerprint, actor=actor, edited=bool(edited_after)
             )
+        if kind == "agent" and actor.startswith(("agent:", "conversation:")):
+            from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+            if any((base or {}).get(key) != after.get(key) for key in ROLE_SUGGESTION_FIELDS):
+                raise ProposalError(
+                    "profile_proposal_invalid", "Only the operator can change a routing suggestion."
+                )
         if record["operation"] == "create":
             from local_operator.agents import AgentRegistry
             from local_operator.teams import TeamRegistry

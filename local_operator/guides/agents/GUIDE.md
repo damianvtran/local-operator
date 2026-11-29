@@ -73,6 +73,34 @@ override, resume replays its saved selector, including after restart. Inheritanc
 tracks the real parent/ancestor's current model; exact picks stay pinned. Neither
 form edits profiles or config. Receipts name the actual model and selection source.
 
+If the account does not have the starter, first call
+`agent(op="install", name="architect", scope="global")` and approve the install
+when asked. Then call `agent(op="update", name="architect", scope="global",
+suggested_model="provider/model-id", suggested_effort="high")` and approve the
+model/depth change on an attached surface. Update preserves an existing row's
+scope; `scope="global"` does not move a conversation-only install into the account.
+
+Reasoning uses levels like `high` or `auto`, not the shared `lo`/`med`/`hi` tiers.
+Omit fields that should stay as-is; set either to `"inherit"` to clear that field.
+Desktop profile reads can show these values; use `agent` to write them and its
+receipt's `backup_id` to request a revert in the same conversation. Suggestions
+don't change standalone chat, publish with instructions, or travel in a mesh definition.
+
+A role with `effort="default"` always inherits. Otherwise a per-run model or
+explicit inherit, then a per-run or roster tier, takes precedence. Without
+one of those choices, an eligible role suggestion wins over the role's shared
+tier and ordinary inheritance. A roster reasoning override can set just depth;
+the suggestion's own depth never applies to a different model. The receipt
+explains why an ineligible suggestion was skipped. If no suggestion qualifies
+before dispatch, the role uses its ordinary tier or inherited model. Once a
+request is sent, the existing pinned model retry and configured fallback
+policies apply; the role's tier is not added as a fallback.
+
+An attached team can keep using its last authorized preference, but only acquires
+a new suggestion provider on a local `/team` attach. Reattach after adding a
+suggestion or changing provider. Moving a session does not transfer this
+authorization.
+
 ## Separate sessions: the `sessions` tool, only when the user asked
 
 Default to `task`. A separate top-level session is a different tool with a

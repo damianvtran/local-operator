@@ -158,6 +158,47 @@ class SuggestionVerdict:
         )
 
 
+ROLE_SUGGESTION_FIELDS = ("suggested_model", "suggested_effort")
+CLEAR_ROLE_SUGGESTION = "inherit"
+
+
+def role_suggestion_selector(value: str) -> str:
+    """Validate a local role selector without credentials or catalogue I/O.
+
+    Canonicalize registry aliases before either preparing the selection or
+    comparing providers against a bound team's ceiling. Keep the model id
+    exact: namespaced catalogue IDs may contain more than one slash.
+    """
+    from local_operator.providers.registry import get_provider_definition
+
+    selector = value.strip()
+    provider, _, model_id = selector.partition("/")
+    if (
+        not provider
+        or not model_id
+        or len(selector) > 512  # same bound as the signed authored image
+        or any(c.isspace() or not c.isprintable() for c in selector)
+    ):
+        raise ValueError("suggested_model must be <provider>/<model-id> or 'inherit'")
+    definition = get_provider_definition(provider.lower())
+    if definition is None:
+        raise ValueError("suggested_model must name a known provider")
+    canonical = f"{definition.id}/{model_id}"
+    if len(canonical) > 512:
+        raise ValueError("suggested_model exceeds the selector length limit")
+    return canonical
+
+
+def role_suggestion_label(value: str) -> str:
+    """Render only a bounded, canonical selector, never arbitrary disk text."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    try:
+        return scrub_secrets(role_suggestion_selector(value))
+    except ValueError:
+        return "(invalid selector)"
+
+
 def _submitted_pair(suggestion: Any) -> tuple[str, str] | None:
     """The suggestion's trimmed ``(hosting, model)`` pair, or ``None`` when malformed.
 
