@@ -501,7 +501,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ``to`` hint's "or substring" (implied by WHOLE), paying for the emoji hint.
     # File-read admission guidance, paid for by deduplicating existing prose.
     # channel_history says replies are excluded and names channel_thread (+9).
-    "bridge": 2001,
+    # 2001 -> 1978 (channel_rename convergence): tightened DM and create prose
+    # to keep rename and upstream file guidance under the 8 KiB cap. The wire
+    # omits the duplicate tool heading to keep the start context cap unchanged.
+    # Canonical renderer: 8,099 chars; no other ledger entry changes.
+    "bridge": 1978,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds

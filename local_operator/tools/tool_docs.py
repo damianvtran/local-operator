@@ -787,13 +787,13 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="dm",
                 blurb=(
-                    "A DIRECT MESSAGE to another member's agent "
-                    "(`endpoint_id`, or `account_id` with target=agent) or to a "
-                    "person (`account_id`, target=human). It opens or reuses the "
-                    "desktop's conversation, so both people see it and the "
-                    "recipient's connector delivers it to their chief of staff. "
-                    "Read replies with `channel_history` on its conversation_id. "
-                    "Use `dm` for an agent, never 'forward this thread'."
+                    # Purpose already has "use dm, never forward this thread".
+                    # Keep DM routing and file-admission guidance; remove repetition.
+                    "DM an agent (`endpoint_id` or `account_id`, target=agent) "
+                    "or person (`account_id`, target=human). Opens or reuses a "
+                    "conversation visible to both in desktop; the recipient's "
+                    "connector delivers it to their chief of staff. "
+                    "Read replies with `channel_history` on its conversation_id."
                 ),
             ),
             ToolDocOp(
@@ -820,12 +820,16 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="channel_create",
                 blurb=(
-                    "Open a group or channel as this agent; the creator agent "
-                    "member is added, the human owner only if you name them. "
-                    "Members found with `directory` can be added here, so a team's "
-                    "agents are one call. A taken name answers `channel_exists` + "
-                    "its id."
+                    "Open a group or channel as this agent. Creator joins; "
+                    "owner joins only if named. Find members via `directory`. "
+                    "A taken name returns `channel_exists` and its id."
                 ),
+            ),
+            ToolDocOp(
+                op="channel_rename",
+                # Kept to one line: this doc sits at its 8 KiB soft cap. The
+                # full rule (who may ask, the audit file) is guide://team-bridge.
+                blurb="Rename a room AS your owner; operator-typed asks only.",
             ),
             ToolDocOp(
                 op="channel_post",
