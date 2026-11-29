@@ -32,9 +32,19 @@ from local_operator.harness.message_types import (
     PEER_MESSAGE_MESSAGE_TYPE,
     TEAM_BRIDGE_MESSAGE_TYPE,
 )
-from local_operator.harness.types import CustomMessage, Message, ModelSpec, ToolContext, ToolResult
+from local_operator.harness.types import (
+    CustomMessage,
+    Message,
+    ModelSpec,
+    ToolContext,
+    ToolResult,
+)
 from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
-from local_operator.session.session import REMOTE_PROMPT_KEY, Session, stamp_tui_composer_steer
+from local_operator.session.session import (
+    REMOTE_PROMPT_KEY,
+    Session,
+    stamp_tui_composer_steer,
+)
 from local_operator.session.transcript import Transcript
 from local_operator.team_bridge import client as tb_client
 from local_operator.team_bridge import host as host_mod
@@ -301,7 +311,8 @@ async def test_newer_typed_admission_stops_rename_at_dispatch(
             renamed = await tool.execute("current", _args(name=replacement), None, None, context)
             assert not renamed.is_error, renamed
             assert wire == [
-                *initial_wire, (route, {"name": replacement, "tenant_id": TENANT}, HTTPStatus.OK)
+                *initial_wire,
+                (route, {"name": replacement, "tenant_id": TENANT}, HTTPStatus.OK),
             ]
             final_rows = _audit_rows(tmp_path)[-2:]
             assert [(row["outcome"], row["authorized_by_entry_id"]) for row in final_rows] == [
