@@ -163,7 +163,6 @@ from local_operator.harness.replay_bound import bound_replay_payloads
 from local_operator.harness.request_admission import RequestAdmission
 from local_operator.harness.rows import is_harness_injection
 from local_operator.harness.subagent import (
-    MemberModelResolution,
     TeamLaunchError,
     inherits_bound_team_authority,
     is_inherit_tier_sentinel,
@@ -23002,7 +23001,7 @@ class Session:
             return
         selector = str(target.selector)
         target_effort = getattr(target, "effort", None)
-        spec = getattr(target, "resolved", None) or self._spec_for_route(selector, target_effort)
+        spec = self._spec_for_route(selector, target_effort)
         if spec is None:
             # An unresolvable selector must not take the session down mid-turn;
             # the fallback still serves, the display just cannot follow it.
@@ -23010,12 +23009,7 @@ class Session:
             return
         self._invalidate_idle_cache_route(spec)
         self._active_fallback = spec
-        # A resolved role default is authority for this attempt only. A later
-        # resume must re-resolve the role/team instead of inheriting a pin
-        # that might now send to an unauthorized provider.
-        self._active_route = (
-            None if getattr(target, "resolved", None) else (selector, target_effort)
-        )
+        self._active_route = (selector, target_effort)
         self._active_route_reason = reason
         await self._persist_active_route(self._model)
         # Same edge as the return branch: ``effective_model`` and the
@@ -26974,7 +26968,6 @@ class Session:
             if not model_may_choose_tier():
                 raise ValueError("specific task models require subagents.model_choice=model")
         held_back: list[str] = []
-        suggestion_fallback: list[ModelSpec | None] = []
         model_spec, selection_source = self._resolve_subagent_selection(
             target.role,
             effort,
@@ -26982,7 +26975,6 @@ class Session:
             model=model,
             authority=target.authority,
             notes=held_back,
-            suggestion_fallback=suggestion_fallback,
             roster=target.roster,
             slot_kind="team" if target.is_team_launch else "agent",
             # For a ``team:pod`` launch the resolved ROLE is pod's manager while
@@ -27004,12 +26996,6 @@ class Session:
             # A live tier edit the provider ceiling held back is shown on the
             # receipt, not only logged (the operator's requirement).
             selection_notes=held_back,
-            suggestion_fallback=(
-                (suggestion_fallback[0] or self.model) if suggestion_fallback else None
-            ),
-            suggestion_fallback_inherited=bool(
-                suggestion_fallback and suggestion_fallback[0] is None
-            ),
             target=target,
             agent=agent,
             # Recorded on the job for the title/band to name the tier. The spec
@@ -27775,7 +27761,6 @@ class Session:
         slot_role: str | None = None,
         authority: Any = None,
         notes: list[str] | None = None,
-        suggestion_fallback: list[ModelSpec | None] | None = None,
     ) -> tuple[ModelSpec | None, str]:
         """``(spec, model_selection_source)`` for one delegated role.
 
@@ -27784,10 +27769,7 @@ class Session:
         session), defaulting to this session's own. When bound, the role's own
         ``effort:`` tag is read from that snapshot and a live edit only passes
         the provider ceiling (``resolve_member_model``). ``notes`` collects why
-        an edit was held back, for the receipt the operator reads. If an eligible
-        suggestion wins, ``suggestion_fallback`` receives the pre-suggestion
-        route from the SAME authority snapshot (``None`` means inherit; no
-        entry means there was no usable default).
+        an edit was held back, for the receipt the operator reads.
 
         The SPEC half is what :meth:`_resolve_subagent_model` hands its naming and
         resume callers. The SOURCE half names WHICH layer decided it, and is the
@@ -27815,6 +27797,7 @@ class Session:
         from local_operator.harness.subagent import (
             SubagentModelUnavailable,
             _bound_team_authority,
+            local_missing_tier_remedy,
             qualify_member_suggestion,
             resolve_member_model,
         )
@@ -27917,50 +27900,16 @@ class Session:
             if apply_tier_effort and member.effort_source == "team":
                 chosen = _with_tier_effort(chosen, _member_reasoning_effort(chosen, member.effort))
             return chosen, "explicit_model"
-        original = _role_resolution()
-        resolution = qualify_member_suggestion(original)
+        resolution = qualify_member_suggestion(_role_resolution())
         if notes is not None:
             notes.extend(resolution.held_back)
         if resolution.suggestion_spec is not None:
-            if suggestion_fallback is not None:
-                try:
-                    fallback, _ = self._resolve_default_subagent_selection(
-                        original,
-                        effort,
-                        strict=True,
-                        apply_tier_effort=apply_tier_effort,
-                        cached_metadata_only=True,
-                    )
-                except SubagentModelUnavailable:
-                    # A usable preference may be the only route. It does not
-                    # grant a fall-through to a parent/tier that was invalid.
-                    pass
-                else:
-                    suggestion_fallback.append(fallback)
             chosen = resolution.suggestion_spec
             requested = resolution.effort if apply_tier_effort else None
             chosen = _with_tier_effort(chosen, _member_reasoning_effort(chosen, requested))
             if requested is not None and resolution.effort_source == "role_suggestion":
                 chosen = chosen.model_copy(update={"reasoning_effort_model_only": True})
             return chosen, "role_suggestion"
-        return self._resolve_default_subagent_selection(
-            resolution, effort, strict=strict, apply_tier_effort=apply_tier_effort
-        )
-
-    def _resolve_default_subagent_selection(
-        self,
-        resolution: MemberModelResolution,
-        effort: str | None,
-        *,
-        strict: bool,
-        apply_tier_effort: bool,
-        cached_metadata_only: bool = False,
-    ) -> tuple[ModelSpec | None, str]:
-        from local_operator.harness.subagent import (
-            SubagentModelUnavailable,
-            local_missing_tier_remedy,
-        )
-
         wanted = resolution.tier
         source = (
             # The role's ABSOLUTE pin decides first: it outranks both the
@@ -28046,25 +27995,9 @@ class Session:
         # place, so a selector that reaches here has a provider and a model.
         provider, _, model_id = str(selector).partition("/")
         try:
-            from local_operator.model.configure import (
-                build_model_spec,
-                resolve_model_info_paint,
-            )
-            from local_operator.providers.local import (
-                LOCAL_PROVIDER_IDS,
-                local_model_spec,
-            )
+            from local_operator.model.configure import build_model_spec
 
-            if cached_metadata_only and provider in LOCAL_PROVIDER_IDS:
-                spec = local_model_spec(provider, model_id, cached_only=True)
-            elif cached_metadata_only:
-                # The tier already authorizes this selector. Snapshot its known
-                # budget without making a second provider/catalogue call while
-                # we don't yet know a fallback is needed (or blocking the loop).
-                info, _ = resolve_model_info_paint(provider, model_id)
-                spec = build_model_spec(provider, model_id, info)
-            else:
-                spec = build_model_spec(provider, model_id)
+            spec = build_model_spec(provider, model_id)
         except Exception as exc:  # noqa: BLE001 — an unbuildable selector is a reason, not a crash
             _unavailable(f"{selector!r} could not be resolved ({exc})")
             return None, source

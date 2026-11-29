@@ -90,13 +90,16 @@ A role with `effort="default"` always inherits. Otherwise a per-run model or
 explicit inherit, then a per-run or roster tier, takes precedence. Without
 one of those choices, an eligible role suggestion wins over the role's shared
 tier and ordinary inheritance. A roster reasoning override can set just depth;
-the suggestion's own depth never applies to a fallback model. Ineligible
-suggestions report why they were skipped. If the first provider request refuses
-model access before producing output, an enabled failover can use the role's
-otherwise authorized route; explicit choices do not get this extra fallback.
-Attached teams only acquire a new
-suggestion provider on a local `/team` attach; reattach after adding a suggestion
-or changing provider. Moving a session does not transfer this authorization.
+the suggestion's own depth never applies to a different model. The receipt
+explains why an ineligible suggestion was skipped. If no suggestion qualifies
+before dispatch, the role uses its ordinary tier or inherited model. Once a
+request is sent, the existing pinned model retry and configured fallback
+policies apply; the role's tier is not added as a fallback.
+
+An attached team can keep using its last authorized preference, but only acquires
+a new suggestion provider on a local `/team` attach. Reattach after adding a
+suggestion or changing provider. Moving a session does not transfer this
+authorization.
 
 ## Separate sessions: the `sessions` tool, only when the user asked
 

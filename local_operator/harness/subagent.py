@@ -2240,8 +2240,6 @@ def run_subagent(
     surface: ChildSurface | None = None,
     announce: bool = True,
     selection_notes: Iterable[str] = (),
-    suggestion_fallback: ModelSpec | None = None,
-    suggestion_fallback_inherited: bool = False,
 ) -> str:
     """Register one child-session run as a background job; return the job id.
 
@@ -2329,10 +2327,6 @@ def run_subagent(
             inherited_model=inherited_model,
             target=target,
             surface=surface,
-            suggestion_fallback=(
-                suggestion_fallback if selection_source == "role_suggestion" else None
-            ),
-            suggestion_fallback_inherited=suggestion_fallback_inherited,
         ),
         queued=queued,
     )
@@ -2781,8 +2775,6 @@ def _make_runner(
     inherited_model: ModelSpec | None = None,
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
-    suggestion_fallback: ModelSpec | None = None,
-    suggestion_fallback_inherited: bool = False,
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
     """Build the JobRunFn for one child run (closure over its launch args)."""
     # The parent seam is private-attribute access on purpose: this module is
@@ -2841,8 +2833,6 @@ def _make_runner(
                 target=target,
                 profile_lineage=profile_lineage,
                 surface=surface,
-                suggestion_fallback=suggestion_fallback,
-                suggestion_fallback_inherited=suggestion_fallback_inherited,
             )
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
@@ -3834,8 +3824,6 @@ def _pinned_fallback_notice(
     pin = _display_model_name(requested).replace(" ", "\u00a0")
     running = _display_model_name(effective).replace(" ", "\u00a0")
     pair = f"{pin}\u00a0→\u00a0{running}"
-    if reason.startswith("role suggestion skipped: "):
-        return f"subagent '{label}'{role_clause} used its default route {pair}{effort}{cause}."
     return f"subagent '{label}'{role_clause} pinned {pair}{effort}{cause}."
 
 
@@ -4608,8 +4596,6 @@ async def _build_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
-    suggestion_fallback: ModelSpec | None = None,
-    suggestion_fallback_inherited: bool = False,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4633,8 +4619,6 @@ async def _build_child_session(
             cleanup=cleanup,
             profile_lineage=profile_lineage,
             surface=surface,
-            suggestion_fallback=suggestion_fallback,
-            suggestion_fallback_inherited=suggestion_fallback_inherited,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4859,8 +4843,6 @@ async def _construct_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
-    suggestion_fallback: ModelSpec | None = None,
-    suggestion_fallback_inherited: bool = False,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -5384,12 +5366,6 @@ async def _construct_child_session(
             mark_pin = getattr(child_stream, "mark_launch_pin", None)
             if callable(mark_pin):
                 mark_pin(f"{model_spec.provider}/{model_spec.model_id}")
-            if suggestion_fallback is not None:
-                # Child-local: arming the shared parent's stream would give a
-                # completely different turn authority to use the child's tier.
-                arm = getattr(child_stream, "arm_role_suggestion_fallback", None)
-                if callable(arm):
-                    arm(suggestion_fallback, inherited=suggestion_fallback_inherited)
     # Team slot outranks profile, then the child inherits its parent's live
     # decision. The session's explicit slash choice always outranks this pin.
     from local_operator.saver.command import saver_on

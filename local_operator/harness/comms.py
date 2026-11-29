@@ -3832,7 +3832,6 @@ class SubagentComms:
         model_spec: ModelSpec | None = None
         selection_source: str | None = None
         held_back: list[str] = []
-        suggestion_fallback: list[ModelSpec | None] = []
         # Prefer the SELECTION entry point, which also says which layer chose the
         # model: the receipt an operator reads must not call a roster override
         # "role" on a resume while a fresh launch of the same child says "team".
@@ -3869,11 +3868,7 @@ class SubagentComms:
                     # parent's binding (the role-tag provider ceiling) and the
                     # list a held-back edit's reason lands in for the receipt.
                     **(
-                        {
-                            "authority": target.authority,
-                            "notes": held_back,
-                            "suggestion_fallback": suggestion_fallback,
-                        }
+                        {"authority": target.authority, "notes": held_back}
                         if callable(selection)
                         else {}
                     ),
@@ -3892,9 +3887,8 @@ class SubagentComms:
                 model_spec = resolved
         inherited: ModelSpec | None = None
         note = ""
-        if model_spec is None or (suggestion_fallback and suggestion_fallback[0] is None):
+        if model_spec is None:
             inherited, note = self._inherited_model(record)
-        fallback = (suggestion_fallback[0] or inherited) if suggestion_fallback else None
         new_job_id = run_subagent(
             label=record.label,
             prompt=message,
@@ -3914,16 +3908,11 @@ class SubagentComms:
             model_selector=selector,
             selection_source=selection_source,
             selection_notes=held_back,
-            suggestion_fallback=fallback,
-            # Resume pins a resolved lineage model, but not root inheritance.
-            suggestion_fallback_inherited=bool(
-                suggestion_fallback and suggestion_fallback[0] is None and inherited is None
-            ),
             restricted=record.restricted,
-            inherited_model=inherited if model_spec is None else None,
+            inherited_model=inherited,
             target=target,
         )
-        if model_spec is None and (inherited is not None or note):
+        if inherited is not None or note:
             self._resume_models[new_job_id] = (inherited is not None and not note, note)
         # The pause is over the moment its continuation exists. Left set, the
         # old record would keep advertising ``paused`` in the roster forever

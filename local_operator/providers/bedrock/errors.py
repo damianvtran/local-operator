@@ -377,7 +377,6 @@ def provider_error_for(
                 f"{_text(_keys().iam_denied(action=action, resource=resource))} ({shown})",
                 auth_error=False,
                 kind="request",
-                model_unavailable=True,
             )
         if _console_model_access(message):
             # Per-model console setting: the credential is FINE for other
@@ -387,7 +386,6 @@ def provider_error_for(
                 f"{_text(_keys().model_access(model=model, region=region))} ({shown})",
                 auth_error=False,
                 kind="request",
-                model_unavailable=True,
             )
         return ProviderError(
             status or 403,

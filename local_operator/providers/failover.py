@@ -509,7 +509,6 @@ _FAST_MODE_REFUSAL_MARKERS = (
 #: phrasing, never on a bare "invalid"/"not found" (a 400 about an invalid
 #: PARAMETER must stay a request defect). omp carries the same reroll for the
 #: same reason (``isCopilotTransientModelError``).
-_OPENROUTER_NO_MODEL_ENDPOINT = "no endpoints found for"
 _MODEL_ROUTING_FLAP_MARKERS = (
     "is not a valid model id",
     "is not a valid model",
@@ -518,7 +517,7 @@ _MODEL_ROUTING_FLAP_MARKERS = (
     # per-request variants ("No endpoints found that support tool use",
     # "...matching your data policy") — which describe OUR request and will
     # 404 identically on every re-ask — stay request defects (review R3).
-    _OPENROUTER_NO_MODEL_ENDPOINT,
+    "no endpoints found for",
     "model is not available",
     "the model does not exist",
 )
@@ -836,8 +835,9 @@ class ProviderError(RenderedStreamError):
     the wait are composed in only on the way out.
     """
 
-    #: Compatible HTTP and SSE error fields can name a CONTENT verdict before
-    #: the display message is capped (PR #4212, S-7/S-12).
+    #: Set by ``clients.raise_for_status`` when the provider's JSON error fields
+    #: name a CONTENT verdict (PR #4212, S-7/S-12), read before ``message`` is
+    #: capped. Declared here so the stamp is a typed attribute, not a monkey-patch.
     content_verdict_seen: bool = False
 
     #: Stamped only by the SSE parser for the code-less HTTP/2 body-read report.
@@ -858,7 +858,6 @@ class ProviderError(RenderedStreamError):
         transport_cause: BaseException | None = None,
         fail_closed: bool = False,
         block_on_rotate: bool = True,
-        model_unavailable: bool = False,
         provider: str = "",
         model: str = "",
         failover_from: str = "",
@@ -899,9 +898,6 @@ class ProviderError(RenderedStreamError):
         self.block_on_rotate = block_on_rotate
         self.retry_after_ms = retry_after_ms
         self.auth_error = auth_error
-        # Adapter evidence about this model, not the credential or request.
-        # Only the first-dispatch role suggestion gate may act on this fact.
-        self.model_unavailable = model_unavailable
         #: PROVENANCE, not classification: this error was built from a transport
         #: exception this machine's own client raised (:func:`wrap_transport_error`
         #: is the only writer), rather than parsed out of something a provider
@@ -2674,11 +2670,6 @@ class FallbackTarget:
 
     selector: str
     effort: str | None = None
-    # The pre-suggestion route is already resolved, including inheritance and
-    # depth. Configured hops still derive a spec from their selector as before.
-    resolved: ModelSpec | None = dataclasses.field(default=None, compare=False, repr=False)
-    # A pure inherit default would not have had a launch pin without the suggestion.
-    inherited: bool = dataclasses.field(default=False, compare=False, repr=False)
 
 
 def _chain_specificity(key: str, selector: str) -> int | None:
@@ -3322,13 +3313,6 @@ class FailoverRouteState:
     #: ``harness/subagent.py``), because a child's run is one message and the
     #: pin has no later boundary at which it could be re-decided.
     launch_pin: str | None = None
-    #: One child-local, launch-authorized alternative. Only the first wire
-    #: attempt may spend it; it is not a configured hop or a provider probe.
-    role_suggestion_fallback: FallbackTarget | None = None
-    # Once the old route serves, it owns later walks even if a configured hop
-    # becomes active. This one-child authority never survives a model switch.
-    role_suggestion_default: FallbackTarget | None = None
-    role_suggestion_epoch: int = 0
     #: Per-target bench: ``(selector, effort) -> earliest ms it may be asked
     #: again``. Written when a FALLBACK target exhausts its provider during a
     #: walk, consulted by the next walk's first pass and by preflight's
@@ -3361,13 +3345,6 @@ class FailoverRouteState:
     #: notice and to switching its own dial off, so the band stops asserting
     #: ``fast`` over requests that are being served standard.
     on_fast_refused: Callable[[str, str], Awaitable[None] | None] | None = None
-
-    @property
-    def routing_pin(self) -> str | None:
-        default = self.role_suggestion_default
-        if default is not None:
-            return None if default.inherited else default.selector
-        return self.launch_pin
 
     def fast_refused_for(self, selector: str) -> bool:
         return selector in self.fast_refused
@@ -3629,7 +3606,7 @@ def settle_reason_for_target(
     else:
         status = f" HTTP {reported.status}" if reported.status else ""
         reason = f"provider failure: {reported.kind or 'unknown'}{status}"
-    pin = route_state.routing_pin
+    pin = route_state.launch_pin
     if pin is not None and pinned_family_rank(pin, target.selector) == PIN_FAMILY_CROSS_VENDOR:
         # "Loudly" for the cross-family opt-in: a pinned child crossing to
         # another vendor states it in the reason every reader forwards.
@@ -4358,95 +4335,6 @@ async def stream_with_failover(
         )
 
 
-class _RoleSuggestionWalk:
-    """One launch-authorized alternative, never a second retry chain.
-
-    Only the first dispatch may nominate it. Any provider event, cancellation,
-    or newer explicit selection shuts that window; a serving default stays
-    available for this child's later tool batches until the operator switches.
-    """
-
-    def __init__(self, state: FailoverRouteState) -> None:
-        self.state = state
-        self.epoch = state.role_suggestion_epoch
-        self.first_default: FallbackTarget | None = None
-        self.candidate: FallbackTarget | None = None
-        self.reason = ""
-
-    def current(self) -> bool:
-        return self.state.role_suggestion_epoch == self.epoch
-
-    def can_dispatch(self, target: FallbackTarget) -> bool:
-        return self.current() and target is self.candidate
-
-    def dispatch(self, eligible: bool) -> None:
-        candidate = self.state.role_suggestion_fallback
-        self.state.role_suggestion_fallback = None
-        self.first_default = candidate if self.current() and eligible else None
-
-    def decline(self, error: ProviderError, signal: AbortSignal | None) -> FallbackTarget | None:
-        if (
-            self.first_default is None
-            or not self.current()
-            or (signal is not None and signal.aborted)
-        ):
-            return None
-        denial = _role_suggestion_access_denial(error)
-        if denial is None:
-            return None
-        self.candidate, self.first_default = self.first_default, None
-        self.reason = f"role suggestion skipped: {denial}"
-        return self.candidate
-
-    def take_output_reason(self, target: FallbackTarget, signal: AbortSignal | None) -> str:
-        # Announce only a target that produced a response, not a prospective hop.
-        applied = (
-            target is self.candidate and self.current() and (signal is None or not signal.aborted)
-        )
-        self.first_default = self.candidate = None
-        return self.reason if applied else ""
-
-
-def _role_suggestion_access_denial(error: ProviderError) -> str | None:
-    """Positive access refusal, not arbitrary 4xx, quota, or a safety verdict."""
-    if not error.request_sent or error.fail_closed or _has_content_verdict(error):
-        return None
-    text = error.message.casefold()
-    if error.status == 403:
-        model_access = (
-            "model access denied",
-            "not have access to model",
-            "not have access to the model",
-            "not have access to this model",
-            "not authorized to use this model",
-        )
-        if error.model_unavailable or (
-            error.kind == "auth" and any(phrase in text for phrase in model_access)
-        ):
-            return "provider denied model access (HTTP 403)"
-    if error.status in (400, 404) and (
-        error.model_unavailable
-        or (
-            error.status == 404
-            and error.provider == "openrouter"
-            # The existing routing marker also matches longer sentences.
-            # Only the model-level denial qualifies, not a request constraint.
-            and text.removesuffix(".")
-            == f"{_OPENROUTER_NO_MODEL_ENDPOINT} {error.model.casefold()}"
-        )
-        or any(
-            phrase in text
-            for phrase in ("model not found", "the model does not exist", "is not a valid model id")
-        )
-    ):
-        return f"provider couldn't route the selected model (HTTP {error.status})"
-    return None
-
-
-def _has_content_verdict(error: ProviderError) -> bool:
-    return error.content_verdict_seen or names_content_verdict(error.message)
-
-
 async def _stream_with_failover_events(
     request: ChatRequest,
     auth: FailoverAuthStore,
@@ -4480,6 +4368,8 @@ async def _stream_with_failover_events(
     :func:`error_report_score` — when every option is spent.
     """
     retry = RetrySettings.from_settings(settings)
+    primary_selector = _selector_for_request(request)
+    primary_target = FallbackTarget(primary_selector, request.model.reasoning_effort)
 
     if request.isolated:
         # DECORATION: at most one attempt on the model it named — with one
@@ -4534,24 +4424,13 @@ async def _stream_with_failover_events(
     # path is older than this one and is left exactly as it was.
     isolated_auth_resolved = False
 
-    retained_default = route_state.role_suggestion_default if route_state is not None else None
-    declined = route_state.launch_pin if route_state is not None and retained_default else None
-    if retained_default is not None and retained_default.resolved is not None:
-        # Start a NEW walk on the serving default, including its depth, pin
-        # policy and configured chain. The original refusal walk never grows
-        # that chain, and activating a downstream hop cannot revive the suggestion.
-        request = request.with_model(retained_default.resolved)
-    primary_selector = _selector_for_request(request)
-    primary_target = FallbackTarget(primary_selector, request.model.reasoning_effort)
-    pin_selector = route_state.routing_pin if route_state is not None else None
+    # PIN MARKER: a child launched on a resolved model carries the model it
+    # was launched on (``FailoverRouteState.launch_pin``, set once at child
+    # build by ``harness/subagent.py``). Every pin policy below is gated on
+    # it; a parent session and an inherit-child never carry one, so their
+    # routing stays byte-for-byte unchanged.
+    pin_selector = route_state.launch_pin if route_state is not None else None
     pinned = pin_selector is not None
-
-    def default_withdrawn() -> bool:
-        return (
-            retained_default is not None
-            and route_state is not None
-            and route_state.role_suggestion_default is not retained_default
-        )
 
     targets = [primary_target]
     # Pin policy state; the tail of the walk reads it to raise a legible
@@ -4579,8 +4458,6 @@ async def _stream_with_failover_events(
             candidates = expand_fallback_targets(
                 primary_selector, chain, primary_effort=request.model.reasoning_effort
             )
-            if declined is not None:
-                candidates = [hop for hop in candidates if hop.selector != declined]
             if pinned and pin_selector is not None:
                 # A PINNED child descends in same-family order; under the
                 # explicit strict opt-in it never enters a cross-vendor
@@ -4723,31 +4600,16 @@ async def _stream_with_failover_events(
     # the REQUEST, not a target -- once it is spent the walk raises rather
     # than hopping, so no hop can inherit or reset it.
     media_download_retries = 0
-    soft = (
-        _RoleSuggestionWalk(route_state)
-        if route_state is not None and route_state.role_suggestion_fallback is not None
-        else None
-    )
     while pending:
         target = pending.pop(0)
         selector = target.selector
         if signal is not None and signal.aborted:
             raise ProviderError(None, signal.reason or "aborted", retryable=False, kind="aborted")
-        if default_withdrawn():
-            break
 
         is_primary = selector == primary_selector
-        if target.resolved is not None and (soft is None or not soft.can_dispatch(target)):
-            # A hub pick superseded the old launch, or a configured hop already
-            # produced output. Neither permits reaching the implicit default.
-            continue
         provider, _model_id = parse_selector(selector)
         route_key = (selector, target.effort)
-        spec = (
-            request.model
-            if target == primary_target
-            else target.resolved or spec_for_target(request.model, target)
-        )
+        spec = request.model if target == primary_target else spec_for_target(request.model, target)
         walked.add(route_key)
         if (
             looped_back
@@ -4797,16 +4659,7 @@ async def _stream_with_failover_events(
             current_request = current_request.with_model(
                 current_request.model.model_copy(update={"fast_mode": False})
             )
-        if default_withdrawn():
-            break
-        if route_state is not None and target != primary_target and target.resolved is None:
-            # Only the launch-local default authorized this chain. Like that
-            # default, its active hop must not become a transcript resume pin.
-            active_target = (
-                dataclasses.replace(target, resolved=spec)
-                if retained_default is not None
-                else target
-            )
+        if route_state is not None and target != primary_target:
             cooldown_ms = max(60_000, reported.retry_after_ms or 0) if reported else 60_000
             # A pin placed on quota evidence (a 429 walk, not a transport
             # outage) is re-probed at every message boundary: the usage
@@ -4815,7 +4668,7 @@ async def _stream_with_failover_events(
             # glue the session to this fallback a whole day past the
             # primary's window reopening. Transport pins keep the cooldown.
             await route_state.activate(
-                active_target,
+                target,
                 settle_reason_for_target(route_state, target, reported),
                 cooldown_ms=cooldown_ms,
                 quota=reported is not None and reported.kind == "quota",
@@ -5121,28 +4974,9 @@ async def _stream_with_failover_events(
                     )
                     scope = scope_for(current_request, key, access) if callable(scope_for) else None
                     turn_state.observe_attempt(*(scope or ("", "")))
-                if default_withdrawn():
-                    break
-                if soft is not None:
-                    # Credential/client preparation can yield to a hub pick.
-                    if target.resolved is not None and not soft.can_dispatch(target):
-                        break
-                    soft.dispatch(
-                        target == primary_target
-                        and pin_selector == primary_selector
-                        and request.purpose == "turn"
-                        and not request.replayable
-                        and not request.has_one_turn_secrets
-                        and retry.enabled
-                        and retry.model_fallback
-                    )
                 async for event in capture_wire_stream(
                     client.stream(current_request, key, oauth_access=access), attempt_hint
                 ):
-                    reason = soft.take_output_reason(target, signal) if soft is not None else ""
-                    if reason and route_state is not None:
-                        route_state.role_suggestion_default = target
-                        await route_state.activate(target, reason)
                     if receipt_pending:
                         # The encoder has run, even when its wire has no native
                         # opener. For an unsupported adapter this fresh capture
@@ -5203,13 +5037,12 @@ async def _stream_with_failover_events(
                 # ``is_model_routing_flap``). Recorded for isolated errands too;
                 # a naming call's 200 is exactly as much proof the id exists.
                 note_selector_served(spec)
-                if route_state is not None and target == primary_target and not default_withdrawn():
-                    # Settle the route that actually recovered. Clearing a
-                    # retained default here would advertise the declined suggestion.
-                    if retained_default is not None:
-                        await route_state.activate(retained_default, "primary model recovered")
-                    else:
-                        await route_state.clear_settled("primary model recovered")
+                if route_state is not None and target == primary_target:
+                    # Settled, not silent: while a fallback was pinned the front
+                    # end has been displaying THAT model, so the primary serving
+                    # again is exactly the edge its display needs. A no-op when
+                    # nothing was pinned (see `clear_settled`).
+                    await route_state.clear_settled("primary model recovered")
                 if route_state is not None:
                     # Serving a request is the affirmative signal that ends a
                     # bench: whatever exhausted this target's provider has
@@ -5288,17 +5121,6 @@ async def _stream_with_failover_events(
                     # selector holds and the error does not.
                     _mark_mid_stream_connectivity(exc, provider=provider)
                     raise
-                if (
-                    (soft is not None or retained_default is not None)
-                    and _has_content_verdict(exc)
-                    and not (exc.kind == "request" and is_input_refusal(exc))
-                ):
-                    # The first response can be a structured refusal with no
-                    # stream events. Do not replay that verdict on another
-                    # credential or route. A recognized input refusal keeps
-                    # its existing same-credential degradation below.
-                    record(exc, primary=is_primary, target=target)
-                    raise
                 if is_fast_mode_refusal_for(
                     exc, fast_requested=bool(getattr(current_request.model, "fast_mode", False))
                 ):
@@ -5340,13 +5162,6 @@ async def _stream_with_failover_events(
                         await route_state.record_fast_refusal(refused_selector, exc.message)
                     retry_same_key = True
                     continue
-                if soft is not None and (default := soft.decline(exc, signal)) is not None:
-                    # Keep configured targets ahead of the implicit default;
-                    # this scoped denial is not evidence against the credential.
-                    if default not in targets:
-                        pending.append(default)
-                    record(exc, primary=is_primary, target=target)
-                    break
                 if (
                     retry.enabled
                     # Only the request KIND: a relayed 404 that clients.py has
@@ -5815,8 +5630,6 @@ async def _stream_with_failover_events(
                 return
 
         # Provider exhausted — walk on to the next fallback selector.
-        if default_withdrawn():
-            break
 
         if route_state is not None and target != primary_target:
             # Bench the exhausted fallback so the next message boundary does
