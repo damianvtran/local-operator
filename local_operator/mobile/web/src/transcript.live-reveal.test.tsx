@@ -427,41 +427,61 @@ it.each(["epoch", "hidden", "reduced motion", "rewrite", "unmount", "stopped wit
 	},
 );
 
-it("follows snapshot growth when pinned, not a fade timer or a reader in history", async () => {
-	render(<Probe />);
+it.each(["assistant", "tool"] as const)("follows snapshot growth once with a %s tail, only while pinned", async (tailKind) => {
+	sessionStorage.removeItem(`lo-mobile-scroll:${SID}:root`);
+	const view = render(<Probe />);
 	await settleStream();
 	const source = Stream.instances[0];
-	await frame(source, 1, [history, row("answer", "Start here")]);
+	// ProjectionFold emits this shape when ToolCallCompose lands before the
+	// open assistant's next text delta. The tool remains last and byte-identical.
+	const tool = row("tc-fixture-call", "", {
+		kind: "tool", tool_call_id: "fixture-call", tool_name: "read_file",
+		tool_state: "composing", summary: "dictating read_file", final: true,
+	});
+	const trailing = tailKind === "tool" ? [tool] : [];
+	const snapshot = (text: string) => [history, row("answer", text), ...trailing];
+	const seed = "Start here";
+	await frame(source, 1, snapshot(seed));
 	const scroller = document.querySelector<HTMLElement>(".lo-scroll")!;
-	const height = () => 2000 + (anchor("answer")?.textContent?.length ?? 0) * 4;
 	const viewport = 300;
+	const answerTop = 1800;
+	const toolHeight = trailing.length ? 40 : 0;
+	const answerHeight = () => 260 + Math.floor((anchor("answer")?.textContent?.length ?? 0) / 45) * 20;
+	const height = () => answerTop + answerHeight() + toolHeight;
 	let top = height() - viewport;
 	const writes: number[] = [];
-	// happy-dom has no layout. Give the tail follow the geometry and clamping
-	// of a real scroller, and model stationary content coordinates for the
-	// history reader as it observes the same snapshot growth.
+	// Model wrapping and scroll clamping; happy-dom has no layout. The
+	// assistant starts nearest the pinned viewport's top, so the generic
+	// anchor sees no movement when that row grows downward and pushes the tool.
 	Object.defineProperties(scroller, {
 		scrollHeight: { get: height }, clientHeight: { value: viewport },
 		scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, height() - viewport); writes.push(top); } },
 	});
-	for (const id of ["history", "answer"]) {
-		vi.spyOn(anchor(id)!, "getBoundingClientRect").mockImplementation(() =>
-			new DOMRect(0, (id === "history" ? 0 : 200) - top, 390, id === "history" ? 200 : height() - 200));
+	vi.spyOn(anchor("history")!, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, -top, 390, answerTop));
+	vi.spyOn(anchor("answer")!, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, answerTop - top, 390, answerHeight()));
+	if (trailing.length) {
+		vi.spyOn(anchor(tool.id)!, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, height() - toolHeight - top, 390, toolHeight));
 	}
-	const live = `Start here ${longSuffix}`;
-	await frame(source, 2, [history, row("answer", live)]);
+	await frame(source, 2, snapshot(seed)); // measure before growth; same content must not write
+	expect(writes).toEqual([]);
+	const live = `${seed} ${longSuffix}`;
+	await frame(source, 3, snapshot(live));
 	expect(anchor("answer")?.textContent).toBe(live);
 	expect(top).toBe(height() - viewport);
+	expect(writes).toEqual([top]);
 	writes.length = 0;
 	await finishEffects();
 	expect(writes).toEqual([]);
 	top = 140;
 	act(() => { scroller.dispatchEvent(new Event("scroll")); });
+	const chip = () => view.queryByRole("button", { name: "Jump to latest" });
+	expect(chip()).toBeNull();
 	const next = `${live} ${longSuffix}`;
-	await frame(source, 3, [history, row("answer", next)]);
+	await frame(source, 4, snapshot(next));
 	expect(anchor("answer")?.textContent).toBe(next);
 	expect(top).toBe(140);
 	expect(writes).toEqual([]);
+	expect(chip()).not.toBeNull();
 });
 
 it("seeds a reported outage's recovery frame without fading and reveals its first fresh append", async () => {

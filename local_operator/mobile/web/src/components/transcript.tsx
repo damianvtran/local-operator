@@ -784,19 +784,30 @@ export function Transcript({
 		});
 	}, [scrollKey]);
 
-	/* The auto-scroll trigger. It must fire ONLY when the transcript actually
-	   grew or the tail streamed more text — never on a same-content re-render.
-	   The projection SSE sends a fresh `entries` array identity on every
-	   repaint, so an effect that depends on the array runs constantly; an
-	   expansion that re-rendered then snapped scrollTop to the very bottom
-	   and the tapped row flew off-screen (read as "the screen went blank"). */
+	/* Fire only on content growth, never on a same-content re-render. SSE
+	   sends a fresh `entries` array identity on every repaint. Depending on
+	   it let a tapped expansion snap the reader to the bottom and throw the
+	   expanded row off-screen (read as "the screen went blank"). */
 	const tail = entries[entries.length - 1];
+	/* A tool can become the tail while the fold is still appending to the
+	   assistant above it. Read just the latest assistant's length from this
+	   snapshot, not held history. Keep it through finalization: an equal-text
+	   final above the tool must not trigger another follow. */
+	let assistantLength = 0;
+	if (tail?.kind !== "assistant") {
+		for (let i = entries.length - 2; i >= 0; i -= 1) {
+			const entry = entries[i];
+			if (entry.kind !== "assistant") continue;
+			assistantLength = entry.text?.length ?? 0;
+			break;
+		}
+	}
 	/* The pending row is part of the tail for the SAME reason a new entry is: a
 	   row that appeared below the fold with no scroll is a send the user watches
 	   happen off-screen. Keyed by id, so resolution (which swaps the pending row
 	   for the real one, one entry longer) is a change here too. */
 	const pendingKey = pending.map((echo) => echo.commandId).join(",");
-	const growthSignal = `${entries.length}:${tail?.id ?? ""}:${tail?.text?.length ?? 0}:${tail?.final ?? ""}:${pendingKey}`;
+	const growthSignal = `${entries.length}:${tail?.id ?? ""}:${tail?.text?.length ?? 0}:${tail?.final ?? ""}:${assistantLength}:${pendingKey}`;
 	/* THE WAY BACK TO THE TAIL, and the two states it is decided from. `seen` is
 	   the content key at the reader's last pinned frame: the chip is offered when
 	   `growthSignal` moves away from it while they are NOT pinned (`jumpOffered`,
