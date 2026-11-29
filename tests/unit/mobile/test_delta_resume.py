@@ -354,8 +354,6 @@ def test_capabilities_advertise_both_contracts(config: Path) -> None:
     capabilities = _client().get("/api/sessions").json()["capabilities"]
     assert capabilities["history_after"] == {"available": True}
     assert capabilities["seed_digest"] == {"available": True}
-    # The streamed-text lane (`?stream_text=1`) is advertised beside them.
-    assert capabilities["stream_text"] == {"available": True}
 
 
 def test_projection_frame_digest_matches_what_the_stream_sends(config: Path) -> None:

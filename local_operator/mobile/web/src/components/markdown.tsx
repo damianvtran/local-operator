@@ -20,8 +20,7 @@ import { diagramKey, shouldDrawDiagram } from "../lib/diagram-fence";
 import { DiagramBlock } from "./diagram-block";
 import { AskIdChip } from "./ask-id";
 import { askIdSegments, isAskId } from "../lib/ask-chip";
-import { usePacedText } from "../lib/use-paced-text";
-import { DRAINING_ATTRIBUTE, allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
+import { allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
 
 /* ------------------------------------------------------------------ */
 /* Inline                                                             */
@@ -58,29 +57,6 @@ function proseBoundary(text: string, at: number): number | undefined {
 	// Keep a leading separator on the new span so an ordinary word append
 	// does not even write to the existing prefix text node.
 	return gap ? at + gap.index : undefined;
-}
-
-/** A word with the whitespace BEFORE it (it fades in with its word); an ideograph is its own word. */
-const WORD_PIECE = /\s*(?:[\u3040-\u30ff\u3400-\u9fff]|[^\s\u3040-\u30ff\u3400-\u9fff]+)/gu;
-const MAX_WORD_SPANS = 24;
-/**
- * A suffix of one word stays a text node; a longer one becomes word spans so
- * `revealText` can start their fades a few ms apart (a lump then enters as a
- * sweep, not as one block). Bounded at MAX_WORD_SPANS spans per suffix: a first
- * paint of thousands of words groups neighbours rather than building thousands of
- * nodes. The pieces concatenate to exactly `piece` (trailing whitespace rides the
- * last word), so the text is unchanged.
- */
-function splitWords(piece: string): ReactNode {
-	const tokens = piece.match(WORD_PIECE);
-	if (!tokens || tokens.length < 2) return piece;
-	tokens[tokens.length - 1] += piece.slice(tokens.join("").length);
-	const group = Math.ceil(tokens.length / MAX_WORD_SPANS);
-	const spans: ReactNode[] = [];
-	for (let i = 0; i < tokens.length; i += group) {
-		spans.push(<span key={i} data-word="">{tokens.slice(i, i + group).join("")}</span>);
-	}
-	return spans;
 }
 
 const Prose = memo(function Prose({ text, from }: { text: string; from?: number }) {
@@ -123,8 +99,11 @@ const Prose = memo(function Prose({ text, from }: { text: string; from?: number 
 		const reveal: ProseReveal = {
 			node: null, settled: false,
 			attach(node) {
+				const detached = reveal.node;
 				reveal.node = node;
-				if (node) revealText(node, () => {
+				// A rewrite can drop the span before the row's layout effect runs.
+				if (!node) settleReveals(detached, { subtree: false });
+				else revealText(node, () => {
 					if (reveal.node !== node) return;
 					reveal.settled = true;
 					retire();
@@ -146,7 +125,7 @@ const Prose = memo(function Prose({ text, from }: { text: string; from?: number 
 	return <SelectionGuard scope={() => compacting}>
 		{parts.map(({ start, reveal }, i) => {
 			const piece = text.slice(start, parts[i + 1]?.start);
-			return reveal ? <span key={start} ref={reveal.attach}>{splitWords(piece)}</span> : <Fragment key={start}>{piece}</Fragment>;
+			return reveal ? <span key={start} ref={reveal.attach}>{piece}</span> : <Fragment key={start}>{piece}</Fragment>;
 		})}
 	</SelectionGuard>;
 });
@@ -817,33 +796,29 @@ function diagramOwner(block: Block) {
 	return owner;
 }
 
-/**
- * `live` marks the answer that is still streaming. It does two things: the
- * received `text` is released at a word-by-word pace (`usePacedText`) instead of
- * in the lumps the transport delivers, and each appended suffix fades in
- * (`stream-reveal.ts`). Everything below renders `shown`, a prefix of `text`
- * that becomes `text` itself the moment `live` goes false, so settled output is
- * byte-identical to the received text.
- */
-export const Markdown = memo(function Markdown({ text: received, live = false, askChips = false }: { text: string; live?: boolean; askChips?: boolean }) {
+/** Render the entire received string, even in the first and final commits.
+ * `live` enables opacity effects on an append; the parser (not a clock) handles
+ * incomplete Markdown. A final render starts no new effects, and Transcript
+ * decides whether the ones already running survived the snapshot boundary. */
+export const Markdown = memo(function Markdown({ text, live = false, askChips = false }: { text: string; live?: boolean; askChips?: boolean }) {
 	const root = useRef<HTMLDivElement>(null);
-	const { text, draining } = usePacedText(received, live, root);
-	// A row that turned final still fading in the tail it had held back keeps the
-	// reveal on: `live` alone would dump that tail unfaded and cancel the ramps
-	// still running on the words just before it (design review D1).
-	const revealing = live || draining;
 	const committed = useRef<ParsedMarkdown | null>(null);
 	const previous = committed.current;
 	const blocks = parseMarkdown(text, previous);
 	const append = previous && text.startsWith(previous.text);
 	const grew = !!append && previous.text.length < text.length;
-	const from = revealing && grew && allowsReveal() ? previous.text.length : undefined;
+	const from = live && grew && allowsReveal() ? previous.text.length : undefined;
 	useLayoutEffect(() => {
-		if (!revealing || (previous && !append)) settleReveals(root.current);
+		// A sidecar can replace a prose segment independently of the row text.
+		if (previous && !append) settleReveals(root.current);
 		committed.current = { text, blocks };
-	}, [text, revealing, blocks, previous, append]);
+	}, [text, blocks, previous, append]);
+	useLayoutEffect(() => {
+		const node = root.current;
+		return () => settleReveals(node);
+	}, []);
 	const diagramSeen = new Map<string, number>();
-	return <div ref={root} className="flex min-w-0 flex-col gap-1.5 break-words" {...(draining ? { [DRAINING_ATTRIBUTE]: "" } : {})}>
+	return <div ref={root} className="flex min-w-0 flex-col gap-1.5 break-words">
 		<SelectionGuard scope={() => grew ? root.current : null}>
 			{/* A burst can complete pages in one snapshot. Reveal the tail, not a
 			    separate animation on every just-arrived block or line. */}
