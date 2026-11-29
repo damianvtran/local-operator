@@ -32,14 +32,16 @@
  *    character per frame while anything is held, so the head of every delta shows
  *    at once.
  *  - HARD LAG BOUND. Whatever arrived `MAX_LAG_MS` ago is shown now, wherever
- *    it ends (a half word included): the display is never more than ~5 frames of
- *    120 Hz behind receipt, however large a burst is.
+ *    it ends (a half word included): the display is never more than ~10 frames
+ *    of 120 Hz behind receipt, however large a burst is (a table row, which is
+ *    released whole, has the longer `TABLE_HOLD_MS`).
  *  - PARTIAL WORDS ARE RELEASED (a half-received "wor" then "ds" is what the
- *    model itself emitted); only cuts that would draw something WRONG are held
- *    (each hold is bounded by the lag bound): a markup-only prefix (`##`, `-`,
- *    "```") renders as an empty block, an open inline-markup word (`**bo`) as
- *    literal asterisks, a table row as raw pipes, a cluster cut in two as a
- *    broken glyph.
+ *    model itself emitted); only cuts that would draw something WRONG are held,
+ *    each for a bounded time: a markup-only prefix (`##`, `-`, "```") renders as
+ *    an empty block, a table row as raw pipes (both bounded by the lag bound;
+ *    rows by `TABLE_HOLD_MS`), an open inline-markup word (`**bo`) as literal
+ *    asterisks (bounded by the short `MARKUP_HOLD_MS`), a cluster cut in two as
+ *    a broken glyph (never shown).
  *
  * It is the web twin of the mobile app's `paced-reveal.ts`
  * (damianvtran/local-operator-mobile#399) in contract, NOT a copy (no
@@ -68,6 +70,26 @@ export const FRAME_MS = 1000 / 60;
 export const TAU_MS = 60;
 /** No text waits longer than this after the delta/snapshot that delivered it. */
 export const MAX_LAG_MS = 80;
+/**
+ * How long an open inline-markup word (`**bo`, `[text](ur`) is held for its closing
+ * mark before its raw text is shown. Measured on the bench (a 14k-char synthetic
+ * answer, 311 chars/s): holding such a word for the whole lag bound made the
+ * display trail by up to 80 ms at every link and code span (a link is ~125 ms of
+ * arrival), p95 lag ~97 ms; a bold word closes inside two frames. So the hold is
+ * short: long enough for `**word**` and one-token spans, short enough that a link
+ * or code span streams in (as plain text, restyled when it closes) instead of
+ * stalling the line.
+ */
+export const MARKUP_HOLD_MS = 32;
+/**
+ * A table row is released whole, and a row is ~35 characters: at a realistic
+ * 300 chars/s that is ~115 ms of arrival, longer than `MAX_LAG_MS`, so under the
+ * general bound every row would be forced out half-written (raw pipes) before it
+ * could complete, which is exactly what whole-row release exists to prevent. Rows
+ * (and the header+delimiter+first row opening) therefore get their own, longer
+ * bound; it only applies while the cursor sits on a table row unit.
+ */
+export const TABLE_HOLD_MS = 200;
 /** Time constant (ms) of the arrival-rate estimate; short enough to follow a model speeding up, long enough to ride out one lumpy gap. */
 const RATE_TAU_MS = 150;
 /** A gap longer than this since the last push is treated as this long when sampling the rate (an idle spell is not a slow stream). */
@@ -253,7 +275,9 @@ function clusterSafe(text: string, from: number, end: number): number {
  * `forced` is the lag bound: everything already late is shown, wherever it
  * ends, except that a code point or cluster is never cut in two.
  */
-function safeEnd(text: string, from: number, target: number, forced: boolean, final: boolean): number {
+function safeEnd(
+	text: string, from: number, target: number, forced: boolean, final: boolean, holdMarkup = true,
+): number {
 	const length = text.length;
 	let end = Math.min(target, length);
 	if (!forced) {
@@ -272,7 +296,7 @@ function safeEnd(text: string, from: number, target: number, forced: boolean, fi
 		if (end < length && !WHITESPACE.test(text[end] ?? " ") && !WHITESPACE.test(text[end - 1] ?? " ")) {
 			let wordStart = end;
 			while (wordStart > from && !WHITESPACE.test(text[wordStart - 1] ?? " ")) wordStart--;
-			if (INLINE_MARKUP_OPEN.test(text.slice(wordStart, wordStart + 1)) && !final) end = wordStart;
+			if (holdMarkup && !final && INLINE_MARKUP_OPEN.test(text.slice(wordStart, wordStart + 1))) end = wordStart;
 		}
 		// A markup-only prefix (`##`, `- `, "```") draws an empty block: wait for its word.
 		const slice = text.slice(from, end);
@@ -377,12 +401,16 @@ export class PacedReveal {
 		// The stream's own rate for this frame, plus a share of what is behind.
 		const owed = this.rate * dt + backlog * (1 - Math.exp(-dt / TAU_MS));
 		const target = this.cursor + Math.max(1, Math.ceil(owed));
-		let next = safeEnd(this.text, this.cursor, target, false, this.final);
-		// The lag bound: whatever arrived MAX_LAG_MS ago is shown now, wherever it
-		// ends (a hold above, a half word, a half row), short of splitting a cluster.
+		// How long the oldest held text has waited, and which bound applies to it.
+		const oldest = this.arrivals.find((arrival) => arrival.len > this.cursor);
+		const waited = oldest ? now - oldest.at : 0;
+		const bound = tableRowEnd(this.text, this.cursor, this.final) !== undefined ? TABLE_HOLD_MS : MAX_LAG_MS;
+		let next = safeEnd(this.text, this.cursor, target, false, this.final, waited < MARKUP_HOLD_MS);
+		// The lag bound: whatever arrived `bound` ago is shown now, wherever it ends
+		// (a hold above, a half word, a half row), short of splitting a cluster.
 		let late = this.cursor;
 		for (const arrival of this.arrivals) {
-			if (now - arrival.at >= MAX_LAG_MS && arrival.len > late) late = arrival.len;
+			if (now - arrival.at >= bound && arrival.len > late) late = arrival.len;
 		}
 		if (late > next) next = safeEnd(this.text, this.cursor, late, true, this.final);
 		return this.reveal(next);

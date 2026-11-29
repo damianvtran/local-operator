@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_LAG_MS, PacedReveal, FRAME_MS, unitEnd } from "./paced-reveal";
+import { MARKUP_HOLD_MS, MAX_LAG_MS, PacedReveal, FRAME_MS, TABLE_HOLD_MS, unitEnd } from "./paced-reveal";
 
 /** Drive a reveal the way the hook does: ticks every FRAME_MS until idle. */
 function drain(reveal: PacedReveal, from: number, limitMs = 5000): { at: number; shown: string }[] {
@@ -200,28 +200,72 @@ describe("PacedReveal", () => {
 		}
 	});
 
-	it("holds a markup-only prefix and an open inline-markup word, until the lag bound", () => {
+	it("holds a markup-only prefix until its word arrives (bounded by the lag bound)", () => {
 		const reveal = new PacedReveal("Intro ", 0, true);
 		reveal.push("Intro ## ", 10);
 		// A bare `##` would paint an empty heading.
 		for (let now = 10 + FRAME_MS; now < 10 + MAX_LAG_MS - 1; now += FRAME_MS) reveal.tick(now);
 		expect(reveal.shown()).toBe("Intro ");
-		reveal.push("Intro ## Title **bo", 40);
-		for (let now = 40 + FRAME_MS; now < 40 + MAX_LAG_MS - 1; now += FRAME_MS) reveal.tick(now);
-		// The heading text shows with its markup; the half-open bold word does not.
-		expect(reveal.shown().startsWith("Intro ## Title")).toBe(true);
-		expect(reveal.shown().includes("**")).toBe(false);
-		reveal.push("Intro ## Title **bold** word", 60);
-		for (let now = 60 + FRAME_MS; !reveal.idle() && now < 300; now += FRAME_MS) reveal.tick(now);
-		expect(reveal.shown()).toBe("Intro ## Title **bold** word");
+		reveal.push("Intro ## Title more", 40);
+		for (let now = 40 + FRAME_MS; !reveal.idle() && now < 300; now += FRAME_MS) reveal.tick(now);
+		expect(reveal.shown()).toBe("Intro ## Title more");
 	});
 
-	it("bounds every hold by the lag bound: a half word nobody finishes is shown", () => {
+	it("holds an open inline-markup word only for MARKUP_HOLD_MS, then shows it as plain text", () => {
+		const reveal = new PacedReveal("Hi ", 0, true);
+		reveal.push("Hi **bo", 100);
+		// Inside the hold nothing of the half-open bold word is shown ...
+		expect(reveal.tick(100 + FRAME_MS)).toBe(false);
+		expect(reveal.shown()).toBe("Hi ");
+		// ... a closing mark inside it releases the whole word ...
+		reveal.push("Hi **bold** ok", 110);
+		for (let now = 110 + FRAME_MS; !reveal.idle() && now < 300; now += FRAME_MS) reveal.tick(now);
+		expect(reveal.shown()).toBe("Hi **bold** ok");
+		// ... and one that never closes (a long link) is not allowed to stall the line.
+		const link = new PacedReveal("See ", 0, true);
+		link.push("See [message](https://exa", 200);
+		let shownAt = -1;
+		for (let now = 200 + FRAME_MS; now < 200 + MAX_LAG_MS && shownAt < 0; now += FRAME_MS) {
+			if (link.tick(now)) shownAt = now - 200;
+		}
+		expect(shownAt).toBeGreaterThanOrEqual(MARKUP_HOLD_MS);
+		expect(shownAt).toBeLessThan(MARKUP_HOLD_MS + 2 * FRAME_MS + 1);
+	});
+
+	it("bounds every hold: text nobody completes is shown by the lag bound", () => {
 		const reveal = new PacedReveal("Hi ", 0, true);
 		reveal.push("Hi **partia", 100);
 		expect(reveal.tick(100 + FRAME_MS)).toBe(false); // open markup word: held
-		expect(reveal.tick(100 + MAX_LAG_MS)).toBe(true);
+		for (let now = 100 + 2 * FRAME_MS; !reveal.idle() && now < 100 + MAX_LAG_MS + FRAME_MS; now += FRAME_MS) reveal.tick(now);
 		expect(reveal.shown()).toBe("Hi **partia");
+	});
+
+	it("gives a table row its own, longer bound: whole rows at a realistic model speed", () => {
+		// 311 chars/s: a 35-char row takes ~115 ms to arrive, longer than MAX_LAG_MS.
+		const head = "Intro words.\n\n";
+		const rows = ["| Metric | Value | Note |\n", "| --- | --- | --- |\n", "| alpha | 12 ms | `gate` |\n", "| beta | 90 ms | `node` |\n", "| gamma | 7 ms | `span` |\n"];
+		const reveal = new PacedReveal(head, 0, true);
+		let text = head;
+		const seen: string[] = [];
+		let now = 0;
+		for (const row of rows) {
+			for (const ch of row) {
+				text += ch;
+				const arrival = now + 1000 / 311;
+				reveal.push(text, arrival);
+				for (; now + FRAME_MS / 2 <= arrival; now += FRAME_MS / 2) reveal.tick(now + FRAME_MS / 2);
+				now = arrival;
+				seen.push(reveal.shown());
+			}
+		}
+		// No frame ever shows a half row (raw pipes): every pipe line on screen is complete.
+		for (const shown of seen) {
+			const lines = shown.slice(head.length).split("\n");
+			for (const line of lines.slice(0, -1)) expect(line.trimEnd().endsWith("|")).toBe(true);
+			const partial = lines.at(-1) ?? "";
+			expect(partial === "" || !partial.startsWith("|")).toBe(true);
+		}
+		expect(TABLE_HOLD_MS).toBeGreaterThan(MAX_LAG_MS);
 	});
 
 	it("never cuts a surrogate pair or a joiner sequence", () => {

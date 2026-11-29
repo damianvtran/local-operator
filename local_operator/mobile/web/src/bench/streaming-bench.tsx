@@ -190,6 +190,10 @@ async function run() {
 	/* per-frame sampling */
 	const frameT: number[] = [];
 	const frameShown: number[] = [];
+	// The tail of the visible text, refreshed only when its length moves (a stalled
+	// frame repeats it): lets `stalls` name WHAT the screen was waiting on.
+	const frameTail: string[] = [];
+	let lastShown = -1, lastTail = "";
 	const ramps = new Map<Animation, Ramp>();
 	let sampling = true;
 	/* Distance below the bottom edge, read in a task queued from the frame so it
@@ -204,7 +208,10 @@ async function run() {
 		if (scroller) channel.port2.postMessage(0);
 		if (BURN > 0) { const end = performance.now() + BURN; while (performance.now() < end) { /* busy */ } }
 		frameT.push(now);
-		frameShown.push(answer()?.textContent?.length ?? 0);
+		const shownText = answer()?.textContent ?? "";
+		frameShown.push(shownText.length);
+		if (shownText.length !== lastShown) { lastShown = shownText.length; lastTail = shownText.slice(-48); }
+		frameTail.push(lastTail);
 		if (MODE === "fade") {
 			for (const animation of document.getAnimations()) {
 				if (animation.id !== REVEAL_ID) continue;
@@ -351,6 +358,8 @@ async function run() {
 	// RECEIPT -> VISIBLE: when did the text each event delivered become visible?
 	// (running-max need, two pointers; `- 6` tolerates markup that renders to nothing)
 	const lags: number[] = [];
+	/** Events slower than 150 ms to appear, with the text they end on: the outliers a p95 hides. */
+	const worst: { event: number; lagMs: number; chunk: number; tail: string }[] = [];
 	const headLags: number[] = [];
 	let f = 0;
 	let need = 0;
@@ -363,11 +372,23 @@ async function run() {
 		need = Math.max(need, rendered[events[e].chunk] - 6);
 		f = frameAfter(need, f);
 		lags.push(Math.max(0, (f < frameT.length ? frameT[f] : frameT[frameT.length - 1]) - events[e].at));
+		if (lags[e] > 150) worst.push({ event: e, lagMs: r1(lags[e]), chunk: events[e].chunk, tail: JSON.stringify(text.slice(Math.max(0, chunks[events[e].chunk].length - 40), chunks[events[e].chunk].length)) });
 		// FADE-START LATENCY: the first frame in which anything of THIS event's delta
 		// (its head) is on screen, i.e. shown exceeds what the previous event covered.
 		const before = e > 0 ? rendered[events[e - 1].chunk] - 6 : 0;
 		const h = frameAfter(before + 1, 0);
 		if (rendered[events[e].chunk] > before + 6) headLags.push(Math.max(0, (h < frameT.length ? frameT[h] : frameT[frameT.length - 1]) - events[e].at));
+	}
+	// STALLS: runs of >= 15 frames (~125 ms at 120 Hz) where the screen is >= 7 chars
+	// behind what the page had received. A p95 hides these; the PR reads them.
+	const stalls: { fromMs: number; frames: number; shown: number; received: number; tail: string }[] = [];
+	{
+		let ev = 0, recv = 0, run = 0;
+		for (let k = 0; k < frameT.length; k++) {
+			while (ev < events.length && events[ev].at <= frameT[k]) recv = Math.max(recv, rendered[events[ev++].chunk]);
+			if (recv - 6 > frameShown[k]) run++;
+			else { if (run >= 15) stalls.push({ fromMs: r1(frameT[k - run] - t0), frames: run, shown: frameShown[k - run], received: recv, tail: frameTail[k - run] }); run = 0; }
+		}
 	}
 	// GENERATION -> VISIBLE: from the model's own chunk to the screen, transport
 	// included. This is the lag the reader perceives against the true emission.
@@ -418,6 +439,8 @@ async function run() {
 			charsPerStepMax: Math.max(0, ...perFrame), stepsOver40Chars: perFrame.filter((d) => d > 40).length,
 		},
 		lagMs: { p50: r1(pct(lags, 50)), p95: r1(pct(lags, 95)), max: r1(Math.max(0, ...lags)) },
+		slowEvents: worst.slice(0, 8),
+		stalls: stalls.slice(0, 8),
 		genLagMs: { p50: r1(pct(genLags, 50)), p95: r1(pct(genLags, 95)), max: r1(Math.max(0, ...genLags)) },
 		headMs: { p50: r1(pct(headLags, 50)), p95: r1(pct(headLags, 95)), max: r1(Math.max(0, ...headLags)) },
 		wire: { ...wire, bytesPerSec: Math.round(wire.bytes / (streamMs / 1000)), events: events.length },

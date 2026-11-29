@@ -105,12 +105,12 @@ export function usePacedText(text: string, paced: boolean, root: RefObject<Eleme
 
 	useEffect(() => {
 		if (!running || reveal === null) return;
-		let frame = 0;
+		let frame: FrameHandle | null = null;
 		// ONE rAF LOOP while something is held back (a frame, not a 34 ms interval:
 		// the display, not a timer, owns the cadence). Each frame releases its share
 		// (`PacedReveal.tick`) and asks for ONE render when the visible text moved.
 		const step = () => {
-			frame = 0;
+			frame = null;
 			// A flush is a correctness event (hidden tab, selection): paint it now.
 			if (document.hidden || selectsWithin(root.current)) {
 				reveal.flush();
@@ -129,12 +129,16 @@ export function usePacedText(text: string, paced: boolean, root: RefObject<Eleme
 
 /* rAF where the display exists; a timer in the node-env unit suite and in a
    hidden tab (rAF does not run there, and `document.hidden` flushes on the
-   timer's tick, so a backgrounded tab still converges on the received text). */
-const schedule = (callback: () => void): number =>
+   timer's step, so a backgrounded tab still converges on the received text).
+   The handle remembers WHICH it is: rAF ids and timer ids are separate number
+   spaces, and `clearTimeout(<an rAF id>)` would cancel an unrelated timer. */
+interface FrameHandle { raf: boolean; id: number }
+const schedule = (callback: () => void): FrameHandle =>
 	typeof requestAnimationFrame === "function" && !document.hidden
-		? requestAnimationFrame(callback)
-		: (setTimeout(callback, 16) as unknown as number);
-const cancel = (handle: number): void => {
-	if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle);
-	clearTimeout(handle);
+		? { raf: true, id: requestAnimationFrame(callback) }
+		: { raf: false, id: setTimeout(callback, 16) as unknown as number };
+const cancel = (handle: FrameHandle | null): void => {
+	if (!handle) return;
+	if (handle.raf) cancelAnimationFrame(handle.id);
+	else clearTimeout(handle.id);
 };
