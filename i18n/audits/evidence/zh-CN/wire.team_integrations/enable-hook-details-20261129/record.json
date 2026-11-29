@@ -1,0 +1,122 @@
+{
+  "artifacts": {
+    "audit.log": {
+      "captured_segments": {
+        "catalogue_validator": {
+          "exit_code": 0,
+          "sha256": "59c7b167d32c49a5e08165ff0fc2b0cedff50525b5b0be6388807f5fec1aad0e"
+        },
+        "independent_probes": {
+          "exit_code": 0,
+          "sha256": "bdcb776322138df171ee219790b235c755cbe4f7f58954a8f5073cae2d455853"
+        }
+      },
+      "kind": "execution_log_with_labelled_original_output_segments",
+      "path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/audit.log",
+      "sha256": "1106fe707a667fe2f63c6994e4a4991f2335816ecc13d9551a4278d5f913db48"
+    },
+    "probe.py.txt": {
+      "kind": "probe_source_not_execution_log",
+      "path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/probe.py.txt",
+      "sha256": "f09e9b0d8534c9f594e869058a936623f15dc10fd01673197a0a73262c3b3819"
+    },
+    "receipt.json": {
+      "kind": "ledger_append_input",
+      "path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/receipt.json",
+      "sha256": "d24377901ad253835a7231c25f79af5f42b354f44912da379c620dcf08f7d45a"
+    },
+    "report.md": {
+      "kind": "audit_notes_not_execution_log",
+      "path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/report.md",
+      "sha256": "d1ce34cd4bc7a6602cd6f262bcce6aa0f5af6645d394918b3ff68f5101e4f8af"
+    }
+  },
+  "audit_date": "2026-11-29",
+  "audit_id": "enable-hook-details-20261129",
+  "audited_keys": [
+    "wire.team_integrations.ask.enable_hook.effect",
+    "wire.team_integrations.ask.enable_hook.fallback"
+  ],
+  "auditor": {
+    "actual_model_source": "Runtime session metadata; no fallback observed",
+    "agent": "activation-r2-audit-a-zh-CN",
+    "date": "2026-11-29",
+    "findings": 0,
+    "independent_from_translator_session": "b3a09a95d6d8",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "session": "42c68c29f81c",
+    "unresolved_blocker_major": 0
+  },
+  "carry_forward": {
+    "base": "aa3c8837988de9178deb68625b5ff6c6210a6fb1",
+    "ledger_file_sha256": "06168b47c537e8a1db81fe9ab4c540ca5edd83117ef11d9e7a38e6843e5ecd8a",
+    "ledger_history_sha256": "61b4a15fc73917b411233c65c6a5e32d6ea5b20e3ead26da54ac48b5011cea6e",
+    "ledger_path": "i18n/audit-history/zh-CN/wire.team_integrations.json",
+    "ledger_row_count": 2,
+    "prior_effective_auditor_session": "94bfac302b1a",
+    "prior_evidence": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-20261129/record.json",
+    "prior_evidence_sha256": "de44fe4eeee1ce95134f800c13a8c14a7c084d5bee50b99c21af7c06877f187a",
+    "prior_input_hashes": {
+      "context": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+      "en": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+      "zh-CN": "77e15080a3ce375cf17a5165bd9b7ed09806a354dabfbbaf8cad307d2b25189c"
+    },
+    "prior_status": "passed",
+    "prior_unresolved_blocker_major_count": 0,
+    "unchanged_key_count": 23,
+    "verification": "Effective prior receipt, record and companion digests matched. Removing only the two added JSON members restores all three baseline files byte-for-byte; all 23 inherited decoded values, including the prior approval question and exact context, are unchanged."
+  },
+  "current_report_verdict": {
+    "finding_ids": [],
+    "status": "passed",
+    "unresolved_blocker_major_count": 0
+  },
+  "input_hashes": {
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f"
+    },
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38"
+    },
+    "zh-CN": {
+      "path": "local_operator/i18n/catalogues/zh-CN/wire.team_integrations.json",
+      "sha256": "9a3a9075ca5debcce96f07bdae10ac3405a938b83b00592e235463a011a377f8"
+    }
+  },
+  "issue": "Core #4679",
+  "key_count": 2,
+  "locale": "zh-CN",
+  "namespace": "wire.team_integrations",
+  "namespace_key_count": 25,
+  "native_ux_evidence": false,
+  "packet_status": "sealed_scratch_only_canonical_write_and_ledger_append_not_performed",
+  "record_path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/record.json",
+  "release_qa": false,
+  "second_independent_pass": {
+    "actual_model_source": "Manager-confirmed actual model and hash binding; completed verdict read after Pass A was independently finalized",
+    "agent": "activation-r2-audit-b-zh-CN",
+    "findings": 0,
+    "independent_from_translator_session": "b3a09a95d6d8",
+    "input_sha256": {
+      "context": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+      "en": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+      "zh-CN": "9a3a9075ca5debcce96f07bdae10ac3405a938b83b00592e235463a011a377f8"
+    },
+    "job": "30ba905d7727",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "session": "f6bbd127aedf",
+    "unresolved_blocker_major": 0,
+    "validation_limitation": "Whole-history ledger.py validate --base HEAD was killed after 120.0 seconds, exit -9. Its output is incomplete and not pass evidence. Targeted ledger.py history-sha completed, exit 0, yielding the baseline history hash above."
+  },
+  "translator": {
+    "actual_model_source": "Manager-confirmed translator provenance",
+    "agent": null,
+    "agent_provenance": "Agent label not supplied; the manager confirmed the actual session and model.",
+    "model": "openai/gpt-6.2-sol",
+    "session": "b3a09a95d6d8"
+  }
+}

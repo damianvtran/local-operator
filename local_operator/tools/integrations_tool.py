@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -51,8 +52,12 @@ TOOL_NAME = "integrations"
 
 _ACTIVATION_UNCONFIRMED = (
     "Radient did not confirm this automation is on. Read it with op=list and the same app_id "
-    "before trying again; never replay the confirmed PATCH."
+    "before taking any further action. Never replay the confirmed PATCH or file another "
+    "approval automatically. If it is still off, a fresh operator-initiated request needs its "
+    "own exact native approval card."
 )
+_ACTIVATION_REVIEW_VERSION = 2
+
 
 READ_OPS = frozenset({"status", "list"})
 GATED_OPS = frozenset(
@@ -75,8 +80,10 @@ _DESCRIPTION = (
     "Provision Radient Team Integrations for the user's organization (owner/admin; Team plan or "
     "trial). Read guide://team-bridge-integrations first. Ops: status, list, draft_app, "
     "publish_app, add_to_channel, create_hook, enable_hook, mint_token, rotate_token, revoke. "
-    "list with app_id shows its automations. enable_hook takes tenant_id, app_id and hook_id; "
-    "it turns on an existing automation without changing destinations or credentials. "
+    "Eligible owners/admins can use list with app_id to verify automation status. enable_hook "
+    "takes tenant_id, app_id and hook_id; it turns on one existing automation without changing "
+    "destinations or credentials. For enable_hook, stop after Cancel, expiry or an unconfirmed "
+    "write; read status with list and do not retry or file another approval automatically. "
     "draft_app and each gated op file ONE approval ask and return state=queued: end the turn; "
     "when the user's answer arrives, repeat the SAME call (or pass ask_id). Credentials are "
     "sealed into the local secret store as secret_name and never shown; results are metadata."
@@ -135,7 +142,9 @@ class IntegrationsParams(BaseModel):
         default=None, description="rotate_token overlap: 0, 3600 or 86400."
     )
     ask_id: str | None = Field(default=None, description="The approval ask to act on.")
-    reask: bool = Field(default=False, description="File a fresh approval after a timeout/expiry.")
+    reask: bool = Field(
+        default=False, description="File a fresh approval after expiry (not for enable_hook)."
+    )
 
 
 def _approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
@@ -211,13 +220,65 @@ def _make_client(context: ToolContext) -> Any:
     return IntegrationsClient(TeamBridgeClient())
 
 
-async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]:
+def _require_automation_eligibility(tenant: dict[str, Any]) -> None:
+    from local_operator.team_bridge.integrations import BILLING_URL, IntegrationRefusal
+
+    eligible = tenant.get("eligible")
+    if eligible is True:
+        return
+    # Bridge status combines plan, deployment scope and active membership. Do
+    # not prescribe billing as the fix unless the server reports a lapsed trial.
+    if eligible is False and tenant.get("trial_ended_at"):
+        raise IntegrationRefusal(
+            "team_plan_required", f"This organization's Team trial ended. See {BILLING_URL}."
+        )
+    raise IntegrationRefusal(
+        "unavailable",
+        "Radient did not confirm this organization is eligible for Team Integrations.",
+    )
+
+
+def _automation_id(kind: str, value: Any) -> str:
+    from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
+
+    try:
+        ident = check_id(kind, value) if isinstance(value, str) else ""
+    except IntegrationRefusal:
+        # check_id's diagnostic includes the input, which is useful for tool
+        # arguments but not for unrecognized contents of a server response.
+        ident = ""
+    if not ident or ident != value:
+        raise IntegrationRefusal("refused", f"Radient returned a noncanonical {kind} id.")
+    return ident
+
+
+async def _resolve_tenant(
+    client: Any, tenant_id: str | None, *, automation: bool = False
+) -> tuple[str, str]:
     """``(tenant_id, org_name)``. With no id, exactly one organization must exist."""
 
     from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
 
     status = await client.messaging_status()
-    tenants = [t for t in status.get("tenants") or [] if isinstance(t, dict)]
+    rows = status.get("tenants")
+    tenants = [t for t in rows if isinstance(t, dict)] if isinstance(rows, list) else []
+    if automation:
+        # The older list/cleanup flows deliberately defer per-tenant authority
+        # to Radient, including after a trial lapses. New detail/activation
+        # paths need affirmative evidence before looking at an admin app row.
+        tid = check_id("tenant", tenant_id) if tenant_id is not None else None
+        choices = tenants if tid is None else [t for t in tenants if t.get("tenant_id") == tid]
+        if len(choices) != 1:
+            raise IntegrationRefusal(
+                "invalid" if tid is None and choices else "unavailable",
+                "Radient did not identify exactly one eligible organization; use op=status and "
+                "specify tenant_id if needed.",
+            )
+        tenant = choices[0]
+        _require_automation_eligibility(tenant)
+        tid = _automation_id("tenant", tenant.get("tenant_id"))
+        name = tenant.get("tenant_name")
+        return tid, name if isinstance(name, str) else ""
     if tenant_id:
         tid = check_id("tenant", tenant_id)
         for t in tenants:
@@ -232,6 +293,19 @@ async def _resolve_tenant(client: Any, tenant_id: str | None) -> tuple[str, str]
         )
     t = tenants[0]
     return str(t.get("tenant_id")), str(t.get("tenant_name") or t.get("tenant_id"))
+
+
+def _activation_deadline_ms(value: Any) -> int:
+    from local_operator.team_bridge.integrations import IntegrationRefusal
+
+    if isinstance(value, str):
+        try:
+            deadline = datetime.fromisoformat(value)
+            if deadline.tzinfo is not None:
+                return int(deadline.timestamp() * 1000)
+        except (ValueError, OverflowError):
+            pass
+    raise IntegrationRefusal("refused", "Radient did not return a usable activation expiry.")
 
 
 def _app_name(detail: dict[str, Any]) -> str:
@@ -267,7 +341,7 @@ async def _op_status(client: Any, params: IntegrationsParams) -> dict[str, Any]:
         }
         try:
             ch = await client.channels(tid)
-            row["can_manage_integrations"] = bool(ch.get("can_manage_integrations"))
+            row["can_manage_integrations"] = ch.get("can_manage_integrations") is True
             row["channels"] = [
                 {
                     "id": c.get("id"),
@@ -276,6 +350,7 @@ async def _op_status(client: Any, params: IntegrationsParams) -> dict[str, Any]:
                 }
                 for c in ch.get("channels") or []
             ]
+            _require_automation_eligibility(t)
             row["state"] = "ready" if row["can_manage_integrations"] else "insufficient_role"
         except IntegrationRefusal as exc:
             row["state"] = exc.state
@@ -323,8 +398,11 @@ class _Run:
                 raise IntegrationRefusal(
                     "invalid", "enable_hook accepts only ids and approval options."
                 )
-            if p.ask_id and p.reask:
-                raise IntegrationRefusal("invalid", "Omit ask_id to request a fresh approval.")
+            if p.reask:
+                raise IntegrationRefusal(
+                    "invalid", "Do not re-ask for activation in this conversation. "
+                    "Read status with op=list first."
+                )
             target["hook_id"] = check_id("hook", p.hook_id)
             # Do not echo routing fields from the GET: the server binds its
             # existing routes to this off→on commitment, without editing them.
@@ -462,90 +540,142 @@ class _Run:
         by_id = {c.get("id"): c.get("name") for c in ch.get("channels") or []}
         return [str(by_id.get(i) or i) for i in ids]
 
-    def activation_review(
-        self, detail: dict[str, Any], target: dict[str, str]
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
+    async def automation_channels(self) -> dict[str, Any]:
+        from local_operator.team_bridge.integrations import IntegrationRefusal
 
-        if detail.get("visibility") == "member":
+        channels = await self.client.channels(self.tenant)
+        if channels.get("can_manage_integrations") is not True:
             raise IntegrationRefusal(
                 "insufficient_role",
-                "Only an owner or admin of this organization can turn on automations.",
+                "Only an owner or admin of this organization can manage automations.",
                 code="insufficient_role",
             )
-        app = detail.get("app")
-        if (
-            detail.get("visibility") != "full"
-            or not isinstance(app, dict)
-            or app.get("id") != target["app_id"]
-            or app.get("tenant_id") != self.tenant
-            or app.get("status") != "active"
-        ):
-            raise IntegrationRefusal("refused", "Radient did not return this active app.")
-        hooks = [
-            row
-            for row in detail.get("hooks") or []
-            if isinstance(row, dict) and row.get("id") == target["hook_id"]
-        ]
-        if len(hooks) != 1 or (hooks[0].get("tenant_id"), hooks[0].get("app_id")) != (
-            self.tenant,
-            target["app_id"],
-        ):
-            raise IntegrationRefusal("refused", "Radient did not return this app's automation.")
-        hook = hooks[0]
-        if hook.get("status") == "on":
-            return hook, {}
-        if hook.get("status") != "off":
-            raise IntegrationRefusal("refused", "Only an off automation can be turned on here.")
+        return channels
 
-        # A status-only prepare does not revalidate routes. Refuse stale or
-        # incomplete destinations rather than show a partial activation grant.
+    def automation_rows(
+        self, detail: dict[str, Any], app_id: str
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        from local_operator.team_bridge.integrations import IntegrationRefusal
+
+        if detail.get("visibility") != "full":
+            raise IntegrationRefusal(
+                "insufficient_role", "Radient did not return administrator visibility."
+            )
+        app = detail.get("app")
+        if not isinstance(app, dict) or (app.get("id"), app.get("tenant_id")) != (
+            app_id,
+            self.tenant,
+        ):
+            raise IntegrationRefusal("refused", "Radient did not return the requested app.")
+        rows = detail.get("hooks")
+        if not isinstance(rows, list):
+            raise IntegrationRefusal("refused", "Radient did not confirm this app's automations.")
+        hooks: dict[str, dict[str, Any]] = {}
+        for hook in rows:
+            if not isinstance(hook, dict) or (hook.get("tenant_id"), hook.get("app_id")) != (
+                self.tenant,
+                app_id,
+            ):
+                raise IntegrationRefusal("refused", "Radient returned an out-of-scope automation.")
+            hook_id = _automation_id("hook", hook.get("id"))
+            if hook_id in hooks:
+                raise IntegrationRefusal(
+                    "refused", "Radient did not return a unique automation id."
+                )
+            hooks[hook_id] = hook
+        return app, hooks
+
+    def activation_target(
+        self, detail: dict[str, Any], target: dict[str, str]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        from local_operator.team_bridge.integrations import IntegrationRefusal
+
+        app, hooks = self.automation_rows(detail, target["app_id"])
+        hook = hooks.get(target["hook_id"])
+        if (
+            app.get("status") != "active"
+            or hook is None
+            or hook.get("status") not in ("off", "on")
+            or not isinstance(hook.get("vendor"), str)
+        ):
+            raise IntegrationRefusal(
+                "refused", "Radient did not confirm this active app and automation."
+            )
+        return app, hook
+
+    @staticmethod
+    def review_label(name: Any, identifier: str) -> str:
+        from local_operator.team_bridge.integrations import IntegrationRefusal
+
+        # User-chosen names are data. Refuse a name that can't be presented as
+        # plain text inside the card, and never abbreviate its canonical id:
+        # display names do not uniquely identify apps, hooks or channels.
+        if not isinstance(name, str) or not name.strip() or not name.isprintable():
+            raise IntegrationRefusal("refused", "Radient did not return a reviewable name.")
+        return f"{name} [{identifier}]"
+
+    def activation_review(
+        self,
+        detail: dict[str, Any],
+        channels: dict[str, Any],
+        app: dict[str, Any],
+        hook: dict[str, Any],
+    ) -> dict[str, Any]:
+        from local_operator.team_bridge.integrations import IntegrationRefusal
+
+        # A status-only prepare doesn't revalidate routes. The admin app and
+        # channel reads must agree on every destination before filing a card.
         routes = hook.get("routes")
-        canary = hook.get("canary_conversation_id", "")
+        fallback = hook.get("canary_conversation_id", "")
         unmatched = hook.get("unmatched_action")
         if (
             hook.get("failing_destination")
             or not isinstance(routes, list)
             or not routes
             or any(not isinstance(row, dict) for row in routes)
+            or not isinstance(fallback, str)
             or unmatched not in ("drop", "route_to_canary")
-            or (unmatched == "route_to_canary") != bool(canary)
+            or (unmatched == "route_to_canary") != bool(fallback)
         ):
             raise IntegrationRefusal("refused", "Radient did not return usable automation routes.")
-        ids = [row.get("target_conversation_id") for row in routes]
-        if canary:
-            ids.append(canary)
-        installed = {
-            row["conversation_id"]
-            for row in detail.get("installations") or []
-            if isinstance(row, dict)
-            and row.get("tenant_id") == self.tenant
-            and row.get("app_id") == target["app_id"]
-            and isinstance(row.get("conversation_id"), str)
-        }
-        if any(check_id("conversation", c) != c or c not in installed for c in ids):
-            raise IntegrationRefusal("refused", "An automation destination is not installed.")
-        app_name, hook_name = app.get("name"), hook.get("name")
+        route_ids = [
+            _automation_id("conversation", row.get("target_conversation_id")) for row in routes
+        ]
+        if fallback:
+            _automation_id("conversation", fallback)
+        installed = detail.get("installations")
+        rows = channels.get("channels")
+        if not isinstance(installed, list) or not isinstance(rows, list):
+            raise IntegrationRefusal("refused", "Radient did not return reviewable destinations.")
+        labels: dict[str, str] = {}
+        for cid in dict.fromkeys([*route_ids, *([fallback] if fallback else [])]):
+            matching = [row for row in rows if isinstance(row, dict) and row.get("id") == cid]
+            if len(matching) != 1 or not any(
+                isinstance(row, dict)
+                and (row.get("tenant_id"), row.get("app_id"), row.get("conversation_id"))
+                == (self.tenant, app["id"], cid)
+                for row in installed
+            ):
+                raise IntegrationRefusal("refused", "An automation destination cannot be reviewed.")
+            labels[cid] = self.review_label(matching[0].get("name"), cid)
         revision, hook_revision = app.get("revision"), hook.get("revision")
         if (
-            not isinstance(app_name, str)
-            or not app_name.strip()
-            or not isinstance(hook_name, str)
-            or not hook_name.strip()
-            or type(revision) is not int
+            type(revision) is not int
             or revision < 1
             or type(hook_revision) is not int
             or hook_revision < 0  # legacy hook rows have revision zero
         ):
             raise IntegrationRefusal(
-                "refused", "Radient did not return a complete automation review."
+                "refused", "Radient did not return a complete review revision."
             )
-        return hook, {
+        return {
             "revision": revision,
             "hook_revision": hook_revision,
-            "channel_ids": list(dict.fromkeys(ids)),
-            "app_name": app_name,
-            "hook_name": hook_name,
+            "org_name": self.review_label(self.org, self.tenant),
+            "app_name": self.review_label(app.get("name"), app["id"]),
+            "hook_name": self.review_label(hook.get("name"), hook["id"]),
+            "channels": [labels[cid] for cid in dict.fromkeys(route_ids)],
+            "fallback": f"#{labels[fallback]}" if fallback else "",
         }
 
     def already_on(self, hook: dict[str, Any], ask_id: str = "") -> ToolResult:
@@ -608,13 +738,18 @@ class _Run:
             "credential": credential,
             "rotate": rotate,
             "app_name": copy.app_name,
-            "review_version": 1,
+            "review_version": _ACTIVATION_REVIEW_VERSION if op == "enable_hook" else 1,
             "review_snapshot": snapshot,
             "commitment_revision": prepared_revision,
             "affirm": affirm,
             "decline": decline,
         }
-        outcome = self.seam.file(question, consent, tool_call_id=self.tool_call_id)
+        deadline_ms = (
+            _activation_deadline_ms(commitment.get("expires_at")) if op == "enable_hook" else None
+        )
+        outcome = self.seam.file(
+            question, consent, tool_call_id=self.tool_call_id, deadline_ms=deadline_ms
+        )
         if outcome.state != "queued":
             raise IntegrationRefusal(
                 "refused", f"the approval ask could not be filed: {outcome.detail}"
@@ -632,8 +767,128 @@ class _Run:
             },
         )
 
-    async def gated(self) -> ToolResult:
+    async def enable_hook(self) -> ToolResult:
         from local_operator.team_bridge.client import BridgeRefusal
+        from local_operator.team_bridge.integrations import (
+            AskCopy,
+            IntegrationRefusal,
+            action_key,
+            ask_ref_for,
+        )
+
+        p = self.p
+        target, payload, _, _, _ = self.gated_shape()
+        channels = await self.automation_channels()
+        key = action_key(p.op, self.tenant, target, payload, "")
+        ask_id = (p.ask_id or "").strip()
+        outcome = self.seam.lookup(key, ask_id=ask_id, native_card=True)
+        if outcome.state == "unavailable":
+            raise IntegrationRefusal("refused", f"consent is unavailable: {outcome.detail}")
+        if outcome.state == "used" or (ask_id and outcome.state == "none"):
+            raise IntegrationRefusal(
+                "refused", "This approval does not match or has already been handled. "
+                "Read status with op=list; do not repeat the activation."
+            )
+        if outcome.state not in ("none", "granted"):
+            message = {
+                "declined": "Activation was cancelled. Nothing changed; do not retry or re-ask.",
+                "timed_out": "The approval lapsed. No activation was sent; do not re-ask.",
+                "not_human": "No eligible native approval was recorded. Nothing changed; "
+                "do not retry or re-ask.",
+            }.get(outcome.state, _CONSENT_SENTENCES["queued"])
+            return _refused(
+                self.tool_call_id, outcome.state, message, ask_id=outcome.ask_id, op=p.op
+            )
+
+        detail = await self.client.get_app(self.tenant, target["app_id"])
+        app, hook = self.activation_target(detail, target)
+        if hook["status"] == "on":
+            return self.already_on(hook, outcome.ask_id)
+        review = self.activation_review(detail, channels, app, hook)
+        if outcome.state == "granted":
+            frozen = outcome.frozen
+            if (
+                frozen.get("review_version") != _ACTIVATION_REVIEW_VERSION
+                or frozen.get("integration_op") != p.op
+                or frozen.get("tenant_id") != self.tenant
+                or frozen.get("target") != target
+                or frozen.get("payload") != payload
+                or frozen.get("credential")
+                or frozen.get("secret_name")
+                or frozen.get("rotate")
+                or frozen.get("commitment_revision") != review["revision"]
+                or frozen.get("review_snapshot") != review
+                or not isinstance(frozen.get("commitment"), str)
+                or not frozen["commitment"]
+            ):
+                raise IntegrationRefusal(
+                    "stale_review", "The saved approval no longer matches the complete review. "
+                    "No activation was sent. Read status; do not automatically re-ask."
+                )
+            body = {
+                **payload,
+                "confirmation_commitment": frozen["commitment"],
+                "ask_ref": ask_ref_for(self.seam.session_id, outcome.ask_id),
+            }
+            try:
+                response = await self.client.gated(self.tenant, p.op, target, body)
+            except (IntegrationRefusal, BridgeRefusal) as exc:
+                # A failed response can hide a write that has committed. Leave
+                # the grant spent and direct the operator to a separate read.
+                if exc.code == "bridge_unreachable" or (exc.http_status or 0) >= 500:
+                    raise IntegrationRefusal(
+                        "outcome_unknown", _ACTIVATION_UNCONFIRMED, code=exc.code
+                    ) from None
+                if isinstance(exc, IntegrationRefusal) and exc.state == "commitment_already_used":
+                    raise IntegrationRefusal(
+                        exc.state, "The confirmation expired or was already used. "
+                        "Read status with op=list; do not retry or automatically re-ask.",
+                        code=exc.code,
+                    ) from None
+                raise
+            result_hook = response.get("hook")
+            if not isinstance(result_hook, dict) or (
+                result_hook.get("id"), result_hook.get("tenant_id"),
+                result_hook.get("app_id"), result_hook.get("status"),
+            ) != (target["hook_id"], self.tenant, target["app_id"], "on"):
+                raise IntegrationRefusal("outcome_unknown", _ACTIVATION_UNCONFIRMED)
+            try:
+                observed = await self.client.get_app(self.tenant, target["app_id"])
+                _, observed_hook = self.activation_target(observed, target)
+            except (IntegrationRefusal, BridgeRefusal):
+                raise IntegrationRefusal("outcome_unknown", _ACTIVATION_UNCONFIRMED) from None
+            if observed_hook["status"] != "on":
+                raise IntegrationRefusal("outcome_unknown", _ACTIVATION_UNCONFIRMED)
+            summary = self.granted_summary(p.op, {"hook": observed_hook}, None, outcome.ask_id)
+            return _result(self.tool_call_id, summary)
+
+        copy = AskCopy(
+            op=p.op,
+            app_name=review["app_name"],
+            org_name=review["org_name"],
+            channels=review["channels"],
+            detail=review["hook_name"],
+            fallback=review["fallback"],
+        )
+        prepared = await self.client.gated(self.tenant, p.op, target, {**payload, "prepare": True})
+        commitment = prepared.get("commitment")
+        if prepared.get("prepared") is not True or not isinstance(commitment, dict):
+            raise IntegrationRefusal("refused", "Radient did not prepare the activation.")
+        return self.file_ask(
+            p.op,
+            key,
+            commitment,
+            copy,
+            target=target,
+            payload=payload,
+            secret_name="",
+            credential="",
+            rotate=False,
+            snapshot=review,
+            extra=target,
+        )
+
+    async def gated(self) -> ToolResult:
         from local_operator.team_bridge.integrations import (
             AskCopy,
             IntegrationRefusal,
@@ -646,12 +901,7 @@ class _Run:
         p = self.p
         target, payload, secret_name, credential, rotate = self.gated_shape()
         key = action_key(p.op, self.tenant, target, payload, secret_name)
-        ask_id = (p.ask_id or "").strip()
-        outcome = self.seam.lookup(key, ask_id=ask_id)
-        if p.op == "enable_hook" and ask_id and outcome.state == "none":
-            raise IntegrationRefusal(
-                "refused", "This approval does not match this automation or was already used."
-            )
+        outcome = self.seam.lookup(key, ask_id=(p.ask_id or "").strip())
         if outcome.state == "unavailable":
             raise IntegrationRefusal("refused", f"consent is unavailable: {outcome.detail}")
         if outcome.state == "granted":
@@ -679,29 +929,6 @@ class _Run:
             secret_name = str(frozen.get("secret_name") or "")
             credential = str(frozen.get("credential") or "")
             rotate = bool(frozen.get("rotate"))
-            if p.op == "enable_hook":
-                if (
-                    frozen.get("integration_op") != p.op
-                    or frozen.get("tenant_id") != self.tenant
-                    or frozen.get("target") != target
-                    or frozen.get("payload") != payload
-                    or credential
-                    or secret_name
-                    or rotate
-                ):
-                    raise IntegrationRefusal("refused", "The saved approval has a different scope.")
-                # An already-on PATCH is not gated by the server. Read first
-                # so an intervening activation is a no-op, not another write.
-                detail = await self.client.get_app(self.tenant, target["app_id"])
-                hook, current = self.activation_review(detail, target)
-                if hook["status"] == "on":
-                    return self.already_on(hook, outcome.ask_id)
-                if current != review:
-                    raise IntegrationRefusal(
-                        "stale_review",
-                        "The app or automation changed after review. No activation was sent; "
-                        "ask for fresh approval if the user still wants to turn it on.",
-                    )
             if credential:
                 preflight_secret_name(secret_name, rotate=rotate)
             body = {
@@ -709,29 +936,9 @@ class _Run:
                 "confirmation_commitment": str(frozen["commitment"]),
                 "ask_ref": ask_ref_for(self.seam.session_id, outcome.ask_id),
             }
-            try:
-                response = await self.client.gated(
-                    self.tenant, p.op, dict(frozen.get("target") or {}), body
-                )
-            except (IntegrationRefusal, BridgeRefusal) as exc:
-                # A timeout or bad gateway can mean the write landed and only
-                # its response was lost. The consumed grant is not replayable.
-                if p.op == "enable_hook" and (
-                    exc.code == "bridge_unreachable" or (exc.http_status or 0) >= 500
-                ):
-                    raise IntegrationRefusal(
-                        "outcome_unknown", _ACTIVATION_UNCONFIRMED, code=exc.code
-                    ) from None
-                raise
-            if p.op == "enable_hook":
-                hook = response.get("hook")
-                if not isinstance(hook, dict) or (
-                    hook.get("id"),
-                    hook.get("tenant_id"),
-                    hook.get("app_id"),
-                    hook.get("status"),
-                ) != (target["hook_id"], self.tenant, target["app_id"], "on"):
-                    raise IntegrationRefusal("outcome_unknown", _ACTIVATION_UNCONFIRMED)
+            response = await self.client.gated(
+                self.tenant, p.op, dict(frozen.get("target") or {}), body
+            )
             sealed = None
             if credential:
                 from local_operator.secrets.access import session_id
@@ -776,14 +983,6 @@ class _Run:
         if outcome.state == "queued" or (
             outcome.state in ("timed_out", "not_human", "declined") and not p.reask
         ):
-            if p.op == "enable_hook" and not ask_id and outcome.state != "queued":
-                # After a re-ask is used, lookup can still find an older
-                # refusal. For an unqualified retry, report an already-on hook
-                # instead of that old refusal. This is a read, never a re-ask.
-                detail = await self.client.get_app(self.tenant, target["app_id"])
-                hook, _ = self.activation_review(detail, target)
-                if hook["status"] == "on":
-                    return self.already_on(hook)
             return _refused(
                 self.tool_call_id,
                 outcome.state,
@@ -795,15 +994,8 @@ class _Run:
         if credential:
             preflight_secret_name(secret_name, rotate=rotate)
         detail = await self.client.get_app(self.tenant, target["app_id"])
-        activation: dict[str, Any] = {}
-        if p.op == "enable_hook":
-            hook, activation = self.activation_review(detail, target)
-            if hook["status"] == "on":
-                return self.already_on(hook)
         app_name = _app_name(detail) or target["app_id"]
         prepared = await self.client.gated(self.tenant, p.op, target, {**payload, "prepare": True})
-        if p.op == "enable_hook" and prepared.get("prepared") is not True:
-            raise IntegrationRefusal("refused", "Radient did not prepare the activation.")
         commitment = prepared.get("commitment") or {}
         subject = {
             "rotate_token": target.get("token_id", ""),
@@ -820,9 +1012,6 @@ class _Run:
             channel_ids = [str(row["target_conversation_id"]) for row in payload["destinations"]]
         elif p.op == "add_to_channel":
             channel_ids = [payload["conversation_id"]]
-        elif p.op == "enable_hook":
-            subject = activation["hook_name"]
-            channel_ids = activation["channel_ids"]
         channels = await self.channel_names(channel_ids)
         if p.op == "add_to_channel":
             subject = channels[0]
@@ -877,13 +1066,12 @@ class _Run:
             secret_name=secret_name,
             credential=credential,
             rotate=rotate,
-            snapshot=activation
-            or {
+            snapshot={
                 "revision": app.get("revision"),
                 "channel_ids": channel_ids,
                 "scopes": scopes,
             },
-            extra=target if p.op == "enable_hook" else {"app_id": target["app_id"]},
+            extra={"app_id": target["app_id"]},
         )
 
     def prior_secret_name(self, key: str) -> str:
@@ -974,7 +1162,8 @@ async def execute_integrations(
     on_update: Any = None,
     context: ToolContext | None = None,
 ) -> ToolResult:
-    from local_operator.team_bridge.integrations import IntegrationRefusal
+    from local_operator.team_bridge.client import BridgeRefusal
+    from local_operator.team_bridge.integrations import IntegrationRefusal, check_id, map_refusal
 
     try:
         params = IntegrationsParams(**args)
@@ -984,25 +1173,33 @@ async def execute_integrations(
         return _refused(tool_call_id, "refused", "integrations needs an interactive session.")
     client = _make_client(context)
     run: _Run | None = None
+    automation = params.op == "enable_hook" or (params.op == "list" and params.app_id is not None)
     try:
         if params.op == "status":
             return _result(tool_call_id, await _op_status(client, params))
+        if params.op == "enable_hook":
+            check_id("tenant", params.tenant_id)
         run = _Run(tool_call_id, params, context, client)
-        run.tenant, run.org = await _resolve_tenant(client, params.tenant_id)
+        run.tenant, run.org = await _resolve_tenant(client, params.tenant_id, automation=automation)
         if params.op == "list":
             if params.app_id is not None:
-                from local_operator.team_bridge.integrations import check_id
+                app_id = check_id("app", params.app_id)
+                await run.automation_channels()
+                detail = await client.get_app(run.tenant, app_id)
+                app, hooks = run.automation_rows(detail, app_id)
+                # Project only scalar metadata. Credentials and destination
+                # rules do not belong in model-visible discovery results.
 
-                detail = await client.get_app(run.tenant, check_id("app", params.app_id))
-                # Discovery and read-back for enable_hook need metadata, not
-                # the full admin response (which also contains credential slots).
-                app = detail.get("app") or detail.get("summary") or {}
+                def metadata(row: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+                    if any(not isinstance(row.get(k), str) for k in keys):
+                        raise IntegrationRefusal("refused", "Radient returned incomplete metadata.")
+                    return {k: row[k] for k in keys}
+
                 apps = {
-                    "visibility": detail.get("visibility"),
-                    "app": {k: app.get(k) for k in ("id", "name", "status")},
+                    "visibility": "full",
+                    "app": metadata(app, ("id", "name", "status")),
                     "hooks": [
-                        {k: h.get(k) for k in ("id", "name", "vendor", "status")}
-                        for h in detail.get("hooks") or []
+                        metadata(h, ("id", "name", "vendor", "status")) for h in hooks.values()
                     ],
                 }
             else:
@@ -1011,12 +1208,17 @@ async def execute_integrations(
                 tool_call_id,
                 {"ok": True, "op": "list", "tenant_id": run.tenant, **_strip_secrets(apps)},
             )
+        if params.op == "enable_hook":
+            return await run.enable_hook()
         if params.op == "draft_app":
             return await run.draft_app()
         if params.op == "revoke":
             return await run.revoke()
         return await run.gated()
-    except IntegrationRefusal as exc:
+    except (IntegrationRefusal, BridgeRefusal) as error:
+        if isinstance(error, BridgeRefusal) and not automation:
+            raise
+        exc = map_refusal(error) if isinstance(error, BridgeRefusal) else error
         message = str(exc)
         org = run.org if run is not None else ""
         if exc.state in ("team_plan_required", "insufficient_role") and org:

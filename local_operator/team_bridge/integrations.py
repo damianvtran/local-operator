@@ -494,13 +494,14 @@ class AskCopy:
     credential: str = ""  # "" | "app_token" | "hook_secret"
     secret_name: str = ""
     detail: str = ""  # op-specific subject: channel name, token id, source or automation name
+    fallback: str = ""  # enable_hook only; preformatted #name [id] if configured
 
 
 def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
     """``(question, affirm_label, decline_label)`` for one consent ask."""
 
     from local_operator.i18n.keys import wire_team_integrations as k
-    from local_operator.i18n.text import tr
+    from local_operator.i18n.text import tr, tr_record
 
     _t = tr("wire.team_integrations")
     app, org = copy.app_name, copy.org_name
@@ -524,7 +525,11 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         "chat:write.thread": _t(k.scope_chat_write_thread()),
     }
     lines = [head]
-    channel_line = ""
+    activation_effect = ""
+    activation_fallback: dict[str, str] | None = None
+    if copy.op == "enable_hook":
+        activation_effect = _t(k.ask_enable_hook_effect())
+        lines.append(activation_effect)
     if copy.op in (
         "publish_app",
         "add_to_channel",
@@ -534,8 +539,27 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         "rotate_token",
     ):
         channels = ", ".join(f"#{c}" for c in copy.channels) or _t(k.ask_details_none())
-        channel_line = _t(k.ask_details_channels(channels=channels))
-        lines.append(channel_line)
+        lines.append(_t(k.ask_details_channels(channels=channels)))
+    if copy.op == "enable_hook":
+        # A fallback isn't an ordinary route, even when it reaches the same
+        # channel. Keep it separately identifiable in the review.
+        from local_operator.harness.types import ActivationFallbackPresentation
+
+        fallback = copy.fallback or _t(k.ask_details_none())
+        rendered = tr_record("wire.team_integrations")(k.ask_enable_hook_fallback(channel=fallback))
+        lines.append(rendered.text)
+        if rendered.source_locale == "ur":
+            # The terminal needs the actual catalogue provenance and the exact
+            # declared parameter, not a guess from the operator's preference.
+            # Validate the existing display subset without storing its isolates.
+            try:
+                activation_fallback = ActivationFallbackPresentation(
+                    line=rendered.text, source_locale="ur", channel=copy.fallback
+                ).model_dump()
+            except ValueError:
+                raise IntegrationRefusal(
+                    "refused", "The configured fallback cannot be reviewed in this language."
+                ) from None
     if copy.scopes:
         perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in copy.scopes)
         lines.append(_t(k.ask_details_permissions(permissions=perms)))
@@ -556,11 +580,10 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         decline_desc = _t(k.option_cancel_draft_description())
     else:
         affirm = _t(k.option_approve())
-        # Compact cards can shorten the question. Repeat the destination list
-        # under Approve; the complete review also stays in the expandable body.
-        affirm_desc = (
-            channel_line if copy.op == "enable_hook" else _t(k.option_approve_description())
-        )
+        # The whole scope belongs to the existing expandable question body.
+        # Approve repeats the effect, without making the fallback look like
+        # an ordinary destination or implying any secret will be minted.
+        affirm_desc = activation_effect or _t(k.option_approve_description())
         decline_desc = _t(k.option_cancel_description())
     decline = _t(k.option_cancel())
     question = {
@@ -575,6 +598,8 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         "multi": False,
         "secret": False,
     }
+    if activation_fallback is not None:
+        question["activation_fallback"] = activation_fallback
     return question, affirm, decline
 
 

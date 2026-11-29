@@ -1,0 +1,168 @@
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+import json
+import re
+import subprocess
+import unicodedata as ud
+
+from rich.cells import cell_len
+from scripts.i18n.ledger import history_sha256, load_entries
+from local_operator.i18n import catalogues, text
+from local_operator.i18n.runtime import render_message, render_message_parts
+from local_operator.team_bridge.integrations import AskCopy, ask_question
+
+ROOT = Path.cwd()
+NS = 'wire.team_integrations'
+BASE = 'aa3c8837988de9178deb68625b5ff6c6210a6fb1'
+ADD = {f'{NS}.ask.enable_hook.{kind}' for kind in ('effect', 'fallback')}
+QUESTION = f'{NS}.ask.enable_hook.question'
+CAT = 'local_operator/i18n/catalogues'
+PATHS = {'en': f'{CAT}/en/{NS}.json', 'context': f'{CAT}/en/{NS}.context.json', 'vi': f'{CAT}/vi/{NS}.json'}
+EXPECTED = {'en': '05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38', 'context': '13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f', 'vi': 'c02ebc3aeeb8b7e21b3d173a614447544d95b9b99ae8b57d97118bf758aa7bdf'}
+SHA_FIELD = {'en':'source_sha256', 'context':'context_sha256', 'vi':'target_sha256'}
+
+def git(*args):
+    return subprocess.check_output(['git', *args])
+
+def git_file(rev, path):
+    return git('show', f'{rev}:{path}')
+
+def digest(raw):
+    return sha256(raw).hexdigest()
+
+def strict_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        assert key not in result, f'duplicate key: {key}'
+        result[key] = value
+    return result
+
+def invalid_constant(v):
+    raise ValueError(v)
+
+def parse(raw):
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=strict_pairs, parse_constant=invalid_constant)
+
+def projection(raw, obj, keys):
+    # Find each top-level property in the actual file bytes, not a reserialization.
+    starts = list(re.finditer(rb'^  "([^"\r\n]+)": ', raw, re.M))
+    assert [m[1].decode() for m in starts] == list(obj)
+    stop = raw.rfind(b'\n}') + 1
+    spans = [(m[1].decode(), raw[m.start(): starts[i+1].start() if i+1<len(starts) else stop])
+             for i,m in enumerate(starts)]
+    return raw[:starts[0].start()] + b''.join(blob for key,blob in spans if key not in keys) + raw[stop:]
+
+assert git('rev-parse','HEAD').decode().strip() == BASE
+print('HEAD', BASE, 'catalogue_root', catalogues.catalogue_root())
+new, old = {}, {}
+for kind,path in PATHS.items():
+    a,b = (ROOT/path).read_bytes(),git_file(BASE,path)
+    new[kind],old[kind] = parse(a),parse(b)
+    assert digest(a) == EXPECTED[kind]
+    assert len(new[kind]) == 25 and len(old[kind]) == 23
+    assert set(new[kind]) - set(old[kind]) == ADD and set(old[kind]) <= set(new[kind])
+    assert {k:v for k,v in new[kind].items() if k not in ADD} == old[kind]
+    assert projection(a,new[kind],ADD) == b, (kind,'inherited bytes changed')
+    assert QUESTION in old[kind]
+    print(kind,'current',digest(a),'HEAD',digest(b),'exact addition-only 25/23; 23/23 inherited byte- and value-identical')
+assert set(new['en'])==set(new['vi'])==set(new['context'])
+
+suffix = f'i18n/audit-history/vi/{NS}.json'
+assert (ROOT/suffix).read_bytes() == git_file(BASE,suffix)
+rows = [r for r in load_entries(ROOT) if (r['locale'],r['namespace']) == ('vi',NS)]
+ledger_payload = parse(git_file(BASE,suffix))
+assert len(rows) == 2 and rows == ledger_payload['entries']
+assert history_sha256(rows) == ledger_payload['history_sha256']
+print('effective ledger rows:',len(rows),'canonical history sha256:',history_sha256(rows),'HEAD suffix sha256:',digest(git_file(BASE,suffix)))
+first, full = rows
+assert full['status'] == full['auditor']['result'] == full['second_auditor']['result'] == 'passed'
+assert full['auditor']['unresolved_blocker_major'] == 0
+assert full['auditor']['session'] != full['translator']['session'] != full['second_auditor']['session']
+assert full['auditor']['session'] != full['second_auditor']['session']
+assert full['audited_keys'] == [QUESTION] and full['retained_prior_keys'] == 22
+assert first['status'] == first['auditor']['result'] == 'passed' and first['auditor']['unresolved_blocker_major'] == 0
+assert first['auditor']['session'] != first['translator']['session']
+preceding = full['delta_base']
+for kind,path in PATHS.items():
+    head, pre = git_file(BASE,path), git_file(preceding,path)
+    assert digest(head) == full[SHA_FIELD[kind]]
+    assert digest(pre) == first[SHA_FIELD[kind]]
+    first_obj = parse(pre)
+    assert len(first_obj) == 22 and QUESTION not in first_obj
+    assert projection(head,old[kind],{QUESTION}) == pre
+    assert {k:v for k,v in old[kind].items() if k != QUESTION} == first_obj
+    print(kind,'22 inherited predecessor rows also byte- and value-identical; prior SHA',digest(pre))
+record_path = full['note'].split()[-1]
+assert record_path.startswith(f'i18n/audits/evidence/vi/{NS}/') and record_path.endswith('/record.json')
+assert len(full['note']) <= 280
+record_bytes = git_file(BASE,record_path)
+assert (ROOT/record_path).read_bytes() == record_bytes
+record = parse(record_bytes)
+assert (record['locale'],record['namespace'],record['key_count']) == ('vi',NS,1)
+assert record['auditor'] == full['auditor']
+assert record['current_report_verdict']['status'] == 'passed'
+assert record['current_report_verdict']['unresolved_blocker_major_count'] == 0
+assert record['current_report_verdict']['finding_ids'] == full['auditor']['finding_ids']
+for kind,path in PATHS.items():
+    assert record['input_hashes'][kind] == {'path':path,'sha256':full[SHA_FIELD[kind]]}
+for artifact in record['artifacts']:
+    raw = git_file(BASE,artifact['path'])
+    assert digest(raw) == artifact['sha256'] and raw == (ROOT/artifact['path']).read_bytes()
+    print('historical companion checksum only (not read as findings):', artifact['kind'], artifact['path'], digest(raw))
+print('bound prior passing ledger row and record:',record_path,digest(record_bytes))
+
+plain_arg = re.compile(r'\{([A-Za-z_][A-Za-z0-9_]*)\}')
+preserved = re.compile(r'`[^`]+`|</?[A-Za-z][^<>]*>|\[/?[A-Za-z][^\[\]]*\]|(?<!\w)--[\w-]+|\b[a-z][\w.-]*:[a-z][\w.-]*\b|(?<!\w)/(?:[\w.-]+/)*[\w.-]+')
+vi_en = new['vi'],new['en']
+assert all(all(isinstance(v,str) for v in c.values()) for c in vi_en)
+num_icu, budgets = 0,{}
+samples = {'channel':'#cảnh-báo [tbc_0123456789]', 'channels':'#vận-hành, #cảnh-báo', 'permissions':'chat:write (đăng tin nhắn)', 'secret_name':'RADIENT_APP_TOKEN', 'source':'alertmanager', 'app_name':'App A', 'org_name':'Radient Ops', 'automation_name':'Alerts #1', 'token_id':'itk_0123456789'}
+for key,v in vi_en[0].items():
+    e = vi_en[1][key]
+    names = plain_arg.findall(e)
+    assert plain_arg.findall(v) == names
+    for msg in (v,e):
+        assert not set(plain_arg.sub('',msg)).intersection('{}'),key
+    assert Counter(preserved.findall(v))==Counter(preserved.findall(e)),key
+    assert ud.is_normalized('NFC',v) and not any(ud.category(c) in ('Cf','Cc','Mn','Mc','Me') for c in v),key
+    assert not any(ud.bidirectional(c) in {'R','AL','AN'} for c in v),key
+    assert all(ud.category(c)!='Nd' or c in '0123456789' for c in v),key
+    assert v==v.strip() and not re.search(r'\s+[.,;:!?]',v),key
+    params={n:samples[n] for n in names}
+    for locale,msg in [('en',e),('vi',v)]:
+        parts=render_message_parts(msg,params,locale)
+        assert [(owner,ink) for ink,owner in parts if owner] == [(n,params[n]) for n in names]
+        assert render_message(msg,params,locale)==plain_arg.sub(lambda m:params[m[1]],msg)
+        num_icu+=1
+    meta=new['context'][key]
+    if 'maxCells' in meta or 'maxChars' in meta:
+        widths={'maxCells':cell_len(v),'maxChars':len(v)}
+        budgets[key]={k:(widths[k],meta[k]) for k in widths if k in meta}
+        assert all(actual<=limit for actual,limit in budgets[key].values()),key
+print('25/25 strict JSON/key/context parity, literal tokens, argument names/types/multiplicity and order, NFC, neutral bidi controls absent; no plural/select or layout markup, CLDR branch coverage N/A')
+print('Actual ICU renders:',num_icu,'(25 each EN and vi); inline labels:',budgets)
+
+fk=f'{NS}.ask.enable_hook.fallback'; ek=f'{NS}.ask.enable_hook.effect'; ck=f'{NS}.ask.details.channels'; nk=f'{NS}.ask.details.none'
+assert plain_arg.findall(vi_en[0][fk]) == ['channel'] and not plain_arg.findall(vi_en[0][ek])
+assert all(k not in new['context'][key] for key in ADD for k in ('maxChars','maxCells'))
+label_samples = ['#cảnh-báo [tbc_0123456789]', '#告警 [tbc_0987654321]', '#on-call [ops] {data} [tbc_abcdef0123]', '']
+for label in label_samples:
+    text.set_active_locale('vi')
+    assert text.active_locale() == 'vi', 'do not bypass production eligibility'
+    q,yes,no=ask_question(AskCopy('enable_hook','App A','Radient Ops', ['vận-hành'], detail='Alerts #1', fallback=label))
+    expected_param=label or vi_en[0][nk]
+    fallback_line = vi_en[0][fk].replace('{channel}',expected_param)
+    assert q['question'].splitlines()==[
+      vi_en[0][QUESTION].replace('{automation_name}','Alerts #1').replace('{app_name}','App A').replace('{org_name}','Radient Ops'),
+      vi_en[0][ek],vi_en[0][ck].replace('{channels}','#vận-hành'),fallback_line,
+    ]
+    assert (yes,no)==('Phê duyệt','Hủy')
+    assert q['options'][1]=={'label':yes,'description':vi_en[0][ek]}
+    assert q['options'][0]['label']==no
+    assert [(a,b) for a,b in render_message_parts(vi_en[0][fk],{'channel':expected_param},'vi') if b] == [(expected_param,'channel')]
+    print('actual ask_question fallback:',fallback_line,'cells:',cell_len(fallback_line))
+print('actual ask_question effect and Approve description:', vi_en[0][ek], 'cells:',cell_len(vi_en[0][ek]))
+print('checked local ICU and data assembly only, not native card paint, terminal wrapping/markup, live approval/PATCH or release')
+for kind,path in PATHS.items():
+    assert digest((ROOT/path).read_bytes()) == EXPECTED[kind],(kind,'input drifted during probe')

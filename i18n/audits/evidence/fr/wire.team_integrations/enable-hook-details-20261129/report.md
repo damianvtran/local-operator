@@ -1,0 +1,14 @@
+# French activation consent audit — Pass A
+
+**PASS, 0 unresolved BLOCKER/MAJOR; no findings.** Independent reasoning covers the two new consent keys only. These are audit notes, not an execution log. Companion record: `i18n/audits/evidence/fr/wire.team_integrations/enable-hook-details-20261129/record.json` (intended canonical path).
+
+- `wire.team_integrations.ask.enable_hook.effect`: « Cette approbation ne fait qu’activer l’automatisation. Les destinations et les identifiants restent inchangés. » Natural and unambiguous: approval merely enables the existing automation. Destinations and credentials are unchanged; no suggestion of enabling a responder. French glossary term `identifiants` is correct. No ICU arguments.
+- `wire.team_integrations.ask.enable_hook.fallback`: « Canal de repli pour les alertes qui ne correspondent à aucune règle de routage : {channel}. » Natural plain-language routing copy, not a claim about delivery failure. Exactly one simple, opaque argument; the French punctuation is outside it. The ICU sample preserved a canonical `#name [id]`, the inherited localized `aucun`, and a mixed-script label byte-for-byte in its argument part. No copy-level bidi controls; visual shaping and run ordering for arbitrary names were not tested. Neither new line has a fixed width hint; the sidecar calls for wrapping. No native visual or release proof.
+
+The checked-out catalogue validator exited 0 (`0 problem(s)`). Raw insertion removal reconstructed the baseline EN/context/FR bytes, including the 23 unchanged inherited rows and prior approval question. The whole-history export timed out; it is not claimed as passing. A separate targeted, successful raw receipt/history and ICU check is preserved in Pass A's tool transcript (event `a8b526f2f6c74f6f8af04b083f3cbf0b`); it matched the effective prior French passing receipt and linked evidence/receipt hashes and verified 25/25 ordered ICU occurrences and argument types (no plural/select). No full native consent flow or release QA was run.
+
+Pass A: `activation-r2-audit-a-fr`, session `b02128690dd5`, actual `openai/gpt-6.2-sol` from runtime header, no fallback reported. Translator: distinct `b3a8430b3ab3`, actual `openai/gpt-6.2-sol` per manager. Pass B: independent job `f7cb3cae2a8d`, session `97258d05f4ed`, same frozen inputs, actual `openai/gpt-6.2-sol`, passed with zero unresolved blocker/major per manager-confirmed provenance and completed verdict consulted only after A finalized.
+
+Canonical creation was not attempted: the live session tool registry has no create-only `evidence` capability (`Unknown tool: evidence`), and no pre-existing sanctioned owned handoff was supplied. No ledger write or canonical worktree change.
+
+This sealed packet was prepared in the auditor’s own scratchpad. Preparing it did not write canonical evidence or append the ledger.

@@ -1,0 +1,211 @@
+"""Read-only zh-CN catalogue/receipt and approval-text probes for Core #4679."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import subprocess
+from types import SimpleNamespace
+import unicodedata
+
+from rich.cells import cell_len
+from scripts.i18n.ledger import load_entries
+from local_operator.i18n import runtime, text
+from local_operator.team_bridge.integrations import AskCopy, ask_question
+from local_operator.tools.integrations_tool import _Run
+
+ROOT = Path.cwd()
+LOCALE = 'zh-CN'
+NS = 'wire.team_integrations'
+BASE = 'aa3c8837988de9178deb68625b5ff6c6210a6fb1'
+OLDER = 'a791797527d1b1d3ba1d3d5307da761d6cb2b602'
+PATHS = {
+    'en': f'local_operator/i18n/catalogues/en/{NS}.json',
+    'context': f'local_operator/i18n/catalogues/en/{NS}.context.json',
+    'target': f'local_operator/i18n/catalogues/{LOCALE}/{NS}.json',
+}
+EXPECTED_CURRENT = {
+    'en': '05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38',
+    'context': '13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f',
+    'target': '9a3a9075ca5debcce96f07bdae10ac3405a938b83b00592e235463a011a377f8',
+}
+EFFECT, FALLBACK, QUESTION = (f'{NS}.ask.enable_hook.{kind}' for kind in ('effect', 'fallback', 'question'))
+NONE = f'{NS}.ask.details.none'
+ADDED = {EFFECT, FALLBACK}
+LEDGER = f'i18n/audit-history/{LOCALE}/{NS}.json'
+RECORD = f'i18n/audits/evidence/{LOCALE}/{NS}/enable-hook-20261129/record.json'
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT)
+
+
+def raw(ref, path):
+    return git('show', f'{ref}:{path}')
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        assert key not in result, f'duplicate JSON member {key!r}'
+        result[key] = value
+    return result
+
+
+def decode(data):
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique)
+
+
+def verify_only_insertions(before, after, new_keys, count):
+    earlier, later = decode(before), decode(after)
+    assert len(earlier) == count
+    assert set(later) - set(earlier) == new_keys
+    assert {k: v for k, v in later.items() if k not in new_keys} == earlier
+    matches = list(re.finditer(rb'^  "([^"\n]+)": ', after, flags=re.M))
+    assert [x[1].decode() for x in matches] == list(later)
+    kept = [after[:matches[0].start()]]
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(after)
+        if match[1].decode() not in new_keys:
+            kept.append(after[match.start():end])
+    assert b''.join(kept) == before, 'removing inserted member bytes did not restore the full baseline file'
+    return earlier, later
+
+
+assert git('rev-parse', 'HEAD').decode().strip() == BASE
+subprocess.run(['git', 'merge-base', '--is-ancestor', OLDER, BASE], cwd=ROOT, check=True)
+entries = [r for r in load_entries(ROOT) if (r['locale'], r['namespace']) == (LOCALE, NS)]
+assert len(entries) == 2
+ledger_bytes = raw(BASE, LEDGER)
+assert (ROOT / LEDGER).read_bytes() == ledger_bytes
+assert decode(ledger_bytes)['entries'] == entries
+original, prior = entries
+for r in entries:
+    assert r['status'] == r['auditor']['result'] == 'passed'
+    assert r['auditor']['unresolved_blocker_major'] == 0
+    assert r['auditor']['session'] != r['translator']['session']
+assert original['auditor']['independent_from_translator'] is True
+assert prior['auditor']['independent_from_translator_session'] == prior['translator']['session']
+assert RECORD in prior['note'] and len(prior['note']) <= 280
+record_bytes = raw(BASE, RECORD)
+assert (ROOT / RECORD).read_bytes() == record_bytes
+record = decode(record_bytes)
+assert (record['locale'], record['namespace']) == (LOCALE, NS)
+assert record['auditor'] == prior['auditor'] and record['translator'] == prior['translator']
+assert record['current_report_verdict'] == {'status': 'passed', 'unresolved_blocker_major_count': 0, 'finding_ids': []}
+assert record['audited_keys'] == [QUESTION] and record['key_count'] == 1
+assert record['carry_forward']['unchanged_key_count'] == 22
+assert record['carry_forward']['base'] == OLDER
+assert record['carry_forward']['prior_receipt_status'] == 'passed'
+assert record['carry_forward']['prior_unresolved_blocker_major_count'] == 0
+second = record['second_independent_pass']
+assert second['audited_key'] == QUESTION and second['result'] == 'passed'
+assert second['unresolved_blocker_major'] == 0 and second['input_hashes'] == record['input_hashes']
+assert second['independent_from_translator_session'] == prior['translator']['session']
+assert len({second['session'], prior['auditor']['session'], prior['translator']['session']}) == 3
+for artifact in record['artifacts'].values():
+    committed = raw(BASE, artifact['path'])
+    assert (ROOT / artifact['path']).read_bytes() == committed
+    assert digest(committed) == artifact['sha256']
+    if artifact['kind'] == 'ledger_append_input':
+        assert decode(committed) == prior
+print(f'HEAD={BASE}, historical carry-forward base={OLDER}')
+print(f'Effective ledger: {LEDGER} ({digest(ledger_bytes)}), {len(entries)} ordered rows; last passed, zero unresolved, baseline auditor {prior["auditor"]["session"]}')
+print(f'Tracked prior record: {RECORD} ({digest(record_bytes)}); both companions hash-match; the earlier question has two distinct independent audit sessions recorded')
+
+ms = {}
+for slot, authority_field in (('en', 'source_sha256'), ('context', 'context_sha256'), ('target', 'target_sha256')):
+    path = PATHS[slot]
+    older = raw(OLDER, path)
+    head = raw(BASE, path)
+    current = (ROOT / path).read_bytes()
+    old_hash, head_hash, new_hash = map(digest, (older, head, current))
+    assert old_hash == original[authority_field] == record['carry_forward']['prior_input_hashes'][slot]
+    assert head_hash == prior[authority_field]
+    assert record['input_hashes'][slot] == {'path': path, 'sha256': head_hash}
+    assert new_hash == EXPECTED_CURRENT[slot]
+    verify_only_insertions(older, head, {QUESTION}, 22)
+    inherited, ms[slot] = verify_only_insertions(head, current, ADDED, 23)
+    print(f'{slot}: current={new_hash}; HEAD={head_hash}; 22-key predecessor={old_hash}; 23/23 exact persisted JSON members and raw bytes (includes {QUESTION}: {digest(json.dumps(inherited[QUESTION], ensure_ascii=False).encode())} decoded-value hash)')
+
+source, ctx, target = (ms[k] for k in ('en', 'context', 'target'))
+assert set(source) == set(ctx) == set(target) and len(target) == 25
+BIDI = set('\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069')
+SIMPLE = re.compile(r'\{([A-Za-z_][A-Za-z_0-9]*)\}')
+TAG = re.compile(r'</?[\w.-]+[^>]*>|\[/?[A-Za-z][^\]\n]*\]')
+CODE_OR_TOKEN = re.compile(r'`[^`]*`|(?<!\w)--[a-z][\w-]*|(?:https?://|(?<!\w)/(?:\w|\.))\S+|\b(?:lop|lo|RADIENT_[A-Z_]+)\b|%[sd]')
+for key in source:
+    a, b = source[key], target[key]
+    assert isinstance(a, str) and isinstance(b, str) and b
+    signatures = runtime.message_arguments(a), runtime.message_arguments(b)
+    assert signatures[0] == signatures[1] == tuple((p, 'simple') for p in SIMPLE.findall(a))
+    assert re.findall(r'\{[^}]*\}', a) == re.findall(r'\{[^}]*\}', b)
+    assert runtime.plural_selectors(a) == runtime.plural_selectors(b) == ()
+    assert TAG.findall(a) == TAG.findall(b) == CODE_OR_TOKEN.findall(a) == CODE_OR_TOKEN.findall(b) == []
+    assert not (set(b) & BIDI)
+    args = {name: f'V{i}[tag]{{braces}} /p' for i, (name, _) in enumerate(signatures[0])}
+    parts = runtime.render_message_parts(b, args, LOCALE)
+    assert tuple((name, part) for part, name in parts if name is not None) == tuple(args.items())
+    print(f'mechanical {key.removeprefix(NS + ".")}: {signatures[0]}; ' + ('new' if key in ADDED else 'inherited'))
+    if 'maxCells' in ctx[key]:
+        assert cell_len(b) <= ctx[key]['maxCells']
+        print(f'  width {cell_len(b)}/{ctx[key]["maxCells"]} cells')
+    if 'maxChars' in ctx[key]:
+        assert len(b) <= ctx[key]['maxChars']
+assert runtime.message_arguments(target[EFFECT]) == ()
+assert target[FALLBACK].count('{channel}') == 1
+assert runtime.message_arguments(target[FALLBACK]) == (('channel', 'simple'),)
+for key in ADDED:
+    assert not {'maxCells', 'maxChars'} & set(ctx[key])
+    assert not any(unicodedata.combining(c) or unicodedata.category(c) == 'Cf' for c in target[key])
+    assert '\n' not in target[key]
+    assert target[key].endswith('。') and not target[key].isascii()
+print('25/25 strict unique JSON key/argument parity; no plural/select/tag/code/bidi-control structures; zh-CN CLDR other-only is N/A for these messages')
+
+text.set_active_locale(LOCALE)
+assert text.active_locale() == LOCALE
+assert target[NONE] == '无'
+assert target[EFFECT] == '只会启用这项自动化，不会更改投递目标或凭据。'
+assert target[FALLBACK] == '告警未匹配到规则时的备用频道：{channel}。'
+print(f'Actual host text path: {ask_question.__code__.co_filename}, active_locale={text.active_locale()}')
+
+app_id = 'iap_' + 'a'*32
+hook_id = 'ihk_' + 'b'*32
+routed_id = 'bcv_' + 'c'*32
+fallback_id = 'bcv_' + 'd'*32
+stub = SimpleNamespace(org='示例组织', tenant='org-test', review_label=_Run.review_label)
+detail = {'installations': [{'tenant_id': stub.tenant, 'app_id': app_id, 'conversation_id': cid} for cid in (routed_id, fallback_id)]}
+app = {'id': app_id, 'name': '示例应用', 'revision': 1}
+route_rows = [{'target_conversation_id': routed_id}]
+for name in ('fallback-prod', '告警-备用', 'تنبيهات-[tag]{channel}', None):
+    hook = {'id': hook_id, 'name': '示例自动化', 'routes': route_rows, 'revision': 1,
+            'canary_conversation_id': fallback_id if name else '',
+            'unmatched_action': 'route_to_canary' if name else 'drop'}
+    channels = {'channels': [{'id': routed_id, 'name': 'alerts-prod'}] +
+                ([{'id': fallback_id, 'name': name}] if name else [])}
+    review = _Run.activation_review(stub, detail, channels, app, hook)
+    shown = f'#{name} [{fallback_id}]' if name else '无'
+    assert review['fallback'] == (shown if name else '')
+    assert runtime.render_message_parts(target[FALLBACK], {'channel': shown}, LOCALE) == (
+        ('告警未匹配到规则时的备用频道：', None), (shown, 'channel'), ('。', None))
+    question, approve, cancel = ask_question(AskCopy(
+        'enable_hook', review['app_name'], review['org_name'], channels=review['channels'],
+        detail=review['hook_name'], fallback=review['fallback']))
+    expect_title = (f'要启用“示例自动化 [{hook_id}]”自动化（应用：“示例应用 [{app_id}]”；'
+                    f'组织：示例组织 [{stub.tenant}]）吗？告警可发布到下列频道。')
+    expect_fallback = f'告警未匹配到规则时的备用频道：{shown}。'
+    assert question['question'].splitlines() == [expect_title, target[EFFECT],
+        f'频道：#alerts-prod [{routed_id}]', expect_fallback]
+    assert question['options'] == [
+        {'label': '取消', 'description': target[f'{NS}.option.cancel.description']},
+        {'label': '批准', 'description': target[EFFECT]},
+    ] and (approve, cancel) == ('批准', '取消')
+    assert not (set(question['question']) & BIDI)
+    print(f'  fallback={expect_fallback!r} ({cell_len(expect_fallback)} cells; logical order only)')
+print(f'  inherited title={expect_title!r}')
+print(f'  approval/body effect={target[EFFECT]!r} ({cell_len(target[EFFECT])} cells)')
+print(f'  fallback static prose={cell_len(target[FALLBACK].replace("{channel}", ""))} cells before opaque value; wrap expected; layout not exercised')
+print('PASS: raw identity, mechanical checks, and actual plain-text card assembly (no UI, terminal bidi shaping, real server, or release validation)')

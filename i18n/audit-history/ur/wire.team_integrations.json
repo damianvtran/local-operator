@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.team_integrations",
-  "history_sha256": "8e243ec0dde638748f190bca2572610ca550f8ec0a2ea97fbc78f3b8ec8a06f2",
+  "history_sha256": "f80317431964e2c47655ee11b9940f8d45fd9bbee7328b8aeda8dcf5eeb493f3",
   "entries": [
     {
       "locale": "ur",
@@ -113,6 +113,99 @@
       ],
       "status": "passed",
       "note": "Delta: two independent passes on ask.enable_hook.question only; 22 unchanged rows carry forward from a791797527d1. No native UX or launch sign-off. i18n/audits/evidence/ur/wire.team_integrations/enable-hook-20261129/record.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+      "context_sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+      "target_sha256": "78e8489b34b4d41c26e8b4d2fa0c8c087ed30cf112742db41d8277c54afccdd9",
+      "translator": {
+        "agent": "activation-copy-r2-ur",
+        "session": "b487bf84ff01",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "actual_model_source": "Translator final report in session b487bf84ff01 and coordinator attribution of the actual model; no fallback reported."
+      },
+      "auditor": {
+        "agent": "activation-r2-audit-a-ur",
+        "session": "ecffddd2b174",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "b487bf84ff01",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "scope": "Independent review of the two activation detail keys; 23 inherited keys carried forward. Targeted UR-B-01 TUI review closes the finding.",
+        "actual_model_source": "Actual runtime model declaration for this audit session; no fallback observed."
+      },
+      "second_auditor": {
+        "agent": "activation-r2-audit-b-ur",
+        "session": "3e3a3573d45e",
+        "job": "f170d183088f",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "b487bf84ff01",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "scope": "Independent review of the two activation detail keys; 23 inherited keys carried forward. Targeted UR-B-01 TUI review closes the finding.",
+        "actual_model_source": "Independent B final disposition in session 3e3a3573d45e reports the runtime model and no fallback; coordinator supplied the original job reference.",
+        "input_hashes": {
+          "en": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+            "sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38"
+          },
+          "context": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+            "sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f"
+          },
+          "ur": {
+            "path": "local_operator/i18n/catalogues/ur/wire.team_integrations.json",
+            "sha256": "78e8489b34b4d41c26e8b4d2fa0c8c087ed30cf112742db41d8277c54afccdd9"
+          }
+        },
+        "keys": [
+          "wire.team_integrations.ask.enable_hook.effect",
+          "wire.team_integrations.ask.enable_hook.fallback"
+        ],
+        "verdict": {
+          "status": "passed",
+          "unresolved_blocker_major_count": 0,
+          "finding_ids": []
+        }
+      },
+      "coverage_carry_forward": {
+        "base_revision": "aa3c8837988de9178deb68625b5ff6c6210a6fb1",
+        "prior_ledger_path": "i18n/audit-history/ur/wire.team_integrations.json",
+        "prior_ledger_file_sha256": "1d5e3ade6f9ccbb0972bd943824672618b24fd2c33a181f7d5c77afde21e94a7",
+        "prior_effective_history_sha256": "8e243ec0dde638748f190bca2572610ca550f8ec0a2ea97fbc78f3b8ec8a06f2",
+        "prior_row_count": 2,
+        "prior_status": "passed",
+        "prior_unresolved_blocker_major_count": 0,
+        "unchanged_key_count": 23,
+        "added_keys": [
+          "wire.team_integrations.ask.enable_hook.effect",
+          "wire.team_integrations.ask.enable_hook.fallback"
+        ],
+        "base_input_hashes": {
+          "en": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+          "context": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+          "ur": "b76ab8c6a4c4147a6614877e12ae4a80751e43afe7e805da9dc4ed2bce7f9d47"
+        },
+        "proof": "The latest effective prior passing row binds all three HEAD input hashes; deleting only the two added entries from each current file recovers the respective baseline bytes and parsed values, including the prior approval question."
+      },
+      "audited_keys": [
+        "wire.team_integrations.ask.enable_hook.effect",
+        "wire.team_integrations.ask.enable_hook.fallback"
+      ],
+      "resolved_finding_ids": [
+        "UR-B-01"
+      ],
+      "status": "passed",
+      "note": "Independent A/B pass: 2 new activation details; 23 unchanged. UR-B-01 closed on TUI captures with verified test-only fixture delta. No native shaping or signed Desktop claim. i18n/audits/evidence/ur/wire.team_integrations/enable-hook-details-20261129/record.json"
     }
   ]
 }

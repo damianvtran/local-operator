@@ -7,6 +7,8 @@
   "wire.team_integrations.ask.details.credential_token": "Credential: an app token, saved in this computer’s secret store as {secret_name} (never shown in chat).",
   "wire.team_integrations.ask.details.none": "none",
   "wire.team_integrations.ask.details.permissions": "Permissions: {permissions}",
+  "wire.team_integrations.ask.enable_hook.effect": "Only turns on this automation. Destinations and credentials stay the same.",
+  "wire.team_integrations.ask.enable_hook.fallback": "Fallback for unmatched alerts: {channel}.",
   "wire.team_integrations.ask.enable_hook.question": "Turn on the “{automation_name}” automation for “{app_name}” in {org_name}? Alerts can post to the channels below.",
   "wire.team_integrations.ask.mint_token.question": "Create an app token for “{app_name}” in {org_name}?",
   "wire.team_integrations.ask.publish.question": "Publish integration app “{app_name}” in {org_name}?",

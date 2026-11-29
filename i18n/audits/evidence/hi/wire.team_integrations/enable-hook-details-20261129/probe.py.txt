@@ -1,0 +1,233 @@
+import hashlib
+import json
+import re
+import subprocess
+import unicodedata
+from pathlib import Path
+
+from rich.cells import cell_len
+from scripts.i18n.ledger import history_sha256
+from local_operator.i18n.runtime import _Arg, _Hash, parse_message, render_message, render_message_parts
+from local_operator.i18n import text
+from local_operator.team_bridge.integrations import AskCopy, ask_question
+
+ROOT = Path.cwd()
+NS = 'wire.team_integrations'
+LOC = 'hi'
+HEAD = 'aa3c8837988de9178deb68625b5ff6c6210a6fb1'
+CURRENT = {
+    'en': '05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38',
+    'context': '13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f',
+    'hi': '227d5db26bd3aabacf76c9c73b5eaece3ecc6012f462a09ccc0d64dd61f597e4',
+}
+PFX = 'local_operator/i18n/catalogues'
+FILES = {'en': f'{PFX}/en/{NS}.json', 'context': f'{PFX}/en/{NS}.context.json', 'hi': f'{PFX}/hi/{NS}.json'}
+HIST = f'i18n/audit-history/{LOC}/{NS}.json'
+EFFECT, FALLBACK, TITLE = (f'{NS}.ask.enable_hook.{key}' for key in ('effect', 'fallback', 'question'))
+NEW = {EFFECT, FALLBACK}
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args])
+
+
+def blob(path, revision=HEAD):
+    return git('show', f'{revision}:{path}')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique_pairs(items):
+    result = {}
+    for key, value in items:
+        assert key not in result, f'duplicate key: {key}'
+        result[key] = value
+    return result
+
+
+def bad_constant(name):
+    raise ValueError(f'Not JSON: {name}')
+
+
+def decode(data):
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique_pairs, parse_constant=bad_constant)
+
+
+def remove_rows(raw, keys, context):
+    for key in sorted(keys):
+        start = b'^  "' + re.escape(key.encode('utf-8')) + b'": '
+        row = start + (rb'\{\n(?:(?:    [^\n]*)\n)+  \},\n' if context else rb'"[^\n]*",\n')
+        raw, n = re.subn(row, b'', raw, flags=re.M)
+        assert n == 1, (key, n)
+    return raw
+
+
+def hash_inputs(raw):
+    return {kind: sha(data) for kind, data in raw.items()}
+
+
+def ledger_hashes(row):
+    return {'en': row['source_sha256'], 'context': row['context_sha256'], 'hi': row['target_sha256']}
+
+
+def evidence_hashes(record):
+    return {kind: record['input_hashes'][kind]['sha256'] for kind in FILES}
+
+
+def passed(row):
+    assert row['status'] == row['auditor']['result'] == 'passed'
+    assert row['auditor']['findings'] == row['auditor']['unresolved_blocker_major'] == 0
+    assert row['auditor']['independent_from_translator'] is True
+
+
+def layout(nodes):
+    sig = []
+    for n in nodes:
+        if isinstance(n, _Hash):
+            sig.append(('#',))
+        if isinstance(n, _Arg):
+            if n.kind == 'plural':
+                assert {k for k, _ in n.parts if not k.startswith('=')} == {'one', 'other'}
+            if n.kind == 'select':
+                assert 'other' in {k for k, _ in n.parts}
+            sig.append((n.name, n.kind, n.skeleton, tuple((k, layout(body)) for k, body in n.parts)))
+    return tuple(sig)
+
+
+def tokens(value):
+    return re.findall(r'`[^`]*`|</?[^<>]+>|\[/?[A-Za-z][^\]]*\]|--[\w-]+|[%][\w]+|\b(?:lop|JSON|API|TUI|CLI|HTTP|URL|[A-Za-z0-9_]+:[A-Za-z0-9_.]+)\b', value)
+
+
+def controls(value):
+    return [f'U+{ord(c):04X}' for c in value if unicodedata.category(c) in ('Cf', 'Cc')]
+
+
+assert git('rev-parse', 'HEAD').decode().strip() == HEAD
+current = {k: Path(p).read_bytes() for k, p in FILES.items()}
+base = {k: blob(p) for k, p in FILES.items()}
+assert hash_inputs(current) == CURRENT
+print('HEAD:', HEAD)
+print('Provenance: activation-r2-audit-a-hi / f71541f95d98 / openai/gpt-6.2-sol (runtime session header; no fallback indicated); translator: 1211440a3d60 / openai/gpt-6.2-sol (coordinator).')
+for kind in FILES:
+    print(f'{kind}: baseline={sha(base[kind])} current={sha(current[kind])} path={FILES[kind]}')
+old = {k: decode(raw) for k, raw in base.items()}
+new = {k: decode(raw) for k, raw in current.items()}
+for kind in FILES:
+    assert len(old[kind]) == 23 and len(new[kind]) == 25
+    assert set(new[kind]) - set(old[kind]) == NEW and not (set(old[kind]) - set(new[kind]))
+    assert {key: new[kind][key] for key in old[kind]} == old[kind]
+    assert remove_rows(current[kind], NEW, kind == 'context') == base[kind]
+print('All three strict UTF-8 JSON inputs: 23 inherited rows semantically identical and raw whole files identical after excising exactly effect/fallback. Prior question unchanged.')
+assert set(new['en']) == set(new['hi']) == set(new['context'])
+
+assert Path(HIST).read_bytes() == blob(HIST)
+suffix = decode(blob(HIST))
+marker_path = 'i18n/audit-history.json'
+assert Path(marker_path).read_bytes() == blob(marker_path)
+marker = decode(blob(marker_path))
+assert marker['schema'] == 1 and marker['storage'] == 'ordered-suffix-v1'
+legacy_group = []
+for path in ('i18n/ledger.json', f'i18n/ledger/{LOC}.json'):
+    raw = Path(path).read_bytes()
+    assert sha(raw) == marker['baseline'][path]
+    legacy_group.append([r for r in decode(raw)['entries'] if (r['locale'], r['namespace']) == (LOC, NS)])
+assert legacy_group[0] == legacy_group[1]
+assert (suffix['locale'], suffix['namespace'], suffix['schema']) == (LOC, NS, 1)
+assert all((r['locale'], r['namespace']) == (LOC, NS) for r in suffix['entries'])
+history = legacy_group[1] + suffix['entries']
+assert history[-2:] == suffix['entries']
+assert history_sha256(history) == suffix['history_sha256']
+prior = history[-1]
+passed(prior)
+assert ledger_hashes(prior) == hash_inputs(base)
+assert prior['audited_keys'] == [TITLE]
+assert len(prior['note']) <= 280
+record_path = re.search(r'i18n/audits/evidence/\S+/record\.json', prior['note']).group()
+assert Path(record_path).read_bytes() == blob(record_path)
+record = decode(blob(record_path))
+assert (record['locale'], record['namespace'], record['key_count'], record['audited_keys']) == (LOC, NS, 1, [TITLE])
+assert record['current_report_verdict'] == {'status': 'passed', 'unresolved_blocker_major_count': 0, 'finding_ids': []}
+assert evidence_hashes(record) == hash_inputs(base)
+assert all(record['input_hashes'][kind]['path'] == path for kind, path in FILES.items())
+for field in ('agent', 'session', 'model', 'actual_model_source', 'independent_from_translator_session'):
+    assert record['auditor'][field] == prior['auditor'][field]
+assert record['translator'] == prior['translator']
+a, b, t = record['auditor'], record['second_independent_pass'], record['translator']
+assert len({a['session'], b['session'], t['session'], 'f71541f95d98', '1211440a3d60'}) == 5
+assert a['independent_from_translator_session'] == b['independent_from_translator_session'] == t['session']
+assert b['status'] == prior['second_independent_pass']['status'] == 'passed' and b['unresolved_blocker_major_count'] == 0
+assert b['audited_keys'] == [TITLE] and b['input_hashes'] == record['input_hashes']
+assert all(prior['second_independent_pass'][k] == b[k] for k in prior['second_independent_pass'])
+for name, item in record['artifacts'].items():
+    sha_at_head = sha(blob(item['path']))
+    assert sha_at_head == item['sha256'] == sha(Path(item['path']).read_bytes()), name
+print(f'Latest effective prior ledger row and record bind all 3 HEAD hashes; effective history rows={len(history)} history_sha256={history_sha256(history)}; prior record and both companions match tracked bytes and recorded hashes; A/B identities distinct from translator.')
+print(f'Prior record: {record_path} sha256={sha(blob(record_path))}; prior ledger note length={len(prior["note"])}.')
+cover = record['inherited_coverage']
+assert cover['path'] == HIST and cover['prior_receipt_suffix_index'] == 0
+older = suffix['entries'][cover['prior_receipt_suffix_index']]
+passed(older)
+assert cover['status'] == 'passed' and cover['key_count'] == 22 and cover['unresolved_blocker_major_count'] == 0
+older_rev = cover['base_revision']
+older_blobs = {k: blob(p, older_rev) for k, p in FILES.items()}
+assert ledger_hashes(cover) == ledger_hashes(older) == hash_inputs(older_blobs)
+for kind in FILES:
+    assert remove_rows(base[kind], {TITLE}, kind == 'context') == older_blobs[kind], kind
+older_audit_rev = re.search(' at ([0-9a-f]{40})\\.', older['auditor']['scope']).group(1)
+assert {k: blob(p, older_audit_rev) for k, p in FILES.items()} == older_blobs
+print(f'Coverage chain verified: {older_rev} and original audit source {older_audit_rev} bind the same 22/22 raw rows; adding the prior independently audited question gives 23/23 at HEAD.')
+
+signatures = {}
+for key in new['en']:
+    en, hi = (new[l][key] for l in ('en', 'hi'))
+    assert isinstance(en, str) and isinstance(hi, str)
+    signatures[key] = layout(parse_message(hi))
+    assert signatures[key] == layout(parse_message(en)), key
+    assert all(arg[1] == 'simple' and not arg[3] for arg in signatures[key]), key
+    assert tokens(hi) == tokens(en) and re.findall(r'\{[^{}]*\}', hi) == re.findall(r'\{[^{}]*\}', en), key
+    assert not controls(hi) and not re.search(r'[\u0966-\u096f]', hi), key
+    assert hi.count('“') == en.count('“') and hi.count('”') == en.count('”'), key
+    if en.endswith('.'):
+        assert hi.endswith('।'), key
+assert signatures[EFFECT] == () and signatures[FALLBACK] == (('channel', 'simple', None, ()),)
+print('Mechanical: 25/25 EN/hi key and AST placeholder parity (including order, literal braces and token parity); no plurals/select (Hindi CLDR one/other N/A), no manual controls/native digits, quotes and final danda checked.')
+
+for key, meta in new['context'].items():
+    if 'maxCells' in meta or 'maxChars' in meta:
+        copy = new['hi'][key]
+        if 'maxCells' in meta:
+            print('Fit:', key.removeprefix(NS + '.'), f'{cell_len(copy)}/{meta["maxCells"]} cells')
+            assert cell_len(copy) <= meta['maxCells']
+        if 'maxChars' in meta:
+            assert len(copy) <= meta['maxChars']
+for key in NEW:
+    assert not ({'maxCells', 'maxChars'} & new['context'][key].keys())
+    assert 'wrap' in new['context'][key]['note']
+    assert '\n' not in new['hi'][key]
+print(f'Fit: effect={cell_len(new["hi"][EFFECT])} Rich cells; fallback static={cell_len(new["hi"][FALLBACK].replace("{channel}", ""))} Rich cells plus opaque value. Detail lines wrap per context; widths are not layout evidence.')
+
+text.set_active_locale(LOC)
+assert text.active_locale() == LOC, 'Hindi must actually resolve; do not misreport English fallback'
+effect = new['hi'][EFFECT]
+assert render_message(effect, {}, LOC) == effect
+channels = ['alerts-run [cnv_01H1X0XXSRBASE]', 'कार्रवाई [cnv_01H1X0XXSRSEC]']
+none = new['hi'][f'{NS}.ask.details.none']
+assert none == 'कोई नहीं'
+for fallback in ('#ops-alerts_10 [cnv_01H1X0XXSRKEEP]', '#अलर्ट-10 [cnv_01H1X0XXSRKEEP]', '', '#literal-{x} [cnv_01H1X0XXSRKEEP]', '#' + channels[0]):
+    sample = fallback or none
+    before, after = new['hi'][FALLBACK].split('{channel}')
+    expected = before + sample + after
+    assert render_message_parts(new['hi'][FALLBACK], {'channel': sample}, LOC) == ((before, None), (sample, 'channel'), (after, None))
+    assert render_message(new['hi'][FALLBACK], {'channel': sample}, LOC) == expected
+    ask, affirm, decline = ask_question(AskCopy(op='enable_hook', app_name='Ops [app_QA]', org_name='QA', channels=channels, detail='Night 10 [hook_QA]', fallback=fallback))
+    title, shown_effect, routes, shown_fallback = ask['question'].splitlines()
+    assert title == render_message(old['hi'][TITLE], {'automation_name':'Night 10 [hook_QA]', 'app_name':'Ops [app_QA]', 'org_name':'QA'}, LOC)
+    assert shown_effect == effect and shown_fallback == expected and shown_fallback.count(sample) == 1
+    assert routes == f'चैनल: #{channels[0]}, #{channels[1]}'
+    assert not controls(shown_fallback)
+    assert ask['options'] == [{'label': decline, 'description': new['hi'][f'{NS}.option.cancel.description']}, {'label': affirm, 'description': effect}]
+    assert affirm == new['hi'][f'{NS}.option.approve'] and decline == new['hi'][f'{NS}.option.cancel']
+    print(f'Ask text / fallback={fallback!r}: {shown_fallback} ({cell_len(shown_fallback)} Rich cells)')
+print('Runtime: activated real hi locale and exercised one production text assembly path (AskCopy/ask_question through ICU); no native rendering, route delivery, auth or release QA.')

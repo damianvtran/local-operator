@@ -1,0 +1,9 @@
++ Frozen HEAD, inputs, and two-row suffix verification (read-only)
+HEAD: aa3c8837988de9178deb68625b5ff6c6210a6fb1
+05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38 local_operator/i18n/catalogues/en/wire.team_integrations.json
+13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f local_operator/i18n/catalogues/en/wire.team_integrations.context.json
+227d5db26bd3aabacf76c9c73b5eaece3ecc6012f462a09ccc0d64dd61f597e4 local_operator/i18n/catalogues/hi/wire.team_integrations.json
+19adc7ec0fdb6d8127b93d33bf6de3d456ab477af3ca4dbb7c26cef5785e80ed i18n/audit-history/hi/wire.team_integrations.json
+Suffix rows: 2 | history SHA: a248cc38f18d10ee0df7cf168d8c02f89c487b12797d8c947b88973b138686e7
+Canonical target absent: i18n/audits/evidence/hi/wire.team_integrations/enable-hook-details-20261129
+exit=0

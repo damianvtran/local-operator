@@ -3278,6 +3278,11 @@ def _question_shape(question: Any) -> dict[str, Any]:
         # (``browser_bridge/site_approval.verify_site_card``). Key added only
         # when present, like ``bridge``: other asks keep their exact shape.
         shape["site"] = dict(site)
+    activation_fallback = raw.get("activation_fallback")
+    if isinstance(activation_fallback, Mapping) and shape["id"] == "team_integration":
+        # Presentation-only metadata emitted by the host for an activation
+        # ask. It is not a model question field and never includes consent.
+        shape["activation_fallback"] = dict(activation_fallback)
     recommended_all = raw.get("recommended_all")
     if recommended_all is not None:
         # A multi-select's recommendation SET (`AskQuestion.recommended_all`),

@@ -53,17 +53,19 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container
 from textual.message import Message
+from textual.selection import Selection
 from textual.widget import Widget
 from textual.widgets import Static
 
 from local_operator.ansi import strip_control_sequences
-from local_operator.harness.types import AskQuestion
+from local_operator.harness.types import ActivationFallbackPresentation, AskQuestion, AskRowQuestion
 
 # i18n: the window counter's grammar words are user-facing picker copy;
 # they stay separate fragments because the numerals carry a brighter style.
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.text import tr
 from local_operator.tui import theme as theme_mod
+from local_operator.tui.i18n_status import localized_display, strip_display_controls
 from local_operator.tui.notify import remote_park_hints
 from local_operator.tui.widgets.tool_card import truncate_cells
 from local_operator.tui.widgets.transcript import wrap_cells
@@ -574,6 +576,13 @@ class _CardLayout:
         if not 0 <= index < len(self.line_start_by_row) - 1:
             return False
         return self.line_start_by_row[index + 1] - self.line_start_by_row[index] >= 2
+
+
+class _ActivationReviewBody(Static):
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        # Selection indexes refer to terminal cells, not to the invisible
+        # control characters appended by this card's paint-only projection.
+        return selection.extract(strip_display_controls(str(self.render()))), "\n"
 
 
 class AskPickerScreen(Container):
@@ -1181,6 +1190,22 @@ class AskPickerScreen(Container):
             self._rejected = True
             self._repaint()
             return
+        presentation = self._activation_fallback()
+        if (
+            presentation is not None
+            and presentation.channel
+            and (not self.question.options or chosen != [self.question.options[0].label])
+            and not any(
+                is_fallback and presentation.channel in line
+                for line, is_fallback in self._question_pieces(self._card_width())
+            )
+        ):
+            # This terminal is too narrow to reveal the declared channel as
+            # a complete LTR island. Leave Cancel and Escape usable, but do
+            # not settle an affirmative answer on the clipped review.
+            self._rejected = True
+            self._repaint()
+            return
         self._rejected = False
         self._answers[self.question.id] = chosen
         if self._index + 1 >= len(self._questions):
@@ -1708,6 +1733,29 @@ class AskPickerScreen(Container):
         rows = wrap_cells(command, max(1, width - 2))
         return tuple(("$ " if i == 0 else "  ") + row for i, row in enumerate(rows))
 
+    def _activation_fallback(self) -> ActivationFallbackPresentation | None:
+        question = self.question
+        return question.activation_fallback if isinstance(question, AskRowQuestion) else None
+
+    def _question_pieces(self, width: int) -> list[tuple[str, bool]]:
+        presentation = self._activation_fallback()
+        pieces = []
+        for paragraph in self.question.question.split("\n"):
+            is_fallback = presentation is not None and paragraph == presentation.line
+            lines = wrap_cells(paragraph, width)
+            if is_fallback and presentation is not None and presentation.channel:
+                label = presentation.channel
+                if not any(label in line for line in lines):
+                    prefix, _, suffix = paragraph.partition(label)
+                    # A space inside '#name [id]' is not a break opportunity
+                    # for this one declared token. Wrap raw prose first, then
+                    # fit the complete label; actual isolates are added later.
+                    tail = label + suffix
+                    if cell_len(tail) <= width:
+                        lines = [*wrap_cells(prefix.rstrip(), width), tail]
+            pieces.extend((line, is_fallback) for line in lines)
+        return pieces
+
     def _question_lines(self, width: int, *, reveal: bool) -> list[str]:
         """The question, wrapped and bounded by what the BODY can spare.
 
@@ -1754,11 +1802,7 @@ class AskPickerScreen(Container):
         # as 7, which squeezed the options and clipped the question's tail.
         # Wrapped per paragraph here, not in the shared wrapper, because its 38
         # callers (and its oracle tests) pin the space-only contract.
-        lines = [
-            row
-            for paragraph in self.question.question.split("\n")
-            for row in wrap_cells(paragraph, width)
-        ] or [""]
+        lines = [line for line, _ in self._question_pieces(width)] or [""]
         if reveal:
             return lines
         cap = self._question_bound(width, len(lines))
@@ -2694,7 +2738,8 @@ class AskPickerScreen(Container):
     # -- rendering -----------------------------------------------------------
     def compose(self) -> ComposeResult:
         with Container(classes="ask-picker"):
-            self._body = Static(self._card_text(), id="ask-picker-body")
+            body_cls = _ActivationReviewBody if self._activation_fallback() is not None else Static
+            self._body = body_cls(self._card_text(), id="ask-picker-body")
             yield self._body
 
     def on_mount(self) -> None:
@@ -3109,8 +3154,25 @@ class AskPickerScreen(Container):
             # The raised card ground needs the raised hairline: `edge` is tuned
             # against the app background and nearly vanishes on `overlay`.
             out.append("─" * width, style=faint)
+        presentation = self._activation_fallback()
+        fallback_lines = (
+            {line for line, is_fallback in self._question_pieces(width) if is_fallback}
+            if presentation is not None
+            else set()
+        )
         for line in layout.question:
             newline(None)
+            if presentation is not None and line in fallback_lines:
+                # Source-aware projection is only for the final visible raw
+                # line. Localized 'none' is prose and never gets an LTR island.
+                literals = (
+                    (presentation.channel,)
+                    if presentation.channel and presentation.channel in line
+                    else ()
+                )
+                line = localized_display(
+                    line, source_locale=presentation.source_locale, technical_literals=literals
+                ).plain
             out.append(line, style=fg)
         if layout.remote_hint:
             # The remote-gate hint sits directly under the question, in `muted`

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.team_integrations",
-  "history_sha256": "a248cc38f18d10ee0df7cf168d8c02f89c487b12797d8c947b88973b138686e7",
+  "history_sha256": "e094d60ea1586d46145082754b10c079b299805ea428bb91277293d35cadad97",
   "entries": [
     {
       "locale": "hi",
@@ -70,6 +70,68 @@
       ],
       "status": "passed",
       "note": "Both independent passes: only wire.team_integrations.ask.enable_hook.question; 22 unchanged rows inherit base coverage. No native UI or launch proof. i18n/audits/evidence/hi/wire.team_integrations/enable-hook-20261129/record.json"
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+      "context_sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+      "target_sha256": "227d5db26bd3aabacf76c9c73b5eaece3ecc6012f462a09ccc0d64dd61f597e4",
+      "translator": {
+        "agent": null,
+        "session": "1211440a3d60",
+        "model": "openai/gpt-6.2-sol",
+        "actual_model_source": "Coordinator supplied the translator session and actual execution model.",
+        "agent_name_source": "Agent profile name not supplied; translator session and actual model verified by coordinator."
+      },
+      "auditor": {
+        "agent": "activation-r2-audit-a-hi",
+        "session": "f71541f95d98",
+        "model": "openai/gpt-6.2-sol",
+        "independent_from_translator_session": "1211440a3d60",
+        "actual_model_source": "Runtime session header identified openai/gpt-6.2-sol; no fallback indicated.",
+        "date": "2026-11-29",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true,
+        "scope": "Independent Hindi copy audit of effect and fallback only; verified byte identity of all 23 inherited rows. Text/ICU validation, not native UI or release QA."
+      },
+      "second_independent_pass": {
+        "agent": "activation-r2-audit-b-hi",
+        "job": "59972574eb76",
+        "session": "4a7125811d0f",
+        "model": "openai/gpt-6.2-sol",
+        "independent_from_translator_session": "1211440a3d60",
+        "actual_model_source": "Coordinator verified actual execution identity and frozen inputs. Completed verdict read after independently reaching Pass A judgment.",
+        "input_hashes": {
+          "en": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+            "sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38"
+          },
+          "context": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+            "sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f"
+          },
+          "hi": {
+            "path": "local_operator/i18n/catalogues/hi/wire.team_integrations.json",
+            "sha256": "227d5db26bd3aabacf76c9c73b5eaece3ecc6012f462a09ccc0d64dd61f597e4"
+          }
+        },
+        "audited_keys": [
+          "wire.team_integrations.ask.enable_hook.effect",
+          "wire.team_integrations.ask.enable_hook.fallback"
+        ],
+        "status": "passed",
+        "unresolved_blocker_major_count": 0,
+        "finding_ids": []
+      },
+      "audited_keys": [
+        "wire.team_integrations.ask.enable_hook.effect",
+        "wire.team_integrations.ask.enable_hook.fallback"
+      ],
+      "status": "passed",
+      "note": "Independent A/B pass: 2 consent detail keys; 23 inherited byte-identical. Text/ICU only; no native UI or release proof. i18n/audits/evidence/hi/wire.team_integrations/enable-hook-details-20261129/record.json"
     }
   ]
 }

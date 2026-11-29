@@ -1,0 +1,199 @@
+{
+  "locale": "ur",
+  "namespace": "wire.team_integrations",
+  "audit_date": "2026-11-29",
+  "key_count": 2,
+  "namespace_key_count": 25,
+  "keys": [
+    "wire.team_integrations.ask.enable_hook.effect",
+    "wire.team_integrations.ask.enable_hook.fallback"
+  ],
+  "source_audit_revision": "aa3c8837988de9178deb68625b5ff6c6210a6fb1",
+  "translator": {
+    "agent": "activation-copy-r2-ur",
+    "session": "b487bf84ff01",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "Translator final report in session b487bf84ff01 and coordinator attribution of the actual model; no fallback reported."
+  },
+  "auditor": {
+    "agent": "activation-r2-audit-a-ur",
+    "session": "ecffddd2b174",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "b487bf84ff01",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0,
+    "independent_from_translator": true,
+    "scope": "Independent review of the two activation detail keys; 23 inherited keys carried forward. Targeted UR-B-01 TUI review closes the finding.",
+    "actual_model_source": "Actual runtime model declaration for this audit session; no fallback observed."
+  },
+  "second_auditor": {
+    "agent": "activation-r2-audit-b-ur",
+    "session": "3e3a3573d45e",
+    "job": "f170d183088f",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "b487bf84ff01",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0,
+    "independent_from_translator": true,
+    "scope": "Independent review of the two activation detail keys; 23 inherited keys carried forward. Targeted UR-B-01 TUI review closes the finding.",
+    "actual_model_source": "Independent B final disposition in session 3e3a3573d45e reports the runtime model and no fallback; coordinator supplied the original job reference.",
+    "input_hashes": {
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38"
+      },
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f"
+      },
+      "ur": {
+        "path": "local_operator/i18n/catalogues/ur/wire.team_integrations.json",
+        "sha256": "78e8489b34b4d41c26e8b4d2fa0c8c087ed30cf112742db41d8277c54afccdd9"
+      }
+    },
+    "keys": [
+      "wire.team_integrations.ask.enable_hook.effect",
+      "wire.team_integrations.ask.enable_hook.fallback"
+    ],
+    "verdict": {
+      "status": "passed",
+      "unresolved_blocker_major_count": 0,
+      "finding_ids": []
+    }
+  },
+  "input_hashes": {
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38"
+    },
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f"
+    },
+    "ur": {
+      "path": "local_operator/i18n/catalogues/ur/wire.team_integrations.json",
+      "sha256": "78e8489b34b4d41c26e8b4d2fa0c8c087ed30cf112742db41d8277c54afccdd9"
+    }
+  },
+  "coverage_carry_forward": {
+    "base_revision": "aa3c8837988de9178deb68625b5ff6c6210a6fb1",
+    "prior_ledger_path": "i18n/audit-history/ur/wire.team_integrations.json",
+    "prior_ledger_file_sha256": "1d5e3ade6f9ccbb0972bd943824672618b24fd2c33a181f7d5c77afde21e94a7",
+    "prior_effective_history_sha256": "8e243ec0dde638748f190bca2572610ca550f8ec0a2ea97fbc78f3b8ec8a06f2",
+    "prior_row_count": 2,
+    "prior_status": "passed",
+    "prior_unresolved_blocker_major_count": 0,
+    "unchanged_key_count": 23,
+    "added_keys": [
+      "wire.team_integrations.ask.enable_hook.effect",
+      "wire.team_integrations.ask.enable_hook.fallback"
+    ],
+    "base_input_hashes": {
+      "en": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+      "context": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+      "ur": "b76ab8c6a4c4147a6614877e12ae4a80751e43afe7e805da9dc4ed2bce7f9d47"
+    },
+    "proof": "The latest effective prior passing row binds all three HEAD input hashes; deleting only the two added entries from each current file recovers the respective baseline bytes and parsed values, including the prior approval question."
+  },
+  "artifacts": {
+    "receipt.json": {
+      "path": "i18n/audits/evidence/ur/wire.team_integrations/enable-hook-details-20261129/receipt.json",
+      "sha256": "708058973c7740bf930f34eda7269c7ffc2b899912efb56cf02ac39d93695202",
+      "kind": "exact_append_input"
+    },
+    "report.md": {
+      "path": "i18n/audits/evidence/ur/wire.team_integrations/enable-hook-details-20261129/report.md",
+      "sha256": "bb5a68ba1b167a791a7c32aeca72cc9f892b480b55efd4f49ad005b18a232a3c",
+      "kind": "audit_notes_not_execution_log"
+    },
+    "audit.log": {
+      "path": "i18n/audits/evidence/ur/wire.team_integrations/enable-hook-details-20261129/audit.log",
+      "sha256": "59a7939e7089f681dfa86c0cb64d759a04137e3e6e26ff267fc41e5b99474cc0",
+      "kind": "actual_execution_log"
+    }
+  },
+  "audit_log_provenance": {
+    "session": "ecffddd2b174",
+    "agent": "activation-r2-audit-a-ur",
+    "model": "openai/gpt-6.2-sol",
+    "scratch_relative_path": "activation-r2-a-ur-validator.log",
+    "scope": "Verbatim retained Pass A catalogue validator output. The primary capture ran separately and is referenced, not reproduced here."
+  },
+  "external_capture_evidence": {
+    "source_manifest": {
+      "session": "532a9f511706",
+      "scratch_relative_path": "activation-native-final/rendered-source.sha256",
+      "sha256": "087073f22f627ce5d17c7b0b9db6e8fa9ec1c0bfc2a5a3f856f31699d45a47c3",
+      "kind": "capture_source_manifest"
+    },
+    "configured_png": {
+      "session": "532a9f511706",
+      "scratch_relative_path": "activation-native-final/urdu-configured-80.png",
+      "sha256": "90860158c7af18e09eeb038b707d287271603b748f35da2320c9243099ce5015",
+      "kind": "rendered_TUI_frame"
+    },
+    "none_png": {
+      "session": "532a9f511706",
+      "scratch_relative_path": "activation-native-final/urdu-none-80.png",
+      "sha256": "f5d79b4e38fcd3b6826ed56e404d92d32fe1b7610a1aa8e079e1fed28e1dda1e",
+      "kind": "rendered_TUI_frame"
+    },
+    "capture_log": {
+      "session": "532a9f511706",
+      "scratch_relative_path": "activation-native-final.log",
+      "sha256": "71e5f95cc8cff1e8463c93c8f1f799e45339feedbe404d28fa657a49289c0011",
+      "kind": "actual_execution_log"
+    },
+    "fixture_delta": {
+      "session": "532a9f511706",
+      "scratch_relative_path": "activation-capture-fixture-delta.diff",
+      "sha256": "fda6b0407800d6d19762fe91e16e666c968b47365604bb595c60c3250fac030c",
+      "kind": "read_only_fixture_delta"
+    }
+  },
+  "capture_fixture_reconciliation": {
+    "path": "tests/unit/team_bridge/test_integrations_hook_activation.py",
+    "captured_sha256": "8b015a027126a100a30e00d717a059e83bb4344fd4247b0c55a7e30d472c6cd7",
+    "frozen_sha256": "52d7e202f0349aef11d806181586220d0da1e0e3f75f754bc0ba648ce39474a8",
+    "delta_ref": "external_capture_evidence.fixture_delta",
+    "matching_other_manifest_entries": 10,
+    "manifest_entry_count": 11,
+    "hunks": 2,
+    "added_lines": 40,
+    "removed_lines": 0,
+    "proof": "A and B independently reversed the exact test-only delta in memory and recovered the captured fixture SHA-256. The styled harness imports pre-existing symbols; the new two-case regression did not run as part of the archived capture.",
+    "fresh_same_fixture_test": false
+  },
+  "resolved_findings": [
+    {
+      "id": "UR-B-01",
+      "key": "wire.team_integrations.ask.enable_hook.fallback",
+      "disposition": "closed",
+      "kind": "TUI renderer token order",
+      "wording_change_required": false,
+      "evidence_refs": [
+        "configured_png",
+        "none_png",
+        "capture_log",
+        "fixture_delta"
+      ]
+    }
+  ],
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "finding_ids": []
+  },
+  "evidence_limitations": {
+    "tui_source_and_archived_capture": true,
+    "native_urdu_glyph_shaping_proved": false,
+    "fresh_capture": false,
+    "signed_desktop_validation": false,
+    "release_qa": false
+  }
+}

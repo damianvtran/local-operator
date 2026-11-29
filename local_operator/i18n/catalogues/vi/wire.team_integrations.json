@@ -7,6 +7,8 @@
   "wire.team_integrations.ask.details.credential_token": "Thông tin xác thực: một token ứng dụng, được lưu trong kho bí mật của máy tính này với tên {secret_name} (không bao giờ hiển thị trong cuộc trò chuyện).",
   "wire.team_integrations.ask.details.none": "không có",
   "wire.team_integrations.ask.details.permissions": "Quyền: {permissions}",
+  "wire.team_integrations.ask.enable_hook.effect": "Chỉ bật tự động hóa này. Kênh nhận và thông tin xác thực không đổi.",
+  "wire.team_integrations.ask.enable_hook.fallback": "Kênh dự phòng cho cảnh báo không khớp quy tắc định tuyến nào: {channel}.",
   "wire.team_integrations.ask.enable_hook.question": "Bật tự động hóa “{automation_name}” cho “{app_name}” trong {org_name}? Cảnh báo có thể được đăng lên các kênh bên dưới.",
   "wire.team_integrations.ask.mint_token.question": "Tạo token ứng dụng cho “{app_name}” trong {org_name}?",
   "wire.team_integrations.ask.publish.question": "Xuất bản ứng dụng tích hợp “{app_name}” trong {org_name}?",

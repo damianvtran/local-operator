@@ -1,0 +1,61 @@
+{
+  "locale": "es",
+  "namespace": "wire.team_integrations",
+  "audit_id": "enable-hook-details-20261129",
+  "audit_date": "2026-11-29",
+  "record": {
+    "path": "i18n/audits/evidence/es/wire.team_integrations/enable-hook-details-20261129/record.json",
+    "sha256": "4cf3841b3b22166cd5cd7588d3ab9a0f74fc0bdd4ab52efb98f4c1221e8eb0b4"
+  },
+  "artifacts": {
+    "report": {
+      "path": "i18n/audits/evidence/es/wire.team_integrations/enable-hook-details-20261129/report.md",
+      "sha256": "c25e1f9929815e62cce556279b1484128cd75048c04c651f8b740ed0b8e4751b",
+      "kind": "audit_notes_not_execution_log"
+    },
+    "execution_log": {
+      "path": "i18n/audits/evidence/es/wire.team_integrations/enable-hook-details-20261129/audit.log",
+      "sha256": "9f61da43d64e7b96cc41b67cbd0c3324d852739a168bef6752a58d2c451b02c8",
+      "kind": "actual_execution_log",
+      "provenance": "Original Pass A session 69cc5cd8d25d: byte concatenation of the two successful command logs in order.",
+      "source_logs": [
+        {
+          "filename": "activation-r2-audit-a-es-validator.log",
+          "sha256": "8180b80a01c9b340692fd2064f0d2e2f74a45e9d57dd0dcb0be787e6d8f1f20b"
+        },
+        {
+          "filename": "activation-r2-audit-a-es-check-run.log",
+          "sha256": "f9157a1ec0098b68262ed2aac5cd2f50aae3d33311a4850e233fc30a4588e330"
+        }
+      ]
+    }
+  },
+  "auditor": {
+    "agent": "activation-r2-audit-a-es",
+    "session": "69cc5cd8d25d",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "a59f73823ab1",
+    "actual_model_source": "Original Pass A runtime model metadata in session 69cc5cd8d25d; no fallback reported.",
+    "fallback": null
+  },
+  "input_hashes": {
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38"
+    },
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f"
+    },
+    "es": {
+      "path": "local_operator/i18n/catalogues/es/wire.team_integrations.json",
+      "sha256": "3ec3edddf82244b67688c3daecd3c3fa017f795f26632c4101ce28ff4289e4dc"
+    }
+  },
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "finding_ids": []
+  }
+}

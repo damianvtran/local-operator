@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.team_integrations",
-  "history_sha256": "4799387cbb33c56534066ce3bb3c89770add2306622850194effda534db10123",
+  "history_sha256": "638d4fc4e539c8ce8aee1d64483fae6239ca79e10e18844033119592545122ef",
   "entries": [
     {
       "locale": "fr",
@@ -118,6 +118,86 @@
       },
       "status": "passed",
       "note": "i18n/audits/evidence/fr/wire.team_integrations/enable-hook-20261129/record.json; two independent passes on enable_hook.question only; 22 unchanged rows retain prior approval. Localized copy only; no native UX or launch proof."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+      "context_sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+      "target_sha256": "af1c01066f6d69880d644d577f43a5357c372ca8d5c1dba294df17d464472fa6",
+      "translator": {
+        "session": "b3a8430b3ab3",
+        "model": "openai/gpt-6.2-sol",
+        "actual_model_source": "Manager-supplied translator provenance",
+        "agent": null,
+        "agent_label_source": "Exact agent label not attested; distinct translator identified by manager-supplied session and actual model."
+      },
+      "auditor": {
+        "agent": "activation-r2-audit-a-fr",
+        "session": "b02128690dd5",
+        "provider": "openai",
+        "model": "openai/gpt-6.2-sol",
+        "independent_from_translator_session": "b3a8430b3ab3",
+        "actual_model_source": "Local Operator runtime session header; no fallback reported",
+        "date": "2026-11-29",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "audited_keys": [
+          "wire.team_integrations.ask.enable_hook.effect",
+          "wire.team_integrations.ask.enable_hook.fallback"
+        ],
+        "second_independent_auditor": {
+          "agent": "activation-r2-audit-b-fr",
+          "job": "f7cb3cae2a8d",
+          "session": "97258d05f4ed",
+          "provider": "openai",
+          "model": "openai/gpt-6.2-sol",
+          "independent_from_translator_session": "b3a8430b3ab3",
+          "actual_model_source": "Manager-confirmed actual model and completed Pass B verdict consulted after Pass A finalized",
+          "same_input_hashes_as_pass_a": true,
+          "status": "passed",
+          "unresolved_blocker_major_count": 0,
+          "finding_ids": [],
+          "verdict_transcript_event": "fffcdb7506c7487781af5dd4698e03a1"
+        }
+      },
+      "prior_approval_carried_forward": {
+        "inherited_key_count": 23,
+        "unchanged_semantically_and_byte_for_byte": true,
+        "historical_rows_reaudited": false,
+        "status": "passed",
+        "unresolved_blocker_major_count": 0,
+        "base_sha256": {
+          "en": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+          "context": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+          "fr": "9228db13a732b44826e006dbc996d10c31fd87c6beb22532d9a79802c85a96ff"
+        },
+        "ledger_path": "i18n/audit-history/fr/wire.team_integrations.json",
+        "ledger_rows": 3,
+        "history_sha256": "4799387cbb33c56534066ce3bb3c89770add2306622850194effda534db10123",
+        "ledger_file_sha256": "d46e7ab8bc8599ff4c9f5d0d19e20a8a6c472b0269bb87de1b8f2e442f82350f",
+        "evidence_record": "i18n/audits/evidence/fr/wire.team_integrations/enable-hook-20261129/record.json",
+        "evidence_record_sha256": "aeb1c1fb7650ff04763d812c8395a468b21c420d0d13fd19662fd4d0e3780094"
+      },
+      "status": "passed",
+      "note": "i18n/audits/evidence/fr/wire.team_integrations/enable-hook-details-20261129/record.json; two independent passes on effect/fallback only; 23 unchanged rows retain prior approval. Catalogue/ICU only; no native UI or release proof.",
+      "record": {
+        "path": "i18n/audits/evidence/fr/wire.team_integrations/enable-hook-details-20261129/record.json",
+        "sha256": "d69fbe6c603b0f2832801f76eaaf7a1bc012ae01b73694e3f701895a9a96a908"
+      },
+      "companions": {
+        "report": {
+          "path": "i18n/audits/evidence/fr/wire.team_integrations/enable-hook-details-20261129/report.md",
+          "sha256": "c8043fc2445e3d2c1c5259c002994d1a17191b98ffa94f50f3218455e682673f",
+          "kind": "audit_notes_not_execution_log"
+        },
+        "validation": {
+          "path": "i18n/audits/evidence/fr/wire.team_integrations/enable-hook-details-20261129/audit.log",
+          "sha256": "d7b7bb434feb0020894ea47e0358a13a4e38d0b0cf5aaa40de40f7f2245a156c",
+          "kind": "actual_execution_log"
+        }
+      }
     }
   ]
 }

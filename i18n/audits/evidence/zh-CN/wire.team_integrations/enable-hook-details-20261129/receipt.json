@@ -1,0 +1,27 @@
+{
+  "auditor": {
+    "actual_model_source": "Runtime session metadata; no fallback observed",
+    "agent": "activation-r2-audit-a-zh-CN",
+    "date": "2026-11-29",
+    "findings": 0,
+    "independent_from_translator_session": "b3a09a95d6d8",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "session": "42c68c29f81c",
+    "unresolved_blocker_major": 0
+  },
+  "context_sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+  "locale": "zh-CN",
+  "namespace": "wire.team_integrations",
+  "note": "Pass A: two activation-detail keys; independent Pass B passed on the same hashes; 23 byte-identical inherited keys. i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/record.json",
+  "source_sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+  "status": "passed",
+  "target_sha256": "9a3a9075ca5debcce96f07bdae10ac3405a938b83b00592e235463a011a377f8",
+  "translator": {
+    "actual_model_source": "Manager-confirmed translator provenance",
+    "agent": null,
+    "agent_provenance": "Agent label not supplied; the manager confirmed the actual session and model.",
+    "model": "openai/gpt-6.2-sol",
+    "session": "b3a09a95d6d8"
+  }
+}

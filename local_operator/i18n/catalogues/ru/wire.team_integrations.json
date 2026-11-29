@@ -7,6 +7,8 @@
   "wire.team_integrations.ask.details.credential_token": "Учётные данные: токен приложения, сохраняется в хранилище секретов этого компьютера как {secret_name} (никогда не показывается в чате).",
   "wire.team_integrations.ask.details.none": "нет",
   "wire.team_integrations.ask.details.permissions": "Разрешения: {permissions}",
+  "wire.team_integrations.ask.enable_hook.effect": "Будет включена только эта автоматизация. Каналы доставки и учётные данные не изменятся.",
+  "wire.team_integrations.ask.enable_hook.fallback": "Резервный канал для оповещений, не подпадающих ни под одно правило: {channel}.",
   "wire.team_integrations.ask.enable_hook.question": "Включить автоматизацию «{automation_name}» для приложения «{app_name}» в организации «{org_name}»? Оповещения могут появляться в указанных ниже каналах.",
   "wire.team_integrations.ask.mint_token.question": "Создать токен приложения для «{app_name}» в {org_name}?",
   "wire.team_integrations.ask.publish.question": "Опубликовать приложение интеграции «{app_name}» в {org_name}?",

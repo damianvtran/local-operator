@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.team_integrations",
-  "history_sha256": "871a374d3a07197a25cee22d8ba4ac7a7bce39b59be40759be64e6bd8699a93f",
+  "history_sha256": "b7baec7448ef71fcc15fbefaed786fa57f83b1aa1b219ef9c62bf1ea08dc9055",
   "entries": [
     {
       "locale": "es",
@@ -63,6 +63,40 @@
         "wire.team_integrations.ask.enable_hook.question"
       ],
       "retained_prior_key_count": 22
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+      "context_sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+      "target_sha256": "3ec3edddf82244b67688c3daecd3c3fa017f795f26632c4101ce28ff4289e4dc",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "a59f73823ab1",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "actual_model_source": "Manager-supplied actual model and session; agent field identifies the translator role."
+      },
+      "auditor": {
+        "agent": "activation-r2-audit-a-es",
+        "session": "69cc5cd8d25d",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "a59f73823ab1",
+        "actual_model_source": "Original Pass A runtime model metadata in session 69cc5cd8d25d; no fallback reported.",
+        "fallback": null,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "Two activation-detail keys; 23 inherited keys bound to the prior pass."
+      },
+      "status": "passed",
+      "note": "2 activation details passed by two independent audits; 23 unchanged. Prior findings=1 was optional MINOR ES-M1; unresolved=0. Evidence: i18n/audits/evidence/es/wire.team_integrations/enable-hook-details-20261129/record.json",
+      "audited_keys": [
+        "wire.team_integrations.ask.enable_hook.effect",
+        "wire.team_integrations.ask.enable_hook.fallback"
+      ],
+      "retained_prior_key_count": 23
     }
   ]
 }

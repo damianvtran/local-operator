@@ -7,6 +7,8 @@
   "wire.team_integrations.ask.details.credential_token": "凭据：一个应用令牌，以 {secret_name} 保存在这台电脑的密钥存储中（绝不会在聊天中显示）。",
   "wire.team_integrations.ask.details.none": "无",
   "wire.team_integrations.ask.details.permissions": "权限：{permissions}",
+  "wire.team_integrations.ask.enable_hook.effect": "只会启用这项自动化，不会更改投递目标或凭据。",
+  "wire.team_integrations.ask.enable_hook.fallback": "告警未匹配到规则时的备用频道：{channel}。",
   "wire.team_integrations.ask.enable_hook.question": "要启用“{automation_name}”自动化（应用：“{app_name}”；组织：{org_name}）吗？告警可发布到下列频道。",
   "wire.team_integrations.ask.mint_token.question": "要为“{app_name}”创建应用令牌吗？（组织：{org_name}）",
   "wire.team_integrations.ask.publish.question": "要发布集成应用“{app_name}”（{org_name}）吗？",

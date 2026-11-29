@@ -97,23 +97,25 @@ What each answer means for you:
 
 ### Turn on an existing automation
 
-Publishing an app doesn't turn on its automation. Run
-`integrations op=list tenant_id=… app_id=…` for its automation IDs and statuses,
-or use the hook ID from a publish or create receipt. For an automation that is off on an active app,
-call `integrations op=enable_hook tenant_id=… app_id=… hook_id=…`. No other
-configuration or secret name belongs in this call. The native card names the
-organization, app, automation, and all existing channel destinations (including
-any fallback channel). If the card is shortened, expand it (`Ctrl+E` in the TUI)
-and check the full destination list before approving. This only allows incoming
-alerts to post through that configuration; it does not change routing, mint a
+Publishing an app doesn't turn on its automation. An owner or admin of an
+eligible organization can run `integrations op=list tenant_id=… app_id=…` for
+its automation IDs and statuses. For an automation that is off on an active
+app, call `integrations op=enable_hook tenant_id=… app_id=… hook_id=…`. No
+other configuration or secret name belongs in this call. The native card
+identifies the organization, app, automation, and existing destinations,
+including which channel is the fallback for unmatched alerts. If the card is
+shortened, expand it (`Ctrl+E` in the TUI) and review the complete scope before
+approving. Turning on the automation does not edit routes, mint or replace a
 credential, or enable a responder.
 
-End the turn on `queued`. In the turn started by the user's **Approve** on the
-card, repeat the same call (optionally with its `ask_id`). `already_on` means no
-activation was sent. On `stale_review`, re-read the automation and ask for fresh
-approval only if the user still wants it. On `outcome_unknown`, use `op=list`
-with that `app_id` to check the result before doing anything else: never replay
-a confirmed write. To request a fresh activation card, omit the old `ask_id`.
+End the turn on `queued`. In the turn started by the operator's **Approve** on
+an eligible native card, repeat the same call (optionally with its `ask_id`)
+before its deadline. `done` means a fresh read confirmed the exact automation
+is on. `already_on` means no activation was sent. After Cancel, expiry, a stale
+review, or `outcome_unknown`, stop and check with `op=list` and the same
+`app_id`. Never replay a confirmed write or automatically file another card.
+If it is still off, a fresh operator-initiated request needs its own exact
+native approval card. `reask=true` does not reopen an activation.
 
 This tool does not pause individual automations. The server's off transition is
 immediate, not a prepare/confirm action. For an urgent stop, an organization admin

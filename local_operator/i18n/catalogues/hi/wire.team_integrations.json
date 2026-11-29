@@ -7,6 +7,8 @@
   "wire.team_integrations.ask.details.credential_token": "क्रेडेंशियल: एक ऐप टोकन, जो इस कंप्यूटर के सीक्रेट स्टोर में {secret_name} नाम से सहेजा जाएगा (चैट में कभी नहीं दिखाया जाता)।",
   "wire.team_integrations.ask.details.none": "कोई नहीं",
   "wire.team_integrations.ask.details.permissions": "अनुमतियाँ: {permissions}",
+  "wire.team_integrations.ask.enable_hook.effect": "सिर्फ़ यह ऑटोमेशन चालू होगा। गंतव्य और क्रेडेंशियल्स नहीं बदलेंगे।",
+  "wire.team_integrations.ask.enable_hook.fallback": "किसी रूटिंग नियम से मेल न खाने वाले अलर्ट के लिए फ़ॉलबैक: {channel}।",
   "wire.team_integrations.ask.enable_hook.question": "क्या “{automation_name}” ऑटोमेशन को “{app_name}” के लिए {org_name} में चालू करें? अलर्ट नीचे दिए गए चैनलों में पोस्ट हो सकते हैं।",
   "wire.team_integrations.ask.mint_token.question": "क्या “{app_name}” के लिए {org_name} में ऐप टोकन बनाएँ?",
   "wire.team_integrations.ask.publish.question": "क्या इंटीग्रेशन ऐप “{app_name}” को {org_name} में प्रकाशित करें?",

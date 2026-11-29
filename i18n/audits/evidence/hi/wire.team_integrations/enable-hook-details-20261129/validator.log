@@ -1,0 +1,3 @@
++ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PWD ~/local-operator/.venv/bin/python scripts/i18n/check.py --catalogues-only
+check.py: catalogue checks: 0 problem(s)
+exit=0

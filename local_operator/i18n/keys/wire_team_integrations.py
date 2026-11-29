@@ -47,6 +47,14 @@ def ask_details_permissions(*, permissions: str) -> Msg:
     return Msg("wire.team_integrations.ask.details.permissions", {"permissions": permissions})
 
 
+def ask_enable_hook_effect() -> Msg:
+    return Msg("wire.team_integrations.ask.enable_hook.effect", {})
+
+
+def ask_enable_hook_fallback(*, channel: str) -> Msg:
+    return Msg("wire.team_integrations.ask.enable_hook.fallback", {"channel": channel})
+
+
 def ask_enable_hook_question(*, automation_name: str, app_name: str, org_name: str) -> Msg:
     return Msg(
         "wire.team_integrations.ask.enable_hook.question",

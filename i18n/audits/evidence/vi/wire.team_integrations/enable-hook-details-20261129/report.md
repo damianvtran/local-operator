@@ -1,0 +1,14 @@
+# Vietnamese consent copy — activation details
+
+Record: `i18n/audits/evidence/vi/wire.team_integrations/enable-hook-details-20261129/record.json`
+
+**Pass A: `passed` — no findings.** Independent auditor `i18n-auditor`, session `65ec9f523b9e`, actual `openai/gpt-6.2-sol`; not translator `2be6075f0237`. The manager confirmed independent Pass B (`9832fa272080`, job `1768bf23e189`, actual `openai/gpt-6.2-sol`) on the same three frozen hashes. Pass A did not use Pass B’s findings to judge the copy.
+
+- **`wire.team_integrations.ask.enable_hook.effect`** — “Chỉ bật tự động hóa này. Kênh nhận và thông tin xác thực không đổi.” Concise, natural Vietnamese. “Chỉ bật” limits approval to activating the existing automation; the second sentence leaves destinations and credentials unchanged. The line does not promise delivery or imply responder activation. No placeholder.
+- **`wire.team_integrations.ask.enable_hook.fallback`** — “Kênh dự phòng cho cảnh báo không khớp quy tắc định tuyến nào: {channel}.” Explicitly describes no matching routing rule, not a delivery failure. `{channel}` is a single opaque argument. Local assembly preserved the entire `#name [id]` string, including test names with brackets, braces and wide glyphs, or substituted `không có` when absent. The channel ID and punctuation are not translated or split by the template.
+
+Both lines are NFC Vietnamese LTR with no manual bidi controls, use the prescribed register and terminology, and are wrapping detail copy with no fixed width hint. Runtime-supplied names remain data; actual native wrapping, markup display and bidi paint were not verified. Measured in the original pass: effect 67 cells; fallback with `không có` 71. The inherited option labels fit 24 cells (9, 21 and 3).
+
+**Evidence and limits.** `audit.log` is the original repo catalogue validator execution (exit 0; zero problems); `probe.log` is original Pass A’s exact-delta, JSON/ICU and local approval-text assembly execution (exit 0); `check.py.txt` preserves the probe source without making it executable in the repo. The 25-key namespace has no plural/select branches. In each input the exact two additions project to HEAD’s original bytes: all 23 inherited rows, including the approval question, are byte- and value-identical. The effective prior passing row binds those three HEAD hashes. Commands were not rerun for handoff. Neither audit here is native UI, live approval, shipping eligibility, or release QA.
+
+**Historical counter only.** Separate adjudication receipt `302c8c528f79`, verified by the requesting manager, reconciles `prior auditor.findings=1` to `VI-A-01`, the sole optional MINOR in the hash-bound prior report with zero unresolved blockers/majors. Keep that row and bundle untouched. This two-key pass has no findings; a later sanctioned append should use `auditor.findings=0`.

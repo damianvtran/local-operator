@@ -2292,6 +2292,33 @@ class AskRowOption(AskOption):
     id: str = ""
 
 
+class ActivationFallbackPresentation(BaseModel):
+    """One activation fallback's plain bytes and actual paint provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+    line: str
+    source_locale: Literal["ur"]
+    channel: str  # the configured technical label, empty for localized 'none'
+
+    @model_validator(mode="after")
+    def _one_complete_label(self) -> "ActivationFallbackPresentation":
+        from local_operator.i18n.display import TechnicalSpan, isolated_status_text
+        from local_operator.i18n.messages import RenderedMessage
+
+        if not self.line or "\n" in self.line:
+            raise ValueError("activation fallback must be one raw question line")
+        spans: tuple[TechnicalSpan, ...] = ()
+        if self.channel:
+            if self.line.count(self.channel) != 1:
+                raise ValueError(
+                    "activation fallback must contain its declared channel exactly once"
+                )
+            start = self.line.index(self.channel)
+            spans = (TechnicalSpan(start, start + len(self.channel), self.channel),)
+        isolated_status_text(RenderedMessage(self.line, self.source_locale), spans)
+        return self
+
+
 class AskRowQuestion(AskQuestion):
     """An ``AskQuestion`` as a stored ask ROW carries it (``_question_shape``).
 
@@ -2314,6 +2341,9 @@ class AskRowQuestion(AskQuestion):
     #: binds, so the SIGNER can rebuild the id and the card it shows
     #: (``browser_bridge/site_approval.verify_site_card``). Present only then.
     site: dict[str, Any] | None = None
+    #: Host-emitted, only for the Urdu activation fallback. Raw text and
+    #: choices remain unchanged; this is not an input on AskQuestion.
+    activation_fallback: ActivationFallbackPresentation | None = None
     # The row's options are the strict option PLUS the carriage's id, so the
     # field narrows to the seat-bearing subclass. A list is mutable and therefore
     # invariant, which pyright reports even though every ``AskRowOption`` IS an
@@ -2321,6 +2351,14 @@ class AskRowQuestion(AskQuestion):
     options: list[AskRowOption] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
         default_factory=list
     )
+
+    @model_validator(mode="after")
+    def _fallback_is_in_the_question(self) -> "AskRowQuestion":
+        if self.activation_fallback is not None and (
+            self.question.split("\n").count(self.activation_fallback.line) != 1
+        ):
+            raise ValueError("activation fallback presentation does not match its question")
+        return self
 
 
 #: The host's interactive-question hook: put these questions to the user and

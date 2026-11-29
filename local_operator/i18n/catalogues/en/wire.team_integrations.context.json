@@ -39,6 +39,16 @@
     "role": "ask detail line",
     "tone": "plain"
   },
+  "wire.team_integrations.ask.enable_hook.effect": {
+    "note": "Shown on approval for turning on an existing alert-delivery automation. This is the only change; approving does not edit routes (including the fallback), create or replace credentials, or turn on an agent responder. No ICU arguments. The line wraps in the native review card.",
+    "role": "activation approval effect detail line",
+    "tone": "plain"
+  },
+  "wire.team_integrations.ask.enable_hook.fallback": {
+    "note": "Shown under the regular destination channels in a native activation approval. 'Unmatched' means alerts that match no configured routing rule. {channel} is the already-formatted, canonical #channel-name [channel-id] or the localized word for 'none' when unmatched alerts go nowhere. Preserve this single opaque placeholder exactly; do not translate or split the channel ID. The line wraps.",
+    "role": "activation approval fallback detail line",
+    "tone": "plain"
+  },
   "wire.team_integrations.ask.enable_hook.question": {
     "note": "Title of a human approval card for turning on an existing alert-delivery automation. {automation_name}, {app_name}, and {org_name} are the configured names of the automation, integration app, and organization; preserve them as supplied. A separate localized Channels line lists its existing destinations immediately below. Approval does not create credentials, edit destinations, or turn on an agent responder. The second sentence states what incoming alerts may do, not a guarantee of delivery.",
     "role": "ask question title",

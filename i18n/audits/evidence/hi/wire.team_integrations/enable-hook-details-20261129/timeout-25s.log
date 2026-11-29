@@ -1,0 +1,1 @@
++ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PWD ~/local-operator/.venv/bin/python "$LOCAL_OPERATOR_SCRATCHPAD/activation-r2-hi-probe.py"

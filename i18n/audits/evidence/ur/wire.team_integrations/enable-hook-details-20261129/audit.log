@@ -1,0 +1,3 @@
+$ /Users/damian/local-operator/.venv/bin/python -B scripts/i18n/check.py --catalogues-only
+check.py: catalogue checks: 0 problem(s)
+validator_exit=0

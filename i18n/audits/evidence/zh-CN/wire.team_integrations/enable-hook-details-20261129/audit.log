@@ -1,0 +1,58 @@
+# Pass A 42c68c29f81c | openai/gpt-6.2-sol
+# Companion of i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-details-20261129/record.json
+# Header/segment labels are packaging metadata; segment bytes are the original captured command output.
+
+--- BEGIN catalogue_validator | original SHA-256 59c7b167d32c49a5e08165ff0fc2b0cedff50525b5b0be6388807f5fec1aad0e ---
+$ PYTHONDONTWRITEBYTECODE=1 ../../.venv/bin/python scripts/i18n/check.py --catalogues-only
+check.py: catalogue checks: 0 problem(s)
+exit=0
+--- END catalogue_validator ---
+
+--- BEGIN independent_probes | original SHA-256 bdcb776322138df171ee219790b235c755cbe4f7f58954a8f5073cae2d455853 ---
+$ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PWD ../../.venv/bin/python "$LOCAL_OPERATOR_SCRATCHPAD/activation-a-zh-CN-check.py"
+HEAD=aa3c8837988de9178deb68625b5ff6c6210a6fb1, historical carry-forward base=a791797527d1b1d3ba1d3d5307da761d6cb2b602
+Effective ledger: i18n/audit-history/zh-CN/wire.team_integrations.json (06168b47c537e8a1db81fe9ab4c540ca5edd83117ef11d9e7a38e6843e5ecd8a), 2 ordered rows; last passed, zero unresolved, baseline auditor 94bfac302b1a
+Tracked prior record: i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-20261129/record.json (de44fe4eeee1ce95134f800c13a8c14a7c084d5bee50b99c21af7c06877f187a); both companions hash-match; the earlier question has two distinct independent audit sessions recorded
+en: current=05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38; HEAD=a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0; 22-key predecessor=a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5; 23/23 exact persisted JSON members and raw bytes (includes wire.team_integrations.ask.enable_hook.question: a984d85e05df6ceca5be7e4453f4aa30ec5d9ad334bd759410a8100e7cf225ca decoded-value hash)
+context: current=13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f; HEAD=c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7; 22-key predecessor=8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648; 23/23 exact persisted JSON members and raw bytes (includes wire.team_integrations.ask.enable_hook.question: 8cfb90435c524c7668fc4cb8dbf4a85456654489c54035e127afe5b311c5274f decoded-value hash)
+target: current=9a3a9075ca5debcce96f07bdae10ac3405a938b83b00592e235463a011a377f8; HEAD=77e15080a3ce375cf17a5165bd9b7ed09806a354dabfbbaf8cad307d2b25189c; 22-key predecessor=5f9b79419752d622127fbce6542646ce25b7dea8c6d276a4000d6ea1e6319780; 23/23 exact persisted JSON members and raw bytes (includes wire.team_integrations.ask.enable_hook.question: 1b9f2f3445374e5c86405bb99344bdfd04a549c221aebca756a697e1458dee5b decoded-value hash)
+mechanical ask.add_to_channel.question: (('app_name', 'simple'), ('channel', 'simple'), ('org_name', 'simple')); inherited
+mechanical ask.create_hook.question: (('source', 'simple'), ('app_name', 'simple'), ('org_name', 'simple')); inherited
+mechanical ask.details.channels: (('channels', 'simple'),); inherited
+mechanical ask.details.credential_hook: (('secret_name', 'simple'),); inherited
+mechanical ask.details.credential_none: (); inherited
+mechanical ask.details.credential_token: (('secret_name', 'simple'),); inherited
+mechanical ask.details.none: (); inherited
+mechanical ask.details.permissions: (('permissions', 'simple'),); inherited
+mechanical ask.enable_hook.effect: (); new
+mechanical ask.enable_hook.fallback: (('channel', 'simple'),); new
+mechanical ask.enable_hook.question: (('automation_name', 'simple'), ('app_name', 'simple'), ('org_name', 'simple')); inherited
+mechanical ask.mint_token.question: (('app_name', 'simple'), ('org_name', 'simple')); inherited
+mechanical ask.publish.question: (('app_name', 'simple'), ('org_name', 'simple')); inherited
+mechanical ask.rotate_token.question: (('token_id', 'simple'), ('app_name', 'simple'), ('org_name', 'simple')); inherited
+mechanical option.approve: (); inherited
+  width 4/24 cells
+mechanical option.approve.description: (); inherited
+mechanical option.approve_publish: (); inherited
+  width 10/24 cells
+mechanical option.approve_publish.description: (('secret_name', 'simple'),); inherited
+mechanical option.approve_publish.description_no_credential: (); inherited
+mechanical option.cancel: (); inherited
+  width 4/24 cells
+mechanical option.cancel.description: (); inherited
+mechanical option.cancel_draft.description: (); inherited
+mechanical scope.alerts_ingest: (); inherited
+mechanical scope.chat_write: (); inherited
+mechanical scope.chat_write_thread: (); inherited
+25/25 strict unique JSON key/argument parity; no plural/select/tag/code/bidi-control structures; zh-CN CLDR other-only is N/A for these messages
+Actual host text path: /Users/damian/local-operator/.worktrees/team-integrations-hook-activation/local_operator/team_bridge/integrations.py, active_locale=zh-CN
+  fallback='告警未匹配到规则时的备用频道：#fallback-prod [bcv_dddddddddddddddddddddddddddddddd]。' (85 cells; logical order only)
+  fallback='告警未匹配到规则时的备用频道：#告警-备用 [bcv_dddddddddddddddddddddddddddddddd]。' (81 cells; logical order only)
+  fallback='告警未匹配到规则时的备用频道：#تنبيهات-[tag]{channel} [bcv_dddddddddddddddddddddddddddddddd]。' (94 cells; logical order only)
+  fallback='告警未匹配到规则时的备用频道：无。' (34 cells; logical order only)
+  inherited title='要启用“示例自动化 [ihk_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb]”自动化（应用：“示例应用 [iap_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]”；组织：示例组织 [org-test]）吗？告警可发布到下列频道。'
+  approval/body effect='只会启用这项自动化，不会更改投递目标或凭据。' (44 cells)
+  fallback static prose=32 cells before opaque value; wrap expected; layout not exercised
+PASS: raw identity, mechanical checks, and actual plain-text card assembly (no UI, terminal bidi shaping, real server, or release validation)
+exit=0
+--- END independent_probes ---

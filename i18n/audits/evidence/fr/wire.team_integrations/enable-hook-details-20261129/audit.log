@@ -1,0 +1,83 @@
+Pass A session b02128690dd5, actual openai/gpt-6.2-sol; intended record: i18n/audits/evidence/fr/wire.team_integrations/enable-hook-details-20261129/record.json
+Original bash calls and tool responses extracted from the session transcript; not rerun.
+
+=== Running repository catalogue validator | call 6ff0f53ff94644039bdc2d1789f9d81b | result 29c931cda0694bc3aea7c5dc5fba1dc3 | timeout 120s ===
+cd /Users/damian/local-operator/.worktrees/team-integrations-hook-activation && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD" ../../.venv/bin/python scripts/i18n/check.py --catalogues-only
+exit code: 0
+--- stdout ---
+check.py: catalogue checks: 0 problem(s)
+
+--- stderr ---
+(empty)
+
+=== Verifying bytes ledger and rendering | call 82f66379430449e7b45a293ea704eade | result 04de42874bcf4658896b6645d75ae390 | timeout 120s ===
+cd /Users/damian/local-operator/.worktrees/team-integrations-hook-activation && export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD" && set -o pipefail && (
+  printf '%s\n' '+ ../../.venv/bin/python scripts/i18n/check.py --catalogues-only'
+  ../../.venv/bin/python scripts/i18n/check.py --catalogues-only || exit $?
+  printf '%s\n' "+ ../../.venv/bin/python $LOCAL_OPERATOR_SCRATCHPAD/activation-r2-audit-a-fr/probe.py"
+  ../../.venv/bin/python -u "$LOCAL_OPERATOR_SCRATCHPAD/activation-r2-audit-a-fr/probe.py" || exit $?
+  printf '%s\n' 'Run exit: 0'
+) 2>&1 | tee "$LOCAL_OPERATOR_SCRATCHPAD/activation-r2-audit-a-fr/audit.log"
+TIMEOUT after 120.0s (process killed)
+exit code: -9
+--- stdout ---
++ ../../.venv/bin/python scripts/i18n/check.py --catalogues-only
+check.py: catalogue checks: 0 problem(s)
++ ../../.venv/bin/python /Users/damian/.local-operator/sessions/b02128690dd5/scratchpad/activation-r2-audit-a-fr/probe.py
+en: HEAD raw sha256=a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0; candidate raw sha256=05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38; 23/23 semantic and raw-byte stable; only effect and fallback inserted
+context: HEAD raw sha256=c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7; candidate raw sha256=13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f; 23/23 semantic and raw-byte stable; only effect and fallback inserted
+fr: HEAD raw sha256=9228db13a732b44826e006dbc996d10c31fd87c6beb22532d9a79802c85a96ff; candidate raw sha256=af1c01066f6d69880d644d577f43a5357c372ca8d5c1dba294df17d464472fa6; 23/23 semantic and raw-byte stable; only effect and fallback inserted
+Prior activation approval question is inherited in all three inputs: Activer l’automatisation « {automation_name} » pour « {app_name} » dans {org_name} ? Les alertes peuvent être publiées dans les canaux ci-dessous.
++ /Users/damian/local-operator/.worktrees/team-integrations-hook-activation/../../.venv/bin/python scripts/i18n/ledger.py --root /Users/damian/local-operator/.worktrees/team-integrations-hook-activation export (stdout filtered to fr/wire.team_integrations)
+
+--- stderr ---
+(empty)
+Command killed mid-run — verify what changed before retrying.
+
+=== Confirming targeted predecessor receipt | call f93da4520a644f4289f4751eb78ca881 | result a8b526f2f6c74f6f8af04b083f3cbf0b | timeout 25s ===
+cd /Users/damian/local-operator/.worktrees/team-integrations-hook-activation && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD" ../../.venv/bin/python -u - <<'PY'
+from pathlib import Path
+from hashlib import sha256
+import json,re,subprocess
+from local_operator.i18n.runtime import message_arguments, render_message_parts
+ns='wire.team_integrations'; root='local_operator/i18n/catalogues'; paths={'en':f'{root}/en/{ns}.json','context':f'{root}/en/{ns}.context.json','fr':f'{root}/fr/{ns}.json'}
+def git(p, rev='HEAD'): return subprocess.check_output(['git','show',f'{rev}:{p}'])
+def sha(b): return sha256(b).hexdigest()
+def canonical(rows): return sha(json.dumps(rows,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode())
+marker=json.loads(git('i18n/audit-history.json')); select=lambda rows: [row for row in rows if (row['locale'],row['namespace'])==('fr',ns)]
+old=[]
+for p in ('i18n/ledger/fr.json','i18n/ledger.json'):
+ raw=Path(p).read_bytes(); assert sha(raw)==marker['baseline'][p]; old.append(select(json.loads(raw)['entries']))
+assert old[0]==old[1]
+p=f'i18n/audit-history/fr/{ns}.json'; raw=Path(p).read_bytes(); assert raw==git(p); suffix=json.loads(raw); rows=old[0]+suffix['entries']; assert suffix['history_sha256']==canonical(rows)
+r=rows[-1]; assert (r['status'],r['auditor']['result'],r['auditor']['findings'],r['auditor']['unresolved_blocker_major'])==('passed','passed',0,0)
+q=f'{ns}.ask.enable_hook.question'; assert r['auditor']['audited_keys']==[q]; sec=r['auditor']['second_independent_auditor']; assert sec['scope']==[q] and sec['same_input_hashes_as_pass_a'] and sec['status']=='passed' and sec['unresolved_blocker_major_count']==0
+assert len({r['auditor']['session'],sec['session'],r['translator']['session']})==3
+previous=r['prior_approval_carried_forward']; assert previous['prior_effective_history_sha256']==canonical(rows[:-1]); assert previous['inherited_key_count']==22 and rows[-2]['status']=='passed' and rows[-2]['auditor']['findings']==0
+record_path=r['note'].split(';',1)[0]; record_raw=git(record_path); record=json.loads(record_raw); receipt_path=str(Path(record_path).with_name('receipt.json')); receipt=json.loads(git(receipt_path)); assert receipt['record']=={'path':record_path,'sha256':sha(record_raw)} and receipt['ledger_payload']==r and receipt['companions']==record['artifacts']; assert all(sha(git(a['path']))==a['sha256'] for a in record['artifacts'].values())
+assert record['audited_keys']==[q] and record['current_report_verdict']=={'status':'passed','unresolved_blocker_major_count':0,'finding_ids':[]}
+assert all(record['auditor'][k]==r['auditor'][k] for k in ('agent','session','model','independent_from_translator_session','actual_model_source')) and record['second_independent_auditor']==sec
+for (kind,path),fld in zip(paths.items(),('source_sha256','context_sha256','target_sha256')):
+ head=git(path); older=git(path,previous['base_revision']); assert sha(older)==previous['base_sha256'][kind]==rows[-2][fld]; assert {k:v for k,v in json.loads(head).items() if k!=q}==json.loads(older)
+ assert {'path':path,'sha256':sha(head)}==record['input_hashes'][kind] and sha(head)==r[fld]
+print('Effective FR history:',len(rows),'rows; digest',suffix['history_sha256'],'; latest passing row and evidence/receipt SHA-256 verified against HEAD; prior 22-row carry-forward verified')
+print('Prior record:',record_path,sha(record_raw))
+catalogues={k:json.loads(Path(paths[k]).read_bytes()) for k in ('en','fr')}
+for key,src in catalogues['en'].items():
+ target=catalogues['fr'][key]; assert message_arguments(src)==message_arguments(target) and all(kind=='simple' for _,kind in message_arguments(src)); assert re.findall(r'\{\w+\}',src)==re.findall(r'\{\w+\}',target)
+fr=catalogues['fr']; effect=fr[f'{ns}.ask.enable_hook.effect']; fallback=fr[f'{ns}.ask.enable_hook.fallback']; assert message_arguments(effect)==() and message_arguments(fallback)==(('channel','simple'),) and fallback.count('{channel}')==1
+for value in ('#secours-ops [cvr_0123456789abcdef]',fr[f'{ns}.ask.details.none'],'#تنبيه-監視-{literal} [cvr_0123456789abcdef]'):
+ parts=render_message_parts(fallback,{'channel':value},'fr'); assert [s for s,is_arg in parts if is_arg]==[value]; print('ICU:',repr(''.join(s for s,_ in parts)))
+print('ICU: 25/25 ordered placeholder occurrences and argument types; no plural/select. French wrapper preserves single opaque token.')
+PY
+exit code: 0
+--- stdout ---
+Effective FR history: 3 rows; digest 4799387cbb33c56534066ce3bb3c89770add2306622850194effda534db10123 ; latest passing row and evidence/receipt SHA-256 verified against HEAD; prior 22-row carry-forward verified
+Prior record: i18n/audits/evidence/fr/wire.team_integrations/enable-hook-20261129/record.json aeb1c1fb7650ff04763d812c8395a468b21c420d0d13fd19662fd4d0e3780094
+ICU: 'Canal de repli pour les alertes qui ne correspondent à aucune règle de routage\u202f: #secours-ops [cvr_0123456789abcdef].'
+ICU: 'Canal de repli pour les alertes qui ne correspondent à aucune règle de routage\u202f: aucun.'
+ICU: 'Canal de repli pour les alertes qui ne correspondent à aucune règle de routage\u202f: #تنبيه-監視-{literal} [cvr_0123456789abcdef].'
+ICU: 25/25 ordered placeholder occurrences and argument types; no plural/select. French wrapper preserves single opaque token.
+
+--- stderr ---
+(empty)

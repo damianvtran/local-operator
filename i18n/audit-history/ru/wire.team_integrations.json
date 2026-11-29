@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.team_integrations",
-  "history_sha256": "ef94a18c15fa4d483f6f571669513fd73ec3a105dd00ebeeaa2d1c5b9074a26a",
+  "history_sha256": "a707a7c5798baa6b4f2023cd4cc25731246e7d424bbc8cc866baea0e5f7a4731",
   "entries": [
     {
       "locale": "ru",
@@ -153,6 +153,90 @@
       "status": "passed",
       "record_sha256": "ac5748cae322689059b973b1da949447fc4fc4e53a108ef0ece3a5a378758b16",
       "note": "Both independent passes cleared the added consent key (RU-A-01 fixed); 22 unchanged rows carry base approval. No native UX sign-off. i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/record.json"
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.team_integrations",
+      "audit_date": "2026-11-29",
+      "key_count": 2,
+      "translator": {
+        "agent": null,
+        "role": "RU delta translator",
+        "session": "b211d2940f54",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "actual_model_source": "Manager attribution and translator session closing report agree on the actual model, session and RU target hash. An actual registered agent label was not established."
+      },
+      "auditor": {
+        "agent": "activation-r2-audit-a-ru",
+        "session": "52232b680adc",
+        "model": "openai/gpt-6.2-sol",
+        "independent_from_translator_session": "b211d2940f54",
+        "actual_model_source": "Active host model and this session's assistant usage provider/model_id; selected and actual agree, no fallback observed.",
+        "date": "2026-11-29",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "second_auditor": {
+        "agent": "activation-r2-audit-b-ru",
+        "job": "a3c9a3644d9c",
+        "session": "471cb6ad8f77",
+        "model": "openai/gpt-6.2-sol",
+        "independent_from_translator_session": "b211d2940f54",
+        "actual_model_source": "Manager verified the distinct Pass B job, actual model and exact frozen input hashes; this packet author read the completed independent verdict after deciding Pass A. No provider fallback reported.",
+        "date": "2026-11-29",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "current_report_verdict": {
+        "status": "passed",
+        "unresolved_blocker_major_count": 0,
+        "finding_ids": [
+          "RU-R2-A-01"
+        ]
+      },
+      "coverage": {
+        "kind": "namespace_delta_with_carried_passing_baseline",
+        "base_revision": "aa3c8837988de9178deb68625b5ff6c6210a6fb1",
+        "base_receipt_path": "i18n/audit-history/ru/wire.team_integrations.json",
+        "base_suffix_row_count": 3,
+        "base_suffix_file_sha256": "b06341cf08eefd3cff5dcc5b76b2f26062dc93acc66e11a8818855c15aacc418",
+        "base_effective_history_sha256": "ef94a18c15fa4d483f6f571669513fd73ec3a105dd00ebeeaa2d1c5b9074a26a",
+        "base_input_hashes": {
+          "en": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+            "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+          },
+          "context": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+            "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+          },
+          "ru": {
+            "path": "local_operator/i18n/catalogues/ru/wire.team_integrations.json",
+            "sha256": "7660b2a07fc127e115c27b2a129f686ae2b90a2b8a8b6882aa37c8b334aaaa7d"
+          }
+        },
+        "base_unresolved_blocker_major_count": 0,
+        "base_record_path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/record.json",
+        "base_record_sha256": "ac5748cae322689059b973b1da949447fc4fc4e53a108ef0ece3a5a378758b16",
+        "carried_unchanged_key_count": 23,
+        "current_namespace_key_count": 25,
+        "independently_audited_added_keys": [
+          "wire.team_integrations.ask.enable_hook.effect",
+          "wire.team_integrations.ask.enable_hook.fallback"
+        ],
+        "method": "Strict JSON comparison and removal of only the two new members reproduces each full baseline file byte-for-byte (EN, context and RU)."
+      },
+      "source_sha256": "05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38",
+      "context_sha256": "13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f",
+      "target_sha256": "e6fa2154815edbb48630fafabb6fcff0bae7e83c7a6d77949cacd63beec7080f",
+      "status": "passed",
+      "record_sha256": "5936ee75b7c220ebb54bddb2e7b77e9e6d953255fbf71a25e867e63c5836aff0",
+      "note": "RU A+B passed both activation details; 23 inherited byte-identical; 0 blocker/major; RU-R2-A-01 minor; no native UI QA. i18n/audits/evidence/ru/wire.team_integrations/enable-hook-details-20261129/record.json"
     }
   ]
 }

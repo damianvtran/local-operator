@@ -1,0 +1,20 @@
+$ env PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 /Users/damian/local-operator/.venv/bin/python /Users/damian/.local-operator/sessions/65ec9f523b9e/scratchpad/activation-r2-audit-a-vi-check.py
+HEAD aa3c8837988de9178deb68625b5ff6c6210a6fb1 catalogue_root /Users/damian/local-operator/.worktrees/team-integrations-hook-activation/local_operator/i18n/catalogues
+en current 05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38 HEAD a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0 exact addition-only 25/23; 23/23 inherited byte- and value-identical
+context current 13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f HEAD c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7 exact addition-only 25/23; 23/23 inherited byte- and value-identical
+vi current c02ebc3aeeb8b7e21b3d173a614447544d95b9b99ae8b57d97118bf758aa7bdf HEAD f00e1aedc89f4083906a29c4c1dc85c13d37f5fa25faaf0353593ba5fa24912f exact addition-only 25/23; 23/23 inherited byte- and value-identical
+effective ledger rows: 2 canonical history sha256: 297489bd10bab579c80c5eed41ecd2199b1f074cd9fd4c9e33b9c1fe02014e0e HEAD suffix sha256: 2369c6565a4c8e2e74e97cb0843f12c9bbeed59aa428497132ef87c1dea0be85
+en 22 inherited predecessor rows also byte- and value-identical; prior SHA a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5
+context 22 inherited predecessor rows also byte- and value-identical; prior SHA 8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648
+vi 22 inherited predecessor rows also byte- and value-identical; prior SHA 952a9f19dca670450d4b2b65b017744ec83019550a1830cb99e2ea88090d86fa
+historical companion checksum only (not read as findings): audit_notes_not_execution_log i18n/audits/evidence/vi/wire.team_integrations/enable-hook-20261129/report.md f3a5a401e7d864228699ef0b4fd0bee7a06f9c9c5451424970e5dbc722516325
+bound prior passing ledger row and record: i18n/audits/evidence/vi/wire.team_integrations/enable-hook-20261129/record.json 6cb41c4c24f7f7828d7565ad0a418c08e27168d101c12e96ec271d8162ffd964
+25/25 strict JSON/key/context parity, literal tokens, argument names/types/multiplicity and order, NFC, neutral bidi controls absent; no plural/select or layout markup, CLDR branch coverage N/A
+Actual ICU renders: 50 (25 each EN and vi); inline labels: {'wire.team_integrations.option.approve': {'maxCells': (9, 24)}, 'wire.team_integrations.option.approve_publish': {'maxCells': (21, 24)}, 'wire.team_integrations.option.cancel': {'maxCells': (3, 24)}}
+actual ask_question fallback: Kênh dự phòng cho cảnh báo không khớp quy tắc định tuyến nào: #cảnh-báo [tbc_0123456789]. cells: 89
+actual ask_question fallback: Kênh dự phòng cho cảnh báo không khớp quy tắc định tuyến nào: #告警 [tbc_0987654321]. cells: 85
+actual ask_question fallback: Kênh dự phòng cho cảnh báo không khớp quy tắc định tuyến nào: #on-call [ops] {data} [tbc_abcdef0123]. cells: 101
+actual ask_question fallback: Kênh dự phòng cho cảnh báo không khớp quy tắc định tuyến nào: không có. cells: 71
+actual ask_question effect and Approve description: Chỉ bật tự động hóa này. Kênh nhận và thông tin xác thực không đổi. cells: 67
+checked local ICU and data assembly only, not native card paint, terminal wrapping/markup, live approval/PATCH or release
+exit=0

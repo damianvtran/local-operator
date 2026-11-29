@@ -1,0 +1,22 @@
++ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PWD ~/local-operator/.venv/bin/python -u "$LOCAL_OPERATOR_SCRATCHPAD/activation-r2-hi-probe.py"
+HEAD: aa3c8837988de9178deb68625b5ff6c6210a6fb1
+Provenance: activation-r2-audit-a-hi / f71541f95d98 / openai/gpt-6.2-sol (runtime session header; no fallback indicated); translator: 1211440a3d60 / openai/gpt-6.2-sol (coordinator).
+en: baseline=a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0 current=05d33a259698e59df688801445da652f17f7286b83fbe8b3b67dd9fe649bbc38 path=local_operator/i18n/catalogues/en/wire.team_integrations.json
+context: baseline=c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7 current=13651c03f204266722a406a37ada7ed1a75c167836e38a16ac09c6805fa6363f path=local_operator/i18n/catalogues/en/wire.team_integrations.context.json
+hi: baseline=8ab3068ffd7908ecacdc12e5ce542e458799ae9a4e852b912870be63da457dd0 current=227d5db26bd3aabacf76c9c73b5eaece3ecc6012f462a09ccc0d64dd61f597e4 path=local_operator/i18n/catalogues/hi/wire.team_integrations.json
+All three strict UTF-8 JSON inputs: 23 inherited rows semantically identical and raw whole files identical after excising exactly effect/fallback. Prior question unchanged.
+Latest effective prior ledger row and record bind all 3 HEAD hashes; effective history rows=2 history_sha256=a248cc38f18d10ee0df7cf168d8c02f89c487b12797d8c947b88973b138686e7; prior record and both companions match tracked bytes and recorded hashes; A/B identities distinct from translator.
+Prior record: i18n/audits/evidence/hi/wire.team_integrations/enable-hook-20261129/record.json sha256=bb7e4206e37e69a334db1036a8e3a7c4b3551e932a5ffe207e1d9209a4b4969e; prior ledger note length=229.
+Coverage chain verified: a791797527d1 and original audit source aa3d38fcafa1fe88eed79088432b46f260dc0930 bind the same 22/22 raw rows; adding the prior independently audited question gives 23/23 at HEAD.
+Mechanical: 25/25 EN/hi key and AST placeholder parity (including order, literal braces and token parity); no plurals/select (Hindi CLDR one/other N/A), no manual controls/native digits, quotes and final danda checked.
+Fit: option.approve 6/24 cells
+Fit: option.approve_publish 18/24 cells
+Fit: option.cancel 6/24 cells
+Fit: effect=44 Rich cells; fallback static=41 Rich cells plus opaque value. Detail lines wrap per context; widths are not layout evidence.
+Ask text / fallback='#ops-alerts_10 [cnv_01H1X0XXSRKEEP]': किसी रूटिंग नियम से मेल न खाने वाले अलर्ट के लिए फ़ॉलबैक: #ops-alerts_10 [cnv_01H1X0XXSRKEEP]। (76 Rich cells)
+Ask text / fallback='#अलर्ट-10 [cnv_01H1X0XXSRKEEP]': किसी रूटिंग नियम से मेल न खाने वाले अलर्ट के लिए फ़ॉलबैक: #अलर्ट-10 [cnv_01H1X0XXSRKEEP]। (70 Rich cells)
+Ask text / fallback='': किसी रूटिंग नियम से मेल न खाने वाले अलर्ट के लिए फ़ॉलबैक: कोई नहीं। (46 Rich cells)
+Ask text / fallback='#literal-{x} [cnv_01H1X0XXSRKEEP]': किसी रूटिंग नियम से मेल न खाने वाले अलर्ट के लिए फ़ॉलबैक: #literal-{x} [cnv_01H1X0XXSRKEEP]। (74 Rich cells)
+Ask text / fallback='#alerts-run [cnv_01H1X0XXSRBASE]': किसी रूटिंग नियम से मेल न खाने वाले अलर्ट के लिए फ़ॉलबैक: #alerts-run [cnv_01H1X0XXSRBASE]। (73 Rich cells)
+Runtime: activated real hi locale and exercised one production text assembly path (AskCopy/ask_question through ICU); no native rendering, route delivery, auth or release QA.
+exit=0
