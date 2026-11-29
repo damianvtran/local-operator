@@ -1,0 +1,101 @@
+{
+  "locale": "ru",
+  "namespace": "wire.team_integrations",
+  "audit_date": "2026-11-29",
+  "key_count": 1,
+  "translator": {
+    "agent": "consent-translate-ru",
+    "session": "f8ffd4942f55",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "Requesting session supplied actual translator identity and model."
+  },
+  "auditor": {
+    "agent": "consent-audit-a-ru",
+    "session": "c2ac41952932",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "f8ffd4942f55",
+    "independent_from_translator": true,
+    "actual_model_source": "Active model recorded in audit session host context; no fallback observed.",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0
+  },
+  "second_auditor": {
+    "agent": "consent-audit-b-ru",
+    "session": "9a685478a968",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "f8ffd4942f55",
+    "independent_from_translator": true,
+    "actual_model_source": "Requesting session supplied actual reviewer identity and model and confirmed a pass on all three current input hashes; no fallback reported.",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0
+  },
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "finding_ids": []
+  },
+  "coverage": {
+    "kind": "namespace_delta_with_carried_passing_baseline",
+    "base_revision": "a791797527d1",
+    "base_receipt_path": "i18n/audit-history/ru/wire.team_integrations.json",
+    "base_effective_history_sha256": "3f494887dc834f8089f3556dddcd4e0c207797b082806cd21d2e9b428fe4e54b",
+    "base_input_hashes": {
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5"
+      },
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648"
+      },
+      "ru": {
+        "path": "local_operator/i18n/catalogues/ru/wire.team_integrations.json",
+        "sha256": "09be71d42051ff2354566e651640bc3cf73687a09a59bb935d73ce36bc8f37d1"
+      }
+    },
+    "base_unresolved_blocker_major_count": 0,
+    "carried_unchanged_key_count": 22,
+    "current_namespace_key_count": 23,
+    "independently_audited_added_keys": [
+      "wire.team_integrations.ask.enable_hook.question"
+    ]
+  },
+  "input_hashes": {
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+    },
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+    },
+    "ru": {
+      "path": "local_operator/i18n/catalogues/ru/wire.team_integrations.json",
+      "sha256": "7660b2a07fc127e115c27b2a129f686ae2b90a2b8a8b6882aa37c8b334aaaa7d"
+    }
+  },
+  "artifacts": {
+    "report": {
+      "path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/report.md",
+      "sha256": "c2b513badc98a97b894de20af833848548380c6ad2460ffe1fba40c44f2669b4"
+    },
+    "audit_log": {
+      "path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/audit.log",
+      "sha256": "f5538917807ccddcdd1257e07d542c9ef8649645a69de4a6bc3c6bb7e2131097",
+      "kind": "selected_actual_command_output"
+    },
+    "receipt": {
+      "path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/receipt.json",
+      "sha256": "c2e5be07c29dac4dd1eb5c06901b1fc4fc33cddc9a0bb779da559adfad2b1537"
+    }
+  },
+  "resolved_finding_ids": [
+    "RU-A-01"
+  ],
+  "native_ux_signoff": false
+}

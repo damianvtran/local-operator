@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.team_integrations",
-  "history_sha256": "d11939e56653487c23ee928eb8514577bee7f762f523c709272fce3799772def",
+  "history_sha256": "a248cc38f18d10ee0df7cf168d8c02f89c487b12797d8c947b88973b138686e7",
   "entries": [
     {
       "locale": "hi",
@@ -31,6 +31,45 @@
       },
       "status": "passed",
       "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+      "context_sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+      "target_sha256": "8ab3068ffd7908ecacdc12e5ce542e458799ae9a4e852b912870be63da457dd0",
+      "translator": {
+        "agent": "consent-translate-hi",
+        "session": "0f1325dc27fc",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "actual_model_source": "Coordinator supplied actual execution identity."
+      },
+      "auditor": {
+        "agent": "consent-audit-a-hi",
+        "session": "077d82b55b4a",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "0f1325dc27fc",
+        "actual_model_source": "Runtime session header identified openai/gpt-6.2-sol; no fallback indicated.",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "scope": "wire.team_integrations.ask.enable_hook.question only; inherited 22 unchanged audited rows from a791797527d1."
+      },
+      "second_independent_pass": {
+        "agent": "consent-audit-b-hi",
+        "job": "4a9195ba0d28",
+        "session": "75d52454531b",
+        "model": "openai/gpt-6.2-sol",
+        "status": "passed"
+      },
+      "audited_keys": [
+        "wire.team_integrations.ask.enable_hook.question"
+      ],
+      "status": "passed",
+      "note": "Both independent passes: only wire.team_integrations.ask.enable_hook.question; 22 unchanged rows inherit base coverage. No native UI or launch proof. i18n/audits/evidence/hi/wire.team_integrations/enable-hook-20261129/record.json"
     }
   ]
 }

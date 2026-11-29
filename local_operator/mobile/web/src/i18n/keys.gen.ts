@@ -2482,6 +2482,7 @@ export type MessageParams = {
   "wire.team_integrations.ask.details.credential_token": { "secret_name": string };
   "wire.team_integrations.ask.details.none": undefined;
   "wire.team_integrations.ask.details.permissions": { "permissions": string };
+  "wire.team_integrations.ask.enable_hook.question": { "automation_name": string; "app_name": string; "org_name": string };
   "wire.team_integrations.ask.mint_token.question": { "app_name": string; "org_name": string };
   "wire.team_integrations.ask.publish.question": { "app_name": string; "org_name": string };
   "wire.team_integrations.ask.rotate_token.question": { "token_id": string; "app_name": string; "org_name": string };

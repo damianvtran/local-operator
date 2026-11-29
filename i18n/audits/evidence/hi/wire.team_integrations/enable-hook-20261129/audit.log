@@ -1,0 +1,8 @@
+Record: record.json in this directory. Session 077d82b55b4a. Selected actual stdout from the original pass A calls (not a rerun):
+
+$ PYTHONDONTWRITEBYTECODE=1 ~/local-operator/.venv/bin/python scripts/i18n/check.py --catalogues-only
+check.py: catalogue checks: 0 problem(s)
+
+Original inert Python sample invoked load_catalogue and render_message_parts, asserted the exact interpolated names, and printed:
+en 102 Turn on the “Deploy Alerts” automation for “PagerDuty” in Acme? Alerts can post to the channels below.
+hi 90 क्या “Deploy Alerts” ऑटोमेशन को “PagerDuty” के लिए Acme में चालू करें? अलर्ट नीचे दिए गए चैनलों में पोस्ट हो सकते हैं।

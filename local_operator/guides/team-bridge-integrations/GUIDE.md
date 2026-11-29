@@ -93,7 +93,32 @@ What each answer means for you:
 | `declined` | The user chose Cancel or declined to answer. Nothing was created; leave the draft inactive. Do not retry unless the user asks again (then `reask=true`). |
 | `timed_out` | The 15-minute approval lapsed. The draft is kept. Re-ask with `reask=true` only once the user is back and wants to continue. |
 | `not_human` | The card was not answered by the person (withdrawn, typed text). Not consent; re-ask with `reask=true` if they still want it. |
-| `commitment_already_used` | The server's single-use confirmation expired or was spent. Nothing changed; repeat the call to file a fresh card. |
+| `commitment_already_used` | The server's single-use confirmation expired, was spent or its app revision changed. This request did not apply. Re-read before requesting a fresh card if the user still wants the change. |
+
+### Turn on an existing automation
+
+Publishing an app doesn't turn on its automation. Run
+`integrations op=list tenant_id=… app_id=…` for its automation IDs and statuses,
+or use the hook ID from a publish or create receipt. For an automation that is off on an active app,
+call `integrations op=enable_hook tenant_id=… app_id=… hook_id=…`. No other
+configuration or secret name belongs in this call. The native card names the
+organization, app, automation, and all existing channel destinations (including
+any fallback channel). If the card is shortened, expand it (`Ctrl+E` in the TUI)
+and check the full destination list before approving. This only allows incoming
+alerts to post through that configuration; it does not change routing, mint a
+credential, or enable a responder.
+
+End the turn on `queued`. In the turn started by the user's **Approve** on the
+card, repeat the same call (optionally with its `ask_id`). `already_on` means no
+activation was sent. On `stale_review`, re-read the automation and ask for fresh
+approval only if the user still wants it. On `outcome_unknown`, use `op=list`
+with that `app_id` to check the result before doing anything else: never replay
+a confirmed write. To request a fresh activation card, omit the old `ask_id`.
+
+This tool does not pause individual automations. The server's off transition is
+immediate, not a prepare/confirm action. For an urgent stop, an organization admin
+can pause the **whole app** in the Radient console; this also stops every other
+automation and app-token post for that app. Do not substitute `revoke` for pause.
 
 ## 4. Deploying a sealed token to cloud CI without leaking it
 

@@ -129,6 +129,8 @@ STATES = (
     "declined",  # U5 (4)
     "timed_out",  # U5 (5)
     "commitment_already_used",
+    "stale_review",
+    "outcome_unknown",
     "unavailable",  # flag off: the routes are unregistered (404)
     "sign_in_required",
     "invalid",
@@ -235,7 +237,12 @@ class IntegrationsClient:
         self, method: str, path: str, body: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         try:
-            response = await self._bridge._authorized(method, path, body=body, params=None)
+            # Reads retain the pinned refresh path. Activation PATCHes (both
+            # steps) are single attempts, even on auth failure; never replay a
+            # human-approved write behind the caller's back.
+            response = await self._bridge._authorized(
+                method, path, body=body, params=None, refresh_on_401=method != "PATCH"
+            )
         except BridgeSignInRequired as exc:
             raise IntegrationRefusal(
                 "sign_in_required",
@@ -243,6 +250,18 @@ class IntegrationsClient:
             ) from None
         except BridgeRefusal as exc:
             raise map_refusal(exc) from None
+        if method == "PATCH" and response.status_code == 401:
+            raise IntegrationRefusal(
+                "sign_in_required",
+                "Activation was not retried. Sign in to Radient (`lop login radient`).",
+                http_status=401,
+            )
+        if method == "PATCH" and response.status_code == 405:
+            raise IntegrationRefusal(
+                "unavailable",
+                "This Radient deployment does not support automation activation.",
+                http_status=405,
+            )
         if response.status_code >= 400:
             raise map_refusal(_refusal(response)) from None
         if response.status_code == 204:
@@ -267,8 +286,9 @@ class IntegrationsClient:
     async def gated(
         self, tenant_id: str, op: str, target: Mapping[str, str], body: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """One gated mutation: ``prepare`` or the confirmed call (same path)."""
-        return await self._call("POST", gated_path(tenant_id, op, target), body)
+        """One gated mutation: prepare and commit use the same method and path."""
+        method = "PATCH" if op == "enable_hook" else "POST"
+        return await self._call(method, gated_path(tenant_id, op, target), body)
 
     async def revoke(self, tenant_id: str, app_id: str, kind: str, target_id: str) -> None:
         segment = "tokens" if kind == "token" else "hooks"
@@ -287,6 +307,8 @@ def gated_path(tenant_id: str, op: str, target: Mapping[str, str]) -> str:
         return f"{base}/tokens/{target['token_id']}/rotate"
     if op == "create_hook":
         return f"{base}/hooks"
+    if op == "enable_hook":
+        return f"{base}/hooks/{target['hook_id']}"
     if op == "add_to_channel":
         return f"{base}/installations"
     raise IntegrationRefusal("invalid", f"op {op!r} is not a gated op.")
@@ -471,7 +493,7 @@ class AskCopy:
     scopes: list[str] = field(default_factory=list)
     credential: str = ""  # "" | "app_token" | "hook_secret"
     secret_name: str = ""
-    detail: str = ""  # op-specific subject: channel name, token id, source
+    detail: str = ""  # op-specific subject: channel name, token id, source or automation name
 
 
 def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
@@ -490,6 +512,10 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         head = _t(k.ask_rotate_token_question(app_name=app, org_name=org, token_id=copy.detail))
     elif copy.op == "create_hook":
         head = _t(k.ask_create_hook_question(app_name=app, org_name=org, source=copy.detail))
+    elif copy.op == "enable_hook":
+        head = _t(
+            k.ask_enable_hook_question(app_name=app, org_name=org, automation_name=copy.detail)
+        )
     else:
         head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=copy.detail))
     scope_words = {
@@ -498,9 +524,18 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         "chat:write.thread": _t(k.scope_chat_write_thread()),
     }
     lines = [head]
-    if copy.op in ("publish_app", "add_to_channel", "create_hook", "mint_token", "rotate_token"):
+    channel_line = ""
+    if copy.op in (
+        "publish_app",
+        "add_to_channel",
+        "create_hook",
+        "enable_hook",
+        "mint_token",
+        "rotate_token",
+    ):
         channels = ", ".join(f"#{c}" for c in copy.channels) or _t(k.ask_details_none())
-        lines.append(_t(k.ask_details_channels(channels=channels)))
+        channel_line = _t(k.ask_details_channels(channels=channels))
+        lines.append(channel_line)
     if copy.scopes:
         perms = "; ".join(f"{s} ({scope_words.get(s, s)})" for s in copy.scopes)
         lines.append(_t(k.ask_details_permissions(permissions=perms)))
@@ -508,7 +543,8 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         lines.append(_t(k.ask_details_credential_token(secret_name=copy.secret_name)))
     elif copy.credential == "hook_secret":
         lines.append(_t(k.ask_details_credential_hook(secret_name=copy.secret_name)))
-    else:
+    elif copy.op != "enable_hook":
+        # Activation already has a credential; it is not created or replaced.
         lines.append(_t(k.ask_details_credential_none()))
     if copy.op == "publish_app":
         affirm = _t(k.option_approve_publish())
@@ -520,7 +556,11 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         decline_desc = _t(k.option_cancel_draft_description())
     else:
         affirm = _t(k.option_approve())
-        affirm_desc = _t(k.option_approve_description())
+        # Compact cards can shorten the question. Repeat the destination list
+        # under Approve; the complete review also stays in the expandable body.
+        affirm_desc = (
+            channel_line if copy.op == "enable_hook" else _t(k.option_approve_description())
+        )
         decline_desc = _t(k.option_cancel_description())
     decline = _t(k.option_cancel())
     question = {

@@ -1,0 +1,96 @@
+{
+  "artifacts": {
+    "receipt.json": {
+      "kind": "ledger_append_input",
+      "path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-20261129/receipt.json",
+      "sha256": "b5f6a54962d71e46b6a993192bbecdee6d7383335ba6d6db03c2198177139b78"
+    },
+    "report.md": {
+      "kind": "audit_notes_not_execution_log",
+      "path": "i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-20261129/report.md",
+      "sha256": "e11e61353632fffea0de7cffd10466084b8c9935b2dd5ce3da1b5130163be7fc"
+    }
+  },
+  "audit_date": "2026-11-29",
+  "audited_keys": [
+    "wire.team_integrations.ask.enable_hook.question"
+  ],
+  "auditor": {
+    "actual_model_source": "Runtime session metadata; no fallback observed",
+    "agent": "consent-audit-a-zh-CN",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "404ba682e9cb",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "session": "94bfac302b1a",
+    "unresolved_blocker_major": 0
+  },
+  "carry_forward": {
+    "base": "a791797527d1b1d3ba1d3d5307da761d6cb2b602",
+    "prior_findings_unchanged": true,
+    "prior_input_hashes": {
+      "context": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648",
+      "en": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5",
+      "target": "5f9b79419752d622127fbce6542646ce25b7dea8c6d276a4000d6ea1e6319780"
+    },
+    "prior_receipt_status": "passed",
+    "prior_unresolved_blocker_major_count": 0,
+    "unchanged_key_count": 22
+  },
+  "current_report_verdict": {
+    "finding_ids": [],
+    "status": "passed",
+    "unresolved_blocker_major_count": 0
+  },
+  "input_hashes": {
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+    },
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+    },
+    "target": {
+      "path": "local_operator/i18n/catalogues/zh-CN/wire.team_integrations.json",
+      "sha256": "77e15080a3ce375cf17a5165bd9b7ed09806a354dabfbbaf8cad307d2b25189c"
+    }
+  },
+  "key_count": 1,
+  "launch_proof": false,
+  "locale": "zh-CN",
+  "namespace": "wire.team_integrations",
+  "native_ux_evidence": false,
+  "second_independent_pass": {
+    "actual_model_source": "Manager-confirmed preserved pass B result",
+    "agent": "consent-audit-b-zh-CN",
+    "audited_key": "wire.team_integrations.ask.enable_hook.question",
+    "independent_from_translator_session": "404ba682e9cb",
+    "input_hashes": {
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+      },
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+      },
+      "target": {
+        "path": "local_operator/i18n/catalogues/zh-CN/wire.team_integrations.json",
+        "sha256": "77e15080a3ce375cf17a5165bd9b7ed09806a354dabfbbaf8cad307d2b25189c"
+      }
+    },
+    "job": "088fe07f4699",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "session": "72031b013e04",
+    "unresolved_blocker_major": 0
+  },
+  "translator": {
+    "actual_model_source": "Manager-confirmed provenance",
+    "agent": "consent-translate-zh-CN",
+    "date": "2026-11-29",
+    "model": "openai/gpt-6.2-sol",
+    "session": "404ba682e9cb"
+  }
+}

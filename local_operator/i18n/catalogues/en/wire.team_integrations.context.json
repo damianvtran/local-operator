@@ -39,6 +39,11 @@
     "role": "ask detail line",
     "tone": "plain"
   },
+  "wire.team_integrations.ask.enable_hook.question": {
+    "note": "Title of a human approval card for turning on an existing alert-delivery automation. {automation_name}, {app_name}, and {org_name} are the configured names of the automation, integration app, and organization; preserve them as supplied. A separate localized Channels line lists its existing destinations immediately below. Approval does not create credentials, edit destinations, or turn on an agent responder. The second sentence states what incoming alerts may do, not a guarantee of delivery.",
+    "role": "ask question title",
+    "tone": "plain"
+  },
   "wire.team_integrations.ask.mint_token.question": {
     "note": "Asks whether to create a new bearer credential (app token) for the app. {app_name} app name, {org_name} organization name.",
     "role": "ask question title",

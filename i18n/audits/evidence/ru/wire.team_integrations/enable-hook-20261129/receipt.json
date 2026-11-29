@@ -1,0 +1,14 @@
+{
+  "record_path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/record.json",
+  "artifacts": {
+    "report": {
+      "path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/report.md",
+      "sha256": "c2b513badc98a97b894de20af833848548380c6ad2460ffe1fba40c44f2669b4"
+    },
+    "audit_log": {
+      "path": "i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/audit.log",
+      "sha256": "f5538917807ccddcdd1257e07d542c9ef8649645a69de4a6bc3c6bb7e2131097",
+      "kind": "selected_actual_command_output"
+    }
+  }
+}

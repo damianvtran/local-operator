@@ -1,0 +1,6 @@
+en: base a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5 matches latest passed receipt; live a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0 matches audit; 22 unchanged, 1 added, 0 removed
+context: base 8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648 matches latest passed receipt; live c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7 matches audit; 22 unchanged, 1 added, 0 removed
+es: base b3235edd44db9afaa3e35140b54e5fd0497ee46530f38b6a130287a12b500881 matches latest passed receipt; live c5d7fd52e54968d7fc49a110881b0915d71d4c76df7dad204a3810b9d2db47cf matches audit; 22 unchanged, 1 added, 0 removed
+Base receipt: a791797527d1b1d3ba1d3d5307da761d6cb2b602:i18n/audit-history/es/wire.team_integrations.json; status passed, 0 unresolved blockers/majors; base prefix matches current history.
+ledger.py history-sha --locale es --namespace wire.team_integrations: 8dd270f4807e2740207a5475172a7f53c39b720bf05d1d705f700d6c27896732
+ledger.py append --dry-run (exit 0): i18n/audit-history/es/wire.team_integrations.json

@@ -1,0 +1,9 @@
+$ python fr-enable-hook-proof.py
+en: base=a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5 current=a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0; exactly 1 insertion, 22 historical rows byte-identical
+context: base=8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648 current=c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7; exactly 1 insertion, 22 historical rows byte-identical
+fr: base=d96d170067db80700d56bae42f7a6065ddc150a4d80842acaa63ac13cdf1f086 current=9228db13a732b44826e006dbc996d10c31fd87c6beb22532d9a79802c85a96ff; exactly 1 insertion, 22 historical rows byte-identical
+Prior effective receipt: passed; 0 unresolved blockers/majors; all 3 base hashes match
+Prior effective history SHA-256: 8d28c4a75c1df119a77953ce5d17e6c59d1e32b2090bde856461c3ac55856b1a; effective rows: 2
+Added key alone: wire.team_integrations.ask.enable_hook.question
+$ python scripts/i18n/check.py --catalogues-only
+check.py: catalogue checks: 0 problem(s)

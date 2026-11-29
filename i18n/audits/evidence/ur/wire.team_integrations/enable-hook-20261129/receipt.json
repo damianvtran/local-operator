@@ -1,0 +1,82 @@
+{
+  "locale": "ur",
+  "namespace": "wire.team_integrations",
+  "source_sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+  "context_sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+  "target_sha256": "b76ab8c6a4c4147a6614877e12ae4a80751e43afe7e805da9dc4ed2bce7f9d47",
+  "translator": {
+    "agent": "consent-translate-ur",
+    "session": "a3a2e870e29c",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "Coordinator attribution of actual translator model."
+  },
+  "auditor": {
+    "agent": "consent-audit-a-ur",
+    "session": "450b5e977b82",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "a3a2e870e29c",
+    "actual_model_source": "Runtime session model declaration during pass A; no fallback observed.",
+    "result": "passed",
+    "findings": 0,
+    "unresolved_blocker_major": 0,
+    "independent_from_translator": true,
+    "scope": "Independent current audit of wire.team_integrations.ask.enable_hook.question only."
+  },
+  "second_auditor": {
+    "agent": "consent-audit-b-ur",
+    "session": "c77fb85b04ff",
+    "job": "dbbcc35fe315",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "a3a2e870e29c",
+    "actual_model_source": "Pass B final report in transcript c77fb85b04ff (entry d3ce72725b104da8a7be86efc0d51fa4) and coordinator confirmation.",
+    "result_source": "Preserved pass B final report; identical frozen inputs confirmed by coordinator.",
+    "input_hashes": {
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+      },
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+      },
+      "ur": {
+        "path": "local_operator/i18n/catalogues/ur/wire.team_integrations.json",
+        "sha256": "b76ab8c6a4c4147a6614877e12ae4a80751e43afe7e805da9dc4ed2bce7f9d47"
+      }
+    },
+    "keys": [
+      "wire.team_integrations.ask.enable_hook.question"
+    ],
+    "verdict": {
+      "status": "passed",
+      "unresolved_blocker_major_count": 0,
+      "finding_ids": []
+    }
+  },
+  "coverage_carry_forward": {
+    "base_revision": "a791797527d1b1d3ba1d3d5307da761d6cb2b602",
+    "prior_ledger_path": "i18n/audit-history/ur/wire.team_integrations.json",
+    "prior_ledger_file_sha256": "34ead1d5c649ea14505ba499ef6d916dc6b2d5aad359f9e30b4eafc6d4e1aff3",
+    "prior_effective_history_sha256": "7ef9a5b51f1a9abb8bcd628d916d6a389061b8f8c3d83822cb51e68618503872",
+    "prior_status": "passed",
+    "prior_unresolved_blocker_major_count": 0,
+    "unchanged_key_count": 22,
+    "added_keys": [
+      "wire.team_integrations.ask.enable_hook.question"
+    ],
+    "base_input_hashes": {
+      "en": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5",
+      "context": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648",
+      "ur": "b73e50d031b4a57ba13f1265a4955ffcb6203b81f3a0f1794d7a255d78f48c99"
+    },
+    "proof": "The latest effective prior row matches all three base hashes, with passed auditor result and zero unresolved blockers/majors. Strict JSON comparison and line insertion checks show the only change in each file is addition of the same one key; prior rows are byte-unchanged and not re-audited."
+  },
+  "audited_keys": [
+    "wire.team_integrations.ask.enable_hook.question"
+  ],
+  "status": "passed",
+  "note": "Delta: two independent passes on ask.enable_hook.question only; 22 unchanged rows carry forward from a791797527d1. No native UX or launch sign-off. i18n/audits/evidence/ur/wire.team_integrations/enable-hook-20261129/record.json"
+}

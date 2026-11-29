@@ -1,0 +1,108 @@
+{
+  "locale": "es",
+  "namespace": "wire.team_integrations",
+  "audit_date": "2026-11-29",
+  "key_count": 1,
+  "audited_keys": [
+    "wire.team_integrations.ask.enable_hook.question"
+  ],
+  "auditor": {
+    "agent": "consent-audit-a-es",
+    "session": "ced5ee0f58ce",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "faf7292b9d74",
+    "actual_model_source": "runtime model metadata for pass A; no fallback reported"
+  },
+  "translator": {
+    "agent": "consent-translate-es",
+    "session": "faf7292b9d74",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "manager-supplied actual translation provenance"
+  },
+  "second_independent_audit": {
+    "agent": "consent-audit-b-es",
+    "job": "f1b8d72de9b1",
+    "transcript": "295e801ff090",
+    "model": "openai/gpt-6.2-sol",
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "actual_model_source": "preserved independent pass B result supplied by manager",
+    "audited_keys": [
+      "wire.team_integrations.ask.enable_hook.question"
+    ],
+    "input_hashes": {
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+      },
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+      },
+      "es": {
+        "path": "local_operator/i18n/catalogues/es/wire.team_integrations.json",
+        "sha256": "c5d7fd52e54968d7fc49a110881b0915d71d4c76df7dad204a3810b9d2db47cf"
+      }
+    }
+  },
+  "input_hashes": {
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+    },
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+    },
+    "es": {
+      "path": "local_operator/i18n/catalogues/es/wire.team_integrations.json",
+      "sha256": "c5d7fd52e54968d7fc49a110881b0915d71d4c76df7dad204a3810b9d2db47cf"
+    }
+  },
+  "artifacts": {
+    "report": {
+      "path": "i18n/audits/evidence/es/wire.team_integrations/enable-hook-20261129/report.md",
+      "sha256": "e837f7030a9bd69809964592ab0a1042f79509d580706967326d54198e729ef3",
+      "kind": "audit_notes_not_execution_log"
+    },
+    "execution_log": {
+      "path": "i18n/audits/evidence/es/wire.team_integrations/enable-hook-20261129/audit.log",
+      "sha256": "3be22a7b8b26828f296cd4d4be0e8fb23fde2d2979bdeba15927d3282bf03069",
+      "kind": "base_and_dry_run_execution_log"
+    }
+  },
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "finding_ids": [
+      "ES-M1"
+    ]
+  },
+  "retained_base_coverage": {
+    "revision": "a791797527d1b1d3ba1d3d5307da761d6cb2b602",
+    "key_count": 22,
+    "ledger_path": "i18n/audit-history/es/wire.team_integrations.json",
+    "history_sha256": "8dd270f4807e2740207a5475172a7f53c39b720bf05d1d705f700d6c27896732",
+    "input_hashes": {
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5"
+      },
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648"
+      },
+      "es": {
+        "path": "local_operator/i18n/catalogues/es/wire.team_integrations.json",
+        "sha256": "b3235edd44db9afaa3e35140b54e5fd0497ee46530f38b6a130287a12b500881"
+      }
+    },
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "native_ux_evidence": false
+  },
+  "native_ux_evidence": false,
+  "launch_proof": false
+}

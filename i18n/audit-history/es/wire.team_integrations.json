@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "wire.team_integrations",
-  "history_sha256": "8dd270f4807e2740207a5475172a7f53c39b720bf05d1d705f700d6c27896732",
+  "history_sha256": "871a374d3a07197a25cee22d8ba4ac7a7bce39b59be40759be64e6bd8699a93f",
   "entries": [
     {
       "locale": "es",
@@ -31,6 +31,38 @@
       },
       "status": "passed",
       "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected."
+    },
+    {
+      "locale": "es",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+      "context_sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+      "target_sha256": "c5d7fd52e54968d7fc49a110881b0915d71d4c76df7dad204a3810b9d2db47cf",
+      "translator": {
+        "agent": "consent-translate-es",
+        "session": "faf7292b9d74",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "actual_model_source": "manager-supplied actual translation provenance"
+      },
+      "auditor": {
+        "agent": "consent-audit-a-es",
+        "session": "ced5ee0f58ce",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "faf7292b9d74",
+        "actual_model_source": "runtime model metadata for pass A; no fallback reported",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0,
+        "scope": "Only the added consent row; previous pass retained for 22 unchanged rows."
+      },
+      "status": "passed",
+      "note": "Delta: 1 added consent key passed by 2 independent auditors; prior pass retained for 22 unchanged keys. Copy only. Evidence: i18n/audits/evidence/es/wire.team_integrations/enable-hook-20261129/record.json",
+      "audited_keys": [
+        "wire.team_integrations.ask.enable_hook.question"
+      ],
+      "retained_prior_key_count": 22
     }
   ]
 }

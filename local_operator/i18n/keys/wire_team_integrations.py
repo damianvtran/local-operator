@@ -47,6 +47,13 @@ def ask_details_permissions(*, permissions: str) -> Msg:
     return Msg("wire.team_integrations.ask.details.permissions", {"permissions": permissions})
 
 
+def ask_enable_hook_question(*, automation_name: str, app_name: str, org_name: str) -> Msg:
+    return Msg(
+        "wire.team_integrations.ask.enable_hook.question",
+        {"automation_name": automation_name, "app_name": app_name, "org_name": org_name},
+    )
+
+
 def ask_mint_token_question(*, app_name: str, org_name: str) -> Msg:
     return Msg(
         "wire.team_integrations.ask.mint_token.question",

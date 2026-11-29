@@ -1,0 +1,22 @@
+Record: i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/record.json
+Selected stdout preserved from actual commands in audit session c2ac41952932; headings identify the tool calls. All three commands exited 0.
+
+[Validating remediated catalogue: scripts/i18n/check.py --catalogues-only]
+check.py: catalogue checks: 0 problem(s)
+
+[Verifying exact Russian remediation: Python byte-reversal, placeholder, and ask_question checks]
+local_operator/i18n/catalogues/en/wire.team_integrations.json a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0
+local_operator/i18n/catalogues/en/wire.team_integrations.context.json c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7
+local_operator/i18n/catalogues/ru/wire.team_integrations.json 7660b2a07fc127e115c27b2a129f686ae2b90a2b8a8b6882aa37c8b334aaaa7d
+Exact delta from prior audited bytes: only в {org_name}? → в организации «{org_name}»?
+Placeholders, key parity, no markup, no declared width cap: verified
+Включить автоматизацию «Ops Alerts» для приложения «Pager App» в организации «Северная звезда»? Оповещения могут появляться в указанных ниже каналах.
+Каналы: #ops-alerts
+Inert formatter title cells: 149
+Prior failure ledger unchanged: 8afa1db76a80287db62fe9afb01bc5577b5fb3e996eab715525aa91b43fdb738
+
+[Proving inherited audit coverage: Python git base, digest and exact key delta checks]
+en/wire.team_integrations.json: base=a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5 current=a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0; 22 unchanged, one added
+en/wire.team_integrations.context.json: base=8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648 current=c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7; 22 unchanged, one added
+ru/wire.team_integrations.json: base=09be71d42051ff2354566e651640bc3cf73687a09a59bb935d73ce36bc8f37d1 current=7660b2a07fc127e115c27b2a129f686ae2b90a2b8a8b6882aa37c8b334aaaa7d; 22 unchanged, one added
+Failure preserved; current history: a0aa5ac435b9ef10703e18b0d01018e3b9bdea83b63e3377d89cc47fcc233186

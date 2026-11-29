@@ -1,0 +1,10 @@
+# Spanish consent-copy audit — 2026-11-29
+
+Record: `record.json`. Scope of both current passes: `wire.team_integrations.ask.enable_hook.question` only.
+Pass A was performed by `consent-audit-a-es` (`ced5ee0f58ce`, `openai/gpt-6.2-sol`). The preserved separate pass B result from `consent-audit-b-es` (job `f1b8d72de9b1`, transcript `295e801ff090`, `openai/gpt-6.2-sol`) passed the same frozen hashes with no blockers or majors. Pass A does not speak for pass B.
+
+The repo catalogue validator returned 0 problems during pass A (session transcript `ced5ee0f58ce`; this statement is an audit note, not the validator execution log). Independent checks found valid JSON, exact placeholder names, types and order, and no ICU branches, tags or code literals on this row. The Spanish asks to activate the existing automation and describes possible delivery to the listed channels, not guaranteed delivery or a change in permissions, credentials, routing or responders. Terminology and neutral Spanish register fit; RTL is not applicable. No width cap is declared. An inert sample was 171 estimated cells (EN 128); the terminal question wraps, but no native fit or UI behavior is certified.
+
+- **ES-M1 — MINOR (optional, no wording change authorized):** `wire.team_integrations.ask.enable_hook.question` currently reads “¿Activar la automatización “{automation_name}” para “{app_name}” en {org_name}? Las alertas entrantes podrán publicarse en los canales que se indican abajo.” The last clause can be shorter. Suggested wording: `¿Activar la automatización “{automation_name}” para “{app_name}” en {org_name}? Las alertas entrantes podrán publicarse en los canales indicados abajo.`
+
+The base pass is retained, not repeated: all 22 historical rows were unchanged across the three inputs, whose base hashes match the latest passed receipt with zero unresolved translation blockers/majors. The historical receipt, including the separate C1 finding about approval assembly, is not amended or waived by this delta. No native UX evidence or launch proof.

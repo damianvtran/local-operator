@@ -1,0 +1,84 @@
+{
+  "locale": "vi",
+  "namespace": "wire.team_integrations",
+  "audit_date": "2026-11-29",
+  "key_count": 1,
+  "audited_keys": [
+    "wire.team_integrations.ask.enable_hook.question"
+  ],
+  "auditor": {
+    "agent": "consent-audit-a-vi",
+    "session": "2a7bc20c2d17",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "Local Operator runtime model declaration; no fallback reported",
+    "independent_from_translator_session": "8861e2d41e2a",
+    "independent_from_translator": true,
+    "result": "passed",
+    "findings": 1,
+    "unresolved_blocker_major": 0,
+    "scope": "Only added wire.team_integrations.ask.enable_hook.question; prior coverage retained on 22 unchanged rows",
+    "finding_ids": [
+      "VI-A-01"
+    ]
+  },
+  "translator": {
+    "agent": "consent-translate-vi",
+    "session": "8861e2d41e2a",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "Operator-provided translator provenance"
+  },
+  "second_auditor": {
+    "agent": "consent-audit-b-vi",
+    "session": "a504d15bf63d",
+    "job": "7f5814afb204",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "scope": "wire.team_integrations.ask.enable_hook.question",
+    "provenance": "Operator citation of preserved independent pass on the same three frozen input hashes"
+  },
+  "input_hashes": {
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+    },
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+    },
+    "vi": {
+      "path": "local_operator/i18n/catalogues/vi/wire.team_integrations.json",
+      "sha256": "f00e1aedc89f4083906a29c4c1dc85c13d37f5fa25faaf0353593ba5fa24912f"
+    }
+  },
+  "artifacts": [
+    {
+      "path": "i18n/audits/evidence/vi/wire.team_integrations/enable-hook-20261129/report.md",
+      "sha256": "f3a5a401e7d864228699ef0b4fd0bee7a06f9c9c5451424970e5dbc722516325",
+      "kind": "audit_notes_not_execution_log"
+    }
+  ],
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "finding_ids": [
+      "VI-A-01"
+    ]
+  },
+  "retained_prior_coverage": {
+    "base": "a791797527d1b1d3ba1d3d5307da761d6cb2b602",
+    "key_count": 22,
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "input_hashes": {
+      "en": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5",
+      "context": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648",
+      "vi": "952a9f19dca670450d4b2b65b017744ec83019550a1830cb99e2ea88090d86fa"
+    },
+    "effective_history_sha256_before_append": "e2bbeec528254d0b34710b24da44cf4e1d0202879f0f0adca6e8c8da020363ae",
+    "new_review_of_prior_rows": false
+  },
+  "native_ui_signoff": false,
+  "launch_proof": false
+}

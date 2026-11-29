@@ -1,0 +1,96 @@
+{
+  "locale": "hi",
+  "namespace": "wire.team_integrations",
+  "audit_date": "2026-11-29",
+  "key_count": 1,
+  "audited_keys": [
+    "wire.team_integrations.ask.enable_hook.question"
+  ],
+  "auditor": {
+    "agent": "consent-audit-a-hi",
+    "session": "077d82b55b4a",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "0f1325dc27fc",
+    "actual_model_source": "Runtime session header identified openai/gpt-6.2-sol; no fallback indicated."
+  },
+  "translator": {
+    "agent": "consent-translate-hi",
+    "session": "0f1325dc27fc",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "actual_model_source": "Coordinator supplied actual execution identity."
+  },
+  "second_independent_pass": {
+    "agent": "consent-audit-b-hi",
+    "job": "4a9195ba0d28",
+    "session": "75d52454531b",
+    "model": "openai/gpt-6.2-sol",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "0f1325dc27fc",
+    "actual_model_source": "Actual model and result supplied by coordinator; cited, not executed by pass A.",
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "input_hashes": {
+      "en": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+        "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+      },
+      "context": {
+        "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+        "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+      },
+      "hi": {
+        "path": "local_operator/i18n/catalogues/hi/wire.team_integrations.json",
+        "sha256": "8ab3068ffd7908ecacdc12e5ce542e458799ae9a4e852b912870be63da457dd0"
+      }
+    },
+    "audited_keys": [
+      "wire.team_integrations.ask.enable_hook.question"
+    ]
+  },
+  "input_hashes": {
+    "en": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+      "sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0"
+    },
+    "context": {
+      "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+      "sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7"
+    },
+    "hi": {
+      "path": "local_operator/i18n/catalogues/hi/wire.team_integrations.json",
+      "sha256": "8ab3068ffd7908ecacdc12e5ce542e458799ae9a4e852b912870be63da457dd0"
+    }
+  },
+  "inherited_coverage": {
+    "base_revision": "a791797527d1",
+    "key_count": 22,
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "source_sha256": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5",
+    "context_sha256": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648",
+    "target_sha256": "6e6dfee065849cbba292ac010c4092ae58f2cb7f53f26c4685937a68b7787df7",
+    "prior_receipt_suffix_index": 0,
+    "path": "i18n/audit-history/hi/wire.team_integrations.json"
+  },
+  "artifacts": {
+    "report.md": {
+      "path": "i18n/audits/evidence/hi/wire.team_integrations/enable-hook-20261129/report.md",
+      "sha256": "ca517f9c70c14dcaf4106e720623dcc9161e1dc4436be6bcd3bd3d1c805b63b9",
+      "kind": "audit_notes_not_execution_log"
+    },
+    "audit.log": {
+      "path": "i18n/audits/evidence/hi/wire.team_integrations/enable-hook-20261129/audit.log",
+      "sha256": "53db8bd84763094bcf2a77496c20c020cdd844abe594d16304367443f64f2260",
+      "kind": "actual_execution_stdout_excerpts"
+    }
+  },
+  "current_report_verdict": {
+    "status": "passed",
+    "unresolved_blocker_major_count": 0,
+    "finding_ids": []
+  },
+  "native_ui_verified": false,
+  "launch_verified": false
+}

@@ -1,0 +1,26 @@
+{
+  "auditor": {
+    "actual_model_source": "Runtime session metadata; no fallback observed",
+    "agent": "consent-audit-a-zh-CN",
+    "date": "2026-11-29",
+    "independent_from_translator_session": "404ba682e9cb",
+    "model": "openai/gpt-6.2-sol",
+    "result": "passed",
+    "session": "94bfac302b1a",
+    "unresolved_blocker_major": 0
+  },
+  "context_sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+  "locale": "zh-CN",
+  "namespace": "wire.team_integrations",
+  "note": "Delta only: wire.team_integrations.ask.enable_hook.question; two passes on added row; carry forward 22 unchanged rows from a791797527d1. i18n/audits/evidence/zh-CN/wire.team_integrations/enable-hook-20261129/record.json",
+  "source_sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+  "status": "passed",
+  "target_sha256": "77e15080a3ce375cf17a5165bd9b7ed09806a354dabfbbaf8cad307d2b25189c",
+  "translator": {
+    "actual_model_source": "Manager-confirmed provenance",
+    "agent": "consent-translate-zh-CN",
+    "date": "2026-11-29",
+    "model": "openai/gpt-6.2-sol",
+    "session": "404ba682e9cb"
+  }
+}

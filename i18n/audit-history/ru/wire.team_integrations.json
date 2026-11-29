@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.team_integrations",
-  "history_sha256": "3f494887dc834f8089f3556dddcd4e0c207797b082806cd21d2e9b428fe4e54b",
+  "history_sha256": "ef94a18c15fa4d483f6f571669513fd73ec3a105dd00ebeeaa2d1c5b9074a26a",
   "entries": [
     {
       "locale": "ru",
@@ -31,6 +31,128 @@
       },
       "status": "passed",
       "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+      "context_sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+      "target_sha256": "a6d3dc2c2fa0dc9977a49b64e265a8f4861fe531efd7cc0da2a9a58cccb183c1",
+      "audit_date": "2026-11-29",
+      "key_count": 1,
+      "translator": {
+        "agent": null,
+        "session": null,
+        "model": null,
+        "provenance": "The requesting brief identifies a separate registered translator but does not supply the translator's identity, session ID or actual model for these bytes."
+      },
+      "auditor": {
+        "agent": "consent-audit-a-ru",
+        "session": "c2ac41952932",
+        "model": "openai/gpt-6.2-sol",
+        "actual_model_source": "Active model recorded in the audit session host context; no fallback observed.",
+        "date": "2026-11-29",
+        "independent_from_translator": true,
+        "independent_from_translator_session": null,
+        "result": "changes_requested",
+        "findings": 1,
+        "unresolved_blocker_major": 1,
+        "scope": "Pass A only; wire.team_integrations.ask.enable_hook.question only, not a namespace-wide audit or UI sign-off."
+      },
+      "status": "changes_requested",
+      "current_report_verdict": {
+        "status": "changes_requested",
+        "unresolved_blocker_major_count": 1,
+        "finding_ids": [
+          "RU-A-01"
+        ]
+      },
+      "finding_details": [
+        {
+          "id": "RU-A-01",
+          "severity": "MAJOR",
+          "key": "wire.team_integrations.ask.enable_hook.question",
+          "current": "Включить автоматизацию «{automation_name}» для приложения «{app_name}» в {org_name}? Оповещения могут появляться в указанных ниже каналах.",
+          "problem": "The preposition runs directly into an unchanged configured name that may require inflection. The inert consent-card formatter produced «в Северная звезда?» for the configured name «Северная звезда».",
+          "suggested": "Включить автоматизацию «{automation_name}» для приложения «{app_name}» в организации «{org_name}»? Оповещения могут появляться в указанных ниже каналах."
+        }
+      ],
+      "audit_notes_not_execution_log": "Observed check.py --catalogues-only exit 0, 0 problems; independent JSON/key and placeholder checks passed. No plural/select or markup; no width cap in sidecar. Actual inert ask_question output reproduced RU-A-01. No native UI evidence.",
+      "note": "RU-A-01 MAJOR, pass A, one consent key only: в {org_name} breaks with uninflected Cyrillic names; use в организации «{org_name}». Full finding in this ledger row (i18n/audit-history/ru/wire.team_integrations.json)."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.team_integrations",
+      "audit_date": "2026-11-29",
+      "key_count": 1,
+      "translator": {
+        "agent": "consent-translate-ru",
+        "session": "f8ffd4942f55",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "actual_model_source": "Requesting session supplied actual translator identity and model."
+      },
+      "auditor": {
+        "agent": "consent-audit-a-ru",
+        "session": "c2ac41952932",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "f8ffd4942f55",
+        "independent_from_translator": true,
+        "actual_model_source": "Active model recorded in audit session host context; no fallback observed.",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "second_auditor": {
+        "agent": "consent-audit-b-ru",
+        "session": "9a685478a968",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-11-29",
+        "independent_from_translator_session": "f8ffd4942f55",
+        "independent_from_translator": true,
+        "actual_model_source": "Requesting session supplied actual reviewer identity and model and confirmed a pass on all three current input hashes; no fallback reported.",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "current_report_verdict": {
+        "status": "passed",
+        "unresolved_blocker_major_count": 0,
+        "finding_ids": []
+      },
+      "coverage": {
+        "kind": "namespace_delta_with_carried_passing_baseline",
+        "base_revision": "a791797527d1",
+        "base_receipt_path": "i18n/audit-history/ru/wire.team_integrations.json",
+        "base_effective_history_sha256": "3f494887dc834f8089f3556dddcd4e0c207797b082806cd21d2e9b428fe4e54b",
+        "base_input_hashes": {
+          "en": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.json",
+            "sha256": "a113b72685ea6475e63a216a53a9e957a47abba045c8c7f02bd81866b79104d5"
+          },
+          "context": {
+            "path": "local_operator/i18n/catalogues/en/wire.team_integrations.context.json",
+            "sha256": "8f9a04256cdec81b4d47d4414632b6585bbe2200c9b8bc0b556cf68db5431648"
+          },
+          "ru": {
+            "path": "local_operator/i18n/catalogues/ru/wire.team_integrations.json",
+            "sha256": "09be71d42051ff2354566e651640bc3cf73687a09a59bb935d73ce36bc8f37d1"
+          }
+        },
+        "base_unresolved_blocker_major_count": 0,
+        "carried_unchanged_key_count": 22,
+        "current_namespace_key_count": 23,
+        "independently_audited_added_keys": [
+          "wire.team_integrations.ask.enable_hook.question"
+        ]
+      },
+      "source_sha256": "a44763e14a8894f56e967571c76ca4a494b4c0622366d182dbaca67e6b563dc0",
+      "context_sha256": "c6a4c61f86441df1f1798277ee43378ae62c7ba160c6d740c9dfbd173ac41df7",
+      "target_sha256": "7660b2a07fc127e115c27b2a129f686ae2b90a2b8a8b6882aa37c8b334aaaa7d",
+      "status": "passed",
+      "record_sha256": "ac5748cae322689059b973b1da949447fc4fc4e53a108ef0ece3a5a378758b16",
+      "note": "Both independent passes cleared the added consent key (RU-A-01 fixed); 22 unchanged rows carry base approval. No native UX sign-off. i18n/audits/evidence/ru/wire.team_integrations/enable-hook-20261129/record.json"
     }
   ]
 }
