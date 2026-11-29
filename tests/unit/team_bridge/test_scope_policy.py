@@ -320,14 +320,18 @@ class _GuidanceClient:
 async def test_inbox_handling_carries_the_response_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen_witnesses: list[Any] = []
+    seen_context: list[tuple[Any, str | None]] = []
 
     async def fake_execute(
-        runtime: BridgeRuntime, args: dict[str, Any], *, owner_turn: Any = None
+        runtime: BridgeRuntime,
+        args: dict[str, Any],
+        *,
+        owner_turn: Any = None,
+        session_agent_display: str | None = None,
     ) -> dict[str, Any]:
-        # The wrapper forwards host authority unchanged; this advisory-only
-        # inbox path must neither invoke it nor manufacture an owner verdict.
-        seen_witnesses.append(owner_turn)
+        # Host attribution and rename authority are independent. This advisory
+        # inbox path only forwards them; it must not consult the witness.
+        seen_context.append((owner_turn, session_agent_display))
         return {"ok": True, "state": "working", "message_id": "bmsg_1"}
 
     def witness(required_text: str) -> Any:
@@ -341,7 +345,11 @@ async def test_inbox_handling_carries_the_response_scope(
         owner=OWNER,
         session_id="sess_cos",
     )
-    context = ToolContext(bridge_runtime=runtime, owner_turn_witness=witness)
+    context = ToolContext(
+        bridge_runtime=runtime,
+        owner_turn_witness=witness,
+        bridge_session_agent_display="Session profile",
+    )
     tool = build_bridge_tool(context)
     assert tool is not None
     result = await tool.execute(
@@ -352,7 +360,7 @@ async def test_inbox_handling_carries_the_response_scope(
         context,
     )
     text = "\n".join(getattr(block, "text", "") for block in result.content)
-    assert seen_witnesses == [witness]
+    assert seen_context == [(witness, "Session profile")]
     assert "[bridge guidance — advisory]" in text
     assert "Share only the status and implementation detail of in-flight work" in text
     assert "Never share personal or private information" in text

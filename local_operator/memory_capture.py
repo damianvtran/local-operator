@@ -1989,7 +1989,10 @@ def recovery_text(transcript: Any, marker: Any) -> str:
     head: list[str] = []
     tail: list[str] = []
     size = 0
-    for entry in transcript.entries():
+    # Streaming where available: the pre-cut rows are exactly the dropped
+    # prefix, read back one row at a time instead of as a list.
+    rows: Callable[[], Iterable[Any]] | None = getattr(transcript, "iter_entries", None)
+    for entry in rows() if callable(rows) else transcript.entries():
         if entry.id in (marker.id, kept):
             break
         payload = getattr(entry, "payload", {})
@@ -2135,6 +2138,17 @@ def hint(store: MemoryStore, marker_id: str) -> str:
     if state is None:
         return ""
     evicted = capture_evicted(store, marker_id)
+    # Capture is a candidate scan, not semantic acknowledgement of the old
+    # context. Review a small relevant set; never promote the whole scan or
+    # trade this advisory for a smaller preserved-operator block.
+    review_hint = (
+        "Review a small relevant candidate set before confirming: read source entries, "
+        "retain source entry attribution, stable subjects and accurate scope/kind; "
+        "correct stale decisions with revision-checked edits; inspect predecessors "
+        "before explicit replaces. Leave unreviewed candidates unconfirmed. "
+        "Before consequential work, recall narrowly, check conflicts/age and verify "
+        "against authoritative sources."
+    )
     if state.status == "ok":
         if state.reason == "timeout":
             text = (
@@ -2193,6 +2207,7 @@ def hint(store: MemoryStore, marker_id: str) -> str:
             f"Context compacted; automatic memory capture did not complete{detail}. "
             "Store key decisions explicitly."
         )
+    text += " " + review_hint
     if evicted:
         # D3's one automatic forget is announced where the pass is reported, so the
         # agent knows older captured candidates are gone (and can store what matters).

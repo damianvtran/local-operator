@@ -138,6 +138,11 @@ DEFERRED_NAMESPACES: dict[str, str] = {
     "wire.console": "console section title/description and row labels rendered by settings_io._t",
     "wire.memory": "memory section rows rendered by settings_io._t as plain label/help strings",
     "wire.host_speed": "host-speed threshold label/help rendered by settings_io._t",
+    "wire.runtime_memory": (
+        "per-runtime memory guard settings rows rendered by settings_io._t, and the "
+        "sessions tool's force-stop hint and approval prompt rendered in-process as "
+        "plain strings"
+    ),
     "wire.guardrails": (
         "guardrails section title/description and row label/help rendered by settings_io._t"
     ),
@@ -167,6 +172,11 @@ DEFERRED_NAMESPACES: dict[str, str] = {
     ),
     "wire.settings.keymap": (
         "hotkey row labels/help rendered by settings_io._t as plain label/help strings"
+    ),
+    "wire.settings.transcript_display": (
+        "transcript layout row label/help and its two choice labels/descriptions "
+        "rendered by settings_io._t as plain strings; the slash command reuses the "
+        "rendered label as a receipt, never a code"
     ),
     "wire.language_receipts": (
         "the /language receipts printed by tui/app.py and returned as finished "
@@ -201,6 +211,14 @@ DEFERRED_NAMESPACES: dict[str, str] = {
     "wire.sessions": (
         "sessions tool receipts/approval prompts rendered in-process by "
         'tools/builtin.py (_sessions_copy = tr("wire.sessions")) and returned '
+        "as finished tool text"
+    ),
+    # The idle-only remote stop's receipts (``builtin._sessions_stop_peer_idle``): its
+    # own namespace so adding them could not move the audited ``wire.sessions``
+    # bytes (and lapse its ledger rows), the ``wire.runtime_memory`` precedent.
+    "wire.sessions_remote_stop": (
+        "sessions tool remote idle-only stop receipts and approval prompt rendered "
+        "in-process by tools/builtin.py (_sessions_remote_stop_copy) and returned "
         "as finished tool text"
     ),
     # Deferred rather than raising the eager total ceiling: the phone-approvals
@@ -274,6 +292,19 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "sdk.py through spec_refusal_text (active locale) and raised as a "
         "one-string SessionSpecError; the exception carries finished text, never "
         "a catalogue key"
+    ),
+    # Deferred rather than raising the eager total ceiling (PR #4297, merge gate
+    # run 44928980132): this namespace's 22 keys took hi's eager total to
+    # 78,277 B against EAGER_TOTAL_MAX_BYTES (77,824 B); it is 3,805 B in hi.
+    # No client resolves one of its keys: ``ask_question`` renders the consent
+    # card in-process and the integrations tool files the finished question,
+    # option labels and descriptions as plain strings (the affirm/decline labels
+    # are then matched as text), so no startup surface needs this copy.
+    "wire.team_integrations": (
+        "Team Integrations consent-card copy rendered in-process by "
+        "team_bridge/integrations.py::ask_question; the integrations tool files "
+        "the finished question and option labels as plain strings, never a "
+        "catalogue key"
     ),
 }
 

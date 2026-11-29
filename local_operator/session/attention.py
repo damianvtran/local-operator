@@ -1263,7 +1263,10 @@ def _import_transcript_outcome(
         or getattr(final, "tool_calls", None)
     ):
         return None
-    entry = next((row for row in reversed(transcript.entries()) if row.id == final.id), None)
+    from local_operator.session.transcript import entries_newest_first
+
+    # The final assistant row is the newest turn: found in the resident suffix.
+    entry = next((row for row in entries_newest_first(transcript) if row.id == final.id), None)
     if entry is None:
         return None
     seen = None
@@ -1288,6 +1291,12 @@ def _import_transcript_outcome(
 #: handler — run the SAME acknowledgement below, and a validation copy that
 #: drifted would let one end accept an id the other refuses.
 _SESSION_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+
+# The desktop catalogue exposes persisted directory names, not just IDs minted
+# by the current runtime. Bulk receipts accept the observed full hex form too,
+# without treating arbitrary catalogue keys as writable session identities.
+BULK_RECEIPT_SESSION_ID_PATTERN = r"^(?:[a-f0-9]{12}|[a-f0-9]{32})$"
+BULK_RECEIPT_SESSION_ID_RE = re.compile(BULK_RECEIPT_SESSION_ID_PATTERN)
 
 
 def acknowledge_session_receipt(root: Path, session_id: str, token: str) -> dict[str, Any]:

@@ -187,9 +187,20 @@ def is_ask_timeout_row(row: Any) -> bool:
     return str(kind or "") == "ask_timeout"
 
 
+def is_cache_keepalive_row(row: Any) -> bool:
+    """Whether ``row`` is a HIDDEN prompt-cache keep-alive (model or dumped dict).
+
+    Armed by the session at turn end (``compaction/keepalive.py``) so the
+    supervisor relaunches a runtime to re-read the cached prefix before it
+    expires. A mechanism, like ``ask_timeout``: no human surface may show it.
+    """
+    kind = row.get("kind") if isinstance(row, Mapping) else getattr(row, "kind", None)
+    return str(kind or "") == "cache_keepalive"
+
+
 def is_internal_wake_row(row: Any) -> bool:
     """Whether ``row`` is one of the HIDDEN internal timers (patience ∪
-    ask_timeout).
+    ask_timeout ∪ cache_keepalive).
 
     ONE predicate for every HUMAN-SURFACE subtraction — the picker's armed-wake
     count, the CLI listing, the desktop listing and feed, the wake tool's own
@@ -202,7 +213,7 @@ def is_internal_wake_row(row: Any) -> bool:
     ``is_patience_row`` directly. Only the question "may a human see this?"
     takes the union.
     """
-    return is_patience_row(row) or is_ask_timeout_row(row)
+    return is_patience_row(row) or is_ask_timeout_row(row) or is_cache_keepalive_row(row)
 
 
 def scheduled_rows(rows: Sequence[Any]) -> list[Any]:
@@ -262,8 +273,7 @@ def write_entry(
     clear: tuple[str, ...] = (),
 ) -> Path | None:
     """Write (replace) one session's entry. Returns the path, or ``None``
-    when ``schedules`` is empty — an empty list means *remove* the entry, so
-    "no file" and "no wakes" stay the same statement.
+    when no schedules or goal-only park/stop marker remain.
 
     ``preserve`` is an existing entry whose unknown keys should survive the
     rewrite (today: ``stopped_at``, which a later change uses to keep a
@@ -278,15 +288,17 @@ def write_entry(
     """
     rows = [_schedule_dict(s) for s in schedules]
     path = entry_path(config_dir, session_id)
-    if not rows:
-        remove_entry(config_dir, session_id)
-        return None
     entry: dict[str, Any] = {}
     if preserve:
         # Unknown keys ride along untouched; the fields below are rewritten
         # from the caller's (authoritative) values regardless of what the
         # old file said.
         entry.update({k: v for k, v in preserve.items() if k not in clear})
+    if not (entry.get("stopped_at") or entry.get("parked_at")):
+        entry.pop("goal_only", None)
+    if not rows and not entry.get("goal_only"):
+        remove_entry(config_dir, session_id)
+        return None
     entry.update(
         {
             "schema": INDEX_SCHEMA,

@@ -676,9 +676,31 @@ class Team(BaseModel):
         parts.append(
             "Own routine bounded allocations within authorization; escalate genuine "
             "access/security/destructive/preferences/material scope only. One stable "
-            "session ID owner and durable receipt; status on material deltas. Collect "
+            "session ID owner and durable receipt; status on material deltas (open "
+            "operator gates always count). Collect "
             "initial review streams before one remediation commit. Read "
             "guide://delivery for preflight and convergence detail."
+        )
+        # Same rule as ``agent_seeds/manager.md`` (custom manager roles do not
+        # read the seed): a manager closed a turn "nothing needs you" while
+        # approvals that only the operator could give sat parked as "intentional
+        # holds" with no ask queued. A wake is not an ask, and a status that
+        # omits an open operator gate hides the one thing only the operator can
+        # unblock.
+        parts.append(
+            'Every end-of-turn status carries an "Operator-gated" section, '
+            "re-derived from the todo/project ledger that turn. File each blocked "
+            "item as: (i) operator, OPEN ask <id>; (ii) operator, NO ask -> `ask` "
+            "now if you hold `ask` (exact question, options, "
+            "recommendation, long timeout), else state it in your closing as an "
+            "open question for the operator (decision, recommendation); never "
+            "park it silently. One ask per gate: cite its id, never ask per wake "
+            "or status; (iii) external: "
+            "<party>, chase <when/how>; (iv) deliberately not started: <why>. Say "
+            '"nothing needs you" only when (i) and (ii) are both empty. Todo '
+            "`block` reasons start with `operator:`, `external:` or `deliberate:`. "
+            'A wake on an operator gate says "re-check; if still gated, ask or '
+            'cite the open ask", never "report quietly".'
         )
         parts.append(
             "Delegate with task(agent='<role>') using the roster below. "
@@ -1995,7 +2017,9 @@ class TeamRegistry:
         """
         return self._find_cached_team_by_name(name) or self._find_cached_team_by_alias(name)
 
-    def get_team_by_name(self, name: str, *, recovery_wait: float | None = None) -> Team | None:
+    def get_team_by_name(
+        self, name: str, *, recovery_wait: float | None = None, require_loaded: bool = False
+    ) -> Team | None:
         """Resolve a team by its KEY: casefold name first, alias fallback.
 
         Writers keep the two namespaces disjoint casefolded --
@@ -2003,13 +2027,22 @@ class TeamRegistry:
         team's name or alias, and an alias that equals any team's name or
         another team's alias -- so whichever kind matches, the answer is
         unambiguous. The name-first order makes resolution deterministic even
-        for a hand-edited row the writers' rule predates.
+        for a hand-edited row the writers' rule predates. Identity checks use
+        ``require_loaded``: the metadata-only fallback during a concurrent
+        publish cannot distinguish unread briefs from deliberately empty ones.
         """
         self._refresh_if_needed(wait=recovery_wait)
         team = self._find_cached_team_by_name(name)
         if team is None:
             team = self._find_cached_team_by_alias(name)
-        return self._load_briefs(team) if team is not None else None
+        if team is None:
+            return None
+        team = self._load_briefs(team)
+        if require_loaded and (
+            team.id not in self._briefs_loaded or team is not self._teams.get(team.id)
+        ):
+            return None
+        return team
 
     def _assert_keys_available(
         self,

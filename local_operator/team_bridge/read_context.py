@@ -96,14 +96,18 @@ READ_CAPABILITY = 1
 #: EXIST on this build, stated so a renderer decides what to draw instead of
 #: probing operations that are not there. M1a ships the detail read and the list
 #: excerpts, both only through the shared admission predicate, so
-#: ``screened_detail`` is true; ``read_ack`` turns true only when the ACK gate and
-#: its POST exist (M1b), and ``local_events`` is deliberately outside this family.
-#: It rides the team-bridge STATUS answer next to ``capability``, so one response
-#: can drive the whole surface decision.
+#: ``screened_detail`` is true; ``local_events`` is deliberately outside this
+#: family. It rides the team-bridge STATUS answer next to ``capability``, so one
+#: response can drive the whole surface decision.
+#:
+#: There is no ``read_ack`` key any more: it was a placeholder for a renderer-
+#: driven read ACK (M1b) that never shipped and that no UI read (checked against
+#: local-operator-ui and -mobile main). Read/working/done acks are posted by the
+#: connector and the agent tool, never by a renderer, so a permanently-false
+#: flag only advertised a door that does not exist.
 READ_AVAILABILITY: Mapping[str, bool] = {
     "metadata_inbox": True,
     "screened_detail": True,
-    "read_ack": False,
     "local_events": False,
 }
 
@@ -509,6 +513,29 @@ def _recheck(context: ReadContext, store: Store) -> None:
         raise ReadRefused("consent_revoked")
 
 
+def _access_matches_owner(access: Any, owner: OwnerSnapshot) -> bool:
+    return (
+        getattr(access, "kind", None) == "oauth"
+        and getattr(access, "account_id", None) == owner.account_id
+        and getattr(access, "credential_id", None) == owner.credential_id
+    )
+
+
+async def recheck_read_owner(config_dir: Path, owner: OwnerSnapshot, *, wire: Any) -> None:
+    """Refuse to publish local history if its OAuth identity or enrollment moved.
+
+    An auth-only restore can reuse a numeric pin without touching enrollment.
+    Re-read the OAuth row after the history worker and check the same committed
+    enrollment after that await, not merely the presence of some new owner.
+    """
+
+    access = await wire.current_access()
+    if not _access_matches_owner(access, owner) or (
+        _read_state(Store(config_dir).active_owner_readonly) != owner
+    ):
+        raise ReadRefused("history_context_unavailable")
+
+
 async def resolve_read_context(
     config_dir: Path, *, expected_account_id: str, wire: Any = None
 ) -> ReadContext:
@@ -527,7 +554,8 @@ async def resolve_read_context(
 
     client = wire if wire is not None else wire_for(config_dir)
     access = await client.current_access()  # raises the sign-in / refusal states
-    if str(getattr(access, "account_id", "")) != str(expected_account_id):
+    account_id = str(getattr(access, "account_id", ""))
+    if account_id != str(expected_account_id):
         raise ReadRefused("account_mismatch")
     if str(getattr(access, "kind", "")) != "oauth":
         raise ReadRefused("not_signed_in")
@@ -535,10 +563,10 @@ async def resolve_read_context(
     owner = _read_state(store.active_owner_readonly)
     if owner is None:
         raise ReadRefused("history_context_unavailable")
-    if int(getattr(access, "credential_id", -1)) != int(owner.credential_id):
-        # The signed-in row is not this owner's row: there is no retained
-        # namespace to read for the declared account, and guessing one is the
-        # fallback the contract forbids.
+    if not _access_matches_owner(access, owner):
+        # An auth-only restore can reuse a numeric credential ID for another
+        # account. Neither a matching pin nor a current capture authorizes
+        # that account to read or act on the old enrollment.
         raise ReadRefused("history_context_unavailable")
     reason = _receive_fence(store, owner, access)
     if reason == "":
@@ -923,6 +951,7 @@ __all__ = [
     "inbox_view",
     "read_inbox_page",
     "read_message_detail",
+    "recheck_read_owner",
     "resolve_read_context",
     "wire_for",
 ]

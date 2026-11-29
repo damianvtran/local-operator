@@ -1244,7 +1244,7 @@ async def test_the_approval_cards_consequences_are_unchanged_by_the_wrap() -> No
     """The blast radius. `ApprovalPrompt` subclasses this card, and there the
     description is not a nicety — it is the CONSEQUENCE of authorising a
     possibly destructive tool call, and the difference between "ask again next
-    time" and "stop asking for this session".
+    time" and "this session; guardrails still apply".
 
     Measured on the pre-fix tree: the three consequence strings are 37, 36 and
     28 cells and wrap to one line each at every width down to 44 columns, so the
@@ -1288,10 +1288,10 @@ async def test_the_approval_cards_consequences_are_unchanged_by_the_wrap() -> No
         "     run this call and ask again next time",
         "  n. Deny",
         "     refuse this call; the turn continues",
-        "  A. Allow all",
-        "     stop asking for this session",
-        "Approvals: Ask — global default.",
-        "Set auto for this session [S]  ·  Set auto for all sessions [G]",
+        "  A. Allow + auto-approve",
+        "     this session; guardrails still apply",
+        "Approvals: Ask — global default. Guardrail refusals and dangerous-delete review still apply.",  # noqa: E501 -- a frozen golden frame line
+        "Auto-approve this session [S]  ·  Auto-approve all sessions [G]",
         "↑↓ move · enter answer · esc deny",
     ]
 
@@ -4754,13 +4754,12 @@ async def test_ctrl_e_lifts_the_question_bound() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ctrl_e_lifts_the_bound_and_does_not_promise_the_whole_question() -> None:
-    """The honest degradation: ``^e`` lifts the BOUND, it does not promise the text.
+async def test_ctrl_e_pages_the_whole_question_without_growing_the_card() -> None:
+    """A revealed question longer than the fixed card is losslessly pageable.
 
-    Past the point where the body cannot hold the question, ``_allocate`` step 5
-    clips it and marks the cut — the card's existing discipline. This is the
-    boundary where the design deliberately does NOT add an escape hatch it
-    cannot honour, and the safety property still holds there.
+    The older test certified an ellipsis without a route to its hidden text.
+    Frozen integration grants make that inadequate: every character must be
+    reachable while answer selection and the fixed geometry stay unchanged.
     """
     question = AskQuestion(
         id="very_long",
@@ -4782,8 +4781,20 @@ async def test_ctrl_e_lifts_the_bound_and_does_not_promise_the_whole_question() 
         full = _wrap(question.question, layout.width)
         # Even revealed, the body cannot hold it...
         assert len(layout.question) < len(full), (len(layout.question), len(full))
-        # ...and the card SAYS so rather than stopping mid-clause.
-        assert layout.question[-1].rstrip().endswith("…"), layout.question[-1]
+        # ...but the footer offers a lossless reader instead of an ellipsis
+        # whose discarded tail can never be inspected.
+        assert "PgUp/PgDn" in _painted_footer(app)
+        seen = set(layout.question)
+        selected = card.selected_index
+        for _ in range(len(full)):
+            previous = card._layout().question
+            await pilot.press("pagedown")
+            await pilot.pause()
+            seen.update(card._layout().question)
+            assert card.selected_index == selected
+            if card._layout().question == previous:
+                break
+        assert all(line in seen for line in full)
         # The safety property is intact at the boundary: the footer is drawn,
         # the question has a line, and an option row survives.
         assert layout.show_footer, "the exit must survive"
@@ -5361,7 +5372,7 @@ async def test_the_approval_gate_reveal_never_strips_a_consequence() -> None:
 
     `ApprovalPrompt` reuses this widget, and there each option's description IS
     the consequence of allowing the call: "run this call and ask again next
-    time" against "stop asking for this session". A reveal that leaves only the
+    time" against "this session; guardrails still apply". A reveal that leaves only the
     selected row's consequence turns *Deny* and *Allow all* into bare labels —
     an authorisation surface losing two of three consequences behind a key the
     card itself advertised.
@@ -6165,10 +6176,10 @@ async def test_the_cap_leaves_the_approval_gate_byte_identical() -> None:
         "     run this call and ask again next time",
         "  n. Deny",
         "     refuse this call; the turn continues",
-        "  A. Allow all",
-        "     stop asking for this session",
-        "Approvals: Ask — global default.",
-        "Set auto for this session [S]  ·  Set auto for all sessions [G]",
+        "  A. Allow + auto-approve",
+        "     this session; guardrails still apply",
+        "Approvals: Ask — global default. Guardrail refusals and dangerous-delete review still apply.",  # noqa: E501 -- a frozen golden frame line
+        "Auto-approve this session [S]  ·  Auto-approve all sessions [G]",
         "↑↓ move · enter answer · esc deny",
     ]
 
@@ -7114,10 +7125,10 @@ async def test_the_approval_gate_is_byte_identical_with_the_thumb() -> None:
         "     run this call and ask again next time",
         "  n. Deny",
         "     refuse this call; the turn continues",
-        "  A. Allow all",
-        "     stop asking for this session",
-        "Approvals: Ask — global default.",
-        "Set auto for this session [S]  ·  Set auto for all sessions [G]",
+        "  A. Allow + auto-approve",
+        "     this session; guardrails still apply",
+        "Approvals: Ask — global default. Guardrail refusals and dangerous-delete review still apply.",  # noqa: E501 -- a frozen golden frame line
+        "Auto-approve this session [S]  ·  Auto-approve all sessions [G]",
         "↑↓ move · enter answer · esc deny",
     ]
 
@@ -7999,7 +8010,7 @@ async def test_the_boot_approval_gate_never_scrolls_a_label_off() -> None:
                 rendered = card.render_lines_for_test()
                 frame = "\n".join(rendered)
                 # Every authorisation label is on screen.
-                for label in ("y. Allow", "n. Deny", "A. Allow all"):
+                for label in ("y. Allow", "n. Deny", "A. Allow + auto-approve"):
                     assert label in frame, (
                         size,
                         f"the boot approval gate hid {label!r} — a label scrolled off an"
@@ -8066,7 +8077,9 @@ async def test_a_gate_without_the_labels_fit_hook_scrolls_a_label_off(
                 "without the hook the tall gate should window",
                 rendered,
             )
-            hidden = [label for label in ("n. Deny", "A. Allow all") if label not in frame]
+            hidden = [
+                label for label in ("n. Deny", "A. Allow + auto-approve") if label not in frame
+            ]
             assert hidden, (
                 "no label scrolled off even with the hook disabled; the boot-gate"
                 " guard would not have caught the C3/D1 regression",

@@ -416,6 +416,59 @@ def test_system_md_teaches_when_to_research_without_making_it_reflexive() -> Non
     assert "not answers or limits on your options" in text
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {},
+        {"no_workspace": True, "has_workspace": False, "no_web": True, "has_web": False},
+    ],
+    ids=["workspace", "mcp-only"],
+)
+def test_system_md_stops_research_at_sufficiency_and_fans_out_only_needed_calls(
+    flags: dict[str, bool],
+) -> None:
+    """Research economy: a stopping rule and a fan-out criterion, in every arm.
+
+    A paired cost run against Claude Code on the same short research tasks
+    measured ~91 tool calls here against ~60 there, at equal accuracy: sibling
+    searches and fetches batched speculatively ("Parallelize independent work:
+    batch calls" read as "fire everything that might help") and claims
+    re-verified after a read source already supported them. Contract:
+    - parallelism survives, but only for calls needed whatever the others
+      return — the criterion that excludes speculative fan-out while keeping
+      independent file reads concurrent on long coding tasks;
+    - one read source settles a claim, with exactly three reopeners (conflict,
+      staleness, a task that requires more) so dates and status are not taken
+      from one stale page. The third used to read "corroboration is
+      requested", and a paired long-task research run showed the economy rule
+      outranking the task's own per-item citation requirement: asked to cite,
+      for each of 28 PEPs, a fetched page showing that PEP's header, the agent
+      cited one aggregate index for all 28 (1/28 cites, both reps). A paired
+      probe showed that "the task requires more, e.g. per-item sources" alone
+      did not move it (the index "lists each PEP's header fields", so it
+      counted as a per-item source: 0/28), while also saying what per item
+      means — the item's own page, not an index — did (15 per-PEP pages
+      fetched before the probe's spend cap). A task's stated sources are part
+      of the claim;
+    - "cross-check other sources" is gone from the truncation rule, which keeps
+      its paging instruction (PR #4375 B1).
+    The savings are unproven until a live paired run; this pins the wording.
+    """
+    text = " ".join(render_template("system.md", dict(flags)).split())
+    assert "**Parallelize only calls needed whatever the others return**" in text
+    assert "batch calls" not in text
+    assert (
+        "Start shallow, deepen on signals; stop at one read source per claim unless "
+        "sources conflict, look stale or the task requires more; per item means its own "
+        "page, not an index."
+    ) in text
+    assert "corroboration is requested" not in text
+    assert (
+        "Page through a capped or truncated result before calling a list or count complete."
+    ) in text
+    assert "cross-check other sources" not in text
+
+
 def test_system_md_makes_deciding_the_default_and_asking_the_exception() -> None:
     """The ask paragraph used to open on the capability and never state a brake.
 
@@ -481,7 +534,7 @@ def test_system_md_denies_the_ambiguity_escape_hatch_to_technical_forks() -> Non
     assert "the words of the request have two plausible readings" in text
     # And the leak is closed by name.
     assert "not that you have found several ways to build it" in text
-    assert "Two technical approaches is a choice you are equipped to make" in text
+    assert "Two technical approaches is your choice; take the reversible one" in text
     # The tie-breaker that keeps a close call from becoming a question anyway:
     # uncertainty is discharged into a reversible choice plus a note, which is
     # the behaviour the picker was being misused to get.
@@ -743,6 +796,12 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
     from local_operator.tools import audio_tool
 
     monkeypatch.setattr(audio_tool.audio_availability, "voiceover_reachable", lambda *a, **k: True)
+    # ``guard`` (Radient Guard, slice L2b) is createIf-gated on the machine's
+    # cached Team membership plus an org-raised consent store, which a bare CI
+    # host does not hold: presence-only, as above (review R1-1).
+    from local_operator.tools import guard_tool
+
+    monkeypatch.setattr(guard_tool, "_gate", lambda: (True, False))
     monkeypatch.setattr(
         audio_tool.audio_availability, "sound_effect_reachable", lambda *a, **k: True
     )
@@ -813,6 +872,13 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
             # The music trio also needs the session's ``music_job_v1`` journal
             # door — presence-only, never called by an ordering test.
             journal_music_job=_music_journal_for_blocks,
+            # ``integrations`` is createIf-gated on ``ask_user`` (above), the
+            # session's consent seam, and a Team Integrations client door (or a
+            # persisted bridge login a bare CI host does not hold) — both
+            # presence-only here (the factory field is typed Callable, hence the
+            # lambda), never called by an ordering test.
+            integration_consent=object(),
+            integrations_client_factory=lambda: object(),
         )
     )
     blocks = build_system_blocks(tools, "", ENV, DATE)
@@ -883,7 +949,7 @@ def test_system_md_scopes_the_peer_gate_to_spawning_and_names_restart_cutoffs() 
     does not end a turn."""
     flat = " ".join(render_template("system.md", {}).split())
     assert "list or inspect sessions any time, and to spawn one only when the user asked" in flat
-    assert "cause (limits/auth/provider/network/context/restart/update) and recovery" in flat
+    assert "cause (limits/auth/provider/network/context/restart/update) and the recovery" in flat
     # The tool-first steer: `sessions` owns list/inspect/resume/stop/peek and
     # is the default route; the messaging negative stays, and `lop exec` is the
     # CLI fallback for a human's terminal — NOT a blanket ban, which would
@@ -1409,6 +1475,9 @@ may block for hours.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1448,6 +1517,9 @@ blocks this turn.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1705,6 +1777,9 @@ surface attaches: it waits, unread.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: state it
+  in your closing as an open question (what you need, what you did meanwhile)
+  — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1737,6 +1812,9 @@ run has no way to put a question in front of the operator.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: state it
+  in your closing as an open question (what you need, what you did meanwhile)
+  — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -2261,6 +2339,129 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
         "system.md", {**base, "has_notify": True, "has_wake_monitor": False, "has_ask": False}
     )
     assert "arm a wake or monitor" not in bare
-    assert "Re-check each `block`ed item before finishing.\n" in bare
+    assert "Re-check each `block`ed item before finishing. A `block` waiting" in bare
     assert "(ask notifies)" not in bare
     assert "never progress. Its title must say what happened" in bare
+
+
+# ---------------------------------------------------------------------------
+# Operator-gated items must never be parked silently
+#
+# Incident: a manager closed turns with "Nothing needs you right now" while
+# approval items that only the operator could give sat parked as "intentional
+# holds", with no `ask` queued and no mention in the closing. Two prompt
+# defects made that the path of least resistance: the "Prefer to PROCEED ...
+# over calling `ask`" bullet had no exception for decisions that are the
+# operator's alone, and the todo guidance accounted for `block`ed items "with a
+# wake armed" — which reads as sufficient for an operator wait. The tests below
+# pin the carve-out in EVERY variant of the bullet, and the system.md rule.
+# ---------------------------------------------------------------------------
+
+_OPERATOR_ONLY_CARVE_OUT = "Except an authorization or decision only the operator can give"
+
+
+def _proceed_bullet_variants() -> dict[str, str]:
+    """Every detached body that carries the PROCEED bullet, via the real selector.
+
+    Going through ``_interactivity_block`` (not the constants) means a variant
+    added to the selector later is picked up here without editing this list.
+    """
+    from local_operator.prompts_api import CHANNEL_ASK, CHANNEL_HUB, CHANNEL_NONE
+    from local_operator.prompts_api import _interactivity_block as block
+
+    return {
+        "ask (blocking)": block(False, CHANNEL_ASK, queued_ask=False),
+        "ask (queued)": block(False, CHANNEL_ASK, queued_ask=True),
+        "hub (subagent)": block(False, CHANNEL_HUB, queued_ask=False),
+        "none": block(False, CHANNEL_NONE, queued_ask=False),
+    }
+
+
+def _proceed_bullet(body: str) -> str:
+    return body.split("Prefer to PROCEED", 1)[1].split("\n- ", 1)[0]
+
+
+@pytest.mark.parametrize("variant", sorted(_proceed_bullet_variants()))
+def test_every_proceed_bullet_exempts_operator_only_decisions(variant: str) -> None:
+    bullet = _proceed_bullet(_proceed_bullet_variants()[variant])
+    # The carve-out sits inside the PROCEED bullet itself, not in a later bullet
+    # a model could read as a separate, optional point.
+    assert _OPERATOR_ONLY_CARVE_OUT in bullet, variant
+    assert "unstated hold" in bullet, variant
+    # What "stated" means must be concrete: the closing, where the operator reads.
+    assert "in your closing" in bullet, variant
+
+
+def test_proceed_carve_out_only_offers_ask_where_the_run_holds_one() -> None:
+    """A run with no ask hook must not be told to `ask` (it cannot)."""
+    variants = _proceed_bullet_variants()
+    for name in ("ask (blocking)", "ask (queued)"):
+        assert "open `ask`" in _proceed_bullet(variants[name]), name
+    for name in ("hub (subagent)", "none"):
+        assert "`ask`" not in _proceed_bullet(variants[name]), name
+
+
+def test_system_md_requires_an_ask_for_a_block_that_waits_on_the_operator() -> None:
+    from local_operator.prompts_api import render_template
+
+    base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
+    full = render_template(
+        "system.md", {**base, "has_todo": True, "has_ask": True, "has_wake_monitor": True}
+    )
+    assert "A `block` waiting on the operator must be named in your closing" in full
+    assert (
+        "have an open `ask` (ask now; one per gate, cite after); a wake is no substitute." in full
+    )
+
+    # Without a wake tool the "wake is no substitute" clause has nothing to
+    # contradict, and without `ask` the prompt must not tell the model to queue
+    # one — it can still be told to name the wait in its closing.
+    no_wake = render_template(
+        "system.md", {**base, "has_todo": True, "has_ask": True, "has_wake_monitor": False}
+    )
+    assert "have an open `ask` (ask now; one per gate, cite after)." in no_wake
+    assert "wake is no substitute" not in no_wake
+    no_ask = render_template(
+        "system.md", {**base, "has_todo": True, "has_ask": False, "has_wake_monitor": False}
+    )
+    assert "waiting on the operator must be named in your closing." in no_ask
+    assert "open `ask`" not in no_ask.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0]
+
+    # The rule belongs to the todo paragraph: no todo tool, no `block`.
+    assert "waiting on the operator" not in render_template(
+        "system.md", {**base, "has_todo": False, "has_ask": True}
+    )
+
+
+def test_manager_seed_carries_the_operator_gated_rule() -> None:
+    from local_operator.agent_profiles import load_seed
+
+    seed = load_seed("manager")
+    assert seed is not None
+    # Wrapped prose: assert wording, not where the seed happens to break lines.
+    body = seed.instructions
+    flat = " ".join(body.split())
+    assert 'Every end-of-turn status carries an "Operator-gated" section' in body
+    # All four classifications, and the one that used to be missing: an
+    # operator wait with no ask queues one rather than parking.
+    for needle in (
+        "(i) operator, OPEN ask <id>",
+        "(ii) operator, NO ask -> `ask` now if you hold `ask`",
+        # A manager without an ask hook (server/exec/scheduler/subagent) must be
+        # told what to do instead, not handed a tool it does not hold.
+        "otherwise state it in your closing as an open question",
+        "never park it silently",
+        "Ask once per gate: cite the open ask <id> thereafter, never one ask "
+        "per wake or per status.",
+        "(iii) external: <party/agent>",
+        "(iv) deliberately not started",
+    ):
+        assert needle in flat, needle
+    assert 'Say "nothing needs you" only when (i)\nand (ii) are both empty.' in body
+    assert "An operator gate is always a material delta." in body
+    assert "(open operator gates always count)" in body
+    for prefix in ("`operator:`", "`external:`", "`deliberate:`"):
+        assert prefix in body, prefix
+    assert 'never "report quietly"' in body
+    # The old status-only-on-material-deltas line must not stand unqualified.
+    assert "status only on material deltas;" not in body

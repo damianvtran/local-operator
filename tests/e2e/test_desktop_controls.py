@@ -245,6 +245,12 @@ async def test_desktop_control_surface(headless_tui_env: Path, workspace: Path, 
             # /memory inspection is CLI/TUI-only; no desktop panel/adapter ships.
             assert withheld == {
                 "highlights",
+                # Radient Guard consent is enforced by the `lop` backend and
+                # `/guard` is only the TUI's consent/status screen. The desktop
+                # and mobile surfaces reach the same backend state through the
+                # settings API, not a mirrored command, so it is withheld from
+                # the desktop catalogue by decision (RFC v0.9 slice L2b).
+                "guard",
                 "hub",
                 # No desktop destination: the page reads and writes THIS
                 # terminal's source stores/config root. Withheld deliberately.
@@ -288,6 +294,11 @@ async def test_desktop_control_surface(headless_tui_env: Path, workspace: Path, 
                 # `POST /v1/desktop/sessions/{id}/temporary`); a slash
                 # destination with no renderer adapter would dead-end.
                 "temporary",
+                # TUI-only: the transcript display mode is a terminal setting
+                # (operator decision, 2026-11-22) and the row's copy lives in
+                # the `tui.transcript_display` namespace, which the desktop
+                # bundles (built from `wire.*` alone) cannot resolve.
+                "transcript",
             }
             assert len(catalog) == len(SLASH_COMMANDS) - len(withheld)
             # The literal is DELIBERATE, unlike its three neighbours. The

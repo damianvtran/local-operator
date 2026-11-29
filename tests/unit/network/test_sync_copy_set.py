@@ -96,6 +96,7 @@ def _entry_owners() -> dict[str, str]:
     )
     from local_operator.session.temporary import MARK_NAME as TEMPORARY_MARK_NAME
     from local_operator.session_lease import LEASE_NAME, MIRROR_NAME, RECOVERY_LOCK_NAME
+    from local_operator.team_bridge.card_projection import EXCERPT_MEMO_NAME
     from local_operator.tools.eval import KERNEL_MARKER_NAME
     from local_operator.wakes.lock import WAKE_LOCK_NAME
 
@@ -141,6 +142,10 @@ def _entry_owners() -> dict[str, str]:
         # The eval kernel's restart marker (``tools.eval``): carried so a moved
         # session's first cell still learns its namespace was left behind.
         KERNEL_MARKER_NAME: "local_operator.tools.eval",
+        # The Team Bridge excerpt memo: excluded (device-local digests into this
+        # device's display-body store); listed so the round-trip test proves it
+        # does NOT arrive.
+        EXCERPT_MEMO_NAME: "team_bridge.card_projection",
         # The pending-voice markers (``session.channel_spend``): copied, so a
         # session moved while a voice charge is still unfoled arrives with the
         # fact the published object states (sync.COPY_SET_NAMES's comment has
@@ -313,10 +318,36 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "It is never an entry of a session directory, so nothing under this name "
         "belongs in the session copy set.",
     ),
+    "local_operator/team_bridge/responders/pinned_credentials.py": (
+        2,
+        "``RESPONDER_ROLE_NAME`` ('radient-responder-readonly') is an IAM role name and "
+        "``SOURCE_PROFILE`` ('radient-prod-admin') an AWS CLI profile name: identifiers "
+        "the pinned STS resolver passes to AWS, never files or session-directory entries.",
+    ),
+    "local_operator/team_bridge/responders/jail.py": (
+        1,
+        "``CA_BUNDLE_NAME`` ('ca-bundle.crt') names a file INSIDE a responder run's own "
+        "home, never a direct entry of a session directory. The file is a per-run copy "
+        "of the public system trust store, rewritten by ``prepare_home`` for every run, "
+        "so it must not travel with a session.",
+    ),
     "local_operator/session/row_clip.py": (
         1,
         "``_REF_PREFIX`` ('r1') is the version tag of an opaque history-row ref "
         "(``row_ref``), a wire token, never a session-directory entry.",
+    ),
+    "local_operator/tools/integrations_tool.py": (
+        1,
+        "``TOOL_NAME`` ('integrations') identifies the registered provisioning tool, "
+        "not a session-directory entry. Its consent records live in the existing "
+        "ask queue, which already travels; credentials stay in the device secret store.",
+    ),
+    "local_operator/tools/guard_tool.py": (
+        1,
+        "``TOOL_NAME`` ('guard') identifies the registered Radient Guard tool, not a "
+        "session-directory entry. Guard's state lives in the config root "
+        "(``<config>/guard/``: the consent queue and report drafts), per install, and "
+        "must never travel with a session.",
     ),
     "local_operator/session/temporary.py": (
         3,
@@ -377,6 +408,40 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "and a copy would hand another device a second refresher, which is the one thing "
         "the design's Fence 1 forbids.",
     ),
+    "local_operator/remote_compute/records.py": (
+        2,
+        "``RECORD_FILENAME`` ('runs.jsonl') is this DEVICE's record of the remote runs "
+        "it submitted, under <config>/remote-compute/ (the directory beside it, "
+        "``RECORD_SUBDIRECTORY``) -- machine state outside the session "
+        "directories, never an entry of one. It must not travel with a session: the "
+        "file answers 'what did this device send, and where is it now', and a copy "
+        "would let the destination report another machine's runs as its own. "
+        "``LOCK_FILENAME`` ('.runs.lock') is the side file the record's cross-process "
+        "flock is taken on -- beside that same file, machine-local by construction "
+        "and meaningless on another device.",
+    ),
+    "local_operator/remote_compute/repo.py": (
+        1,
+        "``REMOTE_NAME`` ('origin') is a GIT REMOTE's name -- a key in .git/config, "
+        "not a file or directory this product writes. Nothing under it is ever an "
+        "entry of a session directory.",
+    ),
+    "local_operator/remote_compute/errors.py": (
+        1,
+        "``ATTESTATION_CODE_PREFIX`` ('attestation_') is the prefix the server's "
+        "refusal CODES share, matched against a ``code`` field of a JSON answer -- a "
+        "vocabulary, not a path. Nothing is written under it, here or anywhere.",
+    ),
+    "local_operator/remote_compute/results.py": (
+        2,
+        "``REASON_ABSOLUTE_PATH`` ('absolute_path') and ``REASON_SPECIAL_FILE`` "
+        "('special_file') are REFUSAL REASON CODES: the ``reason`` an "
+        "``errors.UnsafeArchive`` carries and the ``error.code`` a surface branches on "
+        "when a results archive holds an entry this device will not extract. No code "
+        "path opens either spelling as a path. They read as path-shaped only because "
+        "the heuristic matches a name ending in ``_PATH``/``_FILE`` whose value is one "
+        "segment, which a code is.",
+    ),
     "local_operator/guardrails/provenance.py": (
         3,
         "LEDGER_DIRNAME ('guardrails'), LEDGER_FILENAME ('created.sqlite') and "
@@ -391,6 +456,23 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "root, <config>/diff-archive (``config_dir() / DIFF_ARCHIVE_DIRNAME``), a bounded "
         "LRU spill store shared by every session on this device -- never an entry of a "
         "session directory, so no session copy carries it.",
+    ),
+    # Radient Guard's install key is a per-MACHINE secret (one install's enrolment
+    # credential), like auth.db and the network identity keypair: a copy on another
+    # device would let it sign as this install, so it must never travel.
+    "local_operator/guard/install_key.py": (
+        1,
+        "``KEY_FILENAME`` ('install.key') is the per-DEVICE Radient Guard install-key "
+        "fallback file at <config>/guard/install.key (``key_file``), a secret bound to "
+        "this install's enrolment -- never an entry of a session directory, so no "
+        "session copy carries it.",
+    ),
+    "local_operator/guardrails/check.py": (
+        1,
+        "``KEY_FILE_NAME`` ('install.key') is the guardrail's literal copy of "
+        "``guard.install_key.KEY_FILENAME``, matched against command/path tokens under "
+        "<config>/guard/ to refuse reads of the per-DEVICE install key -- a match "
+        "pattern, never an entry of a session directory.",
     ),
     "local_operator/guardrails/classify.py": (
         6,
@@ -552,6 +634,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "(<config>/cache/) holding a session's deferred-open metadata record. A derived "
         "cache file, rebuilt from the journal on the next open, never an entry of a "
         "session directory and never part of what a sync copy carries.",
+    ),
+    "local_operator/session/index_prewarm.py": (
+        1,
+        "``SETTLED_DIRNAME`` ('prewarm_settled'): the segment under the DEVICE cache "
+        "root (<config>/cache/) holding the boot prewarm's per-journal settlement "
+        "record. It pins an inode, so it is meaningless on another device; a derived "
+        "cache file, never an entry of a session directory or part of a sync copy.",
     ),
     "local_operator/role_provenance.py": (
         2,
@@ -1025,7 +1114,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "a key name and never used as a bare session entry",
     ),
     "local_operator/secrets/legacy_env.py": (1, "the legacy credentials file at the store root"),
-    "local_operator/secrets/protocol.py": (2, "the secret broker's socket and lock"),
+    "local_operator/secrets/protocol.py": (
+        4,
+        "the secret broker's socket and lock, plus the roll's temp socket "
+        "(``broker.next``) and sentinel (``broker.rolling``) beside them (PR #4389)",
+    ),
     "local_operator/session/cleanup.py": (
         7,
         "the cleanup log, the value-hold index and the last-cleanup record (all at the "
@@ -1093,11 +1186,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "or an entry of a session directory",
     ),
     "local_operator/asks/store.py": (
-        5,
+        6,
         "``ASKS_DIRNAME`` (``asks``) and ``SESSIONS_DIRNAME`` (``sessions``): the two "
         "directories the queue's paths are built UNDER, never entries of a session "
-        "directory. Plus the three row-id FRAGMENTS (``ask-response-``, ``ask-timeout-``, "
-        "and ``ask-relay-``, the watcher's settle-note row), "
+        "directory. Plus the four row-id FRAGMENTS (``ask-response-``, ``ask-timeout-``, "
+        "``ask-relay-``, the watcher's settle-note row, and ``ask-withdrawn-``, the "
+        "display-only row an agent's withdrawal leaves), "
         "joined to a row id and never a bare filename. The third name constant in that "
         "module, ``ASKS_LOG_NAME`` "
         "(``asks.jsonl``), IS an entry of one and is classified instead — it sits in "
@@ -1173,9 +1267,17 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "joined to a path or used as a filename",
     ),
     "local_operator/network/audit.py": (
-        1,
+        7,
         "``_ROTATION_MARKER`` (``.gz``): the suffix a rotated audit file carries under "
-        "``network/audit`` — a store file, never a session entry",
+        "``network/audit`` — a store file, never a session entry. "
+        "``AUDIT_LOCK_SUFFIX`` (``.lock``): the sibling ``network/audit.jsonl.lock`` "
+        "cross-process append lock — per-device store state beside the log, never a "
+        "session entry and never synced. ``AUDIT_PENDING_SUFFIX`` (``.pending``) and "
+        "``_PENDING_READY_SUFFIX``/``_PENDING_CLAIM_SUFFIX``/``_PENDING_TEMP_SUFFIX``/"
+        "``_PENDING_REJECTED_SUFFIX`` (``.rejected``, a parked entry set aside unread): "
+        "the ``network/audit.jsonl.pending/`` directory of rows a discarded writer parked "
+        "on a lock timeout, and its file suffixes — device-local, drained into this "
+        "device's own log, never a session entry and never synced",
     ),
     "local_operator/network/enrollment.py": (
         1,
@@ -1607,7 +1709,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``compaction-carried`` prefixes the synthetic carried-tier row's message id in "
         "the live/replay context, never a filename or session entry",
     ),
-    "local_operator/keymap.py": (1, "``keymap.`` prefixes a config key name"),
+    "local_operator/keymap.py": (
+        2,
+        "``keymap.`` prefixes a config key name, and ``keymap.transcript_`` is the "
+        "printable-chord id prefix — the same kind of name, not a path",
+    ),
     "local_operator/mobile/peer_send.py": (1, "``peer-`` prefixes a message id"),
     "local_operator/mobile/push_payload.py": (1, "``attention-`` prefixes a push payload key"),
     "local_operator/network/invite.py": (1, "``lop1`` prefixes an invite token string"),

@@ -8,6 +8,7 @@ through HTTP requests instead of CLI.
 import asyncio
 import logging
 import secrets
+import threading
 from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -59,6 +60,7 @@ from local_operator.server.routes import (
     desktop_code_requests,
     desktop_community,
     desktop_credentials,
+    desktop_guard,
     desktop_hub,
     desktop_imports,
     desktop_librarian,
@@ -79,6 +81,7 @@ from local_operator.server.routes import (
     desktop_projects,
     desktop_quota,
     desktop_radient,
+    desktop_remote_compute,
     desktop_runtimes,
     desktop_session_files,
     desktop_sessions,
@@ -249,6 +252,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # the instance only when THIS boot started it: one already running (a lazy
     # ``service.list_assets`` start, a caller's own indexer) is not ours to end.
     library_indexer = None
+    # Set where the org-hub gate starts; declared here so the ``finally`` below
+    # can read it even when startup raised before that point.
+    org_hub_thread: threading.Thread | None = None
     try:
         from local_operator.library.indexer import ensure_started, is_running
 
@@ -284,6 +290,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     setup_cross_platform_environment()
 
     app.state.config_manager = ConfigManager(config_dir=config_dir)
+    # Whether this daemon was started by a person (Guard's person-only gate). Taken from the
+    # capture ``lop serve`` made BEFORE it dropped the agent-shell markers; a per-request
+    # read of ``os.environ`` would always see the cleaned environment.
+    from local_operator.guard.surface import served_host_can_answer
+
+    app.state.guard_host_can_answer = served_host_can_answer()
+    # The receipt ids ``GET /guard/notices`` has listed (``notices/{id}/shown``'s allow-list).
+    # Created here, once, on the loop: the routes run on worker threads, and a lazy
+    # create-on-first-use there could hand two concurrent first requests two different sets.
+    app.state.guard_notices_listed = set()
     # Initialize AgentRegistry with a refresh interval of 3 seconds to ensure
     # changes made by child processes are quickly reflected in the parent process
     app.state.agent_registry = AgentRegistry(config_dir=config_dir, refresh_interval=3.0)
@@ -437,7 +453,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         from local_operator.network import pairing_attest
 
-        app.state.mesh_pairing_attest = await pairing_attest.start_service(config_dir)
+        if hasattr(app.state, "desktop_idle_update_control"):
+            from local_operator.server.desktop_idle_update import stopping
+
+            # Ordinary rolling reload can hold its HTTP fence across awaits and
+            # then roll back. Only a committed private stop closes pairing.
+            app.state.mesh_pairing_attest = await pairing_attest.start_service(
+                config_dir, admitting=lambda: not stopping(app)
+            )
+        else:
+            app.state.mesh_pairing_attest = await pairing_attest.start_service(config_dir)
     except Exception:  # noqa: BLE001 — additive, never a boot gate
         logger.warning("mesh pairing attest listener not started", exc_info=True)
     # An announcer is what makes this process a DAEMON rather than merely an app
@@ -662,15 +687,51 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("temporary-chat sweeper could not start", exc_info=True)
 
+    # THE ORPHAN SWEEP (``asks/orphans.py``): settles inbox rows and ask-index
+    # entries whose conversation left this device by a path that did not
+    # cascade (a manual rm, a crash mid-move), so a "Waiting on you" row can
+    # never outlive its conversation for more than one interval. One pass shortly
+    # after boot, then every ``SWEEP_INTERVAL_S``; index-driven and bounded, so
+    # a pass costs O(sessions with asks or inbox rows), never a store scan.
+    orphan_sweep_task: asyncio.Task[None] | None = None
+    try:
+        from local_operator.asks.orphans import run_forever as run_orphan_sweep
+
+        orphan_sweep_task = asyncio.create_task(run_orphan_sweep(config_dir))
+    except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
+        logger.warning("orphan sweep could not start", exc_info=True)
+
+    # RADIENT GUARD BACKGROUND PRODUCERS (slice L3). The loop's every tick
+    # first stats ``guard/consent.sqlite3`` and returns when it is absent, so a
+    # non-Team install (or a member who never consented) makes zero network
+    # calls and writes no file; see ``guard/producers.py``.
+    guard_producers_task: asyncio.Task[None] | None = None
+    try:
+        from local_operator.guard.producers import run_forever as run_guard_producers
+
+        guard_producers_task = asyncio.create_task(
+            run_guard_producers(app.state.config_manager.config_dir),
+            name="guard-producers",
+        )
+    except Exception:  # noqa: BLE001 - Guard telemetry never fails the daemon
+        logger.debug("guard producers could not start", exc_info=True)
+
     # THE ORG AGENT HUB GATE at daemon start: refresh the cached Radient Team
     # eligibility and enrol new org items, on a daemon thread so readiness
     # never waits on a memberships read. Never raises; ineligible = no-op.
+    # The thread handle is kept so the teardown can join it: it atomically
+    # rewrites ``hub/org_catalogue.json`` under the config root, and a daemon
+    # still mid-write when the lifespan returns races whoever removes or reuses
+    # that root next (CI: a test's ``rmtree`` hit its ``.tmp`` file vanishing).
     try:
         from local_operator.hub_org import enrol as hub_org_enrol
 
-        hub_org_enrol.on_boundary(app.state.config_manager.config_dir, "daemon-start")
+        org_hub_thread = hub_org_enrol.on_boundary(
+            app.state.config_manager.config_dir, "daemon-start"
+        )
     except Exception:  # noqa: BLE001 - the org hub is optional; the daemon is not
         logger.debug("org hub gate refresh could not start", exc_info=True)
+    app.state.org_hub_boot_thread = org_hub_thread
 
     # The record was created before the autonomous hub producer. Publish safety
     # only AFTER every real hook exists; absent/failed hub startup stays unknown.
@@ -720,7 +781,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     from local_operator.team_bridge.http_pool import bind_hub_pool, unbind_hub_pool
 
     bind_hub_pool()
+    idle_update_task: asyncio.Task[None] | None = None
+    if hasattr(app.state, "desktop_idle_update_control"):
+        from local_operator.server import desktop_idle_update
+
+        idle_update_task = asyncio.create_task(
+            desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
+        )
     yield
+    if idle_update_task is not None:
+        idle_update_task.cancel()
+        await asyncio.gather(idle_update_task, return_exceptions=True)
     if remote_attention_task is not None:
         remote_attention_task.cancel()
         await asyncio.gather(remote_attention_task, return_exceptions=True)
@@ -743,6 +814,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await cancel_prewarm()
         except Exception:  # noqa: BLE001 — teardown of a warm-up must never be the failure
             logger.debug("prewarm cancellation failed at shutdown", exc_info=True)
+        if orphan_sweep_task is not None:
+            orphan_sweep_task.cancel()
+            await asyncio.gather(orphan_sweep_task, return_exceptions=True)
+        if guard_producers_task is not None:
+            guard_producers_task.cancel()
+            await asyncio.gather(guard_producers_task, return_exceptions=True)
         if temporary_sweeper_started:
             try:
                 from local_operator.session.cleanup import stop_temporary_sweeper
@@ -814,6 +891,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # ``finally`` so a raise earlier in the teardown cannot leak the threads. ``stop``
         # joins with its own 5 s bound and the loops honour the stop flag
         # between units of work, so this does not hold shutdown on a long scan.
+        # The org-hub gate refresh writes under the config root too (see where
+        # it starts); wait for it before the indexer and before the lifespan
+        # returns. Bounded, because its memberships read is a network call:
+        # shutdown is not held hostage, but a thread that outlives the bound is
+        # logged rather than silently assumed done. Off the loop, like the join
+        # below.
+        if org_hub_thread is not None and org_hub_thread.is_alive():
+            try:
+                await asyncio.to_thread(org_hub_thread.join, 5.0)
+                if org_hub_thread.is_alive():
+                    logger.warning(
+                        "org hub boundary thread still running at shutdown; "
+                        "it may write under the config root"
+                    )
+            except Exception:  # noqa: BLE001 — teardown of a background refresh never raises
+                logger.debug("org hub boundary join failed at shutdown", exc_info=True)
         if library_indexer is not None:
             try:
                 from local_operator.library.indexer import stop_started
@@ -1273,6 +1366,28 @@ async def standalone_browser_write_gate(request: Request, call_next):
 async def desktop_validation_error(request: Request, error: RequestValidationError):
     # Pydantic includes the rejected INPUT in its default 422 response. SecretStr
     # protects model dumps, not failures before a model was constructed.
+    if request.url.path == "/v1/desktop/attention/seen" and request.method == "POST":
+        # A client needs to know which item blocked the whole receipt batch.
+        # Only include known schema locations: an extra key in `loc`, `input`,
+        # and JSON-decoder context can contain caller data.
+        issues = []
+        for issue in error.errors():
+            location: list[str | int] = []
+            for part in issue["loc"]:
+                if not isinstance(part, int) and part not in (
+                    "body",
+                    "items",
+                    "session_id",
+                    "completion_token",
+                ):
+                    break
+                location.append(part)
+            if issue["type"] == "json_invalid":
+                continue
+            issues.append({"loc": location, "msg": issue["msg"]})
+            break  # One diagnostic suffices; don't amplify a 500-item failure.
+        if issues:
+            return JSONResponse(status_code=422, content={"detail": issues})
     if request.url.path.startswith(
         ("/v1/auth/", "/v1/settings", "/v1/mcp", "/v1/desktop/", "/v1/notification-sounds")
     ) or (desktop_posture().enabled and _legacy_desktop_gated(request.url.path, request.method)):
@@ -1399,6 +1514,10 @@ app.include_router(desktop_mesh.router)
 # template declared earlier (`{id}/approve`/`{id}/deny` are two-segment children of a
 # path nothing else declares).
 app.include_router(desktop_approvals.router)
+# The GUARD surface (`features.guard`): the TUI's `/guard` screen over HTTP (status, stop
+# sharing, share again, the non-Team card, receipts). Device-local and additive; every
+# template sits under `/v1/desktop/guard`, which no router above declares.
+app.include_router(desktop_guard.router)
 # The op-generic TYPED approval routes (`{id}/approve-operation`, `{id}/apply-operation`):
 # their own router because `desktop_approvals.router`'s route set is a pinned contract.
 # Two-segment children of the same template family, so they collide with nothing above.
@@ -1440,6 +1559,15 @@ app.include_router(desktop_notifications.router)
 # desktop family rather than beside `desktop_profiles` because the preference
 # is renderer state, not a session or catalogue surface.
 app.include_router(desktop_preferences.router)
+# The RADIENT REMOTE COMPUTE surface (``features.remote_compute``): the device
+# dropdown's Radient group, the runs panel and the three writes. Registered last in
+# the desktop family for the reason every block above gives — FastAPI matches in
+# declaration order — and its templates collide with nothing declared earlier:
+# ``/v1/desktop/remote-compute`` is a literal path, its ``/runs`` child and
+# ``/runs/{id}[/cancel]`` children sit under that literal, and no block above
+# declares that prefix. The prefix is what keeps it off the sessions router's
+# ``/v1/desktop/{...}`` family, of which there is none.
+app.include_router(desktop_remote_compute.router)
 # Notification sounds (`features.notification_sounds`): the built-in and custom
 # sound list, rendered audio, and add/rename/remove of the user's own sounds.
 # Its own `/v1/notification-sounds` prefix shares nothing with the desktop

@@ -729,7 +729,9 @@ def test_only_a_first_answer_may_carry_images(op: str) -> None:
 
 
 def test_a_valid_rehome_frame_passes_and_every_field_is_required() -> None:
-    """``rehome_if_current`` shape: three non-empty strings, nothing else.
+    """``rehome_if_current`` requires a selector, provider and a model field.
+
+    An explicitly empty model field requests the owner's automatic default.
 
     SHAPE only — whether the pair is servable, whether the old provider is still
     stranded and whether the session is idle are the receiving handle's questions
@@ -737,31 +739,22 @@ def test_a_valid_rehome_frame_passes_and_every_field_is_required() -> None:
     ``expected`` is refused here specifically because it would read as "the
     selection is nothing", which the owner must never be asked to act on.
     """
-    validate_control_frame(
-        {
-            "op": "rehome_if_current",
-            "req": 1,
-            "expected": "radient/auto",
-            "provider": "deepseek",
-            "model_id": "deepseek-flash",
-        }
-    )
-    for missing in ("expected", "provider", "model_id"):
-        frame: dict[str, Any] = {
-            "op": "rehome_if_current",
-            "expected": "radient/auto",
-            "provider": "deepseek",
-            "model_id": "deepseek-flash",
-        }
-        frame.pop(missing)
-        with pytest.raises(ValueError, match=f"{missing} must be a non-empty string"):
-            validate_control_frame(frame)
-        frame[missing] = "   "
-        with pytest.raises(ValueError, match=f"{missing} must be a non-empty string"):
-            validate_control_frame(frame)
-        frame[missing] = 3
-        with pytest.raises(ValueError, match=f"{missing} must be a non-empty string"):
-            validate_control_frame(frame)
+    frame: dict[str, Any] = {
+        "op": "rehome_if_current",
+        "req": 1,
+        "expected": "radient/auto",
+        "provider": "deepseek",
+        "model_id": "deepseek-flash",
+    }
+    validate_control_frame(frame)
+    validate_control_frame({**frame, "provider": "google-vertex", "model_id": ""})
+    for required in ("expected", "provider", "model_id"):
+        missing = {key: value for key, value in frame.items() if key != required}
+        with pytest.raises(ValueError, match=rf"^{required} must be"):
+            validate_control_frame(missing)
+        for invalid in ("   ", 3, None):
+            with pytest.raises(ValueError, match=rf"^{required} must be"):
+                validate_control_frame({**frame, required: invalid})
 
 
 @pytest.mark.parametrize("reason", ["answered_in_chat", "moot"])
@@ -774,6 +767,73 @@ def test_ask_dismiss_accepts_the_two_reasons(reason: str) -> None:
 def test_ask_dismiss_refuses_an_unknown_reason_at_the_wire(reason: Any) -> None:
     with pytest.raises(ValueError, match="reason must be"):
         validate_control_frame({"op": "ask_dismiss", "ask_id": "a-1", "reason": reason})
+
+
+def test_delivery_validation_accepts_absent_empty_and_each_mode() -> None:
+    """``delivery`` mirrors the annotation pair: absent/empty is the legacy read."""
+    base = {
+        "op": "prompt",
+        "command_id": "12345678-1234-4678-9234-567812345678",
+        "session_id": "s1",
+        "text": "hello",
+    }
+    validate_control_frame(base)
+    validate_control_frame({**base, "delivery": ""})
+    validate_control_frame({**base, "delivery": "steer"})
+    validate_control_frame({**base, "delivery": "queue"})
+    validate_control_frame({**base, "delivery": "both"})
+    validate_control_frame({"op": "steer", "text": "more", "delivery": "queue"})
+
+    with pytest.raises(ValueError, match="delivery"):
+        validate_control_frame({**base, "delivery": "whenever"})
+    with pytest.raises(ValueError, match="delivery"):
+        validate_control_frame({**base, "delivery": 9})
+    with pytest.raises(ValueError, match="delivery"):
+        validate_control_frame({"op": "steer", "text": "more", "delivery": "urgently"})
+
+
+def test_continuation_command_round_trips_delivery() -> None:
+    from local_operator.mobile.types import ContinuationCommand
+
+    payload = {
+        "command_id": "12345678-1234-4678-9234-567812345678",
+        "session_id": "s1",
+        "text": "hello",
+        "delivery": "queue",
+    }
+    command = ContinuationCommand.from_json(payload)
+    assert command.delivery == "queue"
+    # The envelope is the immutable identity a retry replays: the mode must
+    # survive the round trip or a queued retry would arrive as a steer.
+    assert ContinuationCommand.from_json(command.to_json()).delivery == "queue"
+    for mode in ("", "steer", "both"):
+        assert ContinuationCommand.from_json({**payload, "delivery": mode}).delivery == mode
+
+
+def test_a_legacy_and_steer_command_reads_as_no_delivery() -> None:
+    from local_operator.mobile.types import ContinuationCommand
+
+    base = {
+        "command_id": "12345678-1234-4678-9234-567812345678",
+        "session_id": "s1",
+        "text": "hello",
+    }
+    assert ContinuationCommand.from_json(base).delivery == ""
+    assert ContinuationCommand.from_json({**base, "delivery": ""}).delivery == ""
+
+
+def test_a_malformed_delivery_refuses_the_command_payload() -> None:
+    from local_operator.mobile.types import ContinuationCommand
+
+    base = {
+        "command_id": "12345678-1234-4678-9234-567812345678",
+        "session_id": "s1",
+        "text": "hello",
+    }
+    with pytest.raises(ValueError, match="delivery"):
+        ContinuationCommand.from_json({**base, "delivery": "someday"})
+    with pytest.raises(ValueError, match="delivery"):
+        ContinuationCommand.from_json({**base, "delivery": ["queue"]})
 
 
 def test_a_recommendation_set_reaches_the_phone_as_the_first_pick_only() -> None:

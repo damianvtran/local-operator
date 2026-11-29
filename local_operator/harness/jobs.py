@@ -664,6 +664,12 @@ class AsyncJob(BaseModel):
     # relationship, whereas a direct pick stays pinned across parent switches.
     model_selector: str | None = None
     model_selection_source: str = ""
+    # Why a live tier/effort edit was NOT applied to this child on a bound
+    # session (provider ceiling, mesh replica), shown inside the receipt's
+    # ``[selection: ...]``. "Refused, with the reason surfaced" is the
+    # requirement: a reason only in the log reads, on the receipt, as though
+    # the edit took effect.
+    model_selection_note: str = ""
     # The label the launch's PIN resolved to (a tier or role pin), stamped at
     # REGISTRATION beside ``owns_model`` and NEVER overwritten — the mirror of
     # the attribution stamp for the MODEL. ``model_label`` above is deliberately
@@ -928,6 +934,16 @@ def model_fallback_badge(
     return f"{str(requested).strip()} → {display} {FALLBACK_MARKER} fallback"
 
 
+def _guard_note_job_settled(job: AsyncJob) -> None:
+    # Imported lazily and guarded: Guard is optional telemetry, and a broken
+    # Guard package must never be able to stop a job from settling.
+    try:
+        from local_operator.guard.activity import note_job_settled
+    except Exception:  # noqa: BLE001
+        return
+    note_job_settled(job)
+
+
 class AsyncJobManager:
     """Registers and tracks background jobs with registrant-scoped delivery.
 
@@ -947,11 +963,13 @@ class AsyncJobManager:
         on_roster_change: Callable[[], None] | None = None,
         on_job_change: Callable[[], None] | None = None,
         on_file_completed: Callable[[Any, Any], Awaitable[None]] | None = None,
+        on_wait_consumed: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._max_running = max_running
         self._retention_ms = retention_ms
         self._on_job_complete = on_job_complete
         self._on_file_completed = on_file_completed
+        self._on_wait_consumed = on_wait_consumed
         # Fired (best-effort, synchronously) whenever the SET of ``task`` rows
         # or one of their statuses changes, so the session can re-snapshot the
         # roster to disk without the manager knowing what a transcript is. Kept
@@ -1577,6 +1595,15 @@ class AsyncJobManager:
         if job is not None:
             job.consumed = True
 
+    async def consume_for_wait(self, job_id: str) -> None:
+        """Join any session-owned handoff disposition before wait returns the result."""
+        # Close the in-process delivery gate before the hook can yield. A
+        # completion that already passed it has registered its card ID, so
+        # the session can settle that reference even during its spool write.
+        self.mark_consumed(job_id)
+        if self._on_wait_consumed is not None:
+            await self._on_wait_consumed(job_id)
+
     def register_delivery_sink(self, registrant_id: str, sink: DeliverySink) -> Callable[[], None]:
         """Route completions registered by ``registrant_id`` to ``sink``.
         Returns an unregister callable."""
@@ -1941,6 +1968,9 @@ class AsyncJobManager:
             # Same transition as the settle stamp: after this line retention may
             # erase the row immediately without erasing its financial history.
             self._record_settled_accounting(job)
+            # Radient Guard task timing (slice L3): a no-op attribute read
+            # unless a live ``task_time`` consent installed the sink; never raises.
+            _guard_note_job_settled(job)
         event = self._settled_events.get(job.id)
         if event is not None:
             event.set()

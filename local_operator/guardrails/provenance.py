@@ -50,6 +50,7 @@ a parent cleaning up after its subagents needs no lineage lookup at read time.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import functools
 import glob as _glob
@@ -197,6 +198,41 @@ def lineage_path(state_root: str | os.PathLike[str] | None = None) -> Path:
     return root / LEDGER_DIRNAME / LINEAGE_FILENAME
 
 
+def _open_lineage_nofollow(path: str | os.PathLike[str], flags: int, mode: int = 0o600) -> int:
+    """``os.open`` that refuses a symlinked final component on every platform.
+
+    WHY. The registry must never be written or read THROUGH a link: a link
+    planted at ``lineage.jsonl`` would let an append land in, or rows be read
+    from, a file the harness does not own. POSIX enforces that atomically
+    with ``O_NOFOLLOW``. Windows has no ``os.O_NOFOLLOW`` at all, and touching
+    the bare attribute raised ``AttributeError`` — which escaped
+    ``record_lineage``'s ``OSError`` handler and failed every subagent launch
+    there (observed on a windows-latest runner).
+
+    CONSTRAINTS. Where the flag exists this is exactly the old call, so POSIX
+    semantics are unchanged. Where it is absent we ``lstat`` first and refuse a
+    symlink with ``ELOOP`` — the same ``OSError`` the flag produces, so every
+    caller's existing failure path (skip the row / no registry / no rows) is
+    taken unchanged. That fallback is check-then-open: a link swapped in
+    between the ``lstat`` and the ``open`` is followed (TOCTOU). Accepted
+    because the registry lives under ``<state>/guardrails/``, which the shell
+    and file tools cannot write (CRITICAL), so the race needs a writer that
+    already has the state root; and Windows symlink creation itself needs
+    elevation or Developer Mode. It is strictly better than following links
+    unconditionally, and better than crashing the spawn.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, "lineage registry is a symlink", os.fspath(path))
+    return os.open(path, flags | nofollow, mode)
+
+
 def record_lineage(
     child: str,
     *,
@@ -214,7 +250,7 @@ def record_lineage(
     try:
         path = lineage_path(state_root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = _open_lineage_nofollow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         try:
             os.write(fd, (json.dumps(row) + "\n").encode("utf-8"))
         finally:
@@ -234,7 +270,7 @@ def ensure_lineage_registry(state_root: str | os.PathLike[str] | None = None) ->
     try:
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-            os.close(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+            os.close(_open_lineage_nofollow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT))
         st = os.lstat(path)
     except OSError:
         return None
@@ -314,7 +350,7 @@ def read_lineage(state_root: str | os.PathLike[str] | None = None) -> dict[str, 
     """``child → row``; the FIRST row for a child wins (a later row cannot re-parent it)."""
     out: dict[str, dict[str, Any]] = {}
     try:
-        fd = os.open(lineage_path(state_root), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
         with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
@@ -1184,6 +1220,33 @@ def _holds_git(directory: str) -> bool:
     return _git_inside(directory) is not None
 
 
+def _ignored_entry_holds_git(physical: str, name: str) -> bool:
+    """``worktree_state``'s nested-repository check for one ignored entry.
+
+    Field case (guard 0.113.0, 2026-11-24, core-svc
+    ``.worktrees/deploy-preserve-digest-pin``): a merged, clean tree whose
+    only ignored entry was a Rust ``target/`` of 51,744 entries read
+    ``dirty``, because :func:`_holds_git`'s walk (depth 4, 20,000 entries)
+    ran out and an exhausted walk counts as "holds a repository". Every
+    finished-tree proof (``finished_foreign_worktree`` → ``state-dirty``)
+    then failed, and the sibling subagent cleaning up its task's tree was
+    refused for "1 ignored entry the guard cannot prove regenerable".
+
+    Constraint: only a walk that RAN OUT is re-asked, and only for an entry
+    whose basename is on :data:`_REGENERABLE` (``target``, ``node_modules``):
+    it then gets :func:`_no_repository_below`, the full-depth walk name-only
+    shedding already relies on, bounded at :data:`_MERGED_WALK_ENTRIES`
+    (300,000) and failing closed on any ``.git``, unreadable directory or
+    overflow. A ``.git`` actually found, or any other name, keeps the hold.
+    """
+    inside = _git_inside(physical)
+    if inside is None:
+        return False
+    if inside.exhausted and _regenerable(name):
+        return not _no_repository_below(physical)
+    return True
+
+
 class GitInside(NamedTuple):
     """What :func:`_git_inside` found: ``path`` holds a ``.git`` when
     ``exhausted`` is False; when True the bounded walk ran out under ``path``
@@ -1496,6 +1559,20 @@ _REGENERABLE = frozenset(
         # create-vite ``.gitignore`` beside ``dist``. Its ignored ``dist-ssr/``
         # alone made that merged, change-free tree read ``dirty``.
         "dist-ssr",
+        # Added 2026-11-23 (PR #4493, CI lane's own native-scope worktree):
+        # the Windows counterparts of ``.DS_Store``, folder metadata Explorer
+        # rewrites on its own (thumbnail cache, per-folder view settings).
+        "Thumbs.db",
+        "desktop.ini",
+        # Added 2026-11-23 (PR #4493, lane QA worktrees qa2069-head/base in
+        # local-operator-ui): electron-vite's build output directory, the
+        # same standing as ``build``/``dist`` (only ever matched when Git
+        # itself reports the entry IGNORED).
+        "out",
+        # ``next-env.d.ts`` is deliberately NOT here (security review
+        # R1-MAJOR-1, PR #4561): this list matches a NAME, so it would shed a
+        # DIRECTORY that happened to bear that name. Next's stub is accepted
+        # only by type, in :func:`_next_env_types_file`.
     }
 )
 #: Basename patterns with the same standing as :data:`_REGENERABLE`:
@@ -1504,11 +1581,181 @@ _REGENERABLE = frozenset(
 #: bundles local-operator-ui tests write beside themselves and unlink
 #: (``scripts/_*.bundle.mjs``; a killed run leaves them behind — that repo's
 #: ``.gitignore`` documents the convention).
-_REGENERABLE_GLOBS = ("*.pyc", "*.egg-info", "._*", "_*.bundle.mjs", "_*.bundle.cjs")
+_REGENERABLE_GLOBS = (
+    "*.pyc",
+    "*.egg-info",
+    "._*",
+    "_*.bundle.mjs",
+    "_*.bundle.cjs",
+    # TypeScript ``--incremental`` state, rewritten by every ``tsc -b`` (fleet
+    # census 2026-11-24: held 3 finished local-operator-ui trees).
+    "*.tsbuildinfo",
+)
 
 
 def _regenerable(name: str) -> bool:
     return name in _REGENERABLE or any(fnmatch.fnmatchcase(name, g) for g in _REGENERABLE_GLOBS)
+
+
+#: OS folder-metadata FILE names on :data:`_REGENERABLE` (plus ``._*``). Under
+#: these names only a regular file is the OS's (#4503): a directory or special
+#: file named ``.DS_Store`` is someone's data and stays held.
+_OS_METADATA_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+
+
+def _own_tree_sheds(physical: str) -> bool:
+    """May removal of a ledger-proven OWN tree take this ignored entry? (#4493)
+
+    Operator directive 2026-11-23, after repeated disk-full crashes: "Guardrails
+    MUST be much more permissive and MUST allow all agents to clean up after
+    themselves, no human approval required." An agent's own tree is its own
+    work product, so EVERY ignored entry in it goes with the tree (``.env``,
+    ``out/``, caches, OS metadata, links; Git removes a link, never its
+    target). The one exception: an entry holding a nested Git repository,
+    whose commits may exist nowhere else and cannot be regenerated. One rule
+    for the plain and the ``--force`` routes. Unreadable is no (fail closed).
+    Foreign trees never reach this (``classify`` passes ``own_regenerable``
+    only for ledger-proven own, non-kin creation).
+
+    Re-affirmed by the operator directive of 2026-11-24 (Damian, via Aida:
+    "agents keep asking permission to clean up after themselves", feeding
+    disk crashes; 8 of 14 triaged asks followed an "ignored entries the guard
+    cannot prove regenerable" hold on the agent's OWN merged tree, most from
+    guards older than this rule). WHY it is safe: a ledger-recorded
+    ``git worktree add`` creates a tree with zero ignored files, so every
+    ignored byte in it was written later by the session's own work; the
+    creation ledger is harness-written (never agent-forgeable text); plain
+    Git still refuses tracked/untracked changes and the branch ref survives.
+    Constraints: kin/sibling and foreign trees keep ``_REGENERABLE``,
+    ``merged_regenerable`` and the finished-foreign proof unchanged, and the
+    nested-repository walk keeps :func:`_git_inside`'s bounds (exhausted →
+    held)."""
+    try:
+        st = os.lstat(physical)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return not _holds_git(physical)
+
+
+def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> bool:
+    """May plain removal of a FINISHED tree (any creator) take this ignored entry?
+
+    Field case 2026-11-24 (guard 0.112.7, disk-full crashes): a read-only census
+    of ~200 worktrees found 62 finished trees held only for ignored build
+    output under regenerable names (``node_modules`` 41, ``.cache/typecheck``
+    29, ``*.egg-info`` 9, ``.venv`` 5). Operator directive: agents remove
+    finished trees without asking. Name-only shedding is NOT a witness on its
+    own (#4240); the caller pairs it with :func:`finished_foreign_worktree`'s
+    proof (clean, merged on origin, no open PR, no running owner, no live cwd).
+
+    Widened 2026-11-24 (guard 0.113.0, disk at 4 GiB free). Operator
+    directive: "A directory your git worktree list proves is yours and merged
+    should be removable whatever its ignored build output contains." Three
+    merged ``local-operator-ui`` trees were still held for a real
+    ``node_modules`` DIRECTORY, an untagged ``.cache/typecheck``, ``out/`` and
+    ``scripts/_shared-composer-*.mjs``: names no list will ever finish
+    enumerating. So with the finished-tree proof EVERY ignored entry goes,
+    except:
+
+    - a nested repository anywhere below it (``.git`` file or directory, or a
+      bare layout; full-depth :func:`_no_repository_below`), since its commits
+      may exist nowhere else and cannot be regenerated;
+    - a symlink whose target is or holds one (Git unlinks only the entry, but
+      a link into a repository is not build output; held, not judged);
+    - anything the walk cannot read or finish (fail closed).
+
+    WHY this is safe: the only thing this widens is the PAYLOAD allowance. The
+    caller must still hold :func:`finished_foreign_worktree`'s proof
+    (registered linked worktree of this repo, HEAD merged on origin, no open
+    PR/MR, no running owner, no live cwd), and plain ``git worktree remove``
+    still refuses any tracked or untracked change itself. Ignored files in a
+    merged tree are by construction outside the work the merge shipped.
+    ``--force`` never reaches this function."""
+    physical = os.path.join(real, entry.rstrip("/"))
+    try:
+        st = os.lstat(physical)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = os.path.realpath(physical)
+            if not os.path.isdir(target):
+                return True
+        except (OSError, ValueError):
+            return False
+        return os.path.basename(target) != ".git" and _no_repository_below(target)
+    name = os.path.basename(physical)
+    if name == ".git":
+        return False
+    if name in _OS_METADATA_FILES or name.startswith("._"):
+        return stat.S_ISREG(st.st_mode)
+    # #4561 review R1-MAJOR-1 (kept by #4565): a name whose witness is
+    # TYPE-bound (Next's stub is a regular file) is held when it has another
+    # type, even here; otherwise this branch would quietly undo that review
+    # for every finished tree. (A link was already judged above.)
+    if name == "next-env.d.ts":
+        return stat.S_ISREG(st.st_mode)
+    # #4590 QA Q1 on the ``--force`` finished route (``tool_shaped``): an
+    # entry at or under a tool-cache name is judged by the cache's CONTENT,
+    # not this blanket allowance — ``--force`` of a tagged ``.ruff_cache``
+    # holding ``notes.md`` (or an untagged one) held on base and still holds.
+    # Plain removal keeps #4565's allowance below for these names too.
+    parts = [p for p in entry.rstrip("/").split("/") if p]
+    if tool_shaped and any(p in _TOOL_CACHE_DIRS for p in parts):
+        return _verified_cache_dir(real, entry, tool_shaped=True)
+    # #4565: NO name list here — the finished-tree proof already covers every
+    # ignored entry (``_regenerable`` gating belongs to the routes WITHOUT that
+    # proof: ``--force`` and plain removal of a not-provably-finished tree).
+    # #4590, type-bound like ``next-env.d.ts`` above: a FILE named like a tool
+    # cache directory (``.ruff_cache`` as notes) is not the tool's output —
+    # those names are only ever directories — so it is held.
+    if name in _TOOL_CACHE_DIRS and not stat.S_ISDIR(st.st_mode):
+        return False
+    if stat.S_ISDIR(st.st_mode):
+        return _no_repository_below(physical)
+    return stat.S_ISREG(st.st_mode)
+
+
+#: Bound on :func:`_no_repository_below` (a real ``node_modules`` runs to tens
+#: of thousands of entries); over it the entry is held (fail closed).
+_MERGED_WALK_ENTRIES = 300_000
+
+
+#: Entries that together make a directory a bare repository (``git init
+#: --bare``, or a ``.git`` directory moved/renamed): no ``.git`` name at all.
+_BARE_REPO_MARKERS = frozenset({"HEAD", "objects", "refs"})
+
+
+def _no_repository_below(physical: str) -> bool:
+    """Full-depth walk: ``False`` on any ``.git``, a bare-repository layout
+    (``HEAD`` + ``objects`` + ``refs`` in one directory, the directory itself
+    included), an unreadable directory or overflow. Stricter than
+    :func:`_holds_git` (depth 4, skips unlistable directories), because
+    this shedding reaches other sessions' trees."""
+    seen = 0
+    stack = [physical]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            return False
+        seen += len(entries)
+        if seen > _MERGED_WALK_ENTRIES:
+            return False
+        if _BARE_REPO_MARKERS <= {child.name for child in entries}:
+            return False
+        for child in entries:
+            if child.name == ".git":
+                return False
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    stack.append(child.path)
+            except OSError:
+                return False
+    return True
 
 
 #: Bound on ONE process-cwd inventory (``lsof -a -u <uid> -d cwd -Fn -w``).
@@ -1575,9 +1822,9 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
     named. A success is cached for :data:`_CWD_INVENTORY_TTL_S` unless
     ``fresh``.
 
-    ``hidepid``: ``/proc`` mounted ``hidepid=1|2|invisible`` hides OTHER uids'
-    processes only, and this inventory reads this uid's alone, so it is
-    unaffected.
+    The inventory only sees processes exposed by the current procfs view.
+    The liveness re-check for an observed holder (:func:`_still_exists`) does
+    not treat a missing procfs entry as proof of exit.
 
     A per-pid ``EACCES`` on this uid's ``cwd`` link does NOT fail the scan
     (operator directive 2026-11-14, node-2 field cases 1c and 2): see
@@ -1764,7 +2011,7 @@ def _inside(cwd: str | None, real: str) -> bool:
     return cwd is not None and (cwd == real or cwd.startswith(real + os.sep))
 
 
-def _live_cwd_inside(real: str, *, hidden_blocks: bool = False) -> bool | None:
+def _live_cwd_inside(real: str, *, hidden_blocks: bool = False, fresh: bool = False) -> bool | None:
     """Whether a live process uses this tree; unknown never grants an exemption.
 
     Reads :func:`_cwd_entries` (bounded, cached per process). ``None`` —
@@ -1794,9 +2041,13 @@ def _live_cwd_inside(real: str, *, hidden_blocks: bool = False) -> bool | None:
     ``True`` (``busy`` / never delete); an unreadable ``/proc`` or a failed
     scan is ``None`` for every caller.
     """
+    # Callers granting a new judge-free exception cannot use a cached miss:
+    # a holder may have entered since the inventory was collected.
     cached = _cwd_inventory_cache
-    from_cache = cached is not None and time.monotonic() - cached[0] < _CWD_INVENTORY_TTL_S
-    entries = _cwd_entries()
+    from_cache = (
+        not fresh and cached is not None and time.monotonic() - cached[0] < _CWD_INVENTORY_TTL_S
+    )
+    entries = _cwd_entries(fresh=fresh)
     if entries is None:
         return None
     if from_cache and any(_inside(cwd, real) for _pid, cwd in entries):
@@ -2044,13 +2295,14 @@ def _still_exists(pid: int) -> bool:
     between the scan and this check reads as existing and keeps the tree
     busy: the safe direction, so no start-time comparison is needed.
 
-    Read from the SAME source as :func:`_cwd_entries`: ``<_PROC_ROOT>/<pid>``
-    where that process table exists (Linux; tests point it at a fake tree),
-    ``kill(pid, 0)`` elsewhere. The inventory lists this uid's pids only, so
-    ``hidepid`` (which hides other uids) cannot make a holder look gone.
+    A visible procfs entry is positive evidence. A missing entry can reflect
+    restricted visibility rather than exit, so confirm it with ``kill(pid, 0)``
+    just as on systems without procfs.
     """
-    if os.path.isdir(os.path.join(_PROC_ROOT, "self")):
-        return os.path.lexists(os.path.join(_PROC_ROOT, str(pid)))
+    if os.path.isdir(os.path.join(_PROC_ROOT, "self")) and os.path.lexists(
+        os.path.join(_PROC_ROOT, str(pid))
+    ):
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -2146,8 +2398,17 @@ def worktree_state(
     facts: dict[str, bool] | None = None,
     hidden_blocks: bool = False,
     interrupted_cleanup: bool = False,
+    ignored_payload_verified: bool = False,
 ) -> str:
     """The removal-relevant state of a worktree path.
+
+    ``ignored_payload_verified`` (2026-11-24, guard 0.113.0 field cases): the
+    plain-removal caller already ran :func:`_merged_tree_sheds` over EVERY
+    ignored entry (each holds no nested repository, full-depth walk) and is
+    asking :func:`finished_foreign_worktree` for the rest of the proof. Then an
+    off-list ignored name (``out/``, ``scripts/_shared-*.mjs``) no longer reads
+    ``dirty`` here; tracked/untracked changes, a lock, a live cwd and a nested
+    repository still do. Only that caller passes it.
 
     ``interrupted_cleanup`` is the stricter payload inventory for an exact
     removal with separate commit-preservation proof. It accepts deletions of
@@ -2276,7 +2537,9 @@ def worktree_state(
     if live is not False:
         return "busy"  # unknown process inventory also fails closed
     if interrupted_cleanup:
-        return "locked" if stale_initializing else _interrupted_cleanup_state(real, facts)
+        if stale_initializing:
+            return "locked"
+        return _interrupted_cleanup_state(real, facts, own_regenerable=own and bool(session_id))
     # ``git worktree remove`` deletes IGNORED content too (review R1-MAJOR-4 /
     # QA Q1: an ignored ``.env`` and an ignored nested repo with the only copy
     # of its history went with it). Only regenerable entries may remain. A
@@ -2311,13 +2574,47 @@ def worktree_state(
             continue
         entry = line[3:].strip().strip('"').rstrip("/")
         name = os.path.basename(entry)
-        if not own and not _regenerable(name) and not _only_regenerable(os.path.join(real, entry)):
+        # 2026-11-24 field case (no ledger row, so ``own`` is False here): an
+        # ignored symlink is unlinked, never followed, so it loses no bytes.
+        # Same path rules as ``_cleanup_status_path``; anything else fails closed.
+        linked = (
+            not os.path.isabs(entry)
+            and ".." not in entry.split("/")
+            and _ignored_symlink(real, entry)
+        )
+        # Same field case, by TYPE and never by name (review R1-MAJOR-1):
+        # a directory called ``next-env.d.ts`` is not Next's stub.
+        next_env = (
+            not os.path.isabs(entry)
+            and ".." not in entry.split("/")
+            and _next_env_types_file(real, entry)
+        )
+        # Same content witness as the cleanup inventories (``_TOOL_CACHE_DIRS``):
+        # a child Git lists under a verified ``.ruff_cache`` is cache too.
+        cached = (
+            not os.path.isabs(entry)
+            and ".." not in entry.split("/")
+            and _verified_cache_dir(real, entry)
+        )
+        if cached:
+            continue
+        if (
+            not own
+            and not linked
+            and not next_env
+            # #4565: the finished-tree caller already walked every ignored
+            # entry with ``_merged_tree_sheds``; the nested-repository check
+            # below still runs for it.
+            and not ignored_payload_verified
+            and not _regenerable(name)
+            and not _only_regenerable(os.path.join(real, entry))
+        ):
             return "dirty"
         # Kept for OWN trees too (security review M2, PR #3800): a nested
         # repository's commits may exist nowhere else. ``owned_record``'s
         # ``_foreign_inside`` also refuses such a tree, but this check must
         # not depend on that caller having run first.
-        if _holds_git(os.path.join(real, entry)):
+        if _ignored_entry_holds_git(os.path.join(real, entry), name):
             return "dirty"
     # A detached HEAD whose commit no ref contains is lost with the tree.
     if _git(["symbolic-ref", "-q", "HEAD"], real) is None:
@@ -2442,6 +2739,350 @@ def _shared_dependencies_link(real: str, entry: str) -> bool:
     return False
 
 
+def _finder_metadata_file(real: str, entry: str) -> bool:
+    """An ignored ``.DS_Store`` that is a plain regular file inside the tree.
+
+    Why (operator request 2026-11-23, guard 0.112.5 field case): removing an
+    agent's own clean, merged worktree was held for "ignored entries the guard
+    cannot prove regenerable" when the only ignored entries were Finder
+    ``.DS_Store`` files. Finder rewrites them whenever a folder is viewed, so
+    that hold can never be satisfied on an indexed tree, and they carry only
+    view state (icon positions, sort order): losing them loses no user data.
+
+    Constraints: exact basename only, and only a regular file by ``lstat`` — a
+    directory, symlink or special file under that name is not Finder's and
+    stays held. This is deliberately NOT the broad regenerable basename set
+    (build/dist/.venv stay held, PR #4399), and AppleDouble ``._*`` files are
+    excluded because they can carry resource-fork data. Fails closed.
+    """
+    if os.path.basename(entry) != ".DS_Store":
+        return False
+    physical = os.path.join(real, entry)
+    try:
+        if not stat.S_ISREG(os.lstat(physical).st_mode):
+            return False
+        # A symlinked parent would put the file outside the tree being removed.
+        parent = os.path.realpath(os.path.dirname(physical))
+    except OSError:
+        return False
+    return parent == real or parent.startswith(real + os.sep)
+
+
+def _os_metadata_file(real: str, entry: str) -> bool:
+    """A regular-file ``.DS_Store``/``Thumbs.db``/``desktop.ini`` inside the tree.
+
+    The :func:`_finder_metadata_file` rules (``lstat`` regular file, parent
+    realpath inside the tree) for every :data:`_OS_METADATA_FILES` name; the
+    OS rewrites these on its own and they carry only folder view state.
+    """
+    name = os.path.basename(entry)
+    if name not in _OS_METADATA_FILES:
+        return False
+    if name == ".DS_Store":
+        return _finder_metadata_file(real, entry)
+    physical = os.path.join(real, entry)
+    try:
+        if not stat.S_ISREG(os.lstat(physical).st_mode):
+            return False
+        parent = os.path.realpath(os.path.dirname(physical))
+    except OSError:
+        return False
+    return parent == real or parent.startswith(real + os.sep)
+
+
+def _ignored_symlink(real: str, entry: str) -> bool:
+    """An ignored entry that is itself a symbolic link (by ``lstat``).
+
+    Why (operator directive 2026-11-24, guard 0.113.0 field case, session
+    045831e8588c): the session's own finished Next.js QA worktree was held for
+    "2 ignored entries the guard cannot prove regenerable"; one was an ignored
+    ``.env.local`` SYMLINK into the primary checkout. The tree had no ledger
+    row, so the own-tree rule never applied. Removing a worktree unlinks a
+    link entry; it never follows it or deletes the target's bytes, so no data
+    can be lost. That is a property of the payload, not of ownership, so this
+    applies to any tree, like the shared ``node_modules`` link.
+
+    Constraints: ``lstat`` only (never follow; a dangling link is still just a
+    link); ``entry`` comes from :func:`_cleanup_status_path` (relative, no
+    ``..``). A symlinked PARENT would put the entry outside the tree, so the
+    parent's realpath must stay inside it. Any OSError holds (fail closed).
+    This changes only which ignored payload plain cleanup may take; it does
+    not touch the critical class, consent, or ``rm -rf`` handling.
+    """
+    physical = os.path.join(real, entry)
+    try:
+        if not stat.S_ISLNK(os.lstat(physical).st_mode):
+            return False
+        parent = os.path.realpath(os.path.dirname(physical))
+    except OSError:
+        return False
+    return parent == real or parent.startswith(real + os.sep)
+
+
+def _next_env_types_file(real: str, entry: str) -> bool:
+    """An ignored ``next-env.d.ts`` that is a plain regular file inside the tree.
+
+    Why (same field case as :func:`_ignored_symlink`): the other held entry
+    was ``next-env.d.ts``, the type-reference stub Next.js regenerates on
+    every ``next build``/``next dev``; losing it costs one rebuild, never user
+    data. Exact basename only (no broad Next.js pattern), and only a regular
+    file by ``lstat``: a directory, symlink-to-elsewhere or special file under
+    that name is not Next's and is judged by the other witnesses or held.
+    Like ``.DS_Store``, it widens neither the critical class nor consent.
+    Fails closed.
+    """
+    if os.path.basename(entry) != "next-env.d.ts":
+        return False
+    physical = os.path.join(real, entry)
+    try:
+        if not stat.S_ISREG(os.lstat(physical).st_mode):
+            return False
+        parent = os.path.realpath(os.path.dirname(physical))
+    except OSError:
+        return False
+    return parent == real or parent.startswith(real + os.sep)
+
+
+#: The cachedir.org signature (https://bford.info/cachedir/): a directory whose
+#: ``CACHEDIR.TAG`` begins with these bytes declares itself disposable cache.
+#: pytest (``.pytest_cache``), cargo, many build tools write it.
+_CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+#: Bound on one ``__pycache__`` listing; a larger one is held (fail closed).
+_PYCACHE_SCAN_LIMIT = 20000
+
+#: Exact basenames of pure tooling caches whose CHILDREN Git may report one by
+#: one. WHY each is safe: the tool recreates it on its next run, so losing it
+#: costs one slower run, never user data — ``__pycache__`` (CPython bytecode),
+#: ``.pytest_cache`` (pytest's last-failed/node-id state), ``.ruff_cache``
+#: (ruff's per-file lint results) and ``.mypy_cache`` (mypy's incremental
+#: type data). The three tagged ones write a cachedir.org ``CACHEDIR.TAG``.
+#: Deliberately NOT here: ``.tox``/``.nox`` (virtualenvs that may carry
+#: hand-installed packages, #4528 R1-M1) and the generic ``.cache`` (any tool,
+#: or a person, writes there).
+#:
+#: Field case (guard 0.113.2, 2026-11-25, ``.worktrees/eval-budget-stop-cause``,
+#: PR #4580 merged, tracked tree clean): plain ``git worktree remove`` was held
+#: for "3 ignored entries the guard cannot prove regenerable". Ruff writes its
+#: own ``.gitignore`` holding ``*`` INSIDE ``.ruff_cache``, so when the repo does
+#: not ignore the directory itself, ``git status --ignored`` lists its children
+#: (``.ruff_cache/.gitignore``, ``.ruff_cache/0.17.6/``, ``.ruff_cache/CACHEDIR.TAG``)
+#: and none of those basenames or contents proves anything alone. The cache
+#: ROOT does, so :func:`_verified_cache_dir` judges the nearest ancestor with
+#: one of these names by the same content rules.
+_TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"})
+
+
+def _verified_cache_dir(real: str, entry: str, *, tool_shaped: bool = False) -> bool:
+    """The ignored ``entry`` is, or lies inside, a content-verified cache.
+
+    Exact basename only: the entry itself (any name, as before) or its
+    nearest in-tree ancestor on :data:`_TOOL_CACHE_DIRS` must pass
+    :func:`_verified_cache_root`. A FILE under a cache name fails there
+    (``lstat`` must be a directory), and the cache root's no-repository walk
+    covers the child. Paths are relative and ``..``-free (``_cleanup_status_path``).
+
+    ``tool_shaped`` (the ``--force`` route, PR #4590 QA Q1): a cachedir.org tag
+    alone trusts a tagged cache's contents wholesale, so a hand-written
+    ``.ruff_cache/notes.md`` passed and ``git worktree remove --force`` deleted
+    it where base held. On that route the cache root must ALSO bear a
+    :data:`_TOOL_CACHE_DIRS` name and hold only what that tool writes
+    (:func:`_tool_shaped_cache`); any other tagged directory stays held there.
+    The plain route keeps its pre-existing tag trust (out of this PR's scope).
+    """
+    if _verified_cache_root(real, entry):
+        if not tool_shaped:
+            return True
+        name = os.path.basename(entry.rstrip("/"))
+        return name in _TOOL_CACHE_DIRS and _tool_shaped_cache(
+            os.path.join(real, entry.rstrip("/")), name
+        )
+    parts = [p for p in entry.rstrip("/").split("/") if p]
+    if ".." in parts or os.path.isabs(entry):
+        return False
+    for depth in range(len(parts) - 1, 0, -1):
+        if parts[depth - 1] in _TOOL_CACHE_DIRS:
+            root = "/".join(parts[:depth])
+            if not _verified_cache_root(real, root):
+                return False
+            if tool_shaped and not _tool_shaped_cache(os.path.join(real, root), parts[depth - 1]):
+                return False
+            # The child must stay inside that root after symlinks resolve.
+            child = os.path.realpath(os.path.join(real, entry.rstrip("/")))
+            base = os.path.realpath(os.path.join(real, root))
+            return child.startswith(base + os.sep)
+    return False
+
+
+def _verified_cache_root(real: str, entry: str) -> bool:
+    """An ignored directory whose CONTENTS prove it is regenerable cache.
+
+    Why (field case 2026-11-24, guard 0.112.7, disk-recovery session): plain
+    ``git worktree remove`` of another session's merged, clean worktree was
+    held for "77 ignored entries the guard cannot prove regenerable", all of
+    them ``__pycache__/`` and ``.pytest_cache/``. While the disk fills, those
+    holds stop every cleanup of a finished tree. #4240's point stands: a NAME
+    is no witness for someone else's bytes. Contents are, so this applies to
+    any tree, whoever made it:
+
+    - ``__pycache__`` holding only regular ``*.pyc`` files (no subdirectory,
+      symlink or other name): bytecode the interpreter regenerates.
+    - a directory with a regular ``CACHEDIR.TAG`` starting with the cachedir.org
+      signature (pytest's ``.pytest_cache``), holding no nested repository.
+
+    Constraints: the entry itself must be a real directory (``lstat``) whose
+    realpath stays inside the tree; everything else (``.env``, ``build/``,
+    a ``.venv``) stays held. Unreadable or oversized fails closed.
+    """
+    physical = os.path.join(real, entry.rstrip("/"))
+    try:
+        if not stat.S_ISDIR(os.lstat(physical).st_mode):
+            return False
+        resolved = os.path.realpath(physical)
+        if not resolved.startswith(real + os.sep):
+            return False
+        if os.path.basename(physical) == "__pycache__":
+            with os.scandir(physical) as it:
+                for count, child in enumerate(it):
+                    if count >= _PYCACHE_SCAN_LIMIT:
+                        return False
+                    if not (child.name.endswith(".pyc") and child.is_file(follow_symlinks=False)):
+                        return False
+            return True
+        tag = os.path.join(physical, "CACHEDIR.TAG")
+        if not stat.S_ISREG(os.lstat(tag).st_mode):
+            return False
+        # Non-blocking open plus fstat: a tag swapped for a FIFO after the
+        # lstat must not hang the guard (#4528 R1-m1).
+        fd = os.open(tag, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            if os.read(fd, len(_CACHEDIR_TAG_SIGNATURE)) != _CACHEDIR_TAG_SIGNATURE:
+                return False
+        finally:
+            os.close(fd)
+        # uv tags every virtualenv it creates with CACHEDIR.TAG, but a venv
+        # can hold hand-installed packages: it stays held (#4528 R1-M1).
+        if os.path.lexists(os.path.join(physical, "pyvenv.cfg")):
+            return False
+        return _tagged_cache_has_no_repository(physical)
+    except OSError:
+        return False
+
+
+#: The version directories ruff (``0.17.6``) and mypy (``3.12``) key their
+#: caches by, and ruff's per-package result files (a decimal u64 hash).
+_CACHE_VERSION_DIR = re.compile(r"\d+\.\d+(\.\d+)?")
+_RUFF_RESULT_FILE = re.compile(r"\d+")
+#: First line of the README pytest writes into ``.pytest_cache``.
+_PYTEST_README_HEAD = b"# pytest cache directory #"
+
+
+def _self_ignore_file(path: str) -> bool:
+    """The ``.gitignore`` ruff, mypy and pytest write: comments plus ``*``."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode) or os.path.getsize(path) > 4096:
+            return False
+        with open(path, "rb") as fh:
+            lines = [ln.strip() for ln in fh.read().splitlines()]
+    except OSError:
+        return False
+    rules = [ln for ln in lines if ln and not ln.startswith(b"#")]
+    return rules == [b"*"]
+
+
+def _tool_shaped_cache(physical: str, name: str) -> bool:
+    """Does this tagged cache root hold ONLY the shapes its tool writes?
+
+    Why (PR #4590 QA Q1, reproduced with real ``git worktree remove --force``):
+    the ``--force`` route has no merged-tree name rule behind it, so the
+    content witness is the last line between a person's file and deletion.
+    The tag says "this directory is cache"; it does not say a person never
+    dropped ``notes.md`` into it. Measured layouts (2026-11-25, this machine's
+    real caches): ruff ``.gitignore``, ``CACHEDIR.TAG``, ``<x.y.z>/<u64>``;
+    pytest ``.gitignore``, ``CACHEDIR.TAG``, ``README.md``, ``v/…`` (plus the
+    ``d/`` its ``cache.mkdir`` API makes); mypy ``.gitignore``,
+    ``CACHEDIR.TAG``, ``<x.y>/…`` (``missing_stubs`` at the root).
+
+    Constraints: every entry by ``lstat`` (a symlink anywhere holds), no
+    ``pyvenv.cfg`` or ``.git`` at any depth (#4590 R1-m1), bounded by
+    :data:`_PYCACHE_SCAN_LIMIT`; any other name, type or read error holds.
+    """
+    if name == "__pycache__":
+        return True  # _verified_cache_root already proved ``*.pyc``-only
+    seen = 0
+
+    def _subtree(top: str, files_ok: Callable[[str], bool]) -> bool:
+        nonlocal seen
+        try:
+            with os.scandir(top) as it:
+                children = list(it)
+        except OSError:
+            return False
+        for child in children:
+            seen += 1
+            if seen > _PYCACHE_SCAN_LIMIT or child.name in (".git", "pyvenv.cfg"):
+                return False
+            if child.is_dir(follow_symlinks=False):
+                if name == ".ruff_cache" or not _subtree(child.path, files_ok):
+                    return False  # ruff's version dirs hold files only
+            elif not (child.is_file(follow_symlinks=False) and files_ok(child.name)):
+                return False
+        return True
+
+    try:
+        with os.scandir(physical) as it:
+            top = list(it)
+    except OSError:
+        return False
+    for child in top:
+        seen += 1
+        if seen > _PYCACHE_SCAN_LIMIT:
+            return False
+        is_dir = child.is_dir(follow_symlinks=False)
+        is_file = child.is_file(follow_symlinks=False)
+        if child.name == "CACHEDIR.TAG" and is_file:
+            continue  # signature already read by _verified_cache_root
+        if child.name == ".gitignore" and _self_ignore_file(child.path):
+            continue
+        if name == ".ruff_cache" and is_dir and _CACHE_VERSION_DIR.fullmatch(child.name):
+            if _subtree(child.path, lambda n: _RUFF_RESULT_FILE.fullmatch(n) is not None):
+                continue
+        elif name == ".mypy_cache" and is_dir and _CACHE_VERSION_DIR.fullmatch(child.name):
+            if _subtree(child.path, lambda _n: True):
+                continue
+        elif name == ".mypy_cache" and is_file and child.name == "missing_stubs":
+            continue
+        elif name == ".pytest_cache" and is_dir and child.name in ("v", "d"):
+            if _subtree(child.path, lambda _n: True):
+                continue
+        elif name == ".pytest_cache" and is_file and child.name == "README.md":
+            try:
+                with open(child.path, "rb") as fh:
+                    if fh.read(len(_PYTEST_README_HEAD)) == _PYTEST_README_HEAD:
+                        continue
+            except OSError:
+                return False
+        return False
+    return True
+
+
+def _tagged_cache_has_no_repository(physical: str) -> bool:
+    """Walk a tagged cache; ``False`` on any ``.git``, unreadable directory or
+    overflow. :func:`_holds_git` skips unlistable directories, which would let
+    a repository hidden behind ``chmod 0`` pass as cache (#4528 R1-B1)."""
+    seen = 0
+
+    def _fail(err: OSError) -> None:
+        raise err
+
+    for _root, dirs, files in os.walk(physical, onerror=_fail):
+        seen += len(dirs) + len(files)
+        if seen > _PYCACHE_SCAN_LIMIT or ".git" in dirs or ".git" in files:
+            return False
+    return True
+
+
 def _strict_cleanup_status(real: str) -> str | None:
     return _git_quiet(
         [
@@ -2481,15 +3122,44 @@ class IgnoredInventory:
     the verdict already needed — no extra filesystem walk, no file names.
     """
 
-    #: Ignored entries Git would delete that are not the one supported
-    #: regenerable witness (the shared ``node_modules`` link).
+    #: Ignored entries Git would delete that are not a supported witness (the
+    #: shared ``node_modules`` link or a regular-file Finder ``.DS_Store``).
     unverified_ignored: int
     #: Tracked or untracked status rows (the work plain Git itself refuses).
     changes: int
 
 
-def plain_cleanup_ignored_inventory(real: str) -> IgnoredInventory | None:
-    """Count unverified ignored entries and other changes; ``None`` = unreadable."""
+def plain_cleanup_ignored_inventory(
+    real: str,
+    *,
+    own_regenerable: bool = False,
+    merged_regenerable: bool = False,
+    tool_shaped: bool = False,
+) -> IgnoredInventory | None:
+    """Count unverified ignored entries and other changes; ``None`` = unreadable.
+
+    ``own_regenerable`` (PR #4493): the caller proved, through the creation
+    ledger, that the removing session or its family (descendants, or an ancestor
+    that delegated the cleanup; never a sibling) made
+    this tree. Then an ignored entry whose basename is on :data:`_REGENERABLE`
+    (``.venv``, ``__pycache__``, ``.pytest_cache``, ``node_modules`` …) and that
+    holds no nested repository is build output the creator produced, and Git
+    may take it. WHY: the operator's escalation of 2026-11-11 (finished own
+    trees refused for ignored ``.expo``/``.pnpm-store``) was settled by the
+    "OWN FIRST" rule in ``classify``; this inventory, added in #4240, then
+    held every ignored entry "regardless of creator" and silently reversed
+    it (disk-reclamation field reports 2026-11-23: three owners refused on
+    their own merged trees holding only ``.venv``/``__pycache__``). A name is
+    NOT a witness for anyone else's tree (#4240's point stands there), and
+    any ignored entry off the list (``.env``, ``.terraform``) stays held even
+    in an own tree: it may be the only copy of hand-made local data.
+
+    ``tool_shaped`` (PR #4590 QA Q1): set by the ``--force`` finished-tree
+    caller (``classify._merged_force_payload``). Tool-cache entries must then
+    hold only what their tool writes (:func:`_tool_shaped_cache`) rather than
+    pass on a ``CACHEDIR.TAG`` or #4565's blanket finished-tree allowance;
+    every other entry keeps #4565's rule (anything but a nested repository).
+    """
     status = _strict_cleanup_status(real)
     if status is None:
         return None
@@ -2504,8 +3174,26 @@ def plain_cleanup_ignored_inventory(real: str) -> IgnoredInventory | None:
         entry = _cleanup_status_path(row)
         if entry is None:
             return None
-        if not _shared_dependencies_link(real, entry):
-            unverified += 1
+        # Any tree (#4503): the shared ``node_modules`` link and a regular-file
+        # Finder ``.DS_Store`` are verified witnesses for plain removal, and so
+        # is a content-verified cache directory (``_verified_cache_dir``).
+        # Also any tree (2026-11-24 field case): an ignored symlink (unlinking
+        # removes no bytes) and a regular-file ``next-env.d.ts``.
+        if (
+            _shared_dependencies_link(real, entry)
+            or _finder_metadata_file(real, entry)
+            or _verified_cache_dir(real, entry, tool_shaped=tool_shaped)
+            or _ignored_symlink(real, entry)
+            or _next_env_types_file(real, entry)
+        ):
+            continue
+        if own_regenerable and _own_tree_sheds(os.path.join(real, entry)):
+            continue
+        # ``merged_regenerable``: the caller ALSO holds a finished-tree proof
+        # (``classify``; see :func:`_merged_tree_sheds`).
+        if merged_regenerable and _merged_tree_sheds(real, entry, tool_shaped=tool_shaped):
+            continue
+        unverified += 1
     return IgnoredInventory(unverified, changes)
 
 
@@ -2517,7 +3205,20 @@ def plain_cleanup_ignored_preserved(real: str) -> bool | None:
     return inventory.unverified_ignored == 0
 
 
-def _interrupted_cleanup_state(real: str, facts: dict[str, bool] | None) -> str:
+def _interrupted_cleanup_state(
+    real: str, facts: dict[str, bool] | None, *, own_regenerable: bool = False
+) -> str:
+    """The payload state for the exact-removal (``--force``) route.
+
+    ``own_regenerable`` (PR #4493, QA Q-R4-1): the caller proved through the
+    creation ledger that this session or its delegating family made the tree
+    (``classify`` drops kin/sibling attribution before calling). Then an
+    ignored symlink (Git removes the link, never its target) or an ignored
+    entry on :data:`_REGENERABLE` with no nested repository is shed here
+    exactly as in :func:`plain_cleanup_ignored_inventory`; without that the
+    ``--force`` spelling held an own tree whose only ignored file was
+    ``.DS_Store`` while plain ``git worktree remove`` allowed it. Any other
+    ignored entry (``.env``) still makes it dirty."""
     # An index entry marked assume-unchanged or skip-worktree can conceal a
     # modified file from status. Gitlinks can conceal an independent repo.
     index = _git_quiet(["ls-files", "-v", "--stage", "-z"], real)
@@ -2552,8 +3253,24 @@ def _interrupted_cleanup_state(real: str, facts: dict[str, bool] | None) -> str:
         # A name or package manifest cannot account for the bytes under an
         # ignored directory. The only supported witness is a shared dependency
         # link: Git removes the reproducible link entry, not its referent.
-        if not _shared_dependencies_link(real, entry):
-            return "dirty"
+        # For a tree this session did not make, Finder ``.DS_Store`` is NOT a
+        # witness on this ``--force`` route (#4503 R1/Q1 kept ``--force`` as on
+        # base for foreign trees). A ledger-proven OWN tree sheds the same
+        # regenerable names and links as plain removal (#4493 QA Q-R4-1).
+        if _shared_dependencies_link(real, entry):
+            continue
+        # Leave foreign cache and metadata witnesses to the finished-force
+        # proof (#4565). Accepting them here routes finished trees through
+        # strict creator attribution, which Linux root ctime drift can break.
+        # 2026-11-24 field case: the ignored-symlink and ``next-env.d.ts``
+        # witnesses are deliberately NOT added here for foreign trees, as with
+        # ``.DS_Store`` (#4503 R1/Q1): ``--force`` stays as on base. An own tree
+        # already sheds both through ``_own_tree_sheds`` (a link, or a file
+        # holding no repository), so the two routes agree where ``--force`` is
+        # the owner's supported spelling.
+        if own_regenerable and _own_tree_sheds(physical):
+            continue
+        return "dirty"
     if _nested_repository(real, worktrees=True, linked_root=True) is not None:
         return "dirty"
     return "deletions-only" if deleted else "clean"
@@ -3447,6 +4164,14 @@ def _glab_mrs(repo: str, branch: str) -> list[ForgeChange] | None:
         return None
 
 
+class UnattributedWorktree(OSError):
+    """No current-generation ``git worktree add`` row for this path: the
+    ledger was read and holds none, or no ledger file exists yet (nothing was
+    ever recorded). Either way nobody is on record as its owner. Distinct
+    from an unreadable ledger (plain ``OSError``/``sqlite3.Error``), which
+    says nothing (QA Q-R2-1, PR #4493)."""
+
+
 def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
     """Current generation attribution for strict cleanup (missing is unknown)."""
     creators: set[str] = set()
@@ -3472,11 +4197,13 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
         logger.debug("guardrail ledger unreadable", exc_info=True)
     # No attributed creator is unknown ownership, not proof of an idle tree.
     if strict and not creators:
-        raise OSError("worktree owner attribution unavailable")
+        raise UnattributedWorktree("worktree owner attribution unavailable")
     return frozenset(creators)
 
 
-def _running_owners(real: str, session_id: str, *, strict: bool = False) -> tuple[str, ...]:
+def _running_owners(
+    real: str, session_id: str, *, strict: bool = False, allow_unattributed: bool = False
+) -> tuple[str, ...]:
     """Running sessions (not the caller) that own the worktree at ``real``.
 
     Owner = the session the creation ledger attributes the ``git worktree
@@ -3486,8 +4213,20 @@ def _running_owners(real: str, session_id: str, *, strict: bool = False) -> tupl
     Read fresh on every call (no cache). Default: unreadable sources name no
     owner. ``strict`` requires current-generation attribution and a complete
     registry, raising on missing/unreadable facts rather than claiming idle.
+
+    ``allow_unattributed`` (strict only; the operator's exact-path approval
+    waiver, PR #4493 Q-R2-1): a tree made in a terminal, before the ledger,
+    or whose Linux ctime stamp drifted has NO recorded creator, so the only
+    owner left to find is a live session whose cwd is inside it, and the
+    strict registry scan below still finds that (and still raises when the
+    registry is incomplete). An unreadable ledger still raises.
     """
-    creators = worktree_creators(real, strict=strict)
+    try:
+        creators = worktree_creators(real, strict=strict)
+    except UnattributedWorktree:
+        if not (strict and allow_unattributed):
+            raise
+        creators = frozenset()
     # A RUNNING ANCESTOR that created the tree is the delegator, not a
     # conflicting owner (field case 2026-11-14): a parent is live for as long
     # as its cleanup subagent runs, so counting it as "owning session
@@ -3652,6 +4391,7 @@ def finished_foreign_worktree(
     activity: WorktreeActivity | None = None,
     interrupted_cleanup: bool = False,
     identity: CleanupIdentity | None = None,
+    ignored_verified: bool = False,
 ) -> FinishedForeign:
     """Prove a worktree another (finished) session made is safe to remove, or say why not.
 
@@ -3700,14 +4440,23 @@ def finished_foreign_worktree(
     # ranks ``--force`` and ``rm -rf`` LOW, and neither refuses untracked
     # content the way a plain ``git worktree remove`` does.
     states = ("clean", "deletions-only") if interrupted_cleanup else ("clean",)
+    # Keyword only when set, so existing callers' test doubles keep the call.
+    # ``dict[str, Any]``: a ``dict[str, bool]`` splat reads to pyright as a
+    # bool for every keyword (``session_id`` included).
+    payload: dict[str, Any] = (
+        {"ignored_payload_verified": True} if ignored_verified and not interrupted_cleanup else {}
+    )
     state = worktree_state(
-        real, facts=facts, hidden_blocks=True, interrupted_cleanup=interrupted_cleanup
+        real, facts=facts, hidden_blocks=True, interrupted_cleanup=interrupted_cleanup, **payload
     )
     if state in ("not-linked", "dirty", "locked", "stale-initializing", "busy"):
         return no(f"state-{state}", state)
     if state not in states:
         return unknown("state-unknown", state)
-    if not interrupted_cleanup and facts.get("ignored", True):
+    # ``ignored_verified`` (2026-11-24): the plain-removal caller already showed
+    # every ignored entry is regenerable build output (``_merged_tree_sheds``);
+    # the remaining facts below must still all hold.
+    if not interrupted_cleanup and not ignored_verified and facts.get("ignored", True):
         return no("ignored-content", state)
     ref = (_git(["symbolic-ref", "--quiet", "HEAD"], real) or "").strip()
     if not ref.startswith("refs/heads/"):
@@ -3726,7 +4475,18 @@ def finished_foreign_worktree(
     ):
         return unknown("registration-or-ref-moved", state)
     try:
-        owners = _running_owners(real, session_id, strict=True)
+        # ``ignored_verified`` (plain removal of a merged tree that holds only
+        # regenerable-named build output) takes the Q-R2-1 waiver: a tree
+        # whose ctime stamp drifted after ``npm install``/``.DS_Store`` writes
+        # has no current-generation creator row (the 2026-11-24 census: 20 of
+        # 22 such trees), so the owner left to find is a live session whose cwd
+        # is inside it, which the strict registry scan still finds. Plain
+        # removal keeps the branch; the most an absent creator loses is a
+        # rebuild. An unreadable ledger or registry still fails.
+        # Keyword only on this route, so existing callers (and their test
+        # doubles) keep the exact strict call.
+        waiver = {"allow_unattributed": True} if ignored_verified else {}
+        owners = _running_owners(real, session_id, strict=True, **waiver)
     except Exception:  # noqa: BLE001 — incomplete owner facts are unknown, not idle
         return unknown("owner-unknown", state)
     if owners:
@@ -3822,9 +4582,17 @@ def finished_foreign_worktree(
     global _cwd_inventory_cache
     _cwd_inventory_cache = None
     again: dict[str, bool] = {}
+    # Same payload allowance as the first read, or the re-check would call
+    # the very ignored entries the caller verified "dirty".
     if worktree_state(
-        real, facts=again, hidden_blocks=True, interrupted_cleanup=interrupted_cleanup
-    ) not in states or (not interrupted_cleanup and again.get("ignored", True)):
+        real, facts=again, hidden_blocks=True, interrupted_cleanup=interrupted_cleanup, **payload
+    ) not in states or (
+        not interrupted_cleanup
+        and again.get("ignored", True)
+        and not (ignored_verified and again == facts)
+    ):
+        # ``ignored_verified``: ignored entries were present and caller-checked
+        # at the start; the payload facts must simply not have changed since.
         return unknown("state-moved", state)
     if (_git(["rev-parse", "--verify", "HEAD"], real) or "").strip() != head:
         return unknown("head-moved", state)
@@ -5179,6 +5947,14 @@ class UnansweredAsk:
     #: Answered, non-declining, but on an untrusted surface (``remote``,
     #: ``chat``, ``unverified``): not consent, not a refusal (:func:`_untrusted_yes`).
     untrusted_yes: bool = False
+    #: Effective answer time is the revision time, not the first answer time.
+    answered_at: int = 0
+    #: Negative decisions have no OperatorWords. Retain the same local-surface
+    #: and non-bridge requirements for ordering them against approvals.
+    trusted_answer: bool = False
+    #: An expired folded record can still contain a late answer or a decline.
+    has_answer: bool = False
+    expires_at: int = 0
 
 
 #: Statuses that mean "the operator never answered".
@@ -5215,10 +5991,13 @@ def unanswered_label(status: str) -> str:
 #: generic label made the agent tell the operator he had "no answer approving
 #: it" after he had answered. The fail-closed itself is deliberate and stays:
 #: the model's own ``bash`` can dial the socket with the 0600 control key and
-#: is indistinguishable from a proof-less window, and an unforgeable desktop
-#: credential (Electron fuse hardening + code-signature check) is an operator
-#: decision not yet taken. :func:`lapsed_refusal_reason` keys its recovery
-#: text on this exact string.
+#: is indistinguishable from a proof-less window. The unforgeable desktop
+#: credential (Electron fuse hardening + code-signature check) has since
+#: shipped as ``asks/app_attest.py`` (F2, 2026-11-16): the desktop app's main
+#: process attests an answer the operator confirms on its native sheet, and
+#: an attested answer is stamped ``desktop``, so this label now marks only
+#: answers no attestation or capability vouched for. :func:`lapsed_refusal_reason` keys
+#: its recovery text on this exact string.
 UNPROVEN_SURFACE_LABEL = (
     "answered from a surface that could not prove it is the operator's "
     "(it did not start this session's runtime)"
@@ -5326,6 +6105,14 @@ def unanswered_asks(
                     created_at=int(record.get("created_at") or 0),
                     never_answered=status in _UNANSWERED_LABEL,
                     untrusted_yes=words is None and _untrusted_yes(record, status, questions),
+                    answered_at=int(record.get("revised_at") or record.get("answered_at") or 0),
+                    trusted_answer=(
+                        str((record.get("answered_by") or {}).get("surface") or "")
+                        in TRUSTED_ASK_SURFACES
+                        and not any(q.get("question_id") for q in questions)
+                    ),
+                    has_answer=bool(record.get("answered_at") or record.get("answers")),
+                    expires_at=int(record.get("expires_at") or 0),
                 )
             )
     return out

@@ -205,6 +205,17 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "ask_dismiss closed-set operator token (cold + dial arms), never rendered",
     ),
+    # The Guard relay twin's consent card (L2d, ``mobile/guard_relay.consent_card``): the
+    # ``str()`` normalises the queued prompt's reason TOKEN (``new_org`` | ``widened`` | ...,
+    # the closed set ``guard.consent`` writes on THIS device) into the ``GuardConsentCard``
+    # wire field. It is NOT a mesh peer's relay reason, so ``peer_reason_words`` would be the
+    # wrong vocabulary and would corrupt the very token the phone keys its copy on ("widened"
+    # picks the "Keep current" / "Share the new items" buttons). The phone says it in words
+    # (as the desktop's ``guard_view._REASON`` does); the host sends only the token.
+    ("local_operator/mobile/guard_relay.py", "consent_card", "reason"): (
+        1,
+        "the local guard prompt's closed reason token on the card's wire field, never rendered raw",
+    ),
     ("local_operator/session/runtime/server.py", "RuntimeServer._dispatch", "reason"): (
         1,
         "ask_dismiss closed-set operator token forwarded to the session, never rendered",
@@ -323,6 +334,13 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/update.py", "_rolling_receipt", "reason"): (
         1,
         "a local DaemonStatus.reason, quoted in central_services_incomplete_reason",
+    ),
+    #   * ``_broker_roll_refresh`` — this device's own secret-broker roll outcome
+    #     (``secrets.roll.RollResult.reason``, a sentence authored for the reader,
+    #     never a peer token), folded into the failed step's detail.
+    ("local_operator/update.py", "_broker_roll_refresh", "reason"): (
+        1,
+        "this device's own broker-roll sentence (secrets.roll), never a mesh token",
     ),
     # Assigned to the payload's ``code`` key, not to a line: the human half of that
     # refusal is ``message``.
@@ -597,12 +615,6 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "an older node's custom-instructions conflict sentence, quoted when it sent no code",
     ),
-    # The move notice quotes the instructions report's own sentence (a withheld or
-    # refused revision) when only the instructions failed to refresh (R1-4).
-    ("local_operator/network/mobility.py", "_push_move_definitions", "reason"): (
-        1,
-        "the push report's custom-instructions sentence, relayed onto the move receipt",
-    ),
     # The mobility slice's wire transport reads the ACK'S ``detail`` key - the
     # envelope field itself, never rendered to anyone: what a surface renders is the
     # ``message`` INSIDE it, and the codes beside it are what a front end branches on.
@@ -668,9 +680,27 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the relay's own sentence for the engage, rendered verbatim as the receipt",
     ),
-    ("local_operator/tools/builtin.py", "_sessions_stop_mesh", "detail"): (
+    # The idle-only remote stop: ``detail`` is the OWNER's ``StopOutcome.line``,
+    # the English fallback ``_sessions_receipt`` uses only when no keyed receipt
+    # matches the owner's ``method``/``reason``; ``reason`` is the owner's closed
+    # token (busy/wake/old_owner/unanswered) that picks that keyed receipt. The
+    # CLI's ``--stop-if-idle`` human line picks the same keyed sentence from
+    # ``reason`` (UX round 1 U5) and prints the owner's sentence otherwise.
+    ("local_operator/tools/builtin.py", "_sessions_stop_peer_idle", "detail"): (
         1,
-        "the stop ladder's own outcome sentence, rendered verbatim as the receipt",
+        "the owner's own idle-only stop sentence, the fallback when no keyed receipt matches",
+    ),
+    ("local_operator/tools/builtin.py", "_sessions_stop_peer_idle", "reason"): (
+        1,
+        "the owner's closed refusal token, which only selects a keyed wire.sessions receipt",
+    ),
+    ("local_operator/network/cli.py", "_stop_if_idle_line", "detail"): (
+        1,
+        "the owner's own idle-only stop sentence, the fallback when no keyed receipt matches",
+    ),
+    ("local_operator/network/cli.py", "_stop_if_idle_line", "reason"): (
+        1,
+        "the owner's closed refusal token, which only selects a keyed wire.sessions receipt",
     ),
     # The readiness report's own sentences. Capability rows are COMPOSED as prose in
     # ``readiness.py`` (the machine token rides ``code``, which no surface here
@@ -893,9 +923,32 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # prefixed ``refused:`` into the ``why`` of a COMPACTION_IDLE_DECLINED_TYPE
     # transcript record. That record is anti-thrash bookkeeping no surface reads
     # back or renders, and the token never came from a peer.
+    # Lost-owner recovery's "was this a build refresh?" test: ``record.reason`` is
+    # this device's OWN ``runtime-exit.json`` reason (``journal.write_exit_record``,
+    # written by the refresh exits in ``process.py``), read only for local
+    # placements. The ``str()`` coercion feeds ``.startswith("retiring")`` and the
+    # function returns a bool; the raw value never reaches text or a peer.
+    (
+        "local_operator/session/attached.py",
+        "AttachedSession._lost_owner_retired_for_refresh",
+        "reason",
+    ): (
+        1,
+        "the local exit record's own reason, prefix-tested into a bool, never rendered",
+    ),
     ("local_operator/session/session.py", "Session._run_idle_compaction", "reason"): (
         1,
         "the session's own compaction refusal token, journalled as bookkeeping, never rendered",
+    ),
+    # Economic compaction's two decline paths mirror the idle journal above:
+    # the planner's refusal and the economic gate's recheck verdict are LOCAL
+    # machine tokens, prefixed into ``why`` by _journal_economic_decline. It
+    # appends COMPACTION_ECONOMIC_DECLINED_TYPE as a custom bookkeeping record,
+    # not a message; _economic_declined_at reads only marker_id/context_tokens
+    # for growth gating. Neither token is rendered as a human explanation.
+    ("local_operator/session/session.py", "Session._maybe_economic_compact", "reason"): (
+        2,
+        "local planner/gate refusal tokens journalled for economic growth gating, never rendered",
     ),
     # A node site card's signed decision the browser bridge refused: ``reason`` is
     # the bridge's machine refusal code (``unsigned_decision``/``no_approver``/
