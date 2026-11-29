@@ -560,6 +560,7 @@ def test_3_merged_plain_cleanup_sheds_build_output(
         "remote",
         "pending",
         "pending-with-vanished-operand",
+        "pending-with-selected-case-vanished-operand",
         "dirty",
         "busy",
         "compound",
@@ -790,7 +791,11 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
             {"label": "Delete after it is safe" if mode == "label-condition" else "Delete"},
             {"label": "Keep"},
         ]
-    if mode not in ("pending", "pending-with-vanished-operand"):
+    if mode not in (
+        "pending",
+        "pending-with-vanished-operand",
+        "pending-with-selected-case-vanished-operand",
+    ):
         picked = (
             "Yes"
             if mode in ("keep", "backup", "conditional", "typed")
@@ -876,6 +881,13 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     if mode == "pending-with-vanished-operand":
         # Both checks refuse outright, but the concrete worktree hold must win.
         command = f"rm -rf $DELETE_PATH; {command}"
+    elif mode == "pending-with-selected-case-vanished-operand":
+        command = f"case cleanup in cleanup) rm -rf $DELETE_PATH;; esac; {command}"
+    if mode.endswith("-vanished-operand"):
+        verdict = classify_bash(
+            command, cwd=str(home), env=_env(home), scratchpad=None, session_id=S
+        )
+        assert verdict.vanished_delete_operands
     if mode.startswith("compound") or mode in ("field-brace", "mixed-question"):
         command += f" && git -C {repo} worktree remove -- {wt.parent / 'other'}"
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S)
@@ -971,7 +983,7 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     elif mode.startswith("late-"):
         assert preview.builtin_effect == "judge", preview.render()
         assert result is not None and result.blocked and calls
-    elif mode == "pending-with-vanished-operand":
+    elif mode.endswith("-vanished-operand"):
         assert preview.builtin_effect == "hold-cleanup", preview.render()
         assert result is not None and result.blocked and not calls
         assert "expanded away" not in result.text

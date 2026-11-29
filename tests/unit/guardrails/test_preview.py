@@ -261,6 +261,187 @@ async def test_delete_operand_fact_follows_invocation_not_rank_fallbacks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "outer_pinned", "effect"),
+    [
+        pytest.param(
+            "case selected in selected) :;; other) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="unmatched-empty-assignment",
+        ),
+        pytest.param(
+            "case selected in selected) DELETE_PATH=;; "
+            "other) DELETE_PATH=$PINNED;; esac; rm -rf $DELETE_PATH",
+            False,
+            "refuse-vanished-delete-operands",
+            id="unmatched-pinned-assignment",
+        ),
+        pytest.param(
+            "case selected in selected) DELETE_PATH=$PINNED;; "
+            "other) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            False,
+            "pass",
+            id="selected-pinned-assignment",
+        ),
+        pytest.param(
+            "case selected in selected) :;; other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="unreachable-delete",
+        ),
+        pytest.param(
+            "case outer in outer) case inner in\n"
+            "other) :\n;;\n('inner') rm -rf $DELETE_PATH; esac;; esac",
+            False,
+            "refuse-vanished-delete-operands",
+            id="nested-first-match-with-standalone-terminator",
+        ),
+        pytest.param(
+            "case selected in *) :;; selected) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="wildcard-first-match",
+        ),
+        pytest.param(
+            "case selected in selected) :;; *) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="wildcard-not-reached",
+        ),
+        pytest.param(
+            "case selected in other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="no-match",
+        ),
+        pytest.param(
+            'case "$SELECTOR" in x) rm -rf $DELETE_PATH;; esac',
+            False,
+            "pass",
+            id="dynamic-subject-not-proven",
+        ),
+        pytest.param(
+            "case selected in s*) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="glob-pattern-not-proven",
+        ),
+        pytest.param(
+            'rm -rf $DELETE_PATH; case "$SELECTOR" in x) :;; esac',
+            False,
+            "refuse-vanished-delete-operands",
+            id="unsupported-case-does-not-erase-independent-prior-proof",
+        ),
+        pytest.param(
+            'eval \'case "$SELECTOR" in x) DELETE_PATH=$PINNED;; esac\'; rm -rf $DELETE_PATH',
+            False,
+            "pass",
+            id="unsupported-same-shell-case-does-not-use-stale-binding",
+        ),
+        pytest.param(
+            'case selected in selected) set -- "$PINNED"; DELETE_PATH=$1;; esac; '
+            "rm -rf $DELETE_PATH",
+            False,
+            "judge",
+            id="positional-binding-keeps-opaque-review",
+        ),
+        pytest.param(
+            "f() { case selected in selected) 'return'; DELETE_PATH=;; esac; }; "
+            "f; rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="quoted-function-return-is-not-straight-line-flow",
+        ),
+        pytest.param(
+            "case selected in selected) :;& other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="fallthrough-not-proven",
+        ),
+        pytest.param(
+            "case selected in selected) :;;& other) rm -rf $DELETE_PATH;; esac",
+            False,
+            "pass",
+            id="rematch-not-proven",
+        ),
+        pytest.param(
+            'case "$SELECTOR" in x) :;; y) rm -rf "$STATE_SENTINEL";; esac',
+            False,
+            "refuse-critical",
+            id="dynamic-fallback-retains-ranked-target",
+        ),
+        pytest.param(
+            'case selected in selected) rm -rf $DELETE_PATH;; '
+            'other) rm -rf "$STATE_SENTINEL";; esac',
+            False,
+            "refuse-critical",
+            id="unselected-critical-target-still-ranks",
+        ),
+        pytest.param(
+            "case selected in selected) DELETE_PATH=$STATE_SENTINEL;; "
+            "other) DELETE_PATH=;; esac; rm -rf $DELETE_PATH",
+            False,
+            "refuse-critical",
+            id="selected-concrete-target-contributes-rank",
+        ),
+        pytest.param(
+            "f() { case selected in selected) DELETE_PATH=$STATE_SENTINEL;; "
+            "other) DELETE_PATH=;; esac; }; f; rm -rf $DELETE_PATH",
+            False,
+            "refuse-critical",
+            id="selected-case-binding-survives-called-function",
+        ),
+        pytest.param(
+            "(case selected in selected) DELETE_PATH=;; esac); rm -rf $DELETE_PATH",
+            True,
+            "pass",
+            id="selected-subshell-binding-does-not-leak",
+        ),
+    ],
+)
+async def test_case_operand_fact_uses_only_the_selected_arm(
+    tmp_path: Path, guarded_home: Path, command: str, outer_pinned: bool, effect: str
+) -> None:
+    ctx = _context(tmp_path, home=guarded_home, state=guarded_home / ".local-operator")
+    assert ctx.scratchpad is not None
+    pinned = Path(ctx.scratchpad) / "owned-output"
+    pinned.mkdir()
+    env = {
+        **ctx.env,
+        "PINNED": str(pinned),
+        "STATE_SENTINEL": str(guarded_home / ".local-operator"),
+    }
+    if outer_pinned:
+        env["DELETE_PATH"] = str(pinned)
+    ctx = replace(ctx, env=env)
+    args = {"command": command}
+    settings = GuardSettings()
+
+    judges: list[str] = []
+
+    async def judge(system: str, prompt: str) -> str:
+        judges.append(prompt)
+        return "BLOCK: synthetic opaque target"
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call(
+        "bash", args, ctx, judge=judge, forked_judge=judge, settings=settings
+    )
+    assert report.builtin_effect == effect
+    assert len(judges) == (1 if effect == "judge" else 0)
+    if effect == "judge":
+        assert report.builtin_risk == "HIGH" and outcome is not None and outcome.blocked
+    elif effect == "pass":
+        assert (report.action, report.builtin_risk) == ("allow", "LOW")
+        assert outcome is None or not outcome.blocked
+    else:
+        risk = "CRITICAL" if effect == "refuse-critical" else "HIGH"
+        assert (report.action, report.builtin_risk) == ("refuse", risk)
+        assert outcome is not None and outcome.blocked and report.builtin_text == outcome.text
+
+
+@pytest.mark.asyncio
 async def test_preview_block_reports_the_rule_and_the_exact_text(
     rules_dir: Path, tmp_path: Path
 ) -> None:
