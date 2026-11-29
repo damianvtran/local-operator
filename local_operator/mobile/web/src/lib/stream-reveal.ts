@@ -33,12 +33,50 @@ const TEXT_FADE = { from: 0.2, duration: 170 } as const;
 const STAGGER_STEP_MS = 12;
 const STAGGER_MAX_MS = 60;
 
-function reveal(node: HTMLElement | null, fade: { from: number; duration: number }, settled?: () => void): void {
+/**
+ * START ORDER ACROSS BATCHES. The stagger above orders words WITHIN one suffix;
+ * on its own, the next (small) suffix would start at delay 0 while the previous
+ * (large) one still had words waiting out their delay, so the newest text
+ * brightened AHEAD of older text: a dim gap in the middle of the line (measured
+ * by desktop on a busy replay: 224 of 1145 mid-fade frames). `frontier` is the
+ * wall-clock time the most recent word was scheduled to start; a new batch
+ * queues behind it, so starts are non-decreasing in text order.
+ *
+ * COSMETIC ONLY, AND BOUNDED: this delays an opacity ramp, never text (the
+ * words are in the DOM at `TEXT_FADE.from` from the first frame via
+ * `fill: "backwards"`). A batch's delay is capped at `STAGGER_MAX_MS` from the
+ * moment it is revealed, wherever the frontier is, so delay cannot accumulate
+ * across a long stream; words past the cap share one start time (ties keep the
+ * order).
+ */
+let frontier = 0;
+const clock = (): number => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+/** Delays (ms from now) for `count` consecutive words, queued behind the frontier. */
+function claimDelays(count: number, step: number): number[] {
+	const now = clock();
+	let start = Math.max(now, frontier);
+	const delays: number[] = [];
+	for (let i = 0; i < count; i++) {
+		const delay = Math.min(start - now, STAGGER_MAX_MS);
+		delays.push(delay);
+		frontier = now + delay;
+		start += step;
+	}
+	return delays;
+}
+
+function reveal(node: HTMLElement | null, fade: { from: number; duration: number }, settled?: () => void, queued = false): void {
 	if (!node || revealed.has(node)) return;
 	revealed.add(node);
 	if (!node.animate || !allowsReveal()) { settled?.(); return; }
+	// A single-span text suffix queues behind the previous batch like a word does.
+	const delay = queued ? claimDelays(1, STAGGER_STEP_MS)[0] : 0;
 	const animation = node.animate([{ opacity: fade.from }, { opacity: 1 }], {
 		duration: fade.duration,
+		delay,
+		// Hold the pre-delay state: queued text is at the ramp's start, not full ink.
+		fill: delay > 0 ? "backwards" : "none",
 		easing: "ease-out",
 	});
 	animation.id = REVEAL_ID;
@@ -56,15 +94,16 @@ function reveal(node: HTMLElement | null, fade: { from: number; duration: number
 export function revealText(node: HTMLElement | null, settled?: () => void): void {
 	const words = node ? Array.from(node.children).filter((child): child is HTMLElement => child instanceof HTMLElement) : [];
 	if (!node || words.length < 2 || !node.animate || !allowsReveal() || revealed.has(node)) {
-		reveal(node, TEXT_FADE, settled);
+		reveal(node, TEXT_FADE, settled, true);
 		return;
 	}
 	revealed.add(node);
 	const step = Math.min(STAGGER_STEP_MS, STAGGER_MAX_MS / (words.length - 1));
+	const delays = claimDelays(words.length, step);
 	words.forEach((word, i) => {
 		word.animate([{ opacity: TEXT_FADE.from }, { opacity: 1 }], {
 			duration: TEXT_FADE.duration,
-			delay: i * step,
+			delay: delays[i],
 			// Hold the pre-delay state: a word whose turn has not come is already at
 			// the ramp's start, not at full ink for a frame.
 			fill: "backwards",
@@ -72,7 +111,7 @@ export function revealText(node: HTMLElement | null, settled?: () => void): void
 		}).id = REVEAL_ID;
 	});
 	const lifetime = node.animate([{ opacity: 1 }, { opacity: 1 }], {
-		duration: TEXT_FADE.duration + step * (words.length - 1),
+		duration: TEXT_FADE.duration + delays[words.length - 1],
 	});
 	lifetime.id = REVEAL_ID;
 	if (settled) void lifetime.finished.then(settled, settled);
