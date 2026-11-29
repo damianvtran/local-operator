@@ -559,6 +559,7 @@ def test_3_merged_plain_cleanup_sheds_build_output(
         "glob",
         "remote",
         "pending",
+        "pending-with-vanished-operand",
         "dirty",
         "busy",
         "compound",
@@ -789,7 +790,7 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
             {"label": "Delete after it is safe" if mode == "label-condition" else "Delete"},
             {"label": "Keep"},
         ]
-    if mode != "pending":
+    if mode not in ("pending", "pending-with-vanished-operand"):
         picked = (
             "Yes"
             if mode in ("keep", "backup", "conditional", "typed")
@@ -872,6 +873,9 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
         "" if mode == "owned-no-ask" else "".join(json.dumps(row) + "\n" for row in rows)
     )
     command = f"git -C {repo} worktree remove -- {wt}"
+    if mode == "pending-with-vanished-operand":
+        # Both checks refuse outright, but the concrete worktree hold must win.
+        command = f"rm -rf $DELETE_PATH; {command}"
     if mode.startswith("compound") or mode in ("field-brace", "mixed-question"):
         command += f" && git -C {repo} worktree remove -- {wt.parent / 'other'}"
     ctx = CallContext(cwd=str(home), env=_env(home), scratchpad=None, session_id=S)
@@ -967,6 +971,10 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     elif mode.startswith("late-"):
         assert preview.builtin_effect == "judge", preview.render()
         assert result is not None and result.blocked and calls
+    elif mode == "pending-with-vanished-operand":
+        assert preview.builtin_effect == "hold-cleanup", preview.render()
+        assert result is not None and result.blocked and not calls
+        assert "expanded away" not in result.text
     else:
         assert preview.builtin_effect in ("hold-cleanup", "refuse-critical"), preview.render()
         assert result is not None and result.blocked and not calls

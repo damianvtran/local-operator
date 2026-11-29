@@ -9014,6 +9014,10 @@ def resolve_command(
         # evidence) rather than letting a newly seen arm lower the rank.
         arms = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=True)
         _union_ranked(result, arms, rank_creations=True)
+        # Unlike path ranks, a missing argv entry is a fact about an
+        # invocation. Use the segmentation that sees commands after `pattern)`;
+        # the legacy walk may skip them or interpret their bindings differently.
+        result.vanished_delete_operands = arms.vanished_delete_operands
     return result
 
 
@@ -9030,9 +9034,9 @@ def _walk_ranked(
         _union_ranked(result.resolution, base.resolution, rank_creations=case_arms)
     if _MAY_DEFINE_FUNCTION_RE.search(command):
         # Shell functions (see "Shell functions" above): bodies are walked
-        # where they are CALLED in a separate pass whose ranked facts are
-        # UNIONED in, so this pass can only raise what main ranked (PR #4147
-        # Q5: walking bodies inside the main pass dropped CRITICAL to LOW).
+        # where they are CALLED in a separate pass. Union its path and opaque
+        # rank facts so it cannot erase main's evidence (PR #4147 Q5: walking
+        # bodies inside the main pass dropped CRITICAL to LOW).
         called = _walk_once(
             command,
             cwd=cwd,
@@ -9043,6 +9047,11 @@ def _walk_ranked(
             case_arms=case_arms,
         )
         _union_ranked(result.resolution, called.resolution, rank_creations=case_arms)
+        # The legacy walk can see later segments of an uncalled definition as
+        # commands or miss assignments made by a call. Let the function-aware
+        # walk decide this fact for the whole command, including outside bodies.
+        # A real target from another invocation cannot clear a vanished operand.
+        result.resolution.vanished_delete_operands = called.resolution.vanished_delete_operands
     return result.resolution
 
 
@@ -9081,7 +9090,7 @@ def _walk_once(
 
 
 def _union_ranked(into: Resolution, extra: Resolution, *, rank_creations: bool = False) -> None:
-    """Union rank facts without appending any provenance candidates."""
+    """Union path/opaque rank facts, not provenance or the invocation's argv fact."""
     if rank_creations:
         # Concrete supplementary creations can write protected evidence, but
         # only the primary walk is allowed to nominate ledger candidates.

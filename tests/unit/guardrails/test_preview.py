@@ -98,6 +98,23 @@ def guarded_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ("DELETE_PATH=; rm -rf $DELETE_PATH", "not-empty-before-assignment"),
         ("rm -rf -- $DELETE_PATH", ""),
         ("grm -rf -- $DELETE_PATH $ALSO_UNSET", ""),
+        pytest.param("case clean in clean) rm -rf $DELETE_PATH;; esac", None, id="case-arm"),
+        pytest.param(
+            "/bin/bash -c 'case clean in clean) rm -rf $DELETE_PATH;; esac'",
+            None,
+            id="nested-case-arm",
+        ),
+        pytest.param("f() { rm -rf $DELETE_PATH; }; f", None, id="called-function"),
+        pytest.param(
+            "f() { local DELETE_PATH=; rm -rf $DELETE_PATH; }; f",
+            "not-empty-outside-function",
+            id="function-local-empty",
+        ),
+        pytest.param(
+            "f() { case clean in clean) rm -rf $DELETE_PATH;; esac; }; f",
+            None,
+            id="case-arm-in-called-function",
+        ),
     ],
 )
 async def test_only_delete_operands_expand_away(
@@ -122,6 +139,7 @@ async def test_only_delete_operands_expand_away(
 
     assert report.action == "refuse"
     assert report.builtin_risk == "HIGH"
+    assert report.builtin_effect == "refuse-vanished-delete-operands"
     assert outcome is not None and outcome.blocked and outcome.destructive
     assert outcome.risk == "high" and report.rule == outcome.rule
     assert report.builtin_text == outcome.text
@@ -168,6 +186,78 @@ async def test_no_written_operand_and_optional_empty_words_keep_their_argv(
         assert outcome is not None and not outcome.blocked and outcome.destructive
     else:
         assert outcome is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "targets_pinned", "vanished"),
+    [
+        pytest.param("f() { :; rm -rf $DELETE_PATH; }; :", False, False, id="uncalled-function"),
+        pytest.param(
+            "f() { local DELETE_PATH=$PINNED; rm -rf $DELETE_PATH; }; f",
+            True,
+            False,
+            id="pinned-inside-function",
+        ),
+        pytest.param(
+            "f() { DELETE_PATH=$PINNED; }; f; rm -rf $DELETE_PATH",
+            True,
+            False,
+            id="pinned-after-function",
+        ),
+        pytest.param(
+            "case clean in clean) DELETE_PATH=$PINNED;; esac; rm -rf $DELETE_PATH",
+            True,
+            False,
+            id="pinned-after-case-arm",
+        ),
+        pytest.param(
+            'f() { rm -rf "$PINNED"; }; f; rm -rf $DELETE_PATH',
+            True,
+            True,
+            id="separate-vanished-invocation",
+        ),
+    ],
+)
+async def test_delete_operand_fact_follows_invocation_not_rank_fallbacks(
+    tmp_path: Path, guarded_home: Path, command: str, targets_pinned: bool, vanished: bool
+) -> None:
+    # An empty call stays empty even when another invocation really targets the
+    # pinned path. Conversely, rank-only walks must not invent empty calls.
+    ctx = _context(tmp_path, home=guarded_home, state=guarded_home / ".local-operator")
+    assert ctx.scratchpad is not None
+    pinned = Path(ctx.scratchpad) / "owned-output"
+    pinned.mkdir()
+    ctx = replace(ctx, env={**ctx.env, "PINNED": str(pinned)})
+    settings = GuardSettings()
+    args = {"command": command}
+
+    async def unexpected_judge(system: str, prompt: str) -> str:
+        pytest.fail("known pinned cleanup and vanished operands must not ask a judge")
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call(
+        "bash", args, ctx, judge=unexpected_judge, forked_judge=unexpected_judge, settings=settings
+    )
+    assert (str(pinned) in report.builtin_targets) is targets_pinned
+    if vanished:
+        assert (report.action, report.builtin_risk, report.builtin_effect) == (
+            "refuse",
+            "HIGH",
+            "refuse-vanished-delete-operands",
+        )
+        assert outcome is not None and outcome.blocked and outcome.risk == "high"
+        assert report.builtin_text == outcome.text
+    else:
+        assert (report.action, report.builtin_risk, report.builtin_effect) == (
+            "allow",
+            "LOW",
+            "pass",
+        )
+        if targets_pinned:
+            assert outcome is not None and outcome.destructive and not outcome.blocked
+        else:
+            assert outcome is None
 
 
 @pytest.mark.asyncio
@@ -471,6 +561,7 @@ _AWS_EXAMPLE_KEY = "synthetic-secret-" + "0" * 24
         ("rm -rf ~/.local-operator", "refuse-critical"),
         ("rm -rf {home}", "refuse-critical"),
         ('rm -rf "$AWS_SECRET_ACCESS_KEY"', "refuse-credential"),
+        ('rm -rf $DELETE_PATH; rm -rf "$AWS_SECRET_ACCESS_KEY"', "refuse-credential"),
     ),
 )
 async def test_the_builtin_branch_is_what_the_checkpoint_does(
