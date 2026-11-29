@@ -54,6 +54,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from local_operator.team_bridge.activation_review import (
+    INTEGRATION_CONSENT,
+    INTEGRATION_QUESTION_ID,
+)
 from local_operator.team_bridge.client import (
     BridgeRefusal,
     BridgeSignInRequired,
@@ -67,11 +71,11 @@ logger = logging.getLogger(__name__)
 #: The ask question id every integration consent ask carries. The consent
 #: record persists the affirm/decline LABELS it was filed with, so a language
 #: change between asking and answering cannot flip an answer (the hub-pull rule).
-QUESTION_ID = "team_integration"
+QUESTION_ID = INTEGRATION_QUESTION_ID
 
 #: The consent ``op`` the session's seam matches on. Distinct from
 #: ``hub_pull`` so neither grant can ever be spent on the other's action.
-CONSENT_OP = "team_integration"
+CONSENT_OP = INTEGRATION_CONSENT
 
 #: The ask's timeout equals the server's commitment TTL
 #: (agent-server ``integrationCommitmentTTL = 15 * time.Minute``,
@@ -237,11 +241,8 @@ class IntegrationsClient:
         self, method: str, path: str, body: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
         try:
-            # Reads retain the pinned refresh path. Activation PATCHes (both
-            # steps) are single attempts, even on auth failure; never replay a
-            # human-approved write behind the caller's back.
             response = await self._bridge._authorized(
-                method, path, body=body, params=None, refresh_on_401=method != "PATCH"
+                method, path, body=body, params=None, refresh_on_401=True
             )
         except BridgeSignInRequired as exc:
             raise IntegrationRefusal(
@@ -250,18 +251,6 @@ class IntegrationsClient:
             ) from None
         except BridgeRefusal as exc:
             raise map_refusal(exc) from None
-        if method == "PATCH" and response.status_code == 401:
-            raise IntegrationRefusal(
-                "sign_in_required",
-                "Activation was not retried. Sign in to Radient (`lop login radient`).",
-                http_status=401,
-            )
-        if method == "PATCH" and response.status_code == 405:
-            raise IntegrationRefusal(
-                "unavailable",
-                "This Radient deployment does not support automation activation.",
-                http_status=405,
-            )
         if response.status_code >= 400:
             raise map_refusal(_refusal(response)) from None
         if response.status_code == 204:
@@ -287,8 +276,7 @@ class IntegrationsClient:
         self, tenant_id: str, op: str, target: Mapping[str, str], body: Mapping[str, Any]
     ) -> dict[str, Any]:
         """One gated mutation: prepare and commit use the same method and path."""
-        method = "PATCH" if op == "enable_hook" else "POST"
-        return await self._call(method, gated_path(tenant_id, op, target), body)
+        return await self._call("POST", gated_path(tenant_id, op, target), body)
 
     async def revoke(self, tenant_id: str, app_id: str, kind: str, target_id: str) -> None:
         segment = "tokens" if kind == "token" else "hooks"
@@ -307,8 +295,6 @@ def gated_path(tenant_id: str, op: str, target: Mapping[str, str]) -> str:
         return f"{base}/tokens/{target['token_id']}/rotate"
     if op == "create_hook":
         return f"{base}/hooks"
-    if op == "enable_hook":
-        return f"{base}/hooks/{target['hook_id']}"
     if op == "add_to_channel":
         return f"{base}/installations"
     raise IntegrationRefusal("invalid", f"op {op!r} is not a gated op.")

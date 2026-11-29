@@ -58,7 +58,11 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 from local_operator.ansi import strip_control_sequences
-from local_operator.harness.types import ActivationFallbackPresentation, AskQuestion, AskRowQuestion
+from local_operator.harness.types import (
+    ActivationFallbackPresentation,
+    AskQuestion,
+    AskRowQuestion,
+)
 
 # i18n: the window counter's grammar words are user-facing picker copy;
 # they stay separate fragments because the numerals carry a brighter style.

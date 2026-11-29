@@ -75,6 +75,7 @@ from local_operator.harness.types import (
     ImageContent,
     ask_command_problem,
 )
+from local_operator.team_bridge.activation_review import is_activation_consent
 from local_operator.team_bridge.ask_issuance import bridge_scope_digest
 
 logger = logging.getLogger(__name__)
@@ -349,6 +350,12 @@ class AskQueue:
                 if origin_session and origin_ask
                 else None
             )
+            if origin is not None and is_activation_consent(origin.get("consent")):
+                # Carry only the fixed purpose to local readers, never the
+                # origin's commitment, review or archived answer.
+                record["status"] = store.STATUS_EXPIRED
+                record["activation_inactive"] = True
+                continue
             if origin is None:
                 relay["origin_gone"] = True
                 relay["origin_status"] = "missing"
@@ -388,7 +395,11 @@ class AskQueue:
         return self._fold_state(stamp)[0]
 
     def open_records(self, now_ms: int | None = None) -> list[dict[str, Any]]:
-        return [r for r in self.records(now_ms) if r["status"] == store.STATUS_OPEN]
+        return [
+            r
+            for r in self.records(now_ms)
+            if r["status"] == store.STATUS_OPEN and not is_activation_consent(r.get("consent"))
+        ]
 
     # -- writing -----------------------------------------------------------
 
@@ -424,13 +435,17 @@ class AskQueue:
         does not exist anywhere in the tree, so every ask carried ``""`` and the
         card A2 draws could not point back at the call that asked.
         """
+        if is_activation_consent(consent):
+            return {"ok": False, "error": render.refusal_copy(None)}
         timeout_s, bounds_error = policy.parse_timeout_param(timeout_raw)
         if bounds_error is not None:
             return {"ok": False, "error": bounds_error}
         now = self._now()
         records = self.records(now)
+        # Keep old IDs reserved but do not let a dormant card block new asks.
+        live = [r for r in records if not is_activation_consent(r.get("consent"))]
         cap_refusal = _ask_cap_refusal(
-            records,
+            live,
             incoming_is_bridge=any(
                 str(_as_mapping(question).get("question_id") or "") for question in questions
             ),
@@ -438,7 +453,7 @@ class AskQueue:
         if cap_refusal:
             return {"ok": False, "error": cap_refusal}
         open_rows = [
-            row for row in records if row["status"] == store.STATUS_OPEN and not row.get("relay")
+            row for row in live if row["status"] == store.STATUS_OPEN and not row.get("relay")
         ]
         # The duplicate rules below are about the MODEL's own asks. A relay's
         # questions are the origin's and were copied VERBATIM, so counting them
@@ -739,6 +754,8 @@ class AskQueue:
             return self._relay_remote(origin_session, origin_ask)
         if origin.get("relay"):
             return {"ok": False, "error": render.RELAY_OF_RELAY}
+        if is_activation_consent(origin.get("consent")):
+            return {"ok": False, "error": render.RELAY_ORIGIN_SETTLED}
         origin_status = str(origin.get("status") or "")
         # ``timed_out`` is RELAYABLE: the origin still accepts a late answer
         # (#2505), and relaying a lapsed ask is exactly how a watcher surfaces
@@ -1396,7 +1413,7 @@ class AskQueue:
         """
         records, present = self._fold_state(now_ms)
         record = next((item for item in records if item["ask_id"] == ask_id), None)
-        if record is None:
+        if record is None or is_activation_consent(record.get("consent")):
             return None, render.refusal_copy(None)
         if isinstance(record.get("relay"), Mapping):
             # A relay has no answer row of its own to supersede (#2520): the
@@ -1967,6 +1984,10 @@ class AskQueue:
         responses: list[tuple[int, CustomMessage]] = []
         relay_notes: list[tuple[int, CustomMessage]] = []
         for record in records:
+            if record.get("activation_inactive") or is_activation_consent(record.get("consent")):
+                # The audit row stays on disk; Stage A must not deliver an old
+                # activation decision or remind the model to replay it.
+                continue
             status = record["status"]
             if isinstance(record.get("relay"), Mapping):
                 # A RELAY IS NOT THIS MODEL'S ASK (#2520). No response row and no
@@ -2608,6 +2629,8 @@ class AskQueue:
         horizon_ms = store.LATE_WINDOW_S * 1000
         rows: list[dict[str, Any]] = []
         for record in self.records(stamp):
+            if is_activation_consent(record.get("consent")):
+                continue
             status = record["status"]
             if status == store.STATUS_EXPIRED:
                 continue
@@ -2741,6 +2764,8 @@ class AskQueue:
         terminal — the patience "watermark" rule, so no cross-process row
         deletion is needed.
         """
+        if is_activation_consent(record.get("consent")):
+            return
         session = self._session
         if getattr(session, "_wake", None) is None:
             return
@@ -2857,7 +2882,9 @@ class AskQueue:
         try:
             while not self._disposed:
                 now = self._now()
-                records = self.records(now)
+                records = [
+                    r for r in self.records(now) if not is_activation_consent(r.get("consent"))
+                ]
                 due = [int(r["expires_at"]) for r in records if r["status"] == store.STATUS_OPEN]
                 has_open = bool(due)
                 window = self.lapsed_visible_ms()
@@ -2923,6 +2950,9 @@ class AskQueue:
         ``False`` when the event could not be recorded: the caller must then
         REFUSE the write, because an unrecorded spend could be spent again.
         """
+        record = self.find(ask_id)
+        if record is not None and is_activation_consent(record.get("consent")):
+            return False
         event = {
             "v": store.EVENT_SCHEMA,
             "kind": store.EVENT_CONSENT_USED,
@@ -2946,7 +2976,14 @@ class AskQueue:
         return None
 
     def _find(self, ask_id: str, now_ms: int) -> dict[str, Any] | None:
-        return self.find(ask_id, now_ms)
+        record = self.find(ask_id, now_ms)
+        # Mutation entry points use this lookup; public find/records remain
+        # intact for old receipts and never append a compensating event.
+        if record is not None and (
+            record.get("activation_inactive") or is_activation_consent(record.get("consent"))
+        ):
+            return None
+        return record
 
     def _mint_ask_id(self, taken: Iterable[str]) -> str:
         used = set(taken)

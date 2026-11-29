@@ -95,27 +95,12 @@ What each answer means for you:
 | `not_human` | The card was not answered by the person (withdrawn, typed text). Not consent; re-ask with `reask=true` if they still want it. |
 | `commitment_already_used` | The server's single-use confirmation expired, was spent or its app revision changed. This request did not apply. Re-read before requesting a fresh card if the user still wants the change. |
 
-### Turn on an existing automation
+### Check automation status
 
 Publishing an app doesn't turn on its automation. An owner or admin of an
 eligible organization can run `integrations op=list tenant_id=… app_id=…` for
-its automation IDs and statuses. For an automation that is off on an active
-app, call `integrations op=enable_hook tenant_id=… app_id=… hook_id=…`. No
-other configuration or secret name belongs in this call. The native card
-identifies the organization, app, automation, and existing destinations,
-including which channel is the fallback for unmatched alerts. If the card is
-shortened, expand it (`Ctrl+E` in the TUI) and review the complete scope before
-approving. Turning on the automation does not edit routes, mint or replace a
-credential, or enable a responder.
-
-End the turn on `queued`. In the turn started by the operator's **Approve** on
-an eligible native card, repeat the same call (optionally with its `ask_id`)
-before its deadline. `done` means a fresh read confirmed the exact automation
-is on. `already_on` means no activation was sent. After Cancel, expiry, a stale
-review, or `outcome_unknown`, stop and check with `op=list` and the same
-`app_id`. Never replay a confirmed write or automatically file another card.
-If it is still off, a fresh operator-initiated request needs its own exact
-native approval card. `reask=true` does not reopen an activation.
+its automation IDs and statuses. This tool can read those statuses but cannot
+turn on an existing automation.
 
 This tool does not pause individual automations. The server's off transition is
 immediate, not a prepare/confirm action. For an urgent stop, an organization admin

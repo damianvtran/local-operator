@@ -1240,7 +1240,13 @@ def outstanding_asks(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any
     waiting on you" (the TUI's bar/answerable set, a sidebar mark) uses this
     rather than re-listing the statuses.
     """
-    return [dict(r) for r in records if is_outstanding(r.get("status"))]
+    from local_operator.team_bridge.activation_review import is_activation_consent
+
+    return [
+        dict(r)
+        for r in records
+        if is_outstanding(r.get("status")) and not is_activation_consent(r.get("consent"))
+    ]
 
 
 def open_asks(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -1551,12 +1557,51 @@ def index_asks(
     rows: list[dict[str, Any]] = []
     index = read_index(config_dir, now=stamp, include_orphans=include_orphans) or {}
     for session_id, entry in index.items():
-        rows.extend(_shown_rows(session_id, entry, stamp, lapsed_visible_ms))
+        rows.extend(_shown_rows(config_dir, session_id, entry, stamp, lapsed_visible_ms))
     rows.sort(key=lambda row: (row.get("status") != STATUS_OPEN, -int(row.get("created_at") or 0)))
     return rows
 
 
+def _indexed_activation(
+    config_dir: Path | str,
+    session_id: str,
+    row: Mapping[str, Any],
+    seen: dict[str, set[str]],
+) -> bool:
+    # An index written by the pre-Stage-A client has no private purpose marker.
+    # The question ID narrows disk reads, but only the durable host consent
+    # record can classify the card. Ordinary cards keep their exact wire shape.
+    from local_operator.team_bridge.activation_review import (
+        INTEGRATION_QUESTION_ID,
+        is_activation_consent,
+    )
+
+    questions = row.get("questions")
+    if not isinstance(questions, list) or not any(
+        isinstance(q, Mapping) and q.get("id") == INTEGRATION_QUESTION_ID for q in questions
+    ):
+        return False
+
+    relay = row.get("relay")
+    origin = relay if isinstance(relay, Mapping) else {**row, "session_id": session_id}
+    origin_id = origin.get("session_id")
+    if (
+        not isinstance(origin_id, str)
+        or origin_id in ("", ".", "..")
+        or Path(origin_id).name != origin_id
+    ):
+        return False
+    if origin_id not in seen:
+        seen[origin_id] = {
+            str(event.get("ask_id") or "")
+            for event in read_events(session_dir(config_dir, origin_id))
+            if event.get("kind") == EVENT_QUEUED and is_activation_consent(event.get("consent"))
+        }
+    return str(origin.get("ask_id") or "") in seen[origin_id]
+
+
 def _shown_rows(
+    config_dir: Path | str,
     session_id: str,
     entry: Mapping[str, Any],
     stamp: int,
@@ -1570,6 +1615,7 @@ def _shown_rows(
     """
     horizon_ms = LATE_WINDOW_S * _MILLIS
     rows: list[dict[str, Any]] = []
+    activation_by_session: dict[str, set[str]] = {}
     for ask in _entry_asks(entry):
         status = str(ask.get("status") or "")
         if status == STATUS_EXPIRED:
@@ -1591,6 +1637,8 @@ def _shown_rows(
             stamp,
             relay=bool(ask.get("relay")),
         ):
+            continue
+        if _indexed_activation(config_dir, session_id, ask, activation_by_session):
             continue
         row = dict(ask)
         # THE DEADLINE IS JUDGED HERE, NOT TAKEN FROM THE FILE. The index holds
@@ -1642,7 +1690,7 @@ def session_asks(
     if entry is None:
         return []
     stamp = now if now is not None else now_ms()
-    rows = _shown_rows(session_id, entry, stamp, lapsed_visible_ms)
+    rows = _shown_rows(config_dir, session_id, entry, stamp, lapsed_visible_ms)
     rows.sort(key=lambda row: (row.get("status") != STATUS_OPEN, -int(row.get("created_at") or 0)))
     return rows
 

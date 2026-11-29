@@ -163,6 +163,10 @@ async def dismiss_cold(
         (row for row in store.fold(events, now) if str(row.get("ask_id")) == ask_id),
         None,
     )
+    from local_operator.team_bridge.activation_review import is_activation_consent
+
+    if record is not None and is_activation_consent(record.get("consent")):
+        record = None  # Preserve the historical log; this is not an actionable card.
     refusal = render.dismiss_refusal(record)
     if refusal:
         return {"ok": False, "error": refusal}
