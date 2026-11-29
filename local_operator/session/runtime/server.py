@@ -96,6 +96,14 @@ from local_operator.harness.approval import (
     signature_target,
 )
 from local_operator.mobile.projection import ProjectionFold
+from local_operator.mobile.stream_text import (
+    STREAM_TEXT_MIN_INTERVAL_S,
+    STREAM_TEXT_OP,
+    STREAM_TEXT_PARAM,
+    STREAM_TEXT_V1,
+    StreamTextCursor,
+    streaming_row,
+)
 from local_operator.mobile.types import PROJECTION_TRANSCRIPT_LIMIT, SessionProjection
 from local_operator.network import origin as mesh_origin
 from local_operator.operator import report_operator_authority
@@ -2729,6 +2737,13 @@ class _ClientConn:
     input_metadata: bool = False
     #: This socket opted into live inline widgets; absence keeps the legacy shape.
     inline_ui: bool = False
+    #: A relay daemon that declared ``stream_text`` (``mobile/stream_text.py``):
+    #: it is sent the streaming row's text growth between snapshots. Only a
+    #: ``daemon`` connection can hold it; every other client's wire is untouched.
+    stream_text: bool = False
+    #: What this connection has been sent of the streaming row (per connection:
+    #: a redial starts from its own baseline).
+    stream_cursor: StreamTextCursor = field(default_factory=StreamTextCursor)
     # Optional daemon sidecars are latest-by-row, not append-only events. Keep
     # tombstones here too: filling the base FIFO cannot strand a stale card.
     pending_inline_ui: dict[str, Any] = field(default_factory=dict)
@@ -3321,6 +3336,9 @@ class RuntimeServer:
                 # to decide whether it may route a Team Bridge message here.
                 + [TEAM_BRIDGE_ROUTED_INBOX_CAPABILITY]
                 + [INLINE_UI_V1]
+                # Unconditional: the delta is read off this server's own
+                # projection, not off anything the handle implements.
+                + [STREAM_TEXT_V1]
                 + ([FRONTEND_CAPABILITY] if hasattr(handle, "subscribe_frontend") else [])
                 + (["completion-ack-v1"] if hasattr(handle, "acknowledge_attention") else [])
                 + (["display-history-window-v1"] if hasattr(handle, "history_page") else [])
@@ -3677,6 +3695,10 @@ class RuntimeServer:
         # still be sleeping when close tears down the runtime loop, producing
         # an orphan warning and proving teardown returned before its work ended.
         self._push_task: asyncio.Task[None] | None = None
+        #: The display-rate text channel to relay daemons (``stream_text``); one
+        #: owned, dirty-coalesced task like the repaint above, and cancelled with it.
+        self._stream_text_task: asyncio.Task[None] | None = None
+        self._stream_text_dirty = False
         # Post-reply reconciliation must not hold the switch ordering lane.
         # One owned, dirty-coalesced worker prevents overlapping roster scans;
         # the revision also invalidates repaints built before a newer switch.
@@ -4800,6 +4822,8 @@ class RuntimeServer:
             self._attention_task.cancel()
         if self._push_task is not None:
             self._push_task.cancel()
+        if self._stream_text_task is not None:
+            self._stream_text_task.cancel()
         if self._switch_refresh_task is not None:
             self._switch_refresh_task.cancel()
             await asyncio.gather(self._switch_refresh_task, return_exceptions=True)
@@ -4894,6 +4918,10 @@ class RuntimeServer:
 
     async def _await_push_shutdown(self) -> None:
         """Join the coalesced repaint before its owning loop can disappear."""
+        text_task = self._stream_text_task
+        if text_task is not None:
+            await asyncio.gather(text_task, return_exceptions=True)
+            self._stream_text_task = None
         task = self._push_task
         if task is None:
             return
@@ -5849,6 +5877,13 @@ class RuntimeServer:
                 kind in {"attach", "daemon"}
                 and frame.get("inline_ui") is True
                 and INLINE_UI_V1 in self._record.capabilities
+            ),
+            # Declared by the daemon's auth frame AND advertised by this record,
+            # like ``inline_ui`` above: neither side alone enables the op.
+            stream_text=(
+                kind == "daemon"
+                and frame.get(STREAM_TEXT_PARAM) is True
+                and STREAM_TEXT_V1 in self._record.capabilities
             ),
             cwd_adoption=cwd_adoption,
             operator_nonce=client_nonce,
@@ -11346,6 +11381,10 @@ class RuntimeServer:
         # event. Recheck here so shutdown cannot create new work behind itself.
         if self._closed.is_set():
             return
+        # THE DISPLAY-RATE LANE, ahead of (and independent from) the snapshot
+        # coalescing below: the streaming row's growth must not wait for the
+        # 50 ms repaint delay or the worker-thread build.
+        self._stream_text_soon()
         if self._push_scheduled:
             # Coalesced, never dropped: the in-flight push owes one more.
             self._push_dirty = True
@@ -11370,6 +11409,59 @@ class RuntimeServer:
                 # re-checks ``_closed``, so shutdown cannot re-arm it.
                 self._push_dirty = False
                 self._push_soon()
+
+    def _stream_text_soon(self) -> None:
+        """Wake the ``stream_text`` lane if a daemon connection wants it.
+
+        Cheap when nobody does (one scan of a handful of connections), so a
+        session no phone is watching pays nothing per token.
+        """
+        if not any(conn.stream_text for conn in self._clients.values()):
+            return
+        if self._stream_text_task is not None and not self._stream_text_task.done():
+            # Coalesced, never dropped: the running flush owes one more pass.
+            self._stream_text_dirty = True
+            return
+        self._stream_text_task = asyncio.create_task(self._stream_text_flush())
+
+    async def _stream_text_flush(self) -> None:
+        """Send the streaming row's growth now, then at most once per interval.
+
+        Leading edge first (a quiet stream's first token goes out on the next
+        loop turn), then at most one pass per ``STREAM_TEXT_MIN_INTERVAL_S``: the frame rate is
+        bounded by the display, not by the provider's token rate. The row text is read straight off the projection
+        (no cap, no serialization, no thread hop); the full snapshot that
+        follows on its own cadence stays the source of truth.
+        """
+        while not self._closed.is_set():
+            self._stream_text_dirty = False
+            try:
+                await self._stream_text_send_once()
+            except Exception:  # noqa: BLE001 — a latency lane must not raise into the loop
+                logger.debug("session runtime: stream_text pass failed", exc_info=True)
+            # HOLD THE SLOT for the interval even when nothing is waiting: the
+            # rate bound is "one pass per interval", and a task that returned at
+            # once would let the next token start a fresh pass immediately
+            # (measured: 200 growth events -> 200 frames). A token that lands
+            # during the hold is sent when it ends (trailing edge).
+            await asyncio.sleep(STREAM_TEXT_MIN_INTERVAL_S)
+            if not self._stream_text_dirty:
+                return
+
+    async def _stream_text_send_once(self) -> None:
+        recipients = [conn for conn in self._clients.values() if conn.stream_text]
+        if not recipients:
+            return
+        sink = self._projection_sink
+        projection = sink.projection if sink is not None else self._handle.session_projection_seed
+        row = streaming_row(projection)
+        if row is None:
+            return
+        row_id, text, final = row
+        for conn in recipients:
+            frame = conn.stream_cursor.advance(row_id, text, final)
+            if frame is not None:
+                await self._send_to(conn, {"op": STREAM_TEXT_OP, "data": frame})
 
     def _projection_recipients(self) -> list[_ClientConn]:
         """Who still wants projection *repaints*.

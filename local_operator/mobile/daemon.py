@@ -115,6 +115,12 @@ from local_operator.mobile.start_receipts import (
     start_effort,
     start_target,
 )
+from local_operator.mobile.stream_text import (
+    STREAM_TEXT_OP,
+    STREAM_TEXT_PARAM,
+    STREAM_TEXT_V1,
+    StreamTextMailbox,
+)
 from local_operator.mobile.transfer_receipts import (
     ReceiptsUnreadable,
     TransferConflict,
@@ -3370,6 +3376,7 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
 
     record = entry.record
     inline_ui = INLINE_UI_V1 in record.capabilities
+    stream_text = STREAM_TEXT_V1 in record.capabilities
     try:
         # Match the registrant's 1 MB line limit. The default 64 KB
         # StreamReader cap is what made a transcript push raise
@@ -3430,6 +3437,11 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         if inline_ui:
             # This is a local viewer declaration, not phone/HTTP negotiation.
             auth["inline_ui"] = True
+        if stream_text:
+            # Declared only for a runtime that advertises it: the runtime then
+            # sends the streaming row's text growth between snapshots
+            # (``mobile/stream_text.py``). An older runtime never sees the key.
+            auth[STREAM_TEXT_PARAM] = True
         if entry.operator_nonce:
             # A nonce, never the capability: see ``harness/approval._proof``.
             auth["operator_nonce"] = entry.operator_nonce
@@ -3520,6 +3532,16 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
                     daemon.table.invalidate_summaries_cache()
                 daemon.table.notify_list_changed()
                 _fan_out(entry, daemon)
+            elif op == STREAM_TEXT_OP and stream_text:
+                # Forwarded as it arrives: this is the path that must NOT go
+                # through the snapshot rate cap. Only viewers that opted in
+                # (``?stream_text=1``) hold a mailbox; everyone else is untouched.
+                piece = frame.get("data")
+                if isinstance(piece, dict):
+                    for queue in daemon.table.session_subscribers.get(entry.record.session_id, ()):
+                        mailbox = getattr(queue, "stream_text", None)
+                        if mailbox is not None:
+                            mailbox.add(piece)
             elif op == "inline_ui" and inline_ui and entry.ready.is_set():
                 data = frame.get("data")
                 reset = (
@@ -4923,6 +4945,10 @@ class _LatestProjectionQueue(asyncio.Queue[dict[str, Any]]):
 
     def __init__(self) -> None:
         super().__init__(maxsize=1)
+        #: Set for a stream that opted in to ``?stream_text=1``: the streaming
+        #: row's text growth, delivered beside (never through) the snapshot slot
+        #: so the 100 ms snapshot cap cannot delay it. ``None`` = legacy stream.
+        self.stream_text: StreamTextMailbox | None = None
 
     def put_nowait(self, item: dict[str, Any]) -> None:
         if self.full():
@@ -8135,6 +8161,13 @@ def build_app(daemon: MobileDaemon):
                 # the full seed) — so a client must feature-detect, never probe.
                 "history_after": {"available": True},
                 "seed_digest": {"available": True},
+                # STREAMING TEXT BETWEEN SNAPSHOTS (``mobile/stream_text.py``):
+                # ``GET /api/sessions/<id>/events?stream_text=1`` also carries
+                # ``event: stream_text`` pieces of the streaming row at display
+                # rate. A RELAY capability like ``seed_digest``: an older daemon
+                # lacks the key and ignores the parameter, so a newer bundle
+                # simply keeps the snapshot cadence there.
+                "stream_text": {"available": True},
                 # STEER JOURNAL ORDER: ``?steer_journal_order=1`` on a session
                 # events stream moves each delivered phone steer to its journal
                 # slot (as a ``user`` row), so the live frame agrees with
@@ -8470,6 +8503,10 @@ def build_app(daemon: MobileDaemon):
         # iterator and so never runs its ``finally``.
         inline_ui = request.query_params.get("inline_ui") == "1"
         queue = _InlineUiProjectionQueue() if inline_ui else _LatestProjectionQueue()
+        if request.query_params.get(STREAM_TEXT_PARAM) == "1":
+            # Opt-in per stream, like ``inline_ui``/``have``: a client that does
+            # not send it gets the byte-identical legacy stream below.
+            queue.stream_text = StreamTextMailbox()
 
         def release() -> None:
             """Detach this stream's queue, from whichever close arrives first.
@@ -8577,6 +8614,71 @@ def build_app(daemon: MobileDaemon):
                             )
                     yield _projection_seed_event(client_frame(stamp_temporary(frame)), have)
                     sent_at = loop.time()
+
+                def snapshot_event(frame: dict[str, Any]) -> str:
+                    frame = _latest_projection_frame(queue, frame)
+                    if inline_ui:
+                        # Enrich at the last hop so queued ordinary repaints
+                        # can't erase freshly seeded or newer row deltas.
+                        pid = frame.get("pid")
+                        owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
+                        if owner is not None and owner.record.session_id == session_id:
+                            frame = _inline_ui_frame(frame, owner)
+                    return _projection_live_event(client_frame(stamp_temporary(frame)), have)
+
+                mailbox = queue.stream_text
+                if mailbox is not None:
+                    # STREAM-TEXT STREAM (``mobile/stream_text.py``). Same
+                    # snapshot cap as below, but the streaming row's text pieces
+                    # are yielded the moment they arrive instead of queueing
+                    # behind the cap's sleep: the loop waits on the snapshot slot
+                    # and the mailbox together and only the SNAPSHOT is rate
+                    # limited. Frames stay in order on one connection; the phone
+                    # treats a piece as an extension of its latest snapshot.
+                    pending: dict[str, Any] | None = None
+                    getter: asyncio.Future[dict[str, Any]] | None = None
+                    try:
+                        while True:
+                            for piece in mailbox.drain():
+                                yield _sse(STREAM_TEXT_OP, piece)
+                            wait = SSE_KEEPALIVE_S
+                            if pending is not None:
+                                wait = (
+                                    0.0
+                                    if sent_at is None
+                                    else PROJECTION_FRAME_INTERVAL_S - (loop.time() - sent_at)
+                                )
+                                if wait <= 0:
+                                    yield snapshot_event(pending)
+                                    pending = None
+                                    sent_at = loop.time()
+                                    continue
+                            if getter is None:
+                                getter = asyncio.ensure_future(queue.get())
+                            woken = asyncio.ensure_future(mailbox.wake.wait())
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {getter, woken},
+                                    timeout=wait,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            finally:
+                                woken.cancel()
+                            if getter in done:
+                                incoming = getter.result()
+                                getter = None
+                                # The phone's own rule (``_latest_projection_frame``):
+                                # a lower version never displaces a higher one.
+                                if pending is None or incoming.get("version", 0) >= pending.get(
+                                    "version", 0
+                                ):
+                                    pending = incoming
+                            elif not done and pending is None:
+                                yield ": keepalive\n\n"
+                    finally:
+                        if getter is not None:
+                            getter.cancel()
+                    return
                 while True:
                     try:
                         frame = await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_S)
@@ -8592,15 +8694,7 @@ def build_app(daemon: MobileDaemon):
                         wait = PROJECTION_FRAME_INTERVAL_S - (loop.time() - sent_at)
                         if wait > 0:
                             await asyncio.sleep(wait)
-                    frame = _latest_projection_frame(queue, frame)
-                    if inline_ui:
-                        # Enrich at the last hop so queued ordinary repaints
-                        # can't erase freshly seeded or newer row deltas.
-                        pid = frame.get("pid")
-                        owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
-                        if owner is not None and owner.record.session_id == session_id:
-                            frame = _inline_ui_frame(frame, owner)
-                    yield _projection_live_event(client_frame(stamp_temporary(frame)), have)
+                    yield snapshot_event(frame)
                     sent_at = loop.time()
             finally:
                 await _cleanup_stream(release)
