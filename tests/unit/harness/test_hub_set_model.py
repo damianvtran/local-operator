@@ -160,10 +160,11 @@ async def test_the_top_session_naming_a_pinned_child_directly_overrides(tmp_path
     assert out[0].error is None and a.model == FABLE
 
 
+@pytest.mark.parametrize("source", ["team", "role_suggestion"])
 @pytest.mark.asyncio
-async def test_a_manager_cannot_override_a_role_pin_even_naming_it(tmp_path):
+async def test_a_manager_cannot_override_a_role_pin_even_naming_it(tmp_path, source):
     comms, _root, _manager, a, _b = incident_tree(tmp_path)
-    comms._records["wa"].model_selection_source = "team"
+    comms._records["wa"].model_selection_source = source
     a.model = OPUS
     out = await comms.set_model(["wa"], model="inherit", effort=None, scope="mgr")
     assert a.model == OPUS and "only the top session" in (out[0].error or "")

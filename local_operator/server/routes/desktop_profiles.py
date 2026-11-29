@@ -79,6 +79,8 @@ class ProfileEdit(Input):
     instructions: str | None = Field(default=None, max_length=MAX_INSTRUCTIONS_CHARS)
     tools: list[str] | None = None
     effort: str | None = None
+    suggested_model: str | None = None
+    suggested_effort: str | None = None
     delegate: bool | None = None
     #: The proactive-class switch's editing path (design §8.1.3): the same
     #: field the ``agent`` tool exposes, so the desktop Class control (UI-3)
@@ -104,6 +106,8 @@ class ProfileCreate(Input):
     instructions: str = Field(min_length=1, max_length=MAX_INSTRUCTIONS_CHARS)
     tools: list[str] | None = None
     effort: str | None = None
+    suggested_model: str | None = None
+    suggested_effort: str | None = None
     delegate: bool | None = None
     #: See ProfileEdit. Creation defaults to reactive downstream when absent
     #: (R37); naming ``proactive`` here is the explicit spare-use act.
@@ -315,7 +319,21 @@ async def save_profile(
         exclude={"request_id", "name", "expected_definition_revision"}, exclude_unset=True
     )
     expected = getattr(body, "expected_definition_revision", None)
-    params = AgentParams(op="create" if creating else "update", name=name, **payload)
+    # Schema validation (including aliases) stays before the write/receipt and
+    # reports only the field and reason, not a malformed submitted selector.
+    from pydantic import ValidationError
+
+    try:
+        params = AgentParams(op="create" if creating else "update", name=name, **payload)
+    except ValidationError as exc:
+        routing_errors = [
+            {"loc": issue["loc"], "msg": issue["msg"]}
+            for issue in exc.errors(include_input=False)
+            if issue["loc"] in {("suggested_model",), ("suggested_effort",)}
+        ]
+        if not routing_errors:
+            raise
+        raise HTTPException(status_code=422, detail=routing_errors) from None
 
     def mutate() -> dict[str, Any]:
         agents, _ = registries(request)

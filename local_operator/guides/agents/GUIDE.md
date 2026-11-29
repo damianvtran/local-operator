@@ -73,6 +73,22 @@ override, resume replays its saved selector, including after restart. Inheritanc
 tracks the real parent/ancestor's current model; exact picks stay pinned. Neither
 form edits profiles or config. Receipts name the actual model and selection source.
 
+Set a role's local default with `agent(op="update", name="architect", scope="global",
+suggested_model="provider/model-id", suggested_effort="high")`. Reasoning uses
+levels like `high` or `auto`, not the shared `lo`/`med`/`hi` tiers. Omit fields
+that should stay as-is; set either to `"inherit"` to clear that field. These
+writes need operator approval. They don't change the persona's standalone chat
+model, publish with its instructions, or travel in a mesh definition.
+
+A role with `effort="default"` always inherits. Otherwise a per-run model or
+explicit inherit, then a per-run or roster tier, takes precedence. Without
+one of those choices, an eligible role suggestion wins over the role's shared
+tier and ordinary inheritance. A roster reasoning override can set just depth;
+the suggestion's own depth never applies to a fallback model. Ineligible
+suggestions report why they were skipped. Attached teams only acquire a new
+suggestion provider on a local `/team` attach; reattach after adding a suggestion
+or changing provider. Moving a session does not transfer this authorization.
+
 ## Separate sessions: the `sessions` tool, only when the user asked
 
 Default to `task`. A separate top-level session is a different tool with a

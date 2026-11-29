@@ -115,14 +115,34 @@ def validate_peer_selection(provider: str, model_id: str) -> "ModelSpec":
 
 # Cache within one launch/resume only: credentials/catalogue can change between
 # runs. Workers read model data; policy, jobs and lineage stay on the owner loop.
-_SUBAGENT_SELECTIONS: ContextVar[tuple[Any, dict[str, Any]] | None] = ContextVar(
+_SUBAGENT_SELECTIONS: ContextVar[tuple[Any, dict[tuple[str, bool], Any]] | None] = ContextVar(
     "validated_subagent_selections", default=None
 )
 
 
-def validate_subagent_selection(provider: str, model_id: str) -> "ModelSpec":
+def _validate_subagent_suggestion(provider: str, model_id: str) -> "ModelSpec":
+    from local_operator.config import read_config_values
+    from local_operator.model.configure import ModelSelectionRefused
+    from local_operator.paths import config_dir
+    from local_operator.providers.local import (
+        LOCAL_PROVIDER_IDS,
+        configured_local_providers,
+    )
+
+    # An explicit selector may intentionally target a listening preset port.
+    # A soft choice needs the same local opt-in as an imported suggestion.
+    if provider in LOCAL_PROVIDER_IDS:
+        values = read_config_values(config_dir())
+        if values is None or provider not in configured_local_providers(values):
+            raise ModelSelectionRefused("local_not_configured", "local endpoint not configured")
+    return validate_peer_selection(provider, model_id)
+
+
+def validate_subagent_selection(
+    provider: str, model_id: str, *, suggestion: bool = False
+) -> "ModelSpec":
     """Use worker-prepared results, preserving synchronous non-tool callers."""
-    selector = f"{provider}/{model_id}"
+    selector = (f"{provider}/{model_id}", suggestion)
     scope = _SUBAGENT_SELECTIONS.get()
     # Child runner tasks copy ContextVars at registration. They must not
     # mistake the parent's finished validation scope for their own operation.
@@ -140,11 +160,12 @@ def validate_subagent_selection(provider: str, model_id: str) -> "ModelSpec":
         if isinstance(result, Exception):
             raise result
         return result
-    return validate_peer_selection(provider, model_id)
+    validate = _validate_subagent_suggestion if suggestion else validate_peer_selection
+    return validate(provider, model_id)
 
 
 @asynccontextmanager
-async def prepared_subagent_selections(selectors: list[str]):
+async def prepared_subagent_selections(selectors: list[str], *, suggestions: tuple[str, ...] = ()):
     """Offload metadata/credential reads without moving registration to a worker.
 
     Retain refusals individually: an ancestor's broken pin may use its recorded
@@ -152,17 +173,21 @@ async def prepared_subagent_selections(selectors: list[str]):
     Cancellation cannot launch work; the worker holds no session/job mutations.
     """
 
-    def prepare() -> dict[str, Any]:
-        results: dict[str, Any] = {}
-        for selector in dict.fromkeys(selectors):
+    def prepare() -> dict[tuple[str, bool], Any]:
+        results: dict[tuple[str, bool], Any] = {}
+        # Separate cache keys prevent a soft local-endpoint refusal from
+        # poisoning an explicit choice of the same model during resume.
+        pairs = (*((s, False) for s in selectors), *((s, True) for s in suggestions))
+        for selector, suggestion in dict.fromkeys(pairs):
             provider, _, model_id = selector.partition("/")
+            validate = _validate_subagent_suggestion if suggestion else validate_peer_selection
             try:
-                results[selector] = validate_peer_selection(provider, model_id)
+                results[selector, suggestion] = validate(provider, model_id)
             except Exception as error:  # noqa: BLE001 — replay at the strict/lenient seam
-                results[selector] = error
+                results[selector, suggestion] = error
         return results
 
-    prepared = await asyncio.to_thread(prepare) if selectors else {}
+    prepared = await asyncio.to_thread(prepare) if selectors or suggestions else {}
     owner = asyncio.current_task()
     assert owner is not None
     # A copied context must not retain its parent's completed tool task.

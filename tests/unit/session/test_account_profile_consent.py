@@ -643,6 +643,54 @@ async def test_team_update_follows_the_same_paths_and_reverts(stores) -> None:
 
 
 @pytest.mark.asyncio
+async def test_operator_approves_routing_edit_and_reverts_its_clear(stores) -> None:
+    gate = Gate(answer=False)
+    session = _session(stores, gate=gate)
+    ctx = _context(session, stores)
+    account = stores["account"]
+    reviewer = account.get_agent_by_name("reviewer")
+
+    def stored():
+        account.refresh_now()
+        return account.get_agent(reviewer.id)
+
+    async def edit(**fields):
+        return await _agent(ctx, op="update", name="reviewer", scope="global", **fields)
+
+    try:
+        _start_run(session, Message.user("Update reviewer instructions to use revised guidance"))
+        invalid = await edit(suggested_model="not-a-provider/foo")
+        assert invalid.is_error and not gate.cards
+        denied = await edit(suggested_model="NOOP/namespace/model", suggested_effort="HIGH")
+        assert denied.is_error and stored().suggested_model == ""
+        assert len(gate.cards) == 1 and "test/namespace/model" in gate.cards[0][1]
+
+        gate.answer = True
+        saved = await edit(suggested_model="NOOP/namespace/model", suggested_effort="HIGH")
+        assert not saved.is_error, _text(saved)
+        shown = await _agent(ctx, op="show", name="reviewer")
+        assert "suggested_model: test/namespace/model" in _text(shown)
+        assert "suggested_effort: high" in _text(shown)
+        assert stored().model == reviewer.model and stored().hosting == reviewer.hosting
+        kept = await edit(description="Revised guidance")
+        assert not kept.is_error and stored().suggested_effort == "high"
+        assert stored().suggested_model == "test/namespace/model"
+
+        clear = await edit(suggested_model="inherit")
+        assert not clear.is_error and clear.details is not None, _text(clear)
+        assert (stored().suggested_model, stored().suggested_effort) == ("", "high")
+        revert = await _agent(ctx, op="revert", backup_id=clear.details["backup_id"])
+        assert not revert.is_error, _text(revert)
+        assert (stored().suggested_model, stored().suggested_effort) == (
+            "test/namespace/model",
+            "high",
+        )
+        assert [tool for tool, _ in gate.cards] == [ACCOUNT_PROFILE_GATE] * 4
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 async def test_agent_revert_after_a_later_edit_is_refused(stores) -> None:
     session = _session(stores, gate=Gate(answer=False))
     try:

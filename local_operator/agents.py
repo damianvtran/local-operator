@@ -46,7 +46,11 @@ from local_operator.agent_profiles import (
 from local_operator.definition_transaction import definition_writer
 from local_operator.display_labels import default_label, normalize_label, validate_label
 from local_operator.jsonl import read_jsonl, write_jsonl
-from local_operator.model.suggestion import ModelNotice, resolve_model_suggestion
+from local_operator.model.suggestion import (
+    ROLE_SUGGESTION_FIELDS,
+    ModelNotice,
+    resolve_model_suggestion,
+)
 from local_operator.optional import missing_extra_error
 from local_operator.paths import default_agent_cwd
 from local_operator.types import Schedule  # Keep existing Schedule import
@@ -306,6 +310,10 @@ class AgentData(BaseModel):
     #: publish of pictures is the sibling lane's explicit, separate upload.
     #: A plain default for ``label``'s pyright reason.
     avatar: Optional[AgentAvatarMeta] = None
+    # Local delegated routing only. Separate columns keep them out of the tags
+    # that travel over mesh and out of Hub instructions and standalone hosting.
+    suggested_model: str = ""
+    suggested_effort: str = ""
     created_date: datetime = Field(..., description="The date when the agent was created")
     version: str = Field(..., description="The version of the agent")
     security_prompt: str = Field(
@@ -406,6 +414,9 @@ class AgentEditFields(BaseModel):
     # reason as ``AgentData.label``: pyright would otherwise require every
     # construction site to spell it.
     label: str | None = None
+    # Internal write shape: None preserves, "" clears, like the row's model.
+    suggested_model: str | None = None
+    suggested_effort: str | None = None
     security_prompt: str | None = Field(
         None,
         description="The security prompt for the agent.  Allows a user to explicitly "
@@ -1068,6 +1079,8 @@ class AgentRegistry:
             security_prompt=agent_edit_metadata.security_prompt or "",
             hosting=agent_edit_metadata.hosting or "",
             model=agent_edit_metadata.model or "",
+            suggested_model=agent_edit_metadata.suggested_model or "",
+            suggested_effort=agent_edit_metadata.suggested_effort or "",
             description=agent_edit_metadata.description or "",
             last_message=agent_edit_metadata.last_message or "",
             tags=agent_edit_metadata.tags or [],
@@ -1708,6 +1721,8 @@ class AgentRegistry:
             "instructions": self.get_agent_system_prompt(row.id) or "",
             "tools": list(profile.tools) if profile.tools is not None else None,
             "effort": profile.effort,
+            "suggested_model": profile.suggested_model,
+            "suggested_effort": profile.suggested_effort,
             "delegate": profile.may_delegate,
             "action_class": _normalize(profile.action_class),
         }
@@ -2697,6 +2712,9 @@ class AgentRegistry:
                     del agent_data["hosting"]
                 if "model" in agent_data:
                     del agent_data["model"]
+                # Local delegated egress choices are not portable instructions.
+                for field in ROLE_SUGGESTION_FIELDS:
+                    agent_data.pop(field, None)
 
                 # A hub model suggestion is CONSUMED here, never stored as its
                 # own field (design §4.2): an available pair is promoted into
@@ -3188,6 +3206,8 @@ class AgentRegistry:
                             # The picture file is skipped above, so its metadata
                             # must go too or the archive names a missing file.
                             payload.pop("avatar", None)
+                            for field in ROLE_SUGGESTION_FIELDS:
+                                payload.pop(field, None)
                         zip_file.writestr(
                             "agent.yml",
                             yaml.safe_dump(payload, default_flow_style=False),

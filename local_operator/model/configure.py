@@ -1389,6 +1389,48 @@ def model_unknown_refusal(provider: str, model_id: str) -> ModelSelectionRefused
     return ModelSelectionRefused("model_unknown", f"'{model_id}' is not a model {provider} serves.")
 
 
+def require_offered_model(provider: str, model_id: str, *, root: Path | None = None) -> None:
+    """Local catalogue check shared by exact routing and read-only mesh readiness."""
+    from local_operator.model.discovery import offered_model_ids
+    from local_operator.providers.registry import (
+        get_provider_definition,
+        is_decision_only,
+        is_media_only,
+        is_speech_only,
+        speech_wire_noun,
+    )
+
+    if get_provider_definition(provider) is None:
+        raise ModelSelectionRefused("provider_unknown", f"'{provider}' is not a known provider.")
+    if is_decision_only(provider):
+        raise ModelSelectionRefused(
+            "provider_decision_only",
+            (
+                f"'{provider}' serves decision-model calls, not chat completions, "
+                "so no session can run on it."
+            ),
+        )
+    if is_speech_only(provider):
+        raise ModelSelectionRefused(
+            "provider_speech_only",
+            (
+                f"'{provider}' serves {speech_wire_noun(provider)}, not chat completions, "
+                "so no session can run on it."
+            ),
+        )
+    if is_media_only(provider):
+        raise ModelSelectionRefused(
+            "provider_media_only",
+            (
+                f"'{provider}' serves generative media (images and video), not chat "
+                "completions, so no session can run on it."
+            ),
+        )
+    served = offered_model_ids(provider) if root is None else offered_model_ids(provider, root=root)
+    if served is not None and model_id not in served:
+        raise model_unknown_refusal(provider, model_id)
+
+
 def validate_model_selection(
     provider: str,
     model_id: str,
@@ -1429,44 +1471,7 @@ def validate_model_selection(
     run it OFF the event loop (the catalogue read and, for an unregistered
     model, the metadata resolution are blocking).
     """
-    from local_operator.model.discovery import offered_model_ids
-    from local_operator.providers.registry import (
-        get_provider_definition,
-        is_decision_only,
-        is_media_only,
-        is_speech_only,
-        speech_wire_noun,
-    )
-
-    if get_provider_definition(provider) is None:
-        raise ModelSelectionRefused("provider_unknown", f"'{provider}' is not a known provider.")
-    if is_decision_only(provider):
-        raise ModelSelectionRefused(
-            "provider_decision_only",
-            (
-                f"'{provider}' serves decision-model calls, not chat completions, "
-                "so no session can run on it."
-            ),
-        )
-    if is_speech_only(provider):
-        raise ModelSelectionRefused(
-            "provider_speech_only",
-            (
-                f"'{provider}' serves {speech_wire_noun(provider)}, not chat completions, "
-                "so no session can run on it."
-            ),
-        )
-    if is_media_only(provider):
-        raise ModelSelectionRefused(
-            "provider_media_only",
-            (
-                f"'{provider}' serves generative media (images and video), not chat "
-                "completions, so no session can run on it."
-            ),
-        )
-    served = offered_model_ids(provider)
-    if served is not None and model_id not in served:
-        raise model_unknown_refusal(provider, model_id)
+    require_offered_model(provider, model_id)
     if usable is not None and not usable(provider):
         raise ModelSelectionRefused(
             "provider_unusable",

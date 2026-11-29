@@ -1072,6 +1072,81 @@ def _reopen(tmp_path: Path, registry: TeamRegistry, stream: RecordingStream) -> 
 
 
 @pytest.mark.asyncio
+async def test_local_team_suggestion_ceiling_survives_a_reopen(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    write_config(config, model_choice="operator", models={"lo": LO})
+    teams = TeamRegistry(config)
+    team = make_team(teams, "teamwork", [TeamMember(role="worker", effort="low")])
+    agents = AgentRegistry(config)
+    pin_role(agents, "worker", "lo")
+
+    def edit(selector):
+        write_profile(
+            agents,
+            AgentParams(
+                op="update", name="worker", suggested_model=selector, suggested_effort="high"
+            ),
+            creating=False,
+            scope="global",
+        )
+
+    def validate(provider, model_id):
+        assert provider == "test"  # A crossing may not even reach preparation.
+        return ModelSpec(provider=provider, model_id=model_id, reasoning_efforts=("low", "high"))
+
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", validate)
+    edit("test/attached")
+    stream = RecordingStream()
+    session = make_session(tmp_path, teams, stream, team=team.name, agents=agents)
+    try:
+        receipt = await _task_receipt(session, "worker", "fresh local preference")
+        await wait_for(lambda: bool(stream.requests_for("fresh local preference")))
+        assert stream.model_for("fresh local preference") == "test/attached"
+        assert stream.effort_for("fresh local preference") == "low"  # roster only overrides depth
+        assert "selection: role_suggestion" in receipt
+        # The move attestation is portable; the local provider grant isn't.
+        assert "role_suggestions" not in session._team_authority.record()
+        updated = teams.update_team(
+            team.id, TeamEditFields(members=[TeamMember(role="worker", tier="lo", effort="low")])
+        )
+        session.attach_team(updated)
+        pinned = await _task_receipt(session, "worker", "roster tier wins")
+        await wait_for(lambda: bool(stream.requests_for("roster tier wins")))
+        assert stream.model_for("roster tier wins") == LO and "selection: team" in pinned
+        updated = teams.update_team(
+            team.id, TeamEditFields(members=[TeamMember(role="worker", effort="low")])
+        )
+        session.attach_team(updated)
+    finally:
+        await session.dispose()
+
+    edit("ollama/not-attested")
+    # The constructor normally receives the registry before restoring. This
+    # fixture assigns it after construction, so bind through the production seam.
+    from local_operator.network.move_team import bind_runtime_authority
+
+    reopened = bind_runtime_authority(
+        tmp_path / "sess", teams.get_team(team.id), teams, agents, restoring=True
+    )
+    from local_operator.harness.subagent import (
+        qualify_member_suggestion,
+        resolve_member_model,
+    )
+
+    choice = qualify_member_suggestion(
+        resolve_member_model("worker", agent_registry=agents, bound_authority=reopened)
+    )
+    assert choice.selector == "test/attached" and choice.suggestion_status == "provider_ceiling"
+    from dataclasses import replace
+
+    replica = resolve_member_model(
+        "worker", agent_registry=agents, bound_authority=replace(reopened, explicit_local=False)
+    )
+    assert replica.selector == LO and replica.suggestion_status == "local_attach_required"
+
+
+@pytest.mark.asyncio
 async def test_restore_a_same_provider_tier_edit_reopens_on_the_new_tier(tmp_path, monkeypatch):
     """A tier-only roster edit to a tier on the SAME provider: the stored
     parent reopens bound to its team and the next launch runs on the edited tier.

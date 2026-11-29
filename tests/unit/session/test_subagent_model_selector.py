@@ -16,6 +16,7 @@ from local_operator.tools.builtin import (
 )
 from tests.unit.session.test_pinned_subagent_model import (
     MODEL,
+    OneShotStream,
     make_session,
     wait_for,
     write_model_choice_config,
@@ -71,6 +72,180 @@ async def launch(session, **options):
     job_id = details(result)["jobs"][0]["job_id"]
     await wait_for(lambda: row(session, job_id).status == "completed")
     return job_id, result
+
+
+@pytest.mark.asyncio
+async def test_role_suggestion_beats_shared_tier_but_not_explicit_choices(tmp_path, monkeypatch):
+    from local_operator.tools.agent_tool import AgentParams, write_profile
+
+    session = setup(tmp_path, monkeypatch)
+    suggested = ModelSpec(
+        provider="test",
+        model_id="role-model",
+        reasoning_efforts=("low", "high"),
+        reasoning_default_effort="low",
+        reasoning_effort="low",
+    )
+    calls = []
+    stream = OneShotStream()
+    session._stream_fn = stream
+
+    def validate(provider, model_id):
+        calls.append((provider, model_id))
+        return suggested if provider == suggested.provider else PIN
+
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", validate)
+    try:
+        write_profile(
+            session.agent_registry,
+            AgentParams(
+                op="update",
+                name="designer",
+                suggested_model="test/role-model",
+                suggested_effort="high",
+            ),
+            creating=False,
+            scope="global",
+        )
+        before = await launch(session, model="inherit")
+        assert "selection: explicit_inherit" in text(before[1])
+        tier = await launch(session, effort="hi")
+        assert row(session, tier[0]).model_label == "deepseek/deepseek-chat"
+        assert not calls  # Higher-priority choices never check the suggestion.
+
+        job_id, result = await launch(session)
+        assert row(session, job_id).model_label == "test/role-model"
+        assert "selection: role_suggestion" in text(result)
+        assert row(session, job_id).requested_effort == "high"
+        (request,) = [req for req in stream.requests if req.model.model_id == "role-model"]
+        assert request.model.reasoning_effort == "high"
+        assert request.model.reasoning_effort_model_only
+        assert calls == [("test", "role-model")]
+        # A similarly configured session still uses another persona's own tier.
+        untouched, outcome = await launch(session, agent="coder")
+        assert row(session, untouched).model_label != "test/role-model"
+        assert "role_suggestion" not in text(outcome)
+        assert calls == [("test", "role-model")]
+        resumed = await execute_hub(
+            "resume",
+            {"op": "resume", "to": [job_id], "message": "continue"},
+            None,
+            None,
+            session._build_tool_context(),
+        )
+        assert not resumed.is_error, text(resumed)
+        new_id = details(resumed)["job_ids"][0]
+        await wait_for(lambda: row(session, new_id).status == "completed")
+        assert row(session, new_id).model_label == "test/role-model"
+        assert "selection: role_suggestion" in text(resumed)
+        assert calls == [("test", "role-model")] * 2
+        explicit, receipt = await launch(session, model="deepseek/deepseek-chat")
+        assert row(session, explicit).model_label == "deepseek/deepseek-chat"
+        assert "selection: explicit_model" in text(receipt)
+        assert calls[-1] == ("deepseek", "deepseek-chat")
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_role_suggestion_refusal_uses_unchanged_fallback(tmp_path, monkeypatch):
+    from local_operator.agents import AgentEditFields
+    from local_operator.model.configure import ModelSelectionRefused
+    from local_operator.tools.agent_tool import AgentParams, write_profile
+
+    session = setup(tmp_path, monkeypatch)
+    stream = OneShotStream()
+    session._stream_fn = stream
+    calls = []
+
+    def refuse(provider, model_id):
+        calls.append((provider, model_id))
+        raise ModelSelectionRefused("provider_unusable", "offline test provider")
+
+    def update(**fields):
+        return write_profile(
+            session.agent_registry,
+            AgentParams(op="update", name="designer", **fields),
+            creating=False,
+            scope="global",
+        )
+
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", refuse)
+    try:
+        update(suggested_model="ollama/unconfigured", suggested_effort="high")
+        fallback, result = await launch(session)
+        assert row(session, fallback).model_label == "deepseek/deepseek-chat"
+        assert "selection: role" in text(result) and "local_not_configured" in text(result)
+        assert row(session, fallback).requested_effort is None and not calls
+
+        update(suggested_model="deepseek/ineligible")
+        fallback, result = await launch(session)
+        assert row(session, fallback).model_label == "deepseek/deepseek-chat"
+        assert (
+            "provider_unusable" in text(result) and row(session, fallback).requested_effort is None
+        )
+        assert calls == [("deepseek", "ineligible")]
+
+        calls.clear()
+        registry = session.agent_registry
+        role = registry.get_agent_by_name("designer")
+        # The hard sentinel is operator-authored; agent() must still reject it.
+        registry.update_agent(
+            role.id,
+            AgentEditFields(tags=["effort:default" if t == "effort:hi" else t for t in role.tags]),
+        )
+        inherited, receipt = await launch(session, model="openai/ignored")
+        assert row(session, inherited).model_label == f"{MODEL.provider}/{MODEL.model_id}"
+        assert "selection: role_inherit" in text(receipt)
+        # Existing exact-pick preparation is independent of the suggestion.
+        assert calls == [("openai", "ignored")]
+        calls.clear()
+        inherited, receipt = await launch(session)
+        assert "selection: role_inherit" in text(receipt) and not calls
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_specialist_suggestion_uses_exact_validator_and_is_not_a_silent_error(
+    tmp_path, monkeypatch
+):
+    from local_operator.tools.agent_tool import AgentParams, write_profile
+
+    session = setup(tmp_path, monkeypatch, choice="operator")
+    try:
+        write_profile(
+            session.agent_registry,
+            AgentParams(
+                op="create",
+                name="specialist-demo",
+                kind="specialist",
+                instructions="Review.",
+                suggested_model="test/specialist-model",
+            ),
+            creating=True,
+            scope="global",
+        )
+        # No catalogue/eligibility monkeypatch: the test provider needs no
+        # credentials, and its actual selector goes through the whole pipeline.
+        job_id, result = await launch(session, agent="specialist-demo")
+        assert row(session, job_id).model_label == "test/specialist-model"
+        assert "selection: role_suggestion" in text(result)
+
+        def fault(*_):
+            raise RuntimeError("synthetic validation fault")
+
+        monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", fault)
+        failed = await execute_task(
+            "launch",
+            {"label": "bad", "prompt": "go", "agent": "specialist-demo"},
+            None,
+            None,
+            session._build_tool_context(),
+        )
+        assert failed.is_error and "synthetic validation fault" in text(failed)
+    finally:
+        await session.dispose()
 
 
 @pytest.mark.asyncio

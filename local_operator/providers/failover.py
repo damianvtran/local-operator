@@ -3764,7 +3764,7 @@ def _pinned_fallback_disabled_error(pin_selector: str, error: ProviderError) -> 
     )
 
 
-def _carried_effort(base: ModelSpec, target_provider: str) -> str | None:
+def _carried_effort(base: ModelSpec, target_provider: str, target_model: str) -> str | None:
     """The level a hop may carry from ``base`` onto ``target_provider``.
 
     An AGGREGATOR target may receive a user's CHOICE but never an automatic
@@ -3817,6 +3817,11 @@ def _carried_effort(base: ModelSpec, target_provider: str) -> str | None:
     """
     if base.reasoning_effort is None:
         return None
+    if base.reasoning_effort_model_only:
+        # A credential retry of the same model is still the suggested route.
+        if (base.provider, base.model_id) != (target_provider, target_model):
+            return None
+        return base.reasoning_effort
     # Imported at call time, like the sibling `build_model_spec` import below:
     # `registry` is a heavier module and this one sits on the request path.
     from local_operator.providers.registry import AGGREGATOR_PROVIDERS
@@ -3921,7 +3926,8 @@ def spec_for_target(base: ModelSpec, target: FallbackTarget) -> ModelSpec:
                 else resolve_effort_in(
                     target_spec.reasoning_efforts,
                     target_spec.reasoning_default_effort,
-                    _carried_effort(base, provider) or target_spec.reasoning_effort,
+                    _carried_effort(base, target_spec.provider, target_spec.model_id)
+                    or target_spec.reasoning_effort,
                 )
             ),
             # Fast mode carries as a session PREFERENCE but is clamped by what

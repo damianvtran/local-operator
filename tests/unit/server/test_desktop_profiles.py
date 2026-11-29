@@ -22,7 +22,7 @@ from local_operator.server.routes import (
     desktop_sessions,
 )
 from local_operator.session.catalog import CatalogEntry, load_catalog
-from local_operator.teams import TeamRegistry
+from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
 
 pytestmark = pytest.mark.asyncio
 
@@ -57,6 +57,82 @@ async def api(tmp_path: Path, monkeypatch):
         yield client, tmp_path
     if hasattr(app.state, "desktop_sessions"):
         await app.state.desktop_sessions.close()
+
+
+async def test_role_suggestion_roundtrips_and_projects_effective_model(api, monkeypatch):
+    from local_operator.harness.types import ModelSpec
+    from local_operator.model.configure import ModelSelectionRefused
+
+    client, root = api
+    created = await client.post(
+        "/v1/desktop/profiles",
+        json=mutation(name="role-test", description="Reviews.", instructions="Review."),
+    )
+    assert created.status_code == 200, created.text
+    path = "/v1/desktop/profiles/role-test"
+    denied = await client.patch(
+        path,
+        json=mutation(suggested_model="test/not-authorized"),
+        headers={"Authorization": "Bearer wrong"},
+    )
+    assert denied.status_code == 401
+    revision = (await client.get(path)).json()["result"]["definition_revision"]
+    invalid = await client.patch(path, json=mutation(suggested_model="DO-NOT-ECHO/x"))
+    assert invalid.status_code == 422 and "DO-NOT-ECHO" not in invalid.text
+    saved = await client.patch(
+        path, json=mutation(suggested_model="noop/local-route", suggested_effort="high")
+    )
+    assert saved.status_code == 200, saved.text
+    stale = await client.patch(
+        path, json=mutation(suggested_effort="low", expected_definition_revision=revision)
+    )
+    assert stale.status_code == 409
+    omitted = await client.patch(path, json=mutation(description="New description."))
+    assert omitted.status_code == 200
+    stored = (await client.get(path)).json()["result"]
+    assert (stored["suggested_model"], stored["suggested_effort"]) == ("test/local-route", "high")
+
+    teams = TeamRegistry(root)
+    teams.create_team(
+        TeamEditFields(
+            name="team-suggest", manager="manager", members=[TeamMember(role="role-test")]
+        )
+    )
+    spec = ModelSpec(provider="test", model_id="local-route", reasoning_efforts=("low", "high"))
+    monkeypatch.setattr(
+        "local_operator.mobile.peer_model.validate_peer_selection", lambda *args: spec
+    )
+    report = "/v1/desktop/teams/team-suggest/effective"
+    response = await client.get(report)
+    assert response.status_code == 200, response.text
+    member = response.json()["result"]["members"][0]
+    assert member["model"] == {
+        "value": "test/local-route",
+        "source": "session",
+        "selection_source": "role_suggestion",
+    }
+    assert member["effort"] == {
+        "value": "high",
+        "requested": "high",
+        "source": "model_default",
+        "selection_source": "role_suggestion",
+    }
+
+    def unavailable(*args):
+        raise ModelSelectionRefused(
+            "provider_unusable", "do not put raw exception text on the wire"
+        )
+
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", unavailable)
+    member = (await client.get(report)).json()["result"]["members"][0]
+    assert member["available"] and member["model"]["value"] is None
+    assert member["suggestion_status"] == "provider_unusable" and member["effort"]["value"] is None
+    cleared = await client.patch(
+        path, json=mutation(suggested_model="inherit", suggested_effort="inherit")
+    )
+    assert cleared.status_code == 200
+    stored = (await client.get(path)).json()["result"]
+    assert stored["suggested_model"] is stored["suggested_effort"] is None
 
 
 async def test_corrupt_installed_profile_cannot_fall_back_during_read_or_start(api):

@@ -12,7 +12,9 @@ import logging
 import os
 import re
 import stat
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
+from dataclasses import field as dataclass_field
+from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
@@ -655,6 +657,10 @@ def _role_digest(profile: AgentProfile | None, prompt: str) -> str:
     # ceiling check had already accepted it.
     profile_data.pop("tools", None)
     profile_data.pop("may_delegate", None)
+    # These preferences are authorized in the local binding only. A mesh
+    # arrival compares portable role identity, never another node's choices.
+    profile_data.pop("suggested_model", None)
+    profile_data.pop("suggested_effort", None)
     return digest_of({"profile": profile_data, "prompt": prompt})
 
 
@@ -734,6 +740,9 @@ class TeamAuthority:
     #: :func:`bind_runtime_authority`, so the default is the closed one: see
     #: :func:`live_member_roster` for what it gates.
     explicit_local: bool = False
+    #: The provider/model defaults armed by a local attach. This never appears
+    #: in ``record()`` (the record used to authorize moves).
+    role_suggestions: dict[str, tuple[str, str | None]] = dataclass_field(default_factory=dict)
 
     def record(self) -> dict[str, Any]:
         return {
@@ -1467,7 +1476,14 @@ def bind_runtime_authority(
     explicit_local = not restoring or (
         isinstance(expected, dict) and expected.get("explicit_local") is True
     )
-    snapshot = replace(snapshot, explicit_local=explicit_local)
+    suggestions = {}
+    if explicit_local:
+        suggestions = (
+            _read_local_role_suggestions(expected)
+            if restoring
+            else _attached_role_suggestions(snapshot, agents)
+        )
+    snapshot = replace(snapshot, explicit_local=explicit_local, role_suggestions=suggestions)
     if directory is not None:
         # Tightening must survive reopen and the next hop. In particular, an
         # intermediate owner's reopened brief is not pinned to an old digest.
@@ -1478,6 +1494,7 @@ def bind_runtime_authority(
                 "explicit_local": explicit_local,
                 MEMBER_TIERS_KEY: _member_tiers(snapshot),
                 ROLE_EFFORTS_KEY: _role_efforts(snapshot),
+                **({ROLE_SUGGESTIONS_KEY: suggestions} if suggestions else {}),
             },
         )
     return snapshot
@@ -1587,6 +1604,79 @@ def _with_recorded_tiers(authority: TeamAuthority, expected: Any) -> TeamAuthori
 #: Binding key for each role's attested ``effort:`` tag (roles and manager).
 #: Local journal only, like :data:`MEMBER_TIERS_KEY`.
 ROLE_EFFORTS_KEY = "role_efforts"
+
+
+ROLE_SUGGESTIONS_KEY = "role_suggestions"
+
+
+def _read_local_role_suggestions(binding: Any) -> dict[str, tuple[str, str | None]]:
+    """Never rearm a local provider from live rows during a restore or move."""
+    from local_operator.model.effort import TIER_EFFORTS
+    from local_operator.model.suggestion import role_suggestion_selector
+
+    recorded = binding.get(ROLE_SUGGESTIONS_KEY) if isinstance(binding, dict) else None
+    if not isinstance(recorded, dict):
+        return {}
+    choices: dict[str, tuple[str, str | None]] = {}
+    for name, pair in recorded.items():
+        if not (
+            isinstance(name, str)
+            and isinstance(pair, list)
+            and len(pair) == 2
+            and isinstance(pair[0], str)
+            and (pair[1] is None or pair[1] in TIER_EFFORTS)
+        ):
+            continue
+        try:
+            model = role_suggestion_selector(pair[0])
+        except ValueError:
+            continue
+        choices[name.casefold()] = model, pair[1]
+    return choices
+
+
+def _attached_role_suggestions(
+    authority: TeamAuthority, registry: Any
+) -> dict[str, tuple[str, str | None]]:
+    from local_operator.harness.subagent import _profile_suggestion
+
+    entries = [*authority.roles.items(), (str(authority.manager[0]["name"]), authority.manager)]
+    return _read_local_role_suggestions(
+        {
+            ROLE_SUGGESTIONS_KEY: {
+                name: list(_profile_suggestion(name, data[1], registry))
+                for name, data in entries
+                if data[0]["kind"] != PLAIN_ROLE
+            }
+        }
+    )
+
+
+def bound_role_suggestion(
+    authority: TeamAuthority, role: str, live: tuple[str | None, str | None]
+) -> tuple[tuple[str | None, str | None], str]:
+    """Only a local attach can arm a new provider on an already bound team.
+
+    Restore keeps the original ceiling; a live edit on the SAME provider or
+    a clear is safe. On a crossing keep the attested candidate, as for tiers.
+    A replica never uses a local or remote role suggestion without reattachment.
+    """
+    if live[0] is None:
+        return (None, None), ""
+    if not authority.explicit_local:
+        return (None, None), "local_attach_required"
+    snapshot = authority.role_suggestions.get(role.casefold())
+    if snapshot is not None:
+        from local_operator.model.suggestion import role_suggestion_selector
+
+        try:
+            selector = role_suggestion_selector(live[0])
+        except ValueError:
+            return snapshot, "invalid_selector"
+        if selector.partition("/")[0] == snapshot[0].partition("/")[0]:
+            return (selector, live[1]), ""
+        return snapshot, "provider_ceiling"
+    return (None, None), "local_attach_required"
 
 
 def _role_efforts(authority: TeamAuthority) -> dict[str, str | None]:

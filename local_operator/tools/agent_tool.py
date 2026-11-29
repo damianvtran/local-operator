@@ -193,6 +193,33 @@ class AgentParams(BaseModel):
         ),
     )
 
+    suggested_model: str | None = Field(
+        default=None,
+        description="Local delegation default <provider>/<id>; 'inherit' clears (create/update).",
+    )
+    suggested_effort: str | None = Field(
+        default=None,
+        description="Reasoning on suggested model, e.g. high; 'inherit' clears (create/update).",
+    )
+
+    @field_validator("suggested_model", "suggested_effort")
+    @classmethod
+    def _suggestion_fields(cls, value: str | None, info: ValidationInfo) -> str | None:
+        from local_operator.model.effort import TIER_EFFORTS
+        from local_operator.model.suggestion import (
+            CLEAR_ROLE_SUGGESTION,
+            role_suggestion_selector,
+        )
+
+        if value is None or value.strip().lower() == CLEAR_ROLE_SUGGESTION:
+            return None if value is None else CLEAR_ROLE_SUGGESTION
+        if info.field_name == "suggested_model":
+            return role_suggestion_selector(value)
+        level = value.strip().lower()
+        if level not in TIER_EFFORTS:
+            raise ValueError(f"suggested_effort must be {'|'.join(TIER_EFFORTS)} or 'inherit'")
+        return level
+
     saver: Literal["on", "off", "inherit"] | None = Field(
         default=None,
         description="create/update: pin Radient Saver for this role; inherit clears it.",
@@ -777,6 +804,16 @@ def _inline_or_pointer(field: str, value: str, used: int) -> tuple[str, bool]:
     return field_pointer(field, value), True
 
 
+def _suggestion_fields_text(profile: Any) -> str:
+    from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+    return "".join(
+        f"{field}: {value}\n"
+        for field in ROLE_SUGGESTION_FIELDS
+        if (value := getattr(profile, field, ""))
+    )
+
+
 async def _op_show(
     context: ToolContext | None,
     tool_call_id: str,
@@ -814,8 +851,10 @@ async def _op_show(
                 f"scope: {scope_words(row_scope(registry, specialist))}\n"
                 f"revision: {revision}\n"
                 f"when to use: {specialist.description or '(unstated)'}\n"
-                "tools: full inventory\n\n"
+                "tools: full inventory\n"
             )
+            head += _suggestion_fields_text(specialist)
+            head += "\n"
             # Lossless authoring read (``profile_text_edits`` rule 1): whole
             # while replay-safe, else a pointer to its pages -- never clipped.
             rendered, paged = _inline_or_pointer("instructions", stored, len(head))
@@ -868,6 +907,7 @@ async def _op_show(
     )
     if profile.effort:
         header.append(f"effort: {profile.effort}")
+    header.extend(_suggestion_fields_text(profile).splitlines())
     if field is not None:
         if row_revision is None:
             # A packaged starter (not installed) has no registry revision; its
@@ -1897,6 +1937,19 @@ def _write_profile_locked(
             "run of this profile, so they must stay short."
         )
 
+    from local_operator.model.suggestion import (
+        CLEAR_ROLE_SUGGESTION,
+        ROLE_SUGGESTION_FIELDS,
+    )
+
+    # Routing fields are independent of the profile's tier and startup model.
+    # Omission (including null) is a patch no-op; the explicit sentinel clears.
+    suggestion_patch = {
+        field: "" if value == CLEAR_ROLE_SUGGESTION else value
+        for field in ROLE_SUGGESTION_FIELDS
+        if (value := getattr(params, field)) is not None
+    }
+
     # An UPDATE merges onto the stored profile; only a CREATE starts from
     # nothing. Rebuilding the tags from this call's params alone silently
     # stripped whatever it did not mention — so refining a reviewer's wording
@@ -2078,17 +2131,23 @@ def _write_profile_locked(
     # WHERE THIS WRITE LANDS. A create goes where the caller asked; an update
     # goes to the row's owner. The export layer and the TUI both rely on this
     # being the same answer the composite's update uses.
-    target: str = row_scope(registry, existing) if existing is not None else scope
-    if context is not None and target == "global" and not authorized_by and not consent_checked:
+    target: Scope = row_scope(registry, existing) if existing is not None else scope
+    if (
+        context is not None
+        and not authorized_by
+        and (suggestion_patch or (target == "global" and not consent_checked))
+    ):
         # THE TOOL-ISSUED ACCOUNT WRITE. Applies to update AND create: a create
         # only lands global when the caller passed scope='global', which the
         # tool layer has already asked the user about; an update lands global
-        # because the row is the user's, and that is still a model-initiated
-        # mutation of shared state. Session writes need no consent.
+        # because the row is the user's. Normal session writes need no consent;
+        # a provider preference requires an explicit decision in either scope.
         intent = DurableWriteIntent(
             kind="agent",
             operation="update" if existing is not None else "create",
             name=name,
+            operator_only=bool(suggestion_patch),
+            scope=target,
         )
         raise ValueError(durable_write_refusal(intent))
 
@@ -2108,6 +2167,10 @@ def _write_profile_locked(
                 "tags": tags,
                 "categories": categories,
                 "model": existing.model if existing is not None else "",
+                **{
+                    key: suggestion_patch.get(key, getattr(existing, key, ""))
+                    for key in ROLE_SUGGESTION_FIELDS
+                },
                 "instructions": instructions
                 or (registry.get_agent_system_prompt(existing.id) if existing is not None else ""),
             }
@@ -2125,6 +2188,7 @@ def _write_profile_locked(
                 # ("" is the reset spelling); a provided one is validated by
                 # ``create_agent`` against the shared rule.
                 label=params.label,
+                **suggestion_patch,
             )
         )
     else:
@@ -2135,6 +2199,7 @@ def _write_profile_locked(
             "tags": tags,
             "categories": categories,
             "label": params.label,
+            **suggestion_patch,
         }
         if profile.description:
             overrides["description"] = profile.description
@@ -2160,6 +2225,8 @@ _SAVE_FIELDS: tuple[tuple[str, str | None], ...] = (
     ("description", "description"),
     ("instructions", "instructions"),
     ("effort", "effort"),
+    ("suggested_model", "suggested_model"),
+    ("suggested_effort", "suggested_effort"),
     ("tools", "tools"),
     ("delegate", "delegate"),
     ("action_class", "action_class"),
@@ -2279,8 +2346,8 @@ def _agent_proposal(
         "operation": "create" if creating else "update",
         "target_id": after["id"],
         "name": after["name"],
-        "before": before,
-        "after": after,
+        "before": AgentImage.model_validate(before).model_dump(mode="json") if before else None,
+        "after": AgentImage.model_validate(after).model_dump(mode="json"),
     }
 
 
@@ -2464,6 +2531,7 @@ def _account_save_receipt(
         raw = plan.backup_payload["row"]
         inverse = {key: raw[key] for key in AgentImage.model_fields if key != "instructions"}
         inverse["instructions"] = plan.backup_payload["instructions"]
+        inverse = AgentImage.model_validate(inverse).model_dump(mode="json")
         body = dict(plan.backup_payload, saved_revision=revision)
         descriptor = register(
             root=Path(registry.config_dir),
@@ -2545,6 +2613,7 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
     changes = tuple(
         key for key, _ in _SAVE_FIELDS if key in before and before[key] != fields.get(key)
     )
+    from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
     from local_operator.profile_scope import profile_field_label
     from local_operator.profile_text_edits import stats_heading
 
@@ -2572,8 +2641,10 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
         if key != "instructions"
     }
     before_image["instructions"] = registry.get_agent_system_prompt(agent_id)
-    after_image = {key: row[key] for key in AgentImage.model_fields if key != "instructions"}
+    after_image = {key: row[key] for key in AgentImage.model_fields if key in row}
     after_image["instructions"] = str(record.get("instructions") or "")
+    before_image = AgentImage.model_validate(before_image).model_dump(mode="json")
+    after_image = AgentImage.model_validate(after_image).model_dump(mode="json")
     intent = DurableWriteIntent(
         kind="agent",
         operation="revert",
@@ -2581,6 +2652,9 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
         changes=changes,
         summary="\n".join(summary_lines),
         base_revision=str(saved),
+        operator_only=any(
+            before_image.get(key) != after_image.get(key) for key in ROLE_SUGGESTION_FIELDS
+        ),
         proposal={
             "profile_kind": "agent",
             "operation": "revert",
@@ -3049,25 +3123,37 @@ async def _op_write(
     # first would replace that answer with a scope question the caller did not ask
     # and cannot act on.
     writable_here = existing is None or is_role(existing) or is_specialist(existing)
+    from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+    routing_edit = any(getattr(params, key) is not None for key in ROLE_SUGGESTION_FIELDS)
     authorized_by: str | None = None
+    save: _AccountSave | None = None
     account_save: _AccountSave | None = None
-    if target == "global" and writable_here and needs_durable_consent(registry, params.scope):
+    if writable_here and (
+        routing_edit or (target == "global" and needs_durable_consent(registry, params.scope))
+    ):
         # THE ASK HAPPENS HERE, before any mutation, and only where the target is
         # known. ``write_profile`` re-checks the RESULT of this answer under the
         # write lock, so a row that changed owner between the two calls cannot
         # slip an unconsented account write through.
         try:
-            account_save = _plan_account_save(registry, existing, params)
+            save = _plan_account_save(registry, existing, params)
+            if target == "global":
+                account_save = save
         except Exception as error:  # noqa: BLE001 — an unreadable row is a refusal
             return _error(tool_call_id, "agent", f"could not read {name!r}: {error}")
         intent = DurableWriteIntent(
             kind="agent",
             operation="update" if not creating else "create",
             name=name,
-            changes=account_save.changes,
-            summary=account_save.summary,
-            base_revision=account_save.base_revision,
-            proposal=_agent_proposal(registry, params, creating, scope),
+            changes=save.changes,
+            summary=save.summary,
+            base_revision=save.base_revision,
+            scope=target,
+            operator_only=routing_edit,
+            proposal=(
+                _agent_proposal(registry, params, creating, scope) if not routing_edit else None
+            ),
             tool_call_id=tool_call_id,
         )
         authorized_by, reason = await durable_write_decision(context, intent)
@@ -3082,9 +3168,7 @@ async def _op_write(
             creating=creating,
             scope=scope,  # type: ignore[arg-type]
             authorized_by=authorized_by,
-            expected_definition_revision=(
-                account_save.base_revision if account_save is not None else None
-            ),
+            expected_definition_revision=save.base_revision if save is not None else None,
             before_write=(
                 (lambda: _require_backup(context, registry, existing, account_save, authorized_by))
                 if account_save is not None and existing is not None
