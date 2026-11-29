@@ -26,6 +26,7 @@ from local_operator.mobile.daemon import (
 )
 from local_operator.mobile.stream_text import (
     MAX_FRAME_CHARS,
+    STREAM_TEXT_MIN_INTERVAL_S,
     STREAM_TEXT_V1,
     StreamTextCursor,
     StreamTextMailbox,
@@ -292,3 +293,43 @@ async def test_a_stream_that_did_not_opt_in_gets_no_mailbox() -> None:
     assert isinstance(queue, _LatestProjectionQueue) and queue.stream_text is None
     await stream.aclose()
     await daemon.close_phone_views()
+
+
+# -- the whole path: runtime socket -> daemon dial -> a viewer's mailbox ------
+
+
+@pytest.mark.asyncio
+async def test_dial_forwards_runtime_pieces_to_opted_in_viewers_only() -> None:
+    """The relay's dial loop is the hop between the two halves above: a piece the
+    runtime sends must land in the mailbox of a viewer that opted in, and a
+    legacy viewer's queue must stay untouched."""
+    from local_operator.mobile.daemon import _dial
+
+    handle = _Handle()
+    server = RuntimeServer(handle, kind="daemon")
+    await server.start_in_process()
+    daemon = MobileDaemon(password="pw", dial_registrants=False)
+    task: asyncio.Task[None] | None = None
+    try:
+        record = server._record
+        entry = SessionEntry(record)
+        daemon.table.entries[record.pid] = entry
+        opted_in, legacy = _LatestProjectionQueue(), _LatestProjectionQueue()
+        opted_in.stream_text = StreamTextMailbox()
+        daemon.table.session_subscribers[record.session_id] = {opted_in, legacy}
+        task = asyncio.create_task(_dial(daemon, entry))
+        await asyncio.wait_for(entry.ready.wait(), 5)  # the welcome landed: the dial is live
+        handle.grow("Hello ")
+        handle.grow("world")
+        mailbox = opted_in.stream_text
+        await asyncio.wait_for(mailbox.wake.wait(), 5)
+        await asyncio.sleep(STREAM_TEXT_MIN_INTERVAL_S * 3)  # the trailing pass
+        pieces = mailbox.drain()
+        assert pieces and pieces[0]["id"] == "row" and pieces[0]["offset"] == 0
+        assert "".join(piece["text"] for piece in pieces) == "Hello world"
+        assert legacy.stream_text is None  # a viewer that did not opt in holds no mailbox
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await server.aclose()
