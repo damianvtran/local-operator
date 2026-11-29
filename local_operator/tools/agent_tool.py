@@ -161,17 +161,11 @@ class AgentParams(BaseModel):
     query: str | None = Field(default=None, description="search: the task, in a sentence.")
     description: str | None = Field(
         default=None,
-        description=(
-            "create/update: when to use it. Semantic routing matches this: "
-            "write the trigger, not a job title."
-        ),
+        description="create/update: when to use the profile.",
     )
     instructions: str | None = Field(
         default=None,
-        description=(
-            "create/update: short imperatives prepended and billed each turn; "
-            "team briefs add, never replace."
-        ),
+        description="create/update: short imperatives prepended each turn.",
     )
     tools: list[str] | None = Field(
         default=None,
@@ -300,27 +294,15 @@ class AgentParams(BaseModel):
 
     delegate: bool | None = Field(
         default=None,
-        description=(
-            "create/update on a ROLE: may it launch subagents? "
-            "Default no; only coordinating roles should. A specialist cannot."
-        ),
+        description="create/update on a role: allow delegation (default no).",
     )
     action_class: Literal["reactive", "proactive"] | None = Field(
         default=None,
-        description=(
-            # The full rationale lives in the tool:// notes (tool_docs.py); the
-            # wire keeps only the rule, trimmed for the start-context budget.
-            "create/update: 'reactive' (default) or 'proactive' — ONLY when the "
-            "user clearly asked for a proactive use case (it messages them unprompted)."
-        ),
+        description="'proactive' only when the user clearly asked; default reactive.",
     )
     kind: Literal["role", "specialist"] | None = Field(
         default=None,
-        description=(
-            "create: 'role' (default; a task(agent=...) target) or "
-            "'specialist' (a durable named agent, may sit on a team roster). "
-            "Fixed after create."
-        ),
+        description="create: role (default) or specialist; fixed after create.",
     )
     scope: Literal["global", "session"] | None = Field(
         default=None,
@@ -2253,6 +2235,11 @@ class _AccountSave:
     backup_payload: dict[str, Any] | None = None
     after_image: dict[str, Any] | None = None
     post_revision: str | None = None
+    routing_summary: tuple[str, ...] = ()
+
+    @property
+    def full_summary(self) -> str:
+        return "\n".join(part for part in (*self.routing_summary, self.summary) if part)
 
 
 #: How an agent should put a filed proposal to the user. WHY: an agent once
@@ -2351,9 +2338,29 @@ def _agent_proposal(
     }
 
 
+def _routing_change_line(field: str, before: Any, after: Any) -> str:
+    from local_operator.model.suggestion import (
+        CLEAR_ROLE_SUGGESTION,
+        role_suggestion_label,
+    )
+
+    def display(value: Any) -> str:
+        if not value or value == CLEAR_ROLE_SUGGESTION:
+            return "(unset)"
+        # Typed edits are bounded already, but the before side came from disk.
+        if field == "suggested_model":
+            return role_suggestion_label(str(value))
+        from local_operator.model.effort import TIER_EFFORTS
+
+        return value if value in TIER_EFFORTS else "(invalid depth)"
+
+    return f"{field}: {display(before)} -> {display(after)}"
+
+
 def _plan_account_save(registry: Any, existing: Any, params: AgentParams) -> _AccountSave:
     """Diff the proposed fields against the stored row (``existing`` may be None)."""
     from local_operator.hub_sync.definition import definition_revision
+    from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
 
     before: dict[str, Any] = {}
     base_revision: str | None = None
@@ -2364,10 +2371,14 @@ def _plan_account_save(registry: Any, existing: Any, params: AgentParams) -> _Ac
         base_revision = definition_revision("agent", str(existing.id), before)
     changes = tuple(field for field, _key in _SAVE_FIELDS if getattr(params, field) is not None)
     lines: list[str] = []
+    routing_summary: list[str] = []
     instruction_section = ""
     for field, key in _SAVE_FIELDS:
         new = getattr(params, field)
         if new is None:
+            continue
+        if field in ROLE_SUGGESTION_FIELDS:
+            routing_summary.append(_routing_change_line(field, before.get(field), new))
             continue
         if field == "instructions":
             from local_operator.profile_text_edits import stats_heading
@@ -2400,6 +2411,7 @@ def _plan_account_save(registry: Any, existing: Any, params: AgentParams) -> _Ac
         summary="\n".join(lines),
         base_revision=base_revision,
         before=before,
+        routing_summary=tuple(routing_summary),
     )
 
 
@@ -2501,7 +2513,7 @@ def _account_save_receipt(
     from local_operator.profile_scope import profile_diff_summary, update_profile_backup
 
     details["fields"] = list(plan.changes)
-    details["diff"] = plan.summary.splitlines()
+    details["diff"] = plan.full_summary.splitlines()
     revision: str | None = plan.post_revision
     try:
         row = registry.get_agent_by_name(name)
@@ -2514,7 +2526,7 @@ def _account_save_receipt(
     details["revision"] = revision
     details["backup_id"] = plan.backup_id
     if not plan.backup_id:
-        return "\n" + profile_diff_summary(plan.summary)
+        return "\n" + profile_diff_summary(plan.full_summary)
     session_dir = getattr(context, "session_dir", None) if context is not None else None
     update_profile_backup(session_dir, plan.backup_id, saved_revision=revision)
     details["revert"] = {"op": "revert", "backup_id": plan.backup_id}
@@ -2549,7 +2561,7 @@ def _account_save_receipt(
 
     return (
         "\n"
-        + profile_diff_summary(plan.summary)
+        + profile_diff_summary(plan.full_summary)
         + f"\nRevert with agent(op='revert', backup_id='{plan.backup_id}')."
     )
 
@@ -2618,9 +2630,12 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
     from local_operator.profile_text_edits import stats_heading
 
     summary_lines: list[str] = []
+    routing_summary: list[str] = []
     instruction_section = ""
     for key in changes:
-        if key == "instructions":
+        if key in ROLE_SUGGESTION_FIELDS:
+            routing_summary.append(_routing_change_line(key, fields.get(key), before.get(key)))
+        elif key == "instructions":
             old_text, new_text = str(fields.get(key) or ""), str(before.get(key) or "")
             rendered, _ = _instruction_diff(old_text, new_text, fromfile="before", tofile="after")
             # Canonical counts, section last (see ``profile_diff_summary``).
@@ -2651,6 +2666,7 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
         name=str(fields["name"]),
         changes=changes,
         summary="\n".join(summary_lines),
+        routing_summary=tuple(routing_summary),
         base_revision=str(saved),
         operator_only=any(
             before_image.get(key) != after_image.get(key) for key in ROLE_SUGGESTION_FIELDS
@@ -2696,7 +2712,7 @@ async def _op_revert(context: ToolContext | None, tool_call_id: str, backup_id: 
             "authorized_by": authorized_by,
             "reverted_backup_id": backup_id,
             "fields": list(changes),
-            "diff": "\n".join(summary_lines).splitlines(),
+            "diff": [*routing_summary, *"\n".join(summary_lines).splitlines()],
         },
     )
 
@@ -3083,9 +3099,18 @@ async def _op_write(
         return _error(
             tool_call_id, "agent", "no agent registry attached to this session; cannot save roles."
         )
+    from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
     name = (params.name or "").strip()
     scope = tool_write_scope(registry, params.scope)
+    routing_edit = any(getattr(params, key) is not None for key in ROLE_SUGGESTION_FIELDS)
     try:
+        if routing_edit:
+            # Revert and desktop edits use separate registry handles. Consent
+            # must describe the current row, not an interval-cached before-image.
+            refresh = getattr(registry, "refresh_now", None)
+            if callable(refresh):
+                refresh()
         existing = registry.get_agent_by_name(name)
     except Exception:  # noqa: BLE001 — an unreadable owner is treated as the account
         existing = None
@@ -3123,9 +3148,18 @@ async def _op_write(
     # first would replace that answer with a scope question the caller did not ask
     # and cannot act on.
     writable_here = existing is None or is_role(existing) or is_specialist(existing)
-    from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
-
-    routing_edit = any(getattr(params, key) is not None for key in ROLE_SUGGESTION_FIELDS)
+    if routing_edit and not creating and existing is None and name:
+        # An approval cannot turn a packaged starter into an installed row.
+        # Install explicitly in the desired scope before proposing an update.
+        remedy = (
+            f" Install it first with agent(op='install', name={name!r}, scope={scope!r}), "
+            "then set the suggestion and ask for approval."
+            if load_seed(name) is not None
+            else " Create or install the role before setting its suggestion."
+        )
+        return _error(
+            tool_call_id, "agent", f"no registered profile named {name!r} to update." + remedy
+        )
     authorized_by: str | None = None
     save: _AccountSave | None = None
     account_save: _AccountSave | None = None
@@ -3148,6 +3182,7 @@ async def _op_write(
             name=name,
             changes=save.changes,
             summary=save.summary,
+            routing_summary=save.routing_summary,
             base_revision=save.base_revision,
             scope=target,
             operator_only=routing_edit,
@@ -3528,11 +3563,7 @@ def build_agent_tool(context: ToolContext) -> AgentTool | None:
         # slimming wave (audit item 2) — the enum literals and the Ops section
         # still carry every op. The specialist sentence moved to the doc's
         # notes for the same reason.
-        description=(
-            "Reusable agent profiles: delegation roles (reviewer, coder, "
-            "architect, manager, designer, scout) and specialists with their "
-            "own instruction sets; launch a role with task(agent='<name>')."
-        ),
+        description="Reuse or author roles and specialists; launch via task(agent='<name>').",
         parameters=parameters,
         # Writes land in the user's own configuration directory, never in the
         # workspace, and are trivially reversible by editing the profile back.

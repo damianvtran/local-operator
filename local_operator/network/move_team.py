@@ -242,7 +242,7 @@ def _grandfather_fork(parent: Path, child: Path) -> bool:
 
         AgentRegistry(parent.parent.parent).require_complete_metadata()
         authorize_named_team(
-            parent.parent.parent, child, stored.team
+            parent.parent.parent, child, stored.team, legacy_migration=True
         )  # parent = <root>/sessions/<id>
     except Exception as error:  # noqa: BLE001 — any failure keeps the fail-closed record
         logger.info("fork of legacy session %s not grandfathered: %s", parent.name, error)
@@ -504,7 +504,9 @@ def grandfather_legacy_local(
     if team is None:
         return False
     try:
-        bind_runtime_authority(directory, team, registry, agents, restoring=False)
+        bind_runtime_authority(
+            directory, team, registry, agents, restoring=False, legacy_migration=True
+        )
     except Exception as error:  # noqa: BLE001 — no binding written means no authority
         logger.warning("legacy session %s not grandfathered: %s", Path(directory).name, error)
         return False
@@ -1393,7 +1395,9 @@ def is_pending_definition(error: BaseException) -> bool:
     return isinstance(error, _DefinitionNotLoaded)
 
 
-def authorize_named_team(root: Path, directory: Path, name: str) -> str:
+def authorize_named_team(
+    root: Path, directory: Path, name: str, *, legacy_migration: bool = False
+) -> str:
     from local_operator.agents import AgentRegistry
     from local_operator.teams import TeamRegistry
 
@@ -1401,7 +1405,14 @@ def authorize_named_team(root: Path, directory: Path, name: str) -> str:
     team = _resolve(registry, name)
     if team is None:
         raise TeamIdentityRefused(name, "team definition is unavailable")
-    bind_runtime_authority(directory, team, registry, AgentRegistry(root), restoring=False)
+    bind_runtime_authority(
+        directory,
+        team,
+        registry,
+        AgentRegistry(root),
+        restoring=False,
+        legacy_migration=legacy_migration,
+    )
     return team.name
 
 
@@ -1413,6 +1424,7 @@ def bind_runtime_authority(
     *,
     restoring: bool,
     readonly_shell: bool = False,
+    legacy_migration: bool = False,
     pending_move: PendingMovedTeam | None = None,
     pending_local_instructions: PendingLocalInstructions | None = None,
 ) -> TeamAuthority:
@@ -1425,8 +1437,9 @@ def bind_runtime_authority(
         expected = _local_binding(directory)
         depth, confined = _recorded_limits(expected, root, team.manager)
     else:
-        # Only an explicit local attach starts a new authorization. Resume,
-        # fork and transit must only consume ceilings already written.
+        # A fresh local bind establishes the team definition. Legacy migration
+        # also needs that bind to keep the old team usable; it does not arm new
+        # role-suggestion providers (below).
         expected, depth, confined = None, read_max_team_depth(root), False
     if pending_move is not None and (not restoring or expected != pending_move.binding):
         raise TeamIdentityRefused(team.name)
@@ -1477,12 +1490,12 @@ def bind_runtime_authority(
         isinstance(expected, dict) and expected.get("explicit_local") is True
     )
     suggestions = {}
-    if explicit_local:
-        suggestions = (
-            _read_local_role_suggestions(expected)
-            if restoring
-            else _attached_role_suggestions(snapshot, agents)
-        )
+    if explicit_local and restoring:
+        suggestions = _read_local_role_suggestions(expected)
+    elif explicit_local and not legacy_migration:
+        # Grandfather the original team, not provider choices read only now.
+        # An empty ceiling survives the next restore/fork until local reattach.
+        suggestions = _attached_role_suggestions(snapshot, agents)
     snapshot = replace(snapshot, explicit_local=explicit_local, role_suggestions=suggestions)
     if directory is not None:
         # Tightening must survive reopen and the next hop. In particular, an

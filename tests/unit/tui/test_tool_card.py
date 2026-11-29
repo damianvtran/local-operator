@@ -2494,6 +2494,12 @@ def test_the_selection_note_lead_is_a_wrapped_harness_advisory() -> None:
     assert builtin_mod.SELECTION_NOTE_LEAD in _HARNESS_ADVISORY_LEADS
     note = builtin_mod._selection_note_line("team", HELD_BACK_REASON)
     assert note == "\n" + builtin_mod.SELECTION_NOTE_LEAD + HELD_BACK_REASON
+    # The suggestion already names the skipped value; no duplicate prefix.
+    suggestion = (
+        "skipped role suggestion ollama/new-model — still using test/local; re-attach via /team"
+    )
+    assert "  skipped role suggestion " in _HARNESS_ADVISORY_LEADS
+    assert builtin_mod._selection_note_line("role_suggestion", suggestion) == f"\n  {suggestion}"
 
 
 @pytest.mark.parametrize("width", [100, 150])

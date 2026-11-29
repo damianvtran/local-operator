@@ -59,11 +59,21 @@ async def api(tmp_path: Path, monkeypatch):
         await app.state.desktop_sessions.close()
 
 
-async def test_role_suggestion_roundtrips_and_projects_effective_model(api, monkeypatch):
+async def test_role_suggestion_is_read_only_in_desktop_and_projects_effective_model(
+    api, monkeypatch
+):
     from local_operator.harness.types import ModelSpec
     from local_operator.model.configure import ModelSelectionRefused
+    from local_operator.tools.agent_tool import execute_agent
+    from tests.unit.session.test_account_profile_consent import Gate, _context, _session
 
     client, root = api
+    refused_create = await client.post(
+        "/v1/desktop/profiles",
+        json=mutation(name="blocked", description="No.", instructions="No.", suggested_model=None),
+    )
+    assert refused_create.status_code == 422
+    assert AgentRegistry(root).get_agent_by_name("blocked") is None
     created = await client.post(
         "/v1/desktop/profiles",
         json=mutation(name="role-test", description="Reviews.", instructions="Review."),
@@ -76,17 +86,62 @@ async def test_role_suggestion_roundtrips_and_projects_effective_model(api, monk
         headers={"Authorization": "Bearer wrong"},
     )
     assert denied.status_code == 401
-    revision = (await client.get(path)).json()["result"]["definition_revision"]
-    invalid = await client.patch(path, json=mutation(suggested_model="DO-NOT-ECHO/x"))
-    assert invalid.status_code == 422 and "DO-NOT-ECHO" not in invalid.text
-    saved = await client.patch(
-        path, json=mutation(suggested_model="noop/local-route", suggested_effort="high")
-    )
-    assert saved.status_code == 200, saved.text
-    stale = await client.patch(
-        path, json=mutation(suggested_effort="low", expected_definition_revision=revision)
-    )
-    assert stale.status_code == 409
+    original = (await client.get(path)).json()["result"]
+    revision = original["definition_revision"]
+    for expected_revision in ({}, {"expected_definition_revision": revision}):
+        refused = await client.patch(
+            path,
+            json=mutation(
+                description="Must not apply.",
+                suggested_model={"input": "DO-NOT-ECHO"},
+                suggested_effort="high",
+                **expected_revision,
+            ),
+        )
+        assert refused.status_code == 422 and "DO-NOT-ECHO" not in refused.text
+        assert refused.json()["detail"] == {
+            "code": "profile_routing_read_only",
+            "tool": "agent",
+            "operation": "update",
+            "approval_required": True,
+        }
+        assert (await client.get(path)).json()["result"] == original
+
+    agents = AgentRegistry(root)
+    stores = {
+        "agents": agents,
+        "teams": TeamRegistry(root),
+        "session_dir": root / "sessions" / "edit",
+    }
+    gate = Gate()
+    session = _session(stores, gate=gate)
+    try:
+        ctx = _context(session, stores)
+        args = dict(
+            op="update",
+            name="role-test",
+            scope="global",
+            suggested_model="noop/local-route",
+            suggested_effort="high",
+        )
+        saved = await execute_agent("save", args, None, None, ctx)
+        assert not saved.is_error and saved.details is not None, saved.content
+        backup_id = saved.details["backup_id"]
+        stored = (await client.get(path)).json()["result"]
+        assert (stored["suggested_model"], stored["suggested_effort"]) == (
+            "test/local-route",
+            "high",
+        )
+        reverted = await execute_agent(
+            "revert", {"op": "revert", "backup_id": backup_id}, None, None, ctx
+        )
+        assert not reverted.is_error, reverted.content
+        assert (await client.get(path)).json()["result"]["definition_revision"] == revision
+        again = await execute_agent("save-again", args, None, None, ctx)
+        assert not again.is_error, again.content
+        assert len(gate.cards) == 3
+    finally:
+        await session.dispose()
     omitted = await client.patch(path, json=mutation(description="New description."))
     assert omitted.status_code == 200
     stored = (await client.get(path)).json()["result"]
@@ -127,12 +182,9 @@ async def test_role_suggestion_roundtrips_and_projects_effective_model(api, monk
     member = (await client.get(report)).json()["result"]["members"][0]
     assert member["available"] and member["model"]["value"] is None
     assert member["suggestion_status"] == "provider_unusable" and member["effort"]["value"] is None
-    cleared = await client.patch(
-        path, json=mutation(suggested_model="inherit", suggested_effort="inherit")
-    )
-    assert cleared.status_code == 200
-    stored = (await client.get(path)).json()["result"]
-    assert stored["suggested_model"] is stored["suggested_effort"] is None
+    refused_clear = await client.patch(path, json=mutation(suggested_model="inherit"))
+    assert refused_clear.status_code == 422
+    assert (await client.get(path)).json()["result"]["suggested_model"] == "test/local-route"
 
 
 async def test_corrupt_installed_profile_cannot_fall_back_during_read_or_start(api):

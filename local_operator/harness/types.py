@@ -2456,6 +2456,8 @@ class DurableWriteIntent:
     tool_call_id: str = ""
     #: Provider selection is the operator's, not an autonomous profile edit.
     operator_only: bool = False
+    #: Validated selector/depth changes, separate from the clip-able prose diff.
+    routing_summary: tuple[str, ...] = ()
     #: ``hub_pull`` only: the HOST-COMPUTED plan (tenant, kinds, new items,
     #: linked items with an available update and their revisions, links to
     #: re-subscribe). Built by the tool from the catalogue and the sync check,

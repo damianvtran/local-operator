@@ -3618,13 +3618,15 @@ class SubagentComms:
             if callable(spawn):
                 # A real session tracks this work through shutdown; the async
                 # path prepares provider metadata without blocking the loop.
-                spawn(self._resume_paused_child(item.job_id))
+                spawn(self._resume_paused_child(item.job_id, owner, current))
             else:
                 new_id, error = self.resume(item.job_id, SUBTREE_RESUME_MESSAGE)
                 self._log_subtree_resume(item.job_id, new_id, error)
 
-    async def _resume_paused_child(self, job_id: str) -> None:
-        new_id, error = await self.resume_async(job_id, SUBTREE_RESUME_MESSAGE)
+    async def _resume_paused_child(self, job_id: str, owner: str, attempt: str) -> None:
+        new_id, error = await self.resume_async(
+            job_id, SUBTREE_RESUME_MESSAGE, _subtree_pause=(owner, attempt)
+        )
         self._log_subtree_resume(job_id, new_id, error)
 
     @staticmethod
@@ -3635,7 +3637,12 @@ class SubagentComms:
             logger.info("subtree resume: %s -> %s", job_id, new_id)
 
     async def resume_async(
-        self, job_id: str, message: str, *, model: str | None = None
+        self,
+        job_id: str,
+        message: str,
+        *,
+        model: str | None = None,
+        _subtree_pause: tuple[str, str] | None = None,
     ) -> tuple[str | None, str | None]:
         """Prepare exact selectors before the loop-owned resume transaction."""
         from local_operator.mobile.peer_model import prepared_subagent_selections
@@ -3647,6 +3654,27 @@ class SubagentComms:
                 return None, "specific task models require subagents.model_choice=model"
         selectors: list[str] = []
         record = self._record(job_id)
+
+        def still_paused_for_attempt() -> bool:
+            if _subtree_pause is None:
+                return True
+            owner, attempt = _subtree_pause
+            parent = self._record(owner)
+            return (
+                record is not None
+                and record.job_id == job_id
+                and self._record(job_id) is record
+                and record.paused
+                and record.subtree_paused_by == owner
+                and parent is not None
+                and parent.job_id == attempt
+                and not parent.settled
+                and not parent.paused
+                and parent.child is not None
+            )
+
+        if not still_paused_for_attempt():
+            return None, "subtree pause no longer belongs to this parent attempt"
         selector = model if model is not None else record.model_selector if record else None
         suggestion = None
         if selector is not None and selector != "inherit":
@@ -3668,8 +3696,11 @@ class SubagentComms:
         async with prepared_subagent_selections(
             selectors, suggestions=(suggestion,) if suggestion else ()
         ):
-            # Status, policy, lineage and transcript presence are rechecked
-            # after the await on the loop that registers/folds the job rows.
+            # Provider validation may have yielded to cancel or another parent
+            # attempt. Unlike an explicit resume, the cascade has no authority
+            # to revive that superseded pause. No await before registration.
+            if not still_paused_for_attempt():
+                return None, "subtree pause no longer belongs to this parent attempt"
             return self.resume(job_id, message, model=model)
 
     def resume(
@@ -3801,6 +3832,7 @@ class SubagentComms:
         model_spec: ModelSpec | None = None
         selection_source: str | None = None
         held_back: list[str] = []
+        suggestion_fallback: list[ModelSpec | None] = []
         # Prefer the SELECTION entry point, which also says which layer chose the
         # model: the receipt an operator reads must not call a roster override
         # "role" on a resume while a fresh launch of the same child says "team".
@@ -3837,7 +3869,11 @@ class SubagentComms:
                     # parent's binding (the role-tag provider ceiling) and the
                     # list a held-back edit's reason lands in for the receipt.
                     **(
-                        {"authority": target.authority, "notes": held_back}
+                        {
+                            "authority": target.authority,
+                            "notes": held_back,
+                            "suggestion_fallback": suggestion_fallback,
+                        }
                         if callable(selection)
                         else {}
                     ),
@@ -3856,8 +3892,9 @@ class SubagentComms:
                 model_spec = resolved
         inherited: ModelSpec | None = None
         note = ""
-        if model_spec is None:
+        if model_spec is None or (suggestion_fallback and suggestion_fallback[0] is None):
             inherited, note = self._inherited_model(record)
+        fallback = (suggestion_fallback[0] or inherited) if suggestion_fallback else None
         new_job_id = run_subagent(
             label=record.label,
             prompt=message,
@@ -3877,11 +3914,12 @@ class SubagentComms:
             model_selector=selector,
             selection_source=selection_source,
             selection_notes=held_back,
+            suggestion_fallback=fallback,
             restricted=record.restricted,
-            inherited_model=inherited,
+            inherited_model=inherited if model_spec is None else None,
             target=target,
         )
-        if inherited is not None or note:
+        if model_spec is None and (inherited is not None or note):
             self._resume_models[new_job_id] = (inherited is not None and not note, note)
         # The pause is over the moment its continuation exists. Left set, the
         # old record would keep advertising ``paused`` in the roster forever

@@ -5067,7 +5067,10 @@ def test_role_suggestion_makes_an_unresolved_tier_conditional(tmp_path: Path) ->
     _pin_role(root, "designer", "hi")
     registry = AgentRegistry(root)
     role = registry.get_agent_by_name("designer")
-    registry.update_agent(role.id, AgentEditFields(suggested_model="test/local-private-selector"))
+    assert role is not None
+    registry.update_agent(
+        role.id, AgentEditFields.model_validate({"suggested_model": "test/local-private-selector"})
+    )
     fact = readiness.subagent_tier_pins_fact(root)
     assert fact == {
         "unresolved": [{"tier": "hi", "roles": [], "missing": True, "fallback_roles": ["designer"]}]
@@ -5075,6 +5078,7 @@ def test_role_suggestion_makes_an_unresolved_tier_conditional(tmp_path: Path) ->
     row = readiness.subagent_tier_pins_row(
         _member(), {"subagent_tier_pins": fact}, peer_label="node"
     )
+    assert row is not None
     assert "fallback tier 'hi'" in row["detail"] and "cannot launch" not in row["detail"]
     assert "local-private-selector" not in str(row)
     assert not (root / "auth.db").exists()  # readiness did not open a write-capable store

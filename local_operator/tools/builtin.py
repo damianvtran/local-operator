@@ -36090,6 +36090,8 @@ def _selection_note_line(source: str, note: str) -> str:
     if not source or not note:
         return ""
     # i18n: ignore model-facing tool output, English-only
+    if note.startswith("skipped role suggestion "):
+        return f"\n  {note}"
     return f"\n{SELECTION_NOTE_LEAD}{note}"
 
 

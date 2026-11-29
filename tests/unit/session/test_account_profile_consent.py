@@ -666,8 +666,22 @@ async def test_operator_approves_routing_edit_and_reverts_its_clear(stores) -> N
         assert len(gate.cards) == 1 and "test/namespace/model" in gate.cards[0][1]
 
         gate.answer = True
-        saved = await edit(suggested_model="NOOP/namespace/model", suggested_effort="HIGH")
+        from local_operator.variables import VariableStore
+
+        secret = "synthetic-approval-secret-746"
+        session._variables = VariableStore()
+        session._variables.store_credential("FIXTURE_KEY", secret)
+        saved = await edit(
+            description=secret + " " + "x" * 4_100,
+            suggested_model="NOOP/namespace/model",
+            suggested_effort="HIGH",
+        )
         assert not saved.is_error, _text(saved)
+        card = gate.cards[-1][1]
+        assert "suggested_model: (unset) -> test/namespace/model" in card
+        assert "suggested_effort: (unset) -> high" in card
+        assert card.endswith("…") and "x" * 4_100 not in card
+        assert secret not in card
         shown = await _agent(ctx, op="show", name="reviewer")
         assert "suggested_model: test/namespace/model" in _text(shown)
         assert "suggested_effort: high" in _text(shown)
@@ -678,6 +692,8 @@ async def test_operator_approves_routing_edit_and_reverts_its_clear(stores) -> N
 
         clear = await edit(suggested_model="inherit")
         assert not clear.is_error and clear.details is not None, _text(clear)
+        cleared = "suggested_model: test/namespace/model -> (unset)"
+        assert cleared in gate.cards[-1][1] and cleared in _text(clear)
         assert (stored().suggested_model, stored().suggested_effort) == ("", "high")
         revert = await _agent(ctx, op="revert", backup_id=clear.details["backup_id"])
         assert not revert.is_error, _text(revert)
@@ -686,6 +702,27 @@ async def test_operator_approves_routing_edit_and_reverts_its_clear(stores) -> N
             "high",
         )
         assert [tool for tool, _ in gate.cards] == [ACCOUNT_PROFILE_GATE] * 4
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_missing_starter_routing_update_refuses_before_consent(stores) -> None:
+    gate = Gate()
+    session = _session(stores, gate=gate)
+    ctx = _context(session, stores)
+    try:
+        update = dict(op="update", name="architect", scope="global", suggested_model="test/model")
+        missing = await _agent(ctx, **update)
+        assert missing.is_error and not gate.cards
+        assert "agent(op='install', name='architect', scope='global')" in _text(missing)
+        install = await _agent(ctx, op="install", name="architect", scope="global")
+        assert not install.is_error, _text(install)
+        detached = await _agent(ctx.model_copy(update={"authorize_durable_write": None}), **update)
+        assert detached.is_error and "no approval surface attached" in _text(detached)
+        saved = await _agent(ctx, **update)
+        assert not saved.is_error and "test/model" in gate.cards[-1][1]
+        assert stores["account"].get_agent_by_name("architect").suggested_model == "test/model"
     finally:
         await session.dispose()
 

@@ -175,24 +175,31 @@ async def test_role_suggestion_refusal_uses_unchanged_fallback(tmp_path, monkeyp
         update(suggested_model="ollama/unconfigured", suggested_effort="high")
         fallback, result = await launch(session)
         assert row(session, fallback).model_label == "deepseek/deepseek-chat"
-        assert "selection: role" in text(result) and "local_not_configured" in text(result)
+        assert "selection: role" in text(result)
+        assert "skipped role suggestion ollama/unconfigured" in text(result)
+        assert "the local endpoint isn't configured" in text(result)
         assert row(session, fallback).requested_effort is None and not calls
 
         update(suggested_model="deepseek/ineligible")
         fallback, result = await launch(session)
         assert row(session, fallback).model_label == "deepseek/deepseek-chat"
-        assert (
-            "provider_unusable" in text(result) and row(session, fallback).requested_effort is None
-        )
+        reason = text(result)
+        assert "skipped role suggestion deepseek/ineligible" in reason
+        assert "provider isn't usable here" in reason and "provider_unusable" not in reason
+        assert row(session, fallback).requested_effort is None
         assert calls == [("deepseek", "ineligible")]
 
         calls.clear()
         registry = session.agent_registry
+        assert registry is not None
         role = registry.get_agent_by_name("designer")
+        assert role is not None
         # The hard sentinel is operator-authored; agent() must still reject it.
         registry.update_agent(
             role.id,
-            AgentEditFields(tags=["effort:default" if t == "effort:hi" else t for t in role.tags]),
+            AgentEditFields.model_validate(
+                {"tags": ["effort:default" if t == "effort:hi" else t for t in role.tags]}
+            ),
         )
         inherited, receipt = await launch(session, model="openai/ignored")
         assert row(session, inherited).model_label == f"{MODEL.provider}/{MODEL.model_id}"

@@ -189,6 +189,16 @@ def role_suggestion_selector(value: str) -> str:
     return canonical
 
 
+def role_suggestion_label(value: str) -> str:
+    """Render only a bounded, canonical selector, never arbitrary disk text."""
+    from local_operator.redaction_shapes import scrub_secrets
+
+    try:
+        return scrub_secrets(role_suggestion_selector(value))
+    except ValueError:
+        return "(invalid selector)"
+
+
 def _submitted_pair(suggestion: Any) -> tuple[str, str] | None:
     """The suggestion's trimmed ``(hosting, model)`` pair, or ``None`` when malformed.
 

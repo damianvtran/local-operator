@@ -515,6 +515,7 @@ class MemberModelResolution:
     suggestion_effort: str | None = None
     suggestion_status: str = ""
     suggestion_spec: ModelSpec | None = None
+    skipped_suggestion: str = ""
 
     @property
     def decided_by_team(self) -> bool:
@@ -525,13 +526,25 @@ class MemberModelResolution:
         return self.tier_source == "team" or self.effort_source == "team"
 
 
-def suggestion_selection_note(status: str) -> str:
-    detail = (
-        "; re-attach via /team to use the current preference"
-        if status in {"local_attach_required", "provider_ceiling"}
-        else ""
-    )
-    return f"role suggestion not applied ({status}){detail}"
+def _suggestion_selection_note(status: str, skipped: str, *, retained: str = "") -> str:
+    # Never forward provider/free-form validation error text into the receipt.
+    # Use a closed reason plus a bounded, credential-scrubbed selector.
+    from local_operator.model.suggestion import role_suggestion_label
+
+    if status == "provider_ceiling":
+        detail = "re-attach via /team to use this provider"
+        if retained:
+            detail = f"still using {role_suggestion_label(retained)}; {detail}"
+    elif status == "local_attach_required":
+        detail = "re-attach via /team to use this preference"
+    else:
+        detail = {
+            "local_not_configured": "the local endpoint isn't configured",
+            "model_unknown": "this provider doesn't offer the model here",
+            "provider_unusable": "the provider isn't usable here",
+            "invalid_selector": "the stored model selector is invalid",
+        }.get(status, "the model couldn't be validated here")
+    return f"skipped role suggestion {role_suggestion_label(skipped)} — {detail}"
 
 
 def qualify_member_suggestion(resolution: MemberModelResolution) -> MemberModelResolution:
@@ -552,13 +565,26 @@ def qualify_member_suggestion(resolution: MemberModelResolution) -> MemberModelR
     try:
         spec = validate_subagent_selection(provider, model_id, suggestion=True)
     except ModelSelectionRefused as refusal:
+        notes = resolution.held_back
+        if resolution.skipped_suggestion:
+            notes += (
+                _suggestion_selection_note("provider_ceiling", resolution.skipped_suggestion),
+            )
         return replace(
             resolution,
             suggestion_status=refusal.code,
-            held_back=(*resolution.held_back, suggestion_selection_note(refusal.code)),
+            held_back=(*notes, _suggestion_selection_note(refusal.code, resolution.suggestion)),
+        )
+    notes = resolution.held_back
+    if resolution.skipped_suggestion:
+        notes += (
+            _suggestion_selection_note(
+                "provider_ceiling", resolution.skipped_suggestion, retained=resolution.suggestion
+            ),
         )
     return replace(
         resolution,
+        held_back=notes,
         tier=None,
         tier_source="none",
         selector=resolution.suggestion,
@@ -697,8 +723,10 @@ def resolve_member_model(
 
     suggestion = suggestion_effort = None
     suggestion_status = ""
+    skipped_suggestion = ""
     if allow_suggestion and not (role_pins_inherit or launch_tier or member_tier):
         suggestion, suggestion_effort = _profile_suggestion(role, profile, agent_registry)
+        live_suggestion = suggestion or ""
         if bound_authority is not None:
             from local_operator.network.move_team import bound_role_suggestion
 
@@ -715,8 +743,12 @@ def resolve_member_model(
                 # Never send an invalid selector into catalogue preparation.
                 suggestion = suggestion_effort = None
                 suggestion_status = "invalid_selector"
-        if suggestion_status:
-            held_back = (*held_back, suggestion_selection_note(suggestion_status))
+        if suggestion_status == "provider_ceiling" and suggestion:
+            # Do not claim we kept running the previous choice until it also
+            # passes eligibility. Qualification owns that part of the note.
+            skipped_suggestion = live_suggestion
+        elif suggestion_status:
+            held_back = (*held_back, _suggestion_selection_note(suggestion_status, live_suggestion))
 
     if role_pins_inherit:
         # The role decides, and the decision is "the launching session's
@@ -816,6 +848,7 @@ def resolve_member_model(
         suggestion=suggestion,
         suggestion_effort=suggestion_effort,
         suggestion_status=suggestion_status,
+        skipped_suggestion=skipped_suggestion,
     )
 
 
@@ -2207,6 +2240,7 @@ def run_subagent(
     surface: ChildSurface | None = None,
     announce: bool = True,
     selection_notes: Iterable[str] = (),
+    suggestion_fallback: ModelSpec | None = None,
 ) -> str:
     """Register one child-session run as a background job; return the job id.
 
@@ -2294,6 +2328,9 @@ def run_subagent(
             inherited_model=inherited_model,
             target=target,
             surface=surface,
+            suggestion_fallback=(
+                suggestion_fallback if selection_source == "role_suggestion" else None
+            ),
         ),
         queued=queued,
     )
@@ -2742,6 +2779,7 @@ def _make_runner(
     inherited_model: ModelSpec | None = None,
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
+    suggestion_fallback: ModelSpec | None = None,
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
     """Build the JobRunFn for one child run (closure over its launch args)."""
     # The parent seam is private-attribute access on purpose: this module is
@@ -2800,6 +2838,7 @@ def _make_runner(
                 target=target,
                 profile_lineage=profile_lineage,
                 surface=surface,
+                suggestion_fallback=suggestion_fallback,
             )
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
@@ -3791,6 +3830,8 @@ def _pinned_fallback_notice(
     pin = _display_model_name(requested).replace(" ", "\u00a0")
     running = _display_model_name(effective).replace(" ", "\u00a0")
     pair = f"{pin}\u00a0→\u00a0{running}"
+    if reason.startswith("role suggestion skipped: "):
+        return f"subagent '{label}'{role_clause} used its default route {pair}{effort}{cause}."
     return f"subagent '{label}'{role_clause} pinned {pair}{effort}{cause}."
 
 
@@ -4563,6 +4604,7 @@ async def _build_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
+    suggestion_fallback: ModelSpec | None = None,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4586,6 +4628,7 @@ async def _build_child_session(
             cleanup=cleanup,
             profile_lineage=profile_lineage,
             surface=surface,
+            suggestion_fallback=suggestion_fallback,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4810,6 +4853,7 @@ async def _construct_child_session(
     target: LaunchTarget | None = None,
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
+    suggestion_fallback: ModelSpec | None = None,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -5333,6 +5377,12 @@ async def _construct_child_session(
             mark_pin = getattr(child_stream, "mark_launch_pin", None)
             if callable(mark_pin):
                 mark_pin(f"{model_spec.provider}/{model_spec.model_id}")
+            if suggestion_fallback is not None:
+                # Child-local: arming the shared parent's stream would give a
+                # completely different turn authority to use the child's tier.
+                arm = getattr(child_stream, "arm_role_suggestion_fallback", None)
+                if callable(arm):
+                    arm(suggestion_fallback)
     # Team slot outranks profile, then the child inherits its parent's live
     # decision. The session's explicit slash choice always outranks this pin.
     from local_operator.saver.command import saver_on

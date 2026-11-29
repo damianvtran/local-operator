@@ -73,19 +73,28 @@ override, resume replays its saved selector, including after restart. Inheritanc
 tracks the real parent/ancestor's current model; exact picks stay pinned. Neither
 form edits profiles or config. Receipts name the actual model and selection source.
 
-Set a role's local default with `agent(op="update", name="architect", scope="global",
-suggested_model="provider/model-id", suggested_effort="high")`. Reasoning uses
-levels like `high` or `auto`, not the shared `lo`/`med`/`hi` tiers. Omit fields
-that should stay as-is; set either to `"inherit"` to clear that field. These
-writes need operator approval. They don't change the persona's standalone chat
-model, publish with its instructions, or travel in a mesh definition.
+If the account does not have the starter, first call
+`agent(op="install", name="architect", scope="global")` and approve the install
+when asked. Then call `agent(op="update", name="architect", scope="global",
+suggested_model="provider/model-id", suggested_effort="high")` and approve the
+model/depth change on an attached surface. Update preserves an existing row's
+scope; `scope="global"` does not move a conversation-only install into the account.
+
+Reasoning uses levels like `high` or `auto`, not the shared `lo`/`med`/`hi` tiers.
+Omit fields that should stay as-is; set either to `"inherit"` to clear that field.
+Desktop profile reads can show these values; use `agent` to write them and its
+receipt's `backup_id` to request a revert in the same conversation. Suggestions
+don't change standalone chat, publish with instructions, or travel in a mesh definition.
 
 A role with `effort="default"` always inherits. Otherwise a per-run model or
 explicit inherit, then a per-run or roster tier, takes precedence. Without
 one of those choices, an eligible role suggestion wins over the role's shared
 tier and ordinary inheritance. A roster reasoning override can set just depth;
 the suggestion's own depth never applies to a fallback model. Ineligible
-suggestions report why they were skipped. Attached teams only acquire a new
+suggestions report why they were skipped. If the first provider request refuses
+model access before producing output, an enabled failover can use the role's
+otherwise authorized route; explicit choices do not get this extra fallback.
+Attached teams only acquire a new
 suggestion provider on a local `/team` attach; reattach after adding a suggestion
 or changing provider. Moving a session does not transfer this authorization.
 

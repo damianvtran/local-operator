@@ -190,7 +190,10 @@ def test_a_promotion_must_name_its_origin(stacks) -> None:
 def test_the_account_row_is_a_verbatim_copy_with_its_own_identity(stacks) -> None:
     source = _session_role(stacks["agents"], "release-check", prompt="P\x00\n")
     stacks["agents"].update_agent(
-        source.id, AgentEditFields(suggested_model="test/promoted", suggested_effort="high")
+        source.id,
+        AgentEditFields.model_validate(
+            {"suggested_model": "test/promoted", "suggested_effort": "high"}
+        ),
     )
 
     result = stacks["agents"].promote("release-check", authorized_by=ORIGIN)

@@ -704,7 +704,12 @@ def durable_write_refusal(intent: "DurableWriteIntent", reason: str = "no_seam")
         # provider change in a less privileged-looking conversation scope.
         if reason == "declined":
             return "The operator declined the routing change; nothing was saved. Do not retry it."
-        return "The routing change was not approved. Ask the operator on an attached surface."
+        if reason in {"no_seam", "unavailable"}:
+            return (
+                "Couldn't ask the operator (no approval surface attached); nothing was saved. "
+                "Ask on an attached surface."
+            )
+        return "The approval channel failed before the operator could answer; nothing was saved."
     if reason == "declined":
         return (
             f"the user declined to save this {intent.kind} for every conversation, so "

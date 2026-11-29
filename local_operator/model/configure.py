@@ -5353,6 +5353,16 @@ class SessionStreamFn:
         this build is the only boundary at which the fact can be recorded.
         """
         self._route_state.launch_pin = selector
+        self._forget_role_suggestion_fallback()
+
+    def arm_role_suggestion_fallback(self, fallback: ModelSpec) -> None:
+        from local_operator.providers.failover import FallbackTarget
+
+        selector = f"{fallback.provider}/{fallback.model_id}"
+        if self._route_state.launch_pin != selector:
+            self._route_state.role_suggestion_fallback = FallbackTarget(
+                selector, fallback.reasoning_effort, resolved=fallback
+            )
 
     def clear_launch_pin(self) -> None:
         """Drop the launch pin: the child now INHERITS rather than owns a model.
@@ -5363,6 +5373,11 @@ class SessionStreamFn:
         child's failover by a tier it no longer runs on.
         """
         self._route_state.launch_pin = None
+        self._forget_role_suggestion_fallback()
+
+    def _forget_role_suggestion_fallback(self) -> None:
+        self._route_state.role_suggestion_epoch += 1
+        self._route_state.role_suggestion_fallback = None
 
     def request_reprobe(self, *, withdraw: bool = False) -> None:
         """Treat the NEXT model call as a quota re-probe boundary.
@@ -5462,6 +5477,7 @@ class SessionStreamFn:
         ``Session.set_model`` is sync and discards a returned awaitable.
         """
         self._route_state.clear()
+        self._forget_role_suggestion_fallback()
         # The selector memo still matches the re-selected model, so preflight
         # would otherwise trust the quota reading that pinned the fallback for
         # the rest of the TTL. Reset the clock so the explicit re-selection gets
@@ -5532,6 +5548,7 @@ class SessionStreamFn:
         # the run's snapshot), so a bool let a stale call consume the check the
         # new provider was owed, reproducing F7 on a narrower path (review F10).
         self._quota_recheck_for = f"{model.provider}/{model.model_id}"
+        self._forget_role_suggestion_fallback()
 
     def _effort_for(self, model: ModelSpec) -> str | None:
         """The frozen auto-effort as a rung ``model`` actually accepts.
@@ -6497,6 +6514,10 @@ class SessionStreamFn:
         self._usage_checked_at = now
 
         retry = RetrySettings.from_settings(self._settings)
+        if self._route_state.active is not None and self._route_state.active.resolved is not None:
+            # The resolved default already serves this attempt. A quota/auth
+            # probe of the declined preference would not prove model access.
+            return
         # Credential blocks are scoped to the model family that spent them,
         # so a spent family cap never takes the account out of rotation for
         # models of another family; the reads below are model-scoped.
