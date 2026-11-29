@@ -2563,6 +2563,10 @@ class ServingSessionHandle(SessionHandle):
             return True
         if getattr(session, "_compacting", False):
             return True
+        # A settled child's manager row is already terminal while its build
+        # handoff is being written. Don't exit between card and obligation.
+        if getattr(session, "_holding_job_results", 0):
+            return True
         if getattr(session, "_turn_lock", None) is not None and session._turn_lock.locked():
             return True
         try:
@@ -3023,6 +3027,12 @@ class ServingSessionHandle(SessionHandle):
         if callable(divert):
             try:
                 divert()
+                # Only the hard stale-build drain uses this cause at this door.
+                # A signal drain must not turn an intentional stop into a wake.
+                if cause == "runtime-retired":
+                    arm = getattr(session, "arm_held_job_result_handoff", None)
+                    if callable(arm):
+                        arm()
             except Exception:  # noqa: BLE001 — a failed divert must not block the drain
                 logger.debug("could not divert job deliveries to the transcript", exc_info=True)
         return True
@@ -6552,6 +6562,11 @@ class ServingSessionHandle(SessionHandle):
         self._session.abort("stopped from mobile")
         before = self._running_children()
         self._cancel_children("stopped from mobile")
+        flush_held_job_stops: Callable[[], Awaitable[None]] | None = getattr(
+            self._session, "flush_held_job_stops", None
+        )
+        if flush_held_job_stops is not None:
+            await flush_held_job_stops()
         remaining = await self._settled_children(before)
         return self._abort_receipt(
             stopped=max(before - remaining, 0),

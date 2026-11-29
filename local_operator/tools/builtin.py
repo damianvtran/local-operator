@@ -36685,7 +36685,14 @@ async def execute_wait(
         # Handing the result to the model HERE means auto-delivery must not
         # repeat it when the session next goes idle (see Session._on_job_completed
         # and AsyncJob.consumed).
-        cast(Any, jobs).mark_consumed(job.id)
+        consume_for_wait: Callable[[str], Awaitable[None]] | None = getattr(
+            jobs, "consume_for_wait", None
+        )
+        if consume_for_wait is not None:
+            await consume_for_wait(job.id)
+        else:
+            # Older hosts have no cross-owner handoff to settle.
+            cast(Any, jobs).mark_consumed(job.id)
         text, spill_details = _job_summary(job, context)
         if len(job_ids) > 1:
             still = [
