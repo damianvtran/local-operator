@@ -5355,13 +5355,13 @@ class SessionStreamFn:
         self._route_state.launch_pin = selector
         self._forget_role_suggestion_fallback()
 
-    def arm_role_suggestion_fallback(self, fallback: ModelSpec) -> None:
+    def arm_role_suggestion_fallback(self, fallback: ModelSpec, *, inherited: bool = False) -> None:
         from local_operator.providers.failover import FallbackTarget
 
         selector = f"{fallback.provider}/{fallback.model_id}"
         if self._route_state.launch_pin != selector:
             self._route_state.role_suggestion_fallback = FallbackTarget(
-                selector, fallback.reasoning_effort, resolved=fallback
+                selector, fallback.reasoning_effort, resolved=fallback, inherited=inherited
             )
 
     def clear_launch_pin(self) -> None:
@@ -5378,6 +5378,7 @@ class SessionStreamFn:
     def _forget_role_suggestion_fallback(self) -> None:
         self._route_state.role_suggestion_epoch += 1
         self._route_state.role_suggestion_fallback = None
+        self._route_state.role_suggestion_default = None
 
     def request_reprobe(self, *, withdraw: bool = False) -> None:
         """Treat the NEXT model call as a quota re-probe boundary.
@@ -6514,9 +6515,9 @@ class SessionStreamFn:
         self._usage_checked_at = now
 
         retry = RetrySettings.from_settings(self._settings)
-        if self._route_state.active is not None and self._route_state.active.resolved is not None:
-            # The resolved default already serves this attempt. A quota/auth
-            # probe of the declined preference would not prove model access.
+        if self._route_state.role_suggestion_default is not None:
+            # The default now owns the walk, including any configured hop.
+            # A boundary probe of the declined suggestion would undo it.
             return
         # Credential blocks are scoped to the model family that spent them,
         # so a spent family cap never takes the account out of rotation for

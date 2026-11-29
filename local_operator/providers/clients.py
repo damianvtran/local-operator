@@ -1148,6 +1148,7 @@ def _compat_stream_error(
         retryable=(relayed_upstream or status is None or status == 429 or status >= 500),
         auth_error=status in (401, 403),
     )
+    _stamp_compatible_error_facts(failure, chunk)
     failure.in_band_h2_body_read_failure = (
         not prior_disposition
         and wire_data is not None
@@ -1309,12 +1310,17 @@ def raise_for_status(response: httpx.Response) -> None:
         retry_after_ms=_parse_retry_after(response, payload),
         auth_error=auth_error,
     )
-    # Verdict match on the error's own FIELDS, uncapped (PR #4212, S-7 / S-12):
-    # an upstream echoing the input ahead of its verdict must not push the
-    # verdict past the message cap, and an HTML error page's scripts or a JSON
-    # key elsewhere in the body must not stop a real outage at hop 0.
-    error.content_verdict_seen = _names_content_verdict(payload)
+    _stamp_compatible_error_facts(error, payload)
     raise error
+
+
+def _stamp_compatible_error_facts(failure: ProviderError, payload: Any) -> None:
+    # A first SSE frame can refuse before any output. On both channels the
+    # provider's fields must survive the display cap (PR #4212).
+    failure.content_verdict_seen = _names_content_verdict(payload)
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if failure.status == 404 and isinstance(error, Mapping):
+        failure.model_unavailable = "model_not_found" in (error.get("code"), error.get("type"))
 
 
 #: Bound on each error field scanned for content-verdict wording.

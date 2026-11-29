@@ -1,4 +1,4 @@
-"""Real Session/task -> OpenRouter wire; requests cannot escape loopback."""
+"""Real Session/task -> provider wire; requests cannot escape loopback."""
 
 from __future__ import annotations
 
@@ -25,8 +25,32 @@ from tests.unit.session.test_pinned_subagent_model import (
     write_model_choice_config,
 )
 
+PARENT = "openai/gpt-4.1-mini"
 SUGGESTED = "openai/gpt-5-mini"
 DEFAULT = "openai/gpt-5-nano"
+HOP = "openai/gpt-4.1"
+CROSS_VENDOR = "anthropic/claude-sonnet-4.6"
+SAFETY_DEFAULT = "deepseek-chat"
+BEDROCK = "us.anthropic.claude-sonnet-4-6"
+WIRE_HOSTS = {"openrouter.ai", "bedrock-runtime.us-west-2.amazonaws.com", "api.deepseek.com"}
+SSE_ERRORS = {"partial", "safety-sse", "safety-chain"}
+AVAILABLE_DENIALS = {"no-endpoint", "typed-missing", "bedrock-model"}
+TODO_CALL = {
+    "index": 0,
+    "id": "todo-1",
+    "type": "function",
+    "function": {"name": "todo", "arguments": '{"op":"view"}'},
+}
+DENIALS = {
+    "auth401": (401, {"message": "invalid API key"}),
+    "auth403": (403, {"message": "Permission denied: invalid API key for model endpoint"}),
+    "bedrock-model": (403, {"message": "You don't have access to the model with this ID."}),
+    "bedrock-auth": (403, {"message": "Invalid API Key format: Base64 decoding failed"}),
+    "no-endpoint": (404, {"message": f"No endpoints found for {SUGGESTED}."}),
+    "typed-missing": (404, {"code": "model_not_found", "message": "Not available"}),
+    "request400": (400, {"message": "Invalid request."}),
+    "request404": (404, {"message": f"No endpoints found for {SUGGESTED} that support tool use."}),
+}
 
 
 @asynccontextmanager
@@ -41,31 +65,58 @@ async def _upstream(
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode().removesuffix("\r\n\r\n")
             start, *headers = head.splitlines()
-            assert start.split()[:2] == ["POST", "/api/v1/chat/completions"]
+            method, path, _ = start.split()
+            bedrock = path.startswith(f"/model/{BEDROCK}/")
+            assert method == "POST" and (
+                bedrock or path in {"/api/v1/chat/completions", "/v1/chat/completions"}
+            )
             fields = dict(line.split(":", 1) for line in headers)
             length = next(
                 int(value) for key, value in fields.items() if key.lower() == "content-length"
             )
             data = json.loads(await reader.readexactly(length))
-            model = data["model"]
-            status = 403 if model == SUGGESTED and mode != "partial" else 200
-            # The parent may name the conversation asynchronously. It is not
-            # the child's turn; keep only the actual suggested/default routes.
-            if model in {SUGGESTED, DEFAULT}:
-                received.append((model, data.get("reasoning_effort"), status))
-            if status == 403:
+            model = BEDROCK if bedrock else data["model"]
+            error: dict[str, Any] = {"message": "fixture model access denied"}
+            status, tool_call = 200, False
+            if model in {SUGGESTED, BEDROCK} and mode not in SSE_ERRORS:
+                status, error = DENIALS.get(mode, (403, error))
+            if mode.startswith("batch") and model in {DEFAULT, HOP}:
+                result = next((m for m in data["messages"] if m["role"] == "tool"), None)
+                if result:
+                    assert result["tool_call_id"] == "todo-1"
+                    assert "No todos recorded" in json.dumps(result["content"]), result
+                    if model == DEFAULT and mode != "batch-healthy":
+                        status, error = 429, {"message": "fixture rate limited"}
+                elif model == DEFAULT:
+                    tool_call = True
+                    if mode == "batch-no-recursion" and received and received[0][0] == SUGGESTED:
+                        status, error = 400, {"message": "Invalid request."}
+            # Exclude the unrelated parent title; count every other request.
+            if model != PARENT:
+                effort = data.get("output_config", data).get(
+                    "effort" if bedrock else "reasoning_effort"
+                )
+                received.append((model, effort, status))
+            if status >= 400:
                 if mode == "cancel":
                     sent.set()
                     await release.wait()
-                error = {"message": "fixture model access denied"}
                 if mode == "safety":
                     error["code"] = "content_policy_violation"
-                body = json.dumps({"error": error}).encode()
+                body = json.dumps(
+                    {"__type": "AccessDeniedException", **error} if bedrock else {"error": error}
+                ).encode()
                 content_type = "application/json"
             else:
                 choice = {"index": 0, "delta": {"role": "assistant", "content": "served offline"}}
                 frames: list[dict[str, Any]] = [{"id": "fixture", "choices": [choice]}]
-                if mode == "partial" and model == SUGGESTED:
+                if mode.startswith("safety-") and model == SUGGESTED:
+                    # Match the HTTP refusal: only the structured field says
+                    # policy, and no StreamStartEvent preceded this frame.
+                    frames = [{"error": {**error, "code": 403, "type": "content_policy_violation"}}]
+                elif tool_call:
+                    choice.update(delta={"tool_calls": [TODO_CALL]}, finish_reason="tool_calls")
+                elif mode == "partial" and model == SUGGESTED:
                     frames.append(
                         {"error": {"code": 403, "message": "fixture model access denied"}}
                     )
@@ -90,7 +141,7 @@ async def _upstream(
 
         class LoopbackOnly(httpx.AsyncHTTPTransport):
             async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-                assert request.url.host == "openrouter.ai", request.url.host
+                assert request.url.host in WIRE_HOSTS, request.url.host
                 request.url = request.url.copy_with(scheme="http", host="127.0.0.1", port=port)
                 return await super().handle_async_request(request)
 
@@ -100,30 +151,65 @@ async def _upstream(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["default", "configured", "explicit", "safety", "partial", "cancel"]
+    "mode",
+    [
+        "default",
+        "configured",
+        "explicit",
+        "safety",
+        "safety-sse",
+        "safety-chain",
+        "partial",
+        "cancel",
+        *DENIALS,
+        "batch",
+        "batch-healthy",
+        "batch-no-recursion",
+        "batch-strict",
+    ],
 )
 async def test_first_wire_access_denial_uses_only_the_authorized_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     config = tmp_path / "config"
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
-    write_model_choice_config(config, {"hi": {"model": f"openrouter/{DEFAULT}", "effort": "low"}})
+    safety_cross_provider = mode in {"safety", "safety-sse", "safety-chain"}
+    default = SAFETY_DEFAULT if safety_cross_provider else DEFAULT
+    old = f"deepseek/{default}" if safety_cross_provider else f"openrouter/{default}"
+    depth = None if safety_cross_provider else "low"
+    write_model_choice_config(config, {"hi": {"model": old, "effort": depth}})
+    tier_config = (config / "config.yml").read_bytes()
     agents = AgentRegistry(config)
     write_profile(
         agents,
-        AgentParams(op="create", name="wire-role", instructions="Answer.", effort="hi"),
+        AgentParams(
+            op="create", name="wire-role", instructions="Answer.", effort="hi", tools=["todo"]
+        ),
         creating=True,
         scope="global",
     )
     auth = AuthStore(config / "auth.db", config_dir=config)
     auth.set_runtime_api_key("openrouter", "synthetic-wire-credential")
+    if safety_cross_provider:
+        auth.set_runtime_api_key("deepseek", "synthetic-wire-credential")
     # Eligibility is intentionally known ahead of time. The failure under test
     # must happen in the real adapter's POST, not during catalogue discovery.
     monkeypatch.setattr(
         "local_operator.mobile.peer_model.validate_peer_selection", build_model_spec
     )
-    chain = {f"openrouter/{SUGGESTED}": [f"openrouter/{DEFAULT}"]} if mode == "configured" else {}
-    settings = {"retry": {"maxRetries": 0, "fallbackChains": chain}}
+    suggestion = f"openrouter/{SUGGESTED}"
+    if mode.startswith("bedrock-"):
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "synthetic-bedrock-bearer")
+        auth.set_runtime_api_key("bedrock", "bedrock://env-bearer?region=us-west-2")
+        suggestion = f"bedrock/{BEDROCK}"
+    chain: dict[str, list[str]] = {}
+    if mode in {"configured", "safety-chain"}:
+        chain[suggestion] = [old]
+    if mode.startswith("batch"):
+        hops = [CROSS_VENDOR, SUGGESTED] if mode == "batch-strict" else [HOP]
+        chain[old] = [f"openrouter/{hop}" for hop in hops]
+    pin_policy = "same-family" if mode == "batch-strict" else "cross-family"
+    settings = {"retry": {"maxRetries": 0, "pinnedFallback": pin_policy, "fallbackChains": chain}}
     notices: list[str] = []
 
     sent, release = asyncio.Event(), asyncio.Event()
@@ -132,7 +218,7 @@ async def test_first_wire_access_denial_uses_only_the_authorized_default(
             auth, settings, session_id="wire-root", http_client=http, use_auto_effort=False
         )
         session = Session(
-            model=build_model_spec("openrouter", "openai/gpt-4.1-mini"),
+            model=build_model_spec("openrouter", PARENT),
             stream_fn=stream,
             tools=[],
             transcript=Transcript(config / "sessions" / "wire-root"),
@@ -168,17 +254,32 @@ async def test_first_wire_access_denial_uses_only_the_authorized_default(
             await wait_for(lambda: job.status in ("completed", "failed", "cancelled"), timeout=10)
             return job
 
+        def assert_wire(expected: list[tuple[str, Any, int]]) -> None:
+            print(f"{mode}: {received!r}")
+            assert received == expected
+
+        later = [(default, depth, 200)]
+        if mode == "batch-healthy":
+            later += [(DEFAULT, "low", 200)]
+        elif mode.startswith("batch"):
+            later += [(DEFAULT, "low", 429)]
+            if mode != "batch-strict":
+                later += [(HOP, None, 200)]
         try:
             prior = await task()
-            assert prior.status == "completed", prior.error_text
-            assert received == [(DEFAULT, "low", 200)]
+            assert prior.status == (
+                "failed" if mode == "batch-strict" else "completed"
+            ), prior.error_text
+            # The unset route may ask Mini as a configured hop. A later walk
+            # with an already-refused suggestion must skip that entry too.
+            assert_wire(later + ([(SUGGESTED, "low", 403)] if mode == "batch-strict" else []))
             received.clear()
             write_profile(
                 agents,
                 AgentParams(
                     op="update",
                     name="wire-role",
-                    suggested_model=f"openrouter/{SUGGESTED}",
+                    suggested_model=suggestion,
                     suggested_effort="high",
                 ),
                 creating=False,
@@ -186,15 +287,25 @@ async def test_first_wire_access_denial_uses_only_the_authorized_default(
             )
             job = await task(
                 cancel=mode == "cancel",
-                **({"model": f"openrouter/{SUGGESTED}"} if mode == "explicit" else {}),
+                **({"model": suggestion} if mode == "explicit" else {}),
             )
-            if mode in {"default", "configured"}:
+            print(
+                f"{mode}: job {job.status}, serving {job.model_label}, reason {job.model_fallback_reason!r}"
+            )
+            selected = BEDROCK if mode.startswith("bedrock-") else SUGGESTED
+            status = DENIALS.get(mode, (403, {}))[0]
+            if mode in SSE_ERRORS:
+                status = 200
+            first = (selected, None if mode == "explicit" else "high", status)
+            if mode in AVAILABLE_DENIALS or mode in {
+                "default",
+                "configured",
+                "batch",
+                "batch-healthy",
+            }:
+                assert_wire([first, *([(DEFAULT, None, 200)] if mode == "configured" else later)])
                 assert job.status == "completed", job.error_text
-                assert received == [
-                    (SUGGESTED, "high", 403),
-                    (DEFAULT, "low" if mode == "default" else None, 200),
-                ]
-                assert job.model_label == f"openrouter/{DEFAULT}"
+                assert job.model_label == f"openrouter/{HOP if mode == 'batch' else DEFAULT}"
                 if mode == "default":
                     assert "denied model access (HTTP 403)" in job.model_fallback_reason
                     assert any(
@@ -204,10 +315,19 @@ async def test_first_wire_access_denial_uses_only_the_authorized_default(
                         for note in notices
                     )
             else:
+                expected: list[tuple[str, Any, int]] = [first]
+                if mode == "batch-no-recursion":
+                    expected += [(DEFAULT, "low", 400)]
+                elif mode == "batch-strict":
+                    expected += later
+                    assert job.error_text and "same family only" in job.error_text
+                assert_wire(expected)
                 assert job.status == ("cancelled" if mode == "cancel" else "failed")
-                assert [(model, status) for model, _, status in received] == [
-                    (SUGGESTED, 200 if mode == "partial" else 403)
-                ]
+                if mode != "batch-strict":
+                    assert not any("role suggestion skipped" in note for note in notices)
+                if safety_cross_provider:
+                    assert job.error_text and "fixture model access denied" in job.error_text
+            assert (config / "config.yml").read_bytes() == tier_config
         finally:
             await session.dispose()
             await stream.close()

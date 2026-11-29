@@ -3915,6 +3915,10 @@ class SubagentComms:
             selection_source=selection_source,
             selection_notes=held_back,
             suggestion_fallback=fallback,
+            # Resume pins a resolved lineage model, but not root inheritance.
+            suggestion_fallback_inherited=bool(
+                suggestion_fallback and suggestion_fallback[0] is None and inherited is None
+            ),
             restricted=record.restricted,
             inherited_model=inherited if model_spec is None else None,
             target=target,

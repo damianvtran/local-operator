@@ -2241,6 +2241,7 @@ def run_subagent(
     announce: bool = True,
     selection_notes: Iterable[str] = (),
     suggestion_fallback: ModelSpec | None = None,
+    suggestion_fallback_inherited: bool = False,
 ) -> str:
     """Register one child-session run as a background job; return the job id.
 
@@ -2331,6 +2332,7 @@ def run_subagent(
             suggestion_fallback=(
                 suggestion_fallback if selection_source == "role_suggestion" else None
             ),
+            suggestion_fallback_inherited=suggestion_fallback_inherited,
         ),
         queued=queued,
     )
@@ -2780,6 +2782,7 @@ def _make_runner(
     target: LaunchTarget | None = None,
     surface: ChildSurface | None = None,
     suggestion_fallback: ModelSpec | None = None,
+    suggestion_fallback_inherited: bool = False,
 ) -> Callable[[str, Any, Callable[[str], None]], Awaitable[str | None]]:
     """Build the JobRunFn for one child run (closure over its launch args)."""
     # The parent seam is private-attribute access on purpose: this module is
@@ -2839,6 +2842,7 @@ def _make_runner(
                 profile_lineage=profile_lineage,
                 surface=surface,
                 suggestion_fallback=suggestion_fallback,
+                suggestion_fallback_inherited=suggestion_fallback_inherited,
             )
             if surface is not None and surface.require_images:
                 child._required_image_evidence = True
@@ -4605,6 +4609,7 @@ async def _build_child_session(
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
     suggestion_fallback: ModelSpec | None = None,
+    suggestion_fallback_inherited: bool = False,
 ) -> "Session":
     """Transfer child resource ownership only after construction succeeds.
 
@@ -4629,6 +4634,7 @@ async def _build_child_session(
             profile_lineage=profile_lineage,
             surface=surface,
             suggestion_fallback=suggestion_fallback,
+            suggestion_fallback_inherited=suggestion_fallback_inherited,
         )
     except BaseException:
         await _settle_child_cleanup(asyncio.create_task(cleanup.aclose()))
@@ -4854,6 +4860,7 @@ async def _construct_child_session(
     profile_lineage: tuple[bool, bool] | None = None,
     surface: ChildSurface | None = None,
     suggestion_fallback: ModelSpec | None = None,
+    suggestion_fallback_inherited: bool = False,
 ) -> "Session":
     """Compose the child Session directly (see module docstring for why the
     factory is not reused, and for the full inherit/do-not-inherit list).
@@ -5382,7 +5389,7 @@ async def _construct_child_session(
                 # completely different turn authority to use the child's tier.
                 arm = getattr(child_stream, "arm_role_suggestion_fallback", None)
                 if callable(arm):
-                    arm(suggestion_fallback)
+                    arm(suggestion_fallback, inherited=suggestion_fallback_inherited)
     # Team slot outranks profile, then the child inherits its parent's live
     # decision. The session's explicit slash choice always outranks this pin.
     from local_operator.saver.command import saver_on

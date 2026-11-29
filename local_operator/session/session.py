@@ -27007,6 +27007,9 @@ class Session:
             suggestion_fallback=(
                 (suggestion_fallback[0] or self.model) if suggestion_fallback else None
             ),
+            suggestion_fallback_inherited=bool(
+                suggestion_fallback and suggestion_fallback[0] is None
+            ),
             target=target,
             agent=agent,
             # Recorded on the job for the title/band to name the tier. The spec
