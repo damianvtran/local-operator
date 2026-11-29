@@ -260,6 +260,14 @@ function safeEnd(text: string, from: number, target: number, forced: boolean, fi
 		// A table row (or header+delimiter+first row) is one unit.
 		const row = tableRowEnd(text, from, final);
 		if (row !== undefined) return row < 0 ? from : row;
+		// A table that starts inside the range is released at its own start, not
+		// through it: its rows travel whole (above) on the frame that reaches them.
+		for (let nl = text.indexOf("\n", from); nl >= 0 && nl + 1 < end; nl = text.indexOf("\n", nl + 1)) {
+			if (tableRowEnd(text, nl + 1, final) !== undefined) {
+				end = nl + 1;
+				break;
+			}
+		}
 		// An open inline-markup word is held until its end arrives.
 		if (end < length && !WHITESPACE.test(text[end] ?? " ") && !WHITESPACE.test(text[end - 1] ?? " ")) {
 			let wordStart = end;
@@ -269,6 +277,13 @@ function safeEnd(text: string, from: number, target: number, forced: boolean, fi
 		// A markup-only prefix (`##`, `- `, "```") draws an empty block: wait for its word.
 		const slice = text.slice(from, end);
 		if (!final && /\S/u.test(slice) && !HAS_TEXT.test(slice)) end = from;
+		// The same for a LATER line that would end in markup only (`## `, "```"):
+		// it waits for its first word instead of painting an empty block.
+		const lineStart = text.lastIndexOf("\n", end - 1) + 1;
+		if (!final && lineStart > from && end > lineStart) {
+			const fragment = text.slice(lineStart, end);
+			if (/\S/u.test(fragment) && !HAS_TEXT.test(fragment)) end = lineStart;
+		}
 	}
 	return end > from ? clusterSafe(text, from, end) : from;
 }

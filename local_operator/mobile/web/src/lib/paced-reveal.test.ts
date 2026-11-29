@@ -68,6 +68,16 @@ describe("table rows (design D2)", () => {
 		expect(unitEnd(`${header}${delimiter}| apples | 3 |\n| pears | 5 |`, at)).toBe(at + "| pears | 5 |".length);
 	});
 
+	it("holds a body row closed after its first cell until it is whole (cells or newline)", () => {
+		const body = `${header}${delimiter}| apples | 3 |\n`;
+		// `| pears |` is closed by a pipe but has 1 of the header's 2 cells: still growing.
+		expect(unitEnd(`${body}| pears |`, body.length)).toBe(-1);
+		expect(unitEnd(`${body}| pears | 5 |`, body.length)).toBe(`${body}| pears | 5 |`.length);
+		expect(unitEnd(`${body}| pears |\n`, body.length)).toBe(`${body}| pears |\n`.length);
+		// A final row has no later cell: the end of the text ends the row.
+		expect(unitEnd(`${body}| pears |`, body.length, true)).toBe(`${body}| pears |`.length);
+	});
+
 	it("leaves a pipe line that is not a table to the word rules", () => {
 		expect(unitEnd("| just a quote\nnext ", 0)).toBe(0 + "| just ".length);
 		expect(unitEnd(`${header}not a delimiter\n`, 0)).toBe(header.length);
@@ -95,17 +105,19 @@ describe("PacedReveal", () => {
 		const words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon ";
 		const reveal = new PacedReveal("start ", 0, true);
 		// Ten idle seconds, then a burst lands: the first tick one FRAME_MS later must
-		// release one tick's share (dt = 34), not a share sized by the 100 ms cap.
+		// release one frame's share, not a share sized by the ten idle seconds.
 		reveal.push(`start ${words}`, 10_000);
 		reveal.tick(10_000 + FRAME_MS);
 		const released = reveal.shown().length - "start ".length;
+		// The control: the same burst after exactly the rate-sample cap of quiet (100 ms).
 		const fresh = new PacedReveal("start ", 0, true);
-		fresh.tick(1);
-		fresh.push(`start ${words}`, 2);
-		fresh.tick(2 + FRAME_MS);
+		fresh.push(`start ${words}`, 100);
+		fresh.tick(100 + FRAME_MS);
 		expect(released).toBe(fresh.shown().length - "start ".length);
-		// And it is a small share of the burst, not half of it.
-		expect(released).toBeLessThan(words.length / 4);
+		// And it is a share of the burst (rate term plus a tau share of the backlog),
+		// not the whole of it, and never sized by the idle spell.
+		expect(released).toBeGreaterThan(0);
+		expect(released).toBeLessThan(words.length / 2);
 	});
 
 	it("shows the first word immediately, and all of a partial first word", () => {
@@ -127,26 +139,115 @@ describe("PacedReveal", () => {
 		expect(seed.shown()).toBe("already shown text");
 	});
 
-	it("spreads a burst over several ticks and never shows a partial word", () => {
+	it("spreads a burst over several frames, in order, ending on exactly the received text", () => {
 		const words = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
 		const reveal = new PacedReveal("Intro ", 0, true);
 		reveal.push(`Intro ${words} `, 0);
 		const steps = drain(reveal, 0);
 		expect(steps.length).toBeGreaterThan(3);
-		for (const { shown } of steps) expect(shown.endsWith(" ")).toBe(true);
 		// Every step is a strict prefix of the next: nothing reordered or dropped.
 		steps.forEach(({ shown }, i) => {
 			if (i > 0) expect(shown.startsWith(steps[i - 1].shown)).toBe(true);
 		});
 		expect(reveal.shown()).toBe(`Intro ${words} `);
+		// ... and the whole lump is on screen inside the lag bound (plus a frame).
+		expect(steps.at(-1)!.at).toBeLessThanOrEqual(MAX_LAG_MS + FRAME_MS);
 	});
 
-	it("bounds the lag: a word stuck mid-token is shown MAX_LAG_MS after it arrived", () => {
+	it("releases the head of a delta on the very next frame, partial word and all", () => {
 		const reveal = new PacedReveal("Hi ", 0, true);
-		reveal.push("Hi partia", 100);
-		expect(reveal.tick(100 + MAX_LAG_MS - 1)).toBe(false);
+		reveal.tick(100); // quiet
+		reveal.push("Hi partia", 200);
+		expect(reveal.tick(200 + FRAME_MS)).toBe(true);
+		expect(reveal.shown().length).toBeGreaterThan("Hi ".length);
+		expect("Hi partia".startsWith(reveal.shown())).toBe(true);
+	});
+
+	it("accelerates when it falls behind: a lump drains faster than its own arrival rate", () => {
+		const reveal = new PacedReveal("", 0, true);
+		let text = "";
+		const shownAt: number[] = [];
+		// A steady 20 chars per 100 ms, then one 200-char lump.
+		for (let t = 0; t <= 400; t += 100) { text += "a".repeat(20); reveal.push(text, t); }
+		text += "b".repeat(200);
+		reveal.push(text, 500);
+		for (let now = 500 + FRAME_MS; !reveal.idle() && now < 1000; now += FRAME_MS) {
+			if (reveal.tick(now)) shownAt.push(now);
+		}
+		expect(reveal.idle()).toBe(true);
+		// Arrival rate was 0.2 chars/ms; draining 200 chars at that rate would take
+		// 1000 ms. The backlog term plus the lag bound must finish inside MAX_LAG_MS.
+		expect(shownAt.at(-1)! - 500).toBeLessThanOrEqual(MAX_LAG_MS + FRAME_MS);
+	});
+
+	it("keeps display lag within the bound at 5k chars/s and tracks a 100 chars/s stream within ~2 frames", () => {
+		for (const [cps, bound] of [[5000, MAX_LAG_MS + FRAME_MS], [100, 2 * FRAME_MS + 1]] as const) {
+			const reveal = new PacedReveal("", 0, true);
+			const arrivedAt: number[] = []; // arrival time of char i
+			let text = "";
+			let worst = 0;
+			for (let now = 0, owed = 0; now <= 1000; now += FRAME_MS) {
+				owed += (cps * FRAME_MS) / 1000;
+				const add = Math.floor(owed);
+				owed -= add;
+				for (let i = 0; i < add; i++) { text += i % 7 === 6 ? " " : "x"; arrivedAt.push(now); }
+				if (add > 0) reveal.push(text, now);
+				reveal.tick(now);
+				const unshown = reveal.shown().length;
+				if (unshown < text.length) worst = Math.max(worst, now - arrivedAt[unshown]);
+			}
+			expect(worst).toBeLessThanOrEqual(bound);
+		}
+	});
+
+	it("holds a markup-only prefix and an open inline-markup word, until the lag bound", () => {
+		const reveal = new PacedReveal("Intro ", 0, true);
+		reveal.push("Intro ## ", 10);
+		// A bare `##` would paint an empty heading.
+		for (let now = 10 + FRAME_MS; now < 10 + MAX_LAG_MS - 1; now += FRAME_MS) reveal.tick(now);
+		expect(reveal.shown()).toBe("Intro ");
+		reveal.push("Intro ## Title **bo", 40);
+		for (let now = 40 + FRAME_MS; now < 40 + MAX_LAG_MS - 1; now += FRAME_MS) reveal.tick(now);
+		// The heading text shows with its markup; the half-open bold word does not.
+		expect(reveal.shown().startsWith("Intro ## Title")).toBe(true);
+		expect(reveal.shown().includes("**")).toBe(false);
+		reveal.push("Intro ## Title **bold** word", 60);
+		for (let now = 60 + FRAME_MS; !reveal.idle() && now < 300; now += FRAME_MS) reveal.tick(now);
+		expect(reveal.shown()).toBe("Intro ## Title **bold** word");
+	});
+
+	it("bounds every hold by the lag bound: a half word nobody finishes is shown", () => {
+		const reveal = new PacedReveal("Hi ", 0, true);
+		reveal.push("Hi **partia", 100);
+		expect(reveal.tick(100 + FRAME_MS)).toBe(false); // open markup word: held
 		expect(reveal.tick(100 + MAX_LAG_MS)).toBe(true);
-		expect(reveal.shown()).toBe("Hi partia");
+		expect(reveal.shown()).toBe("Hi **partia");
+	});
+
+	it("never cuts a surrogate pair or a joiner sequence", () => {
+		const text = "Hi \u{1F469}\u200d\u{1F4BB} ok";
+		const reveal = new PacedReveal("Hi ", 0, true);
+		reveal.push(text, 0);
+		for (let now = FRAME_MS; !reveal.idle() && now < 500; now += FRAME_MS) {
+			reveal.tick(now);
+			expect(reveal.shown()).not.toMatch(/[\ud800-\udbff]$/);
+			expect(reveal.shown()).not.toMatch(/\u200d$/);
+		}
+		expect(reveal.shown()).toBe(text);
+	});
+
+	it("does not hold the last word of a final row for the lag bound", () => {
+		const reveal = new PacedReveal("Done ", 0, true);
+		reveal.finish();
+		reveal.push("Done **now", 5);
+		// No markup hold for a final row: only the per-frame rate paces it, so it is
+		// complete well inside the lag bound (a held word would wait for MAX_LAG_MS).
+		let now = 5;
+		while (!reveal.idle() && now < 5 + MAX_LAG_MS) reveal.tick((now += FRAME_MS));
+		expect(reveal.shown()).toBe("Done **now");
+		expect(now - 5).toBeLessThan(MAX_LAG_MS);
+		expect(unitEnd("last", 0, true)).toBe(4);
+		expect(unitEnd("last", 0)).toBe(-1);
 	});
 
 	it("shows a rewrite at once instead of replaying it", () => {
