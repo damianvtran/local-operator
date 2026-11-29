@@ -101,25 +101,6 @@ describe("table rows (design D2)", () => {
 });
 
 describe("PacedReveal", () => {
-	it("measures the first tick after an idle spell from the push, not from the last tick (m1)", () => {
-		const words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon ";
-		const reveal = new PacedReveal("start ", 0, true);
-		// Ten idle seconds, then a burst lands: the first tick one FRAME_MS later must
-		// release one frame's share, not a share sized by the ten idle seconds.
-		reveal.push(`start ${words}`, 10_000);
-		reveal.tick(10_000 + FRAME_MS);
-		const released = reveal.shown().length - "start ".length;
-		// The control: the same burst after exactly the rate-sample cap of quiet (100 ms).
-		const fresh = new PacedReveal("start ", 0, true);
-		fresh.push(`start ${words}`, 100);
-		fresh.tick(100 + FRAME_MS);
-		expect(released).toBe(fresh.shown().length - "start ".length);
-		// And it is a share of the burst (rate term plus a tau share of the backlog),
-		// not the whole of it, and never sized by the idle spell.
-		expect(released).toBeGreaterThan(0);
-		expect(released).toBeLessThan(words.length / 2);
-	});
-
 	it("shows the first word immediately, and all of a partial first word", () => {
 		const first = new PacedReveal("Hello world and more", 0, true);
 		expect(first.shown()).toBe("Hello ");
@@ -139,19 +120,13 @@ describe("PacedReveal", () => {
 		expect(seed.shown()).toBe("already shown text");
 	});
 
-	it("spreads a burst over several frames, in order, ending on exactly the received text", () => {
+	it("shows a whole lump on the next frame: no rate estimate, no backlog tail", () => {
 		const words = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
 		const reveal = new PacedReveal("Intro ", 0, true);
 		reveal.push(`Intro ${words} `, 0);
-		const steps = drain(reveal, 0);
-		expect(steps.length).toBeGreaterThan(3);
-		// Every step is a strict prefix of the next: nothing reordered or dropped.
-		steps.forEach(({ shown }, i) => {
-			if (i > 0) expect(shown.startsWith(steps[i - 1].shown)).toBe(true);
-		});
+		expect(reveal.tick(FRAME_MS)).toBe(true);
 		expect(reveal.shown()).toBe(`Intro ${words} `);
-		// ... and the whole lump is on screen inside the lag bound (plus a frame).
-		expect(steps.at(-1)!.at).toBeLessThanOrEqual(MAX_LAG_MS + FRAME_MS);
+		expect(reveal.idle()).toBe(true);
 	});
 
 	it("releases the head of a delta on the very next frame, partial word and all", () => {
@@ -163,25 +138,8 @@ describe("PacedReveal", () => {
 		expect("Hi partia".startsWith(reveal.shown())).toBe(true);
 	});
 
-	it("accelerates when it falls behind: a lump drains faster than its own arrival rate", () => {
-		const reveal = new PacedReveal("", 0, true);
-		let text = "";
-		const shownAt: number[] = [];
-		// A steady 20 chars per 100 ms, then one 200-char lump.
-		for (let t = 0; t <= 400; t += 100) { text += "a".repeat(20); reveal.push(text, t); }
-		text += "b".repeat(200);
-		reveal.push(text, 500);
-		for (let now = 500 + FRAME_MS; !reveal.idle() && now < 1000; now += FRAME_MS) {
-			if (reveal.tick(now)) shownAt.push(now);
-		}
-		expect(reveal.idle()).toBe(true);
-		// Arrival rate was 0.2 chars/ms; draining 200 chars at that rate would take
-		// 1000 ms. The backlog term plus the lag bound must finish inside MAX_LAG_MS.
-		expect(shownAt.at(-1)! - 500).toBeLessThanOrEqual(MAX_LAG_MS + FRAME_MS);
-	});
-
-	it("keeps display lag within the bound at 5k chars/s and tracks a 100 chars/s stream within ~2 frames", () => {
-		for (const [cps, bound] of [[5000, MAX_LAG_MS + FRAME_MS], [100, 2 * FRAME_MS + 1]] as const) {
+	it("has no lag beyond one frame at 5k and at 100 chars/s", () => {
+		for (const [cps, bound] of [[5000, 1], [100, 1]] as const) {
 			const reveal = new PacedReveal("", 0, true);
 			const arrivedAt: number[] = []; // arrival time of char i
 			let text = "";
@@ -307,8 +265,6 @@ describe("PacedReveal", () => {
 		const text = `${"alpha beta gamma ".repeat(40)}tail`;
 		const reveal = new PacedReveal("alpha ", 0, true);
 		reveal.push(text, 0);
-		reveal.tick(FRAME_MS);
-		expect(reveal.shown().length).toBeLessThan(text.length);
 		reveal.flush();
 		expect(reveal.shown()).toBe(text);
 		expect(reveal.idle()).toBe(true);

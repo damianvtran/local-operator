@@ -18,43 +18,41 @@ function selectsWithin(root: Element | null): boolean {
 }
 
 /**
- * Paced reveal of one streamed string, local to the ONE component that draws it.
+ * Display gate for one streamed string, local to the ONE component that draws it.
  *
- * SCOPE IS THE POINT. The pacing state lives in the streaming message's own
- * `Markdown`, not in the transcript or the screen: a tick re-renders that
- * message (and, through `memo`, only its unsettled last block), never the
- * settled rows or the composer. There is ONE rAF loop per streaming message and
- * only while something is still held back: a settled or caught-up answer holds
- * no timer and no frame request. Since v3 the pacer is rate-matched and per
- * frame (`paced-reveal.ts`), and the render that receives new text ticks it too,
- * so the head of a delta is on screen in the frame that follows its arrival.
+ * NO ARTIFICIAL LAG. Everything received is on screen in the frame that follows
+ * its arrival: the render that receives new text ticks `PacedReveal`
+ * (`paced-reveal.ts`), which holds back NOTHING for prose. It is not a smoother:
+ * there is no rate estimate and no backlog tail (the operator's requirement; the
+ * old 34 ms interval + whole-word + 300 ms cap pacer measured ~150 ms of display
+ * lag p50). The smoothness is the staggered opacity fade (`stream-reveal.ts`).
+ *
+ * The few correctness holds that remain (a markup-only prefix, an open
+ * inline-markup word, a table row not yet whole; bounded, see `paced-reveal.ts`)
+ * are the only reason a loop exists at all: ONE rAF loop per streaming message,
+ * running only while such a hold is open; a caught-up answer holds no timer and
+ * no frame request. SCOPE: the state lives in the streaming message's own
+ * `Markdown`, so a tick re-renders only that message (through `memo`, only its
+ * unsettled last block), never settled rows or the composer.
  *
  * `paced` says whether this message is in a continuous live stream
  * (`Transcript`'s `motion`). When it is false (a reconnect seed, a correction,
- * reduced motion) the received text is returned unchanged and any held backlog
- * is released, so the settled text is byte-identical to what arrived.
+ * reduced motion) the received text is returned unchanged and any hold is
+ * released, so the settled text is byte-identical to what arrived.
  *
- * THE END OF AN ANSWER DRAINS TOO (design review D1). When a row turns final
- * with text still held back (76 chars typical, 210 worst on the bench), dumping
- * it at once made the last two lines the only text of the answer to appear
- * unfaded, and settling cancelled the fades still running on the words before
- * it. So a row that turns final KEEPS draining its backlog on the same pacer,
- * still bounded by `MAX_LAG_MS` from the snapshot that delivered each piece, and
- * `draining` tells `Markdown` to keep fading what it appends. The text still
- * converges on exactly what was received, and the timer stops when it does.
- * Reduced motion, a hidden tab and a selection still release at once: those
- * are correctness events with no one watching a ramp.
+ * A row that turns final lifts the end-of-text holds on the same pacer and
+ * `draining` keeps `Markdown` fading what that last step appends. Reduced
+ * motion, a hidden tab and a selection release a hold at once: correctness
+ * events with no one watching a ramp.
  *
- * `hold` initial text only on the FIRST render of an instance. A row that
- * appears with its stream is paced from its first word; a cell that mounts
- * mid-stream, or a `paced` that flips on later, shows what exists and paces only
- * what arrives afterwards (replaying text the reader has seen would be worse
- * than a chunk).
+ * `hold` initial text only on the FIRST render of an instance. A cell that
+ * mounts mid-stream, or a `paced` that flips on later, shows what exists and
+ * applies the holds only to what arrives afterwards.
  *
- * SAFE TO LOSE THE LOOP: the frame request is cancelled on unmount and whenever
- * the backlog is empty; a hidden tab (rAF does not run there; the loop falls back
- * to a throttled timer) releases the backlog at once on the next step, and
- * `MAX_LAG_MS` bounds any held text regardless of how late a frame runs.
+ * SAFE TO LOSE THE LOOP: the frame request is cancelled on unmount and as soon as
+ * nothing is held; a hidden tab (rAF does not run there; the loop falls back to
+ * a throttled timer) releases holds on the next step, and `MAX_LAG_MS` bounds any
+ * held text regardless of how late a frame runs.
  */
 export function usePacedText(text: string, paced: boolean, root: RefObject<Element | null>): { text: string; draining: boolean } {
 	const [, render] = useReducer((version: number) => version + 1, 0);

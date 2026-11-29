@@ -1,73 +1,47 @@
 /**
- * Paced release of streamed answer text (relay web), v3: rate-matched, per frame.
+ * Release of streamed answer text (relay web), v3: NO ARTIFICIAL LAG.
  *
- * WHY THIS EXISTS. The transport delivers a streamed answer in steps that are
- * not the model's own cadence: the daemon's full snapshots reach the phone at
- * most every ~100 ms (a tunnel-bandwidth bound), so an answer arrives as lumps of
- * 30-150 characters, and a throttled tab or stalled radio delivers several lumps
- * at once. Drawn as received, each lump is one visible "chunk"; the fade in
- * `stream-reveal.ts` can only soften a lump. Since v3 the relay ALSO sends the
- * streaming row's growth between snapshots at display rate
- * (`local_operator/mobile/stream_text.py`, merged by `stream-text.ts`), so what
- * reaches this module is close to the model's own emission; this module's job is
- * to put it on screen with NO ARTIFICIAL LAG and to smooth only what the
- * transport still delivers in lumps (an old daemon, a reconnect, a throttled tab).
+ * WHY THIS EXISTS. Streamed text reaches the store in steps that are not the
+ * model's cadence (snapshots at most every ~100 ms; since v3 also the relay's
+ * `stream_text` pieces between them, `local_operator/mobile/stream_text.py`,
+ * merged by `stream-text.ts`). This module decides what part of what has been
+ * received is drawn NOW.
  *
- * THE PRIOR DESIGN (v2) WAS ITSELF A SOURCE OF LAG. It ticked on a 34 ms
- * `setInterval`, released whole words only after the whitespace after them had
- * arrived, drained the backlog on a fixed 200 ms constant and let text wait up to
- * 300 ms. Measured on the relay's own benchmark (`src/bench/streaming-bench.tsx`)
- * the text on screen trailed what the phone had received by p50 ~150 / p95 ~265 ms
- * and moved at ~29 Hz, so on a 120 Hz display it read as steps, not flow.
+ * THE POLICY (operator requirement: never delay text to estimate or smooth the
+ * model's rate): everything received is shown by the next available frame. There
+ * is no rate estimate, no backlog tail and no "word complete" wait; the visual
+ * smoothness comes from the opacity stagger in `stream-reveal.ts`, which is
+ * cosmetic and never holds text. v2 (a 34 ms interval, whole words, a 200 ms
+ * drain constant, a 300 ms cap) measured display lag p50 ~150 / p95 ~265 ms behind
+ * receipt on `src/bench/streaming-bench.tsx`.
  *
- * v3 RULES.
- *  - PER FRAME, NOT PER TICK. The hook drives `tick(now)` from
- *    `requestAnimationFrame` (and once more in the render that receives new
- *    text), so a delta that arrived before a frame is visible in that frame.
- *  - RATE MATCHED, SELF-ACCELERATING. Each frame releases what the stream
- *    delivers at its observed rate (an EWMA of received chars/s) PLUS a share of
- *    the backlog `1 - exp(-dt / TAU_MS)`: when it falls behind (a lump, a slow
- *    frame) it speeds up instead of staying behind, and at a steady rate the
- *    backlog is ~0 so the display tracks the arrival. Never fewer than one
- *    character per frame while anything is held, so the head of every delta shows
- *    at once.
- *  - HARD LAG BOUND. Whatever arrived `MAX_LAG_MS` ago is shown now, wherever
- *    it ends (a half word included): the display is never more than ~10 frames
- *    of 120 Hz behind receipt, however large a burst is (a table row, which is
- *    released whole, has the longer `TABLE_HOLD_MS`).
- *  - PARTIAL WORDS ARE RELEASED (a half-received "wor" then "ds" is what the
- *    model itself emitted); only cuts that would draw something WRONG are held,
- *    each for a bounded time: a markup-only prefix (`##`, `-`, "```") renders as
- *    an empty block, a table row as raw pipes (both bounded by the lag bound;
- *    rows by `TABLE_HOLD_MS`), an open inline-markup word (`**bo`) as literal
- *    asterisks (bounded by the short `MARKUP_HOLD_MS`), a cluster cut in two as
- *    a broken glyph (never shown).
- *
- * It is the web twin of the mobile app's `paced-reveal.ts`
- * (damianvtran/local-operator-mobile#399) in contract, NOT a copy (no
- * per-character alpha runs here: the fade is a WAAPI opacity ramp on the
- * appended span, staggered per word, see `stream-reveal.ts`).
+ * THE ONLY HOLDS are correctness ones, each bounded, because releasing the cut
+ * would draw something WRONG rather than something early:
+ *  - a markup-only prefix (`##`, `-`, "```") renders an empty block: held until
+ *    its word arrives (<= `MAX_LAG_MS`);
+ *  - a table row renders as raw pipes until it is whole (header+delimiter+first
+ *    body row travel as a unit): held (<= `TABLE_HOLD_MS`, a row is ~115 ms of
+ *    arrival at 300 chars/s);
+ *  - an open inline-markup word (`**bo`) renders literal asterisks until its mark
+ *    closes: held <= `MARKUP_HOLD_MS`;
+ *  - a code point or grapheme cluster is never cut in two.
+ * `finish()` (the row is final) lifts the end-of-text holds: the last word or
+ * table row is not waiting for text that cannot come.
  *
  * CONSTRAINTS (each has a test in `paced-reveal.test.ts`):
  *  - NOTHING IS DROPPED, REORDERED OR DUPLICATED. `shown()` is always a prefix
  *    of the received text and `flush()` reveals the rest, so the text a row ends
  *    on is byte-for-byte the text it received.
  *  - A REWRITE IS NOT PACED. If the new text is not an extension of the old (a
- *    correction), everything is shown at once: pacing text the reader has
- *    already seen would replay it.
- *  - A FINAL ROW HAS NO LATER WORD. `finish()` makes the end of the text a word
- *    and row boundary, so the last word without a trailing space, or a last
- *    table row without its newline, is not held for the lag bound.
+ *    correction), everything is shown at once.
  *
  * PURE: no timers, no React, no clock of its own; the caller passes `now`. The
- * scheduling (one rAF loop, only while something is held back) lives in
- * `use-paced-text.ts`.
+ * hook (`use-paced-text.ts`) ticks it in the render that receives text and from
+ * one rAF loop only while a hold is open.
  */
 
 /** Nominal frame (ms) for tests and for the dt a frame is assumed to have; the real cadence is `requestAnimationFrame`. */
 export const FRAME_MS = 1000 / 60;
-/** The backlog drains with this time constant: a lump is spread over ~2-3 time constants, never dropped in one frame. */
-export const TAU_MS = 60;
 /** No text waits longer than this after the delta/snapshot that delivered it. */
 export const MAX_LAG_MS = 80;
 /**
@@ -90,12 +64,6 @@ export const MARKUP_HOLD_MS = 32;
  * bound; it only applies while the cursor sits on a table row unit.
  */
 export const TABLE_HOLD_MS = 200;
-/** Time constant (ms) of the arrival-rate estimate; short enough to follow a model speeding up, long enough to ride out one lumpy gap. */
-const RATE_TAU_MS = 150;
-/** A gap longer than this since the last push is treated as this long when sampling the rate (an idle spell is not a slow stream). */
-const RATE_GAP_CAP_MS = 100;
-/** The largest dt one frame may account for (a hidden tab or a stalled frame must not release a whole burst "by rate"). */
-const MAX_DT_MS = 100;
 
 const WHITESPACE = /\s/u;
 // Ideographs and kana carry no spaces: each character is its own unit, or the
@@ -293,7 +261,9 @@ function safeEnd(
 			}
 		}
 		// An open inline-markup word is held until its end arrives.
-		if (end < length && !WHITESPACE.test(text[end] ?? " ") && !WHITESPACE.test(text[end - 1] ?? " ")) {
+		// (the cut is inside a word when text continues without whitespace, or the
+		// text itself ends mid-word: with the whole text as target, that is the usual case)
+		if (end > from && !WHITESPACE.test(text[end - 1] ?? " ") && (end >= length || !WHITESPACE.test(text[end] ?? " "))) {
 			let wordStart = end;
 			while (wordStart > from && !WHITESPACE.test(text[wordStart - 1] ?? " ")) wordStart--;
 			if (holdMarkup && !final && INLINE_MARKUP_OPEN.test(text.slice(wordStart, wordStart + 1))) end = wordStart;
@@ -318,10 +288,6 @@ export class PacedReveal {
 	private text: string;
 	private cursor: number;
 	private arrivals: Arrival[] = [];
-	private lastTick: number;
-	private lastPush: number;
-	/** Observed arrival rate, characters per millisecond (EWMA). */
-	private rate = 0;
 	private final = false;
 
 	/**
@@ -332,8 +298,6 @@ export class PacedReveal {
 	constructor(text: string, now: number, hold: boolean) {
 		this.text = text;
 		this.cursor = hold ? 0 : text.length;
-		this.lastTick = now;
-		this.lastPush = now;
 		if (hold) {
 			this.arrivals.push({ len: text.length, at: now });
 			this.revealFirst();
@@ -368,22 +332,12 @@ export class PacedReveal {
 	/** Record what the stream has delivered so far. Idempotent for equal text. */
 	push(text: string, now: number): void {
 		if (text === this.text) return;
-		// An idle pacer has not ticked for as long as the stream was quiet: without
-		// this the next tick would see a huge `dt` and release a fresh burst at once.
-		if (this.idle()) this.lastTick = now;
 		if (!text.startsWith(this.text)) {
 			// A correction rewrote the answer: show it, do not replay it.
 			this.text = text;
 			this.flush();
 			return;
 		}
-		const added = text.length - this.text.length;
-		// The rate sample: what just arrived over the time since the last arrival
-		// (an idle spell counts as RATE_GAP_CAP_MS, not as a slow stream).
-		const gap = Math.max(1, Math.min(now - this.lastPush, RATE_GAP_CAP_MS));
-		const alpha = 1 - Math.exp(-gap / RATE_TAU_MS);
-		this.rate += alpha * (added / gap - this.rate);
-		this.lastPush = now;
 		this.text = text;
 		this.arrivals.push({ len: text.length, at: now });
 		if (this.cursor === 0) this.revealFirst();
@@ -391,16 +345,9 @@ export class PacedReveal {
 
 	/** Release what this frame owes. Returns true when the visible text changed. */
 	tick(now: number): boolean {
-		const dt = Math.max(0, Math.min(now - this.lastTick, MAX_DT_MS));
-		// Two ticks inside one frame (the render that received new text, then the
-		// rAF callback) are one tick: the second has nothing new to release.
-		if (dt < 1 && now >= this.lastTick) return false;
-		this.lastTick = now;
 		if (this.cursor >= this.text.length) return false;
-		const backlog = this.text.length - this.cursor;
-		// The stream's own rate for this frame, plus a share of what is behind.
-		const owed = this.rate * dt + backlog * (1 - Math.exp(-dt / TAU_MS));
-		const target = this.cursor + Math.max(1, Math.ceil(owed));
+		// EVERYTHING RECEIVED, by this frame: no rate estimate, no backlog tail.
+		const target = this.text.length;
 		// How long the oldest held text has waited, and which bound applies to it.
 		const oldest = this.arrivals.find((arrival) => arrival.len > this.cursor);
 		const waited = oldest ? now - oldest.at : 0;
