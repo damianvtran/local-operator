@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { MAX_LAG_MS, PacedReveal, TICK_MS, unitEnd } from "./paced-reveal";
+import { MAX_LAG_MS, PacedReveal, FRAME_MS, unitEnd } from "./paced-reveal";
 
-/** Drive a reveal the way the hook does: ticks every TICK_MS until idle. */
+/** Drive a reveal the way the hook does: ticks every FRAME_MS until idle. */
 function drain(reveal: PacedReveal, from: number, limitMs = 5000): { at: number; shown: string }[] {
 	const steps: { at: number; shown: string }[] = [];
-	for (let now = from + TICK_MS; now <= from + limitMs && !reveal.idle(); now += TICK_MS) {
+	for (let now = from + FRAME_MS; now <= from + limitMs && !reveal.idle(); now += FRAME_MS) {
 		if (reveal.tick(now)) steps.push({ at: now, shown: reveal.shown() });
 	}
 	return steps;
@@ -94,15 +94,15 @@ describe("PacedReveal", () => {
 	it("measures the first tick after an idle spell from the push, not from the last tick (m1)", () => {
 		const words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon ";
 		const reveal = new PacedReveal("start ", 0, true);
-		// Ten idle seconds, then a burst lands: the first tick one TICK_MS later must
+		// Ten idle seconds, then a burst lands: the first tick one FRAME_MS later must
 		// release one tick's share (dt = 34), not a share sized by the 100 ms cap.
 		reveal.push(`start ${words}`, 10_000);
-		reveal.tick(10_000 + TICK_MS);
+		reveal.tick(10_000 + FRAME_MS);
 		const released = reveal.shown().length - "start ".length;
 		const fresh = new PacedReveal("start ", 0, true);
 		fresh.tick(1);
 		fresh.push(`start ${words}`, 2);
-		fresh.tick(2 + TICK_MS);
+		fresh.tick(2 + FRAME_MS);
 		expect(released).toBe(fresh.shown().length - "start ".length);
 		// And it is a small share of the burst, not half of it.
 		expect(released).toBeLessThan(words.length / 4);
@@ -162,7 +162,7 @@ describe("PacedReveal", () => {
 		const text = `${"alpha beta gamma ".repeat(40)}tail`;
 		const reveal = new PacedReveal("alpha ", 0, true);
 		reveal.push(text, 0);
-		reveal.tick(TICK_MS);
+		reveal.tick(FRAME_MS);
 		expect(reveal.shown().length).toBeLessThan(text.length);
 		reveal.flush();
 		expect(reveal.shown()).toBe(text);
@@ -172,7 +172,7 @@ describe("PacedReveal", () => {
 	it("is idempotent for equal text and never moves backwards", () => {
 		const reveal = new PacedReveal("one two three four ", 0, true);
 		reveal.push("one two three four ", 5);
-		reveal.tick(TICK_MS);
+		reveal.tick(FRAME_MS);
 		const before = reveal.shown();
 		reveal.push("one two three four ", 40);
 		expect(reveal.shown()).toBe(before);

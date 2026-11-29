@@ -60,6 +60,29 @@ function proseBoundary(text: string, at: number): number | undefined {
 	return gap ? at + gap.index : undefined;
 }
 
+/** A word with the whitespace BEFORE it (it fades in with its word); an ideograph is its own word. */
+const WORD_PIECE = /\s*(?:[\u3040-\u30ff\u3400-\u9fff]|[^\s\u3040-\u30ff\u3400-\u9fff]+)/gu;
+const MAX_WORD_SPANS = 24;
+/**
+ * A suffix of one word stays a text node; a longer one becomes word spans so
+ * `revealText` can start their fades a few ms apart (a lump then enters as a
+ * sweep, not as one block). Bounded at MAX_WORD_SPANS spans per suffix: a first
+ * paint of thousands of words groups neighbours rather than building thousands of
+ * nodes. The pieces concatenate to exactly `piece` (trailing whitespace rides the
+ * last word), so the text is unchanged.
+ */
+function splitWords(piece: string): ReactNode {
+	const tokens = piece.match(WORD_PIECE);
+	if (!tokens || tokens.length < 2) return piece;
+	tokens[tokens.length - 1] += piece.slice(tokens.join("").length);
+	const group = Math.ceil(tokens.length / MAX_WORD_SPANS);
+	const spans: ReactNode[] = [];
+	for (let i = 0; i < tokens.length; i += group) {
+		spans.push(<span key={i} data-word="">{tokens.slice(i, i + group).join("")}</span>);
+	}
+	return spans;
+}
+
 const Prose = memo(function Prose({ text, from }: { text: string; from?: number }) {
 	const committed = useRef<{ text: string; parts: ProsePart[] } | null>(null);
 	const [, retire] = useReducer((version: number) => version + 1, 0);
@@ -123,7 +146,7 @@ const Prose = memo(function Prose({ text, from }: { text: string; from?: number 
 	return <SelectionGuard scope={() => compacting}>
 		{parts.map(({ start, reveal }, i) => {
 			const piece = text.slice(start, parts[i + 1]?.start);
-			return reveal ? <span key={start} ref={reveal.attach}>{piece}</span> : <Fragment key={start}>{piece}</Fragment>;
+			return reveal ? <span key={start} ref={reveal.attach}>{splitWords(piece)}</span> : <Fragment key={start}>{piece}</Fragment>;
 		})}
 	</SelectionGuard>;
 });

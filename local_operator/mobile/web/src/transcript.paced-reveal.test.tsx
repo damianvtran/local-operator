@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AssistantContent } from "./components/inline-ui";
 import { Markdown } from "./components/markdown";
 import { Transcript } from "./components/transcript";
-import { MAX_LAG_MS, TICK_MS } from "./lib/paced-reveal";
+import { MAX_LAG_MS, FRAME_MS } from "./lib/paced-reveal";
 import { FetchStreamFixture as Stream, settleStream } from "./sse-test-fixture";
 import { projectionRevealEpoch, retainProjectionStream, useProjection } from "./store";
 import type { TranscriptEntry } from "./types";
@@ -37,7 +37,7 @@ async function frame(source: Stream, version: number, entries: TranscriptEntry[]
 		await settleStream();
 	});
 }
-const tick = (ms = TICK_MS) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const tick = (ms = FRAME_MS) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
 beforeEach(() => {
 	vi.useFakeTimers();

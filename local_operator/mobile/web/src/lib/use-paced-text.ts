@@ -1,6 +1,6 @@
 import { type RefObject, useEffect, useLayoutEffect, useReducer, useRef } from "react";
 import { PACED_GROWTH_EVENT } from "./content-resized";
-import { PacedReveal, TICK_MS } from "./paced-reveal";
+import { PacedReveal } from "./paced-reveal";
 import { allowsReveal } from "./stream-reveal";
 
 const clock = (): number => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -23,9 +23,11 @@ function selectsWithin(root: Element | null): boolean {
  * SCOPE IS THE POINT. The pacing state lives in the streaming message's own
  * `Markdown`, not in the transcript or the screen: a tick re-renders that
  * message (and, through `memo`, only its unsettled last block), never the
- * settled rows or the composer. There is ONE timer per streaming message and
+ * settled rows or the composer. There is ONE rAF loop per streaming message and
  * only while something is still held back: a settled or caught-up answer holds
- * no timer.
+ * no timer and no frame request. Since v3 the pacer is rate-matched and per
+ * frame (`paced-reveal.ts`), and the render that receives new text ticks it too,
+ * so the head of a delta is on screen in the frame that follows its arrival.
  *
  * `paced` says whether this message is in a continuous live stream
  * (`Transcript`'s `motion`). When it is false (a reconnect seed, a correction,
@@ -49,31 +51,15 @@ function selectsWithin(root: Element | null): boolean {
  * what arrives afterwards (replaying text the reader has seen would be worse
  * than a chunk).
  *
- * SAFE TO LOSE THE TIMER: the interval is cleared on unmount and whenever the
- * backlog is empty; a hidden tab (timers throttle to ~1 Hz there) releases the
- * backlog at once on the next tick, and `MAX_LAG_MS` bounds any held text
- * regardless of how late a tick runs.
+ * SAFE TO LOSE THE LOOP: the frame request is cancelled on unmount and whenever
+ * the backlog is empty; a hidden tab (rAF does not run there; the loop falls back
+ * to a throttled timer) releases the backlog at once on the next step, and
+ * `MAX_LAG_MS` bounds any held text regardless of how late a frame runs.
  */
 export function usePacedText(text: string, paced: boolean, root: RefObject<Element | null>): { text: string; draining: boolean } {
 	const [, render] = useReducer((version: number) => version + 1, 0);
 	const held = useRef<PacedReveal | null>(null);
 	const mounted = useRef(false);
-	// RENDER COALESCING (<= 1 render per tick). A snapshot re-renders this
-	// component with new text on its own schedule (the store's rAF flush), and a
-	// tick then renders again ~34 ms later: ~75 + 30 renders/s stacked. `drawn` is
-	// true when a render the PARENT caused has happened since the last tick
-	// looked; the tick then advances the cursor but leaves the paint to the next
-	// tick (`owed`) instead of stacking a second render in the same period.
-	// `asked` marks the render the tick itself requested so it is not mistaken
-	// for a parent's (which would make every other tick skip). Both are written
-	// during render on purpose and are idempotent flags, so a discarded or
-	// replayed render can at worst delay one paint by one tick.
-	const drawn = useRef(false);
-	const asked = useRef(false);
-	const owed = useRef(false);
-	if (asked.current) asked.current = false;
-	else drawn.current = true;
-	owed.current = false;
 	// The commit that last drew text, to recognise the render that shows the
 	// LAST piece of a final drain (the pacer is idle by then, but that tail is
 	// still new on screen and must fade). Written after commit, never during
@@ -85,6 +71,13 @@ export function usePacedText(text: string, paced: boolean, root: RefObject<Eleme
 	// no-op for equal text and a PacedReveal only moves forward, so a discarded
 	// or replayed render (StrictMode, concurrent) leaves it correct.
 	held.current?.push(text, clock());
+	// PAINT THE HEAD OF A DELTA IN THE RENDER THAT RECEIVES IT. The store hands a
+	// new text to this component from its rAF flush, so this render is already
+	// inside the frame that will paint it: releasing the frame's share here puts
+	// the head of a delta on screen in THAT frame instead of one rAF later. A
+	// second tick in the same frame (the loop below) is a no-op by construction.
+	if (paced) held.current?.tick(clock());
+	if (!paced) held.current?.finish();
 	const finishing = !paced && allowsReveal() && held.current !== null &&
 		(!held.current.idle() || held.current.shown().length > drewLength.current);
 	const enabled = (paced || finishing) && allowsReveal();
@@ -112,25 +105,36 @@ export function usePacedText(text: string, paced: boolean, root: RefObject<Eleme
 
 	useEffect(() => {
 		if (!running || reveal === null) return;
-		// The render that started this timer is a whole tick old by the first tick.
-		drawn.current = false;
-		const timer = setInterval(() => {
+		let frame = 0;
+		// ONE rAF LOOP while something is held back (a frame, not a 34 ms interval:
+		// the display, not a timer, owns the cadence). Each frame releases its share
+		// (`PacedReveal.tick`) and asks for ONE render when the visible text moved.
+		const step = () => {
+			frame = 0;
 			// A flush is a correctness event (hidden tab, selection): paint it now.
 			if (document.hidden || selectsWithin(root.current)) {
 				reveal.flush();
-				asked.current = true;
 				render();
 				return;
 			}
-			const moved = reveal.tick(clock());
-			if (moved || owed.current) {
-				if (drawn.current) owed.current = true;
-				else { owed.current = false; asked.current = true; render(); }
-			}
-			drawn.current = false;
-		}, TICK_MS);
-		return () => clearInterval(timer);
+			if (reveal.tick(clock())) render();
+			if (!reveal.idle()) frame = schedule(step);
+		};
+		frame = schedule(step);
+		return () => cancel(frame);
 	}, [running, reveal, root]);
 
 	return { text: shown, draining: finishing };
 }
+
+/* rAF where the display exists; a timer in the node-env unit suite and in a
+   hidden tab (rAF does not run there, and `document.hidden` flushes on the
+   timer's tick, so a backgrounded tab still converges on the received text). */
+const schedule = (callback: () => void): number =>
+	typeof requestAnimationFrame === "function" && !document.hidden
+		? requestAnimationFrame(callback)
+		: (setTimeout(callback, 16) as unknown as number);
+const cancel = (handle: number): void => {
+	if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(handle);
+	clearTimeout(handle);
+};

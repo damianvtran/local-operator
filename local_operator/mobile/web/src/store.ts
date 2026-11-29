@@ -11,6 +11,7 @@ import { handleUnauthorized } from "./api";
 import { readInlineUiMessages } from "./inline-ui-parts";
 import { SESSION_TEMPORARY_DELETED_CODE, temporaryChatsEnabled } from "./lib/temporary";
 import { supplementsFromWire } from "./lib/supplement";
+import { readStreamTextPiece, StreamTextMerge, type StreamTextPiece } from "./lib/stream-text";
 import { createMessageRuntime, directionFor, isResolvedLocale, type LocaleSnapshot } from "./i18n/runtime";
 import { createWireLoader } from "./i18n/wire-cache";
 import { BUNDLED_OWNED } from "./i18n/bundled.gen";
@@ -545,6 +546,10 @@ export function openEventStream(
 	   temporary chat): returning true ends the stream instead of retrying a
 	   resource that will never come back. Any other 404 keeps the retry policy. */
 	onGone?: (code: string, body: Record<string, unknown>) => boolean,
+	/* Any OTHER named event on the same stream (the projection stream's
+	   `stream_text` pieces). They carry no snapshot, so they never count towards
+	   `acceptedSnapshot` or the stability window. */
+	onOther?: (name: string, data: string) => void,
 ): () => void {
 	let closed = false, failures = 0, generation = 0, lastByte = Date.now();
 	let controller: AbortController | null = null;
@@ -635,7 +640,8 @@ export function openEventStream(
 			const localReader = response.body.getReader(); reader = localReader;
 			const decoder = new TextDecoder();
 			const parse = sseFramer((name, data) => {
-				if (!current() || name !== event) return;
+				if (!current()) return;
+				if (name !== event) { onOther?.(name, data); return; }
 				// Accept every snapshot BEFORE batching renders. Last-arrival raw
 				// coalescing hid version 9 behind version 8 before the fence could
 				// see it. The daemon already caps projection/list rates at 10/2.5Hz.
@@ -1061,6 +1067,37 @@ export function projectionRevealEpoch(projection: SessionProjection | null, conn
 	return projection && connected ? projectionEpochs.get(projection) : undefined;
 }
 
+/** One snapshot, with each row the pieces have extended kept at the longer text. */
+function reconcileStreamText(incoming: SessionProjection, merge: StreamTextMerge): SessionProjection {
+	let transcript: TranscriptEntry[] | null = null;
+	incoming.transcript.forEach((row, i) => {
+		if (row.kind !== "assistant" || !merge.known(row.id)) return;
+		const held = merge.snapshot(row.id, row.text, row.final);
+		if (held === undefined) return;
+		transcript ??= incoming.transcript.slice();
+		transcript[i] = { ...row, text: held };
+	});
+	return transcript ? { ...incoming, transcript } : incoming;
+}
+
+/** The projection with one piece merged into its row; the SAME object when nothing changed. */
+function applyStreamTextPiece(
+	projection: SessionProjection, piece: StreamTextPiece, merge: StreamTextMerge,
+): SessionProjection {
+	let index = -1;
+	for (let i = projection.transcript.length - 1; i >= 0; i--) {
+		if (projection.transcript[i].id === piece.id) { index = i; break; }
+	}
+	const row = index >= 0 ? projection.transcript[index] : undefined;
+	// A settled row's text is the snapshot's: a late piece must not touch it.
+	if (row && (row.kind !== "assistant" || row.final)) return projection;
+	const next = merge.piece(piece, row?.text);
+	if (next === undefined || !row || next === row.text) return projection;
+	const transcript = projection.transcript.slice();
+	transcript[index] = { ...row, text: next };
+	return { ...projection, transcript };
+}
+
 const projectionStreams = new Map<
 	string,
 	{ close: () => void; refs: number; linger: ReturnType<typeof setTimeout> | null }
@@ -1076,6 +1113,11 @@ export function retainProjectionStream(sessionId: string): () => void {
 		projections.set(sessionId, { projection: null, connected: false });
 		let awaitingSnapshot = true;
 		let revealEpoch = {};
+		/* STREAMED TEXT BETWEEN SNAPSHOTS (`lib/stream-text.ts`): pieces of the
+		   streaming row extend the latest snapshot's text at the model's own rate;
+		   every snapshot is reconciled against them (it supersedes, it never makes
+		   the text go backwards). One merge per stream, cleared on every new leg. */
+		const streamText = new StreamTextMerge();
 		const close = openEventStream(
 			/* STEER JOURNAL ORDER (`capabilities.steer_journal_order`, docs/mobile.md):
 			   the relay moves a delivered phone steer from its send-time slot to
@@ -1085,7 +1127,11 @@ export function retainProjectionStream(sessionId: string): () => void {
 			   transcript's held list upserts by `rowKey` (the id), so a held row
 			   keeps the slot it already has, and a fresh mount takes the frame's
 			   (journal) order (`transcript.steer-journal-order.test.tsx`). */
-			`/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1`,
+			/* `stream_text=1` (docs/mobile.md, `capabilities.stream_text`): ask for
+			   the streaming row's growth between snapshots. Declared unconditionally
+			   like the parameters above: an older relay ignores it and the snapshot
+			   cadence is simply the old one. */
+			`/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&stream_text=1`,
 			"projection",
 			(data, connected) => {
 				let incoming: SessionProjection;
@@ -1107,6 +1153,9 @@ export function retainProjectionStream(sessionId: string): () => void {
 				}
 				if (current?.projection?.pid !== incoming.pid) revealEpoch = {};
 				awaitingSnapshot = false;
+				/* Reconcile with the pieces already shown: a snapshot that lags them
+				   must not pull the row's text backwards; a final or diverging one wins. */
+				incoming = reconcileStreamText(incoming, streamText);
 				// Tag the accepted recovery seed even while it is still hidden
 				// from motion. onRecovered reuses this snapshot as the baseline;
 				// lookup still requires a connected, authenticated projection.
@@ -1120,6 +1169,7 @@ export function retainProjectionStream(sessionId: string): () => void {
 				// result. Only the new source's first snapshot makes it viewable.
 				awaitingSnapshot = true;
 				revealEpoch = {};
+				streamText.clear();
 			},
 			() => {
 				// Outage reporting can land during a new leg's stability window.
@@ -1146,6 +1196,18 @@ export function retainProjectionStream(sessionId: string): () => void {
 				if (code !== SESSION_TEMPORARY_DELETED_CODE) return false;
 				recordTemporaryTombstone(sessionId, body.deleted_at);
 				return true;
+			},
+			(name, data) => {
+				if (name !== "stream_text" || awaitingSnapshot) return;
+				const piece = readStreamTextPiece(data);
+				const current = projections.get(sessionId);
+				if (!piece || !current?.projection) return;
+				const next = applyStreamTextPiece(current.projection, piece, streamText);
+				if (next === current.projection) return;
+				const epoch = projectionEpochs.get(current.projection);
+				if (epoch) projectionEpochs.set(next, epoch);
+				projections.set(sessionId, { projection: next, connected: current.connected });
+				emitStream();
 			},
 		);
 		projectionStreams.set(sessionId, { close, refs: 1, linger: null });

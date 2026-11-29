@@ -11,15 +11,27 @@ export function allowsReveal(): boolean {
 /** A whole arriving row (tool card, user echo): a light, quick settle. */
 const ROW_FADE = { from: 0.65, duration: 120 } as const;
 /**
- * Appended STREAMING TEXT: a deep, longer ramp. Words are released a few at a
- * time by `paced-reveal.ts`, so each suffix is small and several overlap; with
- * the old 0.65 -> 1 over 120 ms the ramp spanned ~10 frames on the 120 Hz bench display, at a
- * barely visible contrast, which read as "chunks just appear". Text
- * starting nearly transparent and settling over ~240 ms is clearly a fade, and
- * the overlap of consecutive suffixes is what makes it read as a flow. No fill
- * mode: complete content is always the element's natural resting style.
+ * Appended STREAMING TEXT: an opacity-only ramp (compositor-only: no layout, no
+ * paint of its own) that starts clearly visible and settles fast. v3 releases
+ * text at the stream's own rate, a few characters per frame, so consecutive
+ * suffixes overlap heavily: each new span is the head of a ramp whose
+ * predecessors are 20-60% through theirs, which is what makes a flow rather
+ * than blocks. The ramp is deliberately short (170 ms = ~20 frames on a 120 Hz
+ * display, ~10 on 60 Hz: enough steps that no single frame changes by more than
+ * ~5% opacity) and starts at 0.2 so the head of a delta is legible on the first
+ * frame it exists. The old 0.15 -> 1 over 240 ms made the tail of every chunk
+ * read as dim for a quarter of a second. No fill mode: complete content is
+ * always the element's natural resting style.
  */
-const TEXT_FADE = { from: 0.15, duration: 240 } as const;
+const TEXT_FADE = { from: 0.2, duration: 170 } as const;
+/**
+ * STAGGER inside one suffix. When a frame releases several words at once (a lump
+ * from an old daemon, a catch-up after a slow frame) their ramps start a few ms
+ * apart instead of together, so the lump enters as a sweep. Bounded in total so a
+ * large burst cannot delay its own tail: step * (n - 1) <= STAGGER_MAX_MS.
+ */
+const STAGGER_STEP_MS = 12;
+const STAGGER_MAX_MS = 60;
 
 function reveal(node: HTMLElement | null, fade: { from: number; duration: number }, settled?: () => void): void {
 	if (!node || revealed.has(node)) return;
@@ -35,7 +47,36 @@ function reveal(node: HTMLElement | null, fade: { from: number; duration: number
 	if (settled) void animation.finished.then(settled, settled);
 }
 
-export const revealText = (node: HTMLElement | null, settled?: () => void) => reveal(node, TEXT_FADE, settled);
+/**
+ * Fade a streamed suffix. A suffix `Prose` rendered as several word spans
+ * (`splitWords`) is faded word by word with a bounded stagger; the wrapper
+ * itself then only holds the span's lifetime (`settled` must not fire, and the
+ * wrapper be retired, while a staggered child is still on its way in).
+ */
+export function revealText(node: HTMLElement | null, settled?: () => void): void {
+	const words = node ? Array.from(node.children).filter((child): child is HTMLElement => child instanceof HTMLElement) : [];
+	if (!node || words.length < 2 || !node.animate || !allowsReveal() || revealed.has(node)) {
+		reveal(node, TEXT_FADE, settled);
+		return;
+	}
+	revealed.add(node);
+	const step = Math.min(STAGGER_STEP_MS, STAGGER_MAX_MS / (words.length - 1));
+	words.forEach((word, i) => {
+		word.animate([{ opacity: TEXT_FADE.from }, { opacity: 1 }], {
+			duration: TEXT_FADE.duration,
+			delay: i * step,
+			// Hold the pre-delay state: a word whose turn has not come is already at
+			// the ramp's start, not at full ink for a frame.
+			fill: "backwards",
+			easing: "ease-out",
+		}).id = REVEAL_ID;
+	});
+	const lifetime = node.animate([{ opacity: 1 }, { opacity: 1 }], {
+		duration: TEXT_FADE.duration + step * (words.length - 1),
+	});
+	lifetime.id = REVEAL_ID;
+	if (settled) void lifetime.finished.then(settled, settled);
+}
 export const revealRow = (node: HTMLElement | null) => reveal(node, ROW_FADE);
 
 /**
