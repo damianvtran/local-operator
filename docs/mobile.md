@@ -769,6 +769,27 @@ seed), which is indistinguishable from success without the flag.
 |---|---|
 | `capabilities.history_after = {"available": true}` | forward history cursor |
 | `capabilities.seed_digest = {"available": true}` | `?have=` seed elision on both SSE streams |
+| `capabilities.stream_text = {"available": true}` | `?stream_text=1` pieces of the streaming row between snapshots |
+
+### Streamed text between snapshots (`capabilities.stream_text`)
+
+The projection stream carries whole snapshots, at most one per
+`PROJECTION_FRAME_INTERVAL_S` (100 ms, a tunnel-bandwidth bound), so a streamed
+answer used to reach the phone in ~28-character lumps however fast the model
+generated. `GET /api/sessions/{id}/events?stream_text=1` additionally carries
+`event: stream_text` frames with the growth of the ONE streaming assistant row,
+at most one per 16 ms (`STREAM_TEXT_MIN_INTERVAL_S`), never behind the snapshot
+cap. Frame: `{"id": <row id>, "offset": <UTF-16 units>, "text": "...", "reset"?: true}`.
+The snapshot stays the source of truth: a frame is an optimistic extension of the
+row text the latest snapshot gave, applied idempotently (overlap trimmed), held
+past a gap until a snapshot closes it, and superseded by any snapshot (a final
+row is always the snapshot's text). Losing frames degrades to the snapshot
+cadence, never to wrong text. Design, failure modes and the three negotiated hops
+(runtime `stream-text-v1` record capability -> daemon auth key `stream_text` ->
+SSE `?stream_text=1`): `local_operator/mobile/stream_text.py`; the phone's merge:
+`web/src/lib/stream-text.ts`. A client that omits the parameter (an older web
+bundle) gets the byte-identical legacy stream; a newer bundle on an older relay
+sends a parameter that relay ignores.
 
 **Forward history — `GET /api/sessions/{id}/history?after=<row id>&limit=`.**
 Answers `{entries, has_more}` with the rows strictly NEWER than `after`, oldest
