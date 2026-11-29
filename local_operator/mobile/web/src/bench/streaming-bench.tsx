@@ -26,6 +26,18 @@
  *              snapshots (`scroll` in the result: px from the bottom p50/p95/max,
  *              samples over the 48 px pin threshold). Use rows=14 so the answer
  *              overflows the column.
+ *   feed=chunk|old|new   WHICH TRANSPORT the page is fed through (default chunk):
+ *              chunk  one full snapshot per model chunk (the historical bench: the
+ *                     model's own cadence, no transport in between);
+ *              old    the daemon's real cadence for snapshots: the runtime builds
+ *                     one 50 ms after a change (`_push_later`) and the relay sends at
+ *                     most one per 100 ms (`PROJECTION_FRAME_INTERVAL_S`), newest
+ *                     wins, trailing frame always flushed. What an unpatched relay
+ *                     delivers;
+ *              new    `old` PLUS the relay's `stream_text` pieces of the streaming
+ *                     row at <= one per 16 ms (`stream_text.py`), leading edge at
+ *                     once, so a snapshot lags the pieces exactly as in production.
+ *              Every feed counts the SSE bytes it writes (`bytes`): the tunnel cost.
  *   burn=N     busy-waits N ms inside every animation frame: a crude stand-in
  *              for a slower CPU, because the harness browser exposes no CDP
  *              `Emulation.setCPUThrottlingRate`. It adds a constant per frame;
@@ -61,6 +73,7 @@ const LABEL = params.get("label") ?? "";
 const ROWS = Math.max(1, Number(params.get("rows") ?? 1));
 const REVEAL_ID = "lop-live-transcript";
 const SCROLL = params.get("scroll") === "1";
+const FEED = ((v) => (v === "old" || v === "new" ? v : "chunk"))(params.get("feed"));
 /** freeze=<ms>: stop the replay at that point of the (speed-scaled) timeline and
  *  hold the picture mid-fade for a still: every live reveal animation is paused
  *  where it stands and every `setInterval` callback (the paced reveal's timer)
@@ -88,9 +101,19 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 	return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }) as typeof fetch;
 
+/** SSE bytes written to the stream: the tunnel's cost, per feed. */
+const wire = { bytes: 0, snapshots: 0, pieces: 0 };
 function emit(version: number, entries: TranscriptEntry[], streaming: boolean) {
 	const data = JSON.stringify({ session_id: SID, pid: 42, version, streaming, transcript: entries });
-	sink?.enqueue(encoder.encode(`event: projection\ndata: ${data}\n\n`));
+	const chunk = encoder.encode(`event: projection\ndata: ${data}\n\n`);
+	wire.bytes += chunk.length; wire.snapshots++;
+	sink?.enqueue(chunk);
+}
+/** A `stream_text` piece, shaped exactly like the daemon's (`mobile/stream_text.py`). */
+function emitPiece(offset: number, text: string) {
+	const chunk = encoder.encode(`event: stream_text\ndata: ${JSON.stringify({ id: "answer", offset, text })}\n\n`);
+	wire.bytes += chunk.length; wire.pieces++;
+	sink?.enqueue(chunk);
 }
 
 /* ---- the page under test ------------------------------------------------ */
@@ -204,18 +227,64 @@ async function run() {
 	const t0 = performance.now();
 	requestAnimationFrame(sample);
 
-	/* replay: every due chunk is delivered in the same task, so a late timer
-	   under load produces exactly the burst a stalled radio would. */
+	/* replay. `events` is what the PAGE receives (a snapshot or a piece), each with
+	   the model chunk its text ends on, so receipt-to-visible lag is measured on
+	   the transport's own steps and generation-to-visible lag on the model's. */
 	const emitAt: number[] = [];
+	const events: { at: number; chunk: number }[] = [];
 	let version = 2;
+	const snapshotOf = (length: number) => emit(version++, [...history, row("answer", text.slice(0, length), false)], true);
+	const SNAPSHOT_BUILD_MS = 50, SNAPSHOT_CAP_MS = 100, PIECE_MS = 16;
 	await new Promise<void>((resolve) => {
 		let i = 0;
+		/* ---- feed=old|new transport state ---- */
+		let generated = -1;           // newest model chunk index
+		let building = false;         // the runtime's 50 ms coalescing window is open
+		let built = -1;               // chunk the newest built snapshot ends on
+		let lastSnapshot = -Infinity; // relay: when the last snapshot was sent
+		let snapshotTimer = 0;
+		let sentChunk = -1, sentLen = 0, lastPiece = -Infinity, pieceTimer = 0;
+		const sendSnapshot = () => {
+			snapshotTimer = 0;
+			if (built < 0) return;
+			snapshotOf(chunks[built].length);
+			events.push({ at: performance.now(), chunk: built });
+			lastSnapshot = performance.now();
+		};
+		const capSnapshot = () => {
+			const wait = SNAPSHOT_CAP_MS - (performance.now() - lastSnapshot);
+			if (snapshotTimer) return; // the newest build is read when it fires
+			if (wait <= 0) sendSnapshot(); else snapshotTimer = window.setTimeout(sendSnapshot, wait);
+		};
+		const sendPiece = () => {
+			pieceTimer = 0;
+			if (generated <= sentChunk) return;
+			const length = chunks[generated].length;
+			emitPiece(sentLen, text.slice(sentLen, length));
+			sentLen = length; sentChunk = generated;
+			events.push({ at: performance.now(), chunk: generated });
+			lastPiece = performance.now();
+		};
+		const onGenerated = (chunk: number) => {
+			generated = chunk;
+			if (FEED === "new" && !pieceTimer) {
+				const wait = PIECE_MS - (performance.now() - lastPiece);
+				if (wait <= 0) sendPiece(); else pieceTimer = window.setTimeout(sendPiece, wait);
+			}
+			if (!building) {
+				building = true;
+				window.setTimeout(() => { building = false; built = generated; capSnapshot(); }, SNAPSHOT_BUILD_MS);
+			}
+		};
 		const pump = () => {
 			const now = performance.now() - t0;
 			while (i < chunks.length && chunks[i].atMs <= now) {
-				emit(version++, [...history, row("answer", text.slice(0, chunks[i].length), false)], true);
+				if (FEED === "chunk") {
+					snapshotOf(chunks[i].length);
+					events.push({ at: performance.now(), chunk: i });
+				} else onGenerated(i);
 				emitAt[i++] = performance.now();
-				if (FREEZE > 0 && chunks[i - 1].atMs >= FREEZE) {
+				if (FEED === "chunk" && FREEZE > 0 && chunks[i - 1].atMs >= FREEZE) {
 					// 6 animation frames (~50-100 ms) after the burst that crossed the mark
 					// the newest fades are mid-ramp. Counted in frames, not timeouts: a
 					// throttled tab delays timers but the animation timeline moves with frames.
@@ -236,6 +305,9 @@ async function run() {
 		};
 		pump();
 	});
+	// Let the transport drain its trailing snapshot/piece (the cap's flush) before
+	// the final row: a real stream ends on the same trailing frame.
+	if (FEED !== "chunk") await sleep(SNAPSHOT_BUILD_MS + SNAPSHOT_CAP_MS + 40);
 	const lastEmit = performance.now();
 	await sleep(20);
 	const finalEmit = performance.now();
@@ -276,18 +348,40 @@ async function run() {
 		const d = frameShown[i] - frameShown[i - 1];
 		if (d > 0) perFrame.push(d);
 	}
-	// display lag: when did each received chunk become visible? (running-max, two pointers)
+	// RECEIPT -> VISIBLE: when did the text each event delivered become visible?
+	// (running-max need, two pointers; `- 6` tolerates markup that renders to nothing)
 	const lags: number[] = [];
+	const headLags: number[] = [];
 	let f = 0;
 	let need = 0;
-	for (let i = 0; i < chunks.length; i++) {
-		need = Math.max(need, rendered[i] - 6);
-		while (f < frameShown.length && frameShown[f] < need) f++;
-		const seen = f < frameT.length ? frameT[f] : frameT[frameT.length - 1];
-		lags.push(Math.max(0, seen - emitAt[i]));
+	const frameAfter = (visible: number, from: number) => {
+		let k = from;
+		while (k < frameShown.length && frameShown[k] < visible) k++;
+		return k;
+	};
+	for (let e = 0; e < events.length; e++) {
+		need = Math.max(need, rendered[events[e].chunk] - 6);
+		f = frameAfter(need, f);
+		lags.push(Math.max(0, (f < frameT.length ? frameT[f] : frameT[frameT.length - 1]) - events[e].at));
+		// FADE-START LATENCY: the first frame in which anything of THIS event's delta
+		// (its head) is on screen, i.e. shown exceeds what the previous event covered.
+		const before = e > 0 ? rendered[events[e - 1].chunk] - 6 : 0;
+		const h = frameAfter(before + 1, 0);
+		if (rendered[events[e].chunk] > before + 6) headLags.push(Math.max(0, (h < frameT.length ? frameT[h] : frameT[frameT.length - 1]) - events[e].at));
+	}
+	// GENERATION -> VISIBLE: from the model's own chunk to the screen, transport
+	// included. This is the lag the reader perceives against the true emission.
+	const genLags: number[] = [];
+	let g = 0, genNeed = 0;
+	for (let c = 0; c < chunks.length; c++) {
+		genNeed = Math.max(genNeed, rendered[c] - 6);
+		g = frameAfter(genNeed, g);
+		genLags.push(Math.max(0, (g < frameT.length ? frameT[g] : frameT[frameT.length - 1]) - (t0 + chunks[c].atMs)));
 	}
 
-	const rampStats = [...ramps.values()].filter((r) => r.done && r.samples.length >= 1).map((r) => {
+	// The suffix wrapper's [1, 1] "lifetime" animation holds a span alive while its
+	// staggered words fade; it is not a fade, so it is not counted as one.
+	const rampStats = [...ramps.values()].filter((r) => r.done && r.samples.length >= 1 && r.samples.some((s) => s.o < 0.97)).map((r) => {
 		const os = r.samples.map((s) => s.o);
 		return {
 			frames: os.length,
@@ -301,7 +395,7 @@ async function run() {
 	const streamMs = (completeAt || frameT[frameT.length - 1]) - t0;
 	const slice = commitMs.slice(commitsBefore);
 	const result = {
-		label: LABEL, mode: MODE, speed: SPEED, burn: BURN, seed: SEED, rows: ROWS,
+		label: LABEL, feed: FEED, mode: MODE, speed: SPEED, burn: BURN, seed: SEED, rows: ROWS,
 		charsPerSec: Math.round(text.length / ((chunks[chunks.length - 1]?.atMs ?? 1) / 1000)),
 		chars: text.length, events: chunks.length,
 		frames: {
@@ -324,6 +418,9 @@ async function run() {
 			charsPerStepMax: Math.max(0, ...perFrame), stepsOver40Chars: perFrame.filter((d) => d > 40).length,
 		},
 		lagMs: { p50: r1(pct(lags, 50)), p95: r1(pct(lags, 95)), max: r1(Math.max(0, ...lags)) },
+		genLagMs: { p50: r1(pct(genLags, 50)), p95: r1(pct(genLags, 95)), max: r1(Math.max(0, ...genLags)) },
+		headMs: { p50: r1(pct(headLags, 50)), p95: r1(pct(headLags, 95)), max: r1(Math.max(0, ...headLags)) },
+		wire: { ...wire, bytesPerSec: Math.round(wire.bytes / (streamMs / 1000)), events: events.length },
 		scroll: scroller ? {
 			samples: drift.length, p50: r1(pct(drift, 50)), p95: r1(pct(drift, 95)), max: r1(Math.max(0, ...drift)),
 			over4px: drift.filter((d) => d > 4).length, over48px: drift.filter((d) => d > 48).length,
