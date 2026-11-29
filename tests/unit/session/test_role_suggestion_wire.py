@@ -38,11 +38,31 @@ DEFAULT_PICK = f"openrouter/{DEFAULT}"
 WirePost = tuple[str, str | None, int]
 
 
+def _is_parent_wake(model: str, last: dict[str, Any]) -> bool:
+    # A job result can start an independent parent turn. Match the notification,
+    # not just the model: a delegated retry could inherit that same parent model.
+    if model != PARENT or last["role"] != "user":
+        return False
+    content = last.get("content")
+    # The compatible adapter flattens text-only content but can also send blocks.
+    text_parts: list[object]
+    if isinstance(content, str):
+        text_parts = [content]
+    elif isinstance(content, list):
+        text_parts = [part.get("text") for part in content if isinstance(part, dict)]
+    else:
+        return False
+    return any(
+        isinstance(text, str) and text.startswith("background job 'wire' ") for text in text_parts
+    )
+
+
 @asynccontextmanager
 async def _upstream(
     deny_suggestion: bool,
-) -> AsyncIterator[tuple[httpx.AsyncClient, list[WirePost]]]:
+) -> AsyncIterator[tuple[httpx.AsyncClient, list[WirePost], list[dict[str, Any]]]]:
     received: list[WirePost] = []
+    parent_wakes: list[dict[str, Any]] = []
 
     async def reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -57,20 +77,10 @@ async def _upstream(
             data = json.loads(await reader.readexactly(length))
             model = data["model"]
             status = 403 if deny_suggestion and model == SUGGESTED else 200
-            # A completed job can wake the parent for an independent turn.
-            # Exclude that notification, not every request to the parent model:
-            # an accidental inherited retry would still carry the child's prompt.
             last = data["messages"][-1]
-            content = last.get("content")
-            parent_wake = (
-                model == PARENT
-                and last["role"] == "user"
-                and isinstance(content, list)
-                and any(
-                    part.get("text", "").startswith("background job 'wire' ") for part in content
-                )
-            )
-            if not parent_wake:
+            if _is_parent_wake(model, last):
+                parent_wakes.append(last)
+            else:
                 received.append((model, data.get("reasoning_effort"), status))
             if status == 403:
                 body = b'{"error":{"message":"fixture model access denied"}}'
@@ -103,7 +113,20 @@ async def _upstream(
                 return await super().handle_async_request(request)
 
         async with httpx.AsyncClient(transport=LoopbackOnly(), trust_env=False, timeout=5) as http:
-            yield http, received
+            yield http, received, parent_wakes
+
+
+@pytest.mark.parametrize("plain", [True, False], ids=["string", "text-blocks"])
+def test_parent_wake_classifier_keeps_inherited_child_posts(plain: bool) -> None:
+    def message(text: str, role: str = "user") -> dict[str, Any]:
+        return {"role": role, "content": text if plain else [{"type": "text", "text": text}]}
+
+    notice = "background job 'wire' completed:\nserved offline"
+    assert _is_parent_wake(PARENT, message(notice))
+    assert not _is_parent_wake(PARENT, message("Wire test."))
+    assert not _is_parent_wake(PARENT, message(f"Continue wire test.\n{notice}"))
+    assert not _is_parent_wake(PARENT, message(notice, role="assistant"))
+    assert not _is_parent_wake(SUGGESTED, message(notice))
 
 
 @pytest.mark.asyncio
@@ -156,7 +179,7 @@ async def test_role_suggestion_stops_at_the_dispatch_boundary(
     auth = AuthStore(config / "auth.db", config_dir=config)
     auth.set_runtime_api_key("openrouter", "synthetic-wire-credential")
 
-    async with _upstream(mode != "selection") as (http, received):
+    async with _upstream(mode != "selection") as (http, received, parent_wakes):
         stream = create_stream_fn(
             auth, settings, session_id="wire-root", http_client=http, use_auto_effort=False
         )
@@ -202,6 +225,10 @@ async def test_role_suggestion_stops_at_the_dispatch_boundary(
 
         try:
             prior, _ = await task()
+            # Observe the real follow-up POST before checking its exclusion;
+            # settling the child alone does not guarantee the parent has sent it.
+            await wait_for(lambda: bool(parent_wakes), timeout=10)
+            print(f"excluded parent wake: {parent_wakes[0]!r}")
             assert_wire("unset", prior, (DEFAULT, "low", 200))
             save_suggestion(SUGGESTION_PICK, "high")
             job, _ = await task()
