@@ -73,9 +73,8 @@ SERVER_ACTION = {
 _DESCRIPTION = (
     "Provision Radient Team Integrations for the user's organization (owner/admin; Team plan or "
     "trial). Read guide://team-bridge-integrations first. Ops: status, list, draft_app, "
-    "publish_app, add_to_channel, create_hook, mint_token, rotate_token, revoke. "
-    "Eligible owners/admins can use list with app_id to verify automation status. "
-    "draft_app and each gated op file ONE approval ask and return state=queued: end the turn; "
+    "publish_app, add_to_channel, create_hook, mint_token, rotate_token, revoke. draft_app and "
+    "each credential/channel op file ONE approval ask and return state=queued: end the turn; "
     "when the user's answer arrives, repeat the SAME call (or pass ask_id). Credentials are "
     "sealed into the local secret store as secret_name and never shown; results are metadata."
 )
@@ -98,8 +97,7 @@ class IntegrationsParams(BaseModel):
         "revoke",
     ]
     tenant_id: str | None = Field(
-        default=None,
-        description="Organization id; optional with one organization.",
+        default=None, description="Organization id; optional with one org."
     )
     app_id: str | None = Field(default=None, description="iap_… app id.")
     name: str | None = Field(
@@ -132,7 +130,7 @@ class IntegrationsParams(BaseModel):
         default=None, description="rotate_token overlap: 0, 3600 or 86400."
     )
     ask_id: str | None = Field(default=None, description="The approval ask to act on.")
-    reask: bool = Field(default=False, description="File a fresh approval after expiry.")
+    reask: bool = Field(default=False, description="File a fresh approval after a timeout/expiry.")
 
 
 def _approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
