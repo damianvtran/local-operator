@@ -12,6 +12,7 @@ precedence over the rules.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,87 @@ def guarded_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 # -- what the agent would see ------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "value"),
+    [
+        ("rm -rf $DELETE_PATH", None),
+        ("rm -rf $DELETE_PATH", ""),
+        ("DELETE_PATH=; rm -rf $DELETE_PATH", "not-empty-before-assignment"),
+        ("rm -rf -- $DELETE_PATH", ""),
+        ("grm -rf -- $DELETE_PATH $ALSO_UNSET", ""),
+    ],
+)
+async def test_only_delete_operands_expand_away(
+    tmp_path: Path, guarded_home: Path, command: str, value: str | None
+) -> None:
+    """A shell no-op with a vanished intended target is not a cleared delete."""
+    ctx = _context(tmp_path, home=guarded_home)
+    if value is not None:
+        ctx = replace(ctx, env={**ctx.env, "DELETE_PATH": value})
+    args = {"command": command}
+    settings = GuardSettings()
+    judge_calls: list[str] = []
+
+    async def judge(system: str, prompt: str) -> str:
+        judge_calls.append(prompt)
+        return "ALLOW"
+
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call(
+        "bash", args, ctx, judge=judge, forked_judge=judge, settings=settings
+    )
+
+    assert report.action == "refuse"
+    assert report.builtin_risk == "HIGH"
+    assert outcome is not None and outcome.blocked and outcome.destructive
+    assert outcome.risk == "high" and report.rule == outcome.rule
+    assert report.builtin_text == outcome.text
+    assert "expanded away" in outcome.text
+    assert not judge_calls
+
+
+@pytest.mark.asyncio
+async def test_critical_target_takes_priority_over_a_vanished_delete_operand(
+    tmp_path: Path, guarded_home: Path
+) -> None:
+    ctx = _context(tmp_path, home=guarded_home)
+    args = {"command": 'rm -rf $DELETE_PATH; rm -rf "$HOME/.local-operator"'}
+    settings = GuardSettings()
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.builtin_risk == "CRITICAL"
+    assert outcome is not None and outcome.blocked and outcome.risk == "critical"
+    assert report.builtin_text == outcome.text
+    assert str(guarded_home / ".local-operator") in outcome.text
+    assert "expanded away" not in outcome.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", ["", ' -- $DELETE_PATH "$PINNED" $ALSO_UNSET'])
+async def test_no_written_operand_and_optional_empty_words_keep_their_argv(
+    tmp_path: Path, guarded_home: Path, tail: str
+) -> None:
+    state = guarded_home / ".local-operator"
+    ctx = _context(tmp_path, home=guarded_home, state=state)
+    pinned = state / "sessions" / "own" / "scratchpad" / "owned-output"
+    pinned.mkdir()
+    ctx = replace(ctx, env={**ctx.env, "DELETE_PATH": "", "PINNED": str(pinned)})
+    args = {"command": f"rm -rf{tail}"}
+    settings = GuardSettings()
+    report = preview_tool_call("bash", args, ctx, settings=settings)
+    outcome = await check_tool_call("bash", args, ctx, judge=None, settings=settings)
+
+    assert report.action == "allow"
+    assert report.builtin_risk == "LOW"
+    if tail:
+        assert str(pinned) in report.builtin_targets
+        assert outcome is not None and not outcome.blocked and outcome.destructive
+    else:
+        assert outcome is None
 
 
 @pytest.mark.asyncio

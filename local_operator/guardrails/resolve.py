@@ -1765,6 +1765,9 @@ class Resolution:
     #: The parser met a construct it cannot follow that MAY delete (``eval`` of a
     #: deleting word, an unbalanced quote around one): reasons, for the judge.
     opaque_reasons: list[str] = field(default_factory=list)
+    #: An rm/grm invocation lost all its written operands to shell expansion.
+    #: Keep this apart from actual targets: no argv entry or path remains.
+    vanished_delete_operands: bool = False
     #: Creation candidates from the primary walk. Also checked as protected
     #: writes; only this list is available to the provenance ledger.
     created: list[Creation] = field(default_factory=list)
@@ -5241,6 +5244,17 @@ class _Walker:
         if name in DELETE_PROGRAMS:
             flags_with_value = _SHRED_VALUE_FLAGS if name == "shred" else _RM_VALUE_FLAGS
             operands, _flags = _operands(args, flags_with_value)
+            # rm/grm have no flags that consume an argv value. A dropped word
+            # here therefore signals a missing intended operand, not a flag
+            # value. Keep bare rm and optional words beside real operands (also
+            # those supplied by xargs) on the ordinary argv/target path.
+            if (
+                name in ("rm", "grm")
+                and not operands
+                and not stdin_fed
+                and any(w.vanished for w in args)
+            ):
+                self.result.vanished_delete_operands = True
             if stdin_fed and not self._add_found_stdin(
                 name, feed, unpeeled, operands, _flags, redirects
             ):

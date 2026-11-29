@@ -1086,6 +1086,8 @@ FIELD_XARGS = "find . -maxdepth 4 -name '__pycache__' -type d -prune -print0 | x
     ("command", "risk"),
     [
         (FIELD_XARGS, Risk.LOW),
+        # find still supplies the operands when xargs's optional shell word vanishes.
+        (f"{FIELD_XARGS} $UNSET_DELETE_PATH", Risk.LOW),
         # The spelling S2-3 already ranked LOW: both must agree.
         ("find . -name __pycache__ -type d -prune -exec rm -rf {} +", Risk.LOW),
         # No selecting predicate: every entry goes, so it removes the tree.
@@ -1117,6 +1119,7 @@ FIELD_XARGS = "find . -maxdepth 4 -name '__pycache__' -type d -prune -print0 | x
     ],
     ids=[
         "field-xargs",
+        "field-xargs-empty-optional-word",
         "find-exec",
         "no-predicate",
         "filtered",

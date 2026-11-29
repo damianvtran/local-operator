@@ -59,10 +59,10 @@ answer record, not built yet — fetched or file content, an `ask_withdraw` with
 `answered_in_chat`, your own words, or a timeout.
 
 **Order, first refusal wins:** (1) the **built-in dangerous-delete** (bash only):
-CRITICAL is refused with no model call, HIGH goes to a forked judge, LOW runs with
-zero model calls; then (2) the **built-in guard-policy-write** review (every other
-tool): a call that edits the guard's own policy goes to a judge — see "Edits to the
-guard's own policy" below; then (3) **your rules** — `<config_dir>/rules/*.md`
+CRITICAL is refused with no model call, HIGH usually goes to a forked judge, LOW
+runs with zero model calls; then (2) the **built-in guard-policy-write** review
+(every other tool): a call that edits the guard's own policy goes to a judge —
+see "Edits to the guard's own policy" below; then (3) **your rules** — `<config_dir>/rules/*.md`
 (default `~/.local-operator/rules`), plus `guardrails.rules_dir` when configured.
 
 Matching sees a bash call's command string, and the JSON of every other tool's
@@ -111,7 +111,10 @@ as the tool resolves them (`~`, `..` after a link, symlinks, hardlinks, case, th
   uncommitted entries, branch, PR, running owner and recorded creator — and **every target
   the resolver could not pin down** (opaque substitution, empty expansion, unknown
   cwd) — unless it lands on something already critical, as an empty expansion
-  collapsing to `/` does. Goes to the judge.
+  collapsing to `/` does. Normally goes to the judge. When every written `rm`/`grm`
+  operand disappears in expansion (e.g. `rm -rf $UNSET`), there is no path for a
+  judge or an ask to verify, so the guard refuses outright. This differs from
+  writing no operand at all, or supplying another operand that remains in argv.
   Also HIGH, wherever the path is: unlocking write-protected files for removal
   — `chmod -R u+w`/`+w`/`755`/`-N`, the same through `find -exec` or `xargs`,
   `setfacl -R`, `chflags nouchg`/`noschg`, `chattr -i` — on anything outside
