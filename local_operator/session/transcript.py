@@ -221,6 +221,10 @@ CHECKPOINT_CUSTOM_TYPE = "busy_turn_checkpoint_v1"
 #: it (provider streams, PTY, native children, non-idempotent effects).
 CHECKPOINT_PHASES = ("resume", "deferred")
 
+# A provider request carried a job card whose turn was owed across a build
+# handoff. Keep the receipt addressable by card ID even after compaction.
+HELD_JOB_RESULT_SEEN = "held_job_result_seen"
+
 BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
     {
         SESSION_INCIDENT_MESSAGE_TYPE,
@@ -232,6 +236,7 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         "auxiliary_usage_v1",
         SESSION_BINDING_CUSTOM_TYPE,
         "frontend_state_checkpoint_v1",
+        HELD_JOB_RESULT_SEEN,
         # Idle / pre-wake compaction's anti-thrash receipts
         # (``compaction/idle.py``): written while the session is parked, so
         # they must not move the activity clock. Literals pinned against

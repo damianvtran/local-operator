@@ -2486,6 +2486,7 @@ async def _refresh_for(
             if not begin_retire("runtime-retired", _build_pair(boot, newer)):
                 logger.info("session runtime: work arrived while retiring was announced; keeping")
                 return False
+            _arm_held_job_result_handoff(handle)
         elif await _recheck_refresh(handle, boot, build_read) is None:
             # A handle without the latch (an older or reduced host, e.g. the tests'
             # stub handles): keep today's re-check rather than retiring unguarded.
@@ -4084,6 +4085,8 @@ async def _drain_for(
         if not begin_retire(drain.cause, detail):
             logger.info("session runtime: work arrived as the drain closed; keeping")
             return False
+        if drain.cause == "runtime-retired":
+            _arm_held_job_result_handoff(handle)
     elif not _idle_for_refresh(handle):
         logger.info("session runtime: work arrived during the exit read; keeping")
         return False
@@ -4276,6 +4279,14 @@ async def _abandon_move(
         except Exception:  # noqa: BLE001 — a failed release must not stop the report
             logger.debug("could not release the drain latch", exc_info=True)
     await _keep_loaded_build(handle, runtime, drain.to, bound, publish_failure=False)
+
+
+def _arm_held_job_result_handoff(handle: object) -> None:
+    # The caller, not the shared retirement cause, proves build replacement;
+    # /move and intentional stop do not owe a job-result turn here.
+    arm = getattr(getattr(handle, "_session", None), "arm_held_job_result_handoff", None)
+    if callable(arm):
+        arm()
 
 
 async def _hand_wakes_to_successor(handle: object) -> int:
@@ -5113,7 +5124,9 @@ def _resume_consumed_ids(directory: Path) -> set[str]:
     return {item for item in consumed if isinstance(item, str) and item}
 
 
-async def _drain_inbox_into(handle: object, *, live: bool = False) -> int:
+async def _drain_inbox_into(
+    handle: object, *, live: bool = False, allow_job_followup: bool = True
+) -> int:
     from local_operator.session.runtime.inbox import (
         claim_read_batch_or_defer,
         settle_read_batch,
@@ -5132,14 +5145,18 @@ async def _drain_inbox_into(handle: object, *, live: bool = False) -> int:
     delivered = 0
     try:
         if await claim_read_batch_or_defer(batch):
-            delivered = await _drain_inbox_into_claimed(handle, batch, live=live)
+            delivered = await _drain_inbox_into_claimed(
+                handle, batch, live=live, allow_job_followup=allow_job_followup
+            )
     except BaseException as exc:
         error = exc
     await settle_read_batch(batch, error, cwd=str(getattr(handle, "_desktop_cwd", "") or ""))
     return delivered
 
 
-async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False) -> int:
+async def _drain_inbox_into_claimed(
+    handle: object, batch, *, live: bool = False, allow_job_followup: bool = True
+) -> int:
     """Deliver every message spooled while this session was cold. Count sent.
 
     Also the handover path: the same file is where a DRAINING runtime spools what
@@ -5167,8 +5184,8 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
     ``handle.prompt`` — the ordinary admission, on the build that is taking
     over — because the alternative (``receive_peer_message``) wraps the user's
     own words in a peer-session provenance envelope for the model and paints a
-    ``peer`` card for a message the user typed in this session. Every other row
-    is a peer's, exactly as before.
+    ``peer`` card for a message the user typed in this session. Held-job
+    references are local obligations, never sent to the peer admission path.
 
     Best-effort per message: one malformed or rejected row must not stop the
     rest, and none of it may prevent the runtime from starting.
@@ -5176,7 +5193,7 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
 
     session = getattr(handle, "_session", None)
     directory = getattr(getattr(session, "transcript", None), "directory", None)
-    if directory is None:
+    if session is None or directory is None:
         return 0
     # AN UNENGAGED SESSION KEEPS ITS PEER SPOOL — BUT NOT THE OWNER'S OWN WORDS.
     # Rows can reach this inbox from a sender on an older build (one whose record
@@ -5210,7 +5227,11 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
         TRANSCRIPT_FILENAME,
         durable_conversation_path,
     )
-    from local_operator.session.runtime.inbox import SOURCE_USER, admit_batch_row
+    from local_operator.session.runtime.inbox import (
+        SOURCE_HELD_JOB_RESULT,
+        SOURCE_USER,
+        admit_batch_row,
+    )
 
     requires_engagement = not durable_conversation_path(directory / TRANSCRIPT_FILENAME)
     entries = batch.delivery_rows()
@@ -5232,6 +5253,12 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
             if (getattr(line, "message_id", "") or "") in consumed:
                 batch.handled.update(ordinals[id(line)])
         lines = [line for line in lines if (getattr(line, "message_id", "") or "") not in consumed]
+    job_hints = [line for line in lines if line.source == SOURCE_HELD_JOB_RESULT]
+    lines = [line for line in lines if line.source != SOURCE_HELD_JOB_RESULT]
+    if job_hints:
+        # Register before ordinary admissions: a typed prompt or wake can
+        # already carry these cards, in which case no fallback turn is owed.
+        session.track_held_job_results(line.message_id for line in job_hints)
     if requires_engagement:
         keep = [
             line
@@ -5245,7 +5272,7 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
             if getattr(line, "source", "") == SOURCE_USER
             or getattr(line, "custom_type", "") == "profile_save_result"
         ]
-        if not lines:
+        if not lines and not job_hints:
             logger.info(
                 "inbox drain deferred for %s: no durable history yet, so the person has "
                 "not engaged this session; %d row(s) stay for the first turn",
@@ -5262,7 +5289,7 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
             batch.drop_after_release = True
             return 0
     probed = getattr(handle, "receive_peer_message", None)
-    if not lines:
+    if not lines and not job_hints:
         return 0
     # Imported HERE, like the server import lower in this module: the server
     # imports this file at module scope, so a top-level import would close a
@@ -5294,8 +5321,6 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
             continue
         try:
             if getattr(line, "custom_type", "") == "profile_save_result":
-                if session is None:
-                    raise ValueError("profile receipt needs a live owner session")
                 await admit_batch_row(
                     batch,
                     ordinals[id(line)],
@@ -5397,6 +5422,19 @@ async def _drain_inbox_into_claimed(handle: object, batch, *, live: bool = False
                 )
             else:
                 logger.warning("spooled message could not be delivered", exc_info=True)
+    # Coalesce all hints into one possible turn, AFTER real admissions had
+    # first refusal. A live turn keeps its lock; the existing watcher gets
+    # another pass when it ends and can settle cards that request already read.
+    if job_hints and allow_job_followup and not hold_owner_prompts and not _turn_in_flight(handle):
+        try:
+            await admit_batch_row(
+                batch,
+                tuple(index for line in job_hints for index in ordinals[id(line)]),
+                session.resume_held_job_results([line.message_id for line in job_hints]),
+            )
+            delivered += len(job_hints)
+        except Exception:  # noqa: BLE001 — the lease keeps an unaccepted hint
+            logger.warning("held job-result handoff could not be reconciled", exc_info=True)
     if delivered:
         logger.info("delivered %d spooled message(s) at open", delivered)
     # THE DRAIN THAT EMPTIES THE SPOOL RETIRES THE OBLIGATION (``wakes.spooled``):
@@ -6385,7 +6423,10 @@ async def amain(operator_cap: bytes | None = None) -> int:
     # able to READ what the boot wrote). Draining after it would race the
     # engaging caller's own prompt and deliver a note written minutes ago after
     # one written just now.
-    await _drain_inbox_into(handle)
+    # Ordinary boot admissions get first refusal, but a new automatic job
+    # turn must not hold the boot socket (or its watchdog) behind a provider.
+    # The live inbox watcher inherits the same obligation after publication.
+    await _drain_inbox_into(handle, allow_job_followup=False)
     await _reconcile_owed_asks(handle)
     await _admit_bridge_host(handle)
 

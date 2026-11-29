@@ -40,7 +40,7 @@ whether a turn is still owed by it; a record whose spool no longer owes one is
 dropped by the next pass (:func:`_reconcile_spooled` in the supervisor) rather than
 kept as a standing obligation. The predicate is duplicated from
 ``session.runtime.inbox`` in the minimal form the supervisor can afford — two
-field names and one token, spelled here because the alternative is importing
+field names and source tokens, spelled here because the alternative is importing
 ``local_operator.session`` into the supervisor's process, which is the one thing
 its docstring forbids.
 """
@@ -96,6 +96,8 @@ INBOX_NAME = "inbox.jsonl"
 WAKE_FIELD = "wake"
 SOURCE_FIELD = "source"
 SOURCE_USER = "user"
+#: A job-result reference owed to a replacement runtime, not a fired alarm.
+SOURCE_HELD_JOB_RESULT = "held_job_result_turn"
 
 #: Backoff before the second attempt, and its multiplier. Mirrors
 #: ``deliveries``: the first retry is quick because the operator is waiting on
@@ -544,8 +546,8 @@ def spool_owes_turn(session_dir: Path) -> bool:
 
     The read that keeps an obligation from outliving its cause, and it is
     deliberately generous in only one direction: a row is turn-asking when
-    ``wake`` is true or ``source`` is the owner's own prompt
-    (``inbox.SOURCE_USER``). A quiet note does NOT owe a turn — that is the
+    ``wake`` is true, ``source`` is the owner's own prompt, or the row is a
+    held job-result reference. A quiet note does NOT owe a turn — that is the
     design's own contract for it ("``wake=False`` means 'read this on your next
     turn', not 'start one now'", ``peer_send.deliver_peer_message``) — and a
     recall marker is explicitly not a message.
@@ -572,7 +574,7 @@ def spool_owes_turn(session_dir: Path) -> bool:
             continue
         if row.get(WAKE_FIELD):
             return True
-        if str(row.get(SOURCE_FIELD) or "") == SOURCE_USER:
+        if str(row.get(SOURCE_FIELD) or "") in {SOURCE_USER, SOURCE_HELD_JOB_RESULT}:
             return True
     return False
 

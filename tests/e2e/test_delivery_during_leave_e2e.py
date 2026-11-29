@@ -51,8 +51,15 @@ from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE, AsyncJob
 from local_operator.harness.loop import AgentLoop
 from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
 from local_operator.harness.types import AbortSignal, ChatRequest, StreamEvent
+from local_operator.session.runtime.inbox import SOURCE_USER, InboxLine, append_for_successor
+from local_operator.session.runtime.process import (
+    _drain_inbox_into,
+    _keep_loaded_build,
+    _watch_live_inbox,
+)
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
+from local_operator.wakes.spooled import read_spooled_turn, spool_owes_turn, spooled_wake_fires
 from tests.e2e.harness import (
     ScriptedStream,
     _user_row_texts,
@@ -265,7 +272,7 @@ async def _work_turn_with_deferred_children(
 
 @pytest.mark.asyncio
 async def test_a_settled_batch_survives_an_exit_that_already_committed(
-    headless_tui_env: Path,
+    headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The incident, end to end: the rows live, the conversation owes no error.
 
@@ -275,7 +282,7 @@ async def test_a_settled_batch_survives_an_exit_that_already_committed(
     the successor's own provider request (the results reach the model).
     """
     config = headless_tui_env
-    directory = config / "delivery-while-leaving"
+    directory = config / "sessions" / "delivery-while-leaving"
 
     with bounded(120, "a settled batch on a runtime that has committed to leaving"):
         session, stream, _task = await _work_turn_with_deferred_children(
@@ -308,14 +315,50 @@ async def test_a_settled_batch_survives_an_exit_that_already_committed(
         "late-r7",
     ], f"all three results must be durable, in settle order, after the exit: {held!r}"
 
-    # THE SUCCESSOR: a real boot over the same directory, running a real turn.
-    # This is the half that makes "durable" mean "the model sees it".
-    successor_stream = ScriptedStream([text_turn("carrying on")])
+    # THE SUCCESSOR: boot admits ordinary inbox traffic; the live inbox pass
+    # takes the held result without a typed prompt, timer or peer message.
+    followup_seen = asyncio.Event()
+
+    class FollowupStream(ScriptedStream):
+        def __call__(
+            self, request: ChatRequest, signal: AbortSignal | None = None
+        ) -> AsyncIterator[StreamEvent]:
+            followup_seen.set()
+            return super().__call__(request, signal)
+
+    successor_stream = FollowupStream([text_turn("carrying on")])
     successor = build_session(directory, successor_stream)
     await successor.async_init()
+    handle = ServingSessionHandle(
+        successor, asyncio.get_running_loop(), cwd=str(directory),
+        install_gates=False, config_dir=config,
+    )
     try:
-        await successor.prompt("continue")
-        assert successor_stream.requests, "the successor never called the provider"
+        await _drain_inbox_into(handle, allow_job_followup=False)
+        assert not successor_stream.requests, "a recovery turn must not block boot"
+        assert spool_owes_turn(directory), "the obligation must survive until the live pass"
+        assert read_spooled_turn(config, directory.name) is not None
+        # Shorten the test clock only; let the real watcher detect the file,
+        # claim the lease and serve it rather than calling its body by hand.
+        monkeypatch.setattr("local_operator.session.runtime.process.LIVE_INBOX_POLL_S", 0.01)
+        stop = asyncio.Event()
+        watcher = asyncio.create_task(_watch_live_inbox(handle, stop))
+        try:
+            await asyncio.wait_for(followup_seen.wait(), _STEP_TIMEOUT_S)
+        finally:
+            stop.set()
+            await asyncio.wait_for(watcher, _STEP_TIMEOUT_S)
+        assert len(successor_stream.requests) == 1, "held results did not wake the successor"
+        await _drain_inbox_into(handle, live=True)
+        assert len(successor_stream.requests) == 1, "a second drain bought a duplicate turn"
+        assert len(_run_rows(directory)) == 2
+        assert [row.get("job_id") for row in _job_result_rows(directory)] == [
+            "qa-r2",
+            "rev-r6",
+            "late-r7",
+        ]
+        assert not spool_owes_turn(directory)
+        assert read_spooled_turn(config, directory.name) is None
         sent = "\n".join(
             text for request in successor_stream.requests for text in _user_row_texts(request)
         )
@@ -356,6 +399,95 @@ async def test_a_settled_batch_survives_an_exit_that_already_committed(
         "has read it yet" not in text
     ), "after the answering turn, the notice must not still claim nobody read it"
     assert "no turn has read it yet" not in HELD_DELIVERY_NOTICE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["kept", "queued-person", "compacted", "signal"])
+async def test_held_job_result_follows_build_ownership(
+    headless_tui_env: Path, scenario: str
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / f"held-result-{scenario}"
+    directory.mkdir(parents=True)
+    stream = ScriptedStream([text_turn("works"), text_turn("carrying on")])
+    owner = build_session(directory, stream)
+    await owner.async_init()
+
+    def serving(session: Session) -> ServingSessionHandle:
+        return ServingSessionHandle(
+            session, asyncio.get_running_loop(), cwd=str(directory),
+            install_gates=False, config_dir=config,
+        )
+
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Held job scenario")
+        latch = serving(owner)
+        cause = "runtime-shutdown" if scenario == "signal" else "runtime-retired"
+        assert latch.begin_drain(cause)
+        await owner._on_job_completed("child-one", "first held report", _settled("child-one"))
+        assert len(stream.requests) == 1, "the owner must not open a turn while leaving"
+        assert spool_owes_turn(directory) == (scenario != "signal")
+        assert spooled_wake_fires(directory) == (0, None)
+        assert _job_result_rows(directory)[0]["held"] is True
+
+        if scenario == "kept":
+            assert latch.end_drain()
+            await _keep_loaded_build(latch, object(), "replacement", 0, publish_failure=False)
+            assert len(stream.requests) == 2
+            assert "first held report" in _user_row_texts(stream.requests[-1])[-1]
+            assert not spool_owes_turn(directory)
+            return
+        if scenario == "compacted":
+            # Write the real compaction marker between arrivals. Its boundary
+            # keeps the anchor, not the earlier report; the hint still does.
+            anchor = await owner.transcript.append_custom("test_anchor", {})
+            await owner.transcript.append_compaction("archived the first report", anchor.id, 1)
+            await owner._on_job_completed("child-two", "second held report", _settled("child-two"))
+        elif scenario == "queued-person":
+            assert append_for_successor(
+                config, directory,
+                InboxLine(
+                    text="operator continuation", sender={}, source=SOURCE_USER,
+                    command_id="operator-continuation",
+                ),
+                raise_reader=False,
+            )
+    finally:
+        await owner.dispose()
+
+    next_stream = ScriptedStream([text_turn("successor reply")])
+    successor = build_session(directory, next_stream)
+    await successor.async_init()
+    try:
+        next_handle = serving(successor)
+        if scenario == "compacted":
+            assert not any(
+                getattr(msg, "details", {}).get("job_id") == "child-one"
+                for msg in successor._context.messages
+            ), "precondition: normal replay excluded the first card"
+        await _drain_inbox_into(next_handle, allow_job_followup=False)
+        # Serving acknowledges a person's prompt when appended, not when its
+        # queued task finishes. Join that real task before the second lease.
+        if next_handle._prompt_drain_task is not None:
+            await next_handle._prompt_drain_task
+        await _drain_inbox_into(next_handle, live=True)
+        assert len(next_stream.requests) == (0 if scenario == "signal" else 1)
+        assert len(_run_rows(directory)) == (1 if scenario == "signal" else 2)
+        assert len([
+            row for row in _lines(directory) if row.get("payload", {}).get("role") == "user"
+        ]) == (2 if scenario == "queued-person" else 1)
+        assert len(_job_result_rows(directory)) == (2 if scenario == "compacted" else 1)
+        assert not spool_owes_turn(directory)
+        if next_stream.requests:
+            messages = _user_row_texts(next_stream.requests[0])
+            assert sum("first held report" in text for text in messages) == 1
+            if scenario == "queued-person":
+                assert messages[-1] == "operator continuation"
+            if scenario == "compacted":
+                assert sum("second held report" in text for text in messages) == 1
+    finally:
+        await successor.dispose()
 
 
 @pytest.mark.asyncio
