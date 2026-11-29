@@ -635,6 +635,99 @@ async def test_held_job_retry_uses_durable_backoff(
         await successor.dispose()
 
 
+@pytest.mark.asyncio
+async def test_queued_held_job_fallback_rechecks_backoff_under_turn_lock(
+    headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / "held-retry-queued-fallback"
+    directory.mkdir(parents=True)
+    now_ms = spooled._now_ms()
+    monkeypatch.setattr(spooled, "_now_ms", lambda: now_ms)
+    owner = build_session(directory, ScriptedStream([text_turn("started")]))
+    await owner.async_init()
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Queued held result retry")
+        assert _serve_held_results(owner, config, directory).begin_drain("runtime-retired")
+        await owner._on_job_completed("child", "exact held report", _settled("child"))
+        (hint,) = peek_inbox(directory)
+    finally:
+        await owner.dispose()
+
+    stream = _ParkedWorkTurn([[StreamEndEvent(stop_reason="error")], text_turn("recovered")])
+    stream.park_marker = "operator claims turn"
+    successor = build_session(directory, stream)
+    await successor.async_init()
+    try:
+        handle = _serve_held_results(successor, config, directory)
+        await _drain_inbox_into(handle, allow_job_followup=False)
+        precheck_passed, allow_fallback, waiting_for_lock = (asyncio.Event() for _ in range(3))
+        fallback_task: asyncio.Task[Any] | None = None
+        record_at_admission: dict[str, Any] | None = None
+        resume = successor.resume_held_job_results
+        acquire = successor._turn_lock.acquire
+
+        async def park_fallback(ids: list[str]) -> set[str]:
+            nonlocal fallback_task
+            fallback_task = asyncio.current_task()
+            # Arrival here proves the drain's real fast precheck found this due.
+            precheck_passed.set()
+            await allow_fallback.wait()
+            return await resume(ids)
+
+        async def observe_lock() -> bool:
+            nonlocal record_at_admission
+            if asyncio.current_task() is not fallback_task:
+                return await acquire()
+            assert successor._turn_lock.locked(), "operator must still own admission"
+            waiting_for_lock.set()
+            acquired = await acquire()
+            record_at_admission = read_spooled_turn(config, directory.name)
+            return acquired
+
+        with monkeypatch.context() as barriers:
+            barriers.setattr(successor, "resume_held_job_results", park_fallback)
+            barriers.setattr(successor._turn_lock, "acquire", observe_lock)
+            async with asyncio.timeout(_STEP_TIMEOUT_S), asyncio.TaskGroup() as tasks:
+                try:
+                    drain = tasks.create_task(_drain_inbox_into(handle, live=True))
+                    await precheck_passed.wait()
+                    tasks.create_task(successor.prompt(stream.park_marker))
+                    await stream.entered.wait()
+                    allow_fallback.set()
+                    await waiting_for_lock.wait()
+                finally:
+                    allow_fallback.set()
+                    stream.release.set()
+
+        assert len(stream.requests) == 1, "queued fallback bypassed the new deadline"
+        assert drain.result() == 0
+        assert record_at_admission is not None and record_at_admission["attempts"] == 1
+        due = record_at_admission["next_attempt_ms"]
+        assert due > now_ms
+        now_ms = due - 1
+        assert await _drain_inbox_into(handle, live=True) == 0
+        assert len(stream.requests) == 1
+        assert read_spooled_turn(config, directory.name) == record_at_admission
+        assert peek_inbox(directory) == [hint]
+        assert not _held_receipts(directory, HELD_JOB_RESULT_SEEN)
+        assert not _held_receipts(directory, HELD_JOB_RESULT_RETIRED)
+
+        now_ms = due
+        assert await _drain_inbox_into(handle, live=True) == 1
+        assert await _drain_inbox_into(handle, live=True) == 0
+        assert len(stream.requests) == 2
+        for request in stream.requests:
+            assert sum("exact held report" in text for text in _user_row_texts(request)) == 1
+        assert _held_receipts(directory, HELD_JOB_RESULT_SEEN) == {hint.message_id}
+        assert not _held_receipts(directory, HELD_JOB_RESULT_RETIRED)
+        assert not peek_inbox(directory)
+        assert read_spooled_turn(config, directory.name) is None
+    finally:
+        await successor.dispose()
+
+
 async def _assert_no_successor_job_turn(config: Path, directory: Path) -> None:
     stream = ScriptedStream([text_turn("unexpected continuation")])
     successor = build_session(directory, stream)

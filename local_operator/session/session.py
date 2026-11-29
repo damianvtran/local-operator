@@ -23281,7 +23281,7 @@ class Session:
         initial: list[AgentMessage],
         *,
         carried_prompt: bool = False,
-        guard: Callable[[], bool] | None = None,
+        guard: Callable[[], bool | Awaitable[bool]] | None = None,
         guard_note: str = "",
         drain_steering_on_open: bool = False,
         pending_body_only: bool = False,
@@ -23313,9 +23313,13 @@ class Session:
 
         ``guard`` is the under-lock re-check for deliveries whose dispatch
         condition can change while they wait for the lock; a False return
-        retires the delivery silently — no turn, no events. Its first caller
-        is the patience delivery: the watermark that dispatched the fire can
-        change while it waits (a reply claiming it first), and repeating the
+        skips this admission — no turn, no events. An async guard can read
+        durable state off the event loop while still holding the lock; it
+        must recheck mutable session eligibility after awaiting.
+
+        Its first caller is the patience delivery: the watermark that
+        dispatched the fire can change while it waits (a reply claiming it
+        first), and repeating the
         check under the lock is what makes the reply's effect visible even
         when its own cancel landed after the fire was already in flight (see
         ``wakes/patience`` for the race table). :meth:`_ensure_steering_wake`
@@ -23352,12 +23356,16 @@ class Session:
                 # real turn, and no run opens.
                 await self._hold_deliveries_at_admission(initial)
                 return
-            if guard is not None and not guard():
-                logger.info(
-                    "delivery retired under the turn lock%s",
-                    f" ({guard_note})" if guard_note else "",
-                )
-                return
+            if guard is not None:
+                allowed = guard()
+                if inspect.isawaitable(allowed):
+                    allowed = await allowed
+                if not allowed:
+                    logger.info(
+                        "delivery retired under the turn lock%s",
+                        f" ({guard_note})" if guard_note else "",
+                    )
+                    return
             if initial_after_guard is not None:
                 # Input that depends on the context as the guard saw it, so it
                 # is computed under the same lock hold (the bridge card
@@ -29490,7 +29498,7 @@ class Session:
 
     async def resume_held_job_results(self, ids: list[str]) -> set[str]:
         """Try one owned follow-up; return references conclusively invalid for replay."""
-        from local_operator.wakes.spooled import SpoolWriteError
+        from local_operator.wakes.spooled import SpoolWriteError, spooled_turn_due
 
         if self._leaving_deliveries or self._disposed:
             return set()
@@ -29528,14 +29536,30 @@ class Session:
             history[:] = [msg for msg in history if msg.id not in ids_to_move]
             return list(unread)
 
+        async def may_retry() -> bool:
+            # The prompt ahead of us can persist backoff before releasing the
+            # turn lock. The drain's earlier due check cannot authorize this
+            # admission; read the same durable deadline before moving any cards.
+            directory = self._transcript.directory
+            if directory is None or not await asyncio.to_thread(
+                spooled_turn_due, self._config_dir, directory.name
+            ):
+                return False
+            # Stop, departure, or a waiting person may arrive during the read.
+            return (
+                not self._leaving_deliveries
+                and not self._disposed
+                and self._abort_epoch == arrived_at_epoch
+                and not self._person_is_waiting()
+                and any(actionable(card) for card in cards)
+            )
+
         try:
             await self._prompt_messages(
                 [],
                 initial_after_guard=take_unread,
-                guard=lambda: self._abort_epoch == arrived_at_epoch
-                and not self._person_is_waiting()
-                and any(actionable(card) for card in cards),
-                guard_note="held job-result handoff already covered or stopped",
+                guard=may_retry,
+                guard_note="held job-result handoff not due, already covered, or stopped",
             )
         finally:
             # If admission failed before the loop restored the moved cards,
