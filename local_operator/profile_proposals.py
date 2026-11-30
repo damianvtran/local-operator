@@ -355,19 +355,83 @@ def _transaction_id(proposal_id: str, after_commitment: str) -> str:
     return proposal_id + "-" + after_commitment.split(":")[1][:16]
 
 
-def instruction_receipt_generation(root: Path) -> tuple[int, int, int, int] | None:
-    """Cheap invalidation only: proposal state is published by atomic replacement.
+def instruction_receipt_generation(root: Path) -> tuple[int, ...] | None:
+    """Cheap invalidation for the two atomic instruction receipt writers."""
+    generation = []
+    for directory in (proposals_dir(root), root / "profile-transactions"):
+        try:
+            info = directory.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            generation.extend((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(generation) if generation else None
 
-    The file's parent changes even on in-place profile edits that do not touch
-    the agents registry root. Only the receipt reader can prove authorization.
+
+def desktop_instruction_binding(before: Any, after: Any) -> dict[str, Any] | None:
+    """Seal only exact instruction edits from the authenticated Desktop writer.
+
+    This callback is passed by the server route, never derived from a request
+    field or a model/tool's attribution. Both images are fresh reads made by
+    the transaction under its cross-process definition lock.
     """
-    try:
-        info = proposals_dir(root).lstat()
-    except OSError:
+    if not isinstance(before, dict) or not isinstance(after, dict):
         return None
-    if not stat.S_ISDIR(info.st_mode):
+    instructions = before.get("instructions")
+    if (
+        not isinstance(instructions, str)
+        or not isinstance(after.get("instructions"), str)
+        or instructions == after["instructions"]
+        or before != {**after, "instructions": instructions}
+    ):
         return None
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    row = after.get("row")
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+        return None
+    return {"actor": "desktop", "kind": "agent-instructions", "id": row["id"]}
+
+
+def desktop_instruction_preimages(root: Path, current: dict[str, Any] | None) -> Iterable[str]:
+    """Walk exact completed Desktop saves backwards from the live after-image."""
+    transactions = root / "profile-transactions"
+    if current is None or transactions.is_symlink():
+        return
+    identity = current.get("row")
+    if not isinstance(identity, dict) or not isinstance(identity.get("id"), str):
+        return
+    trusted = {"actor": "desktop", "kind": "agent-instructions", "id": identity["id"]}
+    incoming: dict[str, list[dict[str, Any]]] = {}
+    for path in transactions.glob("desktop-instructions-*.json"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        row = _read(path)
+        if row is None or row.get("state") != "complete" or row.get("binding") != trusted:
+            continue
+        after = row.get("after")
+        if isinstance(after, str):
+            incoming.setdefault(after, []).append(row)
+
+    # Index once, then expand only reachable exact images. An operator can
+    # legitimately return to an earlier prompt, so a commitment may recur;
+    # visiting each only once terminates without dropping valid long chains.
+    current_token = commitment(current)
+    pending = [(current_token, current)]
+    seen = {current_token}
+    while pending:
+        token, image = pending.pop()
+        for row in incoming.pop(token, []):
+            before = row.get("before_image")
+            if (
+                not isinstance(before, dict)
+                or desktop_instruction_binding(before, image) != trusted
+            ):
+                continue
+            predecessor = commitment(before)
+            if row.get("before") != predecessor or predecessor in seen:
+                continue
+            seen.add(predecessor)
+            pending.append((predecessor, before))
+            yield before["instructions"]
 
 
 def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Iterable[str]:

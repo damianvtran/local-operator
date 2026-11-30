@@ -209,6 +209,12 @@ def request_token(value: str) -> str:
     return prefix[: _TOKEN_MAX - len(digest) - 1] + "-" + digest
 
 
+def project_agent_image(row: dict[str, Any], instructions: str) -> dict[str, Any]:
+    """Project captured metadata and prompt without reading the registry again."""
+    data = {key: row[key] for key in AgentImage.model_fields if key != "instructions"}
+    return AgentImage.model_validate({**data, "instructions": instructions}).model_dump(mode="json")
+
+
 def read_agent_image(registry: Any, target_id: str) -> dict[str, Any] | None:
     """Project a reader's local agent row exactly as the proposal writer does.
 
@@ -221,8 +227,7 @@ def read_agent_image(registry: Any, target_id: str) -> dict[str, Any] | None:
     except KeyError:
         return None
     data = {key: getattr(row, key) for key in AgentImage.model_fields if key != "instructions"}
-    data["instructions"] = registry.get_agent_system_prompt(target_id)
-    return AgentImage.model_validate(data).model_dump(mode="json")
+    return project_agent_image(data, registry.get_agent_system_prompt(target_id))
 
 
 def snapshot(root: Path, kind: str, target_id: str) -> dict[str, Any] | None:
