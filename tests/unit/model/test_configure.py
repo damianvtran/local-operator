@@ -6107,7 +6107,10 @@ async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_pa
     the preflight's numbers would name a different login than the panel's.
     """
     from local_operator.providers.controller import ProviderController
-    from local_operator.providers.usage_cache import UsageCacheStore, account_preflight_key
+    from local_operator.providers.usage_cache import (
+        UsageCacheStore,
+        account_preflight_key,
+    )
 
     store = AuthStore(tmp_path / "auth.db")
     row = store.upsert_credential(
