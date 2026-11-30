@@ -337,6 +337,7 @@ async def save_profile(
     )
     expected = getattr(body, "expected_definition_revision", None)
     params = AgentParams(op="create" if creating else "update", name=name, **payload)
+    prose_only = bool(payload) and payload.keys() <= {"description", "instructions"}
 
     def mutate() -> dict[str, Any]:
         agents, _ = registries(request)
@@ -354,7 +355,7 @@ async def save_profile(
                 # account write, so no tool consent is involved.
                 scope="global",
                 expected_definition_revision=expected,
-                desktop_instruction_edit=not creating and payload.keys() == {"instructions"},
+                desktop_prose_edit=not creating and prose_only,
             )
         except DefinitionRevisionMismatch as mismatch:
             raise HTTPException(
