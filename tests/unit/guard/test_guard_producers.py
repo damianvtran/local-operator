@@ -13,7 +13,8 @@ import datetime as dt
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -758,6 +759,60 @@ def test_review_adapter_counts_distinct_agent_rounds_once_per_change(root: Path)
     assert row[1]["rounds_band"] == "2" and row[1]["terminal_outcome"] == "merged"
     assert "o/r" not in json.dumps(row[1]) and "github" not in json.dumps(row[1])
     assert act.rounds_band(7) == "4_plus"
+
+
+def test_parallel_review_scans_claim_the_same_change_once(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = act.ActivityStore(root), act.ActivityStore(root)
+    passes = [{"lane": "agent", "kind": "review", "round": 1}]
+    _write_entry(root, "x.json", _entry("open", passes))
+    assert first.scan_reviews(today=TODAY) == 0
+    _write_entry(root, "x.json", _entry("merged", passes))
+
+    count_rounds = act.agent_rounds
+    competing_results: list[int] = []
+
+    def interleave(entry: Mapping[str, Any]) -> int:
+        # The first scan has read "tracking"; let the real second connection
+        # run to completion before the first tries to claim that stale read.
+        with monkeypatch.context() as nested:
+            nested.setattr(act, "agent_rounds", count_rounds)
+            competing_results.append(second.scan_reviews(today=TODAY))
+        return count_rounds(entry)
+
+    monkeypatch.setattr(act, "agent_rounds", interleave)
+    first_result = first.scan_reviews(today=TODAY)
+    assert (first_result, competing_results) == (0, [1])
+    assert first.max_seq() == 1
+    ((seq, row),) = first.pending_after(act.FAMILY_REVIEW, 0, before_day="9999-12-31")
+    assert (seq, row["rounds_band"], row["terminal_outcome"]) == (1, "1", "merged")
+
+
+def test_failed_review_insert_rolls_back_claim_and_sequence(root: Path) -> None:
+    store = act.ActivityStore(root)
+    passes = [{"lane": "agent", "kind": "review", "round": 1}]
+    _write_entry(root, "x.json", _entry("open", passes))
+    assert store.scan_reviews(today=TODAY) == 0
+    _write_entry(root, "x.json", _entry("merged", passes))
+
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_review_insert BEFORE INSERT ON records"
+            " BEGIN SELECT RAISE(ABORT, 'review insert rejected'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="review insert rejected"):
+            store.scan_reviews(today=TODAY)
+        mark = conn.execute("SELECT state, high_water FROM review_seen CROSS JOIN meta").fetchone()
+        assert mark == ("tracking", 0)
+        assert store.pending_after(act.FAMILY_REVIEW, 0, before_day="9999-12-31") == []
+        conn.execute("DROP TRIGGER fail_review_insert")
+
+    assert store.scan_reviews(today=TODAY) == 1
+    assert store.scan_reviews(today=TODAY) == 0
+    assert store.max_seq() == 1
+    ((seq, row),) = store.pending_after(act.FAMILY_REVIEW, 0, before_day="9999-12-31")
+    assert (seq, row["rounds_band"], row["terminal_outcome"]) == (1, "1", "merged")
 
 
 def test_review_change_with_no_parsed_round_is_incomplete_not_zero(root: Path) -> None:
