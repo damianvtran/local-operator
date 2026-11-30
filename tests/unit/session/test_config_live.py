@@ -1384,6 +1384,18 @@ HOST_OWNED_LIVE_SECTIONS = {
     # here could watch nothing move. Proven in ``tests/unit/server/
     # test_desktop_voice.py::test_text_honours_the_configured_cap_read_from_disk``.
     "voice",
+    # ``vpn`` is host-owned: ``vpn.enabled``, ``vpn.profiles``,
+    # ``vpn.defer_while_active_s`` and ``vpn.prevent_idle_sleep`` govern the
+    # machine-level VPN supervisor daemon (``local_operator.vpn.service`` /
+    # ``local_operator.vpn.install.sync_vpn_service``), not a Python ``Session``.
+    # ``VpnService`` re-reads ``config.yml`` on every loop tick via
+    # ``VpnSettings.from_config_dir``, and every ``vpn.*`` settings write reconciles
+    # the daemon immediately via ``sync_vpn_service``. Proven in
+    # ``tests/unit/vpn/test_vpn.py``
+    # (``test_service_retires_cleanly_when_disabled_and_manages_caffeinate``,
+    # ``test_setting_tool_triggers_vpn_service_sync``,
+    # ``test_m2_cli_config_edit_clear_reconciles_vpn_service``).
+    "vpn",
 }
 
 
