@@ -12651,6 +12651,81 @@ class Session:
         return found
 
     # ------------------------------------------------------------------
+    # Operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.4 item 5)
+    # ------------------------------------------------------------------
+    #
+    # The OWNER's spelling of the five child ops, named exactly as
+    # ``AttachedSession``'s so the TUI calls ``self._session.child_input(...)``
+    # whether it owns the session or follows one. Thin delegates: the single
+    # implementation is ``SubagentComms`` (envelope, marker, journal, parent
+    # notice) and the single attachment decoder is ``harness/child_input.py``,
+    # which ``ServingSessionHandle`` calls too — one decode path, two hosts.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        surface: str = "tui",
+    ) -> dict[str, Any]:
+        """Send an operator composer row to ONE subagent.
+
+        ``message`` is already built (``Message.user(text, images, audio,
+        documents, id=command_id, …)``) — the in-process TUI bounds its own
+        attachments, so there is nothing left to decode; the row goes straight
+        to ``comms.operator_input``. Returns ``{detail, job_id, outcome,
+        resumed_from?}``; see that method for the state table.
+        """
+        return await self._child_comms().operator_input(
+            job_id,
+            message,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            surface=surface,
+            # The owner's own composer is a human at this machine's keyboard:
+            # never bridge-tainted, whatever the parent's latch says (§8).
+            bridge_tainted=False,
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``/model`` or ``/effort`` on a child as the operator (bypasses the
+        delegating model's ``subagents.model_choice`` gate)."""
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        """Esc on a queued operator steer to a child; False when already drained."""
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        """The composer's Stop on a child — pause, resumable."""
+        return await self._child_comms().operator_pause(job_id, reason=reason, by="operator-tui")
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        """The composer's on-demand snapshot (model, effort rungs, liveness)."""
+        return self._child_comms().child_status(job_id)
+
+    # ------------------------------------------------------------------
     # Untrusted-text helpers for the bridge wrapper (TB-06, PR #2378)
     # ------------------------------------------------------------------
 

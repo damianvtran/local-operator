@@ -37979,6 +37979,14 @@ _ACTOR_LABELS: dict[str, str] = {
     # "ended by …", which needs the article (design round 2 N4).
     "parent-teardown": "the session teardown",
     "jobs-tool": "the jobs tool",
+    # The subagent composer's Stop/pause (docs/SUBAGENT_COMPOSER.md §3.3),
+    # stamped by the runtime as ``operator-<surface>`` from the connection's
+    # ADR 0009 origin — "you" everywhere, with the surface where it is known.
+    "operator": "you",
+    "operator-tui": "you (terminal)",
+    "operator-desktop": "you (desktop)",
+    "operator-mobile": "you (phone)",
+    "operator-remote": "you (remote)",
 }
 
 
