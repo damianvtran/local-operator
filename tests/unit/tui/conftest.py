@@ -191,6 +191,60 @@ def _short_ui_worker_pending(app: Any) -> bool:
     return False
 
 
+def _app_has_async_work(app: Any) -> bool:
+    """True when background workers, mid-dispatch pumps, short one-shot timers,
+    or session background tasks are actively in flight.
+
+    Stock Textual's ``wait_for_idle(0)`` slept >=20 ms on every ``pilot.pause()``
+    regardless of state. Checking these live indicators lets idle pauses return
+    in ~0.03 ms while giving in-flight ``asyncio.to_thread`` handlers (such as
+    clipboard reads), running Textual workers, short one-shot UI timers (such
+    as progress-card minimum hold), and active session turns real wall time
+    inside ``for _ in range(N): await pilot.pause()`` polling loops.
+    """
+    workers = getattr(app, "workers", None)
+    if workers is not None and any(getattr(w, "is_running", False) for w in workers):
+        return True
+    session = getattr(app, "_session", None)
+    if session is not None:
+        if getattr(session, "is_streaming", False):
+            return True
+        bg_tasks = getattr(session, "_background_tasks", None)
+        if bg_tasks and any(not t.done() for t in bg_tasks):
+            return True
+    if not app.screen_stack:
+        return False
+    screen = app.screen
+    for pump in (app, *screen.walk_children(with_self=True)):
+        # A live pump is idle only while parked inside `ready_event.wait()`.
+        # An empty `_waiters` deque on a running pump means `_dispatch_message`
+        # (e.g. an async `on_paste` or action awaiting `asyncio.to_thread`) is
+        # actively executing.
+        task = getattr(pump, "_task", None)
+        if task is not None and not task.done():
+            queue = getattr(pump, "_message_queue", None)
+            ready_event = getattr(queue, "ready_event", None) if queue is not None else None
+            if ready_event is not None and not getattr(ready_event, "_waiters", None):
+                return True
+        # Active short one-shot timers (`repeat == 0`, interval < 1 s), such as
+        # the paste progress-card minimum-hold retirement timer.
+        timers = getattr(pump, "_timers", None)
+        if timers:
+            for timer in timers:
+                tm_task = getattr(timer, "_task", None)
+                tm_active = getattr(timer, "_active", None)
+                if (
+                    getattr(timer, "_repeat", None) == 0
+                    and 0 < getattr(timer, "_interval", 0) < 1.0
+                    and tm_task is not None
+                    and not tm_task.done()
+                    and tm_active is not None
+                    and tm_active.is_set()
+                ):
+                    return True
+    return False
+
+
 async def _drain_app(app: Any, *, flush_screen: bool = True) -> None:
     """Deterministically drain multi-hop Textual message cascades and screen updates.
 
@@ -398,19 +452,24 @@ def _install_tui_harness_speedups() -> Iterator[None]:
         ):
             await self.app._animator.wait_until_complete()
             await _drain_app(self.app)
-        # When any background worker (boot, shell command, `/stop` thread,
-        # `@` file scan, etc.) is actively running, yield a brief 10 ms slice
-        # before re-draining so `for _ in range(N): await pilot.pause()`
-        # polling loops give OS threads/subprocesses real wall time to make
-        # progress (0 ms cost when no worker is running).
-        workers = getattr(self.app, "workers", None)
-        if (
-            getattr(self.app, "_exception", None) is None
-            and workers is not None
-            and any(getattr(w, "is_running", False) for w in workers)
-        ):
-            await asyncio.sleep(0.01)
-            await _drain_app(self.app)
+        # When real async work (a Textual worker, a mid-dispatch `to_thread`
+        # handler, a short one-shot UI timer, or an active session turn) is in
+        # flight, yield up to 30 ms in 2 ms slices before re-draining. Fast
+        # `to_thread` calls settle in ~2 ms and idle apps cost 0 ms, while
+        # `for _ in range(N): await pilot.pause()` polling loops still grant
+        # OS threads and short timers real wall time under CI contention.
+        if getattr(self.app, "_exception", None) is None and _app_has_async_work(self.app):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 0.030
+            while loop.time() < deadline:
+                await asyncio.sleep(0.002)
+                await _drain_app(self.app)
+                if getattr(self.app, "_exception", None) is not None or not _app_has_async_work(
+                    self.app
+                ):
+                    break
+            else:
+                await _drain_app(self.app)
 
     async def fast_warm_session_imports() -> None:
         # `_prepay_session_import_warmup` already imported `_WARM_IMPORTS` once
