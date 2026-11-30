@@ -1,0 +1,17 @@
+{
+  "wire.vpn.defer_while_active_s.help": "Wait until keyboard and mouse have been idle for this many seconds before triggering a browser SSO reconnect, avoiding focus theft (0 to 600).",
+  "wire.vpn.defer_while_active_s.label": "Defer while typing (sec)",
+  "wire.vpn.enabled.choice.false.description": "off (manual VPN only)",
+  "wire.vpn.enabled.choice.true.description": "supervise selected profiles",
+  "wire.vpn.enabled.help": "Run the background VPN supervisor for the profiles listed below. Turning this off stops the supervisor without disconnecting active VPN tunnels.",
+  "wire.vpn.enabled.label": "Keep VPN profiles connected",
+  "wire.vpn.prevent_idle_sleep.choice.false.description": "allow normal idle sleep",
+  "wire.vpn.prevent_idle_sleep.choice.true.description": "stay awake while supervising",
+  "wire.vpn.prevent_idle_sleep.help": "Hold a process-scoped macOS caffeinate assertion while the VPN supervisor runs so idle sleep does not drop long sessions. Does not override lid close.",
+  "wire.vpn.prevent_idle_sleep.label": "Prevent idle sleep (macOS)",
+  "wire.vpn.profiles.help": "Comma-separated VPN profile names to keep connected (for example, Corp Prod, Eng Staging). Run lop vpn discover to list installed AWS VPN Client profiles.",
+  "wire.vpn.profiles.label": "VPN profiles to watch",
+  "wire.vpn.profiles.placeholder": "Corp Prod, Eng Staging",
+  "wire.vpn.section.description": "Optional background supervisor that keeps selected split-tunnel VPN profiles connected while this device is awake. Off by default; never bypasses MFA or drops live tunnels.",
+  "wire.vpn.section.title": "VPN keep-alive"
+}

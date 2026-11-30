@@ -1,0 +1,17 @@
+{
+  "wire.vpn.defer_while_active_s.help": "Attend que le clavier et la souris soient inactifs pendant ce nombre de secondes avant de déclencher une reconnexion SSO dans le navigateur, afin d’éviter le vol de focus (0 à 600).",
+  "wire.vpn.defer_while_active_s.label": "Différer si vous tapez (s)",
+  "wire.vpn.enabled.choice.false.description": "désactivé (VPN manuel uniquement)",
+  "wire.vpn.enabled.choice.true.description": "superviser les profils sélectionnés",
+  "wire.vpn.enabled.help": "Exécute le superviseur VPN d’arrière-plan pour les profils indiqués ci-dessous. Désactiver cette option arrête le superviseur sans déconnecter les tunnels VPN actifs.",
+  "wire.vpn.enabled.label": "Garder profils VPN connectés",
+  "wire.vpn.prevent_idle_sleep.choice.false.description": "autoriser la mise en veille normale",
+  "wire.vpn.prevent_idle_sleep.choice.true.description": "rester éveillé pendant la supervision",
+  "wire.vpn.prevent_idle_sleep.help": "Maintient une assertion macOS caffeinate limitée au processus pendant l’exécution du superviseur VPN afin que la mise en veille par inactivité n’interrompe pas les longues sessions. Ne passe pas outre la fermeture du capot.",
+  "wire.vpn.prevent_idle_sleep.label": "Empêcher la veille (macOS)",
+  "wire.vpn.profiles.help": "Noms de profils VPN séparés par des virgules à maintenir connectés (par exemple, Corp Prod, Eng Staging). Exécutez lop vpn discover pour lister les profils AWS VPN Client installés.",
+  "wire.vpn.profiles.label": "Profils VPN à surveiller",
+  "wire.vpn.profiles.placeholder": "Corp Prod, Eng Staging",
+  "wire.vpn.section.description": "Superviseur d’arrière-plan facultatif qui maintient connectés les profils VPN à tunnel fractionné sélectionnés tant que cet appareil est éveillé. Désactivé par défaut ; ne contourne jamais la MFA et ne coupe jamais les tunnels actifs.",
+  "wire.vpn.section.title": "Maintien de connexion VPN"
+}

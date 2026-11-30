@@ -158,6 +158,10 @@ ASK_REF_PREFIX = "ask:"
 #: writer cannot drift apart and the route never imports the network stack.
 NETWORK_CREDENTIALS_SESSION_ID = "network-credentials"
 
+#: The owner-scoped pseudo-session the VPN keep-alive supervisor files
+#: NeedsPerson and pre-expiry alerts under (``vpn/probes.py::notify_vpn_incident``).
+VPN_SESSION_ID = "vpn"
+
 #: Every NON-conversation session id a core writer files inbox rows under. The
 #: inbox is keyed by session, and most writers name a real conversation (12 hex,
 #: the session store's own id), but a core subsystem with no conversation of its
@@ -167,7 +171,7 @@ NETWORK_CREDENTIALS_SESSION_ID = "network-credentials"
 #: 422 the app showed as "Invalid desktop operation". This is an ALLOWLIST, not a
 #: widening to arbitrary strings: a new pseudo-session must be added here (and
 #: to the app's ``NOTIFICATION_PSEUDO_SESSION_IDS``) by the writer that mints it.
-PSEUDO_SESSION_IDS: tuple[str, ...] = (NETWORK_CREDENTIALS_SESSION_ID,)
+PSEUDO_SESSION_IDS: tuple[str, ...] = (NETWORK_CREDENTIALS_SESSION_ID, VPN_SESSION_ID)
 
 #: The ONE session-id grammar every notifications route validates with: a real
 #: conversation id or one of :data:`PSEUDO_SESSION_IDS`, anchored both ends.

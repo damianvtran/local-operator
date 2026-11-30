@@ -1,0 +1,82 @@
+{
+  "wire.vpn.defer_while_active_s.help": {
+    "role": "setting help",
+    "tone": "plain",
+    "note": "Keep 0 and 600 as digits and SSO verbatim. Explains the focus-theft guard before opening a browser reconnect."
+  },
+  "wire.vpn.defer_while_active_s.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Label for vpn.defer_while_active_s (seconds). Must fit the 29-cell settings label column."
+  },
+  "wire.vpn.enabled.choice.false.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the Off choice for vpn.enabled."
+  },
+  "wire.vpn.enabled.choice.true.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the On choice for vpn.enabled."
+  },
+  "wire.vpn.enabled.help": {
+    "role": "setting help",
+    "tone": "plain, reassuring",
+    "note": "Safety fact that must survive translation: turning this off stops the background supervisor WITHOUT disconnecting active VPN tunnels."
+  },
+  "wire.vpn.enabled.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Row label for the master opt-in toggle vpn.enabled (default off). Must fit 29 cells."
+  },
+  "wire.vpn.prevent_idle_sleep.choice.false.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the Off choice for vpn.prevent_idle_sleep."
+  },
+  "wire.vpn.prevent_idle_sleep.choice.true.description": {
+    "role": "choice description",
+    "tone": "terse",
+    "note": "Short description shown next to the On choice for vpn.prevent_idle_sleep."
+  },
+  "wire.vpn.prevent_idle_sleep.help": {
+    "role": "setting help",
+    "tone": "plain",
+    "note": "Keep macOS and caffeinate verbatim (OS tool name). Must keep the boundary that it does not override closing the laptop lid."
+  },
+  "wire.vpn.prevent_idle_sleep.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Row label for vpn.prevent_idle_sleep (default off). Keep macOS verbatim; must fit 29 cells."
+  },
+  "wire.vpn.profiles.help": {
+    "role": "setting help",
+    "tone": "plain",
+    "note": "Keep `lop vpn discover`, `AWS VPN Client`, and the example profile names verbatim or clearly marked as examples."
+  },
+  "wire.vpn.profiles.label": {
+    "role": "setting label",
+    "tone": "terse",
+    "maxCells": 29,
+    "note": "Row label for the comma-separated vpn.profiles text input. Must fit 29 cells."
+  },
+  "wire.vpn.profiles.placeholder": {
+    "role": "setting input placeholder",
+    "tone": "example value",
+    "note": "Ghost placeholder illustrating comma-separated VPN profile names; keep the comma-separated format."
+  },
+  "wire.vpn.section.description": {
+    "role": "settings section description",
+    "tone": "plain, reassuring",
+    "note": "Must preserve three facts: opt-in (off by default), never bypasses MFA, never drops live tunnels."
+  },
+  "wire.vpn.section.title": {
+    "role": "settings section title",
+    "tone": "terse",
+    "width": "short section header",
+    "note": "Keep VPN verbatim. Short header for the VPN keep-alive settings section."
+  }
+}

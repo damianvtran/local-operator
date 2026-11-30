@@ -23858,6 +23858,16 @@ async def execute_setting(
         # The registry's / the contract's own refusal, verbatim: the sentence
         # the /settings page shows for the same input, never a paraphrase.
         return _error(tool_call_id, "setting", str(exc))
+    if setting.key.startswith("vpn."):
+        # When an operator approves enabling/disabling vpn.* from chat via the
+        # clickable approval card, reconcile the supervised com.local-operator.vpn
+        # daemon immediately (best-effort; never breaks a persisted write).
+        try:
+            from local_operator.vpn.install import sync_vpn_service
+
+            sync_vpn_service(manager.config_dir)
+        except Exception:  # noqa: BLE001 — best-effort daemon sync
+            logger.debug("vpn service sync after setting write failed", exc_info=True)
     value = settings_control.read(manager, setting)
     return _text(
         tool_call_id,

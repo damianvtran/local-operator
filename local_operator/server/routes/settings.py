@@ -424,6 +424,13 @@ async def edit_setting(
         from local_operator.team_bridge.connector.install import sync_connector_service
 
         await run_interactive(request.app, sync_connector_service, manager.config_dir)
+    if key.startswith("vpn."):
+        # Reconcile the opt-in VPN supervisor daemon immediately after saving
+        # any vpn.* setting, off the event loop because launchctl/systemctl is
+        # synchronous. Best-effort: never fails a persisted setting write.
+        from local_operator.vpn.install import sync_vpn_service
+
+        await run_interactive(request.app, sync_vpn_service, manager.config_dir)
     return CRUDResponse(status=200, message="Setting saved.", result=result)
 
 
@@ -465,4 +472,8 @@ async def reset_setting(
         result, changed_identity = await run_interactive(request.app, _apply_reset)
     if changed_identity:
         await _reconcile_bridge_identity(manager)
+    if key.startswith("vpn."):
+        from local_operator.vpn.install import sync_vpn_service
+
+        await run_interactive(request.app, sync_vpn_service, manager.config_dir)
     return CRUDResponse(status=200, message="Setting reset.", result=result)

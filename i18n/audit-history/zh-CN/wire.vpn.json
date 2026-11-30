@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "wire.vpn",
+  "history_sha256": "69d875f9f787e5f71cce8678c69035b9404459c7f98183cf2ee1740beaf258ab",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.vpn",
+      "source_sha256": "a0c98ee9faa5d1e7cdf64e4e75b843a4e0fc1b94c1111273d56cdf9a19922589",
+      "target_sha256": "f19dd1ef1c15974bf7e4c2131c77427c16953766549c16ccdd5eeddf7f706afb",
+      "translator": {
+        "agent": "i18n-translator (session f7728e42-d430-4f08-9769-b18d26b501f5)",
+        "session": "f7728e42-d430-4f08-9769-b18d26b501f5",
+        "model": null,
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent subagent, session 359c5715-868f-425e-8131-cd1fa8750413)",
+        "session": "359c5715-868f-425e-8131-cd1fa8750413",
+        "model": "google/gemini (exact served id undeclared in subagent runtime)",
+        "date": "2026-11-30",
+        "independent_from_translator_session": "f7728e42-d430-4f08-9769-b18d26b501f5",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of all 15 wire.vpn keys (zh-CN): 0 BLOCKER, 0 MAJOR, 0 MINOR. Tokens, widths <=29, safety facts, glossary, full-width punctuation, zero CJK/Latin spacing verified. No edits made by auditor."
+    }
+  ]
+}

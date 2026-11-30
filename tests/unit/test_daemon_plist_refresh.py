@@ -53,6 +53,7 @@ from local_operator.tunnels import config as tunnel_config
 from local_operator.tunnels import install as tunnel_install
 from local_operator.tunnels import state as tunnel_state
 from local_operator.update import InstallKind
+from local_operator.vpn import install as vpn_install
 from local_operator.wakes import install as wakes_install
 
 pytestmark = pytest.mark.skipif(
@@ -269,6 +270,13 @@ def _modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Targe
             lambda: connector_install.render_plist(store),
             connector_install.LABEL,
         ),
+        (
+            "vpn supervisor",
+            vpn_install,
+            "plist_path",
+            lambda: vpn_install.render_plist(store),
+            vpn_install.LABEL,
+        ),
     ):
         path = tmp_path / f"{label}.plist"
         monkeypatch.setattr(module, path_attr, lambda path=path: path)
@@ -314,6 +322,7 @@ def _module_for(name: str) -> str:
         "wakes supervisor": "local_operator.wakes.supervisor",
         "network relay": "local_operator.network.relay",
         "bridge connector": "local_operator.team_bridge.connector",
+        "vpn supervisor": "local_operator.vpn.service",
     }[name]
 
 
@@ -332,6 +341,7 @@ _RECOVERY = {
     "wakes supervisor": "lop wake install",
     "network relay": "lop network install",
     "bridge connector": "lop team-bridge receiver install",
+    "vpn supervisor": "lop vpn install",
 }
 
 
@@ -365,6 +375,7 @@ def test_the_killed_refresh_reports_the_vocabulary_this_file_pins() -> None:
         "wakes supervisor",
         "network relay",
         "bridge connector",
+        "vpn supervisor",
     ],
 )
 def test_a_stale_plist_is_rewritten_and_the_daemon_restarted(
@@ -405,6 +416,7 @@ def test_a_stale_plist_is_rewritten_and_the_daemon_restarted(
         "wakes supervisor",
         "network relay",
         "bridge connector",
+        "vpn supervisor",
     ],
 )
 def test_a_current_plist_is_not_touched_at_all(
@@ -444,6 +456,7 @@ def test_a_current_plist_is_not_touched_at_all(
         "wakes supervisor",
         "network relay",
         "bridge connector",
+        "vpn supervisor",
     ],
 )
 def test_an_absent_plist_is_left_alone(
@@ -469,6 +482,7 @@ def test_an_absent_plist_is_left_alone(
         "wakes supervisor",
         "network relay",
         "bridge connector",
+        "vpn supervisor",
     ],
 )
 def test_a_sandbox_never_reaches_launchd(
@@ -499,6 +513,7 @@ def test_a_sandbox_never_reaches_launchd(
         "wakes supervisor",
         "network relay",
         "bridge connector",
+        "vpn supervisor",
     ],
 )
 def test_a_failed_bootstrap_is_reported_not_raised(
@@ -532,6 +547,7 @@ def test_a_failed_bootstrap_is_reported_not_raised(
         "wakes supervisor",
         "network relay",
         "bridge connector",
+        "vpn supervisor",
     ],
 )
 def test_a_raising_repair_never_escapes(
@@ -645,6 +661,7 @@ _PIDS = {
     "wakes supervisor": 444,
     "network relay": 555,
     "bridge connector": 666,
+    "vpn supervisor": 777,
 }
 
 #: The pid a successful REVIVAL brings up for a loaded-but-stopped job. Distinct

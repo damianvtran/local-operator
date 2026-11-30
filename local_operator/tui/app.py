@@ -14741,6 +14741,16 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — a surface start never fails for this
             pass
 
+    async def _vpn_service_sync(self) -> None:
+        """Reconcile the opt-in VPN keep-alive supervisor off the UI thread."""
+        try:
+            from local_operator.paths import config_dir
+            from local_operator.vpn.install import sync_vpn_service
+
+            await asyncio.to_thread(sync_vpn_service, config_dir())
+        except Exception:  # noqa: BLE001 — best-effort live sync never fails TUI
+            pass
+
     async def _boot_session(self) -> None:
         """Await the session factory; on failure surface + offer /reload."""
         # Built as its own future and adopted from THIS frame: if the app quits
@@ -43488,6 +43498,12 @@ class OperatorApp(App[None]):
                     self._bridge_receiver_catch_up(),
                     thread=False,
                     group="bridge-receiver-setting",
+                )
+            if message.key.startswith("vpn."):
+                self.run_worker(
+                    self._vpn_service_sync(),
+                    thread=False,
+                    group="vpn-service-setting",
                 )
             if message.key.startswith("notifications.sound."):
                 self._audition_sound_commit(message.key, message.value)

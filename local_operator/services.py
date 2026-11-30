@@ -2237,6 +2237,10 @@ _DAEMON_MODULES: dict[str, tuple[str, str]] = {
         "bridge connector",
         "run `lop team-bridge receiver install`",
     ),
+    "local_operator.vpn.service": (
+        "vpn supervisor",
+        "run `lop vpn install`",
+    ),
     "local_operator.secrets.brokerd": (
         "secret broker",
         "rolled by `lop update` only without a credential gap: it stays while the "

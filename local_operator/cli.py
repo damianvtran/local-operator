@@ -1267,6 +1267,13 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_tunnel_parser(subparsers, help_locale=help_locale)
 
+    # Opt-in VPN keep-alive & connection-readiness supervisor (`lop vpn`).
+    # Same stdlib-only registration rule: settings_io, YAML, and supervisor
+    # helpers load only when a `vpn` verb is dispatched.
+    from local_operator.vpn.arguments import add_parser as add_vpn_parser
+
+    add_vpn_parser(subparsers, parent_parser=parent_parser)
+
     # Encrypted secret store. Same discipline: argument registration is
     # stdlib-only, so `--version` and `--help` never load the crypto stack that
     # the handlers import at the point of use.
@@ -3329,6 +3336,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             )
 
             sync_connector_service(config_manager.config_dir)
+        if setting.key.startswith("vpn."):
+            from local_operator.vpn.install import sync_vpn_service
+
+            sync_vpn_service(config_manager.config_dir)
 
         # Report what was STORED, not what was typed. `write_setting` may
         # normalize (a hotkey's `CTRL+G` is stored as `ctrl+g`), and echoing
@@ -20029,6 +20040,10 @@ def main() -> int:
             from local_operator.tunnels.cli import main as tunnel_main
 
             return tunnel_main(args)
+        elif args.subcommand == "vpn":
+            from local_operator.vpn.cli import main as vpn_main
+
+            return vpn_main(args)
         elif args.subcommand == "community":
             from local_operator.community.cli import main as community_main
 

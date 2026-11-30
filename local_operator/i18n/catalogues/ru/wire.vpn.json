@@ -1,0 +1,17 @@
+{
+  "wire.vpn.defer_while_active_s.help": "Ждать указанное число секунд бездействия клавиатуры и мыши перед запуском переподключения SSO в браузере, чтобы не перехватывать фокус (от 0 до 600).",
+  "wire.vpn.defer_while_active_s.label": "Отложить при вводе (сек)",
+  "wire.vpn.enabled.choice.false.description": "выключено (только VPN вручную)",
+  "wire.vpn.enabled.choice.true.description": "контролировать выбранные профили",
+  "wire.vpn.enabled.help": "Запускать фоновый супервизор VPN для профилей, указанных ниже. Выключение останавливает супервизор, не разрывая активные туннели VPN.",
+  "wire.vpn.enabled.label": "Держать профили VPN активными",
+  "wire.vpn.prevent_idle_sleep.choice.false.description": "разрешить обычный сон при простое",
+  "wire.vpn.prevent_idle_sleep.choice.true.description": "не засыпать при работе супервизора",
+  "wire.vpn.prevent_idle_sleep.help": "Удерживать привязанное к процессу утверждение macOS caffeinate, пока работает супервизор VPN, чтобы сон при простое не обрывал долгие сессии. Не отменяет сон при закрытии крышки.",
+  "wire.vpn.prevent_idle_sleep.label": "Не засыпать в простое (macOS)",
+  "wire.vpn.profiles.help": "Имена профилей VPN через запятую для поддержания подключения (например, Corp Prod, Eng Staging). Выполните lop vpn discover, чтобы вывести список установленных профилей AWS VPN Client.",
+  "wire.vpn.profiles.label": "Отслеживаемые профили VPN",
+  "wire.vpn.profiles.placeholder": "Corp Prod, Eng Staging",
+  "wire.vpn.section.description": "Необязательный фоновый супервизор, который поддерживает подключение выбранных профилей VPN с раздельным туннелированием, пока это устройство не в режиме сна. По умолчанию выключено; никогда не обходит MFA и не разрывает активные туннели.",
+  "wire.vpn.section.title": "Поддержание VPN"
+}

@@ -145,6 +145,10 @@ DEFERRED_NAMESPACES: dict[str, str] = {
         "sessions tool's force-stop hint and approval prompt rendered in-process as "
         "plain strings"
     ),
+    "wire.vpn": (
+        "VPN keep-alive settings section, row labels, help text and choice descriptions "
+        "rendered in-process by settings_io._t as plain strings"
+    ),
     "wire.guardrails": (
         "guardrails section title/description and row label/help rendered by settings_io._t"
     ),

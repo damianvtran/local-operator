@@ -660,6 +660,19 @@
         "settings_io.py": 10,
         "tools/builtin.py": 4
       }
+    },
+    "wire.vpn": {
+      "reason": "VPN keep-alive settings section, row labels, help text and choice descriptions rendered in-process by settings_io._t as plain strings",
+      "render_points": [
+        {
+          "path": "local_operator/settings_io.py",
+          "symbol": "settings_io._t",
+          "note": "VPN keep-alive section, row, placeholder and choice copy rendered as plain strings"
+        }
+      ],
+      "references": {
+        "settings_io.py": 17
+      }
     }
   }
 }
