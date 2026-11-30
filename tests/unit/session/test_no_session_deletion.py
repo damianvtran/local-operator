@@ -38,6 +38,7 @@ Two tests at the bottom pin the mutants and the exclusions.
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 import pytest
@@ -5307,8 +5308,14 @@ def _shell_remover(node: ast.Call) -> str | None:
     return None
 
 
-def _call_sites() -> list[tuple[str, int, str, str]]:
-    """``(relative path, line, call label, owner)`` for EVERY classified call."""
+@functools.lru_cache(maxsize=1)
+def _call_sites() -> tuple[tuple[str, int, str, str], ...]:
+    """``(relative path, line, call label, owner)`` for EVERY classified call.
+
+    Cached once per module: four separate tests in this file query the same
+    immutable package tree, so caching avoids parsing all ~1,683 ``.py`` files
+    four times without dropping a single assertion.
+    """
     found: list[tuple[str, int, str, str]] = []
     for path in sorted(PACKAGE.rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
@@ -5322,7 +5329,7 @@ def _call_sites() -> list[tuple[str, int, str, str]]:
             if label is None:
                 continue
             found.append((rel, node.lineno, label, owners.get(node.lineno, "<module>")))
-    return found
+    return tuple(found)
 
 
 def _offenders() -> list[tuple[str, int, str, str]]:
@@ -5589,9 +5596,14 @@ def test_the_guard_ignores_string_and_container_methods(source: str) -> None:
     assert all(label is None for label in labels), labels
 
 
-@pytest.mark.parametrize("key", sorted(_ALLOWED))
-def test_every_allowed_entry_has_a_reason(key: str) -> None:
-    assert _ALLOWED[key].strip(), key
+def test_every_allowed_entry_has_a_reason() -> None:
+    """Every ``_ALLOWED`` entry carries a non-empty review justification.
+
+    Checked in one loop rather than ~680 parametrized items so pytest does not
+    pay 680× function-scoped fixture setup/teardown for trivial string checks.
+    """
+    missing = [key for key in sorted(_ALLOWED) if not _ALLOWED[key].strip()]
+    assert not missing, f"_ALLOWED entries missing a reason: {missing}"
 
 
 # -- the temporary-chat pass: the two companion assertions --------------------

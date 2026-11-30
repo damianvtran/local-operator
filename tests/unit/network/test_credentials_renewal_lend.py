@@ -50,6 +50,7 @@ from tests.unit.network.test_credentials_owner import (  # noqa: F401 — fixtur
 )
 from tests.unit.network.test_credentials_real_link import (  # noqa: F401 — fixtures by import
     _lop_network,
+    _pulled_or_held,
     mesh,
 )
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by import
@@ -108,6 +109,11 @@ def lent(renewal_caps: None, mesh: Any) -> Any:  # noqa: F811
     """A shares the stub login device-scoped with B, and B takes the renewal lend."""
     peer = mesh.b.identity.name
     assert _lop_network("credential", "share", KEY, "--with", peer, "--scope", "device") == 0
+    # Pull placement on B immediately (matching sibling ``test_credentials_real_link``
+    # and ``test_credentials_hold_github_mcp``): ``mesh`` does not register B's
+    # endpoint on A, so without an explicit pull each test waited ~14.5s for
+    # ``DefinitionsSyncer``'s 15s background tick before B learned of the share.
+    assert _pulled_or_held(mesh, KEY)
     # THE NODE RELAY'S client: in B1 the take, the claim answer and the write-back
     # are relay work (a session process has no link to dial the owner with).
     client = MeshCredentialClient.for_relay(mesh.b)
@@ -137,7 +143,7 @@ async def _owner_refresh(mesh: Any, *, force: bool = False) -> dict[str, Any]:  
         auth.close()
 
 
-def _refresh_until_allowed(mesh: Any, attempts: int = 10) -> dict[str, Any]:  # noqa: F811
+def _refresh_until_allowed(mesh: Any, attempts: int = 60) -> dict[str, Any]:  # noqa: F811
     """Retry like successive requests do: a "checking" refusal moves on, the next
     request finds the claim's answer on the row."""
     last: Exception | None = None
@@ -146,7 +152,7 @@ def _refresh_until_allowed(mesh: Any, attempts: int = 10) -> dict[str, Any]:  # 
             return asyncio.run(_owner_refresh(mesh))
         except RefreshDelegatedError as exc:
             last = exc
-            time.sleep(0.3)
+            time.sleep(0.05)
     raise AssertionError(f"the owner never renewed: {last}")
 
 
@@ -216,6 +222,7 @@ def test_an_ineligible_lend_keeps_access_only(
     peer = mesh.b.identity.name
     scope = "session" if setup == "session_scope" else "device"
     assert _lop_network("credential", "share", KEY, "--with", peer, "--scope", scope) == 0
+    assert _pulled_or_held(mesh, KEY)
     client = MeshCredentialClient.for_relay(mesh.b)
     assert client is not None
     assert net_fixtures.wait_for(lambda: client.owner_of(KEY) == mesh.owner)
@@ -798,6 +805,7 @@ def test_m3_the_lend_runs_the_grants_authorisation(
 
     peer = mesh.b.identity.name
     assert _lop_network("credential", "share", KEY, "--with", peer, "--scope", "device") == 0
+    assert _pulled_or_held(mesh, KEY)
     client = MeshCredentialClient.for_relay(mesh.b)
     assert client is not None
     assert net_fixtures.wait_for(lambda: client.owner_of(KEY) == mesh.owner)
@@ -839,6 +847,7 @@ def test_m4_custody_never_overwrites_the_nodes_own_login(
         own.close()
     peer = mesh.b.identity.name
     assert _lop_network("credential", "share", KEY, "--with", peer, "--scope", "device") == 0
+    assert _pulled_or_held(mesh, KEY)
     client = MeshCredentialClient.for_relay(mesh.b)
     assert client is not None
     assert net_fixtures.wait_for(lambda: client.owner_of(KEY) == mesh.owner)

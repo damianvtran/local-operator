@@ -23,6 +23,7 @@ defect too (the reason is stale), and so is an allow-list entry nothing reads.
 from __future__ import annotations
 
 import ast
+import functools
 import os
 import re
 import subprocess
@@ -312,8 +313,9 @@ def _env_read_sites(
     return found
 
 
+@functools.lru_cache(maxsize=1)
 def env_reads() -> dict[str, set[str]]:
-    """Variable name → the ``file:line`` sites that read it."""
+    """Variable name → the ``file:line`` sites that read it (cached once per module)."""
     # First pass: every env-shaped module constant across the package, so a
     # constant defined in ``terminals.py`` and read in ``spawn/cmux.py``
     # resolves.
@@ -508,6 +510,11 @@ def test_harmless_list_is_not_stale() -> None:
     assert not stale, f"_HARMLESS names nothing reads any more: {stale}"
 
 
-@pytest.mark.parametrize("name", sorted(_HARMLESS))
-def test_every_harmless_entry_has_a_reason(name: str) -> None:
-    assert _HARMLESS[name].strip(), name
+def test_every_harmless_entry_has_a_reason() -> None:
+    """Every ``_HARMLESS`` entry carries a non-empty justification.
+
+    Checked in one loop instead of ~90 parametrized items so pytest does not
+    pay 90× function-scoped conftest setup/teardown for trivial string checks.
+    """
+    missing = [name for name in sorted(_HARMLESS) if not _HARMLESS[name].strip()]
+    assert not missing, f"_HARMLESS entries missing a reason: {missing}"
