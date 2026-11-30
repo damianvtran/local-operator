@@ -1680,3 +1680,132 @@ def test_mid_turn_compaction_rolls_into_tool_group_without_splitting() -> None:
     assert seg.span_start_id == "t1"
     assert seg.span_end_id == "t2"
     assert 5 in summary.visible_seqs_by_turn
+
+
+def test_non_error_hub_messages_roll_up_into_tool_group_while_incidents_stay_pinned() -> None:
+    """Non-error `hub_message` rows (`expects_reply=True`, `steer=True`, or
+    legacy rows without a receipt) must roll up cleanly inside their enclosing
+    tool group rather than splitting one continuous tool run into alternating
+    bars and hub notices, while error-level `session_incident` rows remain pinned.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "coordinate"}]},
+        },
+        {
+            "id": "a1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "id": "p1",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "start check", "sender": {"conversation_name": "Scout"}},
+            },
+        },
+        {
+            "id": "t1",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+        {
+            "id": "hub_reply",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "report status",
+                    "direction": "to_child",
+                    "expects_reply": True,
+                    "steer": False,
+                },
+            },
+        },
+        {
+            "id": "hub_steer",
+            "ts": 105.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "focus on tests",
+                    "direction": "to_child",
+                    "expects_reply": False,
+                    "steer": True,
+                },
+            },
+        },
+        {
+            "id": "t2",
+            "ts": 106.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+            },
+        },
+        {
+            "id": "inc1",
+            "ts": 107.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "session_incident",
+                "details": {"text": "Fatal worker crash"},
+            },
+        },
+        {
+            "id": "t3",
+            "ts": 108.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # Two segments: [p1..t2] (with hub_reply & hub_steer rolled up!) and [t3] after pinned inc1!
+    assert len(summary.segments_by_turn) == 2
+    first_seg, second_seg = summary.segments_by_turn
+    assert first_seg.span_start_id == "p1"
+    assert first_seg.span_end_id == "t2"
+    assert first_seg.action_count == 2
+    assert 7 in summary.visible_seqs_by_turn
+    assert second_seg.span_start_id == "t3"
+    assert second_seg.action_count == 1

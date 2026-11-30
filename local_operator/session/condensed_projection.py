@@ -1199,7 +1199,17 @@ def internal_episode_boundary(record: CondenseRecord) -> bool:
         return record.text == "" or record.streaming
     if owns_material_artifact(record):
         return True
-    if record.kind in ("notice", "custom"):
+    if record.kind == "custom":
+        if record.level == "error":
+            return True
+        # Non-error `hub_message` rows (including `expects_reply=True`,
+        # `steer=True`, or legacy rows without `receipt`) roll up inside their
+        # tool group instead of splitting a continuous tool run into alternating
+        # bars and hub notices. Error-level session incidents remain pinned above.
+        if record.custom_type == "hub_message":
+            return False
+        return not is_internal_episode_origin(record)
+    if record.kind == "notice":
         return not is_internal_episode_origin(record)
     if record.kind == "tool":
         # Individual failed/stopped/never-sent tool calls roll up inside their

@@ -375,8 +375,16 @@ function internalEpisodeBoundary(record: CondenseRecord): boolean {
 	// FoldMedia is picture-only. Retain the actual artifact row/player inline,
 	// including videos, rather than substitute a thumbnail or hide its payload.
 	if (ownsMaterialArtifact(record)) return true;
-	if (record.kind === "notice" || record.kind === "custom")
+	if (record.kind === "custom") {
+		if (record.level === "error") return true;
+		// Non-error `hub_message` rows (including `expectsReply: true`,
+		// `steer: true`, or legacy rows without `receipt`) roll up inside their
+		// tool group instead of splitting a continuous tool run into alternating
+		// bars and hub notices. Error-level session incidents remain pinned above.
+		if (record.customType === "hub_message") return false;
 		return !isInternalEpisodeOrigin(record);
+	}
+	if (record.kind === "notice") return !isInternalEpisodeOrigin(record);
 	// Failed, stopped, or never-sent tool calls roll up cleanly inside their
 	// tool group (staying visibly marked in red when expanded) rather than
 	// popping out and splitting the group; only interactive `ask` tools stay
@@ -846,6 +854,13 @@ export type TurnSummaryFacts = {
 	} | null;
 	/** Display name for a single incoming peer/hub receipt span, or null. */
 	receiptSender: string | null;
+	/**
+	 * Honest epoch-ms start anchor for the active tool-group elapsed clock:
+	 * unified `Math.min` across every non-quiet tool's best start (`startedAt`
+	 * -> `endedAt - durationS` -> `ts - durationS` -> `ts`), falling back to
+	 * earliest row `ts`; `null` when head-cut (`!headLoaded`) or undated.
+	 */
+	activeStartedAtMs: number | null;
 	/**
 	 * The quiet group this span IS, when it is one (design §5, rev 2): the bar over
 	 * a run of delivery receipts states the family's plural word, the count and the
@@ -1577,8 +1592,67 @@ function factsOf(
 	let firstFailedId: string | null = null;
 	let family: "files" | "searches" | "commands" | "edits" | "web" | "delegated" | null = null;
 	let familyMixed = false;
+	let earliestToolStart: number | null = null;
+	let earliestRowTs: number | null = null;
 	for (const row of workRows) {
+		if (
+			typeof row.record.ts === "number" &&
+			Number.isFinite(row.record.ts) &&
+			row.record.ts > 0
+		) {
+			earliestRowTs =
+				earliestRowTs === null
+					? row.record.ts
+					: Math.min(earliestRowTs, row.record.ts);
+		}
 		if (row.record.kind !== "tool") continue;
+		/*
+		 * Compute ONE earliest tool start across every non-quiet tool row via
+		 * `Math.min` so Tool #2's live `startedAt` never shadows Tool #1's
+		 * finished start. Per tool, prefer explicit `startedAt`, else derived
+		 * `endedAt - durationS`, else `ts - durationS`, else `ts`.
+		 */
+		let toolStart: number | null = null;
+		if (
+			typeof row.record.startedAt === "number" &&
+			Number.isFinite(row.record.startedAt) &&
+			row.record.startedAt > 0
+		) {
+			toolStart = row.record.startedAt;
+		} else if (
+			typeof row.record.endedAt === "number" &&
+			Number.isFinite(row.record.endedAt) &&
+			row.record.endedAt > 0 &&
+			typeof row.record.durationS === "number" &&
+			Number.isFinite(row.record.durationS) &&
+			row.record.durationS >= 0
+		) {
+			const derivedStart =
+				row.record.endedAt - Math.round(row.record.durationS * 1000);
+			if (derivedStart > 0) toolStart = derivedStart;
+		} else if (
+			typeof row.record.ts === "number" &&
+			Number.isFinite(row.record.ts) &&
+			row.record.ts > 0
+		) {
+			if (
+				typeof row.record.durationS === "number" &&
+				Number.isFinite(row.record.durationS) &&
+				row.record.durationS >= 0
+			) {
+				const derivedFromTs =
+					row.record.ts - Math.round(row.record.durationS * 1000);
+				toolStart = derivedFromTs > 0 ? derivedFromTs : row.record.ts;
+			} else {
+				toolStart = row.record.ts;
+			}
+		}
+		if (toolStart !== null) {
+			earliestToolStart =
+				earliestToolStart === null
+					? toolStart
+					: Math.min(earliestToolStart, toolStart);
+		}
 		rawIntents.push(row.record.intent);
 		if (row.record.phase === "running") {
 			latestRunning = row.record;
@@ -1656,6 +1730,9 @@ function factsOf(
 			actions.length === 0 && (options.group ?? null) === null
 				? singleReceiptSenderOf(workRows)
 				: null,
+		activeStartedAtMs: options.headLoaded
+			? (earliestToolStart ?? earliestRowTs)
+			: null,
 		group: options.group ?? null,
 	};
 }
@@ -2370,7 +2447,7 @@ function planRun(
 						),
 				collapsed: collapsedHere,
 				active: activeHere,
-				turnActive: runTurnActive && span.to >= liveFrom,
+				turnActive: runTurnActive && liveFrom >= 0 && span.to >= liveFrom,
 				...(focusHeldHere ? { focusHeld: true } : {}),
 				stampTs: activeHere
 					? null

@@ -112,6 +112,8 @@ export type CondenseRecord =
 			neverSent: boolean;
 			notRunReason: null;
 			durationS: number | null;
+			startedAt?: number | null;
+			endedAt?: number | null;
 			intent?: string | null;
 			summary?: string;
 			args?: Record<string, unknown>;

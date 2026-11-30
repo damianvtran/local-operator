@@ -249,7 +249,11 @@ const RECORDS: Record<string, (id: string, i: number) => CondenseRecord> = {
 };
 
 /** A settled tool record, as the desktop's token grammar builds them. */
-const foldTool = (id: string, i: number, toolName: string): CondenseRecord => ({
+const foldTool = (
+	id: string,
+	i: number,
+	toolName: string,
+): Extract<CondenseRecord, { kind: "tool" }> => ({
 	kind: "tool",
 	id,
 	ts: TS + i,
@@ -819,5 +823,112 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		expect(preAnswer.turnActive).toBe(false);
 		expect(postAnswer.active).toBe(true);
 		expect(postAnswer.turnActive).toBe(true);
+	});
+
+	it("rolls non-error hub_message rows (expectsReply, steer, legacy) into one tool group while keeping error incidents pinned", () => {
+		const records: CondenseRecord[] = [
+			{ kind: "user", id: "u1", ts: TS, text: "coordinate" },
+			{ kind: "assistant", id: "a1", ts: TS + 1, text: "Ready.", streaming: false },
+			{
+				kind: "peer",
+				id: "p1",
+				ts: TS + 2,
+				body: "ping",
+				sender: { pid: "1", conversationName: "Scout", cwd: "", sessionId: "", modelLabel: "" },
+			},
+			foldTool("t1", 3, "read"),
+			{
+				kind: "custom",
+				id: "hub-reply",
+				ts: TS + 4,
+				customType: "hub_message",
+				text: "please reply",
+				level: "info",
+				receipt: { direction: "to_child", expectsReply: true, steer: false },
+			},
+			{
+				kind: "custom",
+				id: "hub-steer",
+				ts: TS + 5,
+				customType: "hub_message",
+				text: "steer here",
+				level: "info",
+				receipt: { direction: "to_child", expectsReply: false, steer: true },
+			},
+			{
+				kind: "custom",
+				id: "hub-legacy",
+				ts: TS + 6,
+				customType: "hub_message",
+				text: "legacy hub message",
+				level: "info",
+			},
+			foldTool("t2", 7, "bash"),
+			{
+				kind: "custom",
+				id: "inc1",
+				ts: TS + 8,
+				customType: "session_incident",
+				text: "Fatal error",
+				level: "error",
+			},
+			foldTool("t3", 9, "read"),
+		];
+		const plan = collapsePlan(buildRows(records, []), {
+			live: false,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(2);
+		expect(plan.runs[0].segments[0].rows.map((r) => r.record.id)).toEqual([
+			"p1",
+			"t1",
+			"hub-reply",
+			"hub-steer",
+			"hub-legacy",
+			"t2",
+		]);
+		expect(plan.runs[0].segments[1].rows.map((r) => r.record.id)).toEqual(["t3"]);
+	});
+
+	it("computes unified activeStartedAtMs across finished Tool #1 and running Tool #2 without resetting, and returns null when head-cut", () => {
+		const t0 = 1_700_000_000_000;
+		const records: CondenseRecord[] = [
+			{ kind: "user", id: "u1", ts: t0 - 1_000, text: "run checks" },
+			{
+				...foldTool("t1", 1, "read"),
+				ts: t0 + 12_000,
+				startedAt: null,
+				endedAt: t0 + 12_000,
+				durationS: 12,
+			},
+			{
+				...foldTool("t2", 2, "bash"),
+				ts: t0 + 13_000,
+				phase: "running",
+				startedAt: t0 + 13_000,
+				endedAt: null,
+				durationS: null,
+			},
+		];
+		const fullPlan = collapsePlan(buildRows(records, []), {
+			live: true,
+			activeTurn: true,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		// Tool #1 finished with endedAt=t0+12s, durationS=12 -> start=t0; Tool #2 live
+		// startedAt=t0+13s MUST NOT shadow Tool #1's earlier start!
+		expect(fullPlan.runs[0].segments[0].facts.activeStartedAtMs).toBe(t0);
+
+		// Head-cut span (no opening user row + olderRowsExist) MUST return null.
+		const headCutPlan = collapsePlan(buildRows(records.slice(1), []), {
+			live: true,
+			activeTurn: true,
+			mode: "by-turn",
+			olderRowsExist: true,
+		});
+		expect(headCutPlan.runs[0].segments[0].facts.activeStartedAtMs).toBeNull();
 	});
 });

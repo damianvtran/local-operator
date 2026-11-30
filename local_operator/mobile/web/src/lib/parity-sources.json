@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "900fc88b5d462a9e6adc76ccacd729e311700e1f",
-		"revisionNote": "Pinned to local-operator-ui PR #2201 head (900fc88b5d4) with unified single-tier condensing, prose split, image-read collage rollup, failed-tool rollup, and mid-turn compaction rollup; will re-pin to merged main SHA on landing.",
-		"sha256": "265e221efd1a6c70f71b03259f1866395ae2d57d503dd707e14eff3b86a21a24",
-		"sourceHash": "788ee67780e5389abdf3cfadddeaf642bfba1d50d56381dab66f5f4255c85973"
+		"revision": "2d79bf10b760d17d552fe111c7897894cf65dbce",
+		"revisionNote": "Pinned to damianvtran/local-operator-ui#2201 merged on main (2d79bf10b760): unified single-tier tool-group condensing, prose split, image-read rollup, and failed/compaction/hub_message rollup.",
+		"sha256": "8d54888c611162c0b6a4935eccec01dfafc4f7034c9e4a42241832aa90d6dc79",
+		"sourceHash": "ff15725f4fa8725430cf8b421502de88111b0de25cb00a888938d4e2a9d71d1f"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

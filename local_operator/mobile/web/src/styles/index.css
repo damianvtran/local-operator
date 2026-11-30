@@ -810,24 +810,24 @@ html :focus-visible {
  * WHY TWO-TONE `light-dark()` + `color-mix(in oklab, ...)`: `ink-muted` vs
  * `ink` carries only ~1.07x-1.09x luminance contrast on dark themes like
  * Tokyo Night, One Dark, and Catppuccin, making a subtle sweep invisible.
- * Pulling the trough to 48% (dark) / 50% (light) of `ink-dim` and boosting the
- * peak toward white (dark) / black (light) produces crisp, unmistakably
- * visible motion across all 31 dark and light themes (`themes.generated.css`
- * sets `color-scheme: light | dark` on every theme).
+ * Mixing `ink-dim` to 64% (light, legible ~2.65:1 trough without washing out
+ * into disabled grey) / 50% (dark) alpha and pulling `ink` toward black
+ * (light) / white (dark) for the peak yields ~5x-6.4x dynamic range across
+ * all 31 dark and light themes (`themes.generated.css` sets `color-scheme`).
  *
- * Sweep math (250% highlight layer with a tight +/-5.5ch peak at 50%):
- *   P = 105% -> enters left edge with zero off-screen dead gap
- *   P =  50% -> dead center
- *   P =  -5% -> exits cleanly past right edge
+ * Sweep math (220% highlight layer with a +/-6.5ch peak at 50%):
+ *   P = 96% -> right feather enters first letter immediately at t=0
+ *   P = 50% -> dead center
+ *   P =  4% -> left feather clears final letter cleanly at t=100%
  * Pseudo-element text (`attr(data-shimmer-text)`) avoids duplicating DOM text
  * nodes for selection, find-in-page, and assistive tech.
  */
 @keyframes lo-intent-shimmer-sweep {
 	from {
-		background-position: 105% 0, 0 0;
+		background-position: 96% 0, 0 0;
 	}
 	to {
-		background-position: -5% 0, 0 0;
+		background-position: 4% 0, 0 0;
 	}
 }
 .lo-intent-shimmer {
@@ -852,8 +852,8 @@ html :focus-visible {
 }
 .lo-intent-shimmer-wave {
 	--lo-shimmer-base: light-dark(
-		color-mix(in oklab, var(--color-ink-dim) 50%, transparent),
-		color-mix(in oklab, var(--color-ink-dim) 48%, transparent)
+		color-mix(in oklab, var(--color-ink-dim) 64%, transparent),
+		color-mix(in oklab, var(--color-ink-dim) 50%, transparent)
 	);
 	--lo-shimmer-peak: light-dark(
 		color-mix(in oklab, var(--color-ink) 55%, black),
@@ -867,14 +867,14 @@ html :focus-visible {
 	-webkit-text-fill-color: transparent;
 	background-image: linear-gradient(
 			90deg,
-			transparent calc(50% - 5.5ch),
+			transparent calc(50% - 6.5ch),
 			var(--lo-shimmer-peak) 50%,
-			transparent calc(50% + 5.5ch)
+			transparent calc(50% + 6.5ch)
 		),
 		linear-gradient(var(--lo-shimmer-base), var(--lo-shimmer-base));
-	background-size: 250% 100%, 100% 100%;
+	background-size: 220% 100%, 100% 100%;
 	background-repeat: no-repeat;
-	background-position: 105% 0, 0 0;
+	background-position: 96% 0, 0 0;
 }
 .lo-intent-shimmer-wave::before {
 	content: attr(data-shimmer-text);
@@ -906,6 +906,13 @@ html :focus-visible {
 
 .lo-tool-group-trigger {
 	cursor: pointer;
+}
+.lo-tool-group-trigger:hover,
+.lo-tool-group-trigger:active {
+	background-color: light-dark(
+		color-mix(in oklab, var(--color-ink) 6%, var(--color-canvas)),
+		var(--color-surface)
+	);
 }
 .lo-tool-group-trigger:hover .lo-intent-shimmer:not([data-active="true"]) .lo-intent-shimmer-base,
 .lo-tool-group-trigger:focus-visible .lo-intent-shimmer:not([data-active="true"]) .lo-intent-shimmer-base {

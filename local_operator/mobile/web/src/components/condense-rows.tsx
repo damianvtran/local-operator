@@ -144,6 +144,7 @@ export function TurnBar({
 
 	if (segment.active) {
 		const now = Date.now();
+		const reportedStart = segment.facts.activeStartedAtMs;
 		const reportedWorkedS = segment.facts.rawWorkedS ?? 0;
 		const fallbackS =
 			!segment.facts.partial &&
@@ -153,8 +154,14 @@ export function TurnBar({
 				? activeFallbackElapsedS
 				: 0;
 		const seedS = Math.max(reportedWorkedS, fallbackS);
+		const candidateStart =
+			reportedStart !== null
+				? Math.min(reportedStart, now - Math.round(seedS * 1000))
+				: now - Math.round(seedS * 1000);
 		if (startMsRef.current === null) {
-			startMsRef.current = now - Math.round(seedS * 1000);
+			startMsRef.current = candidateStart;
+		} else if (reportedStart !== null && reportedStart < startMsRef.current) {
+			startMsRef.current = reportedStart;
 		} else if (reportedWorkedS > 0) {
 			const workedStart = now - Math.round(reportedWorkedS * 1000);
 			if (workedStart < startMsRef.current) {
