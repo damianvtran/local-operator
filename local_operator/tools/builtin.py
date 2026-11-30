@@ -6285,10 +6285,10 @@ async def execute_bash(
             # noticed is a quarter-second of the very thing it exists to bound.
             if _query_tick():
                 break
+            jobs = getattr(context, "jobs", None)
             if (
-                context is not None
-                and context.jobs is not None
-                and not context.monitor_check
+                jobs is not None
+                and not getattr(context, "monitor_check", False)
                 and auto_bg_s > 0
                 and params.timeout > auto_bg_s
                 and (loop.time() - started) >= auto_bg_s
@@ -6304,7 +6304,7 @@ async def execute_bash(
                     else None
                 )
                 return _detach_to_job(
-                    context.jobs,
+                    jobs,
                     f"still running after {auto_bg_s:g}s; moved to background. "
                     "Its result will auto-deliver when it finishes — do not sleep/poll "
                     "or arm wakes; use jobs(op='peek') only if needed.",
