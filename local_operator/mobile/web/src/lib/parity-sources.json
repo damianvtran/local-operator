@@ -4,8 +4,8 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "0f487fd1f298f89932baf48956c3b6f939bc9663",
-		"revisionNote": "Synced to Desktop unified single-tier immediate condensing + failed-tool rollup (local-operator-ui fix/shimmer-contrast; refresh revision SHA to merged UI commit once that PR lands).",
+		"revision": "900fc88b5d462a9e6adc76ccacd729e311700e1f",
+		"revisionNote": "Pinned to local-operator-ui PR #2201 head (900fc88b5d4) with unified single-tier condensing, prose split, image-read collage rollup, failed-tool rollup, and mid-turn compaction rollup; will re-pin to merged main SHA on landing.",
 		"sha256": "265e221efd1a6c70f71b03259f1866395ae2d57d503dd707e14eff3b86a21a24",
 		"sourceHash": "788ee67780e5389abdf3cfadddeaf642bfba1d50d56381dab66f5f4255c85973"
 	},
