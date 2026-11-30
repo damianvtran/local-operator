@@ -662,7 +662,7 @@
       }
     },
     "wire.vpn": {
-      "reason": "VPN keep-alive settings section, row labels, help text, choice descriptions rendered in-process by settings_io._t, and VPN inbox alerts rendered in-process by vpn/coordinator.py as plain strings",
+      "reason": "VPN keep-alive settings section, row labels, help text, choice descriptions rendered in-process by settings_io._t, VPN inbox alerts rendered in-process by vpn/coordinator.py, and CLI/service validation errors rendered in-process by vpn/cli.py and vpn/install.py as plain strings",
       "render_points": [
         {
           "path": "local_operator/settings_io.py",
@@ -673,6 +673,16 @@
           "path": "local_operator/vpn/coordinator.py",
           "symbol": "coordinator._t",
           "note": "NeedsPerson and pre-expiry inbox alert titles and bodies rendered in-process as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/cli.py",
+          "symbol": "cli._t",
+          "note": "VPN enable flag validation errors rendered in-process as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/install.py",
+          "symbol": "install._t",
+          "note": "launchctl kickstart supervisor errors rendered in-process as plain strings"
         }
       ],
       "references": {

@@ -2,7 +2,8 @@
 
 TWO SEPARATE LOCKS BY DESIGN (B2):
 1. **Per-user host-wide vendor transaction lock** (``default_transaction_lock_path()``:
-   ``<tmpdir>/local-operator-vpn-<uid>.lock``, overridable for isolated tests):
+   ``/tmp/local-operator-vpn-<uid>.lock`` on POSIX or
+   ``%LOCALAPPDATA%/local-operator/vpn-tx.lock`` on Windows, overridable for tests):
    AWS VPN Client is a single per-user OS daemon, so two config roots on the
    same host MUST contend on one shared transaction lock before triggering
    ``connect`` or waiting on SAML.
