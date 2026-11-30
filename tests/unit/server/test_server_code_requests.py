@@ -568,3 +568,48 @@ async def test_failed_and_stale_rows_state_themselves_not_a_sign_in(desktop):
     assert "sign in" not in (rows[7]["reason"] or "")
     assert rows[8]["fetch_state"] == "stale"
     assert rows[8]["link_only"] is False and rows[8]["summary"] is not None
+
+
+@pytest.mark.asyncio
+async def test_fetched_row_serializes_body_excerpt_without_raw_body(desktop):
+    """The listing wire projects a bounded ``summary.body_excerpt`` for hover
+    previews and never leaks the raw cached markdown ``summary.body``."""
+    client, root = desktop
+    _seed_urls_session(root, ["https://github.com/o/r/pull/42"])
+    await _settled_rows(client, root)
+    ref = parse_any("https://github.com/o/r/pull/42")
+    assert ref is not None
+    assert code_requests_cache.write_entry(
+        root,
+        {
+            "pieces": {"summary": {"raw_state": "open", "title": "Preview", "head_sha": "b" * 12}},
+            "summary": {
+                "state": "open",
+                "draft": False,
+                "title": "Preview",
+                "head_sha": "b" * 12,
+                "head_ref": "feat/preview",
+                "base_ref": "main",
+                "author": "damianvtran",
+                "created_at": 1759366800.0,
+                "updated_at": 1759366900.0,
+                "body": (
+                    "<!-- PR template -->\n"
+                    "## Summary\n"
+                    "Adds **inline** [hover previews](https://example.com) for PR pills.\n"
+                    "```python\nignored()\n```\n"
+                ),
+            },
+            "stale": False,
+            "checked_at": time.time(),
+            "fetched_at": time.time(),
+        },
+        ref=ref,
+    )
+    response = await client.get(f"/v1/desktop/sessions/{SESSION}/code-requests")
+    assert response.status_code == 200
+    rows = response.json()["result"]["rows"]
+    assert len(rows) == 1
+    summary = rows[0]["summary"]
+    assert summary["body_excerpt"] == "Summary Adds inline hover previews for PR pills."
+    assert "body" not in summary

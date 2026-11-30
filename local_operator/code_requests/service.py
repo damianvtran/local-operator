@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -292,6 +293,76 @@ def cooling_copy(until: float) -> str:
     return f"this host is rate-limited until {_cooling_stamp(until)}; nothing was fetched yet"
 
 
+#: Maximum character length of ``summary.body_excerpt`` projected onto listing
+#: wire rows. Bounded so the per-session listing stays small and predictable for
+#: inline PR/MR hover preview cards instead of shipping unbounded markdown bodies.
+BODY_EXCERPT_MAX_CHARS = 320
+
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_FENCED_CODE_RE = re.compile(r"(`{3,}|~{3,}).*?\1", re.DOTALL)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HTML_TAG_RE = re.compile(r"<(?:/?[A-Za-z]|![A-Za-z])[^>]*>")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_BLOCKQUOTE_RE = re.compile(r"(?m)^[ \t]*(?:>[ \t]*)+")
+_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}(?:[ \t]+|$)")
+_LIST_MARKER_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)|[-*+][ \t]+|\d+\.[ \t]+)"
+)
+_INLINE_DELIM_RE = re.compile(r"`|\*\*|__|~~")
+_WHITESPACE_RE = re.compile(r"\s+")
+_TRAILING_PUNCT = " \t\r\n,.;:!?-\u2013\u2014/\\|([{"
+
+
+def _body_excerpt(raw: Any, max_chars: int = BODY_EXCERPT_MAX_CHARS) -> str | None:
+    """Return a bounded plain-text excerpt of a PR/MR markdown body, or ``None``.
+
+    Projected onto ``CodeRequestRow.summary["body_excerpt"]`` so hover preview
+    cards can show a concise description without shipping unbounded raw markdown
+    (templates, code fences, embedded screenshots) over the session listing wire.
+    """
+    if not isinstance(raw, str) or max_chars <= 0:
+        return None
+    if not raw.strip():
+        return None
+
+    text = _HTML_COMMENT_RE.sub(" ", raw)
+    text = _FENCED_CODE_RE.sub(" ", text)
+    # Strip images before links so ``![alt](url)`` does not leave a stray ``!``
+    # and linked badges ``[![alt](img)](href)`` collapse cleanly to empty text.
+    text = _MD_IMAGE_RE.sub(" ", text)
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    # Strip blockquotes before headings/lists so quoted headings and task items
+    # (``> ### Title``, ``> - [x] item``) clean in one pass.
+    text = _BLOCKQUOTE_RE.sub("", text)
+    text = _HEADING_RE.sub("", text)
+    text = _LIST_MARKER_RE.sub("", text)
+    text = _INLINE_DELIM_RE.sub("", text)
+
+    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars == 1:
+        return "\u2026"
+
+    limit = max_chars - 1
+    cut = cleaned.rfind(" ", 0, limit + 1)
+    # Fall back to a hard cut when there is no reasonable word boundary (e.g. a
+    # single giant token or a tiny prefix before one) so we do not discard most
+    # of the excerpt budget.
+    if cut <= 0 or cut < limit // 2:
+        prefix = cleaned[:limit]
+    else:
+        prefix = cleaned[:cut]
+
+    trimmed = prefix.rstrip(_TRAILING_PUNCT)
+    if not trimmed:
+        trimmed = cleaned[:limit].rstrip()
+    return f"{trimmed}\u2026"
+
+
 def view_row(
     raw: Mapping[str, Any],
     entry: Mapping[str, Any] | None,
@@ -378,6 +449,10 @@ def view_row(
                     "updated_at",
                 )
             }
+            # Project a bounded plain-text excerpt instead of exposing the
+            # cached raw markdown ``body``, which can hold kilobytes of PR
+            # templates, diffs, and screenshots that would bloat the listing wire.
+            row["summary"]["body_excerpt"] = _body_excerpt(summary.get("body"))
             row["summary"]["ci"] = entry.get("ci")
             row["summary"]["url"] = str(ref_map.get("url") or "")
             # The UI's row contract reads ``summary.comments``
