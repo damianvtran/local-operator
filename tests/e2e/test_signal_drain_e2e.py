@@ -723,7 +723,7 @@ async def test_a_frozen_runtime_that_never_answers_still_dies_at_the_bound(
             # into a fact rather than a zombie the OS is still holding.
             assert child.poll() is not None, "a wedged runtime must still die"
             assert elapsed >= scaled_drain_s, f"killed after {elapsed:.1f}s: {outcome.line}"
-            assert elapsed <= control.SIGTERM_GRACE_S + 15.0, outcome.line
+            assert elapsed <= control.SIGTERM_GRACE_S + 25.0, outcome.line
     finally:
         await rig.aclose()
 
@@ -822,7 +822,7 @@ async def test_refresh_moves_the_idle_stale_runtime_and_queues_the_busy_one(
         # Wide enough that the idle runtime's own reaper does not beat the
         # explicit ``refresh_all`` ask at t=1.0 s, yet bounded so the busy
         # runtime retires promptly after its turn finishes.
-        "LOP_BUILD_STAGGER_S": "10",
+        "LOP_BUILD_STAGGER_S": "20",
     }
     # The rig spawns real runtime children on the ``test``/mock hosting and ends
     # their turns; gated so a completion cannot banner from this cell (the

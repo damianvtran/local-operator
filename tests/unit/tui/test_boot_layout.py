@@ -1042,28 +1042,35 @@ async def test_the_docked_composer_band_is_measured_against_its_lane(
                     band_widget.content_region,
                     shell,
                 )
-        assert band.x + band.width <= terminal_width, (band, terminal_width)
+                assert band.x + band.width <= terminal_width, (
+                    size,
+                    sidebar_open,
+                    band,
+                    terminal_width,
+                )
 
-        # And the row the band holds LANDS IN ITS LANE, which is the sufficient
-        # form of the claim this geometry exists to make, and the one the symptom
-        # needs: the band right-aligns the name's ink to the right edge of the box
-        # it was fitted to, so a box that runs past the LANE edge is cropped
-        # mid-word by the compositor — on the base, `... retry    Fix sidebar
-        # reconnec…` fitted to a 72-cell box at x=35 could only land 65 of its
-        # cells, and the painted row read `... retry    Fix sidebar  ` with no
-        # ellipsis anywhere. The bound is the LANE and not the screen edge on
-        # purpose (QA round 1, Q1): with the drawer docked on the right, every
-        # cell of that row was inside the 100-cell terminal — `content.x + held <=
-        # terminal_width` is SATISFIED by a row that is already cropped — because
-        # the crop happens at the main lane, not at the screen.
-        status = app._status
-        assert status is not None
-        held = cell_len(status.render_text(band_widget.content_region.width).plain.rstrip())
-        assert band_widget.content_region.x + held <= dock.x + dock.width, (
-            band_widget.content_region,
-            held,
-            dock,
-        )
+                # And the row the band holds LANDS IN ITS LANE, which is the sufficient
+                # form of the claim this geometry exists to make, and the one the symptom
+                # needs: the band right-aligns the name's ink to the right edge of the box
+                # it was fitted to, so a box that runs past the LANE edge is cropped
+                # mid-word by the compositor — on the base, `... retry    Fix sidebar
+                # reconnec…` fitted to a 72-cell box at x=35 could only land 65 of its
+                # cells, and the painted row read `... retry    Fix sidebar  ` with no
+                # ellipsis anywhere. The bound is the LANE and not the screen edge on
+                # purpose (QA round 1, Q1): with the drawer docked on the right, every
+                # cell of that row was inside the 100-cell terminal — `content.x + held <=
+                # terminal_width` is SATISFIED by a row that is already cropped — because
+                # the crop happens at the main lane, not at the screen.
+                status = app._status
+                assert status is not None
+                held = cell_len(status.render_text(band_widget.content_region.width).plain.rstrip())
+                assert band_widget.content_region.x + held <= dock.x + dock.width, (
+                    size,
+                    sidebar_open,
+                    band_widget.content_region,
+                    held,
+                    dock,
+                )
 
 
 @pytest.mark.asyncio

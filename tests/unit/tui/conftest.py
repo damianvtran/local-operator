@@ -113,25 +113,37 @@ def _screen_needs_frame_flush(screen: Any) -> bool:
 
 
 def _pumps_busy(app: Any, screen: Any) -> bool:
-    """True if any pump in ``app``/``screen`` has queued messages or is mid-mount."""
+    """True if any pump in ``app``/``screen`` has pending work, mount, or prune."""
     pumps = [app, *screen.walk_children(with_self=True)]
     for pump in pumps:
         # Textual uses `textual._queue.Queue` (backed by a `deque` with
-        # `.empty()` / `.qsize()`), not `asyncio.Queue`, so inspect `.empty()`
-        # plus `_pending_message` directly.
-        if not pump._message_queue.empty() or getattr(pump, "_pending_message", None) is not None:
-            return True
-        # `Widget.mount()` adds the child to `_nodes` synchronously while its
-        # compose/mount task takes 2-3 event-loop ticks before `_is_mounted`
-        # flips True; waiting for that flip prevents returning mid-mount.
+        # `.empty()` / `.qsize()`), not `asyncio.Queue`, so inspect `.empty()`,
+        # `_pending_message`, and `_next_callbacks` (used by `call_next`,
+        # including `App._prune`'s `AwaitRemove`) directly.
         if (
-            pump is not app
-            and pump is not screen
-            and not getattr(pump, "_is_mounted", True)
-            and not getattr(pump, "_closing", False)
-            and not getattr(pump, "_closed", False)
+            not pump._message_queue.empty()
+            or getattr(pump, "_pending_message", None) is not None
+            or bool(getattr(pump, "_next_callbacks", None))
         ):
             return True
+        if pump is not app and pump is not screen:
+            closing = getattr(pump, "_closing", False)
+            closed = getattr(pump, "_closed", False)
+            # `Widget.mount()` adds the child to `_nodes` synchronously while its
+            # compose/mount task takes 2-3 event-loop ticks before `_is_mounted`
+            # flips True; waiting for that flip prevents returning mid-mount.
+            if not getattr(pump, "_is_mounted", True) and not closing and not closed:
+                return True
+            # `Widget.remove()` calls `App._prune()`, which marks descendants
+            # `_pruning=True` and closes their message loops asynchronously.
+            # `_closed` flips True as soon as `_process_messages_loop()` exits,
+            # BEFORE `Widget._message_loop_exit()` finishes pruning children,
+            # running `Unmount`, and detaching from `parent._nodes` (`_task`
+            # stays non-None until `_message_loop_exit()` completes).
+            if (getattr(pump, "_pruning", False) or closing) and (
+                not closed or getattr(pump, "_task", None) is not None
+            ):
+                return True
     return False
 
 
@@ -211,7 +223,7 @@ async def _drain_app(app: Any, *, flush_screen: bool = True) -> None:
     # return mid-mount before layout and tail-scroll ever run.
     for _ in range(1024):
         await asyncio.sleep(0)
-        if not app.screen_stack:
+        if not app.screen_stack or getattr(app, "_exception", None) is not None:
             return
         if (
             getattr(app, "_resize_timer", None) is not None
@@ -355,8 +367,19 @@ def _install_tui_harness_speedups() -> Iterator[None]:
             # and animator wait (which still traverses `textual.app.wait_for_idle`),
             # then drain the multi-hop message cascade and dirty screen flags so
             # subsequent keys or immediate test assertions see settled state.
+            # Because `fast_wait_for_idle` yields a single tick, `orig_press_keys`
+            # may check `_animator.wait_until_complete()` before the key reaches
+            # `App -> Screen -> focused widget` and starts an animation (e.g.
+            # `scroll_end(animate=True)`). Wait on the animator after draining
+            # only when an animation is actually active (0 ms when idle).
             await orig_press_keys(self, (key,))
             await _drain_app(self)
+            if (
+                getattr(self, "_exception", None) is None
+                and not self._animator._complete_event.is_set()
+            ):
+                await self._animator.wait_until_complete()
+                await _drain_app(self)
 
     async def fast_pilot_pause(self: Pilot[Any], delay: float | None = None) -> None:
         if not _FAST_PILOT_ACTIVE or delay is not None:

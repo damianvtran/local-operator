@@ -131,9 +131,11 @@ async def _settle(app: OperatorApp, pilot, source: SessionInteraction) -> list[t
 
 #: Scaled recovery window used in the live eviction cells below so CI verifies
 #: both ``during`` (reselect while ``_recovering``) and ``after`` (reselect once
-#: ``_go_cold`` released it) in ~6 s instead of spending 33 s idling on 8 s
-#: recovery windows. The real production default is pinned right below.
-_E2E_COLD_FALLBACK_S = 1.0
+#: ``_go_cold`` released it) in ~12 s instead of spending 33 s idling on 8 s
+#: recovery windows. Sized at 2.5 s (>2x stock Textual ``wait_for_idle(0)``'s
+#: 1.0 s max sleep under CI contention) so the ``during`` arm has comfortable
+#: headroom. The real production default is pinned right below.
+_E2E_COLD_FALLBACK_S = 2.5
 
 
 def test_cold_fallback_default_is_unchanged() -> None:
@@ -142,7 +144,7 @@ def test_cold_fallback_default_is_unchanged() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reselect_after_s, window", [(0.2, "during"), (1.6, "after")])
+@pytest.mark.parametrize("reselect_after_s, window", [(0.2, "during"), (3.2, "after")])
 async def test_an_evicted_viewer_reconnects_without_ever_looking_connected(
     headless_tui_env: Path,
     monkeypatch: pytest.MonkeyPatch,
