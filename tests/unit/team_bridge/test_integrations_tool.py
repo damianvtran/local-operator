@@ -607,3 +607,84 @@ def test_rdi_credentials_are_masked_by_shape() -> None:
     for prefix in ("rdi_at_", "rdi_hk_", "rdi_whs_"):
         value = prefix + "Q3x9ZkP2mWv7LtR8nYb4"
         assert _VENDOR_PATTERN.search(f"token {value} here"), prefix
+
+
+# ---------------------------------------------------------------------------
+# the scope vocabulary: chat:history is read-only and opt-in
+# ---------------------------------------------------------------------------
+
+
+def test_chat_history_is_an_accepted_scope_and_unknown_scopes_still_refuse() -> None:
+    """``chat:history`` joined the closed vocabulary; the gate itself did not loosen.
+
+    Positive and negative arms live together so a future edit that widens
+    ``check_scopes`` into a pass-through cannot turn this test green by accident.
+    """
+    assert integ.SCOPES == ("alerts:ingest", "chat:write", "chat:write.thread", "chat:history")
+    assert integ.check_scopes(["chat:history"]) == ["chat:history"]
+    assert integ.check_scopes([" chat:write ", "chat:history"]) == ["chat:write", "chat:history"]
+    for bogus in ("chat:read", "chat:history.thread", "history", "chat:HISTORY"):
+        with pytest.raises(integ.IntegrationRefusal) as info:
+            integ.check_scopes(["chat:history", bogus])
+        assert info.value.state == "invalid" and bogus in str(info.value)
+
+
+def test_mint_token_with_chat_history_sends_it_through_and_the_default_stays_write_only(
+    rig: Rig,
+) -> None:
+    """The read scope reaches the server verbatim and is never implied.
+
+    A token minted without ``scopes`` must still be ``chat:write`` only: reading a
+    channel's history is opt-in, so an operator approving the default card is not
+    silently granting it.
+    """
+    rig.server.app_status = "active"
+    out = rig.call(op="mint_token", app_id=APP, scopes=["chat:history"], secret_name="READER")
+    assert out["state"] == "queued", out
+    rig.answer(out["ask_id"], "Approve")
+    done = rig.call(op="mint_token", app_id=APP, scopes=["chat:history"], secret_name="READER")
+    assert done["state"] == "done", done
+    minted = [
+        b for (_, p, b) in rig.server.calls if p.endswith("/tokens") and b and not b.get("prepare")
+    ]
+    assert minted and minted[-1]["scopes"] == ["chat:history"]
+    assert rig.consent(out["ask_id"])["review_snapshot"]["scopes"] == ["chat:history"]
+
+    default = rig.call(op="mint_token", app_id=APP, secret_name="DEFAULT")
+    assert default["state"] == "queued", default
+    assert rig.consent(default["ask_id"])["review_snapshot"]["scopes"] == ["chat:write"]
+
+
+def test_the_card_explains_chat_history_in_plain_words_as_read_only(rig: Rig) -> None:
+    """The approval card names the scope AND says it reads but cannot post — the
+    consent meaning a reviewer must not have to infer.
+
+    English is pinned verbatim. Every other supported locale carries its own
+    words for the key (the manifest gate owns parity), and the card renders them
+    whenever that locale is in the shipped set; while a locale is un-shipped
+    (its ledger row awaiting an independent audit) the card falls back to English
+    by design, so the arm asserts the fallback rather than skipping the locale.
+    """
+    from local_operator.i18n import catalogues, text
+    from local_operator.i18n.resolve import SUPPORTED_LOCALES, shipped_locales
+
+    key = "wire.team_integrations.scope.chat_history"
+    english = catalogues.load_catalogue("en", "wire.team_integrations")[key]
+    assert english == "read recent messages in its channels (read-only; cannot post)"
+    rig.server.app_status = "active"
+    for locale in SUPPORTED_LOCALES:
+        own = catalogues.load_catalogue(locale, "wire.team_integrations")[key]
+        assert own and own != key, locale
+        expected = own if locale in shipped_locales() else english
+        text.set_active_locale(locale)
+        try:
+            out = rig.call(
+                op="mint_token", app_id=APP, scopes=["chat:history"], secret_name=f"R_{locale}"
+            )
+        finally:
+            text.set_active_locale("en")
+        assert out["state"] == "queued", out
+        record = rig.queue.find(out["ask_id"])
+        assert record is not None
+        question = record["questions"][0]["question"]
+        assert f"chat:history ({expected})" in question, (locale, question)

@@ -19,6 +19,7 @@
   "wire.team_integrations.option.cancel.description": "Ничего не меняет; учётные данные не создаются.",
   "wire.team_integrations.option.cancel_draft.description": "Черновик остаётся неактивным; учётные данные не создаются.",
   "wire.team_integrations.scope.alerts_ingest": "публиковать карточки оповещений, которые могут будить отвечающих агентов",
+  "wire.team_integrations.scope.chat_history": "читать недавние сообщения в своих каналах (только чтение; публиковать не может)",
   "wire.team_integrations.scope.chat_write": "публиковать сообщения",
   "wire.team_integrations.scope.chat_write_thread": "отвечать в собственных ветках"
 }

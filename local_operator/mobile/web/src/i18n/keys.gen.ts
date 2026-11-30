@@ -2494,6 +2494,7 @@ export type MessageParams = {
   "wire.team_integrations.option.cancel.description": undefined;
   "wire.team_integrations.option.cancel_draft.description": undefined;
   "wire.team_integrations.scope.alerts_ingest": undefined;
+  "wire.team_integrations.scope.chat_history": undefined;
   "wire.team_integrations.scope.chat_write": undefined;
   "wire.team_integrations.scope.chat_write_thread": undefined;
   "wire.teams.effective.config_unreadable": undefined;

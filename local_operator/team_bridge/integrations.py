@@ -86,8 +86,12 @@ BILLING_URL = "https://console.radienthq.com/dashboard/billing"
 
 #: The closed v1 scope vocabulary (RFC §4.2, CR-2). Checked locally so an
 #: unknown scope is refused before any request, matching the server's
-#: ``400 invalid_scope``.
-SCOPES: tuple[str, ...] = ("alerts:ingest", "chat:write", "chat:write.thread")
+#: ``400 invalid_scope``. ``chat:history`` is the one READ-ONLY member: it
+#: lets a token fetch the last 50 admitted messages of a channel the app is
+#: installed in (``GET /v1/integrations/conversations/<bcv>/messages``) so a
+#: job can look for an open START/HOLD before posting its own. It never
+#: implies ``chat:write``, wakes nobody and posts nothing.
+SCOPES: tuple[str, ...] = ("alerts:ingest", "chat:write", "chat:write.thread", "chat:history")
 
 #: Sources (wire field ``vendor``) the server accepts for an automation.
 HOOK_VENDORS: tuple[str, ...] = ("datadog", "grafana", "alertmanager", "incidentio", "generic")
@@ -496,6 +500,7 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         "alerts:ingest": _t(k.scope_alerts_ingest()),
         "chat:write": _t(k.scope_chat_write()),
         "chat:write.thread": _t(k.scope_chat_write_thread()),
+        "chat:history": _t(k.scope_chat_history()),
     }
     lines = [head]
     if copy.op in ("publish_app", "add_to_channel", "create_hook", "mint_token", "rotate_token"):
