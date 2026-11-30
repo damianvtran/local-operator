@@ -1310,8 +1310,8 @@ def _compare_with_approved_instructions(
 
     The runtime still attaches the exact NEW snapshot. Every identity, tool,
     delegation, shell and roster check runs unchanged against it. Proposals
-    still require one direct edge; Desktop can prove a contiguous chain of
-    exact instruction-only saves, never an unapproved gap in the history.
+    still require one direct instruction edge; Desktop can prove a contiguous
+    chain of exact prose saves, never an unapproved gap in the history.
     """
     from local_operator.agent_profiles import (
         MAX_INSTRUCTIONS_CHARS,
@@ -1326,13 +1326,15 @@ def _compare_with_approved_instructions(
     from local_operator.profile_approval import project_agent_image
     from local_operator.profile_proposals import (
         approved_instruction_preimages,
-        desktop_instruction_preimages,
+        desktop_prose_preimages,
     )
     from local_operator.profile_scope import scope_agent_registry, scope_dir_for
 
     prior_roles = expected["delegation"]["roles"]
     registry = scoped = None
-    preimages: dict[tuple[str, str], tuple[AgentProfile, str, tuple[str, ...]] | None] = {}
+    preimages: dict[
+        tuple[str, str], tuple[AgentProfile, str, tuple[tuple[str, str], ...]] | None
+    ] = {}
 
     def compare_entry(
         old: Any, entry: tuple[dict[str, Any], AgentProfile | None, str]
@@ -1381,22 +1383,23 @@ def _compare_with_approved_instructions(
                         and current["row"] == scoped_row.model_dump(mode="json")
                         and live.instructions == current["instructions"][:MAX_INSTRUCTIONS_CHARS]
                     ):
+                        proposal_image = project_agent_image(
+                            current["row"], current["instructions"]
+                        )
+                        proposed = approved_instruction_preimages(root, proposal_image)
                         preimages[key] = (
                             live,
                             live_prompt,
                             (
-                                *approved_instruction_preimages(
-                                    root,
-                                    project_agent_image(current["row"], current["instructions"]),
-                                ),
-                                *desktop_instruction_preimages(root, current),
+                                *((text, live.description) for text in proposed),
+                                *desktop_prose_preimages(root, current),
                             ),
                         )
             except (OSError, ValueError, KeyError):
                 return meta  # Missing or unreadable proof leaves the original comparison.
         evidence = preimages[key]
         if evidence is not None:
-            live, live_prompt, old_instructions = evidence
+            live, live_prompt, old_prose = evidence
             # Recorded effort is already on the resolved snapshot; hosting and
             # all other authority fields still come from the fresh live role.
             # Pins do not participate in the revision digest. A local roster
@@ -1406,10 +1409,19 @@ def _compare_with_approved_instructions(
                 and replace(live, effort=profile.effort, tools=profile.tools) == profile
                 and any(
                     _role_digest(
-                        replace(profile, instructions=text[:MAX_INSTRUCTIONS_CHARS]), prompt
+                        # A registered role projects its description into both
+                        # fields. Match the historical pair from one image;
+                        # using today's routing prose would not prove the digest.
+                        replace(
+                            profile,
+                            description=description,
+                            when_to_use=description,
+                            instructions=text[:MAX_INSTRUCTIONS_CHARS],
+                        ),
+                        prompt,
                     )
                     == old.get("digest")
-                    for text in old_instructions
+                    for text, description in old_prose
                 )
             ):
                 return {**meta, "digest": old["digest"]}

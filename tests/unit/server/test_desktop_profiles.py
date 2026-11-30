@@ -425,7 +425,7 @@ async def test_install_edit_preserves_policy_and_provenance(api):
 
 async def test_desktop_prompt_edit_proves_a_cold_team_continuation(api):
     from local_operator.definition_transaction import agent_image
-    from local_operator.profile_proposals import desktop_instruction_preimages
+    from local_operator.profile_proposals import desktop_prose_preimages
     from tests.unit.network.test_move_parity import _session_with_stored_attachment
 
     client, root = api
@@ -465,13 +465,13 @@ async def test_desktop_prompt_edit_proves_a_cold_team_continuation(api):
     assert saved.status_code == 200, saved.text
     current = agent_image(agents, lead.name)
     assert current == {**before, "instructions": "Approved editor briefing."}
-    assert list(desktop_instruction_preimages(root, current)) == ["Original briefing."]
+    assert list(desktop_prose_preimages(root, current)) == [("Original briefing.", "")]
     (journal,) = (root / "profile-transactions").glob("desktop-instructions-*.json")
     complete = journal.read_bytes()
     incomplete = json.loads(complete)
     incomplete["state"] = "prepared"
     journal.write_text(json.dumps(incomplete))
-    assert not list(desktop_instruction_preimages(root, current))
+    assert not list(desktop_prose_preimages(root, current))
     journal.write_bytes(complete)
     resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
     try:
@@ -482,38 +482,77 @@ async def test_desktop_prompt_edit_proves_a_cold_team_continuation(api):
         await resumed.dispose()
     broader = await client.patch(
         path,
-        json=mutation(instructions="Broader edit.", description="Also changed authority metadata."),
+        json=mutation(
+            instructions="Broader edit.", description="Also changed tools.", tools=["grep"]
+        ),
     )
     assert broader.status_code == 200, broader.text
     current = agent_image(agents, "receipt-lead")
-    assert current is not None and not list(desktop_instruction_preimages(root, current))
+    assert current is not None and not list(desktop_prose_preimages(root, current))
+    refused, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
+    try:
+        assert refused.active_team is None and refused.attachment_restore_notice
+        assert not stream.requests
+    finally:
+        await refused.dispose()
 
 
-@pytest.mark.parametrize("first_edge", ["intact", "missing", "modified", "autonomous"])
-async def test_desktop_prompt_edits_chain_only_across_exact_receipts(api, first_edge):
+@pytest.mark.parametrize(
+    "case", ["intact", "missing", "modified", "autonomous", "unattributed", "widened-peer"]
+)
+@pytest.mark.parametrize("change_prompt", [False, True], ids=["description", "both"])
+async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, change_prompt):
     from local_operator import profile_approval, profile_proposals
     from local_operator.definition_transaction import agent_image
+    from local_operator.network.move_team import LOCAL_BINDING_NAME
     from tests.unit.network.test_move_parity import _session_with_stored_attachment
 
     client, root = api
     agents = AgentRegistry(root)
     lead = agents.create_agent(
         AgentEditFields.model_validate(
-            {"name": "chain-lead", "tags": ["role", "tools:read"], "categories": ["role"]}
+            {
+                "name": "chain-lead",
+                "description": "Original routing text.",
+                "tags": ["role", "tools:read"],
+                "categories": [],
+            }
         )
     )
     agents.set_agent_system_prompt(lead.id, "Original chain briefing.")
     original = agent_image(agents, lead.name)
     assert original is not None
-    team = TeamRegistry(root).create_team(TeamEditFields(name="chain-team", manager=lead.name))
-    owner, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    peer = agents.create_agent(
+        AgentEditFields.model_validate({"name": "chain-reviewer", "tags": ["role", "tools:read"]})
+    )
+    agents.set_agent_system_prompt(peer.id, "Review only.")
+    teams = TeamRegistry(root)
+    remaining = [TeamMember(role=name) for name in (lead.name, peer.name)]
+    team = teams.create_team(
+        TeamEditFields(
+            name="chain-team", manager=lead.name, members=[*remaining, TeamMember(role="retired")]
+        )
+    )
+    owner, stream = _session_with_stored_attachment(root, scoped_profiles=True)
     owner.attach_team(team)
+    await owner.prompt("An earlier turn")
+    assert "Original chain briefing." in stream.requests[0].model_dump_json()
     await owner.dispose()
+    binding = root / "sessions" / owner.session_id / LOCAL_BINDING_NAME
+    saved_binding = binding.read_bytes()
+    if change_prompt:
+        # A proven local roster contraction already composes with prompt
+        # receipts. It must neither drop the proof nor widen the surviving slot.
+        teams.update_team(team.id, TeamEditFields(members=remaining))
+    if case == "widened-peer":
+        agents.update_agent(
+            peer.id, AgentEditFields.model_validate({"tags": ["role", "tools:read,browser"]})
+        )
 
     path = "/v1/desktop/profiles/chain-lead"
     revision = (await client.get(path)).json()["result"]["definition_revision"]
     middle = "Intermediate briefing."
-    if first_edge == "autonomous":
+    if case == "autonomous":
         before = profile_approval.snapshot(root, "agent", lead.id)
         assert before is not None
         proposal = profile_proposals.file(
@@ -527,6 +566,13 @@ async def test_desktop_prompt_edits_chain_only_across_exact_receipts(api, first_
             session_id="test-owner",
         )
         profile_proposals.apply(root, proposal["id"], actor="agent:test-owner")
+    elif case == "unattributed":
+        # Keep the original instructions: a valid later receipt must still
+        # prove the actual historical description, not just a matching prompt.
+        agents.update_agent(
+            lead.id, AgentEditFields.model_validate({"description": "Unattributed routing text."})
+        )
+        middle = original["instructions"]
     else:
         first = await client.patch(
             path, json=mutation(instructions=middle, expected_definition_revision=revision)
@@ -534,32 +580,63 @@ async def test_desktop_prompt_edits_chain_only_across_exact_receipts(api, first_
         assert first.status_code == 200, first.text
         assert agent_image(agents, lead.name) == {**original, "instructions": middle}
         (journal,) = (root / "profile-transactions").glob("desktop-instructions-*.json")
-        if first_edge == "missing":
+        # The old on-disk receipt remains usable in the middle of a newer chain.
+        assert json.loads(journal.read_bytes())["binding"]["kind"] == "agent-instructions"
+        if case == "missing":
             journal.unlink()
-        elif first_edge == "modified":
+        elif case == "modified":
             record = json.loads(journal.read_bytes())
-            record["before_image"]["row"]["categories"] = []
+            record["before_image"]["row"]["description"] = "Wrong historical routing text."
             journal.write_text(json.dumps(record))
 
     stale = await client.patch(
         path, json=mutation(instructions="Stale write.", expected_definition_revision=revision)
     )
     assert stale.status_code == 409, stale.text
-    final = await client.patch(path, json=mutation(instructions="Final operator briefing."))
+    payload = {"description": "Intermediate routing text."}
+    if change_prompt:
+        payload["instructions"] = "Final operator briefing."
+    saved = await client.patch(path, json=mutation(**payload))
+    assert saved.status_code == 200, saved.text
+    final = await client.patch(path, json=mutation(description="Current routing text."))
     assert final.status_code == 200, final.text
     current = agent_image(agents, lead.name)
-    assert current == {**original, "instructions": "Final operator briefing."}
-    expected = [middle, original["instructions"]] if first_edge == "intact" else [middle]
-    assert list(profile_proposals.desktop_instruction_preimages(root, current)) == expected
-
+    assert current == {
+        "row": {**original["row"], "description": "Current routing text."},
+        "instructions": payload.get("instructions", middle),
+    }
     resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
     try:
-        if first_edge == "intact":
+        if case == "intact" or (case == "widened-peer" and change_prompt):
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            assert resumed.session_id == owner.session_id
+            assert binding.read_bytes() != saved_binding
+            authority = resumed._team_authority
+            assert authority is not None
+            expected_roles = [lead.name, peer.name]
+            if not change_prompt:
+                expected_roles.append("retired")
+            assert list(authority.roles) == expected_roles
+            peer_profile = authority.roles[peer.name][1]
+            assert peer_profile is not None and peer_profile.tools == ("read",)
+            profile = authority.roles[lead.name][1]
+            assert profile is not None and profile.tools == ("read",)
+            assert profile.description == profile.when_to_use == "Current routing text."
             await resumed.prompt("Continue existing team")
-            assert "Final operator briefing." in stream.requests[0].model_dump_json()
+            (request,) = stream.requests
+            # The frozen prefix may contain the old team brief. The trusted
+            # session-state replacement must carry only the current one.
+            states = [message.model_dump_json() for message in request.messages]
+            assert any(
+                "[session-state]" in state
+                and "## Team" in state
+                and payload.get("instructions", middle) in state
+                and "Original chain briefing." not in state
+                for state in states
+            )
         else:
-            assert not resumed.active_team_name and resumed.attachment_restore_notice
+            assert resumed.active_team is None and resumed.attachment_restore_notice
+            assert not stream.requests and binding.read_bytes() == saved_binding
     finally:
         await resumed.dispose()
 

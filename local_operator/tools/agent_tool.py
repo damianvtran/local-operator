@@ -1681,7 +1681,7 @@ def write_profile(
     consent_checked: bool = False,
     before_write: Callable[[], None] | None = None,
     after_write: Callable[[], None] | None = None,
-    desktop_instruction_edit: bool = False,
+    desktop_prose_edit: bool = False,
 ) -> tuple[str, str, str]:
     """Keep CAS, metadata, instructions and backup within one authored edit.
 
@@ -1741,13 +1741,21 @@ def write_profile(
         )
         transaction_id = "save-" + save_identity if save_identity else None
         completed_binding = None
-        if desktop_instruction_edit and target == "global" and existing is not None:
+        if (
+            desktop_prose_edit
+            and not creating
+            and target == "global"
+            and existing is not None
+            and context is None
+            and authorized_by is None
+        ):
             from uuid import uuid4
 
-            from local_operator.profile_proposals import desktop_instruction_binding
+            from local_operator.profile_proposals import desktop_prose_binding
 
+            # The existing journal family also holds pre-prose Desktop receipts.
             transaction_id = "desktop-instructions-" + uuid4().hex
-            completed_binding = desktop_instruction_binding
+            completed_binding = desktop_prose_binding
         with atomic_edit(
             Path(store.config_dir),
             owner=store,
@@ -1766,7 +1774,7 @@ def write_profile(
                 expected_definition_revision=expected_definition_revision,
                 context=context,
                 consent_checked=consent_checked,
-                preserve_metadata=completed_binding is not None,
+                prose_only=completed_binding is not None,
             )
             if after_write is not None:
                 after_write()
@@ -1784,7 +1792,7 @@ def _write_profile_locked(
     context: ToolContext | None = None,
     consent_checked: bool = False,
     preview: Callable[[dict[str, Any]], None] | None = None,
-    preserve_metadata: bool = False,
+    prose_only: bool = False,
 ) -> tuple[str, str, str]:
     """Shared tool/HTTP mutation; preserve omitted policy fields and provenance.
 
@@ -2186,11 +2194,13 @@ def _write_profile_locked(
                 **suggestion_patch,
             )
         )
-    elif preserve_metadata:
-        # The authenticated Desktop patch named only instructions. Its CAS was
-        # checked under the enclosing transaction lock; don't send the row
-        # through a metadata writer that can normalize omitted legacy fields.
+    elif prose_only:
+        # The authenticated Desktop patch named only prose. In particular,
+        # don't normalize a legacy role's categories or rebuild its tags as a
+        # side effect. CAS was already checked under the enclosing lock.
         agent = existing
+        if description != agent.description:
+            registry.update_agent(agent.id, _fields(description=description))
     else:
         agent = existing
         # An update carries only what changed: passing a None description here
