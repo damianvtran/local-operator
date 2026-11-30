@@ -40,6 +40,7 @@ import { SubagentsPanel } from "../components/subagents-panel";
 import { TodosPanel } from "../components/todos-panel";
 import { Transcript, TranscriptSkeleton } from "../components/transcript";
 import { WorkingLine } from "../components/working-line";
+import { hasActiveToolGroup } from "../lib/condense-view";
 import { SessionHealthControl, useResume } from "../components/session-health";
 import { sessionHealth } from "../lib/session-health";
 import { AboveComposerStack } from "../components/above-composer";
@@ -992,6 +993,13 @@ export function SessionScreen({
 	) : null;
 	const showEmptyState =
 		projection.transcript.length === 0 && !projection.streaming && pendingEchoes.length === 0;
+	const activeTurn = projection.streaming && connected;
+	const activeBlocked = !connected || Boolean(blocking);
+	const activeToolGroup = hasActiveToolGroup(projection.transcript, {
+		live: projection.streaming || pendingEchoes.length > 0,
+		activeTurn,
+		activeBlocked,
+	});
 
 	return (
 		<div
@@ -1033,6 +1041,9 @@ export function SessionScreen({
 						hasOlder={projection.transcript_has_older}
 						pending={pendingEchoes}
 						streaming={projection.streaming}
+						activeTurn={activeTurn}
+						activeBlocked={activeBlocked}
+						activeFallbackElapsedS={projection.activity_started_s}
 						revealEpoch={projectionRevealEpoch(projection, connected)}
 						topInset={0}
 						supplements={projection.supplements}
@@ -1060,7 +1071,12 @@ export function SessionScreen({
 			    height is left. */}
 			{projection.streaming ? (
 				<div className="shrink-0">
-					<WorkingLine activity={projection.activity} startedS={projection.activity_started_s} stopPid={sessionId} />
+					<WorkingLine
+						activity={projection.activity}
+						startedS={projection.activity_started_s}
+						stopPid={sessionId}
+						yieldActivity={activeToolGroup}
+					/>
 				</div>
 			) : null}
 

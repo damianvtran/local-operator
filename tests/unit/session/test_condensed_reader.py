@@ -1843,7 +1843,8 @@ def test_wire_collapsed_segments_emit_internal_origin_and_receipt_context_flags(
     for res in (stream_res, indexed_res):
         entry_ids = {e["id"] for e in res.entries}
         assert "t-gen-img" in entry_ids
-        assert "t-fail-chain" in entry_ids
+        # Failed tool calls roll up cleanly inside their tool group instead of splitting it.
+        assert "t-fail-chain" not in entry_ids
         assert len(res.collapsed_segments) == 3
 
         models = [CollapsedSegment.model_validate(s) for s in res.collapsed_segments]
@@ -1857,6 +1858,8 @@ def test_wire_collapsed_segments_emit_internal_origin_and_receipt_context_flags(
         assert seg_peer_tail.exits_receipt_context is False
 
         assert seg_chained.internal is None
+        assert seg_chained.action_count == 2
+        assert seg_chained.failed_count == 1
         assert seg_chained.has_internal_origin is True
         assert seg_chained.exits_receipt_context is True
 

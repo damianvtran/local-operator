@@ -100,8 +100,9 @@ describe("the transcript branch", () => {
 			/>,
 		);
 		expect(plain.querySelector('[data-testid="image-gen-card"]')).toBeNull();
-		/* The row itself still renders — this branch removes nothing from
-		   non-image tools. */
+		/* Non-image tools condense immediately into a tool-group bar and render
+		   as plain ToolRows when expanded — this branch removes nothing from them. */
+		fireEvent.click(plain.querySelector("[data-condense-header]")!);
 		expect(screen.getByText("read")).toBeTruthy();
 	});
 });

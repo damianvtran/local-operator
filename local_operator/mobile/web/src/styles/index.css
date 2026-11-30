@@ -803,3 +803,122 @@ html :focus-visible {
 @media (prefers-reduced-motion: reduce) {
 	.lo-chart-in { animation: none; }
 }
+
+/*
+ * High-contrast sweeping text shimmer for the active unified tool-group bar.
+ *
+ * WHY TWO-TONE `light-dark()` + `color-mix(in oklab, ...)`: `ink-muted` vs
+ * `ink` carries only ~1.07x-1.09x luminance contrast on dark themes like
+ * Tokyo Night, One Dark, and Catppuccin, making a subtle sweep invisible.
+ * Pulling the trough to 48% (dark) / 50% (light) of `ink-dim` and boosting the
+ * peak toward white (dark) / black (light) produces crisp, unmistakably
+ * visible motion across all 31 dark and light themes (`themes.generated.css`
+ * sets `color-scheme: light | dark` on every theme).
+ *
+ * Sweep math (250% highlight layer with a tight +/-5.5ch peak at 50%):
+ *   P = 105% -> enters left edge with zero off-screen dead gap
+ *   P =  50% -> dead center
+ *   P =  -5% -> exits cleanly past right edge
+ * Pseudo-element text (`attr(data-shimmer-text)`) avoids duplicating DOM text
+ * nodes for selection, find-in-page, and assistive tech.
+ */
+@keyframes lo-intent-shimmer-sweep {
+	from {
+		background-position: 105% 0, 0 0;
+	}
+	to {
+		background-position: -5% 0, 0 0;
+	}
+}
+.lo-intent-shimmer {
+	display: inline-grid;
+	min-width: 0;
+	max-width: 100%;
+}
+.lo-intent-shimmer-base,
+.lo-intent-shimmer-wave {
+	grid-area: 1 / 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	transition: opacity 200ms var(--ease-out-quart), color 200ms var(--ease-out-quart);
+}
+.lo-intent-shimmer-base {
+	opacity: 1;
+}
+.lo-intent-shimmer[data-active="true"] .lo-intent-shimmer-base {
+	opacity: 0;
+}
+.lo-intent-shimmer-wave {
+	--lo-shimmer-base: light-dark(
+		color-mix(in oklab, var(--color-ink-dim) 50%, transparent),
+		color-mix(in oklab, var(--color-ink-dim) 48%, transparent)
+	);
+	--lo-shimmer-peak: light-dark(
+		color-mix(in oklab, var(--color-ink) 55%, black),
+		color-mix(in oklab, var(--color-ink) 50%, white)
+	);
+	opacity: 0;
+	pointer-events: none;
+	-webkit-background-clip: text;
+	background-clip: text;
+	color: transparent;
+	-webkit-text-fill-color: transparent;
+	background-image: linear-gradient(
+			90deg,
+			transparent calc(50% - 5.5ch),
+			var(--lo-shimmer-peak) 50%,
+			transparent calc(50% + 5.5ch)
+		),
+		linear-gradient(var(--lo-shimmer-base), var(--lo-shimmer-base));
+	background-size: 250% 100%, 100% 100%;
+	background-repeat: no-repeat;
+	background-position: 105% 0, 0 0;
+}
+.lo-intent-shimmer-wave::before {
+	content: attr(data-shimmer-text);
+}
+.lo-intent-shimmer-wave:not([data-run="true"]) {
+	display: none;
+}
+.lo-intent-shimmer[data-active="true"] .lo-intent-shimmer-wave {
+	opacity: 1;
+}
+.lo-intent-shimmer-wave[data-run="true"] {
+	animation: lo-intent-shimmer-sweep 1.5s linear infinite;
+	animation-delay: var(--lo-shimmer-phase, 0ms);
+}
+:dir(rtl) .lo-intent-shimmer-wave[data-run="true"] {
+	animation-direction: reverse;
+}
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+	.lo-intent-shimmer[data-active="true"] .lo-intent-shimmer-base {
+		opacity: 1;
+		color: var(--color-ink-muted);
+	}
+	.lo-intent-shimmer-wave,
+	.lo-intent-shimmer-wave[data-run="true"] {
+		display: none;
+		animation: none;
+	}
+}
+
+.lo-tool-group-trigger {
+	cursor: pointer;
+}
+.lo-tool-group-trigger:hover .lo-intent-shimmer:not([data-active="true"]) .lo-intent-shimmer-base,
+.lo-tool-group-trigger:focus-visible .lo-intent-shimmer:not([data-active="true"]) .lo-intent-shimmer-base {
+	color: var(--color-ink);
+}
+
+@keyframes lo-tool-group-elapsed-in {
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+.lo-tool-group-elapsed {
+	animation: lo-tool-group-elapsed-in 180ms var(--ease-out-quart, ease-out) both;
+}
+@media (prefers-reduced-motion: reduce) {
+	.lo-tool-group-elapsed { animation: none; }
+}

@@ -36,6 +36,7 @@ from local_operator.session.condensed_projection import (
     fold_runs,
     latch_folded_runs,
     normalize_intent,
+    owns_material_artifact,
     project_run,
     quiet_group_clause_facts,
     quiet_group_of_segment,
@@ -598,21 +599,18 @@ def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
     ]
     summary = project_run(raw_rows, settled=True)
     assert summary is not None
-    assert summary.has_narration_rows is True
-    assert summary.narration_seqs == (1,)
-    # In by-turn: a_narr + t_send collapse into 1 segment
+    # Paintable between-call assistant narration stays visible in both by-turn
+    # and by-response modes, splitting tool groups around it rather than being
+    # swallowed, so only `t_send` collapses and IS all_cross_session in both.
+    assert summary.has_narration_rows is False
+    assert summary.narration_seqs == ()
     assert len(summary.segments_by_turn) == 1
     seg_turn = summary.segments_by_turn[0]
-    assert seg_turn.has_narration_rows is True
-    assert seg_turn.all_cross_session is False  # contains a_narr too
+    assert seg_turn.has_narration_rows is False
+    assert seg_turn.all_cross_session is True
     assert seg_turn.cross_session_action_count == 1
     assert seg_turn.cross_session_worked_seconds == 1.25
-    # In by-response: a_narr is visible, so only t_send collapses and IS all_cross_session!
-    assert summary.segments_by_response is not None
-    assert len(summary.segments_by_response) == 1
-    seg_resp = summary.segments_by_response[0]
-    assert seg_resp.all_cross_session is True
-    assert seg_resp.cross_session_action_count == 1
+    assert summary.segments_by_response is None
 
     # Cross-session filter helper drops peer + send
     recs = [r.record for r in raw_rows if r.record is not None]
@@ -772,9 +770,11 @@ def test_project_run_preserves_unclamped_sub_second_worked_seconds() -> None:
     ]
     summary = project_run(raw_rows, settled=True)
     assert summary is not None
-    assert summary.segments_by_response is not None
-    assert len(summary.segments_by_response) == 2
-    s0, s1 = summary.segments_by_response
+    # `a_mid` stays visible in both modes, splitting `t_fast` and `t_slow` into
+    # two segments in `segments_by_turn` (making `segments_by_response` identical).
+    assert summary.segments_by_response is None
+    assert len(summary.segments_by_turn) == 2
+    s0, s1 = summary.segments_by_turn
     assert s0.worked_seconds == pytest.approx(0.4)
     assert s1.worked_seconds == pytest.approx(2.7)
     assert (s0.worked_seconds or 0.0) + (s1.worked_seconds or 0.0) == pytest.approx(3.1)
@@ -1012,11 +1012,14 @@ def test_segment_internal_origin_and_receipt_context_flags_when_internal_is_none
     ]
     summary2 = project_run(raw_chained, settled=True)
     assert summary2 is not None
-    # Failed bash (seq 3) and answer (seq 4) stay pinned visible
-    assert 3 in summary2.visible_seqs_by_turn
+    # Failed bash (seq 3) rolls up cleanly inside the tool group instead of splitting it;
+    # only the settled answer (seq 4) stays pinned visible.
+    assert 3 not in summary2.visible_seqs_by_turn
     assert 4 in summary2.visible_seqs_by_turn
     assert len(summary2.segments_by_turn) == 1
     seg_chain = summary2.segments_by_turn[0]
+    assert seg_chain.action_count == 2
+    assert seg_chain.failed_count == 1
     assert seg_chain.internal is None
     assert seg_chain.has_internal_origin is True
     assert seg_chain.exits_receipt_context is True
@@ -1243,3 +1246,357 @@ def test_normalize_intent_and_segment_intent_extraction_bounds_and_compat() -> N
     assert leg_seg.intents == ()
     assert leg_seg.non_cross_session_intents is None
     assert "non_cross_session_intents" not in leg_seg.to_dict()
+
+
+def test_failed_and_stopped_tools_roll_up_without_splitting_tool_groups() -> None:
+    """Failed, stopped, and never-sent tools must roll up inside their tool group
+    without popping out and splitting the group, in both ordinary turns and
+    receipt-origin internal episodes — while interactive `ask` tools and material
+    artifacts still stay pinned.
+    """
+    # 1. Ordinary turn: [user, read(ok), bash(failed), bash(aborted), read(ok), answer]
+    ordinary_entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "run checks"}]},
+        },
+        {
+            "id": "t1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "t2",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "exit 1"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        },
+        {
+            "id": "t3",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "aborted"}],
+                "provider_payload": {
+                    "details": {"__fault": "aborted"},
+                    "duration_s": 1.0,
+                },
+            },
+        },
+        {
+            "id": "t4",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c4",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a1",
+            "ts": 105.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        },
+    ]
+    ordinary_summary = project_run(
+        [
+            RawRunRow(
+                seq=i,
+                entry_id=e["id"],
+                ts_s=e["ts"],
+                record=durable_record_from_entry(e, seq=i),
+            )
+            for i, e in enumerate(ordinary_entries)
+        ],
+        settled=True,
+    )
+    assert ordinary_summary is not None
+    assert len(ordinary_summary.segments_by_turn) == 1
+    seg = ordinary_summary.segments_by_turn[0]
+    assert seg.action_count == 4
+    assert seg.failed_count == 1
+    assert seg.span_start_id == "t1"
+    assert seg.span_end_id == "t4"
+
+    # 2. Internal peer-receipt episode: [user, answer, peer, read(ok), bash(failed), read(ok)]
+    # Failed bash rolls up cleanly into the single post-answer receipt segment;
+    # an `ask` tool still splits as an interactive boundary.
+    internal_entries = [
+        {
+            "id": "u2",
+            "ts": 200.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "watch"}]},
+        },
+        {
+            "id": "a2",
+            "ts": 201.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "watching"}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "id": "p2",
+            "ts": 202.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "body": "ping",
+                    "sender": {"conversation_name": "Scout"},
+                },
+            },
+        },
+        {
+            "id": "t5",
+            "ts": 203.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c5",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+        {
+            "id": "t6",
+            "ts": 204.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c6",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "failed"}],
+            },
+        },
+        {
+            "id": "t7",
+            "ts": 205.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c7",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        },
+    ]
+    internal_summary = project_run(
+        [
+            RawRunRow(
+                seq=i,
+                entry_id=e["id"],
+                ts_s=e["ts"],
+                record=durable_record_from_entry(e, seq=i),
+            )
+            for i, e in enumerate(internal_entries)
+        ],
+        settled=True,
+    )
+    assert internal_summary is not None
+    assert len(internal_summary.segments_by_turn) == 1
+    iseg = internal_summary.segments_by_turn[0]
+    assert iseg.has_internal_origin is True
+    assert iseg.action_count == 3
+    assert iseg.failed_count == 1
+    assert iseg.span_start_id == "p2"
+    assert iseg.span_end_id == "t7"
+
+
+def test_between_call_prose_splits_groups_while_empty_assistant_and_image_read_roll_up() -> None:
+    """Verify:
+    1. Helpful between-call assistant text stays visible and splits tool groups,
+       while empty tool-call-only assistant rows coalesce consecutive tools into
+       ONE unified tool group.
+    2. Picture-only `read` tool calls roll cleanly into their tool group (with
+       `media_count` tracked for collapsed thumbnail previews) rather than
+       splitting the group, while `generate_image` and video tools stay pinned.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "check screenshot"}]},
+        },
+        # Empty tool-call-only assistant + read(image) + bash -> ONE single group!
+        {
+            "id": "a_empty_1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c1", "name": "read", "arguments": {"path": "shot.png"}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_img_read",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [
+                    {"type": "image", "attachment": "att-shot-1", "mime_type": "image/png"}
+                ],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a_empty_2",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c2", "name": "bash", "arguments": {"command": "ls"}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_bash",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.5},
+            },
+        },
+        # Paintable between-call assistant text -> stays visible and splits!
+        {
+            "id": "a_mid_prose",
+            "ts": 105.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "I see the layout issue; running the fix now."}],
+                "tool_calls": [{"id": "c3", "name": "edit", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_edit",
+            "ts": 106.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "tool_name": "edit",
+                "content": [{"text": "edited"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a_final",
+            "ts": 107.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "All fixed."}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+            declared_call_ids=(
+                tuple(tc["id"] for tc in e["payload"].get("tool_calls", []))
+                if e["payload"].get("role") == "assistant"
+                else ()
+            ),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # Two segments split around visible `a_mid_prose` (seq 5), NOT split by `t_img_read`!
+    assert len(summary.segments_by_turn) == 2
+    assert 5 in summary.visible_seqs_by_turn
+    first_seg, second_seg = summary.segments_by_turn
+    assert first_seg.action_count == 2
+    assert first_seg.media_count == 1
+    assert first_seg.media_seqs == (2,)
+    assert second_seg.action_count == 1
+
+    # Verify `owns_material_artifact`: picture-only `read` is False, while
+    # `generate_image` and video-bearing tool calls remain True.
+    read_pic = durable_record_from_entry(entries[2], seq=2)
+    assert read_pic is not None and owns_material_artifact(read_pic) is False
+
+    gen_img = durable_record_from_entry(
+        {
+            "id": "t_gen",
+            "ts": 108.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_gen",
+                "tool_name": "generate_image",
+                "content": [{"type": "image", "attachment": "att-gen-1", "mime_type": "image/png"}],
+            },
+        },
+        seq=8,
+    )
+    assert gen_img is not None and owns_material_artifact(gen_img) is True
+
+    vid_tool = durable_record_from_entry(
+        {
+            "id": "t_vid",
+            "ts": 109.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_vid",
+                "tool_name": "read",
+                "content": [
+                    {
+                        "type": "artifact",
+                        "kind": "video",
+                        "attachment": "att-vid-1",
+                        "content_type": "video/mp4",
+                    }
+                ],
+            },
+        },
+        seq=9,
+    )
+    assert vid_tool is not None and owns_material_artifact(vid_tool) is True

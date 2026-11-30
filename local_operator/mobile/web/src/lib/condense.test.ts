@@ -712,9 +712,56 @@ describe("incoming Bridge receipt wire mapping", () => {
 	});
 });
 
-it("keeps admitted history media as a visible source row while incoming Bridge work folds", () => {
+it("rolls picture-only non-generator tool calls into the tool group while keeping videos and image-gen cards pinned", () => {
 	const incoming = (id: string) => wireEntry({ id, kind: "notice", custom_type: "team_bridge_message", text: "Metadata only" });
-	const history = wireTool("bridge", { id: "history-image", images: [{ index: 0, mime_type: "image/png" }], details: { args: { op: "channel_history" } } });
-	const view = composeCondensedEntries([incoming("receipt-1"), history, incoming("receipt-2"), wireTool("bridge", { id: "post", details: { args: { op: "channel_post" } } }), wireTool("send", { id: "send" })], { live: true });
-	expect(view.entries.some(item => item.kind === "row" && item.entry.id === "history-image")).toBe(true);
+	const historyPic = wireTool("bridge", { id: "history-image", images: [{ index: 0, mime_type: "image/png" }], details: { args: { op: "channel_history" } } });
+	const view = composeCondensedEntries([incoming("receipt-1"), historyPic, incoming("receipt-2"), wireTool("bridge", { id: "post", details: { args: { op: "channel_post" } } }), wireTool("send", { id: "send" })], { live: true });
+	// Picture-only non-generator tool rolls cleanly into the single tool group (previewed via thumbnail strip).
+	expect(view.entries.some(item => item.kind === "row" && item.entry.id === "history-image")).toBe(false);
+	expect(view.entries.some(item => item.kind === "turn" && item.children.some(c => c.kind === "row" && c.entry.id === "history-image"))).toBe(true);
+
+	// Non-picture media (video) and image-gen tools stay pinned inline.
+	const historyVideo = wireTool("bridge", { id: "history-video", videos: [{ index: 0, mime_type: "video/mp4" }], details: { args: { op: "channel_history" } } });
+	const videoView = composeCondensedEntries([incoming("receipt-1"), historyVideo, incoming("receipt-2")], { live: true });
+	expect(videoView.entries.some(item => item.kind === "row" && item.entry.id === "history-video")).toBe(true);
+});
+
+describe("single-tier tool-group rollup and intent preservation", () => {
+	it("preserves tool intent in toCondenseRecords for active/settled header synthesis", () => {
+		const records = toCondenseRecords([
+			wireTool("bash", { id: "t1", intent: "Running unit tests", elapsed_s: 3 }),
+		]);
+		expect(records[0]?.kind).toBe("tool");
+		if (records[0]?.kind === "tool") {
+			expect(records[0].intent).toBe("Running unit tests");
+		}
+	});
+
+	it("rolls failed, stopped, and never-sent tools inside an internal episode into one single group without splitting", () => {
+		const records = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({ id: "p1", kind: "peer_message", text: "ping", details: { sender: { conversation_name: "Scout" } } }),
+			wireTool("read", { id: "t1" }),
+			wireTool("bash", { id: "t2", tool_state: "failed", error: "boom" }),
+			wireTool("bash", { id: "t3", tool_state: "interrupted" }),
+			wireTool("read", { id: "t4" }),
+		]);
+		const plan = collapsePlan(buildRows(records, []), {
+			live: false,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(1);
+		expect(plan.runs[0].segments[0].rows.map((r) => r.record.id)).toEqual([
+			"p1",
+			"call:t1",
+			"call:t2",
+			"call:t3",
+			"call:t4",
+		]);
+		expect(plan.runs[0].segments[0].facts.actions).toBe(4);
+		expect(plan.runs[0].segments[0].facts.failed).toBe(1);
+	});
 });

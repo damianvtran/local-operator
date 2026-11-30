@@ -1,0 +1,640 @@
+// @vitest-environment happy-dom
+/**
+ * Comprehensive regression suite for the unified single-tier condensed
+ * tool-group bar, 3-state tense semantics, high-contrast shimmer timing/phase
+ * stability, live elapsed timer (>= 10s), failed-tool rollup, and bottom
+ * WorkingLine yielding.
+ */
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	EXIT_FADE_MS,
+	IntentShimmer,
+	PROCESS_TITLE_MINIMUM_MS,
+	THINKING_GAP_GRACE_MS,
+} from "./components/intent-shimmer";
+import { LIVE_ELAPSED_THRESHOLD_S } from "./components/condense-rows";
+import { Transcript } from "./components/transcript";
+import { WorkingLine } from "./components/working-line";
+import { hasActiveToolGroup } from "./lib/condense-view";
+import { buildToolGroupHeader, formatCompactDuration } from "./lib/tool-group-header";
+import type { TranscriptEntry } from "./types";
+
+vi.mock("./api", () => ({
+	getHistory: vi.fn(async () => ({ entries: [], has_more: false })),
+	getSubagentHistory: vi.fn(async () => ({ entries: [], has_more: false })),
+	imageUrl: vi.fn(() => ""),
+	sendCommand: vi.fn(async () => ({ ok: true })),
+}));
+
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+});
+
+function row(partial: Partial<TranscriptEntry> & { id: string; kind: TranscriptEntry["kind"] }): TranscriptEntry {
+	return {
+		text: "",
+		tool_call_id: "",
+		tool_name: "",
+		tool_state: "done",
+		summary: "",
+		intent: "",
+		diff_added: 0,
+		diff_removed: 0,
+		elapsed_s: 0,
+		error: "",
+		details: {},
+		final: true,
+		...partial,
+	};
+}
+
+const user = (id: string, text = "Ship the fix") => row({ id, kind: "user", text });
+const answer = (id: string, text = "All set.", extra: Partial<TranscriptEntry> = {}) =>
+	row({ id, kind: "assistant", text, ...extra });
+const tool = (
+	id: string,
+	name: string,
+	extra: Partial<TranscriptEntry> = {},
+) =>
+	row({
+		id,
+		kind: "tool",
+		tool_call_id: id,
+		tool_name: name,
+		tool_state: "done",
+		summary: extra.summary ?? name,
+		...extra,
+	});
+const peer = (id: string, text: string, senderName: string) =>
+	row({
+		id,
+		kind: "peer_message",
+		text,
+		details: { sender: { conversation_name: senderName, session_id: "sess-1" } },
+	});
+
+describe("tool-group header model: 3-state tense & past-tense hierarchy", () => {
+	it("distinguishes all three tense states cleanly", () => {
+		// State 1: segmentActive === true -> live present-tense intent
+		const liveActive = buildToolGroupHeader({
+			active: true,
+			turnActive: true,
+			intents: ["Reading project files", "Running unit tests"],
+			activeTool: {
+				toolName: "bash",
+				intent: "Running unit tests...",
+				phase: "running",
+				summary: "pytest",
+				op: "",
+			},
+			actionCount: 2,
+			durationS: 12,
+		});
+		expect(liveActive.text).toBe("Running unit tests");
+		expect(liveActive.kind).toBe("intent");
+
+		// State 2: segmentActive === false && turnActive === true -> dimmed earlier
+		// settled bar in a STILL-RUNNING turn keeps present-tense latestIntent.
+		const earlierInRunningTurn = buildToolGroupHeader({
+			active: false,
+			turnActive: true,
+			intents: ["Reading project files", "Inspecting config"],
+			activeTool: null,
+			actionCount: 2,
+			durationS: 8,
+		});
+		expect(earlierInRunningTurn.text).toBe("Inspecting config");
+		expect(earlierInRunningTurn.kind).toBe("intent");
+
+		// State 2 exception: single peer receipt keeps `Message from <name>` even while turn is active.
+		const peerInRunningTurn = buildToolGroupHeader({
+			active: false,
+			turnActive: true,
+			intents: [],
+			activeTool: null,
+			actionCount: 0,
+			receiptSender: "Reviewer",
+		});
+		expect(peerInRunningTurn.text).toBe("Message from Reviewer");
+		expect(peerInRunningTurn.kind).toBe("receipt");
+
+		// State 3: turnActive === false -> finished turn uses strictly past tense,
+		// NEVER lingering present-participle `-ing` intent.
+		const finishedWithDuration = buildToolGroupHeader({
+			active: false,
+			turnActive: false,
+			intents: ["Reading project files", "Running unit tests"],
+			activeTool: null,
+			actionCount: 2,
+			durationS: 14,
+		});
+		expect(finishedWithDuration.text).toBe("Worked for 14s");
+		expect(finishedWithDuration.kind).toBe("summary");
+		expect(finishedWithDuration.text).not.toMatch(/ing\b/i);
+		// Full chronological intents stay accessible via tooltip.
+		expect(finishedWithDuration.tooltip).toContain("Reading project files");
+		expect(finishedWithDuration.tooltip).toContain("Running unit tests");
+	});
+
+	it("follows the exact past-tense fallback hierarchy when turnActive is false", () => {
+		// 1. Single peer receipt
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: [],
+				actionCount: 0,
+				receiptSender: "Coordinator",
+			}).text,
+		).toBe("Message from Coordinator");
+
+		// 2. Duration known (`Worked for <compact duration>`)
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Checking logs"],
+				actionCount: 3,
+				durationS: 120,
+			}).text,
+		).toBe("Worked for 2m");
+
+		// 3. Duration unknown + single family past-tense prose
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Exploring source files"],
+				actionCount: 4,
+				durationS: null,
+				singleFamily: { family: "files", count: 4 },
+			}).text,
+		).toBe("Explored 4 files");
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Running test suite"],
+				actionCount: 3,
+				durationS: null,
+				singleFamily: { family: "commands", count: 3 },
+			}).text,
+		).toBe("Ran 3 commands");
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Editing handlers"],
+				actionCount: 2,
+				durationS: null,
+				singleFamily: { family: "edits", count: 2 },
+			}).text,
+		).toBe("Edited 2 files");
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Browsing docs"],
+				actionCount: 1,
+				durationS: null,
+				singleFamily: { family: "web", count: 1 },
+			}).text,
+		).toBe("Searched the web");
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Grepping repo"],
+				actionCount: 2,
+				durationS: null,
+				singleFamily: { family: "searches", count: 2 },
+			}).text,
+		).toBe("Ran 2 searches");
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Delegating"],
+				actionCount: 2,
+				durationS: null,
+				singleFamily: { family: "delegated", count: 2 },
+			}).text,
+		).toBe("Ran 2 tasks");
+
+		// 4. Mixed family / unknown duration fallback
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Checking everything"],
+				actionCount: 3,
+				durationS: null,
+				singleFamily: null,
+			}).text,
+		).toBe("Worked · 3 steps");
+
+		// 5. Partial head-cut fallback
+		expect(
+			buildToolGroupHeader({
+				active: false,
+				turnActive: false,
+				intents: ["Still working"],
+				actionCount: 3,
+				partial: true,
+				durationS: 40,
+			}).text,
+		).toBe("Worked · 3+ steps");
+	});
+
+	it("formats compact durations cleanly", () => {
+		expect(formatCompactDuration(10)).toBe("10s");
+		expect(formatCompactDuration(69)).toBe("1m 9s");
+		expect(formatCompactDuration(120)).toBe("2m");
+		expect(formatCompactDuration(3900)).toBe("1h 5m");
+	});
+});
+
+describe("Transcript integration: 3-state tense transitions, failed-tool rollup, and visual contract", () => {
+	it("renders State 1 (shimmer), State 2 (dimmed present-tense), and State 3 (past-tense) end-to-end", () => {
+		const entries: TranscriptEntry[] = [
+			// Historical earlier finished turn -> State 3 (past tense)
+			user("u0", "First task"),
+			tool("t0", "read", { intent: "Reading old file", elapsed_s: 5 }),
+			answer("a0", "First answer."),
+			// Current still-running turn with mid-turn commentary splitting two tool groups:
+			//   - earlier settled group (t1) -> State 2 (dimmed, keeps present-tense intent)
+			//   - active tail group (t2)     -> State 1 (active shimmer, present-tense intent)
+			user("u1", "Second task"),
+			tool("t1", "read", { intent: "Inspecting auth middleware", elapsed_s: 4 }),
+			answer("a1", "Found the middleware; running checks next."),
+			tool("t2", "bash", { tool_state: "running", intent: "Running integration tests" }),
+		];
+
+		const { container, rerender } = render(
+			<Transcript pid="s1" entries={entries} streaming activeTurn />,
+		);
+		const bars = [...container.querySelectorAll<HTMLElement>("[data-condensed-turn]")];
+		expect(bars).toHaveLength(3);
+
+		// Historical bar (State 3): past tense, not active
+		expect(bars[0].getAttribute("data-tool-group-active")).toBeNull();
+		expect(bars[0].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Worked for 5s");
+
+		// Earlier settled bar inside running turn (State 2): dimmed, NO shimmer, keeps present-tense intent
+		expect(bars[1].getAttribute("data-tool-group-active")).toBeNull();
+		expect(bars[1].querySelector("[data-active='true']")).toBeNull();
+		expect(bars[1].querySelector("[data-tool-group-elapsed]")).toBeNull();
+		expect(bars[1].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Inspecting auth middleware");
+
+		// Live tail bar (State 1): active shimmer + live present-tense intent
+		expect(bars[2].getAttribute("data-tool-group-active")).toBe("true");
+		expect(bars[2].querySelector("[data-active='true']")).not.toBeNull();
+		expect(bars[2].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Running integration tests");
+
+		// Once the turn finishes, BOTH bars in the second turn transition strictly to past tense!
+		const finishedEntries: TranscriptEntry[] = [
+			entries[0],
+			entries[1],
+			entries[2],
+			entries[3],
+			entries[4],
+			entries[5],
+			tool("t2", "bash", { tool_state: "done", intent: "Running integration tests", elapsed_s: 9 }),
+			answer("a2", "Everything passes."),
+		];
+		rerender(<Transcript pid="s1" entries={finishedEntries} streaming={false} activeTurn={false} />);
+		const settledBars = [...container.querySelectorAll<HTMLElement>("[data-condensed-turn]")];
+		expect(settledBars).toHaveLength(3);
+		for (const bar of settledBars) {
+			expect(bar.getAttribute("data-tool-group-active")).toBeNull();
+			expect(bar.querySelector("[data-active='true']")).toBeNull();
+		}
+		expect(settledBars[1].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Worked for 4s");
+		expect(settledBars[2].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Worked for 9s");
+	});
+
+	it("rolls failed and interrupted tool calls into ONE single tool group without splitting or collapsed failure badges", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Run diagnostics"),
+			tool("t1", "read", { intent: "Reading config", summary: "config.toml" }),
+			tool("t2", "bash", {
+				tool_state: "failed",
+				intent: "Checking build",
+				summary: "pytest",
+				error: "exit status 1",
+			}),
+			tool("t3", "bash", {
+				tool_state: "interrupted",
+				intent: "Retrying build",
+				summary: "pytest -k fast",
+			}),
+			tool("t4", "read", { intent: "Reading fallback", summary: "README.md" }),
+			answer("a1", "Done with diagnostics."),
+		];
+
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		// All 4 tools (including failed + interrupted) rolled up into ONE single bar!
+		const bars = container.querySelectorAll("[data-condensed-turn]");
+		expect(bars).toHaveLength(1);
+		// Operator ruling: zero failure count badge and zero status glyphs on collapsed header.
+		expect(container.querySelector("[data-failed-count]")).toBeNull();
+		const header = container.querySelector<HTMLButtonElement>("[data-condense-header]")!;
+		expect(header.textContent).not.toMatch(/[✓✗⟳]/);
+		expect(header.className).toContain("w-full");
+		expect(header.className).toContain("min-h-11");
+		expect(header.className).toContain("hover:bg-surface");
+		expect(header.className).toContain("active:bg-surface");
+
+		// Inline trailing chevron is present and not yet rotated.
+		const chevronSvg = header.querySelector("[data-tool-group-chevron] svg")!;
+		expect(chevronSvg.getAttribute("class")).not.toContain("rotate-90");
+
+		// Expanding renders flat rows directly inside the quiet inline-start rail with ZERO nested FoldBars.
+		fireEvent.click(header);
+		expect(chevronSvg.getAttribute("class")).toContain("rotate-90");
+		const rail = container.querySelector("[data-tool-group-rail]")!;
+		expect(rail.className).toContain("border-s");
+		expect(rail.className).toContain("border-hairline");
+		expect(rail.className).toContain("ps-3");
+		expect(container.querySelector("[data-condense-fold]")).toBeNull();
+
+		// The failed tool row is clearly visible in red inside the expanded list!
+		expect(screen.getByText("pytest")).toBeTruthy();
+		expect(screen.getByText("✗")).toBeTruthy();
+		expect(screen.getByText("–")).toBeTruthy();
+		expect(screen.getByText("README.md")).toBeTruthy();
+	});
+
+	it("rolls failed tools inside a peer-receipt internal episode into ONE single group without splitting", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Start"),
+			answer("a1", "Standing by."),
+			peer("p1", "Check staging", "Coordinator"),
+			tool("t1", "read", { summary: "deploy.yaml", intent: "Checking deploy" }),
+			tool("t2", "bash", { tool_state: "failed", summary: "kubectl get pods", error: "timeout", intent: "Querying pods" }),
+		];
+
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		const bars = container.querySelectorAll("[data-condensed-turn]");
+		expect(bars).toHaveLength(1);
+		// Failed tool did NOT pop out of the collapsed peer episode.
+		expect(screen.queryByText("kubectl get pods")).toBeNull();
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
+		expect(screen.getByText("kubectl get pods")).toBeTruthy();
+		expect(screen.getByText("✗")).toBeTruthy();
+	});
+
+	it("shows synthesized wait intent or 'Waiting for jobs' fallback while wait is running, never 'Thinking'", () => {
+		// With synthesized intent from core
+		const withIntent = buildToolGroupHeader({
+			active: true,
+			turnActive: true,
+			intents: ["Waiting for build-worker"],
+			activeTool: {
+				toolName: "wait",
+				intent: "Waiting for build-worker",
+				phase: "running",
+				summary: "job_123",
+				op: "",
+			},
+			actionCount: 1,
+		});
+		expect(withIntent.text).toBe("Waiting for build-worker");
+		expect(withIntent.kind).toBe("intent");
+
+		// Older core omitting intent on running/composing `wait` -> "Waiting for jobs", never "Thinking"
+		const withoutIntent = buildToolGroupHeader({
+			active: true,
+			turnActive: true,
+			intents: [],
+			activeTool: {
+				toolName: "wait",
+				intent: null,
+				phase: "running",
+				summary: "job_123",
+				op: "",
+			},
+			actionCount: 1,
+		});
+		expect(withoutIntent.text).toBe("Waiting for jobs");
+		expect(withoutIntent.kind).toBe("active-tool");
+		expect(withoutIntent.text).not.toBe("Thinking");
+	});
+
+	it("keeps helpful between-call assistant text visible and splits tool groups around it", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Fix the header"),
+			tool("t1", "read", { summary: "header.tsx", intent: "Reading header" }),
+			answer("a_mid", "Found the issue in header.tsx; applying the edit now."),
+			tool("t2", "edit", { summary: "header.tsx", intent: "Editing header" }),
+			answer("a_final", "Header fixed."),
+		];
+
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		expect(screen.getByText("Found the issue in header.tsx; applying the edit now.")).toBeTruthy();
+		expect(screen.getByText("Header fixed.")).toBeTruthy();
+		expect(container.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
+	});
+
+	it("rolls image read calls into the tool group with a collapsed thumbnail preview strip and inline image on expand", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Inspect the UI screenshot"),
+			tool("t1", "read", { summary: "config.ts", intent: "Reading config" }),
+			tool("t2", "read", {
+				summary: "screenshot.png",
+				intent: "Inspecting screenshot",
+				images: [{ index: 0, mime_type: "image/png" }],
+			}),
+			tool("t3", "bash", { summary: "pnpm test", intent: "Running tests" }),
+			answer("a1", "Screenshot looks good."),
+		];
+
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		// Image `read` did NOT split the tool group: all 3 tools sit in ONE bar!
+		expect(container.querySelectorAll("[data-condensed-turn]")).toHaveLength(1);
+		// Compact horizontal thumbnail preview strip renders beneath the collapsed bar.
+		const strip = container.querySelector("[data-tool-group-thumbs]")!;
+		expect(strip).not.toBeNull();
+		const thumbButton = strip.querySelector<HTMLButtonElement>("button")!;
+		expect(thumbButton).not.toBeNull();
+		expect(thumbButton.className).toContain("h-11");
+		expect(thumbButton.className).toContain("w-11");
+
+		// Tapping the thumbnail expands the tool group, removes the collapsed strip
+		// (zero duplicates), and shows the full AttachmentImage directly under Read!
+		fireEvent.click(thumbButton);
+		expect(container.querySelector("[data-tool-group-thumbs]")).toBeNull();
+		expect(container.querySelector("[data-tool-group-rail]")).not.toBeNull();
+		expect(container.querySelector("[data-tool-images]")).not.toBeNull();
+		expect(screen.getByText("screenshot.png")).toBeTruthy();
+	});
+});
+
+describe("IntentShimmer timing, grace, cross-fade, and phase stability", () => {
+	it("enforces 150ms dwell, 400ms thinking-gap grace, 200ms settle fade on one persistent element, and stable wave phase", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+
+		const { container, rerender } = render(
+			<IntentShimmer text="Reading config" active />,
+		);
+		const root = container.querySelector<HTMLElement>(".lo-intent-shimmer")!;
+		const initialPhase = root.style.getPropertyValue("--lo-shimmer-phase");
+		expect(initialPhase).toMatch(/^-\d+ms$/);
+		expect(root.getAttribute("data-active")).toBe("true");
+		expect(container.querySelector(".lo-intent-shimmer-wave")?.getAttribute("data-run")).toBe("true");
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Reading config");
+
+		// Rapid intent swap within 50ms -> held by 150ms dwell; phase stays invariant!
+		act(() => {
+			vi.advanceTimersByTime(50);
+		});
+		rerender(<IntentShimmer text="Editing handler" active />);
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Reading config");
+		expect(root.style.getPropertyValue("--lo-shimmer-phase")).toBe(initialPhase);
+
+		// Once dwell elapses, new intent commits cleanly on the SAME DOM node.
+		act(() => {
+			vi.advanceTimersByTime(PROCESS_TITLE_MINIMUM_MS);
+		});
+		expect(container.querySelector(".lo-intent-shimmer")).toBe(root);
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Editing handler");
+		expect(root.style.getPropertyValue("--lo-shimmer-phase")).toBe(initialPhase);
+
+		// Thinking-gap grace: holds "Editing handler" for 400ms before falling back to "Thinking".
+		rerender(<IntentShimmer text="Thinking" active thinkingGap />);
+		act(() => {
+			vi.advanceTimersByTime(THINKING_GAP_GRACE_MS - 50);
+		});
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Editing handler");
+		act(() => {
+			vi.advanceTimersByTime(60);
+		});
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Thinking");
+
+		// Active -> settled cross-fade: keeps the EXACT same DOM root, clears data-active
+		// immediately, and retires wave animation after 200ms fade.
+		rerender(<IntentShimmer text="Worked for 12s" active={false} />);
+		expect(container.querySelector(".lo-intent-shimmer")).toBe(root);
+		expect(root.getAttribute("data-active")).toBeNull();
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Worked for 12s");
+		expect(container.querySelector(".lo-intent-shimmer-wave")?.getAttribute("data-run")).toBe("true");
+
+		act(() => {
+			vi.advanceTimersByTime(EXIT_FADE_MS + 10);
+		});
+		expect(container.querySelector(".lo-intent-shimmer")).toBe(root);
+		expect(container.querySelector(".lo-intent-shimmer-wave")?.getAttribute("data-run")).toBeNull();
+	});
+});
+
+describe("live elapsed working time after 10s", () => {
+	it("stays hidden under 10s, appears at 10s, survives tool-to-tool handoff without resetting, and clears on settle", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+
+		const entries1: TranscriptEntry[] = [
+			user("u1", "Deploy"),
+			tool("t1", "read", { tool_state: "running", intent: "Reading manifest" }),
+		];
+		const { container, rerender } = render(
+			<Transcript pid="s1" entries={entries1} streaming activeTurn />,
+		);
+
+		// Hidden at 0s..9s
+		expect(container.querySelector("[data-tool-group-elapsed]")).toBeNull();
+		act(() => {
+			vi.advanceTimersByTime((LIVE_ELAPSED_THRESHOLD_S - 1) * 1000);
+		});
+		expect(container.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+		// Appears at 10s
+		act(() => {
+			vi.advanceTimersByTime(1000);
+		});
+		expect(container.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("10s");
+
+		// Tool #2 starts inside the SAME group -> timer keeps running without resetting!
+		const entries2: TranscriptEntry[] = [
+			user("u1", "Deploy"),
+			tool("t1", "read", { tool_state: "done", intent: "Reading manifest", elapsed_s: 10 }),
+			tool("t2", "bash", { tool_state: "running", intent: "Building image" }),
+		];
+		rerender(<Transcript pid="s1" entries={entries2} streaming activeTurn />);
+		act(() => {
+			vi.advanceTimersByTime(59_000);
+		});
+		expect(container.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("1m 9s");
+
+		// Settles -> live timer clears cleanly.
+		const entries3: TranscriptEntry[] = [
+			user("u1", "Deploy"),
+			tool("t1", "read", { tool_state: "done", intent: "Reading manifest", elapsed_s: 10 }),
+			tool("t2", "bash", { tool_state: "done", intent: "Building image", elapsed_s: 59 }),
+			answer("a1", "Deployed."),
+		];
+		rerender(<Transcript pid="s1" entries={entries3} streaming={false} activeTurn={false} />);
+		expect(container.querySelector("[data-tool-group-elapsed]")).toBeNull();
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Worked for 1m 9s");
+	});
+
+	it("seeds immediately on rejoin when activeFallbackElapsedS is already >= 10s", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Long task"),
+			tool("t1", "bash", { tool_state: "running", intent: "Running suite" }),
+		];
+		const { container } = render(
+			<Transcript pid="s1" entries={entries} streaming activeTurn activeFallbackElapsedS={45} />,
+		);
+		expect(container.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("45s");
+	});
+});
+
+describe("WorkingLine yielding & hasActiveToolGroup", () => {
+	it("detects an active tool group only when a live bar owns the tail", () => {
+		const activeEntries = [
+			user("u1", "Check"),
+			tool("t1", "read", { tool_state: "running", intent: "Reading file" }),
+		];
+		expect(hasActiveToolGroup(activeEntries, { live: true, activeTurn: true })).toBe(true);
+
+		// Before tool #1: no active tool group yet -> WorkingLine keeps ownership.
+		expect(hasActiveToolGroup([user("u1", "Check")], { live: true, activeTurn: true })).toBe(false);
+
+		// Streaming assistant prose after tools -> prose owns the tail, not a tool bar.
+		expect(
+			hasActiveToolGroup(
+				[
+					user("u1", "Check"),
+					tool("t1", "read", { tool_state: "done", intent: "Reading file" }),
+					answer("a1", "Here is what I found...", { final: false }),
+				],
+				{ live: true, activeTurn: true },
+			),
+		).toBe(false);
+	});
+
+	it("yields duplicate activity/spinner/clock while keeping Stop reachable when stopPid is set", () => {
+		const { container } = render(
+			<WorkingLine
+				activity="Running tests"
+				startedS={Math.floor(Date.now() / 1000) - 20}
+				stopPid="s1"
+				yieldActivity
+			/>,
+		);
+		expect(container.querySelector("[data-working-yielded='true']")).not.toBeNull();
+		expect(container.querySelector(".lo-spinner")).toBeNull();
+		expect(screen.queryByText("Running tests")).toBeNull();
+		expect(screen.getByRole("button", { name: "stop the agent" })).toBeTruthy();
+
+		// Without stopPid (subagent view), yielding suppresses the entire bottom bar.
+		cleanup();
+		const { container: sub } = render(
+			<WorkingLine activity="Running tests" startedS={Math.floor(Date.now() / 1000) - 20} yieldActivity />,
+		);
+		expect(sub.innerHTML).toBe("");
+	});
+});

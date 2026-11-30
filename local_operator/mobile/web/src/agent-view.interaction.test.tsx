@@ -187,9 +187,12 @@ describe("AgentConversation", () => {
 			transcript: [...detail.transcript, tool],
 			todos: [{ name: "Remediation", items: [{ text: "Validate targets", status: "pending" as const, reason: "" }] }],
 		};
-		render(
+		const { container } = render(
 			<AgentConversation sessionId="root" jobId="current" projection={projection} connected detail={withDisclosures} />,
 		);
+		const toolGroupBar = container.querySelector<HTMLButtonElement>("[data-condense-header]")!;
+		expect(toolGroupBar.className).toContain("min-h-11");
+		fireEvent.click(toolGroupBar);
 		for (const control of [
 			screen.getByRole("button", { name: /edit agent-view/ }),
 			screen.getByRole("button", { name: /tasks 0\/1/ }),
@@ -432,7 +435,7 @@ describe("AgentConversation", () => {
 			const corrected = assistant("seed", "Corrected saved"); // same-length edit
 			const older = assistant("older", "Older history");
 			const recovered = assistant("recovered", "Recovery baseline");
-			const tool = { ...entry("work", "tool", ""), tool_name: "Read", tool_call_id: "fresh-tool" };
+			const tool = { ...entry("work", "tool", ""), tool_name: "Read", tool_call_id: "fresh-tool", details: { user_run: true } };
 			const page = (entries: TranscriptEntry[]) => ({ entries, has_more: false });
 			getSubagentHistory.mockReset()
 				.mockResolvedValueOnce(page([seed]))

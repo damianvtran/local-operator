@@ -12,6 +12,7 @@ import { TodosPanel } from "../components/todos-panel";
 import { Transcript } from "../components/transcript";
 import { Button } from "../components/ui/button";
 import { WorkingLine } from "../components/working-line";
+import { hasActiveToolGroup } from "../lib/condense-view";
 import { DetailRequestCoordinator } from "../detail-loader";
 import { cn } from "../lib/cn";
 import { formatEffort } from "../lib/format";
@@ -249,10 +250,12 @@ function ConversationTail({
 	detail,
 	sessionId,
 	projection,
+	yieldWorkingLine = false,
 }: {
 	detail: SubagentDetail;
 	sessionId: string;
 	projection: SessionProjection;
+	yieldWorkingLine?: boolean;
 }) {
 	const children = projection.subagents.filter((row) => row.parent_job_id === detail.job_id);
 	return (
@@ -261,6 +264,7 @@ function ConversationTail({
 				<WorkingLine
 					activity={detail.activity || detail.progress || "Waiting for the first response…"}
 					startedS={detail.elapsed_s}
+					yieldActivity={yieldWorkingLine}
 				/>
 			) : (
 				<Outcome detail={detail} />
@@ -876,6 +880,9 @@ export function AgentConversation({
 				jobId={jobId}
 				entries={entries}
 				streaming={detail.status === "running"}
+				activeTurn={detail.status === "running" && connected}
+				activeBlocked={!connected}
+				activeFallbackElapsedS={detail.elapsed_s}
 				revealEpoch={detail.transcript.length > 0 ? revealEpoch : undefined}
 				journalArrivals={arrivals}
 				peerCycles={projection?.peer_cycles === 1}
@@ -885,7 +892,16 @@ export function AgentConversation({
 						   and above the result/activity tail (D1); the launch row stays as
 						   context rather than being suppressed to make room for it. */}
 						{hasRows ? fetchState : null}
-						<ConversationTail detail={detail} sessionId={sessionId} projection={projection} />
+						<ConversationTail
+							detail={detail}
+							sessionId={sessionId}
+							projection={projection}
+							yieldWorkingLine={hasActiveToolGroup(entries, {
+								live: detail.status === "running",
+								activeTurn: detail.status === "running" && connected,
+								activeBlocked: !connected,
+							})}
+						/>
 					</>
 				}
 				emptyContent={hasRows ? null : fetchState}

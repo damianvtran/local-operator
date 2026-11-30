@@ -1137,15 +1137,22 @@ def owns_detached_music_job(record: CondenseRecord) -> bool:
 def owns_material_artifact(record: CondenseRecord) -> bool:
     if record.kind == "supplement":
         return True
-    if record.kind in ("tool", "custom") and (record.has_media or bool(record.media_refs)):
-        return True
-    if record.kind == "custom" and record.has_music_receipt:
-        return True
+    if record.kind == "custom":
+        if record.has_media or bool(record.media_refs) or record.has_music_receipt:
+            return True
+        return False
     if record.kind != "tool":
         return False
     if record.is_image_gen or is_image_gen_tool(record.tool_name):
         return True
-    return owns_detached_music_job(record)
+    if owns_detached_music_job(record):
+        return True
+    # Non-picture media (video, audio) stays pinned inline because collapsed
+    # tool-group thumbnail strips preview pictures only. Picture-only tool calls
+    # (such as `read` inspecting an image) roll cleanly into the tool group.
+    if record.media_refs:
+        return any(not m.is_picture for m in record.media_refs)
+    return False
 
 
 def is_trace_foldable(record: CondenseRecord) -> bool:
@@ -1191,13 +1198,10 @@ def internal_episode_boundary(record: CondenseRecord) -> bool:
     if record.kind in ("notice", "custom"):
         return not is_internal_episode_origin(record)
     if record.kind == "tool":
-        return (
-            record.tool_name == "ask"
-            or is_failed_call(record)
-            or record.stopped
-            or record.never_sent
-            or record.not_run_reason is not None
-        )
+        # Individual failed/stopped/never-sent tool calls roll up inside their
+        # tool group (remaining visible in red when expanded) rather than
+        # popping out and splitting one continuous tool run.
+        return record.tool_name == "ask"
     return stays_visible_while_collapsed(record)
 
 
@@ -1401,39 +1405,20 @@ def partition_run(
         last_cycle = cycles[-1]
         if not is_quiet_turn_close(records[last_cycle.close_index]):
             visible.add(last_cycle.close_index)
-    response_cycle_rows: set[int] = set()
-    for cycle in cycles:
-        if cycle.cls != "response":
-            continue
-        response_cycle_rows.update(range(cycle.start, cycle.close_index + 1))
-    last_c = cycles[-1] if cycles else None
-    if last_c is None:
-        open_tail_from = 0
-    elif last_c.cls == "response":
-        open_tail_from = last_c.close_index + 1
-    else:
-        open_tail_from = len(records)
-    response_cycle_rows.update(range(open_tail_from, len(records)))
 
     for idx, rec in enumerate(records):
         if idx < from_idx:
             continue
         if rec.kind == "user":
             visible.add(idx)
-        elif paints_something(rec) and (
-            reports_completed_thought(rec)
-            or (is_final_response(rec) and idx in response_cycle_rows)
-        ):
+        elif rec.kind == "assistant" and paints_something(rec):
+            # Keep every paintable assistant row (both streaming and settled,
+            # whether or not it declared tool calls) visible in both `by-turn`
+            # and `by-response` modes so helpful between-call text splits tool
+            # groups rather than being swallowed. Empty tool-call-only assistant
+            # rows (`not paints_something(rec)`) remain unpinned so consecutive
+            # tool batches without prose still coalesce into one tool group.
             visible.add(idx)
-
-    if mode == "by-response":
-        for idx, rec in enumerate(records):
-            if idx < from_idx:
-                continue
-            if rec.kind != "assistant" or rec.streaming:
-                continue
-            if paints_something(rec):
-                visible.add(idx)
 
     segments: list[SegmentSpan] = []
     open_from: int | None = None
@@ -1648,8 +1633,10 @@ def runs_of(rows: Sequence[Row]) -> list[TurnRun]:
     records = [row.record for row in rows]
     out: list[TurnRun] = []
     for span in walk_turns(records):
-        key = span.closing_answer_id or (
-            rows[span.end_index].record.id if 0 <= span.end_index < len(rows) else ""
+        key = (
+            span.closing_answer_id
+            or span.quiet_close_id
+            or (rows[span.end_index].record.id if 0 <= span.end_index < len(rows) else "")
         )
         out.append(
             TurnRun(
@@ -2181,6 +2168,35 @@ def _plan_run(
     head_loaded_is_runs_own = run.opens_with_user_row
     ep_pins = internal_episode_pins(records)
 
+    # Lone opening receipt safety rule: when a run opens directly on an
+    # internal-origin receipt (no user row, no older rows above the window, no
+    # settled closing answer, and strictly < 2 receipts before the first
+    # boundary), pin that opening receipt inline so a failed job verdict or
+    # opening peer request stays visible while any following tools condense
+    # cleanly beneath it.
+    opening_receipt_pin: int | None = None
+    if (
+        not run.opens_with_user_row
+        and not older_rows_exist
+        and run.closing_answer_id is None
+        and run.quiet_close_id is None
+        and records
+        and is_internal_episode_origin(records[0])
+    ):
+        opening_receipts = 0
+        for rec in records:
+            if (
+                stays_visible_while_collapsed(rec)
+                or internal_episode_boundary(rec)
+                or rec.kind == "user"
+                or (rec.kind == "assistant" and not rec.streaming)
+            ):
+                break
+            if is_internal_episode_origin(rec):
+                opening_receipts += 1
+        if opening_receipts < 2:
+            opening_receipt_pin = 0
+
     def is_pinned(idx: int, rec: CondenseRecord) -> bool:
         if rec.unknown or rec.has_inline_media:
             return True
@@ -2188,7 +2204,11 @@ def _plan_run(
             return True
         if idx in ep_pins:
             return True
+        if opening_receipt_pin == idx:
+            return True
         if owns_detached_music_job(rec):
+            return True
+        if rec.kind == "tool" and is_music_gen_tool(rec.tool_name) and rec.phase != "done":
             return True
         if pin_extra is not None and pin_extra(rec):
             return True
@@ -2237,17 +2257,16 @@ def _plan_run(
             nearest = i
             pre_answer_count += 1
 
-    collapsible = bool(partition.segments) and (
-        run.opens_with_user_row
-        or run.closing_answer_id is not None
-        or run.quiet_close_id is not None
-    )
+    # Single-tier immediate condensing: every run with at least one hidden
+    # segment is eligible to condense, even on a head-cut run whose closing
+    # answer has been superseded by new live work. Head-cut duration honesty is
+    # still enforced per segment via `head_loaded` / `partial`.
+    collapsible = bool(partition.segments)
 
     anchored = live or _run_states_its_own_liveness(records)
     settled_at = _settled_close_of(records, partition.cycles) if anchored else -1
     live_from = (settled_at + 1) if anchored else -1
 
-    ordinary_slots: set[int] = set()
     segments: list[SegmentPlan] = []
     for i, span in enumerate(partition.segments):
         seg_rows = tuple(run_rows[span.from_idx : span.to_idx + 1])
@@ -2291,24 +2310,55 @@ def _plan_run(
         if label_kind is None and internal is not None and records[span.from_idx].kind == "notice":
             label_kind = {"kind": "job"}
 
-        group_keeps_bar = internal is not None and group is not None and settled_at >= span.from_idx
-        fold_eligible = (collapsible or internal is not None) and (
-            live_from < 0 or span.to_idx < live_from or group_keeps_bar or internal is not None
-        )
         facts = _facts_of(seg_rows, partial=not head_loaded, head_loaded=head_loaded, group=group)
+        has_settled_answer_before = any(
+            records[idx].kind == "assistant" and not records[idx].streaming
+            for idx in range(span.from_idx)
+        )
+        receipt_count = sum(
+            1
+            for row in seg_rows
+            if is_internal_episode_origin(row.record) or _is_quiet_group_trigger(row.record)
+        )
+        has_tool_row = any(
+            row.record.kind == "tool" and not is_quiet_turn_call(row.record) for row in seg_rows
+        )
+        is_lone_opening_receipt = (
+            not has_tool_row
+            and not has_settled_answer_before
+            and 0 < receipt_count < 2
+            and internal is None
+            and group is None
+        )
+        fold_eligible = (collapsible or internal is not None) and not is_lone_opening_receipt
         has_nothing_to_show = (
             label_kind is None
             and internal is None
             and group is None
             and facts.actions == 0
             and facts.duration_s is None
+            and not collect_segment_intents(seg_rows)
         )
-        if internal is None and fold_eligible and not has_nothing_to_show:
-            ordinary_slots.add(i)
         collapsed_here = fold_eligible and not has_nothing_to_show
+        has_in_flight_tool = any(
+            row.record.kind == "tool"
+            and row.record.phase in ("running", "composing", "queued")
+            and not is_quiet_turn_call(row.record)
+            for row in seg_rows
+        )
+        is_tail_run = run.end_index == len(rows) - 1
+        is_active_tail_span = (
+            live
+            and span.to_idx >= live_from
+            and span.to_idx == len(run_rows) - 1
+            and is_tail_run
+        )
+        active_here = (
+            anchored and span.to_idx >= live_from and is_tail_run and has_in_flight_tool
+        ) or (is_active_tail_span and (has_tool_row or receipt_count > 0 or internal is not None))
         completed = (
             False
-            if (internal is not None and internal.live)
+            if active_here
             else segment_is_completed(
                 records,
                 partition.cycles,
@@ -2319,9 +2369,13 @@ def _plan_run(
             )
         )
         stamp_ts = (
-            records[answer_at].ts
-            if (i == nearest and answer_at is not None and pre_answer_count == 1)
-            else None
+            None
+            if active_here
+            else (
+                records[answer_at].ts
+                if (i == nearest and answer_at is not None and pre_answer_count == 1)
+                else None
+            )
         )
         segments.append(
             SegmentPlan(
@@ -2340,27 +2394,6 @@ def _plan_run(
                 span=span,
             )
         )
-
-    # One-bar quota while the turn thinks (`turn-collapse-model.ts:3369-3393`)
-    for gate_idx, gate_seg in enumerate(segments):
-        if not gate_seg.collapsed or gate_seg.internal is None or not gate_seg.internal.unsettled:
-            continue
-        if any(slot != gate_idx for slot in ordinary_slots):
-            segments[gate_idx] = SegmentPlan(
-                key=gate_seg.key,
-                rows=gate_seg.rows,
-                first_id=gate_seg.first_id,
-                segment_ids=gate_seg.segment_ids,
-                gap=gate_seg.gap,
-                after_answer=gate_seg.after_answer,
-                label_kind=gate_seg.label_kind,
-                internal=gate_seg.internal,
-                completed=gate_seg.completed,
-                collapsed=False,
-                stamp_ts=gate_seg.stamp_ts,
-                facts=gate_seg.facts,
-                span=gate_seg.span,
-            )
 
     turn_rows = run_rows if answer_at is None else run_rows[: answer_at + 1]
     turn_facts = _facts_of(

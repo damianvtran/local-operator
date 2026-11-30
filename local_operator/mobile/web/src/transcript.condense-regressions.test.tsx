@@ -46,9 +46,9 @@ describe("condensed history and recovery", () => {
 		expect(cursors).toEqual(Array.from({ length: 22 }, (_, i) => `row-${3000 - 120 * i}`));
 		expect(vi.mocked(getHistory).mock.calls.every((call) => call[2] === 120)).toBe(true);
 		// Advancing a cursor alone is not recovery if the requested rows were
-		// still discarded. Open the fold and verify both ends of the loaded span.
+		// still discarded. Single-tier expand reveals both ends directly in one tap.
 		fireEvent.click(view.container.querySelector("[data-condensed-turn] > button")!);
-		fireEvent.click(view.container.querySelector("[data-condense-fold] button")!);
+		expect(view.container.querySelector("[data-condense-fold]")).toBeNull();
 		expect(screen.getByText("run row-360")).toBeTruthy();
 		expect(screen.getByText("run row-3077")).toBeTruthy();
 		expect(view.container.querySelectorAll("[data-completion-anchor]").length).toBeGreaterThan(2000);
@@ -90,11 +90,11 @@ describe("quiet-group ownership", () => {
 });
 
 describe("active turn presentation", () => {
-	it("keeps the full prompt when the live guard removes its disclosure", () => {
+	it("condenses tools immediately while keeping the full prompt unclamped during a live turn", () => {
 		const rows = [entry("u", "user", "First question line\nThe rest of the prompt"),
 			tool("a"), tool("b"), tool("c"), entry("answer", "assistant", "The answer")];
 		const view = render(<Transcript pid="live-final-regression" entries={rows} streaming />);
-		expect(view.container.querySelector("[data-condensed-turn]")).toBeNull();
+		expect(view.container.querySelector("[data-condensed-turn]")).not.toBeNull();
 		expect(screen.getByText(/The rest of the prompt/)).toBeTruthy();
 	});
 });

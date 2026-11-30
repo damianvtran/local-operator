@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from local_operator.harness.intent import (
     INTENT_DESCRIPTION,
@@ -25,14 +25,17 @@ from local_operator.harness.intent import (
     intent_is_injected,
     sanitize_intent,
     scan_streaming_intent,
+    synthesize_wait_intent,
 )
-from local_operator.harness.loop import AgentLoop, LoopContext
+from local_operator.harness.loop import AgentLoop, LoopContext, _OneTurnSecretLease, _PlannedCall
 from local_operator.harness.types import (
     AgentTool,
     Message,
     StreamEndEvent,
     TextContent,
+    ToolCall,
     ToolCallComposeEvent,
+    ToolContext,
     ToolExecutionStartEvent,
     ToolResult,
 )
@@ -512,3 +515,141 @@ async def test_compose_events_carry_the_intent_once_it_closes() -> None:
     # Never a half-word: every frame shows either nothing or the closed string.
     assert {e.intent for e in composes} <= {None, "Auditing merged MRs"}
     assert composes[-1].intent == "Auditing merged MRs"
+
+
+# ---------------------------------------------------------------------------
+# synthesize_wait_intent & wait tool start event
+# ---------------------------------------------------------------------------
+
+
+class _FakeJob:
+    def __init__(self, job_id: str, label: str = "", status: str = "running") -> None:
+        self.id = job_id
+        self.label = label
+        self.status = status
+
+
+class _FakeJobs:
+    def __init__(self, *jobs: _FakeJob) -> None:
+        self._jobs = {j.id: j for j in jobs}
+
+    def get(self, job_id: str) -> _FakeJob | None:
+        return self._jobs.get(job_id)
+
+    def list(self) -> list[_FakeJob]:
+        return list(self._jobs.values())
+
+
+class _FakeComms:
+    def __init__(self, aliases: dict[str, str]) -> None:
+        self._aliases = aliases
+
+    def resolve(self, target: str) -> tuple[list[str], str | None]:
+        if target in self._aliases:
+            return [self._aliases[target]], None
+        return [], f"unknown {target}"
+
+
+def test_synthesize_wait_intent_formats_named_and_unnamed_jobs() -> None:
+    jobs = _FakeJobs(
+        _FakeJob("j1", "coder"),
+        _FakeJob("j2", "reviewer."),
+        _FakeJob("j3", "designer"),
+        _FakeJob("j_long", "a" * 80),
+        _FakeJob("j_unnamed", ""),
+    )
+    comms = _FakeComms({"scout-alias": "j1"})
+
+    # 1 named job (including trailing period stripped and alias resolution)
+    assert synthesize_wait_intent({"job_id": "j1"}, jobs) == "Waiting for coder"
+    assert synthesize_wait_intent({"job_id": "j2"}, jobs) == "Waiting for reviewer"
+    assert synthesize_wait_intent({"job_id": "scout-alias"}, jobs, comms) == "Waiting for coder"
+    # Deduplicating alias + canonical ID still counts as 1 job
+    assert synthesize_wait_intent({"job_id": ["j1", "scout-alias"]}, jobs, comms) == (
+        "Waiting for coder"
+    )
+
+    # Long single label truncates cleanly within 72 chars
+    long_intent = synthesize_wait_intent({"job_id": "j_long"}, jobs)
+    assert long_intent is not None
+    assert long_intent.startswith("Waiting for ")
+    assert long_intent.endswith("…")
+    assert len(long_intent) <= 72
+
+    # 2 named jobs (short combined vs exceeding 72 chars)
+    assert synthesize_wait_intent({"job_id": ["j1", "j2"]}, jobs) == "Waiting for coder, reviewer"
+    assert synthesize_wait_intent({"job_id": ["j1", "j_long"]}, jobs) == "Waiting for 2 jobs"
+
+    # 3+ named jobs
+    assert synthesize_wait_intent({"job_id": ["j1", "j2", "j3"]}, jobs) == "Waiting for 3 jobs"
+
+    # Unresolved / unnamed job IDs
+    assert synthesize_wait_intent({"job_id": "j_unnamed"}, jobs) == "Waiting for background job"
+    assert synthesize_wait_intent({"job_id": "unknown-1"}, jobs) == "Waiting for background job"
+    assert (
+        synthesize_wait_intent({"job_id": ["unknown-1", "unknown-2"]}, jobs)
+        == "Waiting for 2 background jobs"
+    )
+    assert synthesize_wait_intent({}, jobs) == "Waiting for jobs"
+    assert synthesize_wait_intent(None, None) == "Waiting for jobs"
+
+
+def test_public_tool_start_event_synthesizes_wait_intent_and_preserves_explicit_and_redaction() -> (
+    None
+):
+    jobs = _FakeJobs(
+        _FakeJob("j1", "coder"),
+        _FakeJob("j_secret", "token=SECRET_XYZ"),
+    )
+    loop = AgentLoop()
+    wait_tool = AgentTool(
+        name="wait",
+        parameters={"type": "object", "properties": {"job_id": {"type": "string"}}},
+        execute=lambda *_a, **_kw: None,  # type: ignore[arg-type,return-value]
+    )
+    config = make_config(ScriptedStream([]))
+    config = config.model_copy(
+        update={"redact_tool_arguments": lambda s: s.replace("SECRET_XYZ", "[REDACTED]")}
+    )
+
+    # 1. Omitted `i` synthesizes intent from job label
+    ctx = LoopContext(
+        system_blocks=["sys"],
+        tools=[wait_tool],
+        tool_context=ToolContext.model_construct(jobs=jobs),
+    )
+    omitted = _PlannedCall(
+        call=ToolCall(id="c1", name="wait", arguments={"job_id": "j1"}),
+        tool=wait_tool,
+        args={"job_id": "j1"},
+        intent=None,
+    )
+    ev_omitted = loop._public_tool_start_event(omitted, ctx, config)
+    assert ev_omitted.intent == "Waiting for coder"
+
+    # 2. Explicit `i` always wins over synthesis
+    explicit = _PlannedCall(
+        call=ToolCall(id="c2", name="wait", arguments={"job_id": "j1"}),
+        tool=wait_tool,
+        args={"job_id": "j1"},
+        intent="Waiting on review wave",
+    )
+    ev_explicit = loop._public_tool_start_event(explicit, ctx, config)
+    assert ev_explicit.intent == "Waiting on review wave"
+
+    # 3. Secret redaction still scrubs synthesized wait intent when one-turn leases are active
+    ctx_secret = LoopContext(
+        system_blocks=["sys"],
+        tools=[wait_tool],
+        tool_context=ToolContext.model_construct(jobs=jobs),
+        one_turn_secret_leases={"lease1": _OneTurnSecretLease(value=SecretStr("SECRET_XYZ"))},
+    )
+    secret_call = _PlannedCall(
+        call=ToolCall(id="c3", name="wait", arguments={"job_id": "j_secret"}),
+        tool=wait_tool,
+        args={"job_id": "j_secret"},
+        intent=None,
+    )
+    ev_secret = loop._public_tool_start_event(secret_call, ctx_secret, config)
+    assert ev_secret.intent == "Waiting for token=[REDACTED]"
+    assert "SECRET_XYZ" not in (ev_secret.intent or "")

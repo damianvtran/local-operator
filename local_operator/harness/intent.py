@@ -345,3 +345,125 @@ def batch_activity(phrases: Sequence[str]) -> str:
     if len(phrases) == 1:
         return phrases[0]
     return f"running {len(phrases)} tools"
+
+
+#: Compact character ceiling for synthesized ``wait`` intents so a single-line
+#: tool-group header stays legible on phone and desktop widths alike.
+_WAIT_INTENT_MAX_CHARS = 72
+
+
+def _truncate_wait_label(label: str, max_len: int) -> str:
+    if len(label) <= max_len:
+        return label
+    cut = max(1, max_len - 1)
+    return f"{label[:cut].rstrip()}…"
+
+
+def _resolve_wait_job(target: str, jobs: Any, subagent_comms: Any) -> tuple[str, Any]:
+    """Best-effort, exception-safe lookup of one ``wait`` target to ``(key, job)``."""
+    if jobs is None:
+        return target, None
+    get_fn = getattr(jobs, "get", None)
+    if callable(get_fn):
+        try:
+            job = get_fn(target)
+            if job is not None:
+                return str(getattr(job, "id", target) or target), job
+        except Exception:  # noqa: BLE001 — intent synthesis is advisory
+            pass
+    resolve_fn = getattr(subagent_comms, "resolve", None) if subagent_comms is not None else None
+    if callable(resolve_fn) and callable(get_fn):
+        try:
+            resolved_out = resolve_fn(target)
+            if isinstance(resolved_out, tuple) and len(resolved_out) == 2:
+                resolved, error = resolved_out
+                if error is None and isinstance(resolved, Sequence) and len(resolved) == 1:
+                    job = get_fn(resolved[0])
+                    if job is not None:
+                        return str(getattr(job, "id", resolved[0]) or resolved[0]), job
+        except Exception:  # noqa: BLE001 — intent synthesis is advisory
+            pass
+    list_fn = getattr(jobs, "list", None)
+    if callable(list_fn):
+        try:
+            all_jobs = list_fn()
+            if isinstance(all_jobs, Sequence):
+                matches = [j for j in all_jobs if getattr(j, "label", None) == target]
+                if matches:
+                    live = [j for j in matches if getattr(j, "status", None) == "running"]
+                    chosen = live[0] if live else matches[0]
+                    return str(getattr(chosen, "id", target) or target), chosen
+        except Exception:  # noqa: BLE001 — intent synthesis is advisory
+            pass
+    return target, None
+
+
+def synthesize_wait_intent(
+    args: Mapping[str, Any] | None,
+    jobs: Any,
+    subagent_comms: Any = None,
+) -> str | None:
+    """Synthesize a concise present-participle intent for ``wait`` when ``i`` is omitted.
+
+    When a model calls ``wait(job_id=...)`` without supplying ``i``, the UI
+    otherwise falls back to a generic ``Thinking`` / ``Working`` pulse while
+    parked on background jobs or subagents. Resolving the awaited job labels
+    here lets every client (Desktop, TUI, Mobile Relay Web, Native) surface
+    exact, readable status through the existing ``ToolExecutionStartEvent.intent``
+    channel without changing the tool's schema or arguments.
+    """
+    raw_targets: list[str] = []
+    if isinstance(args, Mapping):
+        raw_job_id = args.get("job_id")
+        if isinstance(raw_job_id, str):
+            cleaned = raw_job_id.strip()
+            if cleaned:
+                raw_targets.append(cleaned)
+        elif isinstance(raw_job_id, Sequence) and not isinstance(raw_job_id, (bytes, bytearray)):
+            for item in raw_job_id:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned:
+                        raw_targets.append(cleaned)
+    raw_targets = list(dict.fromkeys(raw_targets))
+    if not raw_targets:
+        return "Waiting for jobs"
+
+    seen_keys: list[str] = []
+    seen_key_set: set[str] = set()
+    labels: list[str] = []
+    seen_labels: set[str] = set()
+    for target in raw_targets:
+        key, job = _resolve_wait_job(target, jobs, subagent_comms)
+        if key in seen_key_set:
+            continue
+        seen_key_set.add(key)
+        seen_keys.append(key)
+        if job is not None:
+            label = sanitize_intent(getattr(job, "label", None))
+            if label:
+                label = label.rstrip(".").strip()
+                folded = label.lower()
+                if label and folded not in seen_labels:
+                    seen_labels.add(folded)
+                    labels.append(label)
+
+    count = len(seen_keys)
+    prefix = "Waiting for "
+    if count == 1:
+        if labels:
+            compact = _truncate_wait_label(labels[0], _WAIT_INTENT_MAX_CHARS - len(prefix))
+            return sanitize_intent(f"{prefix}{compact}")
+        return "Waiting for background job"
+    if count == 2:
+        if len(labels) == 2:
+            combined = f"{prefix}{labels[0]}, {labels[1]}"
+            if len(combined) <= _WAIT_INTENT_MAX_CHARS:
+                return sanitize_intent(combined)
+            return "Waiting for 2 jobs"
+        if labels:
+            return "Waiting for 2 jobs"
+        return "Waiting for 2 background jobs"
+    if labels:
+        return f"Waiting for {count} jobs"
+    return f"Waiting for {count} background jobs"

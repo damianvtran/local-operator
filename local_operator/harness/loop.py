@@ -67,6 +67,7 @@ from local_operator.harness.intent import (
     intent_is_injected,
     sanitize_intent,
     scan_streaming_intent,
+    synthesize_wait_intent,
 )
 from local_operator.harness.provider_empty import is_provider_empty
 from local_operator.harness.redaction import PUBLIC_COPY_TOOLS, tool_source
@@ -6322,14 +6323,23 @@ class AgentLoop:
     def _public_tool_start_event(
         self, item: _PlannedCall, context: LoopContext, config: LoopConfig
     ) -> ToolExecutionStartEvent:
+        tool_name = item.tool.name if item.tool is not None else item.call.name
+        intent = item.intent
+        if intent is None and tool_name == "wait":
+            tool_ctx = context.tool_context
+            intent = synthesize_wait_intent(
+                item.args,
+                getattr(tool_ctx, "jobs", None) if tool_ctx is not None else None,
+                getattr(tool_ctx, "subagent_comms", None) if tool_ctx is not None else None,
+            )
         redact = None
         if context.one_turn_secret_leases:
             redact = config.redact_tool_arguments or config.redact_tool_result
         return _tool_start_event(
             tool_call_id=item.call.id,
-            tool_name=item.tool.name if item.tool is not None else item.call.name,
+            tool_name=tool_name,
             args=item.args,
-            intent=item.intent,
+            intent=intent,
             redact=redact,
         )
 

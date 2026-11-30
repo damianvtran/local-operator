@@ -44,7 +44,7 @@ import { rowKey } from "../lib/condense-records";
 import { firstHistoryCursor, projectionHeadPinned } from "../lib/history-cursor";
 import { UserText } from "./user-text";
 import { composeCondensedEntries, type CondenseEntry } from "../lib/condense-view";
-import { FoldBar, TurnBar } from "./condense-rows";
+import { TurnBar } from "./condense-rows";
 import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
 
 const PAGE = 120;
@@ -252,15 +252,27 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 			);
 		case "tool":
 			/* Image-generation calls get the progress card; every other tool
-			   keeps the plain one-line row. The detection constant
-			   (`lib/image-gen.ts`) is the ONE place the tool name lives —
-			   normalised at the lookup the way `tool-row.tsx` normalises its
-			   own set — so this branch and the card's tests cannot disagree
-			   about what an image-gen tool is. */
+			   keeps the plain one-line row. Picture-bearing `read` (or other
+			   non-generator) calls render their full attachment images directly
+			   beneath the row when expanded so the reader sees them inline with
+			   tap-to-enlarge lightbox support. */
 			return IMAGE_GEN_TOOLS.has(entry.tool_name.toLowerCase()) ? (
 				<ImageGenCard entry={entry} pid={pid} />
 			) : (
-				<ToolRow entry={entry} />
+				<ToolRow entry={entry}>
+					{(entry.images ?? []).length > 0 ? (
+						<div className="flex flex-wrap gap-1.5 pb-1 ps-6" data-tool-images="">
+							{(entry.images ?? []).map((img) => (
+								<AttachmentImage
+									key={img.index}
+									pid={pid}
+									entryId={entry.id}
+									index={img.index}
+								/>
+							))}
+						</div>
+					) : null}
+				</ToolRow>
 			);
 		case "notice":
 			/* An inbound Team Bridge card keeps its receipt line and, on a relay
@@ -312,7 +324,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
  * competing-patterns defect that rule exists for — so the pending state is said
  * in words and ink, not in motion. */
 function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle,
+	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS,
 }: {
 	items: readonly CondenseEntry[];
 	liveTextIds: ReadonlySet<string>;
@@ -321,7 +333,8 @@ function CondensedRows({
 	supplements: Record<string, SupplementBeat>;
 	supplementLive: (beat: SupplementBeat) => boolean;
 	openRuns: ReadonlySet<string>;
-	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" | "fold" }>, open: boolean) => void;
+	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => void;
+	activeFallbackElapsedS?: number | null;
 }) {
 	return items.map((item) => {
 		if (item.kind === "row") {
@@ -335,13 +348,18 @@ function CondensedRows({
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
-			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} />;
-		return item.kind === "turn" ? (
-			<TurnBar key={item.key} entry={item} open={openRuns.has(item.segment.key)}
-				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}>{children}</TurnBar>
-		) : (
-			<FoldBar key={item.key} entry={item} open={openRuns.has(item.key)}
-				onToggle={() => onToggle(item, !openRuns.has(item.key))}>{children}</FoldBar>
+			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} />;
+		return (
+			<TurnBar
+				key={item.key}
+				entry={item}
+				pid={pid}
+				open={openRuns.has(item.segment.key)}
+				activeFallbackElapsedS={activeFallbackElapsedS}
+				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
+			>
+				{children}
+			</TurnBar>
 		);
 	});
 }
@@ -581,6 +599,9 @@ export function Transcript({
 	scrollKey = `${pid}:${jobId ?? "root"}`,
 	pending = [],
 	streaming = false,
+	activeTurn,
+	activeBlocked = false,
+	activeFallbackElapsedS = null,
 	revealEpoch,
 	journalArrivals,
 	topInset = 0,
@@ -633,6 +654,12 @@ export function Transcript({
 	 *  message rather than for the step running now. Defaults to false, which is
 	 *  what the subagent transcript (no pending rows) means by it. */
 	streaming?: boolean;
+	/** Whether the pane is actively executing a live turn right now (defaults to `streaming`). */
+	activeTurn?: boolean;
+	/** Whether active shimmer/timer is suppressed (e.g. waiting on a pending approval/ask or disconnected). */
+	activeBlocked?: boolean;
+	/** Optional live activity age (seconds) from the projection for rejoin timer seeding. */
+	activeFallbackElapsedS?: number | null;
 	/** Present only for accepted live transport frames, never a history page. */
 	revealEpoch?: object;
 	/** Finalized arrivals proven by the selected child's newest journal poll. */
@@ -682,8 +709,6 @@ export function Transcript({
 	const [olderError, setOlderError] = useState(false);
 	const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(new Set());
 	const heldRowsRef = useRef<import("../lib/condense-rows").Row[]>([]);
-	const foldLatchRef = useRef<Set<string>>(new Set());
-	const condensedRunsRef = useRef<Set<string>>(new Set());
 	const watchedRunRef = useRef<string | null>(null);
 	const [watchedRunId, setWatchedRunId] = useState<string | null>(null);
 	const latchSeenRef = useRef<{ seen: boolean; tailId: string | null }>({ seen: false, tailId: null });
@@ -765,8 +790,6 @@ export function Transcript({
 	useEffect(() => {
 		setOlder([]);
 		setOpenRuns(new Set());
-		foldLatchRef.current.clear();
-		condensedRunsRef.current.clear();
 		watchedRunRef.current = null;
 		setWatchedRunId(null);
 		latchSeenRef.current = { seen: false, tailId: null };
@@ -914,20 +937,18 @@ export function Transcript({
 	}));
 	const quietRowIds = new Set(groups.flatMap((group) => group.rowIds));
 	const live = streaming || pending.length > 0;
+	const effectiveActiveTurn = activeTurn ?? streaming;
 	const condensed = useMemo(() => composeCondensedEntries(merged, {
-		live, openRuns, olderRowsExist: hasMore || detachedOpener !== null,
+		live,
+		activeTurn: effectiveActiveTurn,
+		activeBlocked,
+		openRuns,
+		olderRowsExist: hasMore || detachedOpener !== null,
 		watchedRunId,
 		previousRows: heldRowsRef.current,
-		latchedFoldIds: live || watchedRunId ? foldLatchRef.current : new Set(),
 		quietRowIds,
-		condensedRunIds: condensedRunsRef.current,
-	}), [merged, live, openRuns, hasMore, detachedOpener, watchedRunId]);
-	if (!live) {
-		for (const item of condensed.entries) if (item.kind === "turn") condensedRunsRef.current.add(item.run.key);
-	}
+	}), [merged, live, effectiveActiveTurn, activeBlocked, openRuns, hasMore, detachedOpener, watchedRunId]);
 	heldRowsRef.current = condensed.rows;
-	if (live) foldLatchRef.current = condensed.foldIds;
-	else foldLatchRef.current.clear();
 	const visibleItems = condensed.entries.slice(-windowSize);
 	const hiddenCount = Math.max(0, condensed.entries.length - visibleItems.length);
 	const groupsByFirstId = new Map(groups.map((group) => [group.rowIds[0], group]));
@@ -1144,8 +1165,8 @@ export function Transcript({
 		}
 	}, [entries, inlineUi]);
 
-	const toggleCondensed = (item: Extract<CondenseEntry, { kind: "turn" | "fold" }>, open: boolean) => {
-		const id = item.kind === "turn" ? item.segment.key : item.key;
+	const toggleCondensed = (item: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => {
+		const id = item.segment.key;
 		const header = scrollRef.current?.querySelector(`[data-condense-header="${CSS.escape(item.key)}"]`);
 		if (header && scrollRef.current) pressedHeaderRef.current = {
 			id: item.key,
@@ -1503,12 +1524,8 @@ export function Transcript({
 							</QuietGroupRow>
 						</RowBoundary>;
 					}
-					if (item.kind !== "row") {
-						return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-							supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} />;
-					}
 					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} />;
+						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} />;
 				})}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
 				{/* After the last projected row, because that is where the session will
