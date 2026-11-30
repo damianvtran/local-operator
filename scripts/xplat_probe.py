@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import ast
 import bisect
+import concurrent.futures
 import csv
 import io
 import json
@@ -60,7 +61,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -429,8 +432,17 @@ def probe_static_posix_imports(env: dict[str, str]) -> Result:
     guarded: list[str] = []
     for path in sorted((REPO / "local_operator").rglob("*.py")):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError) as exc:  # pragma: no cover
+            source = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:  # pragma: no cover
+            offenders.append(f"{path.relative_to(REPO)}: unparseable ({exc})")
+            continue
+        # Sound prefilter: any module-level `import <mod>` / `from <mod>` must
+        # contain one of the POSIX_ONLY_MODULES names in its raw source.
+        if not any(mod in source for mod in POSIX_ONLY_MODULES):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError as exc:  # pragma: no cover
             offenders.append(f"{path.relative_to(REPO)}: unparseable ({exc})")
             continue
         rel = path.relative_to(REPO)
@@ -628,6 +640,63 @@ def probe_cli_help(env: dict[str, str]) -> Result:
     return Result("cli.help", "PASS", f"{len(proc.stdout.splitlines())} lines of usage")
 
 
+def _run_help_batch(
+    commands: Sequence[tuple[str, Sequence[str]]], env: dict[str, str], *, timeout: float = 180.0
+) -> dict[str, str] | None:
+    """Render ``--help`` for multiple CLI commands inside ONE Python subprocess.
+
+    Returns ``{label: error_or_empty}`` on success, or ``None`` if the batched
+    child itself failed to emit a JSON summary (caller falls back to isolated
+    per-command subprocesses so a crash still names the offending command).
+    """
+    driver = textwrap.dedent("""
+        import contextlib, io, json, sys
+        from local_operator.cli import main
+
+        commands = json.loads(sys.argv[1])
+        out = {}
+        for label, argv in commands:
+            buf_out = io.StringIO()
+            buf_err = io.StringIO()
+            rc = 0
+            try:
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    sys.argv = ["local-operator", *argv]
+                    rc = int(main() or 0)
+            except SystemExit as exc:
+                code = exc.code
+                rc = 0 if code is None else (code if isinstance(code, int) else 1)
+                if isinstance(code, str) and code:
+                    buf_err.write(code + "\\n")
+            except BaseException as exc:  # noqa: BLE001
+                rc = 1
+                buf_err.write(f"{type(exc).__name__}: {exc}\\n")
+            if rc != 0:
+                lines = [ln.strip() for ln in buf_err.getvalue().splitlines() if ln.strip()]
+                out[label] = (lines[0][:240] if lines else f"exit {rc}")
+            else:
+                out[label] = ""
+        print("__XPLAT_HELP_JSON__" + json.dumps(out))
+        """)
+    payload = json.dumps([[label, list(argv)] for label, argv in commands])
+    try:
+        proc = run([sys.executable, "-c", driver, payload], env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    marker = "__XPLAT_HELP_JSON__"
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith(marker):
+            try:
+                parsed = json.loads(line[len(marker) :])
+                if isinstance(parsed, dict) and len(parsed) == len(commands):
+                    return {str(k): str(v) for k, v in parsed.items()}
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
 def probe_cli_subcommands(env: dict[str, str]) -> Result:
     """`--help` for every subcommand. A parser that raises is a hard user-block.
 
@@ -636,15 +705,22 @@ def probe_cli_subcommands(env: dict[str, str]) -> Result:
     network -- and a subcommand whose parser cannot even render is broken for
     everybody, not just for this probe.
     """
+    batched = _run_help_batch([(name, (name, "--help")) for name in SUBCOMMANDS], env)
     failed: dict[str, str] = {}
-    for name in SUBCOMMANDS:
-        try:
-            proc = run(_cli_argv(name, "--help"), env, timeout=120.0)
-        except subprocess.TimeoutExpired:
-            failed[name] = "timed out"
-            continue
-        if proc.returncode != 0:
-            failed[name] = _first_line(proc.stderr) or f"exit {proc.returncode}"
+    if batched is not None:
+        for name in SUBCOMMANDS:
+            err = batched.get(name, "")
+            if err:
+                failed[name] = err
+    else:
+        for name in SUBCOMMANDS:
+            try:
+                proc = run(_cli_argv(name, "--help"), env, timeout=120.0)
+            except subprocess.TimeoutExpired:
+                failed[name] = "timed out"
+                continue
+            if proc.returncode != 0:
+                failed[name] = _first_line(proc.stderr) or f"exit {proc.returncode}"
     detail = f"{len(SUBCOMMANDS) - len(failed)}/{len(SUBCOMMANDS)} render"
     return Result(
         "cli.subcommands",
@@ -1529,11 +1605,27 @@ def probe_static_posix_attributes(env: dict[str, str]) -> Result:
     warn: list[str] = []
     gated: list[str] = []
     guarded_count = 0
+    prefilter_tokens = (
+        *(f"os.{k}" for k in FATAL_TARGETS),
+        "os.chmod",
+        "os.getlogin",
+        "os.nice",
+        "signal.SIG",
+        "add_signal_handler",
+        ".kill",
+    )
     for path in sorted((REPO / "local_operator").rglob("*.py")):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
             source = path.read_text(encoding="utf-8")
-        except (SyntaxError, UnicodeDecodeError):
+        except UnicodeDecodeError:
+            continue
+        # Sound prefilter: `_scan_posix_uses` only emits hits on attributes in
+        # FATAL_TARGETS / LEAD_TARGETS, `add_signal_handler`, or `.kill(..., 0)`.
+        if not any(token in source for token in prefilter_tokens):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
             continue
         rel = path.relative_to(REPO)
         # A module that refuses to be imported off POSIX is a legitimate shape
@@ -2026,7 +2118,7 @@ def _scan_posix_uses(tree: "ast.Module") -> list[tuple[int, str, bool, bool]]:
             visit_block(node.body, guards, in_try)
             return
         if isinstance(node, ast.Attribute):
-            owner = ast.unparse(node.value) if isinstance(node.value, ast.Name) else ""
+            owner = node.value.id if isinstance(node.value, ast.Name) else ""
             name = node.attr
             is_fatal = name in FATAL_TARGETS
             pattern = FATAL_TARGETS.get(name) or LEAD_TARGETS.get(name)
@@ -2186,15 +2278,16 @@ def probe_daemon_supervisors(env: dict[str, str]) -> Result:
     """
     daemons = ("mobile", "wake", "tunnel", "browser")
     per_daemon: dict[str, str] = {}
-    for name in daemons:
-        argv = {
-            "mobile": ["mobile", "install", "--help"],
-            "wake": ["wake", "install", "--help"],
-            "tunnel": ["tunnel", "install", "--help"],
-            "browser": ["browser", "install", "--help"],
-        }[name]
-        proc = run(_cli_argv(*argv), env, timeout=90.0)
-        per_daemon[name] = "renders" if proc.returncode == 0 else _first_line(proc.stderr)
+    commands = [(name, (name, "install", "--help")) for name in daemons]
+    batched = _run_help_batch(commands, env, timeout=120.0)
+    if batched is not None:
+        for name in daemons:
+            err = batched.get(name, "")
+            per_daemon[name] = "renders" if not err else err
+    else:
+        for name, argv in commands:
+            proc = run(_cli_argv(*argv), env, timeout=90.0)
+            per_daemon[name] = "renders" if proc.returncode == 0 else _first_line(proc.stderr)
     return Result(
         "daemon.surfaces",
         "PASS" if all(v == "renders" for v in per_daemon.values()) else "FAIL",
@@ -2571,6 +2664,14 @@ def main(argv: list[str] | None = None) -> int:
         help="write TUI frames here instead of inside the sandbox (use this to collect "
         "visual evidence out of a container)",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        metavar="N",
+        help="run up to N independent probes concurrently (each in its own isolated sandbox "
+        "subdirectory; default 1 for deterministic serial execution)",
+    )
     parser.add_argument("--driver", choices=["tui"], help=argparse.SUPPRESS)
     parser.add_argument("rest", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -2621,8 +2722,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    results: list[Result] = []
-    for probe in selected:
+    def _run_one_probe(probe: Any, probe_env: dict[str, str]) -> Result:
         name = probe.__name__.replace("probe_", "").replace("_", ".")
         started = time.monotonic()
         try:
@@ -2631,7 +2731,7 @@ def main(argv: list[str] | None = None) -> int:
             # it was about to measure.
             if BUDGET.spent():
                 raise BudgetSpent(f"the battery's {int(args.budget)}s budget was spent")
-            result = probe(env)
+            result = probe(probe_env)
         except BudgetSpent as exc:
             # SKIP, not FAIL: the surface was never asked anything.
             result = Result(name, "SKIP", f"not run: {exc}")
@@ -2640,15 +2740,51 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - a probe must never kill the battery
             result = Result(name, "FAIL", f"probe raised {type(exc).__name__}: {exc}")
         result.extra.setdefault("seconds", round(time.monotonic() - started, 1))
-        results.append(result)
-        print(f"  {result.status:4}  {result.name:22}  {result.detail}", flush=True)
-        if args.json:
-            # Rewritten after EVERY probe, not once after the loop. A battery
-            # SIGKILLed at the job's ceiling, or killed by a crash out of the
-            # loop, used to leave no artifact at all -- the opposite of what the
-            # `if: always()` upload step names as its reason for existing, on
-            # exactly the run that needed the artifact (reviewer B, A2).
-            _write_matrix(Path(args.json), results)
+        return result
+
+    jobs = max(1, int(args.jobs))
+    results: list[Result] = []
+    if jobs == 1 or len(selected) <= 1:
+        for probe in selected:
+            result = _run_one_probe(probe, env)
+            results.append(result)
+            print(f"  {result.status:4}  {result.name:22}  {result.detail}", flush=True)
+            if args.json:
+                # Rewritten after EVERY probe, not once after the loop. A battery
+                # SIGKILLed at the job's ceiling, or killed by a crash out of the
+                # loop, used to leave no artifact at all -- the opposite of what the
+                # `if: always()` upload step names as its reason for existing, on
+                # exactly the run that needed the artifact (reviewer B, A2).
+                _write_matrix(Path(args.json), results)
+    else:
+        ordered: list[Result | None] = [None] * len(selected)
+        io_lock = threading.Lock()
+
+        def _probe_env_for(index: int, probe: Any) -> dict[str, str]:
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", probe.__name__)
+            sub_root = root / f"p{index:02d}-{safe}"
+            sub_root.mkdir(parents=True, exist_ok=True)
+            p_env = isolated_env(sub_root)
+            if args.allow_keychain:
+                p_env["LOP_XPLAT_ALLOW_KEYCHAIN"] = "1"
+            if args.out_dir:
+                p_env["LOP_XPLAT_SHOT_DIR"] = env["LOP_XPLAT_SHOT_DIR"]
+            return p_env
+
+        def _worker(index: int, probe: Any) -> Result:
+            result = _run_one_probe(probe, _probe_env_for(index, probe))
+            with io_lock:
+                ordered[index] = result
+                print(f"  {result.status:4}  {result.name:22}  {result.detail}", flush=True)
+                if args.json:
+                    _write_matrix(Path(args.json), [r for r in ordered if r is not None])
+            return result
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(_worker, idx, probe) for idx, probe in enumerate(selected)]
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
+        results = [r for r in ordered if r is not None]
 
     counts: dict[str, int] = {}
     for result in results:

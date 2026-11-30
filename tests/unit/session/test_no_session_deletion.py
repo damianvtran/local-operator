@@ -5316,19 +5316,30 @@ def _call_sites() -> tuple[tuple[str, int, str, str], ...]:
     immutable package tree, so caching avoids parsing all ~1,683 ``.py`` files
     four times without dropping a single assertion.
     """
+    prefilter_tokens = tuple(_NAMES | {"system", "run", "call", "check_call", "Popen"})
     found: list[tuple[str, int, str, str]] = []
     for path in sorted(PACKAGE.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: every `_classify` and `_shell_remover` match requires
+        # one of `_NAMES` or a shell-runner call name to appear in the source.
+        if not any(tok in source for tok in prefilter_tokens):
+            continue
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        owners = _qualname_index(tree)
+        tree = ast.parse(source, filename=rel)
         aliases = _import_aliases(tree)
+        matched: list[tuple[int, str]] = []
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             label = _classify(node, aliases) or _shell_remover(node)
             if label is None:
                 continue
-            found.append((rel, node.lineno, label, owners.get(node.lineno, "<module>")))
+            matched.append((node.lineno, label))
+        if not matched:
+            continue
+        owners = _qualname_index(tree)
+        for lineno, label in matched:
+            found.append((rel, lineno, label, owners.get(lineno, "<module>")))
     return tuple(found)
 
 

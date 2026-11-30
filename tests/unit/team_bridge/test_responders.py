@@ -1401,7 +1401,14 @@ def _gate_r3_hash_hits(root: Path) -> list[str]:
         if ".".join(parts) == _RUNNER_MODULE:
             continue
         package = parts[:-1] if parts[-1] != "__init__" else parts[:-1]
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: outside `responders/` itself (where relative imports
+        # and `.spawner.spawn` live), a hit requires either `responders` or
+        # `ResponderRunner` in the source text.
+        in_pkg = ".".join(package).startswith(_RESPONDERS_PKG)
+        if not in_pkg and "responders" not in source and "ResponderRunner" not in source:
+            continue
+        tree = ast.parse(source, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 if node.level:
@@ -1512,13 +1519,18 @@ def _gate_s17_uid_hits(root: Path) -> list[str]:
     import ast
 
     hits: list[str] = []
+    s17_tokens = ("responders", "isolation", *_S17_GATED_NAMES)
     for path in sorted((root / "local_operator").rglob("*.py")):
         rel = path.relative_to(root)
         parts = list(rel.with_suffix("").parts)
         if ".".join(parts) in _JAIL_MODULES:
             continue
         package = parts[:-1]
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        in_pkg = ".".join(package).startswith(_RESPONDERS_PKG)
+        if not in_pkg and not any(tok in source for tok in s17_tokens):
+            continue
+        tree = ast.parse(source, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 if node.level:

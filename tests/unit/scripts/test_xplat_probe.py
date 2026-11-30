@@ -737,3 +737,29 @@ def test_traceback_block_excludes_an_unjoined_earlier_traceback() -> None:
     text = f"{_TB}\nQUOTED\nunrelated output\n{_TB}\nLAST\n"
     out = xplat_probe._traceback_block(text)
     assert "LAST" in out and "QUOTED" not in out
+
+
+def test_parallel_jobs_preserve_canonical_probe_order_and_isolated_sandboxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--jobs N` runs probes concurrently in distinct HOME subdirs and preserves order."""
+    seen_homes: dict[str, str] = {}
+
+    def probe_slow(env: dict[str, str]) -> xplat_probe.Result:
+        time.sleep(0.05)
+        seen_homes["slow"] = env["HOME"]
+        return xplat_probe.Result("fake.slow", "PASS", "ok")
+
+    def probe_fast(env: dict[str, str]) -> xplat_probe.Result:
+        seen_homes["fast"] = env["HOME"]
+        return xplat_probe.Result("fake.fast", "PASS", "ok")
+
+    monkeypatch.setattr(xplat_probe, "_sandbox_root", lambda: tmp_path)
+    monkeypatch.setattr(xplat_probe, "PROBES", (probe_slow, probe_fast))
+    target = tmp_path / "matrix.json"
+    rc = xplat_probe.main(["--jobs", "2", "--json", str(target), "--keep"])
+    assert rc == 0
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert [r["name"] for r in payload["results"]] == ["fake.slow", "fake.fast"]
+    assert seen_homes["slow"] != seen_homes["fast"]
+    assert payload["counts"] == {"PASS": 2}

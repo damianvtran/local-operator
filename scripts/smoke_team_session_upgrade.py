@@ -13,6 +13,7 @@ import contextlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -34,6 +35,7 @@ from smoke_wheel import (
     _reap,
     _run,
     _tail,
+    _uv_install_env,
     _without_inherited_python_env,
 )
 
@@ -453,23 +455,76 @@ def resume_over_mesh(owner, viewer, owner_id, cases):
 
 
 def install(python, device, spec, expected):
-    result = _run(
-        [
-            str(python),
-            "-m",
-            "pip",
-            "--isolated",
-            "install",
-            "--disable-pip-version-check",
-            "--index-url",
-            INDEX_URL,
-            spec,
-        ],
-        env=device.env,
-        cwd=device.root,
-        timeout=RUNTIME_TIMEOUT,
-        label=f"install {spec}",
-    )
+    uv_bin = shutil.which("uv") if os.environ.get("LOP_SMOKE_USE_UV") == "1" else None
+    if uv_bin:
+        # `uv pip install` accepts direct wheel URLs (without `#sha256=...`
+        # fragment; verify the sha256 ourselves before passing to uv if present
+        # or pass a local cached file so pinned bytes are still cryptographically
+        # verified!).
+        uv_spec = spec
+        if "#sha256=" in spec:
+            import hashlib
+            import urllib.request as _urlreq
+
+            url, expected_sha = spec.split("#sha256=", 1)
+            cache_root = (
+                Path(os.environ.get("UV_CACHE_DIR") or (device.root / ".wheel-cache"))
+                / "upgrade-smoke-wheels"
+            )
+            cache_root.mkdir(parents=True, exist_ok=True)
+            wheel_name = url.rsplit("/", 1)[-1]
+            cached_whl = cache_root / wheel_name
+            if (
+                not cached_whl.is_file()
+                or hashlib.sha256(cached_whl.read_bytes()).hexdigest() != expected_sha
+            ):
+                tmp_whl = cached_whl.with_suffix(".tmp")
+                with _urlreq.urlopen(url, timeout=RUNTIME_TIMEOUT) as resp:  # noqa: S310
+                    data = resp.read()
+                actual_sha = hashlib.sha256(data).hexdigest()
+                require(
+                    actual_sha == expected_sha,
+                    f"sha256 mismatch for {wheel_name}: got {actual_sha}, expected {expected_sha}",
+                )
+                tmp_whl.write_bytes(data)
+                tmp_whl.replace(cached_whl)
+            uv_spec = str(cached_whl)
+        result = _run(
+            [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--default-index",
+                INDEX_URL,
+                "--reinstall-package",
+                "local-operator",
+                uv_spec,
+            ],
+            env=_uv_install_env(device.env),
+            cwd=device.root,
+            timeout=RUNTIME_TIMEOUT,
+            label=f"uv install {spec}",
+        )
+    else:
+        result = _run(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "--isolated",
+                "install",
+                "--disable-pip-version-check",
+                "--index-url",
+                INDEX_URL,
+                spec,
+            ],
+            env=device.env,
+            cwd=device.root,
+            timeout=RUNTIME_TIMEOUT,
+            label=f"install {spec}",
+        )
     require(
         result.returncode == 0,
         f"wheel install failed: {_tail(result.stdout)}\n{_tail(result.stderr)}",
@@ -532,8 +587,9 @@ def main():
         root = Path(directory)
         runtime = args.venv or root / "venv"
         if args.venv is None:
+            use_uv = os.environ.get("LOP_SMOKE_USE_UV") == "1" and bool(shutil.which("uv"))
             with _without_inherited_python_env():
-                venv.EnvBuilder(with_pip=True, symlinks=True).create(runtime)
+                venv.EnvBuilder(with_pip=not use_uv, symlinks=True).create(runtime)
         run(runtime / "bin/python", runtime / "bin/lop", root, args.wheel)
 
 

@@ -570,11 +570,13 @@ _PR_MATRIX_EXPR_RE = re.compile(
     r"(?:github\.event_name\s*==\s*'pull_request'"
     r"|\(\s*github\.event_name\s*==\s*'pull_request'\s*\|\|\s*"
     r"\(\s*github\.event_name\s*==\s*'schedule'\s*&&\s*"
-    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)\s*\))\s*"
+    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)"
+    r"(?:\s*\|\|\s*needs\.precondition\.outputs\.release_bump_batch\s*==\s*'true')?\s*\))\s*"
     r"&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _DYNAMIC_SHARD_EXPR_RE = re.compile(
-    r"^\$\{\{\s*fromJSON\(\s*needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
+    r"^\$\{\{\s*fromJSON\(\s*(?:needs\.precondition\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*)?"
+    r"needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _PR_BOOL_EXPR_RE = re.compile(r"^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*\}\}$")
 
@@ -1290,10 +1292,11 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
     if "--cov-append" in ordinary_run or ".coverage." in ordinary_run:
         problems.append("the ordinary run must not append or rename coverage data")
     # #4074: shard 0 only, and only when full or a serial-control file is in the tiered plan.
-    if (
-        serial.get("if")
-        != "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false'"
-    ):
+    expected_serial_if = (
+        "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' "
+        "&& needs.precondition.outputs.run_serial_controls != 'false'"
+    )
+    if serial.get("if") != expected_serial_if:
         problems.append(f"the serial step must run on shard 0 only, has if={serial.get('if')!r}")
     if serial.get("continue-on-error"):
         problems.append("the serial step must not continue-on-error")
@@ -3877,12 +3880,14 @@ def test_pr_merge_gate_path_still_runs_every_shard() -> None:
     unit_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
         "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.unit != 'false' && "
-        "needs.changes.outputs.run_unit != 'false'"
+        "needs.changes.outputs.run_unit != 'false' && "
+        "needs.precondition.outputs.run_unit != 'false'"
     )
     e2e_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
         "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.tui != 'false' && "
-        "needs.changes.outputs.run_e2e != 'false'"
+        "needs.changes.outputs.run_e2e != 'false' && "
+        "needs.precondition.outputs.run_e2e != 'false'"
     )
     assert " ".join(jobs["test"]["if"].split()) == unit_gate
     assert " ".join(jobs["tui-e2e"]["if"].split()) == e2e_gate
@@ -5112,8 +5117,11 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
     assert jobs["test"]["outputs"] == {
         "gate_base": "${{ needs.changes.outputs.gate_base }}",
         # #4074: pass-through so `coverage-report` (needs: test only) can skip itself
-        "lane": "${{ needs.changes.outputs.lane }}",
-        "run_coverage": "${{ needs.changes.outputs.run_coverage }}",
+        "lane": "${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}",
+        "run_coverage": (
+            "${{ needs.precondition.outputs.release_bump_batch == 'true' "
+            "&& 'false' || needs.changes.outputs.run_coverage }}"
+        ),
     }
     # The greppable per-job line the requester asked for, and the comment
     # that tells a log reader how to check it.

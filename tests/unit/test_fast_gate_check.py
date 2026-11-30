@@ -960,3 +960,102 @@ def test_batch_cron_skips_release_bump_tip_when_parent_already_covered(serve, tm
     }
     code, out, o = cli(serve(routes), tmp_path, *HOURLY, "--run-id", str(ME))
     assert (code, o["superseded"]) == (0, "true") and "HOURLY SKIP" in out, out
+
+
+def test_verified_release_bump_emits_batch_and_last_green_base_when_parent_batched(serve, tmp_path):
+    """When HEAD^ was batched, verified 1-line release bumps run 3.13/Linux incremental delta."""
+    ancestor = "9" * 40
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA, event="push")]
+        },
+        attempt(77): BATCHED,
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?branch=main&status=success": {
+            "workflow_runs": [
+                {
+                    **full_run(88, sha=ancestor, event="schedule"),
+                    "created_at": "2026-11-30T10:00:00Z",
+                    "run_started_at": "2026-11-30T10:00:00Z",
+                    "updated_at": "2026-11-30T10:15:00Z",
+                }
+            ]
+        },
+        attempt(88): GREEN_BATCH,
+        f"/repos/{REPO}/compare/{ancestor}...{PARENT_SHA}": {"status": "ahead", "commits": []},
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (
+        code,
+        o["ok"],
+        o["superseded"],
+        o["release_bump_skip"],
+        o["release_bump_batch"],
+        o["release_bump_base"],
+    ) == (0, "true", "false", "false", "true", ancestor), (out, o)
+    assert "RELEASE BUMP BATCH" in out
+
+
+def test_release_check_accepts_green_batch_or_incremental_run_on_verified_bump(serve, tmp_path):
+    incremental_jobs = {
+        "jobs": [
+            {"name": "precondition", "conclusion": "success"},
+            {"name": "changes", "conclusion": "success"},
+            {"name": "test (3.13, 0)", "conclusion": "success"},
+            {"name": "coverage-report", "conclusion": "skipped"},
+            {"name": "tui-e2e", "conclusion": "skipped"},
+            {"name": "Merge gate (full suite)", "conclusion": "success"},
+        ]
+    }
+    for jobs in (GREEN_BATCH, incremental_jobs):
+        routes = {
+            FULL: {"workflow_runs": [full_run(99, sha=SHA, event="push")]},
+            attempt(99): jobs,
+            f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        }
+        code, out, _ = cli(serve(routes), tmp_path, *RELEASE)
+        assert code == 0 and "RELEASE CHECK OK" in out, out
+
+    # Non-bump commit MUST still be refused when only incremental/batch jobs ran.
+    routes = {
+        FULL: {"workflow_runs": [full_run(99, sha=SHA, event="push")]},
+        attempt(99): incremental_jobs,
+        f"/repos/{REPO}/commits/{SHA}": {
+            "sha": SHA,
+            "commit": {"message": "feat: ordinary commit"},
+            "parents": [{"sha": PARENT_SHA}],
+            "files": [{"filename": "local_operator/cli.py", "status": "modified"}],
+        },
+    }
+    code, out, _ = cli(serve(routes), tmp_path, *RELEASE)
+    assert code == 1 and "RELEASE CHECK FAILED" in out, out
+
+
+def test_plan_release_bump_delta_tiers_and_fails_safe():
+    from scripts import fast_gate_check as fgc
+
+    # Inert-only delta -> Tier 0 skip
+    inert = fgc._plan_release_bump_delta(["docs/README.md", "extension/manifest.json"])
+    assert inert["lane"] == "skip" and inert["run_unit"] == "false" and inert["run_e2e"] == "false"
+
+    # Small localized non-e2e prod delta -> 1 unit shard, no e2e
+    small = fgc._plan_release_bump_delta(["local_operator/teams/resume.py"])
+    assert small["lane"] == "release_bump_tiered"
+    assert small["shards_json"] == "[0]" and small["run_e2e"] == "false"
+
+    # TUI/session prod delta -> e2e smoke enabled
+    tui = fgc._plan_release_bump_delta(["local_operator/tui/widgets/foo.py"])
+    assert tui["lane"] == "release_bump_tiered" and tui["run_e2e"] == "true"
+
+    # Hard denylist / conftest / scripts / truncated (>=300) -> fail-safe full 3.13/Linux
+    for risky in (
+        None,
+        ["pyproject.toml"],
+        ["tests/conftest.py"],
+        ["local_operator/config.py"],
+        [".github/workflows/ci.yml"],
+        ["scripts/ci_scope.py"],
+        [f"local_operator/teams/f{i}.py" for i in range(45)],
+    ):
+        assert fgc._plan_release_bump_delta(risky) == {}, risky

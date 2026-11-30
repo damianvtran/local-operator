@@ -208,18 +208,32 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Restore cached mobile web bundle
+        id: mobile_web_cache
+        if: ${{ steps.tag-check.outputs.skip_build == 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: local_operator/mobile/web/dist
+          key: mobile-web-dist-v1-${{ hashFiles('local_operator/mobile/web/package.json', 'local_operator/mobile/web/pnpm-lock.yaml', 'local_operator/mobile/web/index.html', 'local_operator/mobile/web/vite.config.*', 'local_operator/mobile/web/tsconfig*.json', 'local_operator/mobile/web/src/**', 'local_operator/mobile/web/public/**') }}
+
       - name: Build the mobile web bundle
         if: ${{ steps.tag-check.outputs.skip_build == 'false' }}
+        env:
+          MOBILE_WEB_CACHE_HIT: ${{ steps.mobile_web_cache.outputs.cache-hit }}
         run: |
-          # The phone UI ships inside the wheel; build it before python -m build
-          # so setuptools package-data picks up local_operator/mobile/web/dist.
-          corepack enable
-          # packageManager in local_operator/mobile/web/package.json pins the
-          # exact pnpm; corepack reads it, so no floating @latest here.
-          cd local_operator/mobile/web
-          corepack install
-          pnpm install --frozen-lockfile
-          pnpm build
+          if [ "${MOBILE_WEB_CACHE_HIT:-}" = "true" ] && [ -f local_operator/mobile/web/dist/index.html ]; then
+            echo "Reusing cached mobile web bundle (local_operator/mobile/web/dist/index.html present)"
+          else
+            # The phone UI ships inside the wheel; build it before python -m build
+            # so setuptools package-data picks up local_operator/mobile/web/dist.
+            corepack enable
+            # packageManager in local_operator/mobile/web/package.json pins the
+            # exact pnpm; corepack reads it, so no floating @latest here.
+            cd local_operator/mobile/web
+            corepack install
+            pnpm install --frozen-lockfile
+            pnpm build
+          fi
 
       - name: Build release distributions
         if: ${{ steps.tag-check.outputs.skip_build == 'false' }}
@@ -308,6 +322,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
       - name: Retrieve release distributions
         uses: actions/download-artifact@v8
         with:
@@ -315,6 +335,8 @@ jobs:
           path: dist/
 
       - name: Install and start the release wheel
+        env:
+          LOP_SMOKE_USE_UV: "1"
         run: python scripts/smoke_wheel.py --wheel dist/local_operator-*-py3-none-any.whl
 
   # ---------------------------------------------------------------------------
