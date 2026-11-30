@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -9,6 +13,142 @@ from typing import Any
 # A recovery probe is not the healthy turn loop. Match the existing five-minute
 # residency sweep cadence so parking never turns an outage into a prompt storm.
 GOAL_RETRY_S = 300.0
+
+#: Flat derived index directory under ``<config_dir>/wakes/`` holding one tiny
+#: ``<session_id>.json`` marker per active goal session plus ``.indexed-v1``.
+#: ``sessions/<id>/goal.json`` remains the authoritative record (preserving
+#: downgrade round-trips and ``session_dir`` mtime).
+GOALS_INDEX_DIRNAME = "goals"
+GOALS_INDEX_SENTINEL = ".indexed-v1"
+
+#: Low-frequency self-heal sweep cadence in the supervisor so goal records
+#: written by an older CLI build (that does not update ``wakes/goals/``) still
+#: converge without reintroducing a per-tick ``sessions/*`` scan.
+GOAL_INDEX_SELF_HEAL_S = 1800.0
+
+
+def goals_index_dir(config_dir: Path) -> Path:
+    return Path(config_dir) / "wakes" / GOALS_INDEX_DIRNAME
+
+
+def goal_index_sentinel_path(config_dir: Path) -> Path:
+    return goals_index_dir(config_dir) / GOALS_INDEX_SENTINEL
+
+
+def is_goal_index_ready(config_dir: Path) -> bool:
+    return goal_index_sentinel_path(config_dir).is_file()
+
+
+def _valid_goal_session_id(session_id: str) -> bool:
+    return (
+        bool(session_id)
+        and session_id not in {".", ".."}
+        and not any(ch in session_id for ch in ("/", "\\", "\0"))
+    )
+
+
+def sync_goal_index_entry(
+    config_dir: Path, session_id: str, payload: Mapping[str, Any]
+) -> None:
+    """Best-effort sync of ``<config_dir>/wakes/goals/<session_id>.json``.
+
+    Creates/replaces the marker when ``payload.get("status") == "active"`` and
+    unlinks it for terminal or inactive statuses. Never raises so the
+    authoritative ``sessions/<sid>/goal.json`` write is never disrupted.
+    """
+    if not _valid_goal_session_id(session_id):
+        return
+    directory = goals_index_dir(config_dir)
+    target = directory / f"{session_id}.json"
+    status = payload.get("status")
+    if status == "active":
+        data = json.dumps(
+            {"session_id": session_id, "status": "active"},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{session_id}.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, target)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        except OSError:
+            return
+    else:
+        with contextlib.suppress(OSError):
+            target.unlink()
+
+
+def backfill_goal_index(config_dir: Path) -> None:
+    """Populate ``<config_dir>/wakes/goals/`` from ``sessions/*/goal.json`` + ``.indexed-v1``.
+
+    Called by the wake supervisor on startup when ``.indexed-v1`` is absent and
+    on its low-frequency self-heal cadence. No-op when ``sessions/`` does not
+    exist yet so fresh installs stay clean.
+    """
+    from local_operator.resume import GOAL_SIDECAR_NAME, read_goal_record
+
+    root = Path(config_dir)
+    sessions_dir = root / "sessions"
+    if not sessions_dir.is_dir():
+        return
+    directory = goals_index_dir(root)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    active_ids: set[str] = set()
+    try:
+        for goal_file in sessions_dir.glob(f"*/{GOAL_SIDECAR_NAME}"):
+            session_dir = goal_file.parent
+            sid = session_dir.name
+            if not _valid_goal_session_id(sid) or session_dir.is_symlink():
+                continue
+            record = read_goal_record(session_dir)
+            if record and record.get("status") == "active":
+                active_ids.add(sid)
+                sync_goal_index_entry(root, sid, record)
+    except OSError:
+        return
+    # Reconcile stale markers without racing a concurrent active goal write:
+    # re-check authoritative ``goal.json`` before unlinking any marker we did
+    # not observe during the glob.
+    try:
+        with os.scandir(directory) as it:
+            existing_names = [entry.name for entry in it]
+    except OSError:
+        existing_names = []
+    for name in existing_names:
+        if not name.endswith(".json") or name.startswith("."):
+            continue
+        sid = name[: -len(".json")]
+        if sid in active_ids or not _valid_goal_session_id(sid):
+            continue
+        current = read_goal_record(sessions_dir / sid)
+        if not current or current.get("status") != "active":
+            with contextlib.suppress(OSError):
+                (directory / name).unlink()
+    sentinel = goal_index_sentinel_path(root)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".indexed.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(b"1\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, sentinel)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except OSError:
+        return
 
 
 def retry_at(session_dir: Path) -> int | None:
@@ -97,26 +237,66 @@ def permits_wake(directory: Path, due: int) -> bool:
     )
 
 
-def candidates(config_dir: Path, index: Mapping[str, Any]) -> list[tuple[str, str, int]]:
-    """Find persisted goals, including those that never had an armed wake row."""
-    from local_operator.resume import GOAL_SIDECAR_NAME, read_goal_record
+def _candidate_row(
+    directory: Path, index: Mapping[str, Any]
+) -> tuple[str, str, int] | None:
+    """Evaluate one session directory against authoritative ``goal.json``."""
+    from local_operator.resume import read_goal_record
     from local_operator.session.compression import has_transcript
     from local_operator.wakes.store import is_held
 
-    rows = []
-    for goal_file in (config_dir / "sessions").glob(f"*/{GOAL_SIDECAR_NAME}"):
-        directory = goal_file.parent
-        entry = index.get(directory.name) or {}
-        if not isinstance(entry, dict) or is_held(entry) or directory.is_symlink():
-            continue
+    entry = index.get(directory.name) or {}
+    if not isinstance(entry, dict) or is_held(entry) or directory.is_symlink():
+        return None
+    try:
+        if (due := retry_at(directory)) is None or not has_transcript(directory):
+            return None
+        if not entry.get("parked_at") and legacy_stopped(directory):
+            return None
+    except OSError:
+        return None
+    record = read_goal_record(directory) or {}
+    cwd = entry.get("cwd") or record.get("cwd")
+    return (directory.name, cwd if isinstance(cwd, str) else "", due)
+
+
+def candidates(config_dir: Path, index: Mapping[str, Any]) -> list[tuple[str, str, int]]:
+    """Find persisted goals, including those that never had an armed wake row.
+
+    When ``<config_dir>/wakes/goals/.indexed-v1`` exists, scans ONLY the flat
+    derived goal index (O(active goals)) and reads each session's authoritative
+    ``sessions/<sid>/goal.json`` without mutating disk. Falls back to
+    ``sessions.glob("*/goal.json")`` when ``.indexed-v1`` is absent so
+    pre-upgrade stores and hand-written test fixtures continue to work.
+    """
+    from local_operator.resume import GOAL_SIDECAR_NAME
+
+    root = Path(config_dir)
+    sessions_dir = root / "sessions"
+    candidate_dirs: list[Path] = []
+    use_index = is_goal_index_ready(root)
+    if use_index:
         try:
-            if (due := retry_at(directory)) is None or not has_transcript(directory):
-                continue
-            if not entry.get("parked_at") and legacy_stopped(directory):
-                continue
+            with os.scandir(goals_index_dir(root)) as it:
+                names = sorted(entry.name for entry in it)
         except OSError:
-            continue
-        record = read_goal_record(directory) or {}
-        cwd = entry.get("cwd") or record.get("cwd")
-        rows.append((directory.name, cwd if isinstance(cwd, str) else "", due))
+            use_index = False
+        else:
+            for name in names:
+                if not name.endswith(".json") or name.startswith("."):
+                    continue
+                sid = name[: -len(".json")]
+                if not _valid_goal_session_id(sid):
+                    continue
+                candidate_dirs.append(sessions_dir / sid)
+
+    if not use_index:
+        for goal_file in sessions_dir.glob(f"*/{GOAL_SIDECAR_NAME}"):
+            candidate_dirs.append(goal_file.parent)
+
+    rows: list[tuple[str, str, int]] = []
+    for directory in candidate_dirs:
+        row = _candidate_row(directory, index)
+        if row is not None:
+            rows.append(row)
     return rows
