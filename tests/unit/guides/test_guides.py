@@ -1123,11 +1123,13 @@ def test_configuration_guide_names_the_real_instructions_file() -> None:
 
 def test_system_prompt_demands_a_guide_read_before_acting() -> None:
     # A soft "may appear" was not enough to make the protocol fire on a real
-    # configuration question; the rule has to be imperative.
+    # configuration question; the rule stays imperative for harness conventions
+    # while not stalling urgent direct work on unneeded guides.
     text = render_template("system.md", {})
 
     assert "guide://<name>" in text
-    assert "MUST" in text
+    assert "Read a relevant `guide://<name>`" in text
+    assert "Use the authoritative guide, not code search." in text
 
 
 def test_the_guide_resolver_never_raises_on_an_unreadable_body(tmp_path: Path) -> None:

@@ -76,7 +76,7 @@
   "cmd": "cd ~/minervaai/infrastructure; for r in services terraform-cloud-bootstrap; do cd $r; rm -rf build; done",
   "cwd": ".",
   "base": {
-   "unrelated": "HIGH",
+   "unrelated": "LOW",
    "owner": "LOW"
   }
  },

@@ -475,9 +475,9 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "pattern, never an entry of a session directory.",
     ),
     "local_operator/guardrails/classify.py": (
-        6,
+        7,
         "_CONFIG_FILE, _SECRETS_DIRNAME, _SESSIONS_DIRNAME, _STATE_DIRNAME, "
-        "_LEDGER_DIRNAME and _LEDGER_FILENAME "
+        "_LEDGER_DIRNAME, _LEDGER_FILENAME and _PROTECTED_STATE_FILENAMES "
         "name protected state-root paths used for static deletion classification, "
         "not entries to copy within an individual session directory. In particular "
         "sessions names the parent of session directories, not a session child.",

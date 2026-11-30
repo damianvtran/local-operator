@@ -1639,3 +1639,15 @@ async def test_the_kernel_is_given_the_scratchpad_path_in_three_arms(tmp_path, m
     raw, nested = await _kernel_scratch_env(sparse)
     assert raw == "<ABSENT>"
     assert nested == "<ABSENT>"
+
+
+@pytest.mark.asyncio
+async def test_eval_default_timeout_120s_and_timeout_hint(tmp_path) -> None:
+    """Default eval timeout is 120s and timeout errors suggest timeout=300 or background=true."""
+    from local_operator.tools.eval import EVAL_DEFAULT_TIMEOUT_SECONDS
+
+    assert EVAL_DEFAULT_TIMEOUT_SECONDS == 120.0
+    ctx = ToolContext(cwd=str(tmp_path), session_id="eval-timeout-hint")
+    res = await _call(ctx, "import time; time.sleep(5)", timeout=1.0)
+    assert res.is_error is True
+    assert "timeout=300" in res.text and "background=true" in res.text

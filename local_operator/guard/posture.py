@@ -244,7 +244,7 @@ def values_digest(values: Mapping[str, str]) -> str:
 #: ``sha256sum`` of any one file). A test pins this against the shipped set, so
 #: a deliberate edit to a default updates the digest in the same change; any
 #: other difference -- an edited install tree -- reads as "not intact".
-BUILTIN_POLICY_SHA256: Final = "b85c0fc1231e621711b627e1f24d906e0c5f949224c71c906932fcac8307389c"
+BUILTIN_POLICY_SHA256: Final = "115bca87565130cd11818c963b03f0265dc1dd8305c6a7d58698cb6cffc0e8cd"
 
 
 def _builtin_digest() -> str | None:

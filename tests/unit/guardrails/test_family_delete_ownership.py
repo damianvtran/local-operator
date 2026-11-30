@@ -364,14 +364,15 @@ async def test_field_case_sibling_cleanup_settles_without_the_judge(
     judge = _Judge()
     outcome = await _check(home, FIELD_REMOVE, C, judge)
     if ignored:
-        reason = "2 ignored entries the guard cannot prove regenerable"
+        # Sensitive ignored entry (.env inside _ignore_only) routes to Risk.HIGH
+        # (judge) without cleanup_hold=True.
         assert verdict.risk is Risk.HIGH and len(verdict.targets) == len(REPOS)
-        assert all(t.cleanup_hold and reason in t.reason for t in verdict.targets)
-        assert outcome is not None and outcome.blocked and reason in outcome.text
+        assert all(not t.cleanup_hold and "ignored entr" in t.reason for t in verdict.targets)
+        assert outcome is not None and outcome.blocked
     else:
         assert verdict.risk is Risk.LOW, verdict.reasons
         assert outcome is None or not outcome.blocked, outcome and outcome.text
-    assert judge.prompts == []
+        assert judge.prompts == []
 
 
 @pytest.mark.asyncio
@@ -471,14 +472,19 @@ def test_regenerable_ignored_output_is_shed_only_by_the_owning_family(
     (wt / "node_modules" / "pkg").mkdir(parents=True)
     (wt / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1\n")
     _restamp(wt)
+    # Non-sensitive build output (node_modules) sheds on plain removal for any
+    # clean idle worktree; sensitive ignored files (.env) still route to HIGH
+    # for sibling/unrelated removers.
     verdict = _rank(home, _remove(wt), remover)
-    target = verdict.targets[0]
+    assert verdict.risk is Risk.LOW, verdict.reasons
     if held:
-        assert target.cleanup_hold, verdict.reasons
-        assert "ignored entry the guard cannot prove regenerable" in target.reason
-    else:
-        assert not target.cleanup_hold, verdict.reasons
-        assert verdict.risk is Risk.LOW, verdict.reasons
+        with (infra / "services" / ".git" / "info" / "exclude").open("a") as fh:
+            fh.write(".env\n")
+        (wt / ".env").write_text("SECRET=1\n")
+        env_verdict = _rank(home, _remove(wt), remover)
+        assert env_verdict.risk is Risk.HIGH, env_verdict.reasons
+        assert not env_verdict.targets[0].cleanup_hold
+        assert "ignored entr" in env_verdict.targets[0].reason
 
 
 def test_child_removes_parents_tree_with_unverified_ignored_files(home: Path, infra: Path) -> None:
