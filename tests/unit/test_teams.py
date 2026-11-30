@@ -306,27 +306,24 @@ def test_manager_preamble_states_the_projects_tracking_duty(registry: TeamRegist
     ) in team.manager_preamble()
 
 
-def test_manager_preamble_carries_the_operator_gated_status_rule(registry: TeamRegistry) -> None:
-    """A team's manager role may be custom and never read ``agent_seeds/manager.md``,
-    so the preamble repeats the Operator-gated rule: an operator wait with no ask
-    queues one instead of being parked, and "nothing needs you" is reserved for
-    when no operator gate is open."""
+def test_manager_preamble_keeps_block_classification_without_a_status_footer(
+    registry: TeamRegistry,
+) -> None:
     team = registry.create_team(
         TeamEditFields(name="gated", manager="manager", members=[TeamMember(role="coder")])
     )
     brief = team.manager_preamble()
-    assert 'Every end-of-turn status carries an "Operator-gated" section' in brief
-    assert "(ii) operator, NO ask -> `ask` now if you hold `ask`" in brief
-    # No ask hook (subagent-launched manager): state it in the closing instead.
-    assert "else state it in your closing as an open question for the operator" in brief
-    assert "never park it silently" in brief
-    assert "One ask per gate: cite its id, never ask per wake or status" in brief
-    for needle in ("(iii) external", "(iv) deliberately not started"):
-        assert needle in brief, needle
-    assert 'Say "nothing needs you" only when (i) and (ii) are both empty.' in brief
-    assert "`operator:`, `external:` or `deliberate:`" in brief
-    assert 'never "report quietly"' in brief
-    assert "status on material deltas (open operator gates always count)" in brief
+    assert "status on material deltas." in brief
+    assert "Operator-gated" not in brief
+    for rule in (
+        "`operator:`, `external:` or `deliberate:`",
+        "external waits still record who to chase and when/how",
+        "deliberate holds still record why work was not started",
+        "ask once now if you hold `ask`",
+        "otherwise state the question and your recommendation in your first closing on that gate",
+        "Never proceed past required approval",
+    ):
+        assert rule in brief
 
 
 def test_the_two_manager_prompts_agree_on_the_projects_duty(registry: TeamRegistry) -> None:

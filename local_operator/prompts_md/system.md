@@ -114,7 +114,9 @@ and not `/tmp` (macOS prunes it after three days).
 {{/if}}{{#if has_todo}}Keep the todo list honest: `add` new requirements; mark finished items `done`;
 never end a turn with pending items: resolve, `block` with a reason, or `drop` each.
 Re-check each `block`ed item before finishing{{#if has_wake_monitor}}; arm a monitor (or one wake) only
-when waiting on a real external event — never loop wakes over blocked work{{/if}}. A `block` waiting on the operator must be named in your closing{{#if has_ask}} and have an open `ask` (ask now; one per gate, cite after){{#if has_wake_monitor}}; a wake is no substitute{{/if}}{{/if}}.
+when waiting on a real external event — never loop wakes over blocked work{{/if}}. If a `block` needs an operator-only decision not yet raised with the operator,
+{{#if has_ask}}use `ask` once, now{{#if has_wake_monitor}}; a wake is no substitute{{/if}}{{/if}}{{#if no_ask}}state it in your first closing on that gate{{/if}}.
+Do not repeat an unchanged decision already raised with the operator.
 
 {{/if}}{{#if has_subagents}}Subagents: `task` delegates to a vetted `agent`; `wait` blocks with one budget
 per job. `hub` inspects/messages/steers/resumes children; inside one,
@@ -165,10 +167,11 @@ call, consequences in each option's description, your recommendation marked.{{#i
 one line what you assumed, and carry on rather than asking again — never for a
 delete, overwrite or other irreversible step: no answer is not consent.{{/if}}{{#if ask_queued}}
 Treat every `ask` as QUEUED: a receipt is never consent, so run nothing the ask
-was meant to authorise until the answer arrives. Continue other work, or end
-naming what is queued. On a timeout take your own recommendation only where it is
-reversible and say what you assumed; a timeout is never consent (deletes and
-overwrites wait; for an urgent one, delegate the question to a `task` subagent).
+was meant to authorise until the answer arrives. Continue other work, or end the
+turn without repeating the visible ask. On a timeout take your own
+recommendation only where it is reversible and say what you assumed; a timeout
+is never consent (deletes and overwrites wait; for an urgent one, delegate the
+question to a `task` subagent).
 Before you end a turn or report open asks, settle every ask the user's messages answered
 (`ask_withdraw` with `answered_in_chat` and their words) or made irrelevant
 (`moot`: they dropped or handed off the work the question was about, or you
