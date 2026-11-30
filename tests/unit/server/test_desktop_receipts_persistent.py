@@ -1,0 +1,299 @@
+"""Tests for Workstream 3b: persistent WAL DesktopReceipts.
+
+Pins structural invariants:
+1. One SQLite connect + one chmod across 20 sequential claim+finish cycles and reads.
+2. Read-only probes (`recorded`, `recorded_fingerprint`) create zero files on absent stores.
+3. Mid-process DB deletion or inode replacement cleanly drops the stale handle and reopens.
+4. Idle persistent WAL connection never blocks `PRAGMA wal_checkpoint(TRUNCATE)` or sibling
+   `DesktopReceipts` instances.
+5. `close()` is idempotent and `app.py` lifespan teardown closes `app.state.desktop_receipts`
+   unconditionally (even when another teardown step raises).
+6. When wired to `ServerExecutors`, receipt writes run on the `interactive` (`lop-io-fast`) lane
+   without blocking behind saturated background workers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+import threading
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from local_operator.server.app import app, lifespan
+from local_operator.server.utils import desktop_receipts as receipts_mod
+from local_operator.server.utils.desktop_receipts import DesktopReceipts, ReceiptConflict
+from local_operator.server.utils.executors import ServerExecutors
+from tests.unit.server.app_state import restored_app_state
+
+
+@pytest.mark.asyncio
+async def test_persistent_connection_opens_and_chmods_once_across_20_cycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect_calls = 0
+    chmod_calls = 0
+    real_connect = sqlite3.connect
+    real_chmod = os.chmod
+
+    def counted_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(*args, **kwargs)
+
+    def counted_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        nonlocal chmod_calls
+        if Path(path) == receipts.path:
+            chmod_calls += 1
+        real_chmod(path, mode, *args, **kwargs)
+
+    receipts = DesktopReceipts(tmp_path)
+    monkeypatch.setattr(receipts_mod.sqlite3, "connect", counted_connect)
+    monkeypatch.setattr(receipts_mod.os, "chmod", counted_chmod)
+    try:
+        for i in range(20):
+
+            async def op(idx: int = i) -> dict[str, Any]:
+                return {"index": idx}
+
+            result = await receipts.run(f"sess:req-{i}", {"n": i}, op)
+            assert result == {"index": i}
+            assert receipts.recorded(f"sess:req-{i}") is True
+            assert receipts.recorded_fingerprint(f"sess:req-{i}") == DesktopReceipts.fingerprint(
+                {"n": i}
+            )
+            replay = await receipts.run(f"sess:req-{i}", {"n": i}, op)
+            assert replay == {"index": i, "replayed": True}
+
+        assert connect_calls == 1, (
+            f"expected 1 sqlite3.connect across 20 cycles, got {connect_calls}"
+        )
+        assert chmod_calls == 1, f"expected 1 os.chmod across 20 cycles, got {chmod_calls}"
+        assert receipts.path.stat().st_mode & 0o777 == 0o600
+    finally:
+        receipts.close()
+
+
+def test_reads_on_absent_store_create_nothing_and_do_not_open_connection(tmp_path: Path) -> None:
+    receipts = DesktopReceipts(tmp_path)
+    try:
+        assert receipts.recorded("missing:id") is False
+        assert receipts.recorded_fingerprint("missing:id") is None
+        assert receipts._conn is None
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        receipts.close()
+
+
+@pytest.mark.asyncio
+async def test_deletion_and_inode_replacement_reopen_cleanly(tmp_path: Path) -> None:
+    receipts = DesktopReceipts(tmp_path)
+    try:
+
+        async def op_one() -> dict[str, Any]:
+            return {"step": 1}
+
+        assert await receipts.run("k:1", {"v": 1}, op_one) == {"step": 1}
+        assert receipts._conn is not None
+        first_key = receipts._conn_key
+        assert first_key is not None
+
+        # Delete DB (and any WAL/SHM sidecars) under the open handle.
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{receipts.path}{suffix}")
+            if p.exists():
+                p.unlink()
+
+        # Read detects deletion, drops stale handle, and creates ZERO files.
+        assert receipts.recorded("k:1") is False
+        assert receipts._conn is None
+        assert not receipts.path.exists()
+
+        # Subsequent write transparently opens a fresh DB file and schema.
+        async def op_two() -> dict[str, Any]:
+            return {"step": 2}
+
+        assert await receipts.run("k:2", {"v": 2}, op_two) == {"step": 2}
+        assert receipts.recorded("k:2") is True
+        assert receipts.recorded("k:1") is False
+
+        # Atomically replace DB with a brand-new inode containing a different row.
+        replacement_path = tmp_path / "replacement.db"
+        with closing(sqlite3.connect(replacement_path)) as seed, seed:
+            seed.execute(
+                "CREATE TABLE receipts (id TEXT PRIMARY KEY, "
+                "fingerprint TEXT NOT NULL, result TEXT)"
+            )
+            seed.execute(
+                "INSERT INTO receipts VALUES (?, ?, ?)",
+                ("k:3", DesktopReceipts.fingerprint({"v": 3}), '{"step": 3}'),
+            )
+        replacement_key = (os.stat(replacement_path).st_dev, os.stat(replacement_path).st_ino)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{receipts.path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+        os.replace(replacement_path, receipts.path)
+
+        # Read observes replacement inode without holding onto the stale handle.
+        assert receipts.recorded("k:3") is True
+        assert receipts.recorded("k:2") is False
+
+        # Next write reopens onto the replacement inode cleanly.
+        async def op_four() -> dict[str, Any]:
+            return {"step": 4}
+
+        assert await receipts.run("k:4", {"v": 4}, op_four) == {"step": 4}
+        assert receipts._conn_key == replacement_key
+        assert receipts.recorded("k:3") is True
+        assert receipts.recorded("k:4") is True
+    finally:
+        receipts.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_persistent_handle_does_not_block_wal_checkpoint_or_sibling_instance(
+    tmp_path: Path,
+) -> None:
+    first = DesktopReceipts(tmp_path)
+    second = DesktopReceipts(tmp_path)
+    try:
+
+        async def op_a() -> dict[str, Any]:
+            return {"from": "first"}
+
+        async def op_b() -> dict[str, Any]:
+            return {"from": "second"}
+
+        assert await first.run("a:1", {"x": 1}, op_a) == {"from": "first"}
+        assert first.recorded("a:1") is True
+
+        # While `first` holds its idle persistent WAL handle, a second handle
+        # must be able to checkpoint WAL without busy contention AND commit writes.
+        with closing(sqlite3.connect(first.path, timeout=5)) as probe:
+            row = probe.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert row is not None and row[0] == 0, f"WAL checkpoint blocked: {row}"
+
+        assert await second.run("b:1", {"x": 2}, op_b) == {"from": "second"}
+        assert first.recorded("b:1") is True
+        assert second.recorded("a:1") is True
+        with pytest.raises(ReceiptConflict, match="different input"):
+            await first.run("b:1", {"x": 999}, op_b)
+    finally:
+        first.close()
+        second.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sigil", ["?", "#"])
+async def test_fresh_instance_read_only_probe_with_uri_delimiters(
+    tmp_path: Path, sigil: str
+) -> None:
+    root = tmp_path / f"dir{sigil}suffix"
+    writer = DesktopReceipts(root)
+    reader = DesktopReceipts(root)
+    try:
+        assert reader.recorded("s:1") is False
+        assert not writer.path.exists()
+
+        async def op() -> dict[str, Any]:
+            return {"ok": True}
+
+        await writer.run("s:1", {"body": 1}, op)
+        # Both the open-handle instance and a fresh read-only instance read the intended file.
+        assert writer.recorded("s:1") is True
+        assert reader.recorded("s:1") is True
+        assert not (tmp_path / "dir").exists()
+    finally:
+        writer.close()
+        reader.close()
+
+
+@pytest.mark.asyncio
+async def test_close_is_idempotent_and_lifespan_closes_receipts_even_on_teardown_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipts = DesktopReceipts(tmp_path / "idempotent")
+
+    async def op() -> dict[str, Any]:
+        return {"ok": True}
+
+    await receipts.run("k:1", {"a": 1}, op)
+    assert receipts._conn is not None
+    receipts.close()
+    assert receipts._conn is None
+    receipts.close()  # idempotent second call
+    # Re-usable cleanly if a caller writes again after close.
+    assert (await receipts.run("k:1", {"a": 1}, op))["replayed"] is True
+    receipts.close()
+
+    # Normal lifespan teardown closes app.state.desktop_receipts.
+    cfg = tmp_path / ".local-operator"
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    with restored_app_state(app):
+        with TestClient(app, headers={"Host": "127.0.0.1:1111"}) as client:
+            planted = DesktopReceipts(cfg)
+            portal = client.portal
+            assert portal is not None
+            portal.call(planted.run, "life:1", {"n": 1}, op)
+            assert planted._conn is not None
+            app.state.desktop_receipts = planted
+        assert planted._conn is None
+        assert getattr(app.state, "desktop_receipts", None) is None
+
+    # Teardown error path: finally: STILL closes app.state.desktop_receipts.
+    async def boom() -> None:
+        raise RuntimeError("teardown boom")
+
+    with restored_app_state(app):
+        planted_err = DesktopReceipts(cfg / "err")
+        with pytest.raises(RuntimeError, match="teardown boom"):
+            async with lifespan(app):
+                await planted_err.run("life:2", {"n": 2}, op)
+                assert planted_err._conn is not None
+                app.state.desktop_receipts = planted_err
+                app.state.desktop_auth = type("Boom", (), {"close": staticmethod(boom)})()
+        assert planted_err._conn is None
+        assert getattr(app.state, "desktop_receipts", None) is None
+
+
+@pytest.mark.asyncio
+async def test_desktop_receipts_uses_interactive_executor_when_provided(tmp_path: Path) -> None:
+    executors = ServerExecutors()
+    receipts = DesktopReceipts(tmp_path, executors=executors)
+    seen_threads: list[str] = []
+    real_claim = receipts._claim
+
+    def spy_claim(*args: Any, **kwargs: Any) -> tuple[str, dict[str, Any] | None]:
+        seen_threads.append(threading.current_thread().name)
+        return real_claim(*args, **kwargs)
+
+    receipts._claim = spy_claim  # type: ignore[method-assign]
+    all_blocked = threading.Barrier(5)
+    release = threading.Event()
+    bg_futs = [
+        executors.background.submit(lambda: (all_blocked.wait(5.0), release.wait(10.0)))
+        for _ in range(4)
+    ]
+    try:
+        await asyncio.to_thread(all_blocked.wait, 5.0)
+
+        async def op() -> dict[str, Any]:
+            return {"admitted": True}
+
+        result = await asyncio.wait_for(receipts.run("fast:1", {"x": 1}, op), timeout=2.0)
+        assert result == {"admitted": True}
+        assert seen_threads and seen_threads[0].startswith("lop-io-fast")
+    finally:
+        release.set()
+        for fut in bg_futs:
+            fut.result(timeout=5.0)
+        receipts.close()
+        executors.shutdown(wait=True, cancel_futures=True)
