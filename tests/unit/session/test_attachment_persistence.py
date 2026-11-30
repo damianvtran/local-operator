@@ -163,6 +163,106 @@ class TestTheRoundTrip:
         resumed = _session(tmp_path, registries)
         assert "Ship reviewed work." in resumed._goal_state.team_brief
 
+    @pytest.mark.parametrize("manager", ["packaged", "installed", "custom team"])
+    @pytest.mark.parametrize("has_ask", [True, False], ids=["ask", "no-ask"])
+    def test_resolved_manager_prompt_surfaces_only_new_operator_decisions(
+        self, tmp_path, registries, manager, has_ask, monkeypatch
+    ):
+        """Exercise attached/resumed instructions and the advertised ask schema together."""
+        from local_operator.agent_profiles import install_seed
+        from local_operator.asks import policy
+        from local_operator.harness.types import AgentTool, ToolContext
+        from local_operator.prompts_api import build_system_blocks
+        from local_operator.providers.clients import _tools_to_openai_responses
+        from local_operator.tools.builtin import build_ask_tool
+
+        monkeypatch.setattr(policy, "NONBLOCKING_ASK", True)
+
+        agents, teams = registries
+        first = _session(tmp_path, registries)
+        if manager == "custom team":
+            custom = agents.get_agent_by_name("auditor")
+            assert custom is not None
+            agents.set_agent_system_prompt(custom.id, "Audit the planned work.")
+            team = _team("approval-check").model_copy(update={"manager": "auditor"})
+            teams.save_team(team)
+            first.attach_team(teams.get_team_by_name("approval-check"))
+        else:
+            if manager == "installed":
+                assert install_seed("manager", registry=agents, scope="global") is not None
+            first.attach_agent_profile("manager")
+
+        resumed = _session(tmp_path, registries)
+        assert resumed.active_agent == ("auditor" if manager == "custom team" else "manager")
+
+        async def unused(*args, **kwargs):
+            raise AssertionError("prompt construction must not execute a tool")
+
+        tools = [
+            AgentTool(name=name, description=name, execute=unused) for name in ("todo", "wake")
+        ]
+        if has_ask:
+            ask = build_ask_tool(
+                ToolContext(cwd=str(tmp_path), session_id="manager", ask_user=unused)
+            )
+            assert ask is not None
+            tools.append(ask)
+        prompt = " ".join(
+            "\n".join(
+                build_system_blocks(
+                    tools,
+                    "",
+                    "",
+                    "2026-11-29",
+                    team_brief=resumed._goal_state.team_brief,
+                    agent_brief=resumed.agent_brief,
+                    interactive=has_ask,
+                    host_has_browser=False,
+                    host_has_console=False,
+                )
+            ).split()
+        )
+        if manager == "custom team":
+            assert "Audit the planned work." in prompt
+            assert "Ship reviewed work." in prompt
+        else:
+            assert "You coordinate and report. You do not implement." in prompt
+
+        obsolete = (
+            'Every end-of-turn status carries an "Operator-gated" section',
+            "open operator gates always count",
+            "must be named in your closing",
+            "one per gate, cite after",
+            'Say "nothing needs you"',
+            "end the turn saying what is queued",
+        )
+        wire_tools = {
+            tool["name"]: tool["description"] for tool in _tools_to_openai_responses(tools)
+        }
+        ask_description = wire_tools.get("ask", "")
+        assert not [rule for rule in obsolete if rule in prompt or rule in ask_description]
+        for rule in (
+            "has not been raised with the operator (a child-only report does not count)",
+            "Do not repeat an unchanged decision already raised with the operator",
+            "do not imply no decision is needed while one is still open",
+            "On a wake, re-check the gate; a wake never replaces the first ask",
+            "Do not remind the operator about settled decisions",
+            "external waits still record who to chase and when/how",
+            "deliberate holds still record why work was not started",
+            "Never proceed past required approval",
+        ):
+            assert rule in prompt
+        if has_ask:
+            assert "use `ask` once, now; a wake is no substitute" in prompt
+            assert "end the turn without repeating the visible ask" in prompt
+            assert "end the turn without repeating the ask" in ask_description
+            assert "a receipt is never consent" in prompt
+            assert "settle every ask the user's messages answered" in prompt
+        else:
+            assert "ask" not in wire_tools
+            assert "state it in your first closing on that gate" in prompt
+            assert "No `ask` tool in this session" in prompt
+
     def test_the_active_team_object_is_restored_not_just_its_name(self, tmp_path, registries):
         """``active_team`` is what every ``task`` child inherits its briefs
         from, so a restore that set only the band segment would leave a resumed

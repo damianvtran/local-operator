@@ -39003,7 +39003,8 @@ _ASK_DESCRIPTION_INLINE = (
 #:
 #: 1. the call is not the answer — the receipt says the ask is queued, and the
 #:    answer arrives later as its own turn, so the turn must NOT be spent
-#:    waiting on it;
+#:    waiting on it. The card is the message: the schema must not contradict
+#:    the system prompt by asking the model to repeat it in its closing;
 #: 2. A RECEIPT IS NOT CONSENT (design risk 1) — the whole reason this copy is
 #:    capitals, and the reason every guide that tells an agent to act after
 #:    asking carries the same rule;
@@ -39022,7 +39023,7 @@ _ASK_DESCRIPTION_QUEUED = (
     "Ask everything you need in ONE call. It returns at once with a RECEIPT; the "
     "ANSWER ARRIVES LATER, as its own turn. A RECEIPT IS NOT CONSENT: do not run "
     "anything the ask was meant to authorise until the answer arrives — continue "
-    "other work, or end the turn saying what is queued. `timeout`: 5-10 minutes "
+    "other work, or end the turn without repeating the ask. `timeout`: 5-10 minutes "
     "when someone should answer now. At most 8 asks can be open at once; "
     "duplicates are refused. "
     "Settle one with `ask_withdraw` the moment it stops mattering. "

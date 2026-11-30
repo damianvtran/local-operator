@@ -1725,6 +1725,27 @@
         "effort": null,
         "delegate": true,
         "class": null
+      },
+      {
+        "sha": "b1c422496df5dfbf61caa974862bf639664379b6",
+        "version": "1.6.20",
+        "instructions_sha256": "5a2e760ad5f72d84f9c4b858be31ab6c13f42e5bea667102db1bec696b34819b",
+        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
+        "tools": [
+          "read",
+          "glob",
+          "grep",
+          "list_variables",
+          "read_variable",
+          "bash",
+          "todo",
+          "project",
+          "web_search",
+          "web_fetch"
+        ],
+        "effort": null,
+        "delegate": true,
+        "class": null
       }
     ],
     "qa-tester": [
