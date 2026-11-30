@@ -91,7 +91,33 @@ from local_operator.display_labels import validate_label
 from local_operator.model.effort import CANONICAL_EFFORT_TIERS, TIER_EFFORTS
 from local_operator.model.suggestion import ModelNotice, resolve_model_suggestion
 from local_operator.procstate import O_BINARY
+from local_operator.stat_cache import StatFileCache
 from local_operator.types import TeamRegistryLockTimeout, TeamRegistryRecoveryError
+
+# Stat-validated YAML parse cache keyed by ``(path, st_dev, st_ino, st_size,
+# st_mtime_ns)``. Always returns a deep copy so in-place brief hydration
+# (``instructions`` / ``project``) never corrupts the cached metadata row.
+_TEAM_YAML_CACHE: StatFileCache["Team"] = StatFileCache(maxsize=1024)
+
+
+def _clone_team(team: "Team") -> "Team":
+    return team.model_copy(deep=True)
+
+
+def _load_team_yaml(path: Path) -> "Team | None":
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    if not isinstance(data, dict):
+        return None
+    # Lenient on the member overrides: a hand-edited ``tier``/``effort`` word
+    # degrades to "unset" with a warning instead of raising, because a raising
+    # row is SKIPPED below and the whole team would disappear from every
+    # listing. The id rides along so the warning is emitted once per
+    # (team, field, value) rather than on every refresh.
+    return Team.model_validate(
+        data, context={"team_load": True, "team_id": str(data.get("id") or "")}
+    )
+
 
 logger = logging.getLogger(__name__)
 
@@ -1573,22 +1599,21 @@ class TeamRegistry:
             # where the files actually live, so it is skipped as invalid
             # rather than trusted.
             path = child / "team.yml"
-            if path.is_symlink() or not path.is_file():
+            try:
+                linfo = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
                 continue
             try:
-                with path.open("r", encoding="utf-8") as handle:
-                    data = yaml.safe_load(handle) or {}
-                if not isinstance(data, dict):
-                    continue
-                # Lenient on the member overrides: a hand-edited ``tier``/
-                # ``effort`` word degrades to "unset" with a warning instead of
-                # raising, because a raising row is SKIPPED below and the whole
-                # team would disappear from every listing. The id rides along so
-                # the warning is emitted once per (team, field, value) rather
-                # than on every refresh.
-                team = Team.model_validate(
-                    data, context={"team_load": True, "team_id": str(data.get("id") or "")}
+                team = _TEAM_YAML_CACHE.get_or_load(
+                    path,
+                    _load_team_yaml,
+                    copy_fn=_clone_team,
+                    stat_result=linfo,
                 )
+                if team is None:
+                    continue
                 if team.id != child.name:
                     logger.warning(
                         "ignoring team directory %s: metadata id %s does not match",
@@ -2432,6 +2457,7 @@ class TeamRegistry:
                 raise
         except Exception as exc:
             raise Exception(f"Failed to save team metadata: {exc}") from exc
+        _TEAM_YAML_CACHE.invalidate(team_dir / "team.yml")
         self._teams[team_id] = team
         self._briefs_loaded.add(team_id)
         return team
@@ -2560,6 +2586,7 @@ class TeamRegistry:
                 raise ValueError("refusing to delete a symlinked team row")
             if team_dir.exists():
                 shutil.rmtree(team_dir)
+            _TEAM_YAML_CACHE.invalidate(team_dir / "team.yml")
             self._teams.pop(team_id)
             self._briefs_loaded.discard(team_id)
 

@@ -61,9 +61,39 @@ from local_operator.server.models.schemas import (
     ModelListResponse,
     ProviderListResponse,
 )
+from local_operator.server.utils.executors import run_interactive
 
 router = APIRouter(tags=["Models"])
 logger = logging.getLogger("local_operator.server.routes.models")
+
+#: Maximum number of provider model probes running concurrently on ``GET /v1/models``.
+PROVIDER_PROBE_CONCURRENCY = 4
+
+#: Per-provider deadline so one stalled upstream cannot wedge ``GET /v1/models``.
+PROVIDER_PROBE_TIMEOUT_S = 15.0
+
+
+def _static_provider_entries(provider_id: str) -> List[ModelEntry] | None:
+    """Return static registry entries for I/O-free providers, or ``None``."""
+    table: dict[str, ModelInfo] | None = {
+        "google": google_models,
+        "kimi": kimi_models,
+        "mistral": mistral_models,
+        "alibaba": qwen_models,
+        "xai": xai_models,
+        "zai": glm_models,
+    }.get(provider_id)
+    if table is None:
+        return None
+    return [
+        ModelEntry(
+            id=model_name,
+            name=model_info.name,
+            provider=provider_id,
+            info=model_info,
+        )
+        for model_name, model_info in table.items()
+    ]
 
 
 async def _vertex_listing_credential(
@@ -265,6 +295,7 @@ async def list_providers(
     },
 )
 async def list_models(
+    request: Request,
     config_manager: ConfigManager = Depends(get_config_manager),
     provider_auth_store: AuthStore = Depends(get_provider_auth_store),
     query_params: ModelListQueryParams = Depends(),
@@ -277,6 +308,7 @@ async def list_models(
     if the API key is configured. Results can be filtered by provider and sorted by field.
 
     Args:
+        request: Current FastAPI request (provides priority-isolated interactive pool)
         config_manager: Dependency for the config root the store readers resolve under
         query_params: Query parameters for filtering and sorting models
 
@@ -302,9 +334,14 @@ async def list_models(
         else:
             providers_to_check = SupportedHostingProviders
 
-        # Add models from each provider
-        for provider_detail in providers_to_check:
-            if provider_detail.id == "anthropic":
+        # Bound concurrent upstream/discovery probes so an all-provider request
+        # overlaps independent providers instead of summing N sequential
+        # timeouts, while preserving deterministic ``providers_to_check`` order.
+        semaphore = asyncio.Semaphore(PROVIDER_PROBE_CONCURRENCY)
+
+        async def _probe_provider_io(provider_id: str) -> List[ModelEntry]:
+            entries: List[ModelEntry] = []
+            if provider_id == "anthropic":
                 # The registry's rows, layered under Anthropic's own listing:
                 # a model released today appears without a catalogue edit, and
                 # the shared discovery cache keeps repeated reads at disk speed
@@ -313,30 +350,34 @@ async def list_models(
                 # source -- this listing quotes no prices -- and every field
                 # the listing omits falls through to it.
                 api_key = await provider_auth_store.get_api_key("anthropic")
-                rows, _ = await asyncio.to_thread(available_models, "anthropic", api_key=api_key)
+                rows, _ = await run_interactive(
+                    request.app, available_models, "anthropic", api_key=api_key
+                )
                 for row in rows:
                     fallback = anthropic_models.get(row.id) or ModelInfo(
                         id=row.id, name=row.name or row.id, description="Unknown model"
                     )
                     info = info_from_discovered_model("anthropic", row.id, row, fallback)
-                    models.append(
+                    entries.append(
                         ModelEntry(id=row.id, name=info.name, provider="anthropic", info=info)
                     )
-            elif provider_detail.id == "deepseek":
+            elif provider_id == "deepseek":
                 # Share native discovery's authenticated inventory/cache with
                 # the picker. Never resurrect retired static ids on this older
                 # HTTP surface or resolve metadata under a second credential.
                 api_key = await provider_auth_store.get_api_key("deepseek")
-                rows, _ = await asyncio.to_thread(available_models, "deepseek", api_key=api_key)
+                rows, _ = await run_interactive(
+                    request.app, available_models, "deepseek", api_key=api_key
+                )
                 for row in rows:
                     fallback = deepseek_models.get(row.id) or ModelInfo(
                         id=row.id, name=row.name or row.id, description="Unknown model"
                     )
                     info = info_from_discovered_model("deepseek", row.id, row, fallback)
-                    models.append(
+                    entries.append(
                         ModelEntry(id=row.id, name=info.name, provider="deepseek", info=info)
                     )
-            elif provider_detail.id == "bedrock":
+            elif provider_id == "bedrock":
                 # Without this branch the provider loop matched nothing and
                 # Bedrock silently contributed zero rows, so Settings' default-
                 # model picker (which reads this route) offered no Bedrock
@@ -347,27 +388,22 @@ async def list_models(
                 # every other first-party provider here. ``read_only`` so this
                 # authoring read never moves a running session's stickiness.
                 controller = ProviderController(provider_auth_store, config_manager.config_dir)
-                api_key, _, _ = await controller.listing_credential("bedrock", read_only=True)
-                rows, _ = await asyncio.to_thread(available_models, "bedrock", api_key=api_key)
+                try:
+                    api_key, _, _ = await controller.listing_credential("bedrock", read_only=True)
+                finally:
+                    controller.close()
+                rows, _ = await run_interactive(
+                    request.app, available_models, "bedrock", api_key=api_key
+                )
                 for row in rows:
                     fallback = bedrock_models.get(row.id) or ModelInfo(
                         id=row.id, name=row.name or row.id, description="Unknown model"
                     )
                     info = info_from_discovered_model("bedrock", row.id, row, fallback)
-                    models.append(
+                    entries.append(
                         ModelEntry(id=row.id, name=info.name, provider="bedrock", info=info)
                     )
-            elif provider_detail.id == "google":
-                for model_name, model_info in google_models.items():
-                    models.append(
-                        ModelEntry(
-                            id=model_name,
-                            name=model_info.name,
-                            provider=provider_detail.id,
-                            info=model_info,
-                        )
-                    )
-            elif provider_detail.id == "google-vertex":
+            elif provider_id == "google-vertex":
                 # Share Vertex AI's live publisher listing + models.dev price
                 # enrichment with the TUI/desktop picker so newly released
                 # Gemini models appear on `/v1/models?provider=google-vertex`
@@ -378,7 +414,8 @@ async def list_models(
                 api_key, is_oauth, project_id = await _vertex_listing_credential(
                     provider_auth_store
                 )
-                rows, _ = await asyncio.to_thread(
+                rows, _ = await run_interactive(
+                    request.app,
                     available_models,
                     "google-vertex",
                     api_key=api_key,
@@ -388,7 +425,9 @@ async def list_models(
                 )
                 vertex_def = get_provider_definition("google-vertex")
                 if vertex_def is not None:
-                    enriched_map = await asyncio.to_thread(_enrich_prices, [(vertex_def, rows)])
+                    enriched_map = await run_interactive(
+                        request.app, _enrich_prices, [(vertex_def, rows)]
+                    )
                     rows = enriched_map.get("google-vertex", rows)
                 for row in rows:
                     fallback = google_models.get(row.id) or ModelInfo(
@@ -397,7 +436,7 @@ async def list_models(
                         description="Model listed by Google Vertex AI",
                     )
                     info = info_from_discovered_model("google-vertex", row.id, row, fallback)
-                    models.append(
+                    entries.append(
                         ModelEntry(
                             id=row.id,
                             name=info.name,
@@ -405,27 +444,7 @@ async def list_models(
                             info=info,
                         )
                     )
-            elif provider_detail.id == "kimi":
-                for model_name, model_info in kimi_models.items():
-                    models.append(
-                        ModelEntry(
-                            id=model_name,
-                            name=model_info.name,
-                            provider=provider_detail.id,
-                            info=model_info,
-                        )
-                    )
-            elif provider_detail.id == "mistral":
-                for model_name, model_info in mistral_models.items():
-                    models.append(
-                        ModelEntry(
-                            id=model_name,
-                            name=model_info.name,
-                            provider=provider_detail.id,
-                            info=model_info,
-                        )
-                    )
-            elif provider_detail.id in LOCAL_PROVIDER_IDS:
+            elif provider_id in LOCAL_PROVIDER_IDS:
 
                 def local_entries(provider: str) -> list[ModelEntry]:
                     try:
@@ -456,38 +475,48 @@ async def list_models(
 
                 # Native metadata reads share discovery's deadline and cache;
                 # no synchronous HTTP may block the FastAPI event loop.
-                models.extend(await asyncio.to_thread(local_entries, provider_detail.id))
-            elif provider_detail.id == "openai":
+                entries.extend(await run_interactive(request.app, local_entries, provider_id))
+            elif provider_id == "openai":
                 # Settings' authoring list must see the same native inventory as
                 # composer/TUI. A bare get_api_key loses OAuth kind and account
                 # scope, sends subscription tokens to the public API, and lets
                 # the API cache impersonate a different account's catalogue.
                 controller = ProviderController(provider_auth_store, config_manager.config_dir)
-                shared = await controller.shared_catalogue("openai")
-                if shared is not None:
-                    rows, status = shared
-                    is_oauth = True  # Native metadata semantics, NOT a local bearer.
-                    if status not in {"ok", "cached"}:
-                        if query_params.provider:
-                            raise HTTPException(
-                                status_code=503,
-                                detail={
-                                    "code": (
-                                        "catalogue_unsupported"
-                                        if status == "unsupported"
-                                        else "owner_unavailable"
-                                    ),
-                                    "message": "catalogue metadata unavailable",
-                                },
-                            )
-                        # Match other failed per-provider sources: omit only its
-                        # rows in an all-provider request, never fake readiness.
-                        continue
-                else:
-                    api_key, is_oauth, account_id = await controller.listing_credential(
-                        "openai", read_only=True
-                    )
-                    rows, status = await asyncio.to_thread(
+                api_key: str | None = None
+                is_oauth = False
+                account_id: str | None = None
+                rows = []
+                status = ""
+                try:
+                    shared = await controller.shared_catalogue("openai")
+                    if shared is not None:
+                        rows, status = shared
+                        is_oauth = True  # Native metadata semantics, NOT a local bearer.
+                        if status not in {"ok", "cached"}:
+                            if query_params.provider:
+                                raise HTTPException(
+                                    status_code=503,
+                                    detail={
+                                        "code": (
+                                            "catalogue_unsupported"
+                                            if status == "unsupported"
+                                            else "owner_unavailable"
+                                        ),
+                                        "message": "catalogue metadata unavailable",
+                                    },
+                                )
+                            # Match other failed per-provider sources: omit only its
+                            # rows in an all-provider request, never fake readiness.
+                            return []
+                    else:
+                        api_key, is_oauth, account_id = await controller.listing_credential(
+                            "openai", read_only=True
+                        )
+                finally:
+                    controller.close()
+                if shared is None:
+                    rows, status = await run_interactive(
+                        request.app,
                         available_models,
                         "openai",
                         api_key=api_key,
@@ -524,51 +553,26 @@ async def list_models(
                                 ),
                             }
                         )
-                    models.append(
+                    entries.append(
                         ModelEntry(
                             id=row.id,
                             name=info.name,
-                            provider=provider_detail.id,
+                            provider=provider_id,
                             info=info,
                         )
                     )
-            elif provider_detail.id == "alibaba":
-                for model_name, model_info in qwen_models.items():
-                    models.append(
-                        ModelEntry(
-                            id=model_name,
-                            name=model_info.name,
-                            provider=provider_detail.id,
-                            info=model_info,
-                        )
-                    )
-            elif provider_detail.id == "xai":
-                for model_name, model_info in xai_models.items():
-                    models.append(
-                        ModelEntry(
-                            id=model_name,
-                            name=model_info.name,
-                            provider=provider_detail.id,
-                            info=model_info,
-                        )
-                    )
-            elif provider_detail.id == "zai":
-                for model_name, model_info in glm_models.items():
-                    models.append(
-                        ModelEntry(
-                            id=model_name,
-                            name=model_info.name,
-                            provider=provider_detail.id,
-                            info=model_info,
-                        )
-                    )
-            elif provider_detail.id == "openrouter":
+            elif provider_id == "openrouter":
                 # Then try to get OpenRouter models if API key is configured.
                 # provider_env_key is store-first, so a LOP_PROVIDER_OPENROUTER_API_KEY
                 # row saved by `lop credential update` wins over an ambient export.
                 from local_operator.providers.registry import provider_env_key
 
-                raw_key = provider_env_key("openrouter", base=config_manager.config_dir)
+                raw_key = await run_interactive(
+                    request.app,
+                    provider_env_key,
+                    "openrouter",
+                    base=config_manager.config_dir,
+                )
                 if raw_key:
                     try:
                         # Create the OpenRouter client. The client takes a
@@ -581,7 +585,9 @@ async def list_models(
                         # every route -- /health included -- so the desktop app showed
                         # "Server is offline" after sign-in. Same reason as the
                         # to_thread calls above.
-                        openrouter_models = await asyncio.to_thread(client.list_models)
+                        openrouter_models = await run_interactive(
+                            request.app, client.list_models
+                        )
 
                         # Add OpenRouter models
                         for model in openrouter_models.data:
@@ -622,7 +628,7 @@ async def list_models(
                                 ),
                             )
 
-                            models.append(
+                            entries.append(
                                 ModelEntry(
                                     id=model.id,
                                     name=model.name,
@@ -633,28 +639,27 @@ async def list_models(
                     except Exception as e:
                         # Continue without OpenRouter models
                         logger.exception(f"Error fetching OpenRouter models: {e}")
-                        pass
-            elif provider_detail.id == "radient":
+            elif provider_id == "radient":
                 # Then try to get Radient models if API key is configured
                 from local_operator.providers.radient_credentials import (
                     resolve_radient_credential,
                 )
 
-                api_key = await resolve_radient_credential(
+                radient_api_key = await resolve_radient_credential(
                     config_manager.config_dir,
                     env_config.radient_api_base_url,
                     store=provider_auth_store,
                 )
-                if api_key:
+                if radient_api_key:
                     try:
                         # Create the Radient client
                         client = RadientClient(
-                            api_key=api_key, base_url=env_config.radient_api_base_url
+                            api_key=radient_api_key, base_url=env_config.radient_api_base_url
                         )
 
                         # Get the list of models
                         # Off the event loop, as for OpenRouter above.
-                        radient_models = await asyncio.to_thread(client.list_models)
+                        radient_models = await run_interactive(request.app, client.list_models)
 
                         # Add Radient models
                         for model in radient_models.data:
@@ -693,7 +698,7 @@ async def list_models(
                                 ),
                             )
 
-                            models.append(
+                            entries.append(
                                 ModelEntry(
                                     id=model.id,
                                     name=model.name,
@@ -704,7 +709,34 @@ async def list_models(
                     except Exception as e:
                         # Continue without Radient models
                         logger.exception(f"Error fetching Radient models: {e}")
-                        pass
+            return entries
+
+        async def _probe_provider(provider_detail: ProviderDetail) -> List[ModelEntry]:
+            static = _static_provider_entries(provider_detail.id)
+            if static is not None:
+                return static
+            async with semaphore:
+                try:
+                    return await asyncio.wait_for(
+                        _probe_provider_io(provider_detail.id),
+                        timeout=PROVIDER_PROBE_TIMEOUT_S,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "Timed out fetching models for provider %s after %.1fs",
+                        provider_detail.id,
+                        PROVIDER_PROBE_TIMEOUT_S,
+                    )
+                    return []
+
+        probe_results = await asyncio.gather(
+            *(_probe_provider(provider_detail) for provider_detail in providers_to_check),
+            return_exceptions=True,
+        )
+        for result in probe_results:
+            if isinstance(result, BaseException):
+                raise result
+            models.extend(result)
 
         # Sort the models based on the sort parameter and direction
         if query_params.sort == ModelListQuerySort.ID:

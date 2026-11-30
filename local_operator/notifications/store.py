@@ -43,7 +43,9 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -174,6 +176,52 @@ SESSION_ID_PATTERN = (
 )
 
 _T = TypeVar("_T")
+
+# Process-local bounded inode memos skipping redundant schema / WAL checks on
+# already-verified ``notifications.db`` files. Strictly keyed by
+# ``(realpath, st_dev, st_ino)`` so deleted/recreated/quarantined DBs miss and
+# re-verify automatically, and never populated for absent or version-0 files.
+_SCHEMA_MEMO_LOCK = threading.Lock()
+_SCHEMA_MEMO_MAX = 32
+_VERIFIED_READ_INODES: OrderedDict[tuple[str, int, int], None] = OrderedDict()
+_VERIFIED_WRITE_INODES: OrderedDict[tuple[str, int, int], None] = OrderedDict()
+
+
+def _inode_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (os.path.realpath(path), info.st_dev, info.st_ino)
+
+
+def _memo_contains(
+    memo: OrderedDict[tuple[str, int, int], None], key: tuple[str, int, int]
+) -> bool:
+    with _SCHEMA_MEMO_LOCK:
+        if key not in memo:
+            return False
+        memo.move_to_end(key)
+        return True
+
+
+def _memo_add(
+    memo: OrderedDict[tuple[str, int, int], None], key: tuple[str, int, int]
+) -> None:
+    with _SCHEMA_MEMO_LOCK:
+        memo[key] = None
+        memo.move_to_end(key)
+        while len(memo) > _SCHEMA_MEMO_MAX:
+            memo.popitem(last=False)
+
+
+def _memo_evict_path(path: Path) -> None:
+    resolved = os.path.realpath(path)
+    with _SCHEMA_MEMO_LOCK:
+        for memo in (_VERIFIED_READ_INODES, _VERIFIED_WRITE_INODES):
+            stale = [key for key in memo if key[0] == resolved]
+            for key in stale:
+                memo.pop(key, None)
 
 
 def store_path(config_dir: Path | str) -> Path:
@@ -559,6 +607,7 @@ class NotificationStore:
         a fresh file would be applied to it. Best-effort — a file we cannot move
         still gets the recreate attempt, and the caller logs which happened.
         """
+        _memo_evict_path(self.path)
         stamp = int(time.time())
         moved: Path | None = None
         for suffix in ("", "-wal", "-shm"):
@@ -577,14 +626,25 @@ class NotificationStore:
     def _connect_once(self) -> sqlite3.Connection:
         """One connection attempt: create, migrate, adopt WAL."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
+        key = _inode_key(self.path)
+        if key is None:
             # Private before SQLite writes anything: item bodies are the
             # operator's own findings (metrics, PR names, abuse attempts).
             self.path.touch(mode=0o600)
+            key = _inode_key(self.path)
         conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_S)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            if key is not None and _memo_contains(_VERIFIED_WRITE_INODES, key):
+                # Schema, added columns, and WAL mode are already verified for
+                # this exact inode. Keep the cheap primary-key meta lookup so an
+                # external test/operator reset of the backfill flag still runs.
+                if not conn.execute(
+                    "SELECT 1 FROM meta WHERE k=?", (CLEANUP_META_KEY,)
+                ).fetchone():
+                    self._cleanup_remote_backfill(conn)
+                return conn
             if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
@@ -604,8 +664,18 @@ class NotificationStore:
             # The column LIST is the contract; the version is not.
             self._ensure_columns(conn)
             self._cleanup_remote_backfill(conn)
-            self._adopt_wal(conn)
+            wal_ok = self._adopt_wal(conn)
+            verified_key = _inode_key(self.path)
+            if verified_key is not None:
+                _memo_add(_VERIFIED_READ_INODES, verified_key)
+                if wal_ok:
+                    _memo_add(_VERIFIED_WRITE_INODES, verified_key)
             return conn
+        except sqlite3.DatabaseError as error:
+            if _is_corrupt(error):
+                _memo_evict_path(self.path)
+            conn.close()
+            raise
         except BaseException:
             conn.close()
             raise
@@ -803,13 +873,15 @@ class NotificationStore:
         return self._write(body, "undo_remote_backfill_cleanup")
 
     @staticmethod
-    def _adopt_wal(conn: sqlite3.Connection) -> None:
+    def _adopt_wal(conn: sqlite3.Connection) -> bool:
         """Best-effort WAL; a store that cannot convert keeps working as is."""
         conn.execute(f"PRAGMA busy_timeout={_WAL_BUSY_TIMEOUT_MS}")
         try:
-            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            return row is not None and str(row[0]).lower() == "wal"
         except sqlite3.Error as error:
             logger.debug("notifications: WAL conversion deferred: %s", error)
+            return False
         finally:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
 
@@ -820,7 +892,8 @@ class NotificationStore:
         a machine where no agent has notified yet, and a reader that created it
         would move the doorbell it is about to be woken by.
         """
-        if not self.path.exists():
+        key = _inode_key(self.path)
+        if key is None:
             return None
         conn = sqlite3.connect(
             f"{self.path.as_uri()}?mode=ro", uri=True, timeout=_CONNECT_TIMEOUT_S
@@ -828,6 +901,8 @@ class NotificationStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            if _memo_contains(_VERIFIED_READ_INODES, key):
+                return conn
             if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 1:
                 # A placeholder a first writer has not populated yet.
                 conn.close()
@@ -843,6 +918,12 @@ class NotificationStore:
             if any(column not in present for column, _ in _ADDED_COLUMNS):
                 conn.close()
                 return self._connect_once()
+            _memo_add(_VERIFIED_READ_INODES, key)
+        except sqlite3.DatabaseError as error:
+            if _is_corrupt(error):
+                _memo_evict_path(self.path)
+            conn.close()
+            raise
         except BaseException:
             conn.close()
             raise
@@ -881,7 +962,12 @@ class NotificationStore:
             if conn is None:
                 return empty
             with closing(conn):
-                return body(conn)
+                try:
+                    return body(conn)
+                except sqlite3.DatabaseError as error:
+                    if _is_corrupt(error):
+                        _memo_evict_path(self.path)
+                    raise
 
         return self._retry(run, what)
 
@@ -1337,6 +1423,42 @@ class NotificationStore:
             return int(unread), (int(row[0]) - 1 if row is not None else 0)
 
         return self._read(body, (0, 0), "counts")
+
+    def counts_and_ref_states(
+        self, refs: Sequence[str]
+    ) -> tuple[int, int, dict[str, dict[str, Any]]]:
+        """Read ``(unread_count, high_water, ref_states)`` in ONE read-only SQLite snapshot.
+
+        Combines :meth:`counts` and :meth:`ref_states` into a single explicit
+        read transaction on one connection so ``/notifications/count`` never
+        opens ``notifications.db`` twice and both halves observe one consistent
+        WAL snapshot. Returns ``(0, 0, {})`` without creating anything when the
+        database file does not exist.
+        """
+        wanted = [ref for ref in refs if isinstance(ref, str)]
+
+        def body(conn: sqlite3.Connection) -> tuple[int, int, dict[str, dict[str, Any]]]:
+            conn.execute("BEGIN")
+            try:
+                unread = conn.execute(
+                    "SELECT COUNT(*) FROM items WHERE dismissed_at IS NULL AND read_rev < revision"
+                ).fetchone()[0]
+                row = conn.execute("SELECT v FROM meta WHERE k='next_seq'").fetchone()
+                high_water = int(row[0]) - 1 if row is not None else 0
+                out: dict[str, dict[str, Any]] = {}
+                # Chunked under SQLite's default variable limit.
+                for start in range(0, len(wanted), 500):
+                    chunk = wanted[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    for ref_row in conn.execute(
+                        f"SELECT ref, read_at, seq FROM ref_state WHERE ref IN ({marks})", chunk
+                    ):
+                        out[str(ref_row["ref"])] = dict(ref_row)
+                return int(unread), high_water, out
+            finally:
+                conn.rollback()
+
+        return self._read(body, (0, 0, {}), "counts_and_ref_states")
 
     def session_counts(self, *, through_seq: int | None = None) -> dict[str, dict[str, int]]:
         """Per session: undismissed notify rows and their unread subset, ONE query.
