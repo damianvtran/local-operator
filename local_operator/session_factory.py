@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import functools
 import inspect
 import json
@@ -2796,6 +2797,61 @@ def _attach_classification(
         hooks.classifier = None
 
 
+@dataclass(frozen=True)
+class _PrefetchedRosterIO:
+    """Read-only disk/registry outputs fetched off-loop for one classification call.
+
+    Populated inside :func:`_prefetch_roster_io` on a worker thread (which never
+    receives or mutates ``_KnowledgeHooks``) and bound via
+    :data:`_PREFETCHED_ROSTER_IO` strictly for the synchronous event-loop
+    :func:`_classification_request` call that consumes it.
+    """
+
+    skill_roots: tuple[Any, ...]
+    skill_config_dir: Path | None
+    world_root: Path | None
+    prev_skills_fp: tuple[object, ...] | None
+    registry: Any
+    skills_fp: tuple[object, ...] | None
+    projects_fp: tuple[int, float] | None
+    discovered_checked: bool
+    discovered_skills: tuple[Any, ...] | None
+    project_rows: tuple[_ClassificationCandidate, ...] | None
+
+    def matches_skills(self, hooks: _KnowledgeHooks) -> bool:
+        return (
+            tuple(getattr(hooks, "skill_roots", ()) or ()) == self.skill_roots
+            and hooks.skill_config_dir == self.skill_config_dir
+            and hooks.world_root == self.world_root
+        )
+
+
+_PREFETCHED_ROSTER_IO: contextvars.ContextVar[_PrefetchedRosterIO | None] = contextvars.ContextVar(
+    "_PREFETCHED_ROSTER_IO", default=None
+)
+
+
+def _skills_fingerprint_for_roots(
+    roots: Sequence[Any],
+    *,
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+) -> tuple[object, ...] | None:
+    if not roots:
+        return None
+    try:
+        from local_operator.skills.discovery import roots_fingerprint
+
+        return roots_fingerprint(
+            list(roots),
+            config_dir=skill_config_dir,
+            boundary=world_root,
+        )
+    except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
+        logger.debug("classification: skill fingerprint failed", exc_info=True)
+        return None
+
+
 def _skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
     """The skill tree's change-detector, or ``None`` when there is nothing to watch.
 
@@ -2812,20 +2868,29 @@ def _skills_fingerprint(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
     raises: a filesystem fault reads as "no fingerprint", which costs a refresh
     rather than a turn.
     """
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and prefetched.matches_skills(hooks):
+        return prefetched.skills_fp
     roots = list(getattr(hooks, "skill_roots", ()) or ())
-    if not roots:
+    return _skills_fingerprint_for_roots(
+        roots,
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+    )
+
+
+def _projects_fingerprint_for_registry(registry: Any) -> tuple[int, float] | None:
+    if registry is None:
         return None
     try:
-        from local_operator.skills.discovery import roots_fingerprint
-
-        return roots_fingerprint(
-            roots,
-            config_dir=hooks.skill_config_dir,
-            boundary=hooks.world_root,
-        )
+        fast_fingerprint = getattr(registry, "projects_fingerprint", None)
+        if callable(fast_fingerprint):
+            return cast(tuple[int, float], fast_fingerprint())
+        projects = registry.list_projects()
     except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
-        logger.debug("classification: skill fingerprint failed", exc_info=True)
+        logger.debug("classification: project fingerprint failed", exc_info=True)
         return None
+    return (len(projects), max((project.updated_at for project in projects), default=0.0))
 
 
 def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
@@ -2849,18 +2914,10 @@ def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
     next read, and a delete of an invisible row changes nothing a session could
     have been told about. The signal is an optimisation, never a gate (m2).
     """
-    registry = hooks.project_registry
-    if registry is None:
-        return None
-    try:
-        fast_fingerprint = getattr(registry, "projects_fingerprint", None)
-        if callable(fast_fingerprint):
-            return cast(tuple[int, float], fast_fingerprint())
-        projects = registry.list_projects()
-    except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
-        logger.debug("classification: project fingerprint failed", exc_info=True)
-        return None
-    return (len(projects), max((project.updated_at for project in projects), default=0.0))
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if prefetched is not None and hooks.project_registry is prefetched.registry:
+        return prefetched.projects_fp
+    return _projects_fingerprint_for_registry(hooks.project_registry)
 
 
 def _refresh_knowledge_freshness(hooks: _KnowledgeHooks) -> tuple[object, ...] | None:
@@ -2957,6 +3014,29 @@ def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandi
     return roster
 
 
+def _discover_skills_for_roots(
+    roots: Sequence[Any],
+    *,
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+) -> list[Any] | None:
+    try:
+        from local_operator.skills.discovery import discover_skills
+
+        if skill_config_dir is None:
+            discovered, _warnings = discover_skills(list(roots), boundary=world_root)
+        else:
+            discovered, _warnings = discover_skills(
+                list(roots),
+                boundary=world_root,
+                config_dir=skill_config_dir,
+            )
+    except Exception:  # noqa: BLE001 — the roster must survive a scan fault
+        logger.debug("classification: live skill rescan failed", exc_info=True)
+        return None
+    return list(discovered) if discovered else None
+
+
 def _current_skill_resources(hooks: _KnowledgeHooks) -> list[Any]:
     """The router's resources, plus whatever the skill tree has gained since it indexed.
 
@@ -2987,22 +3067,22 @@ def _current_skill_resources(hooks: _KnowledgeHooks) -> list[Any]:
         or fingerprint == hooks.skills_fingerprint
     ):
         return known
-    try:
-        from local_operator.skills.discovery import discover_skills
-
-        if hooks.skill_config_dir is None:
-            discovered, _warnings = discover_skills(
-                list(hooks.skill_roots), boundary=hooks.world_root
-            )
-        else:
-            discovered, _warnings = discover_skills(
-                list(hooks.skill_roots),
-                boundary=hooks.world_root,
-                config_dir=hooks.skill_config_dir,
-            )
-    except Exception:  # noqa: BLE001 — the roster must survive a scan fault
-        logger.debug("classification: live skill rescan failed", exc_info=True)
-        return known
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.discovered_checked
+        and prefetched.matches_skills(hooks)
+        and hooks.skills_fingerprint == prefetched.prev_skills_fp
+    ):
+        discovered = (
+            list(prefetched.discovered_skills) if prefetched.discovered_skills is not None else None
+        )
+    else:
+        discovered = _discover_skills_for_roots(
+            list(hooks.skill_roots),
+            skill_config_dir=hooks.skill_config_dir,
+            world_root=hooks.world_root,
+        )
     if not discovered:
         return known
     hooks.skills_by_name.update({skill.name: skill for skill in discovered})
@@ -3197,28 +3277,7 @@ _PROJECT_ROSTER_LIMIT = 12
 _PROJECT_ROSTER_DESCRIPTION_LIMIT = 160
 
 
-def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidate]:
-    """The ``project`` kind's rows: the operator's newest projects (§8).
-
-    ``updated_at`` desc, ties broken by name (deterministic across runs), capped
-    at :data:`_PROJECT_ROSTER_LIMIT`. The description is ``"<status> · <desc>"``
-    — the status leads because it is what a decision usually turns on (a
-    ``done``/``archived`` project is rarely where a message's work goes) — and a
-    project with no description is its status alone, never a dangling separator.
-
-    The description is COLLAPSED to one line (``" ".join(text.split())``), not
-    merely stripped: it is the first free text any candidate kind carries, and a
-    description containing a newline would forge a block line — one carrying
-    ``</resource_recommendations>`` would close the advisory block and spill the
-    rest into the prompt as top-level text (review round 1, blocker). Collapsing
-    makes the row exactly one line, so the tag can never be closed from inside;
-    the 160-char bound is applied AFTER the collapse so it bounds what travels.
-
-    Provenance: operator-authored text routed back to the operator's own model —
-    the §6-accepted case of a user skill's description (see
-    ``_ClassificationCandidate``) — never remote-authored.
-    """
-    registry = hooks.project_registry
+def _project_roster_rows_for_registry(registry: Any) -> list[_ClassificationCandidate]:
     if registry is None:
         return []
     try:
@@ -3245,6 +3304,37 @@ def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidat
     return rows
 
 
+def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidate]:
+    """The ``project`` kind's rows: the operator's newest projects (§8).
+
+    ``updated_at`` desc, ties broken by name (deterministic across runs), capped
+    at :data:`_PROJECT_ROSTER_LIMIT`. The description is ``"<status> · <desc>"``
+    — the status leads because it is what a decision usually turns on (a
+    ``done``/``archived`` project is rarely where a message's work goes) — and a
+    project with no description is its status alone, never a dangling separator.
+
+    The description is COLLAPSED to one line (``" ".join(text.split())``), not
+    merely stripped: it is the first free text any candidate kind carries, and a
+    description containing a newline would forge a block line — one carrying
+    ``</resource_recommendations>`` would close the advisory block and spill the
+    rest into the prompt as top-level text (review round 1, blocker). Collapsing
+    makes the row exactly one line, so the tag can never be closed from inside;
+    the 160-char bound is applied AFTER the collapse so it bounds what travels.
+
+    Provenance: operator-authored text routed back to the operator's own model —
+    the §6-accepted case of a user skill's description (see
+    ``_ClassificationCandidate``) — never remote-authored.
+    """
+    prefetched = _PREFETCHED_ROSTER_IO.get()
+    if (
+        prefetched is not None
+        and prefetched.project_rows is not None
+        and hooks.project_registry is prefetched.registry
+    ):
+        return list(prefetched.project_rows)
+    return _project_roster_rows_for_registry(hooks.project_registry)
+
+
 def _mcp_capability_hint(server: str) -> str:
     """The harness-owned capability line for one configured MCP server (§6).
 
@@ -3259,6 +3349,102 @@ def _mcp_capability_hint(server: str) -> str:
     from local_operator.mcp.resources import _CAPABILITY_HINTS
 
     return _CAPABILITY_HINTS.get(server.casefold(), _MCP_DEFAULT_CAPABILITY)
+
+
+def _prefetch_roster_io(
+    *,
+    index: Any,
+    known_skills_len: int,
+    mcp_server_names: tuple[str, ...],
+    tool_roster: tuple[_ClassificationCandidate, ...],
+    skill_roots: tuple[Any, ...],
+    skill_config_dir: Path | None,
+    world_root: Path | None,
+    prev_skills_fp: tuple[object, ...] | None,
+    registry: Any,
+    has_cached_roster: bool,
+    cached_key: tuple[Any, ...] | None,
+) -> _PrefetchedRosterIO:
+    """Run all filesystem/registry roster I/O off-loop without touching ``hooks``."""
+    skills_fp = _skills_fingerprint_for_roots(
+        skill_roots,
+        skill_config_dir=skill_config_dir,
+        world_root=world_root,
+    )
+    projects_fp = _projects_fingerprint_for_registry(registry)
+    expected_key: tuple[Any, ...] = (
+        index,
+        known_skills_len,
+        mcp_server_names,
+        skills_fp,
+        projects_fp,
+        tool_roster,
+    )
+    if has_cached_roster and cached_key == expected_key:
+        return _PrefetchedRosterIO(
+            skill_roots=skill_roots,
+            skill_config_dir=skill_config_dir,
+            world_root=world_root,
+            prev_skills_fp=prev_skills_fp,
+            registry=registry,
+            skills_fp=skills_fp,
+            projects_fp=projects_fp,
+            discovered_checked=False,
+            discovered_skills=None,
+            project_rows=None,
+        )
+    discovered: list[Any] | None = None
+    if skills_fp is not None and prev_skills_fp is not None and skills_fp != prev_skills_fp:
+        discovered = _discover_skills_for_roots(
+            skill_roots,
+            skill_config_dir=skill_config_dir,
+            world_root=world_root,
+        )
+    project_rows = tuple(_project_roster_rows_for_registry(registry))
+    return _PrefetchedRosterIO(
+        skill_roots=skill_roots,
+        skill_config_dir=skill_config_dir,
+        world_root=world_root,
+        prev_skills_fp=prev_skills_fp,
+        registry=registry,
+        skills_fp=skills_fp,
+        projects_fp=projects_fp,
+        discovered_checked=True,
+        discovered_skills=tuple(discovered) if discovered is not None else None,
+        project_rows=project_rows,
+    )
+
+
+async def _classification_request_async(
+    hooks: _KnowledgeHooks, query: str
+) -> _RecommendationRequest:
+    """Build a classification request with all disk/registry I/O off the event loop.
+
+    Only immutable inputs and the thread-safe ``ProjectRegistry`` cross into the
+    worker thread; every read and mutation of ``_KnowledgeHooks`` (including
+    ``skills_by_name`` and roster cache updates) happens on the event-loop thread.
+    """
+    index = hooks.index
+    known_skills_len = len(getattr(index, "skills", ()) or ())
+    prefetched = await asyncio.to_thread(
+        _prefetch_roster_io,
+        index=index,
+        known_skills_len=known_skills_len,
+        mcp_server_names=tuple(hooks.mcp_server_names),
+        tool_roster=hooks.tool_roster,
+        skill_roots=tuple(getattr(hooks, "skill_roots", ()) or ()),
+        skill_config_dir=hooks.skill_config_dir,
+        world_root=hooks.world_root,
+        prev_skills_fp=hooks.skills_fingerprint,
+        registry=hooks.project_registry,
+        has_cached_roster=hooks.classification_roster is not None,
+        cached_key=hooks.classification_roster_key,
+    )
+    token = _PREFETCHED_ROSTER_IO.set(prefetched)
+    try:
+        return _classification_request(hooks, query)
+    finally:
+        _PREFETCHED_ROSTER_IO.reset(token)
 
 
 def _classification_request(hooks: _KnowledgeHooks, query: str) -> _RecommendationRequest:
@@ -3490,9 +3676,9 @@ async def _classification_recommendation(
         if deadline is not None and loop.time() >= deadline:
             return None
         try:
-            # Build the roster off the event loop so a cold project/skill
-            # directory scan cannot freeze the loop past ``waitMs``.
-            request = await asyncio.to_thread(_classification_request, hooks, query)
+            # Prefetch disk/registry inputs off the event loop while keeping all
+            # ``_KnowledgeHooks`` reads and mutations on the event-loop thread.
+            request = await _classification_request_async(hooks, query)
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None

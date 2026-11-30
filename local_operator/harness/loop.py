@@ -4538,12 +4538,41 @@ class AgentLoop:
             # A durable host-state publication failed. Sending the old prompt
             # could ignore a newly tightened constraint; this call must stop
             # before reaching the provider instead of silently using stale
-            # authority. Generic accessor bugs retain the legacy fallback.
+            # authority. Generic accessor bugs retain the legacy fallback only
+            # when a non-empty prior snapshot exists (never dispatch ``[]`` on
+            # turn 1).
             raise
-        except Exception:  # host accessor bug — never fatal to a running turn
+        except Exception:  # host accessor bug — never fatal when a snapshot exists
+            if not context.system_blocks:
+                raise
             logger.exception("get_system_blocks resolver failed; using the run's snapshot")
             return list(context.system_blocks)
         return list(live) if live is not None else list(context.system_blocks)
+
+    @classmethod
+    async def _resolve_turn_system_blocks(
+        cls,
+        context: LoopContext,
+        config: LoopConfig,
+        model: "ModelSpec",
+    ) -> tuple[list[str], Exception | None]:
+        """Resolve system blocks ahead of ``_model_turn``'s stream ``try:`` block.
+
+        Fatal standing-instruction prefix ``OSError``s (tagged
+        ``_fatal_prefix_error``) and turn-1 empty-snapshot resolver failures
+        propagate straight out of ``_model_turn`` so the loop never appends a
+        synthetic error ``AssistantMessage`` or emits a misleading incident.
+        Non-fatal dynamic state-delta ``OSError``s (e.g. ``session_state``
+        append failure) are returned to be raised inside ``try:``, keeping the
+        provider-stopped error-event contract without adding branches to
+        ``_model_turn`` or ``run()``.
+        """
+        try:
+            return await cls._current_system_blocks(context, config, model), None
+        except OSError as exc:
+            if getattr(exc, "_fatal_prefix_error", False):
+                raise
+            return [], exc
 
     @classmethod
     def _resolve_turn_model(
@@ -4565,8 +4594,10 @@ class AgentLoop:
         return model, same_route_retry
 
     @staticmethod
-    def _check_pre_dispatch_abort(signal: AbortSignal | None) -> None:
-        """Raise ``_PreDispatchAborted`` when ``signal`` tripped before dispatch."""
+    def _check_pre_dispatch_state(signal: AbortSignal | None, prep_error: Exception | None) -> None:
+        """Surface non-fatal prep errors or pre-dispatch aborts inside ``try:``."""
+        if prep_error is not None:
+            raise prep_error
         if signal is not None and signal.aborted:
             raise _PreDispatchAborted("aborted before dispatch")
 
@@ -4896,17 +4927,18 @@ class AgentLoop:
         yield TurnStartEvent()
         yield MessageStartEvent(message=assistant)
 
+        # Resolve every live session setting at the LAST safe point after
+        # step-start handlers have run, BEFORE ``try:`` so fatal standing-prefix
+        # ``OSError``s and turn-1 empty-snapshot resolver failures propagate
+        # cleanly without appending a synthetic error AssistantMessage or
+        # leaking an incident, while non-fatal ``session_state`` ``OSError``s
+        # are routed into ``try:`` via ``prep_error``.
+        preparing_at = time.monotonic()
+        model, same_route_retry = self._resolve_turn_model(config, recovery)
+        system_blocks, prep_error = await self._resolve_turn_system_blocks(context, config, model)
+
         try:
-            # Resolve every live session setting at the LAST safe point after
-            # step-start handlers have run. The model snapshot is passed INTO the
-            # async block build so its env label and the request model cannot tear
-            # across that await. If /model changes during the build, the next call
-            # sees it; this call remains internally consistent, exactly like an
-            # already-open provider stream does.
-            preparing_at = time.monotonic()
-            model, same_route_retry = self._resolve_turn_model(config, recovery)
-            system_blocks = await self._current_system_blocks(context, config, model)
-            self._check_pre_dispatch_abort(signal)
+            self._check_pre_dispatch_state(signal, prep_error)
             # Resolving the prompt can publish a durable host-state update
             # (new goal, credentials, knowledge) into the append-only history.
             # Snapshot AFTER that boundary so the request that prompted the

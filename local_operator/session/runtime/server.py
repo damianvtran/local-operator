@@ -4590,57 +4590,64 @@ class RuntimeServer:
             # Coalesce the four boot registrations into ONE cross-thread hop on
             # the session loop (preserving exact order and per-step isolation)
             # instead of paying four sequential round-trips before publication.
+            # Assign ``self._unsubscribe`` immediately once ``subscribe`` lands
+            # (and clean it up on ``BaseException``) so cancellation during
+            # steps 2-4 cannot leak the subscription.
 
-            async def _register_on_session_loop() -> (
-                tuple[Callable[[], None] | None, Callable[[], None] | None]
-            ):
+            async def _register_on_session_loop() -> None:
                 unsubscribe = await _maybe_await(self._handle.subscribe(self._schedule_push))
-                # ONE RE-ARM PROBE PER BOOT, immediately after the fold
-                # subscription is live and inside the same guarded prologue.
-                # Probed, not required — a handle without the capability simply
-                # has no goal judge to re-arm.
-                rearm_goal_judge = getattr(self._handle, "rearm_goal_judge", None)
-                if self._goal_recovery_enabled and callable(rearm_goal_judge):
-                    try:
-                        await _maybe_await(rearm_goal_judge())
-                    except Exception:  # noqa: BLE001 — additive, never a boot gate
-                        logger.debug("goal judge re-arm probe failed", exc_info=True)
-                # AIDA'S SERVING-START TRIGGER DRAIN, probed like the judge above
-                # (see ``ServingSessionHandle.aida_reconcile_on_serve``).
-                aida_drain = getattr(self._handle, "aida_reconcile_on_serve", None)
-                if callable(aida_drain):
-                    try:
-                        await _maybe_await(aida_drain())
-                    except Exception:  # noqa: BLE001 — additive, never a boot gate
-                        logger.debug("aida serving-start reconcile failed", exc_info=True)
-                # v4: hosts that can serialize their event stream feed the relay.
-                # Probed, not required — a handle without the capability leaves
-                # attach clients on v3 projection-only behaviour, never broken.
-                unsubscribe_events: Callable[[], None] | None = None
-                subscribe_events = getattr(self._handle, "subscribe_events", None)
-                if callable(subscribe_events):
-                    try:
-                        subscribe = cast(
-                            Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]],
-                            subscribe_events,
-                        )
-                        unsubscribe_events = await _maybe_await(
-                            subscribe(
-                                self._relay_event,
-                                **(
-                                    {"inline_ui_sidecars": True}
-                                    if _accepts_kw(subscribe, "inline_ui_sidecars")
-                                    else {}
-                                ),
+                self._unsubscribe = unsubscribe
+                try:
+                    # ONE RE-ARM PROBE PER BOOT, immediately after the fold
+                    # subscription is live and inside the same guarded prologue.
+                    # Probed, not required — a handle without the capability
+                    # simply has no goal judge to re-arm.
+                    rearm_goal_judge = getattr(self._handle, "rearm_goal_judge", None)
+                    if self._goal_recovery_enabled and callable(rearm_goal_judge):
+                        try:
+                            await _maybe_await(rearm_goal_judge())
+                        except Exception:  # noqa: BLE001 — additive, never a boot gate
+                            logger.debug("goal judge re-arm probe failed", exc_info=True)
+                    # AIDA'S SERVING-START TRIGGER DRAIN, probed like the judge
+                    # above (see ``ServingSessionHandle.aida_reconcile_on_serve``).
+                    aida_drain = getattr(self._handle, "aida_reconcile_on_serve", None)
+                    if callable(aida_drain):
+                        try:
+                            await _maybe_await(aida_drain())
+                        except Exception:  # noqa: BLE001 — additive, never a boot gate
+                            logger.debug("aida serving-start reconcile failed", exc_info=True)
+                    # v4: hosts that can serialize their event stream feed the
+                    # relay. Probed, not required — a handle without the
+                    # capability leaves attach clients on v3 projection-only
+                    # behaviour, never broken.
+                    subscribe_events = getattr(self._handle, "subscribe_events", None)
+                    if callable(subscribe_events):
+                        try:
+                            subscribe = cast(
+                                Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]],
+                                subscribe_events,
                             )
-                        )
-                    except Exception:  # noqa: BLE001 — relay is additive, never a gate
-                        logger.debug("event relay subscribe failed", exc_info=True)
-                return unsubscribe, unsubscribe_events
+                            self._unsubscribe_events = await _maybe_await(
+                                subscribe(
+                                    self._relay_event,
+                                    **(
+                                        {"inline_ui_sidecars": True}
+                                        if _accepts_kw(subscribe, "inline_ui_sidecars")
+                                        else {}
+                                    ),
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 — relay is additive, never a gate
+                            logger.debug("event relay subscribe failed", exc_info=True)
+                except BaseException:
+                    self._unsubscribe = None
+                    try:
+                        unsubscribe()
+                    except Exception:  # noqa: BLE001 — best-effort cleanup on unwind
+                        logger.debug("subscribe cleanup on boot cancel failed", exc_info=True)
+                    raise
 
-            self._unsubscribe, self._unsubscribe_events = await self._handle_call_on_session_loop(
-                _register_on_session_loop
-            )
+            await self._handle_call_on_session_loop(_register_on_session_loop)
             heartbeat = asyncio.ensure_future(self._heartbeat_loop())
             self._heartbeat_task = heartbeat
             if hasattr(self._handle, "refresh_attention"):

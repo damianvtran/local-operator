@@ -11,6 +11,8 @@ import json
 import os
 import socket
 import threading
+import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -854,4 +856,517 @@ async def test_monitor_store_prune_is_deferred_from_session_init_to_async_init(
         session._rebuild_monitor_index_entry()
         assert len(prune_threads) == 2
     finally:
+        await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 1 remediation regressions (MAJOR-1..4 + MINOR-1..3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bridge_acquire_join_warm_never_skips_attach_for_lease_warm_or_live_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1: ``acquire(join_warm=True)`` MUST still run ``attach_existing``
+    with ``DESKTOP_CONTROL_ATTACH_S`` when only ``lease_warm_task`` is running
+    OR when a live/wedged runtime owner already exists on disk."""
+    from local_operator.mobile import attach_client
+    from local_operator.server.utils.desktop_sessions import DesktopSessionBridge
+    from local_operator.session.attached import DESKTOP_CONTROL_ATTACH_S
+
+    bridge = DesktopSessionBridge(tmp_path, "sess-live-owner", str(tmp_path))
+    attach_calls: list[dict[str, Any]] = []
+
+    class _StubRemote:
+        is_cold = True
+        engage_in_flight = False
+
+        async def attach_existing(self, **kwargs: Any) -> bool:
+            attach_calls.append(kwargs)
+            return False
+
+        async def dispose(self) -> None:
+            return None
+
+    stub = _StubRemote()
+
+    async def _return_stub(**_kwargs: Any) -> Any:
+        return stub
+
+    bridge._ensure_facade = _return_stub  # type: ignore[method-assign]
+    attn = asyncio.create_task(asyncio.sleep(0))
+    bridge.attention_task = attn
+
+    gate = asyncio.Event()
+
+    async def _hold() -> None:
+        await gate.wait()
+
+    lease_task = asyncio.create_task(_hold())
+    warm_task = asyncio.create_task(_hold())
+    bridge.users = 1
+    try:
+        # Case A: only lease_warm_task is alive (visible /watch backoff loop) -> must attach.
+        bridge.lease_warm_task = lease_task
+        bridge.warm_task = None
+        await bridge.acquire(join_warm=True)
+        assert attach_calls == [{"control_budget": DESKTOP_CONTROL_ATTACH_S}]
+        await bridge.release()
+
+        # Case B: warm_task IS active, but a live owner record/pid exists -> must attach.
+        bridge.lease_warm_task = None
+        bridge.warm_task = warm_task
+        monkeypatch.setattr(
+            attach_client,
+            "find_runtime_record",
+            lambda _root, _sid: (None, 424242),
+        )
+        await bridge.acquire(join_warm=True)
+        assert len(attach_calls) == 2
+        assert attach_calls[-1] == {"control_budget": DESKTOP_CONTROL_ATTACH_S}
+        await bridge.release()
+    finally:
+        bridge.users = 0
+        bridge.lease_warm_task = None
+        bridge.warm_task = None
+        gate.set()
+        for task in (lease_task, warm_task, attn):
+            if not task.done():
+                await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mute", [True, False])
+async def test_desktop_messages_on_silent_live_owner_honors_control_attach_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mute: bool
+) -> None:
+    """MAJOR-1 E2E: ``POST /messages`` against a silent live owner with an
+    active warm/watch lease honors ``DESKTOP_CONTROL_ATTACH_S`` and returns
+    HTTP 503 ``runtime_busy`` instead of hanging for 15 s.
+
+    - ``mute=True`` (SIGSTOP shape): ``POST /watch (visible=True)`` arms
+      ``lease_warm_task`` and ``warm_runtime`` against the mute live owner;
+      ``POST /messages`` must preempt and fail inside ``DESKTOP_CONTROL_ATTACH_S``.
+    - ``mute=False`` (welcomes-then-silent without a retained read dial): an
+      explicit ``POST /warm`` starts ``warm_task`` against the silent owner;
+      ``POST /messages`` must not skip ``attach_existing(control_budget=...)``.
+    """
+    from local_operator.mobile import attach_client
+    from local_operator.server.utils import desktop_sessions as desktop_utils
+    from local_operator.session import attached as attached_mod
+    from tests.unit.server.test_desktop_read_without_owner import (
+        TOKEN,
+        _FakeOwner,
+        _Harness,
+        _publish_live,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+    monkeypatch.setattr(desktop_utils, "DESKTOP_CONTROL_ATTACH_S", 0.4)
+    monkeypatch.setattr(attached_mod, "_BACKGROUND_YIELD_BUDGET_S", 0.25)
+    # Keep the fallback foreground timers far larger than DESKTOP_CONTROL_ATTACH_S
+    # so bypassing attach_existing would visibly blow past the assertion bound.
+    monkeypatch.setattr(attach_client, "ACK_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(attached_mod, "FRONTEND_SYNC_FOREGROUND_S", 5.0)
+
+    async with _Harness(tmp_path) as harness:
+        assert harness.client is not None
+        owner = _FakeOwner(harness.session_id, tmp_path, mute=mute, answer_watch=True)
+        await owner.start()
+        _publish_live(tmp_path, owner, session_id=harness.session_id)
+        try:
+            async with harness.pool.session(harness.session_id, control_only=True) as br:
+                sub = br.subscribe()
+                try:
+                    if mute:
+                        watch_resp = await harness.client.post(
+                            f"/v1/desktop/sessions/{harness.session_id}/watch",
+                            json={
+                                "subscription_id": sub.id,
+                                "visible": True,
+                                "can_notify": True,
+                            },
+                        )
+                        assert watch_resp.status_code == 200
+                    else:
+                        await br.warm()
+                        assert br.warm_task is not None and not br.warm_task.done()
+                    await asyncio.sleep(0.1)
+
+                    started = time.monotonic()
+                    resp = await asyncio.wait_for(
+                        harness.client.post(
+                            f"/v1/desktop/sessions/{harness.session_id}/messages",
+                            json={
+                                "request_id": str(uuid.uuid4()),
+                                "text": "hello silent owner",
+                            },
+                        ),
+                        timeout=4.0,
+                    )
+                    elapsed = time.monotonic() - started
+                finally:
+                    br.subscribers.pop(sub.id, None)
+        finally:
+            await harness.pool.close()
+            await owner.stop()
+
+    assert resp.status_code == 503, resp.text
+    detail = resp.json()["detail"]
+    assert detail["code"] == "runtime_busy", detail
+    assert detail["retryable"] is True
+    assert elapsed < 2.5, f"bypassed DESKTOP_CONTROL_ATTACH_S: elapsed={elapsed:.2f}s"
+
+
+@pytest.mark.asyncio
+async def test_fatal_system_prefix_error_leaves_no_pending_incident_or_error_message(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-2: A fatal ``system_prefix`` ``OSError`` on Turn 2 propagates out
+    without appending a synthetic error ``AssistantMessage``, without leaking
+    ``_pending_incident``, and without journalling a false incident on Turn 3."""
+    state = {"head": "OLD rule"}
+
+    def provider() -> list[str]:
+        return [state["head"], "tools", "env", "goal"]
+
+    setattr(provider, "append_only_state", True)
+    stream = ScriptedStream(
+        [
+            [StreamTextDelta(delta="turn1 ok"), StreamEndEvent(stop_reason="stop")],
+            [StreamTextDelta(delta="turn3 ok"), StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+    session = make_session(tmp_path, stream, system_blocks_provider=provider)
+    try:
+        await session.prompt("turn 1")
+        msgs_after_t1 = len(session._context.messages)
+
+        orig_append = session._transcript.append_custom
+        fail_prefix = {"active": True}
+
+        async def flaky_append(custom_type: str, data: dict[str, Any], **kwargs: Any) -> Any:
+            if custom_type == "system_prefix" and fail_prefix["active"]:
+                raise OSError("disk full")
+            return await orig_append(custom_type, data, **kwargs)
+
+        session._transcript.append_custom = flaky_append  # type: ignore[method-assign]
+        state["head"] = "NEW rule"
+        with pytest.raises(OSError, match="disk full"):
+            await session.prompt("turn 2")
+
+        assert session._pending_incident is None
+        assert len(session._context.messages) == msgs_after_t1 + 1
+        assert getattr(session._context.messages[-1], "role", None) == "user"
+        assert len(stream.requests) == 1
+
+        # Disk recovers: Turn 3 succeeds cleanly with zero stale incidents journaled.
+        fail_prefix["active"] = False
+        incidents: list[str] = []
+        orig_journal = session.journal_incident
+
+        async def spy_journal(err: str, **kwargs: Any) -> Any:
+            incidents.append(err)
+            return await orig_journal(err, **kwargs)
+
+        session.journal_incident = spy_journal  # type: ignore[method-assign]
+        await session.prompt("turn 3")
+        assert incidents == []
+        assert len(stream.requests) == 2
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_turn1_system_blocks_provider_exception_raises_instead_of_dispatching_empty(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-3: A non-``OSError`` failure from ``system_blocks_provider`` on
+    Turn 1 (when ``context.system_blocks`` is still empty) must raise instead
+    of dispatching a promptless request with ``system_blocks=[]``. Subsequent
+    turns that already have a non-empty snapshot keep the fallback."""
+
+    # Case A: Turn 1 failure must raise and dispatch 0 requests.
+    def broken_provider() -> list[str]:
+        raise RuntimeError("broken prompt builder on turn 1")
+
+    stream_a = ScriptedStream([[StreamTextDelta(delta="oops"), StreamEndEvent(stop_reason="stop")]])
+    session_a = make_session(tmp_path / "a", stream_a, system_blocks_provider=broken_provider)
+    try:
+        with pytest.raises(RuntimeError, match="broken prompt builder on turn 1"):
+            await session_a.prompt("hello turn 1")
+        assert stream_a.requests == []
+    finally:
+        await session_a.dispose()
+
+    # Case B: Turn 2 transient failure falls back to Turn 1's non-empty snapshot.
+    calls = {"n": 0}
+
+    def flaky_after_turn1() -> list[str]:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("transient turn-2 error")
+        return ["base-system-block"]
+
+    stream_b = ScriptedStream(
+        [
+            [StreamTextDelta(delta="t1"), StreamEndEvent(stop_reason="stop")],
+            [StreamTextDelta(delta="t2"), StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+    session_b = make_session(tmp_path / "b", stream_b, system_blocks_provider=flaky_after_turn1)
+    try:
+        await session_b.prompt("turn 1")
+        await session_b.prompt("turn 2")
+        assert len(stream_b.requests) == 2
+        assert stream_b.requests[1].system_blocks == ["base-system-block"]
+    finally:
+        await session_b.dispose()
+
+
+def test_project_registry_thread_safe_under_concurrent_reads_writes_and_cache_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-4 & MINOR-2: ``ProjectRegistry`` serializes concurrent off-loop
+    reads against mutators with zero exceptions, evicts deleted rows from
+    ``_row_cache``, and caps ``_row_cache`` to ``_MAX_ROWS`` even when loaded."""
+    import local_operator.projects as projects_mod
+
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir(parents=True)
+    base_ts = 1_700_000_000.0
+    for i in range(60):
+        pid = f"p{i:04d}"
+        (projects_dir / f"{pid}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "id": pid,
+                    "name": f"proj-{i:04d}",
+                    "status": "active",
+                    "description": f"desc {i}",
+                    "created_at": base_ts + i,
+                    "updated_at": base_ts + i,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    reg = ProjectRegistry(tmp_path, lazy=True)
+    reg.list_projects()
+    errors: list[tuple[str, BaseException]] = []
+    stop = threading.Event()
+
+    def reader(idx: int) -> None:
+        try:
+            while not stop.is_set():
+                reg.projects_fingerprint()
+                reg.newest_projects(12)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append((f"reader-{idx}", exc))
+            stop.set()
+
+    def writer() -> None:
+        try:
+            for j in range(60):
+                if stop.is_set():
+                    break
+                created = reg.create_project(ProjectEdit(name=f"race-{j}"))
+                reg.delete_project(created.id)
+                assert f"{created.id}.json" not in reg._row_cache
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(("writer", exc))
+            stop.set()
+
+    threads = [
+        threading.Thread(target=reader, args=(0,), daemon=True),
+        threading.Thread(target=reader, args=(1,), daemon=True),
+        threading.Thread(target=writer, daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    stop.set()
+    assert errors == []
+
+    # MINOR-2: _row_cache stays <= _MAX_ROWS even when _loaded is True and
+    # concurrent unloaded _parse_newest_rows readers run.
+    monkeypatch.setattr(projects_mod, "_MAX_ROWS", 20)
+    reg_loaded = ProjectRegistry(tmp_path, lazy=False)
+    assert reg_loaded._loaded is True
+    # Force stale snapshot so _parse_newest_rows executes while _loaded=True.
+    reg_loaded._last_refresh_time = 0.0
+    reg_loaded._parse_newest_rows(40)
+    assert len(reg_loaded._row_cache) <= 20
+
+    reg_unloaded = ProjectRegistry(tmp_path, lazy=True)
+    errors2: list[tuple[str, BaseException]] = []
+
+    def unloaded_reader(idx: int) -> None:
+        try:
+            for _ in range(40):
+                reg_unloaded.projects_fingerprint(window=30)
+                reg_unloaded.newest_projects(10)
+        except BaseException as exc:  # noqa: BLE001
+            errors2.append((f"unloaded-{idx}", exc))
+
+    t2 = [threading.Thread(target=unloaded_reader, args=(i,), daemon=True) for i in range(3)]
+    for t in t2:
+        t.start()
+    for t in t2:
+        t.join(timeout=10.0)
+    assert errors2 == []
+    assert len(reg_unloaded._row_cache) <= 20
+
+
+@pytest.mark.asyncio
+async def test_classification_request_async_keeps_hooks_mutations_on_event_loop_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-4: ``_classification_request_async`` offloads disk/registry I/O to
+    a worker thread without ever mutating ``_KnowledgeHooks`` off the loop thread."""
+    from local_operator import session_factory
+
+    skills_root = tmp_path / "skills"
+    skill_dir = skills_root / "alpha"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: alpha\ndescription: Initial alpha skill\n---\nBody\n",
+        encoding="utf-8",
+    )
+
+    reg = ProjectRegistry(tmp_path, lazy=True)
+    reg.create_project(ProjectEdit(name="demo-proj", description="demo"))
+
+    loop_thread = threading.get_ident()
+    prefetch_threads: list[int] = []
+    build_threads: list[int] = []
+    mutation_threads: list[int] = []
+
+    class _TrackedDict(dict[str, Any]):
+        def update(self, *args: Any, **kwargs: Any) -> None:
+            mutation_threads.append(threading.get_ident())
+            super().update(*args, **kwargs)
+
+    orig_prefetch = session_factory._prefetch_roster_io
+    orig_build = session_factory._build_classification_roster
+
+    def spy_prefetch(*args: Any, **kwargs: Any) -> Any:
+        prefetch_threads.append(threading.get_ident())
+        return orig_prefetch(*args, **kwargs)
+
+    def spy_build(hooks: Any) -> Any:
+        build_threads.append(threading.get_ident())
+        return orig_build(hooks)
+
+    monkeypatch.setattr(session_factory, "_prefetch_roster_io", spy_prefetch)
+    monkeypatch.setattr(session_factory, "_build_classification_roster", spy_build)
+
+    hooks = session_factory._KnowledgeHooks(
+        skill_roots=[skills_root],
+        world_root=tmp_path,
+        project_registry=reg,
+        skills_by_name=_TrackedDict(),
+    )
+    hooks.skills_fingerprint = session_factory._skills_fingerprint(hooks)
+
+    # Add a second skill after baseline so live skill rescan + skills_by_name.update run.
+    beta_dir = skills_root / "beta"
+    beta_dir.mkdir(parents=True)
+    (beta_dir / "SKILL.md").write_text(
+        "---\nname: beta\ndescription: Newly added beta skill\n---\nBody\n",
+        encoding="utf-8",
+    )
+
+    req = await session_factory._classification_request_async(hooks, "use beta skill")
+    names = {row.name for row in req.candidates}
+    assert "beta" in names
+    assert "demo-proj" in names
+    assert prefetch_threads and all(tid != loop_thread for tid in prefetch_threads)
+    assert build_threads == [loop_thread]
+    assert mutation_threads == [loop_thread]
+
+
+@pytest.mark.asyncio
+async def test_prepare_system_blocks_rebuilds_tool_context_when_agent_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1: If ``session._agent_id`` changes after ``_context.tool_context``
+    was built, ``_prepare_system_blocks`` passes ``tool_context=None`` to
+    ``memory_capture.session_tail`` so it rebuilds against the live scope."""
+    import local_operator.memory_capture as memory_capture_mod
+
+    seen_contexts: list[Any] = []
+
+    async def spy_session_tail(_session: Any, *, tool_context: Any = None, **_kwargs: Any) -> str:
+        seen_contexts.append(tool_context)
+        return ""
+
+    monkeypatch.setattr(memory_capture_mod, "session_tail", spy_session_tail)
+
+    stream = ScriptedStream([[StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")]])
+    session = make_session(tmp_path, stream)
+    try:
+        session._agent_id = "agent-old"
+        stale_ctx = session._build_tool_context()
+        session._context.tool_context = stale_ctx
+
+        # Matching scope reuses the cached turn ToolContext.
+        await session._prepare_system_blocks(commit_state=False)
+        assert seen_contexts[-1] is stale_ctx
+
+        # Once _agent_id diverges, the stale ToolContext is discarded (None -> rebuild).
+        session._agent_id = "agent-new"
+        await session._prepare_system_blocks(commit_state=False)
+        assert seen_contexts[-1] is None
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_server_boot_unsubscribes_on_partial_registration_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-3: If boot registration is cancelled mid-hop after ``subscribe``,
+    the already-registered callback is unwound and ``_unsubscribe`` cleared."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    unsubscribed = False
+    stream = ScriptedStream([[StreamTextDelta(delta="ok"), StreamEndEvent(stop_reason="stop")]])
+    session = make_session(tmp_path / "sess", stream)
+    handle = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        install_gates=False,
+        config_dir=tmp_path,
+    )
+
+    def spy_subscribe(_cb: Any) -> Any:
+        def _unsub() -> None:
+            nonlocal unsubscribed
+            unsubscribed = True
+
+        return _unsub
+
+    def cancel_mid_boot(_cb: Any, *, inline_ui_sidecars: bool = False) -> Any:
+        raise asyncio.CancelledError("boot cancelled")
+
+    handle.subscribe = spy_subscribe  # type: ignore[method-assign]
+    handle.subscribe_events = cancel_mid_boot  # type: ignore[method-assign]
+
+    server = RuntimeServer(handle, kind="daemon")
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await server.start_in_process()
+        assert unsubscribed is True
+        assert server._unsubscribe is None
+    finally:
+        server.close()
         await session.dispose()

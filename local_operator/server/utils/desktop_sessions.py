@@ -2359,24 +2359,33 @@ class DesktopSessionBridge:
                         if not done:
                             self.read_attach_outran.add(task)
                 elif not control_only:
-                    # When a background warm is already engaging a cold runtime
-                    # for this session and the caller is about to call
-                    # ``admit_prompt`` -> ``_ensure_bound`` (``join_warm=True``),
-                    # skip the separate ``attach_existing`` probe here so we do
-                    # not preempt the in-flight warm only to run a non-spawning
-                    # ``locate()`` and then re-enter ``_ensure_bound``.
-                    warm_active = (
+                    # Only skip the bounded ``attach_existing`` probe when an
+                    # active warm/engage is spawning a brand-new local runtime
+                    # (no live owner record or pid exists yet). If an owner
+                    # already exists — including a live-but-silent/SIGSTOPped
+                    # owner — we MUST run ``attach_existing(control_budget=...)``
+                    # so the 3.0 s desktop control envelope always holds.
+                    # ``lease_warm_task`` is intentionally excluded because it
+                    # stays alive sleeping in backoff for the entire lifetime of
+                    # a visible ``/watch`` subscription.
+                    warm_in_flight = (
                         join_warm
                         and remote.is_cold
+                        and self.remote_row is None
                         and (
                             (self.warm_task is not None and not self.warm_task.done())
-                            or (
-                                self.lease_warm_task is not None and not self.lease_warm_task.done()
-                            )
                             or remote.engage_in_flight
                         )
                     )
-                    if not warm_active:
+                    skip_existing_attach = False
+                    if warm_in_flight:
+                        from local_operator.mobile import attach_client
+
+                        record, owner_pid = await asyncio.to_thread(
+                            attach_client.find_runtime_record, self.root, self.session_id
+                        )
+                        skip_existing_attach = record is None and owner_pid is None
+                    if not skip_existing_attach:
                         # A durable ask is validated by ID at its owner, independently
                         # of display epochs. Do not require a canonical snapshot before
                         # delivering it: older owners can exceed the snapshot line cap

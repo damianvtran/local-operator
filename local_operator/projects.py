@@ -49,6 +49,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -1856,6 +1857,12 @@ class ProjectRegistry:
     ) -> None:
         self.config_dir = Path(config_dir)
         self.projects_dir = self.config_dir / "projects"
+        # Serializes in-process snapshot reads/refreshes/cache updates against
+        # concurrent worker threads (e.g. off-loop roster scans alongside
+        # event-loop mutations). Lock order with ``_persistence_lock`` is
+        # strictly flock -> ``_state_lock`` so readers never block on cross-
+        # process flock waits and deadlock is impossible.
+        self._state_lock = threading.RLock()
         self._projects: dict[str, Project] = {}
         #: Whether :meth:`_load` has populated ``_projects`` / ``_counts`` yet.
         #: ``lazy=True`` defers the eager full-page scan on session boot until
@@ -1907,9 +1914,10 @@ class ProjectRegistry:
         again clears itself without old state (a peer surface re-reads this on
         each verb).
         """
-        if not self._loaded:
-            self._load()
-        return self._load_error
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._load_error
 
     def _row_files(self) -> list[_RowFile]:
         """Every row file in the store, MOST RECENTLY WRITTEN FIRST.
@@ -1968,6 +1976,10 @@ class ProjectRegistry:
         every addressed mutation fall through to the row's own file, so the cap
         never answers "not found" for a row that is on disk.
         """
+        with self._state_lock:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         loaded: dict[str, Project] = {}
         refused = 0
         try:
@@ -2129,23 +2141,26 @@ class ProjectRegistry:
         a sentence from more than one of them: two attribute reads could straddle
         a concurrent :meth:`_load` and report a page that never existed.
         """
-        if not self._loaded:
-            self._load()
-        return self._counts
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts
 
     @property
     def rows_on_disk(self) -> int:
         """Row files the last load found — the denominator of the page."""
-        if not self._loaded:
-            self._load()
-        return self._counts.on_disk
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts.on_disk
 
     @property
     def rows_loaded(self) -> int:
         """Rows the last load put in the snapshot."""
-        if not self._loaded:
-            self._load()
-        return self._counts.loaded
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts.loaded
 
     @property
     def truncated(self) -> bool:
@@ -2157,9 +2172,10 @@ class ProjectRegistry:
         A row the load REFUSED is not "truncated" — it is unreadable, and its
         own warning says so.
         """
-        if not self._loaded:
-            self._load()
-        return self._counts.truncated
+        with self._state_lock:
+            if not self._loaded:
+                self._load()
+            return self._counts.truncated
 
     def _dir_mtime(self) -> int | None:
         try:
@@ -2177,8 +2193,9 @@ class ProjectRegistry:
 
     def _refresh_if_needed(self) -> None:
         """Reload when unloaded, the interval elapsed, OR a peer changed the directory."""
-        if not self._is_snapshot_fresh():
-            self._load()
+        with self._state_lock:
+            if not self._is_snapshot_fresh():
+                self._load()
 
     def _parse_newest_rows(self, window: int) -> tuple[int, list[Project]]:
         """Parse only the top ``window`` most recently written project files.
@@ -2188,33 +2205,38 @@ class ProjectRegistry:
         ``_MAX_ROWS`` files on large stores while reusing ``_row_cache`` across
         both calls and any subsequent full :meth:`_load`.
         """
-        row_files = self._row_files()
-        candidates = row_files[:window]
-        parsed: list[Project] = []
-        for row in candidates:
-            key = (row.mtime_ns, row.ctime_ns, row.size, row.inode)
-            cached = self._row_cache.get(row.path.name)
-            if cached is not None and cached[:4] == key:
-                parsed.append(cached[4])
-                continue
-            child = row.path
-            try:
-                with child.open("r", encoding="utf-8") as handle:
-                    data = json.load(handle)
-                if not isinstance(data, dict):
+        with self._state_lock:
+            row_files = self._row_files()
+            candidates = row_files[:window]
+            parsed: list[Project] = []
+            for row in candidates:
+                key = (row.mtime_ns, row.ctime_ns, row.size, row.inode)
+                cached = self._row_cache.get(row.path.name)
+                if cached is not None and cached[:4] == key:
+                    parsed.append(cached[4])
                     continue
-                project = Project.model_validate(data)
-                if project.id != child.name[: -len(".json")]:
+                child = row.path
+                try:
+                    with child.open("r", encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    if not isinstance(data, dict):
+                        continue
+                    project = Project.model_validate(data)
+                    if project.id != child.name[: -len(".json")]:
+                        continue
+                    parsed.append(project)
+                    self._row_cache[child.name] = (*key, project)
+                except Exception:  # noqa: BLE001 — one bad/disappeared file must not hide the rest
                     continue
-                parsed.append(project)
-                self._row_cache[child.name] = (*key, project)
-            except Exception:  # noqa: BLE001 — one bad/disappeared file must not hide the rest
-                continue
-        if not self._loaded and len(self._row_cache) > _MAX_ROWS:
-            keep = {row.path.name for row in candidates}
-            self._row_cache = {k: v for k, v in self._row_cache.items() if k in keep}
-        parsed.sort(key=lambda project: (-project.updated_at, project.name.casefold()))
-        return len(row_files), parsed
+            # Bound ``_row_cache`` unconditionally (whether ``_loaded`` is True or
+            # False): once the recency page ages past ``_MAX_ROWS`` or rows rotate
+            # on disk, keep only the newest ``_MAX_ROWS`` entries so memory stays
+            # capped to the page budget.
+            if len(self._row_cache) > _MAX_ROWS:
+                keep = {row.path.name for row in row_files[:_MAX_ROWS]}
+                self._row_cache = {k: v for k, v in self._row_cache.items() if k in keep}
+            parsed.sort(key=lambda project: (-project.updated_at, project.name.casefold()))
+            return len(row_files), parsed
 
     def newest_projects(self, limit: int) -> list[Project]:
         """Return up to ``limit`` most recently updated projects without a full load.
@@ -2226,18 +2248,19 @@ class ProjectRegistry:
         """
         if limit <= 0:
             return []
-        if self._is_snapshot_fresh():
-            ordered = sorted(
-                self._projects.values(),
-                key=lambda project: (-project.updated_at, project.name.casefold()),
-            )
-            return ordered[:limit]
-        window = max(limit * 4, 48)
-        try:
-            _, parsed = self._parse_newest_rows(window)
-        except OSError:
-            return []
-        return parsed[:limit]
+        with self._state_lock:
+            if self._is_snapshot_fresh():
+                ordered = sorted(
+                    self._projects.values(),
+                    key=lambda project: (-project.updated_at, project.name.casefold()),
+                )
+                return ordered[:limit]
+            window = max(limit * 4, 48)
+            try:
+                _, parsed = self._parse_newest_rows(window)
+            except OSError:
+                return []
+            return parsed[:limit]
 
     def projects_fingerprint(self, *, window: int = 48) -> tuple[int, float]:
         """Fast ``(count, max(updated_at))`` change detector for the roster cache.
@@ -2246,19 +2269,20 @@ class ProjectRegistry:
         already fresh or the store has ``<= window`` files, and avoids triggering
         a full ``_MAX_ROWS`` parse on a ``lazy=True`` registry for large stores.
         """
-        if self._is_snapshot_fresh():
-            return (
-                len(self._projects),
-                max((project.updated_at for project in self._projects.values()), default=0.0),
-            )
-        bounded_window = max(window, 48)
-        try:
-            total_files, parsed = self._parse_newest_rows(bounded_window)
-        except OSError:
-            return (0, 0.0)
-        count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
-        max_updated = max((project.updated_at for project in parsed), default=0.0)
-        return (count, max_updated)
+        with self._state_lock:
+            if self._is_snapshot_fresh():
+                return (
+                    len(self._projects),
+                    max((project.updated_at for project in self._projects.values()), default=0.0),
+                )
+            bounded_window = max(window, 48)
+            try:
+                total_files, parsed = self._parse_newest_rows(bounded_window)
+            except OSError:
+                return (0, 0.0)
+            count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
+            max_updated = max((project.updated_at for project in parsed), default=0.0)
+            return (count, max_updated)
 
     def refresh(self) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.
@@ -2360,8 +2384,9 @@ class ProjectRegistry:
         Use :meth:`get_project`/:meth:`get_project_by_name` to address a row
         that is not here.
         """
-        self._refresh_if_needed()
-        return sorted(self._projects.values(), key=lambda project: project.name.casefold())
+        with self._state_lock:
+            self._refresh_if_needed()
+            return sorted(self._projects.values(), key=lambda project: project.name.casefold())
 
     def get_project(self, project_id: str) -> Project:
         """One project by id. Raises ``KeyError`` when the id is unknown.
@@ -2370,8 +2395,9 @@ class ProjectRegistry:
         dormant row past the page still resolves (the ordinal-502 incident).
         """
         project_id = validate_project_id(project_id)
-        self._refresh_if_needed()
-        found = self._projects.get(project_id)
+        with self._state_lock:
+            self._refresh_if_needed()
+            found = self._projects.get(project_id)
         if found is None:
             found = self._read_row_from_disk(project_id)
         if found is None:
@@ -2396,8 +2422,9 @@ class ProjectRegistry:
         store is scanned — ``op='show'`` printed "no project named …" for a row
         that was present and valid, which is a false absence, not a miss.
         """
-        self._refresh_if_needed()
-        found = self._find_cached_project_by_name(name)
+        with self._state_lock:
+            self._refresh_if_needed()
+            found = self._find_cached_project_by_name(name)
         if found is not None:
             return found
         return self._find_on_disk_by_name(name)
@@ -2500,15 +2527,16 @@ class ProjectRegistry:
         (m2). A surface that must show EVERY linked row (the chat view's
         linked-projects tab) adds :meth:`projects_linked_off_page`.
         """
-        self._refresh_if_needed()
-        return sorted(
-            (
-                p
-                for p in self._projects.values()
-                if session_id in p.sessions or session_id in p.coordination_sessions
-            ),
-            key=lambda project: project.name.casefold(),
-        )
+        with self._state_lock:
+            self._refresh_if_needed()
+            return sorted(
+                (
+                    p
+                    for p in self._projects.values()
+                    if session_id in p.sessions or session_id in p.coordination_sessions
+                ),
+                key=lambda project: project.name.casefold(),
+            )
 
     def projects_linked_off_page(self, session_id: str) -> list[Project]:
         """The rows linked to ``session_id`` that the recency page did NOT load.
@@ -2533,8 +2561,9 @@ class ProjectRegistry:
         """
         if not session_id:
             return []
-        self._refresh_if_needed()
-        on_page = set(self._projects)
+        with self._state_lock:
+            self._refresh_if_needed()
+            on_page = set(self._projects)
         try:
             row_files = self._row_files()
         except OSError:
@@ -2599,7 +2628,8 @@ class ProjectRegistry:
                         "retry after the other lop process finishes"
                     )
                 time.sleep(_LOCK_RETRY_S)
-            yield
+            with self._state_lock:
+                yield
         finally:
             if acquired:
                 _unlock(fd)
@@ -3365,6 +3395,7 @@ class ProjectRegistry:
             # that already happened (agent review round 1, F1).
             shutil.rmtree(self.projects_dir / "attachments" / project_id, ignore_errors=True)
             self._projects.pop(project_id, None)
+            self._row_cache.pop(f"{project_id}.json", None)
             self._dir_mtime_ns = self._dir_mtime()
 
 

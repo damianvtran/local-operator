@@ -5220,10 +5220,6 @@ class Session:
             setattr(system_blocks_provider, "cos_display_name", self._cos_display_name)
         self._frozen_system_blocks: list[str] | None = None
         self._last_system_blocks: list[str] | None = None
-        #: Durable ``system_prefix`` epoch write error captured during
-        #: ``_prepare_system_blocks`` so ``_run_turn`` propagates it to the
-        #: caller after the loop stops before reaching the provider.
-        self._fatal_prefix_error: OSError | None = None
         self._system_state_message_id: str | None = None
         #: Whether the state baseline the next delta compares against came from the
         #: REPLAY fold — i.e. this runtime has not committed a state record yet.
@@ -8113,6 +8109,19 @@ class Session:
         from local_operator.memory_capture import session_tail
 
         turn_tool_context = getattr(getattr(self, "_context", None), "tool_context", None)
+        if turn_tool_context is not None:
+            # Verify the cached turn ToolContext still matches live team/agent
+            # scope in case ``_adopt_stored_attachment`` or a mid-turn switch
+            # updated them after ``_build_tool_context`` ran.
+            from local_operator.harness.subagent import _session_lineage
+
+            lineage = _session_lineage(self)
+            expected_team_id = lineage[-1] if lineage else ""
+            if (
+                getattr(turn_tool_context, "team_id", "") != expected_team_id
+                or getattr(turn_tool_context, "agent_id", "") != self._agent_id
+            ):
+                turn_tool_context = None
         if inspect.isawaitable(desired_or_coro):
             desired, memory_tail = await asyncio.gather(
                 desired_or_coro,
@@ -8162,7 +8171,7 @@ class Session:
             try:
                 await self._transcript.append_custom("system_prefix", {"blocks": desired})
             except OSError as exc:
-                self._fatal_prefix_error = exc
+                setattr(exc, "_fatal_prefix_error", True)
                 raise
             self._frozen_system_blocks = list(desired)
             self._last_system_blocks = list(desired)
@@ -8182,7 +8191,7 @@ class Session:
             try:
                 await self._transcript.append_custom("system_prefix", {"blocks": desired})
             except OSError as exc:
-                self._fatal_prefix_error = exc
+                setattr(exc, "_fatal_prefix_error", True)
                 raise
             self._frozen_system_blocks = list(desired)
         if not commit_state:
@@ -25379,7 +25388,6 @@ class Session:
                 final_response_gate=self._output_contract,
             )
 
-            self._fatal_prefix_error = None
             new_messages: list[AgentMessage] = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
@@ -25518,11 +25526,6 @@ class Session:
                 await self._emit(event)
                 if is_todo_end and self._job_id is not None and self._subagent_comms is not None:
                     self._subagent_comms.notify_detail_persisted(self._job_id)
-
-            if self._fatal_prefix_error is not None:
-                fatal_prefix_error = self._fatal_prefix_error
-                self._fatal_prefix_error = None
-                raise fatal_prefix_error
 
             # Track the latest provider usage for compaction trigger math (and
             # the TTL hint that rides with it).
