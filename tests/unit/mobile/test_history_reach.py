@@ -30,9 +30,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from starlette.testclient import TestClient
 
 from local_operator.harness.types import AgentMessage, Message, TextContent, ToolCall
-from local_operator.mobile.daemon import _durable_projection, _history_page
+from local_operator.mobile.daemon import (
+    MobileDaemon,
+    _durable_projection,
+    _history_page,
+    build_app,
+)
 
 # Only PRE-existing names are imported at module scope, from the fold and the
 # transcript: the tests that exercise the fix reach it through the ROUTE, so on
@@ -1200,7 +1206,9 @@ def test_a_damaged_archive_is_reported_as_unavailable_not_as_the_end(
     assert any("could not be decoded" in line for line in warnings), warnings
 
 
-def _build_many_preserved(config: Path, *, turns: int = 100, kept_turns: int = 2) -> dict[str, Any]:
+def _build_many_preserved(
+    config: Path, *, turns: int = 100, kept_turns: int = 2, marker_last: bool = False
+) -> dict[str, Any]:
     """The operator's shape (2026-11-23): MANY real turns behind one compaction.
 
     Each summarised turn is a real one — a user prompt, an assistant row that
@@ -1250,25 +1258,217 @@ def _build_many_preserved(config: Path, *, turns: int = 100, kept_turns: int = 2
         genuine = {str(m.id) for m in summarised if m.role == "user"}
         preserved = [dict(t) for t in extract_preserved_user_turns(list(summarised), genuine)]
         capped = cap_preserved_user_turns(preserved, cap=1_000_000)
-        await transcript.append_compaction(
-            "summary of the summarised turns",
-            cut.id,
-            180_000,
-            preserved_user_turns=[
-                {"id": str(turn["id"]), "text": str(turn["text"])} for turn in capped.turns
-            ],
-            preserved_turns_cap=1_000_000,
-        )
+
+        async def compact() -> None:
+            await transcript.append_compaction(
+                "summary of the summarised turns",
+                cut.id,
+                180_000,
+                preserved_user_turns=[
+                    {"id": str(turn["id"]), "text": str(turn["text"])} for turn in capped.turns
+                ],
+                preserved_turns_cap=1_000_000,
+            )
+
+        if not marker_last:
+            await compact()
         await transcript.append_message(Message.assistant("kept answer 0", id="kept-ans-0"))
         for i in range(1, kept_turns):
             await transcript.append_message(Message.user(f"kept request {i}", id=f"kept-req-{i}"))
             await transcript.append_message(
                 Message.assistant(f"kept answer {i}", id=f"kept-ans-{i}")
             )
+        if marker_last:
+            # The live compactor appends its marker AFTER the kept messages
+            # already on disk. Replay still moves the marker to its head.
+            await compact()
 
     asyncio.run(run())
     transcript.close()
     return {"preserved_user_ids": [f"req-{i}" for i in range(turns)]}
+
+
+_PASSWORD = "synthetic-history-password"
+_HISTORY_URL = f"/api/sessions/{SESSION_ID}/history"
+
+
+def _history_client() -> TestClient:
+    return TestClient(
+        build_app(MobileDaemon(port=0, password=_PASSWORD, dial_registrants=False)),
+        follow_redirects=False,
+    )
+
+
+def test_opt_in_journal_tail_reaches_the_marker_after_all_clipped_kept_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.mobile import durable
+
+    config = tmp_path / "config"
+    _build_many_preserved(config, turns=20, kept_turns=106, marker_last=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: config)
+    directory = config / "sessions" / SESSION_ID
+    marker = _journal_entries(directory)[-1]
+    assert marker.type == ENTRY_COMPACTION
+    expected = [row.id for row in _journal_rows(directory)]
+    assert expected[-1] == marker.id
+
+    with _history_client() as client:
+        assert client.get(_HISTORY_URL, params={"journal": "1"}).status_code == 401
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+
+        # Both warm inputs omit the same newest journal row. Paging strictly before
+        # ANY row they supply cannot discover it, even with the full REST window.
+        with monkeypatch.context() as warm:
+
+            def unexpected_scan(*args: Any, **kwargs: Any) -> None:
+                pytest.fail("ordinary opens must not scan the canonical journal")
+
+            warm.setattr(durable, "_read_journal_prunes", unexpected_scan)
+            warm.setattr(durable, "journal_rows_page", unexpected_scan)
+            projection = _durable_projection(SESSION_ID)
+            assert projection is not None
+            assert marker.id not in {row.id for row in projection.transcript}
+            old = client.get(_HISTORY_URL, params={"limit": 200})
+            assert old.status_code == 200
+            assert old.json().keys() == {"entries", "has_more"}
+            legacy_ids = [row["id"] for row in old.json()["entries"]]
+            assert legacy_ids == expected[-201:-1]
+            assert old.json()["has_more"] is True
+        before_latest = client.get(
+            _HISTORY_URL, params={"before": legacy_ids[-1], "limit": 200}
+        ).json()
+        assert [row["id"] for row in before_latest["entries"]] == expected[-202:-2]
+
+        seen: list[str] = []
+        params = {"journal": "1", "limit": "200"}
+        for _ in range(3):
+            response = client.get(_HISTORY_URL, params=params)
+            assert response.status_code == 200
+            body = response.json()
+            assert body.get("journal_v1") is True
+            page = [row["id"] for row in body["entries"]]
+            end = len(expected) - len(seen)
+            assert page and page == expected[end - len(page) : end]
+            seen = page + seen
+            assert body["has_more"] is (len(seen) < len(expected))
+            if not body["has_more"]:
+                break
+            params["before"] = page[0]
+        assert seen == expected
+
+
+def test_journal_history_distinguishes_reset_refusal_and_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+    from local_operator.session import compression
+
+    _build_many_preserved(tmp_path, turns=3, kept_turns=2, marker_last=True)
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / SESSION_ID
+    expected = [row.id for row in _journal_rows(directory)]
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        private = tmp_path / "sessions" / "private-child"
+        private.mkdir()
+        (private / "transcript.jsonl").write_bytes((directory / "transcript.jsonl").read_bytes())
+        mark_session_origin(private, ORIGIN_SUBAGENT)
+        refused = client.get("/api/sessions/private-child/history", params={"journal": "1"})
+        assert refused.status_code == 404 and "entries" not in refused.json()
+        for params in (
+            {"journal": "2"},
+            {"journal": "1", "after": ""},
+            {"journal": "1", "after": expected[0]},
+            {"journal": "1", "before": ""},
+            [("journal", "1"), ("journal", "1")],
+        ):
+            refused = client.get(_HISTORY_URL, params=params)
+            assert refused.status_code == 400
+            assert "journal_v1" not in refused.json() and "entries" not in refused.json()
+        for cursor in ("never-written", expected[0] + ":not-a-row"):
+            missing = client.get(_HISTORY_URL, params={"journal": "1", "before": cursor})
+            assert missing.status_code == 409 and missing.json()["reset"] is True
+            assert "journal_v1" not in missing.json()
+
+        assert compression.compress_session(directory).status == "compressed"
+        archive = compression.archive_path(directory)
+        assert archive is not None
+        compressed = client.get(_HISTORY_URL, params={"journal": "1"}).json()
+        assert compressed["journal_v1"] is True and compressed["has_more"] is False
+        assert [row["id"] for row in compressed["entries"]] == expected
+        assert archive.exists() and not compression.plain_path(directory).exists()
+        packed = archive.read_bytes()
+        archive.write_bytes(packed[: len(packed) // 2])
+        damaged = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert damaged.status_code == 200
+        assert damaged.json() == {
+            "entries": [],
+            "has_more": False,
+            "unavailable": "archive_unreadable",
+        }
+        archive.unlink()
+        disappeared = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert disappeared.status_code == 404 and "journal_v1" not in disappeared.json()
+
+
+def test_journal_tail_only_looks_for_older_display_rows_and_keeps_tool_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.mobile import durable
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    monkeypatch.setattr(durable, "_ARCHIVE_READ_LIMIT", 3)
+    directory = tmp_path / "sessions" / SESSION_ID
+    directory.mkdir(parents=True)
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            # Invisible metadata beyond the last real row must not advertise an
+            # extra page. Force multiple raw chunks and a split call/result.
+            for _ in range(4):
+                await transcript.append_custom("synthetic-hidden", {"notice": "not a row"})
+            await transcript.append_message(Message.user("oldest", id="user"))
+            await transcript.append_message(
+                Message.assistant(
+                    "",
+                    id="call-group",
+                    tool_calls=[ToolCall(id=f"c{i}", name="bash", arguments={}) for i in range(3)],
+                )
+            )
+            for i in range(3):
+                await transcript.append_message(
+                    Message(
+                        role="tool",
+                        id=f"result{i}",
+                        tool_call_id=f"c{i}",
+                        content=[TextContent(text="must-not-leak" if i == 0 else "done")],
+                    )
+                )
+            await transcript.append_message(Message.assistant("newest", id="newest"))
+            await transcript.append_prune("result0", "[pruned]")
+        finally:
+            transcript.close()
+
+    asyncio.run(write())
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        page = client.get(_HISTORY_URL, params={"journal": "1", "limit": 2}).json()
+        assert page["journal_v1"] is True and page["has_more"] is True
+        assert [row["id"] for row in page["entries"]] == [
+            "call-group:c0",
+            "call-group:c1",
+            "call-group:c2",
+            "newest",
+        ]
+        assert all(row["tool_state"] == "done" for row in page["entries"][:-1])
+        assert "[pruned]" in json.dumps(page) and "must-not-leak" not in json.dumps(page)
+        end = client.get(
+            _HISTORY_URL, params={"journal": "1", "before": "call-group:c0", "limit": 1}
+        ).json()
+        assert end["journal_v1"] is True and end["has_more"] is False
+        assert [row["id"] for row in end["entries"]] == ["user"]
 
 
 def test_the_seed_does_not_paint_the_compactions_carried_user_copies(

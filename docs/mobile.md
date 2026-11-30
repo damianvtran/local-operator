@@ -659,8 +659,8 @@ access authority. The owner resolves the exact user-session transcript block
 missing object is a media miss, never a request to read the original file path.
 
 The mesh courier reuses the session-view-authorized history carrier with an
-explicit `mobile_session_read` purpose (`history`, `projection`, `media`). Media
-requests carry only `entry_id,index,kind,offset,length,expected_media_id?` beside
+explicit `mobile_session_read` purpose (`history`, `journal_history`, `projection`,
+`media`, `supplement`). Media requests carry only `entry_id,index,kind,offset,length,expected_media_id?` beside
 the session. Coordinates are exact integers, not booleans; chunks reuse the
 existing mesh sync chunk bound, and the actual encoded acknowledgement must fit
 the existing history reply budget. Responses bind session, entry, index, kind,
@@ -789,8 +789,24 @@ render's head (its marker, a preserved user turn, the carried tier — journal
 rows from below the cut, so "the rows after it" would include older rows), or
 the transcript is missing or failed to fold. A transcript this build cannot
 decode keeps the existing `200 {"entries": [], "unavailable": …}`. `before` and
-`after` together are a `400`. Requests without `after` are byte-identical to
-before.
+`after` together are a `400`. Requests without `after` or `journal` keep the
+legacy behavior.
+
+**Retained journal tail — `GET /api/sessions/{id}/history?journal=1&limit=`.**
+Start at the latest retained journal row, not the clipped replay used by SSE
+and ordinary opens. For a successful page require `journal_v1: true` alongside
+`entries` and `has_more`. Entries are chronological within the page, including
+compaction markers at their stored positions. Page backward with `journal=1`
+and `before=<first entry id>` while `has_more` is true. The cut is exclusive;
+local row groups can exceed the requested limit to avoid splitting a tool
+message. The remote reply budget may shorten a page without skipping rows.
+
+`journal=1` cannot be combined with `after` (400). A cursor that no longer names
+such a row gives a 409 with `reset: true`. An unreadable journal carries
+`unavailable` and no proof; a missing session retains the normal refusal.
+Older relays may ignore `journal`; a render-only reply is not authoritative.
+On the mesh the bound owner must affirm `journal_v1: true`; an unsupported
+owner gives `409 remote_unsupported`. No journal tail read is added to warm opens.
 
 **Seed elision — `?have=<digest>` on `GET /api/sessions/{id}/events` and
 `GET /api/sessions/events`.** A query parameter, not `If-None-Match`, because

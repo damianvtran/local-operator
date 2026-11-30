@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Container
 
-from local_operator.harness.types import AgentMessage, Message, TextContent
+from local_operator.harness.types import AgentMessage, Message
 from local_operator.session.attachments import AttachmentStore
 from local_operator.session.transcript import (
     CUSTOM_KIND_CUSTOM,
@@ -64,9 +64,11 @@ from local_operator.session.transcript import (
     ENTRY_MESSAGE,
     ENTRY_PRUNE,
     TranscriptEntry,
+    _apply_prune,
     _compaction_marker,
     _entry_to_message,
     _journal_injection_ids,
+    _page_source_signature,
     find_row_for_custom_type,
     read_latest_custom_entry,
     read_replay_suffix,
@@ -797,14 +799,16 @@ def _rebuild_history_after_compaction(state: DurableFoldState, entry: Transcript
 
 
 def _apply_prune_to(message: Message, notice: str) -> None:
-    """``transcript._apply_prune`` without the module-private import: blank
-    the message the way the live pruning pass did, so a cached replay is
-    indistinguishable from a fresh one."""
-    message.content = [TextContent(text=notice)]
-    message.provider_payload = {**(message.provider_payload or {}), "pruned": True}
+    """The legacy mobile cache retains text notices, not replacement bodies."""
+    _apply_prune(message, notice)
 
 
-def _fold(history: list[AgentMessage], directory: Path | None = None) -> list[Any]:
+def _fold(
+    history: list[AgentMessage],
+    directory: Path | None = None,
+    *,
+    missing_peers: set[str] | None = None,
+) -> list[Any]:
     from local_operator.mobile.projection import fold_messages_to_entries
 
     if directory is None:
@@ -817,6 +821,11 @@ def _fold(history: list[AgentMessage], directory: Path | None = None) -> list[An
     # This also preserves read-only compressed-journal access (no restoration);
     # existing cold index builds and prune-map reads remain unchanged.
     records = discover_records(directory, history[-4096:], directory.name)
+    if missing_peers is not None and records and records["records"]:
+        loaded = {message.id for message in history}
+        missing_peers.update(
+            record["peer_id"] for record in records["records"] if record["peer_id"] not in loaded
+        )
     return fold_messages_to_entries(
         history,
         session_id=directory.name,
@@ -909,19 +918,18 @@ def _cursor_candidates(row_id: str) -> Iterator[str]:
         yield row_id[3:]
 
 
-#: The needle a prune entry's line carries, exactly as the journal writes it:
-#: the writer emits compact JSON (``{"id":…,"type":"prune",…}``), so a byte scan
-#: finds the candidate lines without parsing a single other row.
 _PRUNE_LINE_NEEDLE = b'"type":"prune"'
-#: Prune scans kept, keyed by the file's identity (path, inode, size — the same
-#: reasoning as ``_CustomSnapshotEntry``: an append-only file cannot change
-#: without changing its size, and ``compact_file`` replaces the inode).
+_JournalPrune = str | dict[str, Any]
+#: Share the canonical page reader's source identity so a verified history
+#: read never applies the prune map of a different file state.
 _PRUNE_CACHE_MAX = 8
-_PRUNE_CACHE: OrderedDict[tuple[str, int, int], dict[str, str]] = OrderedDict()
+_PRUNE_CACHE: OrderedDict[tuple[str, int, int, float, bool], dict[str, _JournalPrune]] = (
+    OrderedDict()
+)
 _PRUNE_CACHE_LOCK = threading.Lock()
 
 
-def _journal_prunes(directory: Path, *, fallback: Mapping[str, str]) -> dict[str, str]:
+def _journal_prunes(directory: Path, *, fallback: Mapping[str, str]) -> Mapping[str, _JournalPrune]:
     """Every prune the journal carries, for a reader that folded only a window.
 
     A prune marker is written ABOVE the row it blanks, so a reader that folds a
@@ -932,7 +940,7 @@ def _journal_prunes(directory: Path, *, fallback: Mapping[str, str]) -> dict[str
     TUI's audit window sidesteps this by reading the resident entries
     (``collect_prunes``); this reader is disk-based and stateless, so it makes
     one byte pass looking for the prune needle and parses only the lines that
-    carry it, cached against the file's identity ``(path, inode, size)`` — so the
+    carry it, cached against the file's identity — so the
     pass happens once per file STATE, and an appending session gets a new state
     per append: on a live session this is per page, not once per session as an
     earlier version of this sentence implied.
@@ -953,42 +961,59 @@ def _journal_prunes(directory: Path, *, fallback: Mapping[str, str]) -> dict[str
     from local_operator.session import compression
 
     path = compression.transcript_for_read(directory)
-    if path is None:
-        return dict(fallback)
     try:
-        stat = os.stat(path)
+        if path is not None:
+            return _read_journal_prunes(path, _page_source_signature(path.stat()), verify=False)
     except OSError:
-        return dict(fallback)
-    key = (str(path), stat.st_ino, stat.st_size)
+        pass  # preserve the legacy cursor read's best-effort fallback
+    return dict(fallback)
+
+
+def _read_journal_prunes(
+    path: Path, source: tuple[int, int, float], *, verify: bool = True
+) -> Mapping[str, _JournalPrune]:
+    # The verified scan also accepts older whitespace layouts and reads full
+    # replacements. Never bless the legacy scan's text-only map as that proof.
+    key = (str(path), *source, verify)
     with _PRUNE_CACHE_LOCK:
         cached = _PRUNE_CACHE.get(key)
         if cached is not None:
             _PRUNE_CACHE.move_to_end(key)
-            return dict(cached)
-    prunes: dict[str, str] = {}
-    try:
-        with path.open("rb") as handle:
-            for raw in handle:
-                if _PRUNE_LINE_NEEDLE not in raw:
-                    continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
-                if entry is None or entry.type != ENTRY_PRUNE:
-                    continue
-                target = entry.payload.get("target")
-                if target:
-                    prunes[str(target)] = str(entry.payload.get("notice", ""))
-    except OSError:
-        return dict(fallback)
+            return cached
+    prunes: dict[str, _JournalPrune] = {}
+    needle = b'"prune"' if verify else _PRUNE_LINE_NEEDLE
+    with path.open("rb") as handle:
+        observed = _page_source_signature(os.fstat(handle.fileno()))
+        for raw in handle:
+            if needle not in raw:
+                continue
+            entry = TranscriptEntry.from_json(
+                raw.decode("utf-8", errors="replace"), warn_malformed=not verify
+            )
+            if entry is None or entry.type != ENTRY_PRUNE:
+                continue
+            target = entry.payload.get("target")
+            if target:
+                notice = str(entry.payload.get("notice", ""))
+                replacement = entry.payload.get("replacement") if verify else None
+                prunes[str(target)] = replacement if isinstance(replacement, dict) else notice
+        stable = observed == source == _page_source_signature(os.fstat(handle.fileno()))
+    if not stable:
+        if verify:
+            raise OSError("journal changed while reading prunes")
+        return prunes  # Don't cache a raced map.
     with _PRUNE_CACHE_LOCK:
         _PRUNE_CACHE[key] = prunes
         _PRUNE_CACHE.move_to_end(key)
         while len(_PRUNE_CACHE) > _PRUNE_CACHE_MAX:
             _PRUNE_CACHE.popitem(last=False)
-    return dict(prunes)
+    return prunes
 
 
 def _page_messages(
-    entries: Sequence[TranscriptEntry], prunes: Mapping[str, str], directory: Path | None = None
+    entries: Sequence[TranscriptEntry],
+    prunes: Mapping[str, _JournalPrune],
+    directory: Path | None = None,
 ) -> list[AgentMessage]:
     """Rehydrate one journal range into the messages the fold walks.
 
@@ -1013,7 +1038,7 @@ def _page_messages(
             continue
         notice = prunes.get(entry.id)
         if notice is not None and isinstance(message, Message):
-            _apply_prune_to(message, notice)
+            _apply_prune(message, notice)
         messages.append(message)
     return messages
 
@@ -1021,7 +1046,7 @@ def _page_messages(
 def _pairing_messages(
     newer: Sequence[TranscriptEntry],
     page: Sequence[AgentMessage],
-    prunes: Mapping[str, str],
+    prunes: Mapping[str, _JournalPrune],
     directory: Path | None = None,
 ) -> list[AgentMessage]:
     """The newer rows that answer the page's calls, for folding but not serving.
@@ -1123,59 +1148,98 @@ def journal_rows_older_than(
     the reader cannot locate is reported as the tail with ``reconciled=True``,
     which is what makes that distinguishable from a genuine miss.
     """
+    notices = prunes if prunes_complete else _journal_prunes(directory, fallback=prunes)
+    try:
+        return _journal_rows_page(directory, notices, before_id=before_id, limit=limit)
+    except FileNotFoundError:
+        return None
+
+
+class _JournalPageRows(list[Any]):
+    """Verified rows with private group boundaries for the owner byte fitting."""
+
+    def __init__(self, rows: list[Any], cuts: list[int]) -> None:
+        super().__init__(rows)
+        self.cuts = tuple(cuts)
+
+
+def journal_rows_page(
+    directory: Path, *, before_id: str | None, limit: int
+) -> tuple[list[Any], bool] | None:
+    """Verified tail (no cursor) or older page, in journal order rather than replay order.
+
+    Prunes may be newer than the page. All chunks and their prune map must
+    describe the same file state; a replacement or append during the read
+    cannot certify a cut or serve text against a different set of redactions.
+    """
+    from local_operator.session import compression
+
+    path = compression.transcript_for_read(directory, read_only=True)
+    if path is None:
+        raise FileNotFoundError(directory)
+    source = _page_source_signature(path.stat())
+    prunes = _read_journal_prunes(path, source)
+    page = _journal_rows_page(directory, prunes, before_id=before_id, limit=limit, source=source)
+    resolved = compression.transcript_for_read(directory, read_only=True)
+    if resolved != path or _page_source_signature(path.stat()) != source:
+        raise OSError("journal changed while reading history")
+    return page
+
+
+def _journal_rows_page(
+    directory: Path,
+    prunes: Mapping[str, _JournalPrune],
+    *,
+    before_id: str | None,
+    limit: int,
+    source: tuple[int, int, float] | None = None,
+) -> tuple[list[Any], bool] | None:
     rows: list[Any] = []
-    has_more = False
-    if not prunes_complete:
-        prunes = _journal_prunes(directory, fallback=prunes)
-    # Journal entry ids read on the way, for the page cut's row GROUPING: a
-    # message with calls and no text paints no row of its own, so its own id is
-    # only ever visible here (see :func:`_row_group`).
+    # A textless tool call's group id exists only in the raw journal, not in rows.
     entry_ids: set[str] = set()
-    candidates = _cursor_candidates(before_id)
-    candidate = next(candidates)
-    # Whether the narrowed-cursor recovery below has run: it guards a second
-    # splice on a multi-read page (every later cursor is a page row, and a page
-    # never starts mid-group, so the first splice is the only one it can undo).
+    candidates = _cursor_candidates(before_id) if before_id is not None else iter(())
+    candidate = next(candidates, None)
+    at_start = True
     recovered = False
-    while len(rows) < limit:
-        try:
-            # AN ANCHORED read rather than a plain ``before_id`` one: the page
-            # needs the newer rows that answer its newest calls, and the anchor
-            # is where both halves meet. ``before`` is the reader's own ceiling
-            # for a page, ``after`` the pairing margin — one message's fan-out,
-            # so a call and its result are inside it on any real journal.
+    pending: list[AgentMessage] = []
+    pairing: Sequence[TranscriptEntry] = ()
+    while True:
+        anchor_entry = None
+        if candidate is None:
+            # A real end-of-file read, not `before` an id guessed from the render.
+            page = read_transcript_page(directory, limit=_ARCHIVE_READ_LIMIT, read_only=True)
+            older, newer = page.entries, ()
+        else:
+            # An anchored read includes the newer results that settle the
+            # page's newest tool calls without importing any newer call rows.
             page = read_transcript_page(
                 directory,
                 around_id=candidate,
                 before=_ARCHIVE_READ_LIMIT,
                 after=_ARCHIVE_PAIRING_MARGIN,
                 limit=_ARCHIVE_READ_LIMIT + _ARCHIVE_PAIRING_MARGIN + 1,
+                read_only=source is not None,
             )
-        except FileNotFoundError:
-            return None
-        if page.reconciled:
-            candidate = next(candidates, None)
-            if candidate is None:
-                return None
-            continue
-        anchor = next((i for i, entry in enumerate(page.entries) if entry.id == candidate), None)
-        if anchor is None:
-            # Defensive only: an anchored page that did not reconcile always
-            # contains its anchor. Falling through to the next candidate rather
-            # than giving up keeps a future change to that contract from
-            # re-breaking the colon-id fix above.
-            candidate = next(candidates, None)
-            if candidate is None:
-                return None
-            continue
-        older = list(page.entries[:anchor])
-        newer = list(page.entries[anchor:])
-        entry_ids.update(entry.id for entry in page.entries)
-        messages = _page_messages(older, prunes, directory)
-        if messages:
-            messages += _pairing_messages(newer, messages, prunes, directory)
-            rows = _fold(messages, directory) + rows
-        if not recovered and candidate != before_id:
+            anchor = next(
+                (i for i, entry in enumerate(page.entries) if entry.id == candidate), None
+            )
+            if page.reconciled or anchor is None:
+                if not at_start and source is not None:
+                    raise OSError("journal changed between page reads")
+                candidate = next(candidates, None) if at_start else None
+                if candidate is None:
+                    return None
+                continue
+            older, newer = page.entries[:anchor], page.entries[anchor:]
+            anchor_entry = page.entries[anchor]
+        if source is not None and page.source_signature != source:
+            raise OSError("journal changed while reading history")
+        # Verify the initial cursor names a row we actually paint, not an
+        # arbitrary journal id. Legacy paging only attempts a sibling splice.
+        siblings: list[Any] = []
+        if anchor_entry is not None and (
+            at_start if source is not None else (not recovered and candidate != before_id)
+        ):
             # THE CALLER'S ID WAS ONE OF A MESSAGE'S CALL ROWS, so the page it is
             # asking for is not simply "everything older than that message".
             #
@@ -1193,10 +1257,9 @@ def journal_rows_older_than(
             # page 20 and at page 120, and 5 of the 14 largest journals here have
             # the shape (1-2 rows).
             #
-            # ONLY when the id was narrowed to reach this entry: had the caller
-            # named the entry itself, its own row is the caller's to hold, and
-            # serving it back would put a repeat in every page.
-            anchor_messages = _page_messages([page.entries[anchor]], prunes, directory)
+            # For the legacy read this matters only when narrowing. The
+            # verified mode also needs to reject ids of non-display entries.
+            anchor_messages = _page_messages([anchor_entry], prunes, directory)
             anchor_messages += _pairing_messages(newer, anchor_messages, prunes, directory)
             above = _fold(anchor_messages, directory)
             stop = next((i for i, row in enumerate(above) if str(row.id) == before_id), None)
@@ -1208,37 +1271,90 @@ def journal_rows_older_than(
             # when there are none (which is what keeps a stale cursor from
             # re-serving the client's own window).
             if stop is not None:
-                # Older than the caller's row, newer than this page's rows.
-                rows = rows + above[:stop]
+                siblings = above[:stop]
                 recovered = True
-        has_more = page.has_more
-        if not older or not has_more:
-            break
+            elif source is not None:
+                candidate = next(candidates, None)
+                if candidate is None:
+                    return None
+                continue
+        entry_ids.update(entry.id for entry in page.entries)
+        messages = _page_messages(older, prunes, directory)
+        if not pending:
+            pairing = newer
+        messages += pending
+        missing: set[str] = set()
+        folded = (
+            _fold(
+                messages + _pairing_messages(pairing, messages, prunes, directory),
+                directory,
+                missing_peers=missing if source is not None else None,
+            )
+            if messages
+            else []
+        )
+        if missing:
+            # The indexed validator already bounded this retained interval.
+            # Fold across the internal cut when its peer lies before this chunk;
+            # otherwise only the physical carriers would survive, not the child.
+            if not page.has_more:
+                raise OSError("journal disclosure has no backed start")
+            pending = messages
+        else:
+            pending = []
+            rows = folded + rows
+        rows += siblings  # first chunk in verified mode, best-effort in legacy mode
+
+        if source is None:
+            if len(rows) >= limit:
+                cut = _legacy_page_cut(rows, entry_ids, limit)
+                return rows[cut:], page.has_more or len(rows) > limit
+        elif not pending and (len(rows) >= limit or not page.has_more):
+            # Only rendered lookahead can prove an older page; raw metadata
+            # above the fold does not count. Include the whole group at the cut.
+            cuts = _backed_page_cuts(rows, entry_ids)
+            cut = next((i for i in reversed(cuts) if i <= len(rows) - limit), 0)
+            if cut or not page.has_more:
+                return _JournalPageRows(rows[cut:], [i - cut for i in cuts if i >= cut]), bool(cut)
+        if not older or not page.has_more:
+            return rows, False
+        at_start = False
         candidate = older[0].id
-    if not rows:
-        return [], False
-    if len(rows) > limit:
-        # Keep the rows NEXT to the cursor: the older ones are what the caller's
-        # next page is for, and the walk above may overshoot by a fold's fan-out
-        # (one message can paint several rows).
-        cut = len(rows) - limit
-        # EXCEPT that the cut has to fall on a row GROUP boundary. The cursor a
-        # caller holds names a message, and a message's rows are ordered own-row
-        # first then one per tool call — so a page that STARTS mid-group makes
-        # the next page start strictly below the message, and the rows above the
-        # cut are never asked for again. Measured: on the S6 fixture 2 of 1,813
-        # folded rows were unreachable exactly this way; on this module's own
-        # fixture, a message with more rows than a page stranded its own row and
-        # its first call. So the cut MOVES BACK to the group's first row and the
-        # page is that much longer — bounded by one message's fan-out, and the
-        # reader pays rows it was going to be served in the next page anyway.
-        known = {str(row.id) for row in rows} | entry_ids
-        key = _row_group(str(rows[cut].id), known)
-        while cut > 0 and _row_group(str(rows[cut - 1].id), known) == key:
-            cut -= 1
-        rows = rows[cut:]
-        has_more = True
-    return rows, has_more
+
+
+def _legacy_page_cut(rows: list[Any], entry_ids: set[str], limit: int) -> int:
+    cut = len(rows) - limit
+    if cut <= 0:
+        return 0
+    # Cut at the group's first row, even if a large fan-out fills this whole
+    # page. Otherwise `<message>:<call>` would split siblings across pages.
+    known = {str(row.id) for row in rows} | entry_ids
+    key = _row_group(str(rows[cut].id), known)
+    while cut > 0 and _row_group(str(rows[cut - 1].id), known) == key:
+        cut -= 1
+    return cut
+
+
+def _backed_page_cuts(rows: list[Any], entry_ids: set[str]) -> list[int]:
+    """Cuts that don't break a message or a certified disclosure interval."""
+    cuts: list[int] = []
+    previous = None
+    group_end = 0
+    for i, row in enumerate(rows):
+        # A synthetic disclosure child has no backing entry. In particular it
+        # must not interrupt the raw message group of its neighboring siblings.
+        row_id = str(row.id)
+        group = row_id if row_id in entry_ids else _row_group(row_id, entry_ids)
+        if group in entry_ids:
+            if i >= group_end and group != previous:
+                cuts.append(i)
+            previous = group
+        certificate = row.details.get("peer_cycle")
+        if isinstance(certificate, dict):
+            group_end = i + len(certificate["member_ids"])
+    if rows and (not cuts or cuts[0] != 0):
+        raise OSError("journal page starts without a backed cursor")
+    return cuts
 
 
 @dataclass

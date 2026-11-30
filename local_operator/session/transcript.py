@@ -1893,6 +1893,7 @@ def read_transcript_page(
     before: int | None = None,
     after: int | None = None,
     limit: int = 100,
+    read_only: bool = False,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
 
@@ -1975,6 +1976,9 @@ def read_transcript_page(
     own walk means an anchor that exists only under a row layout the needle
     cannot name is still served (see :func:`_read_around_page`).
 
+    ``read_only`` allows a cached copy of a compressed journal but never
+    restores that journal in place just to serve a page.
+
     TWO DELIBERATE, NAMED DIFFERENCES from the forward reader, both about inputs
     that are already anomalous:
 
@@ -1993,7 +1997,7 @@ def read_transcript_page(
       the two readers of the same file no longer disagree about a damaged row.
     """
     validate_page_request(before_id, through_id, around_id, before, after, limit)
-    path = _resolved_transcript_path(directory)
+    path = _resolved_transcript_path(directory, read_only=read_only)
     if path is None:
         # Same answer the plain-only reader gave for an absent file: the
         # callers distinguish "no journal" with FileNotFoundError, and a
@@ -2051,7 +2055,7 @@ def read_transcript_page(
     if through_id is not None and not found:
         return TranscriptPage((), False, True)
     if before_id is not None and not found:
-        tail = read_transcript_page(directory, limit=limit)
+        tail = read_transcript_page(directory, limit=limit, read_only=read_only)
         return TranscriptPage(
             tail.entries, tail.has_more, True, source_signature=tail.source_signature
         )

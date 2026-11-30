@@ -4398,7 +4398,7 @@ class _UnavailablePage(list[Any]):
 
 
 def _history_response(
-    page: list[Any], has_more: bool, *, inline_ui: bool = False
+    page: list[Any], has_more: bool, *, inline_ui: bool = False, journal: bool = False
 ) -> dict[str, Any]:
     """The wire body for one history page, with the honest emptiness beside it.
 
@@ -4413,6 +4413,10 @@ def _history_response(
     reason = getattr(page, "unavailable", "")
     if reason:
         body["unavailable"] = reason
+    if journal and not (reason or getattr(page, "reset", "")):
+        # Presence is proof of a journal cut, not a capability inferred from
+        # the clipped render (which can omit the journal's latest marker).
+        body["journal_v1"] = True
     if inline_ui:
         from local_operator.mobile.projection import durable_inline_ui
 
@@ -4574,6 +4578,7 @@ def _history_page(
     durable_only: bool = True,
     after: str | None = None,
     root: Path | None = None,
+    journal: bool = False,
 ) -> tuple[list[Any], bool]:
     """Return the page of folded entries immediately OLDER than ``before``
     (chronological within the page) plus whether more history exists beyond it.
@@ -4600,7 +4605,9 @@ def _history_page(
     TWO SOURCES, CHOSEN BY THE QUESTION. Without a cursor this is the newest
     page a surface shows on open, so it comes from the render. With one it comes
     from the JOURNAL (:func:`_journal_page`) — and that split is what makes the
-    phone's history complete and loop-free.
+    phone's history complete and loop-free. The explicit ``journal`` mode also
+    takes its first page from EOF and verifies every cut; ordinary opens still
+    read the existing render cache and never pay this work.
 
     WHY NOT THE RENDER, for a cursor page. Paging it alone stopped a phone
     reader at the last compaction — measured on the S6 fixture, 640 of 3,348
@@ -4638,9 +4645,16 @@ def _history_page(
         )
     from local_operator.session import compression
 
-    if directory is None or not compression.has_transcript(directory):
+    if directory is None or (not journal and not compression.has_transcript(directory)):
+        if journal:
+            return _UnavailablePage("no_transcript"), False
         return (_ResetPage("no transcript") if after else []), False
     try:
+        if journal:
+            from local_operator.mobile.durable import journal_rows_page
+
+            canonical = journal_rows_page(directory, before_id=before, limit=limit)
+            return canonical if canonical is not None else (_ResetPage("cursor not found"), False)
         state = _durable_fold_cache().load(directory)
     except compression.ArchiveError as exc:
         # NOT AN EMPTY CONVERSATION: the transcript exists, it just could not be
@@ -4649,11 +4663,15 @@ def _history_page(
         logger.warning(
             "mobile: history for %s is unavailable rather than empty: %s", session_id, exc
         )
-        return _UnavailablePage(str(exc)), False
+        return _UnavailablePage("archive_unreadable" if journal else str(exc)), False
     except FileNotFoundError:
+        if journal:
+            return _UnavailablePage("no_transcript"), False
         return (_ResetPage("no transcript") if after else []), False
     except Exception:  # noqa: BLE001 — an odd transcript yields no history, not a 500
         logger.exception("history fold failed for session %s", session_id)
+        if journal:
+            return _UnavailablePage("journal_unavailable"), False
         return (_ResetPage("fold failed") if after else []), False
 
     if after:
@@ -7548,7 +7566,11 @@ def build_app(daemon: MobileDaemon):
                 await _cleanup_stream(getattr(self.body_iterator, "aclose", None))
                 await _cleanup_stream(self._release)
 
-    from local_operator.mobile.remote_sessions import RemoteSessionError, RemoteViews
+    from local_operator.mobile.remote_sessions import (
+        JOURNAL_HISTORY,
+        RemoteSessionError,
+        RemoteViews,
+    )
     from local_operator.mobile.remote_sessions import (
         admit_command as admit_remote_command,
     )
@@ -9674,7 +9696,9 @@ def build_app(daemon: MobileDaemon):
         semantics and serves the pages the cap dropped, so scrolling up
         back-fills history. ``before`` is the id of the oldest entry the
         phone already has; the response is the page of entries immediately
-        OLDER than it (chronological within the page).
+        OLDER than it (chronological within the page). ``journal=1`` starts
+        at the actual end of the retained journal, not the render's tail. Its
+        next request uses the same flag and ``before`` the page's oldest row.
         """
         denied = gate(request)
         if denied is not None:
@@ -9698,6 +9722,14 @@ def build_app(daemon: MobileDaemon):
         # the rows NEWER than the newest one the phone holds, so a resume reads
         # one forward page instead of healing backwards from the live tail.
         after = request.query_params.get("after")
+        journal_values = request.query_params.getlist("journal")
+        journal = journal_values == ["1"]
+        if journal_values and not journal:
+            return JSONResponse({"error": "journal must be 1"}, status_code=400)
+        if journal and after is not None:
+            return JSONResponse({"error": "journal and after are exclusive"}, status_code=400)
+        if journal and (before == "" or len(request.query_params.getlist("before")) > 1):
+            return JSONResponse({"error": "invalid journal cursor"}, status_code=400)
         if before and after:
             return JSONResponse({"error": "before and after are exclusive"}, status_code=400)
         try:
@@ -9710,10 +9742,10 @@ def build_app(daemon: MobileDaemon):
                     remote_read,
                     relay_root,
                     owner_row,
-                    "history",
+                    JOURNAL_HISTORY if journal else "history",
                     before_id=before,
-                    after_id=after,
                     limit=limit,
+                    **({} if journal else {"after_id": after}),
                 )
             except (RemoteSessionError, MeshRefusal) as exc:
                 return remote_failure(exc)
@@ -9726,6 +9758,7 @@ def build_app(daemon: MobileDaemon):
             limit,
             durable_only=entry is None,
             after=after,
+            journal=journal,
         )
         reset = getattr(page, "reset", "")
         if reset:
@@ -9739,7 +9772,10 @@ def build_app(daemon: MobileDaemon):
             )
         return JSONResponse(
             _history_response(
-                page, has_more, inline_ui=request.query_params.get("inline_ui") == "1"
+                page,
+                has_more,
+                inline_ui=request.query_params.get("inline_ui") == "1",
+                journal=journal,
             )
         )
 

@@ -17,6 +17,7 @@ from local_operator.harness.types import (
     ToolCall,
 )
 from local_operator.mobile.remote_sessions import (
+    JOURNAL_HISTORY,
     RemoteSessionError,
     media_chunk,
     mesh_read,
@@ -378,6 +379,145 @@ async def test_live_mobile_view_prompt_image_steer_uuid_and_release(
         from local_operator.analytics import get_recorder
 
         await asyncio.to_thread(get_recorder().close)
+
+
+def test_http_journal_history_requires_owner_proof(peer_pair: Any, monkeypatch: Any) -> None:
+    from starlette.testclient import TestClient
+
+    from local_operator.mobile import remote_sessions
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.network.types import MeshRefusal
+
+    owner, viewer, _host, _port = peer_pair
+    record = _dialable_devices(peer_pair, monkeypatch)
+    entry_id, _ = seed(owner)
+    session_id = "mobile-peer-history"
+    transcript = Transcript(owner.root / "sessions" / session_id)
+    try:
+        marker = asyncio.run(transcript.append_compaction("summary", entry_id.split(":")[0], 500))
+    finally:
+        transcript.close()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(viewer.root))
+    owner_row = remote_sessions.resolve_owner(viewer.root, session_id)
+    assert owner_row is not None and owner_row.owner_device == owner.identity.device_id
+    path = f"/api/sessions/{session_id}/history"
+    params = {"journal": "1", "limit": "1"}
+    with TestClient(
+        build_app(MobileDaemon(port=0, password="test-only", dial_registrants=False)),
+        follow_redirects=False,
+    ) as client:
+        assert client.get(path, params=params).status_code == 401
+        assert client.post("/login", data={"password": "test-only"}).status_code == 303
+        page = client.get(path, params=params)
+        assert page.status_code == 200, page.text
+        body = page.json()
+        assert body["session_id"] == session_id and body["journal_v1"] is True
+        assert [row["id"] for row in body["entries"]] == [marker.id]
+        assert body["has_more"] is True
+        older = client.get(path, params={**params, "before": marker.id}).json()
+        assert older["journal_v1"] is True and older["has_more"] is False
+        assert [row["id"] for row in older["entries"]] == [entry_id]
+        reset = client.get(path, params={**params, "before": "not-a-row"})
+        assert reset.status_code == 409 and reset.json()["reset"] is True
+
+        owner_read = remote_sessions.owner_read
+        for old_behavior in ("refuse", "render"):
+            with monkeypatch.context() as old:
+
+                def older_owner(root: Any, sid: str, frame: dict[str, Any]) -> dict[str, Any]:
+                    if frame["mobile_session_read"] == JOURNAL_HISTORY:
+                        if old_behavior == "refuse":
+                            raise MeshRefusal("protocol_error", "invalid mobile_session_read")
+                        frame = {**frame, "mobile_session_read": "history"}
+                    return owner_read(root, sid, frame)
+
+                old.setattr(remote_sessions, "owner_read", older_owner)
+                unsupported = client.get(path, params=params)
+                assert unsupported.status_code == 409, unsupported.text
+                assert unsupported.json()["code"] == "remote_unsupported"
+                assert {"entries", "journal_v1"}.isdisjoint(unsupported.json())
+                legacy = client.get(path, params={"limit": 1})
+                assert legacy.status_code == 200 and "journal_v1" not in legacy.json()
+
+        # The owner rechecks the live grant on the actual encrypted socket.
+        with store.mutate(record.network_id, owner.root) as current:
+            relay.set_member_capabilities(
+                current, device_id=viewer.identity.device_id, revoke=("view",)
+            )
+            store.save(current, owner.root)
+        denied = client.get(path, params=params)
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["code"] == "remote_forbidden"
+        assert {"entries", "journal_v1"}.isdisjoint(denied.json())
+    assert not (viewer.root / "sessions" / session_id).exists()
+    assert not list((owner.root / "running").glob("*"))
+
+
+def test_mesh_journal_budget_never_cuts_inside_a_certified_disclosure(tmp_path, monkeypatch):
+    from local_operator.harness.peer_cycle_display import persist_record
+    from local_operator.mobile import durable
+    from local_operator.mobile.remote_sessions import owner_read
+    from tests.unit.session.test_peer_cycle_display_archive import (
+        _warm_index,
+        make_cycle,
+    )
+
+    directory = tmp_path / "sessions" / "sess"
+    directory.mkdir(parents=True)
+    _, history, record = make_cycle(wrapped_send=True)
+
+    async def seed_cycle():
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_message(Message.user("older", id="before-cycle"))
+            await transcript.append_messages(history[:-1])
+            assert await persist_record(transcript, record)
+            await transcript.append_message(history[-1])
+            await transcript.append_message(Message.assistant("newest", id="after-cycle"))
+            await _warm_index(directory)
+        finally:
+            transcript.close()
+
+    asyncio.run(seed_cycle())
+    # Force the display record's source and its carrier into distinct reads.
+    monkeypatch.setattr(durable, "_ARCHIVE_READ_LIMIT", 3)
+
+    def page(limit: int, before_id: str | None = None):
+        return owner_read(
+            tmp_path,
+            "sess",
+            {
+                "req": "proof",
+                "mobile_session_read": JOURNAL_HISTORY,
+                "limit": limit,
+                "before_id": before_id,
+            },
+        )
+
+    full = page(20)
+    assert full["journal_v1"] is True
+    source, newest = full["entries"][1], full["entries"][-1]
+    members = source["details"]["peer_cycle"]["member_ids"]
+    assert len(members) == 4 and any(mid.startswith("tc-") for mid in members)
+    assert [row["id"] for row in page(2)["entries"]] == [*members, "after-cycle"]
+    assert [row["id"] for row in page(2, members[0])["entries"]] == ["before-cycle"]
+    group = page(2, "after-cycle")
+    assert [row["id"] for row in group["entries"]] == members
+
+    # The existing record sizer allows the newest row and a suffix of the
+    # disclosure, but it cannot carry the entire certified group. Only the
+    # newer backed row can be served; the next cut is explicitly unavailable.
+    cap = relay.session_history_reply_bytes(
+        "proof", {**full, "entries": [full["entries"][-2], newest], "has_more": True}
+    )
+    assert cap < relay.session_history_reply_bytes("proof", group)
+    monkeypatch.setattr(relay, "SESSION_HISTORY_REPLY_BUDGET_BYTES", cap)
+    fitted = page(20)
+    assert fitted["journal_v1"] is True and fitted["has_more"] is True
+    assert [row["id"] for row in fitted["entries"]] == ["after-cycle"]
+    refused = page(2, "after-cycle")
+    assert refused["unavailable"] == "journal_group_too_large"
+    assert refused["entries"] == [] and "journal_v1" not in refused
 
 
 def test_http_stopped_remote_range_matrix(peer_pair: Any, monkeypatch: Any) -> None:
