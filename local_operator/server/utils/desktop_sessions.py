@@ -4345,7 +4345,7 @@ class DesktopSessionBridge:
             or (remote is not None and (remote.is_cold or self.remote_row is not None))
         )
 
-        async def _wait_attention() -> None:
+        async def _wait_attention() -> float:
             refresh = self._shared_attention_refresh()
             try:
                 await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)
@@ -4353,17 +4353,11 @@ class DesktopSessionBridge:
                 self.attention_served_stale = True
             except (sqlite3.Error, OSError):
                 pass
-            if open_trace.enabled():
-                open_trace.mark(
-                    "a.snap.attention",
-                    (time.monotonic() - started) * 1000,
-                    session=self.session_id,
-                    **trace_fields,
-                )
+            return (time.monotonic() - started) * 1000
 
-        async def _read_history() -> dict[str, Any]:
+        async def _read_history() -> tuple[dict[str, Any], float | None]:
             if not want_history:
-                return {"entries": [], "has_more": False, "cursor_missing": False}
+                return {"entries": [], "has_more": False, "cursor_missing": False}, None
             page = await self.history(
                 limit=None,
                 entry_times=entry_times,
@@ -4379,21 +4373,32 @@ class DesktopSessionBridge:
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
                 **inline_ui_opt_in(inline_ui),
             )
-            if open_trace.enabled():
-                open_trace.mark(
-                    "a.snap.history",
-                    (time.monotonic() - started) * 1000,
-                    session=self.session_id,
-                    **trace_fields,
-                )
-            return page
+            return page, (time.monotonic() - started) * 1000
 
-        _, history, cold_asks, stored_title = await asyncio.gather(
+        attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
             _wait_attention(),
             _read_history(),
             self._cold_ask_rows(),
             self._stored_title_fallback(),
         )
+        # Emit stage marks in canonical order after parallel gather completes:
+        # each coroutine records its own elapsed ms from ``started`` while running
+        # concurrently, and emitting here keeps open_trace stage order deterministic
+        # regardless of which off-loop read finished first.
+        if open_trace.enabled():
+            open_trace.mark(
+                "a.snap.attention",
+                attention_ms,
+                session=self.session_id,
+                **trace_fields,
+            )
+            if history_ms is not None:
+                open_trace.mark(
+                    "a.snap.history",
+                    history_ms,
+                    session=self.session_id,
+                    **trace_fields,
+                )
         # ATOMIC WATERMARK CAPTURE: zero awaits between state capture, cold
         # verdict, (sequence, epoch) read, and ``on_capture(seq)``.
         capture = self._capture_wire_state()
