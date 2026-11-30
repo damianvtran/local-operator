@@ -829,9 +829,8 @@ def test_opens_on_approval_is_ignored_on_the_extension_host() -> None:
 
 
 def test_shared_codes_keep_one_spelling_for_every_host() -> None:
-    """Codes whose copy names no process must not fork, or the two drift."""
+    """Codes with the same recovery on both hosts must not drift."""
     for code, data in (
-        (ErrorCode.TAB_CLOSED, {}),
         (ErrorCode.NAV_FAILED, {}),
         (ErrorCode.ELEMENT_NOT_FOUND, {}),
         (ErrorCode.TAB_LIMIT, {}),
@@ -842,6 +841,24 @@ def test_shared_codes_keep_one_spelling_for_every_host() -> None:
         assert format_error(_error(code, data), action="read", host="ui") == format_error(
             _error(code, data), action="read", host="extension"
         ), code
+
+
+def test_tab_closed_reports_the_host_specific_stale_handle_contract() -> None:
+    # The extension can invalidate a capability without closing the physical tab.
+    opaque_handle = "opaque-extension-capability"
+    extension_error = BridgeError(ErrorCode.TAB_CLOSED, f"stale tab {opaque_handle}", {})
+    rendered = format_error(extension_error, action="read", surface=opaque_handle, host="extension")
+    assert opaque_handle not in rendered
+    assert rendered == (
+        "This browser tab handle is no longer usable. The tab may still be open. "
+        "Use 'open' with a URL to get a new tab."
+    )
+    desktop_error = _error(ErrorCode.TAB_CLOSED)
+    for surface, label in (("ui-tab", "ui-tab"), ("", "(unknown)")):
+        assert format_error(desktop_error, action="read", surface=surface, host="ui") == (
+            f"browser tab {label} is gone; dropped the handle. "
+            "Use 'open' with a URL to get a new tab."
+        )
 
 
 def test_the_extension_host_copy_is_unchanged_by_this_seam() -> None:
