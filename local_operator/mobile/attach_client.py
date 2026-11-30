@@ -106,6 +106,12 @@ except ImportError:  # pragma: no cover — only on a pre-carriage tree
     INPUT_MODE_CAPABILITY = ""
     DOCUMENT_ATTACHMENTS_CAPABILITY = ""
 
+#: Capability token advertised on ``SessionRecord.capabilities`` (alongside
+#: ``welcome["capabilities"]["ask_lane"] = True``) when the runtime routes
+#: queued-ask mutations onto a dedicated ask lane and keeps live gate answers
+#: off ``conn.op_chain``.
+ASK_LANE_CAPABILITY = "ask-lane-v1"
+
 #: How long to wait for an ack/error matching a request id. Mirrors the
 #: daemon's ``request`` timeout: long enough for a turn-boundary op (prompt
 #: acquires the turn lock) on a busy owner, short enough that a wedged owner
@@ -1292,6 +1298,11 @@ class AttachClient:
         #: Whether the owner takes a relayed ``peer_message`` and stamps the
         #: sending device (``MESH_PEER_MESSAGE_CAPABILITY``). False until a dial.
         self._mesh_peer_message_supported = False
+        #: Whether the owner advertises a dedicated ask lane (either via
+        #: ``ASK_LANE_CAPABILITY`` on the record or ``welcome["capabilities"]["ask_lane"]``).
+        self._ask_lane_supported = False
+        #: Negotiated ``welcome["capabilities"]`` map from the current dial.
+        self._welcome_capabilities: dict[str, Any] = {}
         self._connected = False
 
     @property
@@ -1301,6 +1312,16 @@ class AttachClient:
     @property
     def supports_completion_ack(self) -> bool:
         return self.connected and self._attention_supported
+
+    @property
+    def ask_lane_supported(self) -> bool:
+        """Whether the connected owner routes ask/approval ops off ``op_chain``."""
+        return self.connected and bool(getattr(self, "_ask_lane_supported", False))
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        """Copy of the owner's negotiated ``welcome['capabilities']`` map."""
+        return dict(getattr(self, "_welcome_capabilities", {}))
 
     @property
     def supports_activity(self) -> bool:
@@ -1441,6 +1462,10 @@ class AttachClient:
         # Read on a local dial too, for symmetry with the remote one
         # (``RemoteSessionClient.connect``); only the mesh pilot consults it.
         self._mesh_peer_message_supported = MESH_PEER_MESSAGE_CAPABILITY in record.capabilities
+        # Reset per dial; ``_adopt_handshake`` also inspects ``welcome["capabilities"]``
+        # so servers that advertise ``ask_lane`` only on the welcome frame are detected.
+        self._ask_lane_supported = ASK_LANE_CAPABILITY in record.capabilities
+        self._welcome_capabilities = {}
         try:
             reader, writer = await asyncio.open_connection(
                 "127.0.0.1", record.control_port, limit=_READ_LIMIT_BYTES
@@ -1906,6 +1931,16 @@ class AttachClient:
         """
         self._operator_salt = ""
         self._authority_bearing = False
+        # Parse welcome capabilities unconditionally (before the operator-cap
+        # early return) so non-authority viewers still learn negotiated flags
+        # such as ``ask_lane`` advertised by ``RuntimeServer._send_welcome``.
+        raw_caps = welcome.get("capabilities")
+        if isinstance(raw_caps, Mapping):
+            self._welcome_capabilities = dict(raw_caps)
+            if raw_caps.get("ask_lane") is True:
+                self._ask_lane_supported = True
+        else:
+            self._welcome_capabilities = {}
         if self._operator_cap is None or not self._operator_nonce:
             return
         salt = welcome.get("operator_salt")

@@ -43,6 +43,7 @@ from secrets import token_hex
 from typing import Any, Literal
 
 from local_operator.atomic_files import atomic_write_bytes
+from local_operator.stat_cache import StatFileCache, clone_json
 
 #: The sidecar's name inside a session directory. A WIRE-ADJACENT CONSTANT:
 #: ``fork.EXCLUDED_SIDECARS`` names it, a peer's catalogue builder reads it, and
@@ -218,6 +219,35 @@ def stamp_path(config_dir: Path, session_id: str) -> Path:
     return Path(config_dir) / "sessions" / session_id / MESH_STAMP_NAME
 
 
+_STAMP_CACHE: StatFileCache[MeshStamp] = StatFileCache(maxsize=4096)
+
+
+def _copy_stamp(stamp: MeshStamp) -> MeshStamp:
+    return MeshStamp(
+        session_id=stamp.session_id,
+        network_id=stamp.network_id,
+        home_device=stamp.home_device,
+        placement=stamp.placement,
+        origin=clone_json(stamp.origin),
+        created_at=stamp.created_at,
+        version=stamp.version,
+        replicas=list(stamp.replicas),
+        unattended=stamp.unattended,
+    )
+
+
+def _load_stamp_file(path: Path) -> MeshStamp | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return MeshStamp.from_json(data)
+
+
 def read_stamp(config_dir: Path, session_id: str) -> MeshStamp | None:
     """The stamp for one session, or ``None`` when there is none to trust.
 
@@ -227,15 +257,11 @@ def read_stamp(config_dir: Path, session_id: str) -> MeshStamp | None:
     """
     if not session_id:
         return None
-    try:
-        raw = stamp_path(config_dir, session_id).read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return None
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    return MeshStamp.from_json(data)
+    return _STAMP_CACHE.get_or_load(
+        stamp_path(config_dir, session_id),
+        _load_stamp_file,
+        copy_fn=_copy_stamp,
+    )
 
 
 def write_stamp(config_dir: Path, stamp: MeshStamp) -> Path:
@@ -278,8 +304,10 @@ def write_stamp_into(directory: Path, stamp: MeshStamp) -> Path:
 
 def remove_stamp(config_dir: Path, session_id: str) -> None:
     """Drop a stamp. Best effort: a missing file is the desired state."""
+    path = stamp_path(config_dir, session_id)
+    _STAMP_CACHE.invalidate(path)
     try:
-        stamp_path(config_dir, session_id).unlink()
+        path.unlink()
     except OSError:
         return
 

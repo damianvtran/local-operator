@@ -949,6 +949,27 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes only this call's own mkstemp temporary FILE after a failed write; "
         "unlink rejects directories",
     ),
+    # Flat derived settings-intents index under <config_dir>/settings-intents/
+    # (sibling of sessions/, never inside sessions/): marker files are validated
+    # by valid_session_id() and sentinel publication uses a sibling mkstemp FILE.
+    (
+        "local_operator/server/utils/settings_intents.py::IntentStore._sync_marker",
+        "<path>.unlink",
+        "Unlinks only the derived <config_dir>/settings-intents/<sid>.active regular "
+        "marker FILE after valid_session_id(session_id); never under sessions/",
+    ),
+    (
+        "local_operator/server/utils/settings_intents.py::IntentStore.backfill_index",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .migrated.*.tmp FILE onto "
+        "<config_dir>/settings-intents/.migrated-v1; never under sessions/",
+    ),
+    (
+        "local_operator/server/utils/settings_intents.py::IntentStore.backfill_index",
+        "os.unlink",
+        "Removes only this call's failed mkstemp .migrated.*.tmp FILE under "
+        "<config_dir>/settings-intents/; unlink refuses directories and never touches sessions/",
+    ),
     (
         "local_operator/server/utils/desktop_presence.py::DesktopDeliveryPublisher.close",
         "<path>.unlink",
@@ -5173,6 +5194,47 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Renames only run/heavy-jobs/heavy-lease.jsonl and its fixed .1..3 generations "
         "within that directory (.3 overwritten: the count prune); the paths never carry a "
         "session id and never resolve under sessions/.",
+    ),
+    # Flat derived goal-presence index under <config_dir>/wakes/goals/ (a sibling
+    # hierarchy outside sessions/). Every path is either a validated
+    # <session_id>.json marker FILE, the fixed .indexed-v1 sentinel FILE, or a
+    # sibling mkstemp .tmp FILE created by the same call — never a directory and
+    # never under sessions/.
+    (
+        "local_operator/wakes/goals.py::sync_goal_index_entry",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .tmp FILE onto the derived "
+        "<config_dir>/wakes/goals/<session_id>.json regular FILE; never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::sync_goal_index_entry",
+        "os.unlink",
+        "Removes only this call's failed mkstemp .tmp FILE under <config_dir>/wakes/goals/; "
+        "unlink refuses directories and never touches sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::sync_goal_index_entry",
+        "<path>.unlink",
+        "Unlinks only the derived <config_dir>/wakes/goals/<session_id>.json marker FILE "
+        "after _valid_goal_session_id(session_id); never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::backfill_goal_index",
+        "<path>.unlink",
+        "Unlinks only stale derived <config_dir>/wakes/goals/<session_id>.json marker "
+        "FILES during backfill; never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::backfill_goal_index",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .indexed.*.tmp FILE onto "
+        "<config_dir>/wakes/goals/.indexed-v1; never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::backfill_goal_index",
+        "os.unlink",
+        "Removes only this call's failed mkstemp .indexed.*.tmp FILE under "
+        "<config_dir>/wakes/goals/; unlink refuses directories and never touches sessions/.",
     ),
 )
 

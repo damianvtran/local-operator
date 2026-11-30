@@ -576,16 +576,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     # ---- this install's CONFIG, LOG and STORE surface (outside ``sessions/``) ----
     "local_operator/server/utils/settings_intents.py": (
-        1,
-        "``PEER_INTENTS_DIRNAME`` ('peer-session-intents'): a CONFIG-ROOT sibling of "
-        "sessions/ (<config>/peer-session-intents/<id>/) holding THIS viewing device's "
-        "pending desktop settings picks for a conversation a MESH PEER owns -- never an "
-        "entry of a session directory, so no session copy carries it. It must not travel: "
-        "the picks are this viewer's requests about somebody else's runtime, applied "
-        "through this device's peer bridge, and the directory sits outside sessions/ "
-        "precisely so no reader mistakes the peer's id for a local session (the "
-        "two-writer case mesh-session-mobility.md 3.4 forbids). The module's other "
-        "constant, ``INTENT_FILE``, IS a session entry and is classified in the copy set.",
+        3,
+        "``PEER_INTENTS_DIRNAME`` ('peer-session-intents'), ``INDEX_DIRNAME`` "
+        "('settings-intents'), and ``ACTIVE_MARKER_SUFFIX`` ('.active'): CONFIG-ROOT "
+        "siblings of sessions/ (<config>/peer-session-intents/<id>/ and the flat derived "
+        "<config>/settings-intents/<id>.active active-intent index) -- never entries of a "
+        "session directory, so no session copy carries them. Peer picks belong to this "
+        "viewer's peer bridge, and the flat active-intent marker index is a derived local "
+        "cache rebuilt from each session's ``INTENT_FILE`` (which IS a session entry and "
+        "is classified in the copy set).",
     ),
     "local_operator/disk_pressure.py": (
         1,
@@ -1470,6 +1469,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``sessions/`` and never inside one",
     ),
     "local_operator/wakes/spooled.py": (1, "``spooled`` under ``wakes/``"),
+    "local_operator/wakes/goals.py": (
+        1,
+        "``GOALS_INDEX_DIRNAME`` ('goals'): flat derived goal-index directory "
+        "under ``<config_dir>/wakes/goals/``, never an entry inside a "
+        "``sessions/<id>/`` directory",
+    ),
     "local_operator/wakes/triggers/__init__.py": (
         4,
         "``triggers``/``pending``/``state.json``/``settings.json``: the trigger "
