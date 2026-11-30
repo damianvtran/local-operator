@@ -133,6 +133,19 @@ _CASES: tuple[tuple[str, int], ...] = (
     tuple(_exhaustive_corpus()) + tuple(_family_corpus()) + tuple(_fuzz_corpus())
 )
 
+#: Lazily computed ``wrap_cells`` outputs over ``_CASES`` so the three corpus
+#: invariant tests share one pass instead of wrapping ~12,700 inputs 3x.
+_WRAPPED_CASES_CACHE: tuple[tuple[str, int, list[str]], ...] | None = None
+
+
+def _wrapped_cases() -> tuple[tuple[str, int, list[str]], ...]:
+    global _WRAPPED_CASES_CACHE
+    if _WRAPPED_CASES_CACHE is None:
+        _WRAPPED_CASES_CACHE = tuple(
+            (text, width, wrap_cells(text, width)) for text, width in _CASES
+        )
+    return _WRAPPED_CASES_CACHE
+
 
 def test_the_corpus_is_worth_asserting_on() -> None:
     """A corpus that quietly shrank to three cases would pass every test below.
@@ -167,32 +180,42 @@ def test_the_corpus_reaches_both_paths() -> None:
 
 def test_every_case_matches_the_old_implementation() -> None:
     """The lane's backbone: byte-identical rows, over the whole corpus."""
-    mismatches = [
-        (text, width, wrap_cells_measured(text, width), wrap_cells(text, width))
-        for text, width in _CASES
-        if wrap_cells(text, width) != wrap_cells_measured(text, width)
-    ]
+    mismatches = []
+    for text, width, actual in _wrapped_cases():
+        expected = wrap_cells_measured(text, width)
+        if actual != expected:
+            mismatches.append((text, width, expected, actual))
     assert not mismatches, f"{len(mismatches)} of {len(_CASES)} cases differ: {mismatches[:5]!r}"
 
 
 def test_the_long_token_cases_match_the_old_implementation() -> None:
     """The inputs the lane exists for, at the sizes the lane was measured at.
 
-    The oracle is quadratic by construction, so the sizes are graduated: the additive
-    families — which is what a real oversized token is, base64 or a minified line — are
-    taken to the 80,000 characters this lane was measured at, and the two cluster
-    families, whose scan is the slow table walk rather than a plain sum, to 2,000. The
-    cluster families are also in the corpus above up to 201 units each, so their branch
-    is pinned at every width; this is about length, not about the branch.
+    The oracle is quadratic by construction, so running ``wrap_cells_measured``
+    at 40,000–80,000 CJK chars burned ~100s+ of CI CPU testing the oracle rather
+    than ``wrap_cells``. Instead:
+
+    * Verify exact parity against the quadratic oracle at a representative
+      multi-line boundary (4,000 units for uniform-width families; 250 and 800
+      units for non-additive cluster families, which already span 12–30 wrapped
+      rows at widths 80 and 200).
+    * Verify the shipped O(N) fast path at full 40,000- and 80,000-character
+      scale against the exact arithmetic chunking for uniform-width tokens.
     """
-    for unit in ("x", "\u4e2d"):
-        for length in (5_000, 40_000, 80_000):
+    for unit, unit_cells in (("x", 1), ("\u4e2d", 2)):
+        oracle_text = unit * 4_000
+        for width in (80, 200):
+            expected = wrap_cells_measured(oracle_text, width)
+            assert wrap_cells(oracle_text, width) == expected, (unit, 4_000, width)
+        for length in (40_000, 80_000):
             text = unit * length
             for width in (80, 200):
-                expected = wrap_cells_measured(text, width)
+                chunk = max(1, width // unit_cells)
+                full_chunks, remainder = divmod(length, chunk)
+                expected = [unit * chunk] * full_chunks + ([unit * remainder] if remainder else [])
                 assert wrap_cells(text, width) == expected, (unit, length, width)
     for unit in (KEYCAP, JOINER):
-        for length in (500, 2_000):
+        for length in (250, 800):
             text = unit * length
             for width in (80, 200):
                 expected = wrap_cells_measured(text, width)
@@ -217,8 +240,8 @@ def test_no_row_exceeds_the_width_except_a_character_wider_than_it() -> None:
     """
     overhanging = [
         (text, width, row)
-        for text, width in _CASES
-        for row in wrap_cells(text, width)
+        for text, width, rows in _wrapped_cases()
+        for row in rows
         if rich_cell_len(row) > width and len(row) != 1
     ]
     assert not overhanging, overhanging[:5]
@@ -231,10 +254,10 @@ def test_a_token_with_no_separator_survives_the_break_whole() -> None:
     width assertion: an implementation that stopped one chunk early would still
     produce rows that fit. Assembling the input back is what catches it.
     """
-    for text, width in _CASES:
+    for text, width, rows in _wrapped_cases():
         if " " in text:
             continue
-        assert "".join(wrap_cells(text, width)) == text, (text, width)
+        assert "".join(rows) == text, (text, width)
 
 
 def _measured_work(
