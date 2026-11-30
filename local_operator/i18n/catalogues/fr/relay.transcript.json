@@ -52,7 +52,7 @@
   "relay.transcript.tool_group.past_files": "{count, plural, one {# fichier exploré} many {# de fichiers explorés} other {# fichiers explorés}}",
   "relay.transcript.tool_group.past_commands": "{count, plural, one {# commande exécutée} many {# de commandes exécutées} other {# commandes exécutées}}",
   "relay.transcript.tool_group.past_edits": "{count, plural, one {# fichier modifié} many {# de fichiers modifiés} other {# fichiers modifiés}}",
-  "relay.transcript.tool_group.past_web": "{count, plural, =1 {Recherché sur le web} one {# recherche web effectuée} many {# de recherches web effectuées} other {# recherches web effectuées}}",
+  "relay.transcript.tool_group.past_web": "{count, plural, =1 {Recherche web effectuée} one {# recherche web effectuée} many {# de recherches web effectuées} other {# recherches web effectuées}}",
   "relay.transcript.tool_group.past_searches": "{count, plural, one {# recherche effectuée} many {# de recherches effectuées} other {# recherches effectuées}}",
   "relay.transcript.tool_group.past_tasks": "{count, plural, one {# tâche exécutée} many {# de tâches exécutées} other {# tâches exécutées}}"
 }

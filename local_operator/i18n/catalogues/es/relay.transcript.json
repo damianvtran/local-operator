@@ -46,7 +46,7 @@
   "relay.transcript.tool_group.worked_steps": "{count, plural, one {Trabajó · # paso} many {Trabajó · # de pasos} other {Trabajó · # pasos}}",
   "relay.transcript.tool_group.worked_steps_partial": "{count, plural, one {Trabajó · #+ paso} many {Trabajó · #+ de pasos} other {Trabajó · #+ pasos}}",
   "relay.transcript.tool_group.working": "Trabajando",
-  "relay.transcript.tool_group.waiting_for_jobs": "Esperando fin de trabajos",
+  "relay.transcript.tool_group.waiting_for_jobs": "Esperando trabajos",
   "relay.transcript.tool_group.thinking": "Pensando",
   "relay.transcript.tool_group.message_from": "Mensaje de {name}",
   "relay.transcript.tool_group.past_files": "{count, plural, one {Exploró # archivo} many {Exploró # de archivos} other {Exploró # archivos}}",
