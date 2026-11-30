@@ -212,6 +212,17 @@ def _app_has_async_work(app: Any) -> bool:
         bg_tasks = getattr(session, "_background_tasks", None)
         if bg_tasks and any(not t.done() for t in bg_tasks):
             return True
+    interaction = getattr(app, "_interaction", None)
+    if interaction is not None:
+        conn_task = getattr(interaction, "connection_task", None)
+        if conn_task is not None and not conn_task.done():
+            return True
+    sidebar_sources = getattr(app, "_sidebar_sources", None)
+    if sidebar_sources:
+        for src in sidebar_sources.values():
+            conn_task = getattr(src, "connection_task", None)
+            if conn_task is not None and not conn_task.done():
+                return True
     if not app.screen_stack:
         return False
     screen = app.screen
@@ -268,6 +279,7 @@ async def _drain_app(app: Any, *, flush_screen: bool = True) -> None:
     ``screen.call_later(...)`` runs the flush inside ``screen``'s native
     message loop and ContextVar context in ~0.2 ms with zero sleeps.
     """
+    loop = asyncio.get_running_loop()
     worker_waits = 0
     clean_streak = 0
     # Upper bound is only a safety net against infinite self-reposting widgets;
@@ -302,6 +314,12 @@ async def _drain_app(app: Any, *, flush_screen: bool = True) -> None:
             worker_waits += 1
             clean_streak = 0
             await asyncio.sleep(0.002)
+            continue
+        # Do not declare the loop clean while `call_soon` callbacks or ready
+        # tasks (e.g. instant-backoff `call_soon` retry chains) are still
+        # queued to run on the immediate event-loop turn.
+        if getattr(loop, "_ready", None):
+            clean_streak = 0
             continue
         # Require 3 consecutive clean ticks (~0.03 ms total) so 1-2 tick
         # `asyncio.create_task()` handoffs (e.g. `run_action`, `Widget.mount`
