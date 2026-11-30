@@ -53,10 +53,15 @@ from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Container
+from typing import TYPE_CHECKING, Any, Container
 
 from local_operator.harness.types import AgentMessage, Message
 from local_operator.session.attachments import AttachmentStore
+from local_operator.session.tail_anchor import (
+    might_be_prune,
+    read_prune_spans,
+    source_stamp,
+)
 from local_operator.session.transcript import (
     CUSTOM_KIND_CUSTOM,
     ENTRY_COMPACTION,
@@ -68,13 +73,17 @@ from local_operator.session.transcript import (
     _compaction_marker,
     _entry_to_message,
     _journal_injection_ids,
-    _page_source_signature,
+    _read_resolved_transcript_page,
     find_row_for_custom_type,
+    read_indexed_raw_rows,
     read_latest_custom_entry,
     read_replay_suffix,
     read_transcript_page,
 )
 from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
+
+if TYPE_CHECKING:
+    from local_operator.session.transcript_index import TranscriptIndex
 
 logger = logging.getLogger(__name__)
 
@@ -806,8 +815,6 @@ def _apply_prune_to(message: Message, notice: str) -> None:
 def _fold(
     history: list[AgentMessage],
     directory: Path | None = None,
-    *,
-    missing_peers: set[str] | None = None,
 ) -> list[Any]:
     from local_operator.mobile.projection import fold_messages_to_entries
 
@@ -821,11 +828,6 @@ def _fold(
     # This also preserves read-only compressed-journal access (no restoration);
     # existing cold index builds and prune-map reads remain unchanged.
     records = discover_records(directory, history[-4096:], directory.name)
-    if missing_peers is not None and records and records["records"]:
-        loaded = {message.id for message in history}
-        missing_peers.update(
-            record["peer_id"] for record in records["records"] if record["peer_id"] not in loaded
-        )
     return fold_messages_to_entries(
         history,
         session_id=directory.name,
@@ -923,9 +925,9 @@ _JournalPrune = str | dict[str, Any]
 #: Share the canonical page reader's source identity so a verified history
 #: read never applies the prune map of a different file state.
 _PRUNE_CACHE_MAX = 8
-_PRUNE_CACHE: OrderedDict[tuple[str, int, int, float, bool], dict[str, _JournalPrune]] = (
-    OrderedDict()
-)
+_PRUNE_CACHE: OrderedDict[
+    tuple[Path, tuple[int, int, int, int, int], bool], dict[str, _JournalPrune]
+] = OrderedDict()
 _PRUNE_CACHE_LOCK = threading.Lock()
 
 
@@ -963,41 +965,45 @@ def _journal_prunes(directory: Path, *, fallback: Mapping[str, str]) -> Mapping[
     path = compression.transcript_for_read(directory)
     try:
         if path is not None:
-            return _read_journal_prunes(path, _page_source_signature(path.stat()), verify=False)
+            return _read_journal_prunes(path, source_stamp(path.stat()), verify=False)
     except OSError:
         pass  # preserve the legacy cursor read's best-effort fallback
     return dict(fallback)
 
 
+def _remember_journal_prune(
+    prunes: dict[str, _JournalPrune], entry: TranscriptEntry, *, verify: bool
+) -> None:
+    target = entry.payload.get("target")
+    if target:
+        notice = str(entry.payload.get("notice", ""))
+        replacement = entry.payload.get("replacement") if verify else None
+        prunes[str(target)] = replacement if isinstance(replacement, dict) else notice
+
+
 def _read_journal_prunes(
-    path: Path, source: tuple[int, int, float], *, verify: bool = True
+    path: Path, source: tuple[int, int, int, int, int], *, verify: bool = True
 ) -> Mapping[str, _JournalPrune]:
     # The verified scan also accepts older whitespace layouts and reads full
     # replacements. Never bless the legacy scan's text-only map as that proof.
-    key = (str(path), *source, verify)
+    key = (path, source, verify)
     with _PRUNE_CACHE_LOCK:
         cached = _PRUNE_CACHE.get(key)
         if cached is not None:
             _PRUNE_CACHE.move_to_end(key)
             return cached
     prunes: dict[str, _JournalPrune] = {}
-    needle = b'"prune"' if verify else _PRUNE_LINE_NEEDLE
     with path.open("rb") as handle:
-        observed = _page_source_signature(os.fstat(handle.fileno()))
+        observed = source_stamp(os.fstat(handle.fileno()))
         for raw in handle:
-            if needle not in raw:
+            if not (might_be_prune(raw) if verify else _PRUNE_LINE_NEEDLE in raw):
                 continue
             entry = TranscriptEntry.from_json(
                 raw.decode("utf-8", errors="replace"), warn_malformed=not verify
             )
-            if entry is None or entry.type != ENTRY_PRUNE:
-                continue
-            target = entry.payload.get("target")
-            if target:
-                notice = str(entry.payload.get("notice", ""))
-                replacement = entry.payload.get("replacement") if verify else None
-                prunes[str(target)] = replacement if isinstance(replacement, dict) else notice
-        stable = observed == source == _page_source_signature(os.fstat(handle.fileno()))
+            if entry is not None and entry.type == ENTRY_PRUNE:
+                _remember_journal_prune(prunes, entry, verify=verify)
+        stable = observed == source == source_stamp(os.fstat(handle.fileno()))
     if not stable:
         if verify:
             raise OSError("journal changed while reading prunes")
@@ -1174,16 +1180,393 @@ def journal_rows_page(
     """
     from local_operator.session import compression
 
-    path = compression.transcript_for_read(directory, read_only=True)
+    physical, codec = compression.transcript_source(directory)
+    archive_stamp = source_stamp(physical.stat()) if codec is not None else None
+    path = compression.transcript_for_read(directory, read_only=True, verify_source=True)
     if path is None:
         raise FileNotFoundError(directory)
-    source = _page_source_signature(path.stat())
-    prunes = _read_journal_prunes(path, source)
-    page = _journal_rows_page(directory, prunes, before_id=before_id, limit=limit, source=source)
-    resolved = compression.transcript_for_read(directory, read_only=True)
-    if resolved != path or _page_source_signature(path.stat()) != source:
-        raise OSError("journal changed while reading history")
-    return page
+    source = _VerifiedJournal(directory, path, physical, archive_stamp)
+    return source.page(before_id, limit)
+
+
+_SourceIndex = tuple["TranscriptIndex", dict[str, list[str]]]
+_SOURCE_INDEXES: OrderedDict[tuple[Path, tuple[int, int, int, int, int]], _SourceIndex] = (
+    OrderedDict()
+)
+_SOURCE_INDEX_LOCK = threading.Lock()
+
+
+class _VerifiedJournal:
+    """One resolved generation for rendered rows, prunes and disclosure evidence."""
+
+    def __init__(
+        self,
+        directory: Path,
+        path: Path,
+        physical: Path,
+        archive_stamp: tuple[int, int, int, int, int] | None,
+    ) -> None:
+        self.directory = directory
+        self.path = path
+        self.physical = physical
+        self.archive_stamp = archive_stamp
+        if (path != physical) != (archive_stamp is not None):
+            raise OSError("journal source changed while opening history")
+        self.stat = path.stat()
+        self.stamp = source_stamp(self.stat)
+        self.index: TranscriptIndex | None = None
+        self.display: dict[str, list[str]] = {}
+        self.paired: dict[str, TranscriptEntry] = {}
+        self.prunes: dict[str, _JournalPrune] = {}
+        self.proofs: dict[str, tuple[dict[str, Any], int, int] | None] = {}
+        self.proof_bytes = 512 * 1024
+        self.pair_bytes = 512 * 1024
+        with path.open("rb", buffering=0) as handle:
+            self._check_fd(handle.fileno())
+            if self.stat.st_size:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    raise OSError("journal has a torn tail")
+            self._check_fd(handle.fileno())
+
+    def _check_fd(self, fd: int) -> None:
+        if source_stamp(os.fstat(fd)) != self.stamp:
+            raise OSError("journal changed while reading history")
+
+    def _check_path(self) -> None:
+        if source_stamp(self.path.stat()) != self.stamp:
+            raise OSError("journal changed while reading history")
+
+    def _read_prunes(self) -> dict[str, _JournalPrune]:
+        # The only cheap no-prune answer is a complete writer witness for this
+        # EXACT generation. Archives and older/externally written files without
+        # a matching witness use a strict scan rather than exposing stale text.
+        spans = (
+            read_prune_spans(self.directory, self.stat)
+            if self.path == self.directory / "transcript.jsonl"
+            else None
+        )
+        if spans is None:
+            return dict(_read_journal_prunes(self.path, self.stamp))
+        found: dict[str, _JournalPrune] = {}
+        if spans:
+            with self.path.open("rb", buffering=0) as handle:
+                self._check_fd(handle.fileno())
+                for start, end in spans:
+                    handle.seek(start)
+                    raw = handle.read(end - start)
+                    if len(raw) != end - start or not raw.endswith(b"\n"):
+                        raise OSError("journal prune position unavailable")
+                    entry = TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False)
+                    if entry is None or entry.type != ENTRY_PRUNE:
+                        raise OSError("journal prune position changed")
+                    _remember_journal_prune(found, entry, verify=True)
+                self._check_fd(handle.fileno())
+        return found
+
+    def _source_index(self) -> TranscriptIndex:
+        from local_operator.session.transcript_index import read_source_index
+
+        if self.index is not None:
+            return self.index
+        key = (self.path, self.stamp)
+        with _SOURCE_INDEX_LOCK:
+            found = _SOURCE_INDEXES.get(key)
+            if found is not None:
+                _SOURCE_INDEXES.move_to_end(key)
+        if found is None:
+            found = read_source_index(self.path, self.stat)
+            index, _ = found
+            if not index.source_views.origins_complete or index.source_views.duplicates:
+                raise OSError("journal has ambiguous retained identities")
+            with _SOURCE_INDEX_LOCK:
+                # As with the prune cache, a replacement starts a new proof;
+                # never keep prior generations of this same path alive here.
+                for old in tuple(_SOURCE_INDEXES):
+                    if old[0] == self.path and old != key:
+                        del _SOURCE_INDEXES[old]
+                _SOURCE_INDEXES[key] = found
+                while len(_SOURCE_INDEXES) > _PRUNE_CACHE_MAX:
+                    _SOURCE_INDEXES.popitem(last=False)
+        self.index, self.display = found
+        return self.index
+
+    def _indexed_rows(self, ids: list[str], budget: int) -> tuple[list[TranscriptEntry], int]:
+        if not ids:
+            return [], 0
+        rows, used = [], 0
+        for offset in range(0, len(ids), 512):
+            if used >= budget:
+                raise OSError("journal dependency budget exhausted")
+            result = read_indexed_raw_rows(
+                self.directory,
+                self._source_index(),
+                ids[offset : offset + 512],
+                max_bytes=budget - used,
+                resolved_path=self.path,
+            )
+            if result is None or any(
+                result[key] for key in ("missing", "remaining", "unavailable")
+            ):
+                raise OSError("journal dependencies unavailable")
+            used += result["bytes"]
+            rows.extend(result["rows"])
+        return rows, used
+
+    def _settlement(self, entries: Sequence[TranscriptEntry]) -> list[TranscriptEntry]:
+        from local_operator.harness.peer_cycle_display import MAX_SOURCE_IDS
+
+        parents = [
+            (entry.id, entry.payload.get("tool_calls"))
+            for entry in entries
+            if entry.type == ENTRY_MESSAGE
+            and entry.payload.get("role") == "assistant"
+            and entry.payload.get("tool_calls")
+        ]
+        if not parents:
+            return []
+        index = self._source_index()
+        views = index.source_views
+        # Another opaque row could carry a result that cannot be attributed.
+        if views.global_unknown_seqs or views.opaque_causal_seqs:
+            raise OSError("journal settlement source is incomplete")
+        present = {entry.id for entry in entries}
+        outside: set[str] = set()
+        for parent, raw_calls in parents:
+            fact = views.by_id[parent]
+            calls = fact.get("call_ids", ())
+            if (
+                not isinstance(raw_calls, list)
+                or len(calls) != len(set(calls))
+                or len(calls) != len(raw_calls)
+            ):
+                raise OSError("journal has ambiguous call identities")
+            for call in calls:
+                owners = views.owners[call]
+                results = views.results.get(call, ())
+                if len(owners) != 1:
+                    # The shared fold indexes diverts and notices by call ID,
+                    # not by parent. Reuse has no exact meaning in this projector.
+                    raise OSError("journal has reused call identities")
+                if len(results) > MAX_SOURCE_IDS:
+                    raise OSError("journal settlement exceeds its reference bound")
+                matching = [key for key in results if fact["seq"] < index.journal_rows[key]]
+                if len(matching) > 1:
+                    raise OSError("journal has ambiguous result identities")
+                outside.update(key for key in matching if key not in present)
+            if len(outside) > MAX_SOURCE_IDS:
+                raise OSError("journal settlement exceeds its reference bound")
+        unread = sorted(outside.difference(self.paired), key=index.journal_rows.__getitem__)
+        rows, used = self._indexed_rows(unread, self.pair_bytes)
+        self.pair_bytes -= used
+        self.paired.update((row.id, row) for row in rows)
+        return [self.paired[key] for key in sorted(outside, key=index.journal_rows.__getitem__)]
+
+    def _records(self, messages: Sequence[AgentMessage]) -> list[tuple[dict[str, Any], int, int]]:
+        from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
+        from local_operator.harness.peer_cycle_display import (
+            CUSTOM_TYPE,
+            MAX_SOURCE_IDS,
+            candidate_record_ids,
+            validate_indexed_record,
+        )
+
+        candidates = candidate_record_ids(self.directory.name, messages)
+        if not candidates and not any(
+            getattr(message, "custom_type", None) == PEER_MESSAGE_MESSAGE_TYPE
+            for message in messages
+        ):
+            return []
+        index = self._source_index()
+        if index.source_views.global_unknown_seqs or index.source_views.opaque_causal_seqs:
+            raise OSError("journal disclosure source is incomplete")
+        # A record's key names the quiet carrier, which may be outside this
+        # window. Discover it from ALL its root and peer seats, not just that
+        # carrier. The inverse locates records; only the validator licenses them.
+        existing = dict.fromkeys(key for key in candidates if key in index.journal_rows)
+        for message in messages:
+            existing.update(dict.fromkeys(self.display.get(message.id, ())))
+        if len(existing) > MAX_SOURCE_IDS:
+            raise OSError("journal disclosure exceeds its reference bound")
+        unseen = [key for key in existing if key not in self.proofs]
+        rows, used = self._indexed_rows(unseen, self.proof_bytes)
+        self.proof_bytes -= used
+        for entry in rows:
+            data = entry.payload.get("details")
+            if (
+                entry.type != ENTRY_CUSTOM
+                or entry.payload.get("custom_type") != CUSTOM_TYPE
+                or not isinstance(data, dict)
+                or data.get("id") != entry.id
+            ):
+                raise OSError("journal disclosure identity collision")
+            if self.proof_bytes <= 0:
+                raise OSError("journal disclosure budget exhausted")
+            interval: list[tuple[int, int]] = []
+            record, used = validate_indexed_record(
+                self.directory,
+                data,
+                self.directory.name,
+                index=index,
+                max_bytes=self.proof_bytes,
+                resolved_path=self.path,
+                strict=True,
+                interval=interval,
+            )
+            self.proof_bytes -= used
+            # Invalid/pruned source never licenses the original disclosure.
+            self.proofs[entry.id] = (record, *interval[0]) if record is not None else None
+        return [item for key in existing if (item := self.proofs[key]) is not None]
+
+    def _window(
+        self, anchor: str | None
+    ) -> tuple[Sequence[TranscriptEntry], TranscriptEntry | None, bool] | None:
+        if anchor is None:
+            raw = _read_resolved_transcript_page(self.path, limit=_ARCHIVE_READ_LIMIT, strict=True)
+            self._check_path()
+            return raw.entries, None, raw.has_more
+        if self.index is not None:
+            # Once we have byte positions, no second id search or raw lookahead
+            # through the newer side. Use the canonical backward reader below
+            # for the unindexed common case.
+            seq = self.index.journal_rows.get(anchor)
+            if seq is None:
+                return None
+            raw = _read_resolved_transcript_page(
+                self.path,
+                around_id=anchor,
+                before=_ARCHIVE_READ_LIMIT,
+                after=0,
+                limit=_ARCHIVE_READ_LIMIT + 1,
+                anchor_end=self.index.journal_ranges[anchor][1],
+                strict=True,
+            )
+        else:
+            raw = _read_resolved_transcript_page(
+                self.path,
+                around_id=anchor,
+                before=_ARCHIVE_READ_LIMIT,
+                after=0,
+                limit=_ARCHIVE_READ_LIMIT + 1,
+                strict=True,
+            )
+        self._check_path()
+        if raw.reconciled or not raw.entries:
+            return None
+        if raw.entries[-1].id != anchor:
+            raise OSError("journal cursor changed")
+        return raw.entries[:-1], raw.entries[-1], raw.has_more
+
+    def _fold_window(
+        self,
+        entries: list[TranscriptEntry],
+        ceiling: TranscriptEntry | None,
+        more: bool,
+        *,
+        verify_cursor: bool = False,
+    ) -> tuple[list[Any], bool]:
+        from local_operator.mobile.projection import fold_messages_to_entries
+
+        messages = _page_messages(entries, self.prunes, self.directory)
+        records = self._records(messages)
+        if records:
+            index = self._source_index()
+            low = index.journal_rows[entries[0].id]
+            high = index.journal_rows[ceiling.id] if ceiling is not None else index.scan.rows
+            # A known, valid persisted span can't be represented by carriers
+            # alone. Pull its older seats before allowing any cut; don't import
+            # newer DISPLAY rows across the caller's exclusive cursor.
+            if verify_cursor and any(start < low for _, start, _ in records):
+                raise OSError("cursor splits a retained disclosure")
+            if any(start < low for _, start, _ in records):
+                if more:
+                    return [], True
+                raise OSError("journal disclosure has no backed start")
+            if any(
+                any(index.journal_rows[root["parent_id"]] >= high for root in record["roots"])
+                for record, start, _ in records
+                if start < high
+            ):
+                raise OSError("cursor splits a retained disclosure")
+            selected = [] if verify_cursor else [record for record, _, _ in records]
+        else:
+            selected = []
+        settlements = self._settlement(entries)
+        if settlements:
+            index = self._source_index()
+            messages.extend(_page_messages(settlements, self.prunes, self.directory))
+            messages.sort(key=lambda message: index.journal_rows[message.id])
+        rows = fold_messages_to_entries(
+            messages,
+            session_id=self.directory.name,
+            validated_peer_cycle_records=selected,
+        )
+        return rows, False
+
+    def page(self, before_id: str | None, limit: int) -> tuple[list[Any], bool] | None:
+        from local_operator.session import compression
+
+        self.prunes = self._read_prunes()
+        try:
+            return self._page(before_id, limit)
+        finally:
+            physical, _ = compression.transcript_source(self.directory)
+            if physical != self.physical or (
+                self.archive_stamp is not None
+                and (
+                    source_stamp(physical.stat()) != self.archive_stamp
+                    or not compression.verify_archive_cache_source(
+                        self.directory, physical, self.archive_stamp, self.stat
+                    )
+                )
+            ):
+                raise OSError("journal source changed while reading history")
+            self._check_path()
+
+    def _page(self, before_id: str | None, limit: int) -> tuple[list[Any], bool] | None:
+        anchor = None
+        siblings: list[Any] = []
+        if before_id is None:
+            window = self._window(None)
+        else:
+            window = None
+            for candidate in _cursor_candidates(before_id):
+                trial = self._window(candidate)
+                if trial is None:
+                    continue
+                _, anchor, _ = trial
+                assert anchor is not None
+                # Verify the cursor using the same exact settlement as the page.
+                # An interior tool sibling may be a cursor from the legacy seed.
+                cursor_rows, _ = self._fold_window([anchor], None, False, verify_cursor=True)
+                stop = next((i for i, row in enumerate(cursor_rows) if row.id == before_id), None)
+                if stop is not None:
+                    siblings = cursor_rows[:stop]
+                    window = trial
+                    break
+        if window is None:
+            return None
+        chunk, _, more = window
+        entries = list(chunk)
+        while True:
+            rows, needs_older = self._fold_window(entries, anchor, more)
+            if not needs_older:
+                rows += siblings
+                backed = {entry.id for entry in entries}
+                if anchor is not None:
+                    backed.add(anchor.id)
+                cuts = _backed_page_cuts(rows, backed)
+                cut = next((i for i in reversed(cuts) if i <= len(rows) - limit), 0)
+                if cut or not more:
+                    kept_cuts = [i - cut for i in cuts if i >= cut]
+                    return _JournalPageRows(rows[cut:], kept_cuts), bool(cut)
+            if not entries:
+                raise OSError("journal page did not advance")
+            window = self._window(entries[0].id)
+            if window is None:
+                raise OSError("journal page lost its continuation")
+            chunk, _, more = window
+            entries[:0] = chunk
 
 
 def _journal_rows_page(
@@ -1192,7 +1575,6 @@ def _journal_rows_page(
     *,
     before_id: str | None,
     limit: int,
-    source: tuple[int, int, float] | None = None,
 ) -> tuple[list[Any], bool] | None:
     rows: list[Any] = []
     # A textless tool call's group id exists only in the raw journal, not in rows.
@@ -1201,8 +1583,6 @@ def _journal_rows_page(
     candidate = next(candidates, None)
     at_start = True
     recovered = False
-    pending: list[AgentMessage] = []
-    pairing: Sequence[TranscriptEntry] = ()
     while True:
         anchor_entry = None
         if candidate is None:
@@ -1218,28 +1598,19 @@ def _journal_rows_page(
                 before=_ARCHIVE_READ_LIMIT,
                 after=_ARCHIVE_PAIRING_MARGIN,
                 limit=_ARCHIVE_READ_LIMIT + _ARCHIVE_PAIRING_MARGIN + 1,
-                read_only=source is not None,
             )
             anchor = next(
                 (i for i, entry in enumerate(page.entries) if entry.id == candidate), None
             )
             if page.reconciled or anchor is None:
-                if not at_start and source is not None:
-                    raise OSError("journal changed between page reads")
                 candidate = next(candidates, None) if at_start else None
                 if candidate is None:
                     return None
                 continue
             older, newer = page.entries[:anchor], page.entries[anchor:]
             anchor_entry = page.entries[anchor]
-        if source is not None and page.source_signature != source:
-            raise OSError("journal changed while reading history")
-        # Verify the initial cursor names a row we actually paint, not an
-        # arbitrary journal id. Legacy paging only attempts a sibling splice.
         siblings: list[Any] = []
-        if anchor_entry is not None and (
-            at_start if source is not None else (not recovered and candidate != before_id)
-        ):
+        if anchor_entry is not None and not recovered and candidate != before_id:
             # THE CALLER'S ID WAS ONE OF A MESSAGE'S CALL ROWS, so the page it is
             # asking for is not simply "everything older than that message".
             #
@@ -1257,8 +1628,6 @@ def _journal_rows_page(
             # page 20 and at page 120, and 5 of the 14 largest journals here have
             # the shape (1-2 rows).
             #
-            # For the legacy read this matters only when narrowing. The
-            # verified mode also needs to reject ids of non-display entries.
             anchor_messages = _page_messages([anchor_entry], prunes, directory)
             anchor_messages += _pairing_messages(newer, anchor_messages, prunes, directory)
             above = _fold(anchor_messages, directory)
@@ -1273,49 +1642,13 @@ def _journal_rows_page(
             if stop is not None:
                 siblings = above[:stop]
                 recovered = True
-            elif source is not None:
-                candidate = next(candidates, None)
-                if candidate is None:
-                    return None
-                continue
         entry_ids.update(entry.id for entry in page.entries)
         messages = _page_messages(older, prunes, directory)
-        if not pending:
-            pairing = newer
-        messages += pending
-        missing: set[str] = set()
-        folded = (
-            _fold(
-                messages + _pairing_messages(pairing, messages, prunes, directory),
-                directory,
-                missing_peers=missing if source is not None else None,
-            )
-            if messages
-            else []
-        )
-        if missing:
-            # The indexed validator already bounded this retained interval.
-            # Fold across the internal cut when its peer lies before this chunk;
-            # otherwise only the physical carriers would survive, not the child.
-            if not page.has_more:
-                raise OSError("journal disclosure has no backed start")
-            pending = messages
-        else:
-            pending = []
-            rows = folded + rows
-        rows += siblings  # first chunk in verified mode, best-effort in legacy mode
-
-        if source is None:
-            if len(rows) >= limit:
-                cut = _legacy_page_cut(rows, entry_ids, limit)
-                return rows[cut:], page.has_more or len(rows) > limit
-        elif not pending and (len(rows) >= limit or not page.has_more):
-            # Only rendered lookahead can prove an older page; raw metadata
-            # above the fold does not count. Include the whole group at the cut.
-            cuts = _backed_page_cuts(rows, entry_ids)
-            cut = next((i for i in reversed(cuts) if i <= len(rows) - limit), 0)
-            if cut or not page.has_more:
-                return _JournalPageRows(rows[cut:], [i - cut for i in cuts if i >= cut]), bool(cut)
+        folded = _fold(messages + _pairing_messages(newer, messages, prunes, directory), directory)
+        rows = folded + rows + siblings
+        if len(rows) >= limit:
+            cut = _legacy_page_cut(rows, entry_ids, limit)
+            return rows[cut:], page.has_more or len(rows) > limit
         if not older or not page.has_more:
             return rows, False
         at_start = False

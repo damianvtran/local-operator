@@ -849,7 +849,9 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _cached_plain(directory: Path, archive: Path, codec: str) -> Path | None:
+def _cached_plain(
+    directory: Path, archive: Path, codec: str, *, verify_source: bool = False
+) -> Path | None:
     """The validated cache copy of ``archive``, or ``None`` (dropping a stale one)."""
     entry = _cache_entry_dir(directory)
     plain = entry / PLAIN_FILENAME
@@ -865,6 +867,12 @@ def _cached_plain(directory: Path, archive: Path, codec: str) -> Path | None:
                 and meta.get("archive_mtime_ns") == archive_stat.st_mtime_ns
                 and meta.get("plain_size") == cached_stat.st_size
             )
+            if verify_source:
+                valid = (
+                    valid
+                    and meta.get("archive_source") == _cache_source_stamp(archive_stat)
+                    and meta.get("plain_source") == _cache_source_stamp(cached_stat)
+                )
         except OSError:
             valid = False
         if valid:
@@ -938,6 +946,28 @@ def _evict_cache(root: Path) -> None:
         remaining -= 1
 
 
+def _cache_source_stamp(st: os.stat_result) -> list[int]:
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def verify_archive_cache_source(
+    directory: Path, archive: Path, archive_stamp: tuple[int, ...], plain: os.stat_result
+) -> bool:
+    """Recheck that the cache generation actually opened belongs to this archive.
+
+    The cache path can be republished between resolving it and opening it.
+    Comparing both stamps to one publication closes that gap without decoding
+    again, touching the session, or deleting a concurrent reader's copy.
+    """
+    meta = _read_json(_cache_entry_dir(directory) / ".meta.json")
+    return bool(
+        isinstance(meta, dict)
+        and meta.get("archive") == archive.name
+        and meta.get("archive_source") == list(archive_stamp)
+        and meta.get("plain_source") == _cache_source_stamp(plain)
+    )
+
+
 def _materialise(directory: Path, archive: Path, codec: str) -> Path:
     """Decompress ``archive`` into the cache and return the copy's path.
 
@@ -978,7 +1008,11 @@ def _materialise(directory: Path, archive: Path, codec: str) -> Path:
         digest, size = _decode_to_file(archive, codec, tmp)
         _fsync_file(tmp)
         os.utime(tmp, ns=(archive_stat.st_mtime_ns, archive_stat.st_mtime_ns))
-        _publish(tmp, plain)
+        if _cache_source_stamp(archive.stat()) != _cache_source_stamp(archive_stat):
+            raise ArchiveCorrupt(f"{archive.name}: archive changed while materialising")
+        with tmp.open("rb") as materialised:
+            _publish(tmp, plain)
+            plain_source = _cache_source_stamp(os.fstat(materialised.fileno()))
     except (OSError, ArchiveError) as exc:
         logger.warning("transcript compression: cannot cache %s: %s", directory.name, exc)
         _unlink_file(tmp)
@@ -1000,6 +1034,8 @@ def _materialise(directory: Path, archive: Path, codec: str) -> Path:
             "codec": codec,
             "archive_size": archive_stat.st_size,
             "archive_mtime_ns": archive_stat.st_mtime_ns,
+            "archive_source": _cache_source_stamp(archive_stat),
+            "plain_source": plain_source,
             "plain_size": size,
             "sha256": digest,
             "last_used": time.time(),
@@ -1009,7 +1045,9 @@ def _materialise(directory: Path, archive: Path, codec: str) -> Path:
     return plain
 
 
-def transcript_for_read(directory: Path, *, read_only: bool = False) -> Path | None:
+def transcript_for_read(
+    directory: Path, *, read_only: bool = False, verify_source: bool = False
+) -> Path | None:
     """A real file path holding this session's transcript, or ``None``.
 
     THE resolver for callers that need a seekable file — page readers, forks,
@@ -1025,6 +1063,10 @@ def transcript_for_read(directory: Path, *, read_only: bool = False) -> Path | N
     transcript the pass just compressed, on exactly the low-disk device the
     cache exists for. A read-only caller gets the cache copy or the typed
     error.
+
+    ``verify_source`` additionally requires exact archive and cache identities
+    to reuse decompressed bytes. Existing weak cache metadata is rehydrated,
+    never treated as evidence for a certified page after archive replacement.
 
     Raises :class:`ArchiveError` when an archive exists but cannot be decoded
     (including the cross-version zstd case), and its :class:`ArchiveCacheUnavailable`
@@ -1051,7 +1093,7 @@ def transcript_for_read(directory: Path, *, read_only: bool = False) -> Path | N
     # not after this function has spent disk making room for a cache copy.
     reader = _open_archive_reader(archive, codec)
     reader.close()
-    cached = _cached_plain(directory, archive, codec)
+    cached = _cached_plain(directory, archive, codec, verify_source=verify_source)
     if cached is not None:
         return cached
     try:

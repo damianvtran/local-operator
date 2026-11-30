@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -1469,6 +1470,219 @@ def test_journal_tail_only_looks_for_older_display_rows_and_keeps_tool_groups(
         ).json()
         assert end["journal_v1"] is True and end["has_more"] is False
         assert [row["id"] for row in end["entries"]] == ["user"]
+
+
+@pytest.mark.parametrize("gap,newer,compress", [(0, 0, True), (80, 130, False)])
+def test_journal_history_keeps_persisted_wrapped_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: int, newer: int, compress: bool
+) -> None:
+    from local_operator.harness.peer_cycle_display import persist_record
+    from local_operator.session import compression
+    from tests.unit.session.test_peer_cycle_display_archive import (
+        _warm_index,
+        make_cycle,
+    )
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / "sess"
+    _, history, record = make_cycle(wrapped_send=True)
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_message(Message.user("older", id="old"))
+            for message in history[:2]:
+                await transcript.append_message(message)
+            for _ in range(gap):
+                await transcript.append_custom("todo_snapshot", {"todo": []})
+            await transcript.append_message(history[2])
+            assert await persist_record(transcript, record)
+            await transcript.append_message(history[3])
+            for _ in range(newer):
+                await transcript.append_custom("todo_snapshot", {"todo": []})
+            await transcript.append_message(Message.assistant("newer", id="new"))
+        finally:
+            transcript.close()
+        await _warm_index(directory)
+
+    asyncio.run(write())
+    url = "/api/sessions/sess/history"
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        params = {"journal": "1", "limit": "2"}
+        response = client.get(url, params=params)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["journal_v1"] is True and body["has_more"] is True
+        rows = body["entries"]
+        assert len(rows) == 5
+        assert rows[0]["id"] == history[0].id and rows[-1]["id"] == "new"
+        assert rows[0]["details"]["peer_cycle"]["member_ids"] == [row["id"] for row in rows[:-1]]
+        assert [row["tool_call_id"] for row in rows[1:-1]] == [
+            history[1].tool_calls[0].id,
+            record["child_rows"][0]["tool_call_id"],
+            history[1].tool_calls[1].id,
+        ]
+        assert [row["tool_state"] for row in rows if row["kind"] == "tool"] == ["done"] * 3
+        assert "SYNTHETIC_SECRET" not in json.dumps(rows)
+        older = client.get(url, params={**params, "before": rows[0]["id"]}).json()
+        assert older["journal_v1"] is True and older["has_more"] is False
+        assert [row["id"] for row in older["entries"]] == ["old"]
+        interior = client.get(url, params={**params, "before": rows[1]["id"]}).json()
+        assert interior["unavailable"] == "journal_unavailable"
+        assert "journal_v1" not in interior
+        if compress:
+            assert compression.compress_session(directory).status == "compressed"
+            archive = compression.archive_path(directory)
+            assert archive is not None
+            packed = archive.read_bytes()
+            assert client.get(url, params=params).json() == body
+            assert client.get(url, params={**params, "before": rows[0]["id"]}).json() == older
+            assert not compression.plain_path(directory).exists()
+            assert archive.read_bytes() == packed
+            # A new inode with the old mtime and size must not be served from
+            # the warm decompression cache. Keep the header, tear the footer.
+            previous = archive.stat()
+            replacement = directory / "fixture-replacement"
+            replacement.write_bytes(packed[: len(packed) // 2].ljust(len(packed), b"\0"))
+            os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            replacement.replace(archive)
+            damaged = client.get(url, params=params).json()
+            assert damaged["unavailable"] == "archive_unreadable"
+            assert "journal_v1" not in damaged and not compression.plain_path(directory).exists()
+
+
+def test_journal_tail_read_bytes_and_prune_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.types import ToolResult
+    from local_operator.session.transcript import TRANSCRIPT_FILENAME
+
+    directory = tmp_path / "sessions" / SESSION_ID
+    path = directory / TRANSCRIPT_FILENAME
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    secret = "synthetic-redaction-control"
+    result = Message.tool_result(
+        ToolResult(tool_call_id="probe", tool_name="bash", content=[TextContent(text=secret)])
+    )
+    call = Message.assistant(
+        id="anchor-call", tool_calls=[ToolCall(id="probe", name="bash", arguments={})]
+    )
+
+    async def seed() -> None:
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_messages(
+                [Message.user(str(i) + "x" * 30_000) for i in range(75)]
+                + [call, result]
+                + [Message.assistant(str(i), id=f"tail-{i}") for i in range(205)]
+            )
+        finally:
+            transcript.close()
+
+    async def append(text: str, *, placeholder: bool = False) -> None:
+        transcript = Transcript(directory)
+        try:
+            if placeholder:
+                await transcript.append_custom("todo_snapshot", {"padding": "x" * 200})
+            await transcript.append_message(Message.assistant(text, id=text))
+        finally:
+            transcript.close()
+
+    asyncio.run(seed())
+    # Unbuffered measurement of all readers of the actual journal, including
+    # the positional reader (not just reads made through the prune helper).
+    opened = Path.open
+    reads = 0
+
+    class Counted:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def __enter__(self):
+            self.fd.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.fd.__exit__(*args)
+
+        def __getattr__(self, key):
+            return getattr(self.fd, key)
+
+        def read(self, size=-1):
+            nonlocal reads
+            data = self.fd.read(size)
+            reads += len(data)
+            return data
+
+        def __iter__(self):
+            nonlocal reads
+            for line in self.fd:
+                reads += len(line)
+                yield line
+
+    def count_open(file, mode="r", *args, **kwargs):
+        fd = opened(file, mode, *args, **kwargs)
+        return Counted(fd) if file == path and mode == "rb" else fd
+
+    def get(client, **params):
+        nonlocal reads
+        reads = 0
+        body = client.get(_HISTORY_URL, params={"journal": "1", **params}).json()
+        assert body["journal_v1"] is True
+        return body, reads
+
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        # Put the call outside both cold one-row probes. The old output is
+        # checked independently via a real backwards cursor after redaction.
+        asyncio.run(append("two", placeholder=True))
+        with monkeypatch.context() as context:
+            context.setattr(Path, "open", count_open)
+            cold_total = path.stat().st_size
+            cold, cold_bytes = get(client, limit=1)
+        assert [row["id"] for row in cold["entries"]] == ["two"]
+        # A real append changes the source generation; use another ID so this
+        # is distinct from the unchanged warm control.
+        asyncio.run(append("three"))
+        with monkeypatch.context() as context:
+            context.setattr(Path, "open", count_open)
+            append_total = path.stat().st_size
+            after, append_bytes = get(client, limit=1)
+        assert [row["id"] for row in after["entries"]] == ["three"]
+        print(
+            f"journal bytes: cold {cold_bytes}/{cold_total}; "
+            f"ordinary append {append_bytes}/{append_total}"
+        )
+        assert 0 < cold_bytes < cold_total
+        assert 0 < append_bytes < append_total
+
+        # Rewrite an earlier row into a prune, leaving the old last row (and
+        # its exact byte offset) intact. A benign suffix with matching inode
+        # and restored mtime cannot license a cached prune-free prefix.
+        original = path.stat()
+        lines = path.read_bytes().splitlines(keepends=True)
+        marker = next(i for i, line in enumerate(lines) if b'"custom_type":"todo_snapshot"' in line)
+        prune = TranscriptEntry(
+            "external-prune", 0, "prune", {"target": result.id, "notice": "[scrubbed]"}
+        )
+        escaped = prune.to_json().replace('"prune"', r'"pr\u0075ne"').encode()
+        assert len(escaped) < len(lines[marker])
+        with path.open("r+b") as out:
+            out.seek(original.st_size - sum(map(len, lines[marker:])))
+            out.write(escaped.ljust(len(lines[marker]) - 1) + b"\n")
+            out.seek(0, os.SEEK_END)
+            out.write(TranscriptEntry("suffix", 0, "custom", {}).to_json().encode() + b"\n")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert path.stat().st_ino == original.st_ino and path.stat().st_size > original.st_size
+        older, _ = get(client, before="tail-0", limit=1)
+        assert "[scrubbed]" in json.dumps(older) and secret not in json.dumps(older)
+        replacement = directory / "replacement.jsonl"
+        replacement.write_bytes(b"".join(lines).replace(secret.encode(), b"replacement-output"))
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(path)
+        older, _ = get(client, before="tail-0", limit=1)
+        assert "replacement-output" in json.dumps(older) and "[scrubbed]" not in json.dumps(older)
 
 
 def test_the_seed_does_not_paint_the_compactions_carried_user_copies(

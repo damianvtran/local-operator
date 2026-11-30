@@ -1765,8 +1765,24 @@ def _locate_row_in_bytes(handle: BinaryIO, end_of_file: int, raw: bytes) -> int 
     return None
 
 
+def _transcript_page_entry(raw: bytes, *, strict: bool) -> TranscriptEntry | None:
+    if not strict:
+        return TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+    entry = TranscriptEntry.from_json(raw.decode("utf-8"), warn_malformed=False)
+    if entry is None:
+        raise OSError("journal page contains a malformed row")
+    return entry
+
+
 def _read_around_page(
-    path: Path, around_id: str, *, before: int | None, after: int | None, limit: int
+    path: Path,
+    around_id: str,
+    *,
+    before: int | None,
+    after: int | None,
+    limit: int,
+    anchor_end: int | None = None,
+    strict: bool = False,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -1807,7 +1823,11 @@ def _read_around_page(
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
-        located_end = _locate_cursor_row(handle, end_of_file, around_id)
+        located_end = (
+            anchor_end
+            if anchor_end is not None
+            else _locate_cursor_row(handle, end_of_file, around_id)
+        )
         anchor: TranscriptEntry | None = None
         anchor_bytes: bytes | None = None
         older: list[TranscriptEntry] = []
@@ -1817,7 +1837,7 @@ def _read_around_page(
             for raw in lines:
                 if not raw.strip():
                     continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                entry = _transcript_page_entry(raw, strict=strict)
                 if entry is None:
                     continue
                 if anchor is None:
@@ -1852,16 +1872,23 @@ def _read_around_page(
                 return TranscriptPage((), False, True)
         newer: list[TranscriptEntry] = []
         has_newer = False
-        for raw in _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file):
+        forward = (
+            _iter_complete_lines_forward(handle, located_end, end_of_file=end_of_file)
+            if after or not strict
+            else ()
+        )
+        for raw in forward:
             if not raw.strip():
                 continue
-            entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+            entry = _transcript_page_entry(raw, strict=strict)
             if entry is None:
                 continue
             newer.append(entry)
             if len(newer) > after:
                 has_newer = True
                 break
+        if strict and not after:
+            has_newer = located_end < end_of_file
         page = tuple(reversed(older[:before])) + (anchor,) + tuple(newer[:after])
         verified = source if _page_source_signature(os.fstat(handle.fileno())) == source else None
         return TranscriptPage(page, has_older, False, has_newer, source_signature=verified)
@@ -2003,8 +2030,40 @@ def read_transcript_page(
         # callers distinguish "no journal" with FileNotFoundError, and a
         # compressed journal is NOT absent.
         raise FileNotFoundError(Path(directory) / TRANSCRIPT_FILENAME)
+    return _read_resolved_transcript_page(
+        path,
+        before_id=before_id,
+        through_id=through_id,
+        around_id=around_id,
+        before=before,
+        after=after,
+        limit=limit,
+    )
+
+
+def _read_resolved_transcript_page(
+    path: Path,
+    *,
+    before_id: str | None = None,
+    through_id: str | None = None,
+    around_id: str | None = None,
+    before: int | None = None,
+    after: int | None = None,
+    limit: int,
+    anchor_end: int | None = None,
+    strict: bool = False,
+) -> TranscriptPage:
+    """Read this path, not a separately resolved generation of the session."""
     if around_id is not None:
-        return _read_around_page(path, around_id, before=before, after=after, limit=limit)
+        return _read_around_page(
+            path,
+            around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            anchor_end=anchor_end,
+            strict=strict,
+        )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
     # without reading further back, and dropped when the page is assembled.
@@ -2033,7 +2092,7 @@ def read_transcript_page(
             for raw in lines:
                 if not raw.strip():
                     continue
-                entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+                entry = _transcript_page_entry(raw, strict=strict)
                 if entry is None:
                     continue
                 if entry.id == before_id:
@@ -2055,7 +2114,7 @@ def read_transcript_page(
     if through_id is not None and not found:
         return TranscriptPage((), False, True)
     if before_id is not None and not found:
-        tail = read_transcript_page(directory, limit=limit, read_only=read_only)
+        tail = _read_resolved_transcript_page(path, limit=limit, strict=strict)
         return TranscriptPage(
             tail.entries, tail.has_more, True, source_signature=tail.source_signature
         )
@@ -4381,7 +4440,9 @@ class Transcript:
         """
         written: os.stat_result | None = None
         previous: os.stat_result | None = None
+        append_base: os.stat_result | None = None
         appended_tail = ""
+        appended_bytes = 0
         # A VANISHED PLAIN FILE WITH AN ARCHIVE BESIDE IT IS NOT A MISSING
         # JOURNAL. The rebuild below writes this object's in-memory rows over the
         # plain name; when the file went away because a compression pass replaced
@@ -4418,15 +4479,20 @@ class Transcript:
                 )
                 try:
                     with self.path.open("a", encoding="utf-8") as handle:
+                        append_base = os.fstat(handle.fileno())
                         _keep_private(handle.fileno())
                         for entry in entries:
                             # Retain the LAST row's bytes: the selection ledger's
                             # boundary digest is otherwise a 2 MB backward read of
                             # a file this writer already holds in memory, per turn.
                             appended_tail = entry.to_json() + "\n"
+                            # to_json emits ASCII, so these character lengths
+                            # give the exact byte advance of the writer batch.
+                            appended_bytes += len(appended_tail)
                             handle.write(appended_tail)
                         handle.flush()
                         os.fsync(handle.fileno())
+                        self._restore_mtime(previous_mtime)
                         written = os.fstat(handle.fileno())
                 except FileNotFoundError:
                     rebuild = True
@@ -4446,8 +4512,6 @@ class Transcript:
                         pass
                     self._restore_mtime(previous_mtime)
                     raise
-                else:
-                    self._restore_mtime(previous_mtime)
         if rebuild and self._prefix is not None:
             # I4: the rebuild writes this object's RESIDENT rows, which under a
             # lazily dropped prefix are only the suffix. Publishing them would
@@ -4478,6 +4542,7 @@ class Transcript:
                     pass
                 raise
         assert written is not None
+        committed_source = written
         # Keep the writer descriptor's identity. Adopt a bookkeeping-restored
         # mtime only for that same inode/size, never a replacement file's stamp.
         try:
@@ -4488,13 +4553,28 @@ class Transcript:
             written = current
         # Shared by _append and append_imported, after journal fsync. A failed
         # sidecar write cannot reject committed rows; stale hints fail validation.
-        from local_operator.session.tail_anchor import update_selection_after_commit
+        from local_operator.session.tail_anchor import (
+            source_stamp,
+            update_selection_after_commit,
+        )
 
+        # The witness may reuse a prefix only for the descriptor that actually
+        # received this batch, and never when another append advanced its end.
+        previous_source = (
+            append_base
+            if not rebuild
+            and previous is not None
+            and append_base is not None
+            and source_stamp(previous) == source_stamp(append_base)
+            and append_base.st_size + appended_bytes == committed_source.st_size
+            else None
+        )
         update_selection_after_commit(
             self.directory,
-            previous_source=None if rebuild else previous,
+            previous_source=previous_source,
             appended_end=None if rebuild else written.st_size,
             tail_row=None if rebuild else appended_tail.encode("utf-8"),
+            committed_source=committed_source,
         )
         return _page_source_signature(written)
 
@@ -6153,6 +6233,7 @@ def read_indexed_raw_rows(
     ids: list[str],
     *,
     max_bytes: int = 512 * 1024,
+    resolved_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """PROTOTYPE bounded raw read, NOT an arbitrary settled-body projector.
 
@@ -6171,8 +6252,10 @@ def read_indexed_raw_rows(
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("positive byte budget required")
     source = (index.sig.get("inode"), index.sig.get("size"), index.sig.get("mtime"))
-    path = directory / "transcript.jsonl"
-    if compression.archive_path(directory) is not None:
+    path = resolved_path if resolved_path is not None else directory / TRANSCRIPT_FILENAME
+    if resolved_path is None and compression.archive_path(directory) is not None:
+        # Default callers use the live index. A caller specifying a resolved
+        # path must have derived its offsets from that path, not the live index.
         # An indexed read's spans are byte offsets into the PLAIN journal and its
         # witness is that journal's inode. A compressed session has neither:
         # the bytes are the same conversation, but no file exists whose identity

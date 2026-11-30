@@ -753,6 +753,9 @@ def validate_indexed_record(
     index: Any = None,
     cut: int | None = None,
     max_bytes: int = 512 * 1024,
+    resolved_path: Path | None = None,
+    strict: bool = False,
+    interval: list[tuple[int, int]] | None = None,
 ) -> tuple[dict[str, Any] | None, int]:
     """Validate ONE finite raw interval through existing offsets/dependencies.
 
@@ -786,8 +789,14 @@ def validate_indexed_record(
         result_ids = []
         reference_budget = MAX_SOURCE_IDS
         for root in roots:
+            call_id = root["call_id"]
+            refs = len(index.source_views.owners.get(call_id, ())) + len(
+                index.source_views.results.get(call_id, ())
+            )
+            if strict and refs > reference_budget:
+                raise OSError("journal disclosure exceeds its dependency bound")
             result_id, inspected = _indexed_root_result(
-                index, root["call_id"], root["parent_id"], cut, reference_budget
+                index, call_id, root["parent_id"], cut, reference_budget
             )
             reference_budget -= inspected
             if result_id is None:
@@ -795,6 +804,8 @@ def validate_indexed_record(
             result_ids.append(result_id)
         start = index.journal_rows[peer]
         end = max(index.journal_rows[key] for key in result_ids)
+        if end - start + 1 > MAX_SOURCE_IDS and strict:
+            raise OSError("journal disclosure exceeds its retained interval bound")
         if start > end or end - start + 1 > MAX_SOURCE_IDS or cut is not None and end > cut:
             return None, 0
         facts = index.source_projection_facts[start : end + 1]
@@ -818,20 +829,32 @@ def validate_indexed_record(
         rows, used = [], 0
         for offset in range(0, len(ids), 512):
             if used >= max_bytes:
+                if strict:
+                    raise OSError("journal disclosure budget exhausted")
                 return None, used
             response = read_indexed_raw_rows(
-                directory, index, ids[offset : offset + 512], max_bytes=max_bytes - used
+                directory,
+                index,
+                ids[offset : offset + 512],
+                max_bytes=max_bytes - used,
+                resolved_path=resolved_path,
             )
-            if response is None:
-                return None, used
-            used += response["bytes"]
-            if response["missing"] or response["remaining"] or response["unavailable"]:
+            if response is not None:
+                used += response["bytes"]
+            if response is None or any(
+                response[key] for key in ("missing", "remaining", "unavailable")
+            ):
+                if strict:
+                    raise OSError("journal disclosure dependencies unavailable")
                 return None, used
             rows.extend(response["rows"])
         messages = [_entry_to_message(row) for row in rows]
         if any(message is None for message in messages):
             return None, used
-        return validate_record(record, messages, session_id), used
+        validated = validate_record(record, messages, session_id)
+        if validated is not None and interval is not None:
+            interval.append((start, end))
+        return validated, used
     except (AttributeError, KeyError, TypeError, ValueError):
         return None, 0
 

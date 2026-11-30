@@ -799,11 +799,16 @@ and ordinary opens. For a successful page require `journal_v1: true` alongside
 compaction markers at their stored positions. Page backward with `journal=1`
 and `before=<first entry id>` while `has_more` is true. The cut is exclusive;
 local row groups can exceed the requested limit to avoid splitting a tool
-message. The remote reply budget may shorten a page without skipping rows.
+message or a certified peer disclosure. The remote reply budget may shorten a
+page without skipping rows.
 
 `journal=1` cannot be combined with `after` (400). A cursor that no longer names
-such a row gives a 409 with `reset: true`. An unreadable journal carries
-`unavailable` and no proof; a missing session retains the normal refusal.
+such a row gives a 409 with `reset: true`. An unreadable journal or a cut
+whose dependencies cannot be verified carries `unavailable` and no proof; a
+missing session retains the normal refusal. Archives are read through a
+verified decompression cache, never restored by this endpoint. A current
+writer witness avoids scanning the journal to find prunes; older or externally
+changed journals and missing dependency metadata can still require a scan.
 Older relays may ignore `journal`; a render-only reply is not authoritative.
 On the mesh the bound owner must affirm `journal_v1: true`; an unsupported
 owner gives `409 remote_unsupported`. No journal tail read is added to warm opens.
