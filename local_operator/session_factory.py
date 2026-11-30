@@ -43,7 +43,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -218,6 +218,24 @@ _WARM_IMPORTS: tuple[str, ...] = (
 )
 
 
+#: Process-wide latch set once :func:`warm_session_imports` (or standby child
+#: pre-warming) has imported :data:`_WARM_IMPORTS` and warmed the tokenizer.
+#: Lets adopted standby runtimes skip a redundant worker-thread warm hop in
+#: :func:`~local_operator.session.runtime.serving.spawn_owned_session`.
+_SESSION_IMPORTS_WARMED = False
+
+
+def session_imports_warmed() -> bool:
+    """Return True once session-factory imports and tokenizer are already warm."""
+    return _SESSION_IMPORTS_WARMED
+
+
+def mark_session_imports_warmed() -> None:
+    """Record that this process already warmed ``_WARM_IMPORTS`` and tokenizer."""
+    global _SESSION_IMPORTS_WARMED
+    _SESSION_IMPORTS_WARMED = True
+
+
 def warm_session_imports() -> None:
     """Pay :func:`create_session`'s import cost, off whatever loop is running.
 
@@ -277,6 +295,14 @@ def warm_session_imports() -> None:
         warm_bytecode_cache_in_background()
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("bytecode prewarm skipped", exc_info=True)
+
+    mark_session_imports_warmed()
+
+
+#: Original unpatched implementation reference so tests monkeypatching
+#: ``session_factory.warm_session_imports`` still observe their spy even after
+#: an earlier test in the same worker already warmed the process.
+_WARM_SESSION_IMPORTS_IMPL = warm_session_imports
 
 
 def coerce_compaction_settings(raw: object) -> CompactionSettings | None:
@@ -2245,6 +2271,58 @@ class _KnowledgeHooks:
     #: Keep the owner until consumption: selection can fail after harvest, and a
     #: subsequent render may be for a different user task.
     classification_pending: list[tuple[str | None, Any]] = field(default_factory=list)
+    #: Deferred ``SkillIndex.build()`` coroutines used on runtime boot so
+    #: ``create_session`` publishes its record without paying 100-150 ms of
+    #: vector-cache/embedding work synchronously. Either a post-publication
+    #: background task or the first turn's ``_select_knowledge_block`` drives
+    #: them once via :meth:`ensure_index_built` / :meth:`ensure_agent_hint_index_built`.
+    deferred_index_build: Callable[[], Coroutine[Any, Any, None]] | None = None
+    deferred_agent_hint_build: Callable[[], Coroutine[Any, Any, None]] | None = None
+    _index_build_task: asyncio.Task[None] | None = None
+    _agent_hint_build_task: asyncio.Task[None] | None = None
+
+    @property
+    def has_deferred_index_builds(self) -> bool:
+        """True when either knowledge index still has a deferred build pending."""
+        return self.deferred_index_build is not None or self.deferred_agent_hint_build is not None
+
+    async def ensure_index_built(self) -> None:
+        """Await the single shared deferred build for ``self.index``, if any."""
+        builder = self.deferred_index_build
+        if builder is None:
+            return
+        task = self._index_build_task
+        if task is None:
+            task = asyncio.get_running_loop().create_task(builder())
+            self._index_build_task = task
+        await asyncio.shield(task)
+        if task.done():
+            self.deferred_index_build = None
+
+    async def ensure_agent_hint_index_built(self) -> None:
+        """Await the single shared deferred build for ``self.agent_hint_index``, if any."""
+        builder = self.deferred_agent_hint_build
+        if builder is None:
+            return
+        task = self._agent_hint_build_task
+        if task is None:
+            task = asyncio.get_running_loop().create_task(builder())
+            self._agent_hint_build_task = task
+        await asyncio.shield(task)
+        if task.done():
+            self.deferred_agent_hint_build = None
+
+    async def cancel_deferred_builds(self) -> None:
+        """Cancel and quiet any in-flight deferred index build tasks on session disposal."""
+        for task in (self._index_build_task, self._agent_hint_build_task):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — teardown proceeds
+                pass
 
 
 #: The capability line a configured MCP server contributes when no release-owned
@@ -2414,6 +2492,8 @@ async def _setup_knowledge(
     warnings_out: list[str],
     cwd: str | Path | None = None,
     world_root: Path | None = None,
+    *,
+    defer_index_build: bool = False,
 ) -> _KnowledgeHooks:
     """Discover and index user skills, packaged guides, and private agent hints.
 
@@ -2482,50 +2562,90 @@ async def _setup_knowledge(
             ),
         )
 
+        def _emit_index_warning(message: str, sink: list[str] | None) -> None:
+            if sink is not None:
+                sink.append(message)
+            else:
+                logger.warning("%s", message)
+
         if resources:
             backend = default_backend_from_env(
                 functools.partial(_knowledge_credential, config_dir=config_dir)
             )
-            try:
-                hooks.index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
-                await hooks.index.build()
-                warnings_out.extend(hooks.index.warnings)
-            except Exception as exc:  # noqa: BLE001 — direct reads still work
-                hooks.index = None
-                if not isinstance(backend, LocalEmbedder):
-                    warnings_out.append(
-                        f"Knowledge embedding backend failed; using local routing: {exc}"
-                    )
-                    try:
-                        hooks.index = SkillIndex(
-                            resources,
-                            LocalEmbedder(),
-                            cache_dir=config_dir / "cache",
-                        )
-                        await hooks.index.build()
-                    except Exception as fallback_exc:  # noqa: BLE001
-                        warnings_out.append(
-                            "Knowledge selection unavailable, continuing without routing: "
-                            f"{fallback_exc}"
-                        )
+            primary_index = SkillIndex(resources, backend, cache_dir=config_dir / "cache")
+            hooks.index = primary_index
+
+            async def _build_primary(sink: list[str] | None = None) -> None:
+                try:
+                    await primary_index.build()
+                    for warning in primary_index.warnings:
+                        _emit_index_warning(warning, sink)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — direct reads still work
+                    if hooks.index is primary_index:
                         hooks.index = None
-                else:
-                    warnings_out.append(
-                        f"Knowledge selection unavailable, continuing without routing: {exc}"
-                    )
+                    if not isinstance(backend, LocalEmbedder):
+                        _emit_index_warning(
+                            f"Knowledge embedding backend failed; using local routing: {exc}",
+                            sink,
+                        )
+                        try:
+                            fallback = SkillIndex(
+                                resources,
+                                LocalEmbedder(),
+                                cache_dir=config_dir / "cache",
+                            )
+                            await fallback.build()
+                            if hooks.index is None:
+                                hooks.index = fallback
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as fallback_exc:  # noqa: BLE001
+                            _emit_index_warning(
+                                "Knowledge selection unavailable, continuing without routing: "
+                                f"{fallback_exc}",
+                                sink,
+                            )
+                            if hooks.index is primary_index:
+                                hooks.index = None
+                    else:
+                        _emit_index_warning(
+                            f"Knowledge selection unavailable, continuing without routing: {exc}",
+                            sink,
+                        )
+
+            if defer_index_build:
+                hooks.deferred_index_build = lambda: _build_primary(None)
+            else:
+                await _build_primary(warnings_out)
 
         agent_hints = _registered_agent_hints(agent_registry)
         if agent_hints and "agents" in hooks.guides_by_name:
-            try:
-                hooks.agent_hint_index = SkillIndex(
-                    agent_hints,
-                    LocalEmbedder(),
-                    cache_dir=config_dir / "cache",
-                )
-                await hooks.agent_hint_index.build()
-            except Exception as exc:  # noqa: BLE001 — generic guide routing remains
-                warnings_out.append(f"Registered-agent semantic hints unavailable: {exc}")
-                hooks.agent_hint_index = None
+            hint_index = SkillIndex(
+                agent_hints,
+                LocalEmbedder(),
+                cache_dir=config_dir / "cache",
+            )
+            hooks.agent_hint_index = hint_index
+
+            async def _build_agent_hints(sink: list[str] | None = None) -> None:
+                try:
+                    await hint_index.build()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — generic guide routing remains
+                    _emit_index_warning(
+                        f"Registered-agent semantic hints unavailable: {exc}",
+                        sink,
+                    )
+                    if hooks.agent_hint_index is hint_index:
+                        hooks.agent_hint_index = None
+
+            if defer_index_build:
+                hooks.deferred_agent_hint_build = lambda: _build_agent_hints(None)
+            else:
+                await _build_agent_hints(warnings_out)
     except Exception as exc:  # noqa: BLE001 — knowledge is optional enrichment
         warnings_out.append(f"Knowledge guides unavailable, continuing without them: {exc}")
         hooks = _KnowledgeHooks()
@@ -2733,6 +2853,9 @@ def _projects_fingerprint(hooks: _KnowledgeHooks) -> tuple[int, float] | None:
     if registry is None:
         return None
     try:
+        fast_fingerprint = getattr(registry, "projects_fingerprint", None)
+        if callable(fast_fingerprint):
+            return cast(tuple[int, float], fast_fingerprint())
         projects = registry.list_projects()
     except Exception:  # noqa: BLE001 — a fingerprint is an optimisation, never a gate
         logger.debug("classification: project fingerprint failed", exc_info=True)
@@ -3099,7 +3222,11 @@ def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidat
     if registry is None:
         return []
     try:
-        projects = registry.list_projects()
+        fast_newest = getattr(registry, "newest_projects", None)
+        if callable(fast_newest):
+            projects = cast(list[Any], fast_newest(_PROJECT_ROSTER_LIMIT))
+        else:
+            projects = registry.list_projects()
     except Exception:  # noqa: BLE001 — one unreadable store must not fail the roster
         logger.debug("classification: project roster read failed", exc_info=True)
         return []
@@ -3363,7 +3490,9 @@ async def _classification_recommendation(
         if deadline is not None and loop.time() >= deadline:
             return None
         try:
-            request = _classification_request(hooks, query)
+            # Build the roster off the event loop so a cold project/skill
+            # directory scan cannot freeze the loop past ``waitMs``.
+            request = await asyncio.to_thread(_classification_request, hooks, query)
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None
@@ -4060,14 +4189,26 @@ async def _select_knowledge_block(
         # historical signature, and there is no globs matching to do without
         # a cwd anyway.
         select_kwargs: dict[str, Any] = {"cwd": Path(cwd)} if cwd else {}
+
+        async def _select_primary() -> list[Skill]:
+            await hooks.ensure_index_built()
+            if hooks.index is None:
+                return []
+            return await hooks.index.select(query, **select_kwargs)
+
+        async def _select_agent_hints() -> list[Skill]:
+            await hooks.ensure_agent_hint_index_built()
+            if hooks.agent_hint_index is None:
+                return []
+            return await hooks.agent_hint_index.select(query, k=1)
+
         if hooks.classifier is not None and not already_answered:
             # Not when this message already has an answer: a second call would duplicate
             # the work and could deliver its own answer later, for a message that already
             # has one.
-            # ONE gather, so the classification's latency is the DIFFERENCE
-            # against the embedder selection rather than the sum (§7 step 2) —
-            # and the request build, which is where the package serializes the
-            # state, happens inside the gathered coroutine for the same reason.
+            # ONE gather across primary skill selection, registered-agent hints,
+            # and classification so their latencies overlap instead of stacking
+            # serially on turn 1 (§7 step 2).
             #
             # The classification coroutine bounds ITS own wait and never raises,
             # so a vendor outage costs the recommendation and nothing else; the
@@ -4076,30 +4217,28 @@ async def _select_knowledge_block(
             # gather in a deadline of its own: a deadline over the gather would
             # either wait for the classification (the budget) or abandon the
             # selection (the prompt).
-            selection = (
-                hooks.index.select(query, **select_kwargs)
-                if hooks.index is not None
-                else _empty_selection()
-            )
-            selected, recommendation = await asyncio.gather(
-                selection, _classification_recommendation(hooks, query, task_id=task_id)
+            selected, matching_agents, recommendation = await asyncio.gather(
+                _select_primary(),
+                _select_agent_hints(),
+                _classification_recommendation(hooks, query, task_id=task_id),
             )
             picked = selected
-        elif hooks.index is not None:
-            picked = await hooks.index.select(query, **select_kwargs)
-        if hooks.agent_hint_index is not None:
-            matching_agents = await hooks.agent_hint_index.select(query, k=1)
-            agents_guide = hooks.guides_by_name.get("agents")
-            if matching_agents and agents_guide is not None and agents_guide not in picked:
-                picked.append(agents_guide)
-                picked.sort(
-                    key=lambda item: (
-                        item.resource_type,
-                        item.name.lower(),
-                        item.name,
-                        str(item.file_path),
-                    )
+        else:
+            picked, matching_agents = await asyncio.gather(
+                _select_primary(),
+                _select_agent_hints(),
+            )
+        agents_guide = hooks.guides_by_name.get("agents")
+        if matching_agents and agents_guide is not None and agents_guide not in picked:
+            picked.append(agents_guide)
+            picked.sort(
+                key=lambda item: (
+                    item.resource_type,
+                    item.name.lower(),
+                    item.name,
+                    str(item.file_path),
                 )
+            )
         # THE DETERMINISTIC CODE-REQUESTS TRIGGER (design §F): a message that
         # carries a forge ref, or asks about review/CI vocabulary while this
         # session's ledger is non-empty, appends `tool://code_requests` beside
@@ -5211,6 +5350,7 @@ async def _prepare(
     has_ui: bool,
     cwd: str | None = None,
     world_root: Path | None = None,
+    defer_index_build: bool = False,
 ) -> _SessionPlan:
     """Shared wiring core used by :func:`create_session` and
     :func:`build_initial_blocks`. Returns the Session kwargs plus the blocks
@@ -5539,7 +5679,12 @@ async def _prepare(
     effective_cwd = cwd if cwd is not None else os.getcwd()
     knowledge_warnings: list[str] = []
     hooks = await _setup_knowledge(
-        config_dir, agent_registry, knowledge_warnings, effective_cwd, world_root=world_root
+        config_dir,
+        agent_registry,
+        knowledge_warnings,
+        effective_cwd,
+        world_root=world_root,
+        defer_index_build=defer_index_build,
     )
     if transcript_dir.parent.name == "sessions":
         from local_operator.resume import read_session_attachment
@@ -5651,7 +5796,10 @@ async def _prepare(
     # nothing), so this guard covers a genuinely unreadable `projects/`.
     project_registry: ProjectRegistry | None
     try:
-        project_registry = ProjectRegistry(config_dir)
+        # Defer full-page project loading off session boot; turn-1 roster reads
+        # use the bounded top-N recency reader and full reads/mutators still
+        # load on first access.
+        project_registry = ProjectRegistry(config_dir, lazy=True)
     except Exception as exc:  # noqa: BLE001 — one feature must not fail boot
         project_registry = None
         print(
@@ -7007,10 +7155,15 @@ def _warm_mcp_wiring_imports() -> None:
     import importlib
 
     for name in _MCP_WIRING_IMPORTS:
+        if name in sys.modules:
+            continue
         try:
             importlib.import_module(name)
         except Exception:  # noqa: BLE001 — an absent SDK is the wiring's own case
             logger.debug("MCP import warm skipped %s", name, exc_info=True)
+
+
+_WARM_MCP_WIRING_IMPORTS_IMPL = _warm_mcp_wiring_imports
 
 
 async def create_session(
@@ -7202,6 +7355,7 @@ async def create_session(
         has_ui=has_ui,
         cwd=effective_cwd,
         world_root=world_root,
+        defer_index_build=defer_mcp_wiring,
     )
     if owner_prompt_consent:
         # Only the hosts that put a person in front of the session (the CLI
@@ -7322,8 +7476,12 @@ async def create_session(
             # that import on the loop right after publication simply moves the
             # stall to the client's own dial and welcome (measured: dial absorbed
             # 10.4 s while publication gained 1.5 s). Warming the same chain in a
-            # worker thread is what makes the saving reach the user.
-            await asyncio.to_thread(_warm_mcp_wiring_imports)
+            # worker thread is what makes the saving reach the user. Skip the
+            # thread hop altogether when every module is already resident.
+            if _warm_mcp_wiring_imports is not _WARM_MCP_WIRING_IMPORTS_IMPL or any(
+                name not in sys.modules for name in _MCP_WIRING_IMPORTS
+            ):
+                await asyncio.to_thread(_warm_mcp_wiring_imports)
             try:
                 manager = await wire_mcp_into_session(
                     session,
@@ -7348,6 +7506,29 @@ async def create_session(
         # ``session.dispose()`` once, so this is the one place teardown can
         # live without teaching each caller about the boot path.
         session.add_dispose_hook(_cancel_task(wiring_task))
+        if plan.knowledge_hooks.has_deferred_index_builds:
+            hooks_ref = plan.knowledge_hooks
+
+            async def _warm_knowledge_indexes() -> None:
+                # Park behind record publication just like MCP wiring so vector
+                # cache reads / embedding builds never delay boot readiness; if
+                # turn 1 arrives before publication opens, ``_select_knowledge_block``
+                # invokes ``ensure_*_built()`` directly and joins the same tasks.
+                if mcp_publication_gate is not None:
+                    await mcp_publication_gate.wait()
+                try:
+                    await asyncio.gather(
+                        hooks_ref.ensure_index_built(),
+                        hooks_ref.ensure_agent_hint_index_built(),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — routing degrades lazily on turn 1
+                    logger.debug("background knowledge index build failed", exc_info=True)
+
+            knowledge_task = asyncio.get_running_loop().create_task(_warm_knowledge_indexes())
+            session.add_dispose_hook(_cancel_task(knowledge_task))
+            session.add_dispose_hook(hooks_ref.cancel_deferred_builds)
         # Dispatch at the last synchronous point before returning. A task cannot
         # execute until this coroutine gives the loop back to its caller, so the
         # runner's idle window begins only after construction has completed.

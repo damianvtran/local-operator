@@ -5220,6 +5220,10 @@ class Session:
             setattr(system_blocks_provider, "cos_display_name", self._cos_display_name)
         self._frozen_system_blocks: list[str] | None = None
         self._last_system_blocks: list[str] | None = None
+        #: Durable ``system_prefix`` epoch write error captured during
+        #: ``_prepare_system_blocks`` so ``_run_turn`` propagates it to the
+        #: caller after the loop stops before reaching the provider.
+        self._fatal_prefix_error: OSError | None = None
         self._system_state_message_id: str | None = None
         #: Whether the state baseline the next delta compares against came from the
         #: REPLAY fold — i.e. this runtime has not committed a state record yet.
@@ -5503,7 +5507,7 @@ class Session:
                 )
             )
         self._context = LoopContext(
-            system_blocks=[],
+            system_blocks=list(self._frozen_system_blocks or []),
             messages=replayed_messages,
             tools=self._tools,
         )
@@ -6508,9 +6512,12 @@ class Session:
         # Monitors load and rebuild their own derived index on EVERY open,
         # exactly like the wake pair above: the transcript is the source of
         # truth, and the open-time rewrite is what heals a deleted, stale or
-        # corrupt index entry (§10.2).
+        # corrupt index entry (§10.2). Store-wide ghost/empty-dir pruning is
+        # deferred to a background worker thread in ``async_init`` so opening a
+        # new session does not scan every sibling monitor file synchronously.
+        self._monitor_store_pruned = False
         self._load_monitor_schedules()
-        self._rebuild_monitor_index_entry()
+        self._rebuild_monitor_index_entry(prune=False)
         # The conversation's title is restored from the SAME transcript the
         # history came from, and for the same reason: a resumed session is the
         # same conversation, so the band and the terminal tab must name it the
@@ -7834,6 +7841,9 @@ class Session:
         # The same re-arm for monitors: adopted rows whose first check lands
         # inside the grace window start here rather than waiting for a turn.
         await self._monitors.pump()
+        if not getattr(self, "_monitor_store_pruned", False):
+            self._monitor_store_pruned = True
+            self._spawn_background(asyncio.to_thread(self._prune_monitor_store))
         # And the one retro-active duty an open owes: a monitor disabled before
         # this build (or by a crash between the disable and its notice) tells
         # the operator exactly once here, instead of staying silently stopped.
@@ -8094,9 +8104,23 @@ class Session:
         # joins the next prompt instead of waiting for a reopen. See
         # :meth:`_reresolve_unresolved_attachment`.
         self._reresolve_unresolved_attachment()
-        desired = self._system_blocks(model)
-        if inspect.isawaitable(desired):
-            desired = await desired
+        desired_or_coro = self._system_blocks(model)
+        # Live memory belongs in tail deltas, never block zero. Checking at each
+        # provider boundary harvests late captures without opening another turn.
+        # Overlap memory search with async knowledge/classification selection so
+        # turn 1 pays max(knowledge, memory) rather than their sum, and reuse
+        # the already-built turn ToolContext instead of constructing a second.
+        from local_operator.memory_capture import session_tail
+
+        turn_tool_context = getattr(getattr(self, "_context", None), "tool_context", None)
+        if inspect.isawaitable(desired_or_coro):
+            desired, memory_tail = await asyncio.gather(
+                desired_or_coro,
+                session_tail(self, tool_context=turn_tool_context),
+            )
+        else:
+            desired = desired_or_coro
+            memory_tail = await session_tail(self, tool_context=turn_tool_context)
         # WHY (session 32deb1ecf45b, a team manager that went silent): a stored
         # team the runtime refused to restore was reported ONLY through
         # ``attachment_restore_notice``, which only the TUI reads. A
@@ -8110,11 +8134,6 @@ class Session:
             desired = list(desired)
             block = desired[3]
             desired[3] = f"{block}\n\n{notice}" if block else notice
-        # Live memory belongs in tail deltas, never block zero. Checking at each
-        # provider boundary harvests late captures without opening another turn.
-        from local_operator.memory_capture import session_tail
-
-        memory_tail = await session_tail(self)
         if memory_tail and len(desired) >= 4:
             desired = list(desired)
             desired[3] += "\n\n" + memory_tail
@@ -8135,12 +8154,22 @@ class Session:
         # built, so the loop's per-call hint read sees the settled latch.
         await self._settle_inline_ui_head_latch(model or self._model)
         if not getattr(self._system_blocks_provider, "append_only_state", False):
-            return desired
+            result = list(desired)
+            if getattr(self, "_context", None) is not None:
+                self._context.system_blocks = list(result)
+            return result
         if self._frozen_system_blocks is None:
-            await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            try:
+                await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            except OSError as exc:
+                self._fatal_prefix_error = exc
+                raise
             self._frozen_system_blocks = list(desired)
             self._last_system_blocks = list(desired)
-            return list(desired)
+            result = list(desired)
+            if getattr(self, "_context", None) is not None:
+                self._context.system_blocks = list(result)
+            return result
         if desired[:1] != self._frozen_system_blocks[:1]:
             # Standing instructions are authoritative, not immutable. A resume
             # can load edited AGENTS/custom instructions or a newer packaged
@@ -8150,10 +8179,17 @@ class Session:
             # Keep _last_system_blocks until the delta below is committed: old
             # state messages still occur in history and must be superseded if
             # this epoch also changes a dynamic section.
-            await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            try:
+                await self._transcript.append_custom("system_prefix", {"blocks": desired})
+            except OSError as exc:
+                self._fatal_prefix_error = exc
+                raise
             self._frozen_system_blocks = list(desired)
         if not commit_state:
-            return list(self._frozen_system_blocks)
+            result = list(self._frozen_system_blocks)
+            if getattr(self, "_context", None) is not None:
+                self._context.system_blocks = list(result)
+            return result
         changes, compaction_id = self._system_state_delta(desired)
         if changes:
             message = self._system_state_message(changes)
@@ -8166,7 +8202,10 @@ class Session:
         # this runtime rendered, so a later message re-anchors the reminder
         # normally (see the open-asks replay rule in ``_system_state_delta``).
         self._state_baseline_from_replay = False
-        return list(self._frozen_system_blocks)
+        result = list(self._frozen_system_blocks)
+        if getattr(self, "_context", None) is not None:
+            self._context.system_blocks = list(result)
+        return result
 
     def _live_inline_ui_hint(self) -> str | None:
         """This run's discovery hint as the input surface decides it right now."""
@@ -24969,8 +25008,15 @@ class Session:
             # boundary, so a transient detach inside a turn publishes no
             # ``[session-state]`` row (see ``GoalState.latch_interactivity``).
             self._goal_state.latch_interactivity()
-            blocks = await self._prepare_system_blocks(commit_state=False)
-            self._context.system_blocks = list(blocks)
+            # Adopt any stored attachment (e.g. a draft pre-engage whose
+            # ``attachment.json`` landed on send) before building
+            # ``tool_context`` so team/agent ids are current on turn 1. Full
+            # ``_prepare_system_blocks`` (skill/memory/classification) runs ONCE
+            # inside ``Loop._model_turn`` AFTER ``AgentStartEvent`` is emitted
+            # so viewers transition immediately to thinking and never pay
+            # system-block assembly twice per turn.
+            self._adopt_stored_attachment()
+            self._reresolve_unresolved_attachment()
             self._context.tool_context = self._build_tool_context()
 
             # EVIDENCE FOR ANY CUT-OFF VERDICT THE EXIT MIGHT OWE THIS RUN
@@ -25333,6 +25379,7 @@ class Session:
                 final_response_gate=self._output_contract,
             )
 
+            self._fatal_prefix_error = None
             new_messages: list[AgentMessage] = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
@@ -25471,6 +25518,11 @@ class Session:
                 await self._emit(event)
                 if is_todo_end and self._job_id is not None and self._subagent_comms is not None:
                     self._subagent_comms.notify_detail_persisted(self._job_id)
+
+            if self._fatal_prefix_error is not None:
+                fatal_prefix_error = self._fatal_prefix_error
+                self._fatal_prefix_error = None
+                raise fatal_prefix_error
 
             # Track the latest provider usage for compaction trigger math (and
             # the TTL hint that rides with it).
@@ -38602,19 +38654,24 @@ class Session:
         if self._monitors.next_monitor_due_at() is not None:
             self._spawn_background(asyncio.to_thread(self._ensure_wake_supervisor))
 
-    def _rebuild_monitor_index_entry(self) -> None:
+    def _rebuild_monitor_index_entry(self, *, prune: bool = True) -> None:
         """Open-time rewrite of the index from the scheduler's adopted rows.
 
         Clears ``stopped_at``: a stopped session's monitors are dormant only
         until someone opens it again, and opening is exactly this. Runs on
         EVERY open, which is the self-healing property for the derived file a
         cold reader (cleanup guard, picker, ``lop monitor status``) sees.
+
+        ``prune=False`` lets :meth:`__init__` keep the per-session index write
+        synchronous while deferring the store-wide orphan/ghost scan
+        (:meth:`_prune_monitor_store`) to :meth:`async_init`'s background thread.
         """
         # ``parked_at`` is cleared for the same reason as on the wake entry.
         self._write_monitor_index_entry(
             list(self._monitors.monitors), clear=("stopped_at", "parked_at")
         )
-        self._prune_monitor_store()
+        if prune:
+            self._prune_monitor_store()
 
     def _prune_monitor_store(self) -> None:
         """Reclaim what a cancel and a dead session leave behind (§D5).

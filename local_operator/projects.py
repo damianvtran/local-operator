@@ -1851,10 +1851,17 @@ class PageCounts(NamedTuple):
 class ProjectRegistry:
     """On-disk registry of projects under ``<config_dir>/projects``."""
 
-    def __init__(self, config_dir: Path, refresh_interval: float = 5.0) -> None:
+    def __init__(
+        self, config_dir: Path, refresh_interval: float = 5.0, *, lazy: bool = False
+    ) -> None:
         self.config_dir = Path(config_dir)
         self.projects_dir = self.config_dir / "projects"
         self._projects: dict[str, Project] = {}
+        #: Whether :meth:`_load` has populated ``_projects`` / ``_counts`` yet.
+        #: ``lazy=True`` defers the eager full-page scan on session boot until
+        #: a full-page reader or mutator actually needs it (hot turn-1 roster
+        #: reads use :meth:`newest_projects` / :meth:`projects_fingerprint`).
+        self._loaded: bool = False
         #: The page's accounting, replaced WHOLE by every load and every
         #: create/delete — one immutable tuple, so a reader cannot see counts
         #: torn across a concurrent load (n4).
@@ -1889,7 +1896,8 @@ class ProjectRegistry:
         #: and answering the empty-store sentence to a broken store is exactly
         #: the misleading receipt the QA round flagged (Q4).
         self._load_error: OSError | None = None
-        self._load()
+        if not lazy:
+            self._load()
 
     @property
     def load_error(self) -> OSError | None:
@@ -1899,6 +1907,8 @@ class ProjectRegistry:
         again clears itself without old state (a peer surface re-reads this on
         each verb).
         """
+        if not self._loaded:
+            self._load()
         return self._load_error
 
     def _row_files(self) -> list[_RowFile]:
@@ -1974,6 +1984,7 @@ class ProjectRegistry:
             self._counts = PageCounts(on_disk=0, page=0, loaded=0, refused=0)
             self._dir_mtime_ns = self._dir_mtime()
             self._last_refresh_time = time.time()
+            self._loaded = True
             return
         page = row_files[:_MAX_ROWS]
         cache: dict[str, tuple[int, int, int, int, Project]] = {}
@@ -2038,6 +2049,7 @@ class ProjectRegistry:
         # A readable store clears the flag (see ``load_error``). Set LAST so a
         # partial load never reports itself readable mid-scan.
         self._load_error = None
+        self._loaded = True
         if hidden:
             # Once per load, with the exact counts — and the sentence a reader
             # needs to stop treating the page as the store: the rows left out
@@ -2117,16 +2129,22 @@ class ProjectRegistry:
         a sentence from more than one of them: two attribute reads could straddle
         a concurrent :meth:`_load` and report a page that never existed.
         """
+        if not self._loaded:
+            self._load()
         return self._counts
 
     @property
     def rows_on_disk(self) -> int:
         """Row files the last load found — the denominator of the page."""
+        if not self._loaded:
+            self._load()
         return self._counts.on_disk
 
     @property
     def rows_loaded(self) -> int:
         """Rows the last load put in the snapshot."""
+        if not self._loaded:
+            self._load()
         return self._counts.loaded
 
     @property
@@ -2139,6 +2157,8 @@ class ProjectRegistry:
         A row the load REFUSED is not "truncated" — it is unreadable, and its
         own warning says so.
         """
+        if not self._loaded:
+            self._load()
         return self._counts.truncated
 
     def _dir_mtime(self) -> int | None:
@@ -2147,13 +2167,98 @@ class ProjectRegistry:
         except OSError:
             return None
 
+    def _is_snapshot_fresh(self) -> bool:
+        """True when the full-page snapshot is loaded and still agrees with disk."""
+        if not self._loaded:
+            return False
+        if (time.time() - self._last_refresh_time) > self._refresh_interval:
+            return False
+        return self._dir_mtime() == self._dir_mtime_ns
+
     def _refresh_if_needed(self) -> None:
-        """Reload when the interval elapsed OR a peer changed the directory."""
-        stale = (time.time() - self._last_refresh_time) > self._refresh_interval
-        if not stale and self._dir_mtime() != self._dir_mtime_ns:
-            stale = True
-        if stale:
+        """Reload when unloaded, the interval elapsed, OR a peer changed the directory."""
+        if not self._is_snapshot_fresh():
             self._load()
+
+    def _parse_newest_rows(self, window: int) -> tuple[int, list[Project]]:
+        """Parse only the top ``window`` most recently written project files.
+
+        Shared by :meth:`newest_projects` and :meth:`projects_fingerprint` so
+        turn-1 roster reads on a ``lazy=True`` registry avoid parsing all
+        ``_MAX_ROWS`` files on large stores while reusing ``_row_cache`` across
+        both calls and any subsequent full :meth:`_load`.
+        """
+        row_files = self._row_files()
+        candidates = row_files[:window]
+        parsed: list[Project] = []
+        for row in candidates:
+            key = (row.mtime_ns, row.ctime_ns, row.size, row.inode)
+            cached = self._row_cache.get(row.path.name)
+            if cached is not None and cached[:4] == key:
+                parsed.append(cached[4])
+                continue
+            child = row.path
+            try:
+                with child.open("r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                if not isinstance(data, dict):
+                    continue
+                project = Project.model_validate(data)
+                if project.id != child.name[: -len(".json")]:
+                    continue
+                parsed.append(project)
+                self._row_cache[child.name] = (*key, project)
+            except Exception:  # noqa: BLE001 — one bad/disappeared file must not hide the rest
+                continue
+        if not self._loaded and len(self._row_cache) > _MAX_ROWS:
+            keep = {row.path.name for row in candidates}
+            self._row_cache = {k: v for k, v in self._row_cache.items() if k in keep}
+        parsed.sort(key=lambda project: (-project.updated_at, project.name.casefold()))
+        return len(row_files), parsed
+
+    def newest_projects(self, limit: int) -> list[Project]:
+        """Return up to ``limit`` most recently updated projects without a full load.
+
+        Uses the already-loaded snapshot when fresh; otherwise parses only the
+        top ``max(limit * 4, 48)`` files by mtime (or the entire store when it
+        has ``<= max(limit * 4, 48)`` files so small/test stores keep exact
+        ``updated_at`` ordering even with synthetic mtimes).
+        """
+        if limit <= 0:
+            return []
+        if self._is_snapshot_fresh():
+            ordered = sorted(
+                self._projects.values(),
+                key=lambda project: (-project.updated_at, project.name.casefold()),
+            )
+            return ordered[:limit]
+        window = max(limit * 4, 48)
+        try:
+            _, parsed = self._parse_newest_rows(window)
+        except OSError:
+            return []
+        return parsed[:limit]
+
+    def projects_fingerprint(self, *, window: int = 48) -> tuple[int, float]:
+        """Fast ``(count, max(updated_at))`` change detector for the roster cache.
+
+        Matches ``(len(list_projects()), max(updated_at))`` when the snapshot is
+        already fresh or the store has ``<= window`` files, and avoids triggering
+        a full ``_MAX_ROWS`` parse on a ``lazy=True`` registry for large stores.
+        """
+        if self._is_snapshot_fresh():
+            return (
+                len(self._projects),
+                max((project.updated_at for project in self._projects.values()), default=0.0),
+            )
+        bounded_window = max(window, 48)
+        try:
+            total_files, parsed = self._parse_newest_rows(bounded_window)
+        except OSError:
+            return (0, 0.0)
+        count = len(parsed) if total_files <= bounded_window else min(total_files, _MAX_ROWS)
+        max_updated = max((project.updated_at for project in parsed), default=0.0)
+        return (count, max_updated)
 
     def refresh(self) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.

@@ -2216,6 +2216,7 @@ class DesktopSessionBridge:
         *,
         read: bool = False,
         control_only: bool = False,
+        join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
     ) -> AttachedSession:
         """Take one reference on this bridge, binding the owner if it is cold.
@@ -2358,11 +2359,29 @@ class DesktopSessionBridge:
                         if not done:
                             self.read_attach_outran.add(task)
                 elif not control_only:
-                    # A durable ask is validated by ID at its owner, independently
-                    # of display epochs. Do not require a canonical snapshot before
-                    # delivering it: older owners can exceed the snapshot line cap
-                    # while their control socket remains fully operational.
-                    await remote.attach_existing(control_budget=DESKTOP_CONTROL_ATTACH_S)
+                    # When a background warm is already engaging a cold runtime
+                    # for this session and the caller is about to call
+                    # ``admit_prompt`` -> ``_ensure_bound`` (``join_warm=True``),
+                    # skip the separate ``attach_existing`` probe here so we do
+                    # not preempt the in-flight warm only to run a non-spawning
+                    # ``locate()`` and then re-enter ``_ensure_bound``.
+                    warm_active = (
+                        join_warm
+                        and remote.is_cold
+                        and (
+                            (self.warm_task is not None and not self.warm_task.done())
+                            or (
+                                self.lease_warm_task is not None and not self.lease_warm_task.done()
+                            )
+                            or remote.engage_in_flight
+                        )
+                    )
+                    if not warm_active:
+                        # A durable ask is validated by ID at its owner, independently
+                        # of display epochs. Do not require a canonical snapshot before
+                        # delivering it: older owners can exceed the snapshot line cap
+                        # while their control socket remains fully operational.
+                        await remote.attach_existing(control_budget=DESKTOP_CONTROL_ATTACH_S)
             except BaseException:
                 # SHIELDED, the shape the routes' ``_give_the_bridge_back`` settled in
                 # review rounds 2 and 3 (review round 1 of this change, F4).
@@ -11677,6 +11696,7 @@ class DesktopSessions:
         read: bool = False,
         allow_draft: bool = False,
         control_only: bool = False,
+        join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
         interactive_open: bool = False,
     ) -> AsyncIterator[DesktopSessionBridge]:
@@ -11996,6 +12016,8 @@ class DesktopSessions:
                 )
             elif control_only:
                 await bridge.acquire(read=read, control_only=True)
+            elif join_warm:
+                await bridge.acquire(read=read, join_warm=True)
             else:
                 await bridge.acquire(read=read)
         finally:

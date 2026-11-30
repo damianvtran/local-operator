@@ -13548,9 +13548,14 @@ async def spawn_owned_session(
     # would replace the factory's own message with a traceback about import
     # machinery, and ``process.amain`` would print that to the spawner instead.
     try:
-        from local_operator.session_factory import warm_session_imports
+        from local_operator import session_factory as _session_factory
 
-        await asyncio.to_thread(warm_session_imports)
+        warm = _session_factory.warm_session_imports
+        if (
+            warm is not _session_factory._WARM_SESSION_IMPORTS_IMPL
+            or not _session_factory.session_imports_warmed()
+        ):
+            await asyncio.to_thread(warm)
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("runtime session prewarm skipped", exc_info=True)
 
@@ -13560,6 +13565,12 @@ async def spawn_owned_session(
         agent_registry,
         has_ui=False,
         cwd=cwd,
+        # Owned local runtimes (including draft pre-engages whose ``sessions/<id>``
+        # directory does not exist yet) are NEVER viewer-side remote attaches:
+        # skipping ``remote_row_for`` avoids an uncached mesh peer fan-out while
+        # ``handoff_guard_refusal`` and ``acquire_session_lease`` in ``_prepare``
+        # remain the local ownership arbiters.
+        _force_local_takeover=True,
         # The runtime behind the TUI, desktop and phone: the person's own typed
         # request may save an account profile, and anything else is asked on
         # this runtime's approval card (``Session._authorize_account_profile_write``).
