@@ -705,6 +705,29 @@ def _origin_kwargs(fn: Any, mesh_origin: Mapping[str, Any] | None) -> dict[str, 
     return {"mesh_origin": dict(mesh_origin)} if accepts else {}
 
 
+async def _reconcile_asks_for_rpc(session: Any) -> None:
+    """Reconcile local asks synchronously and defer Team Bridge maintenance.
+
+    Ask RPC ACKs only need the local durable ask fold + delivery handoff;
+    outbound Team Bridge standing HTTP refreshes and 24 h transcript repair
+    scans are coalesced onto a background task so they never stall the ACK.
+    Probes the signature so reduced session doubles without the keyword keep
+    working unchanged.
+    """
+    reconcile = getattr(session, "reconcile_asks", None)
+    if not callable(reconcile):
+        return
+    try:
+        takes_flag = "schedule_bridge_maintenance" in inspect.signature(reconcile).parameters
+    except (TypeError, ValueError):
+        takes_flag = False
+    typed_reconcile = cast(Callable[..., Awaitable[Any]], reconcile)
+    if takes_flag:
+        await typed_reconcile(schedule_bridge_maintenance=True)
+    else:
+        await typed_reconcile()
+
+
 def _file_admission_for(
     locality: str | None, capabilities: Iterable[str] | None, operation: str
 ) -> Any:
@@ -7923,7 +7946,7 @@ class ServingSessionHandle(SessionHandle):
         # it — the response row itself lands when the delivery path reaches its
         # append (the idle-spawned turn's first write), and the revision window
         # stays open until it does (design §10, the consumption bound).
-        await self._session.reconcile_asks()
+        await _reconcile_asks_for_rpc(self._session)
         return "answered"
 
     def ask_minted_here(self, ask_id: str) -> bool:
@@ -7979,7 +8002,7 @@ class ServingSessionHandle(SessionHandle):
         outcome = self._session.respond_ask(ask_id, answers, by=by or "remote", **kwargs)
         if not outcome.get("ok"):
             raise ValueError(str(outcome.get("error") or "the answer was refused"))
-        await self._session.reconcile_asks()
+        await _reconcile_asks_for_rpc(self._session)
         return "answered"
 
     @_on_session_loop
@@ -8007,12 +8030,12 @@ class ServingSessionHandle(SessionHandle):
             )(ask_id, question_id, word)
             if not site_outcome.get("ok"):
                 raise ValueError(str(site_outcome.get("error") or "the decision was refused"))
-            await self._session.reconcile_asks()
+            await _reconcile_asks_for_rpc(self._session)
             return "decided"
         outcome = self._session.bridge_decide(ask_id, question_id, word)
         if not outcome.get("ok"):
             raise ValueError(str(outcome.get("error") or "the decision was refused"))
-        await self._session.reconcile_asks()
+        await _reconcile_asks_for_rpc(self._session)
         return "decided"
 
     @_on_session_loop
@@ -8052,7 +8075,7 @@ class ServingSessionHandle(SessionHandle):
         # Awaited for the same reason ``ask_respond`` awaits it: it starts the
         # delivery the word describes; the row itself lands at the delivery
         # path's append, and the window closes there (consumption, not the ACK).
-        await self._session.reconcile_asks()
+        await _reconcile_asks_for_rpc(self._session)
         # The revision degrades to a first answer when the ask had none recorded;
         # saying "revised" there would be the one place this path lied.
         return "revised" if outcome.get("revised") else "answered"
@@ -8063,7 +8086,7 @@ class ServingSessionHandle(SessionHandle):
         outcome = self._session.decline_ask(ask_id, by=by or "remote")
         if not outcome.get("ok"):
             raise ValueError(str(outcome.get("error") or "the decline was refused"))
-        await self._session.reconcile_asks()
+        await _reconcile_asks_for_rpc(self._session)
         return "declined"
 
     @_on_session_loop
@@ -8081,6 +8104,7 @@ class ServingSessionHandle(SessionHandle):
         outcome = self._session.dismiss_ask(ask_id, by=by or "remote", reason=reason)
         if not outcome.get("ok"):
             raise ValueError(str(outcome.get("error") or "the dismissal was refused"))
+        await _reconcile_asks_for_rpc(self._session)
         return "dismissed"
 
     def has_admitted_command(self, command_id: str) -> bool:

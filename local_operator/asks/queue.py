@@ -47,6 +47,7 @@ becoming unconditional.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import json
@@ -157,6 +158,34 @@ def _answer_by(surface: str, mesh_origin: Mapping[str, Any] | None) -> dict[str,
     return by
 
 
+_MIN_FOLD_NOW_MS = -(1 << 63)
+_MAX_FOLD_NOW_MS = 1 << 63
+
+
+def _fold_validity_window(records: Sequence[Mapping[str, Any]], now_ms: int) -> tuple[int, int]:
+    """Return ``(low, high)`` where ``low <= now < high`` leaves ``store.fold`` invariant.
+
+    ``store.fold`` compares ``now`` only against each non-relay record's
+    ``expires_at`` (``open`` -> ``timed_out`` at ``now == expires_at``) and
+    ``window_end = expires_at + LATE_WINDOW_S * 1000`` (expiry / owed flags flip
+    at ``now == window_end + 1``).
+    """
+    low = _MIN_FOLD_NOW_MS
+    high = _MAX_FOLD_NOW_MS
+    late_window_ms = store.LATE_WINDOW_S * 1000
+    for record in records:
+        if isinstance(record.get("relay"), Mapping):
+            continue
+        expires_at = int(record.get("expires_at") or 0)
+        for boundary in (expires_at, expires_at + late_window_ms + 1):
+            if boundary <= now_ms:
+                if boundary > low:
+                    low = boundary
+            elif boundary < high:
+                high = boundary
+    return low, high
+
+
 class AskQueue:
     """The session's queued asks: enqueue, answer, withdraw, fold, deliver."""
 
@@ -224,6 +253,15 @@ class AskQueue:
         #: dropped beside ``_draft_surfaces`` for the same reason (mesh-origin-
         #: stamp §2 rule 4): one unstamped cell must not ride a verified one.
         self._draft_origins: dict[str, dict[str, dict[str, Any] | None]] = {}
+        #: Stat-before-read cache for ``asks.jsonl`` keyed by
+        #: ``(st_dev, st_ino, st_size, st_mtime_ns)`` so back-to-back reads
+        #: during one answer/reconcile cycle skip redundant disk parses and
+        #: local folds while immediately reloading on any external edit.
+        self._events_stat: tuple[int, int, int, int] | None = None
+        self._cached_events: list[dict[str, Any]] | None = None
+        self._fold_cache: (
+            tuple[tuple[int, int, int, int], frozenset[str], int, int, list[dict[str, Any]]] | None
+        ) = None
 
     # -- paths -------------------------------------------------------------
 
@@ -250,7 +288,76 @@ class AskQueue:
         wire's ``delivered`` and every other reader mean CONSUMPTION, and only
         ``reconcile``'s own missing-row planning unions the dedupe locally.
         """
-        return self._present_row_ids(store.read_events(self.session_dir))
+        return self._present_row_ids(self._read_local_events())
+
+    def _read_local_events(self) -> list[dict[str, Any]]:
+        """Read ``asks.jsonl``, reusing the parsed rows while its stat signature holds.
+
+        Stat-before-read: always ``os.stat`` first, check ``(st_dev, st_ino,
+        st_size, st_mtime_ns)``, and on miss read & cache under the pre-read
+        signature so a concurrent external write always resolves toward re-read.
+        Absent or unreadable logs are never cached.
+        """
+        path = store.asks_log_path(self.session_dir)
+        try:
+            st = os.stat(path)
+            sig: tuple[int, int, int, int] = (
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+            )
+        except OSError:
+            self._events_stat = None
+            self._cached_events = None
+            self._fold_cache = None
+            return store.read_events(self.session_dir)
+        if sig == self._events_stat and self._cached_events is not None:
+            return self._cached_events
+        events = store.read_events(self.session_dir)
+        self._events_stat = sig
+        self._cached_events = events
+        self._fold_cache = None
+        return events
+
+    def _fold_local_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        present: set[str],
+        now_ms: int,
+    ) -> list[dict[str, Any]]:
+        """Fold local events, reusing the fold while stat, durable rows, and deadline bucket hold.
+
+        ``store.fold`` is a step function of ``now_ms`` across each ask's
+        ``expires_at`` and ``window_end + 1`` instants and never embeds ``now_ms``
+        into record values. Caching over that exact ``[valid_low, valid_high)``
+        window skips redundant folds during one answer -> refresh -> reconcile
+        cycle while re-folding immediately when any deadline crosses, any
+        transcript row lands, or ``asks.jsonl`` changes on disk. Always returns
+        fresh deep copies so callers and relay derivation cannot mutate the cache.
+        """
+        stat_sig = self._events_stat
+        present_key = frozenset(present)
+        cached = self._fold_cache
+        if (
+            stat_sig is not None
+            and cached is not None
+            and cached[0] == stat_sig
+            and cached[1] == present_key
+            and cached[2] <= now_ms < cached[3]
+        ):
+            return copy.deepcopy(cached[4])
+        records = store.fold(events, now_ms, present_ids=present)
+        if stat_sig is not None:
+            valid_low, valid_high = _fold_validity_window(records, now_ms)
+            self._fold_cache = (
+                stat_sig,
+                present_key,
+                valid_low,
+                valid_high,
+                copy.deepcopy(records),
+            )
+        return records
 
     def _present_row_ids(self, events: Sequence[Mapping[str, Any]]) -> set[str]:
         transcript = getattr(self._session, "transcript", None)
@@ -284,9 +391,9 @@ class AskQueue:
         than cached: the origin is a file another process appends to, and a
         cached derivation would report an answer the user has already given.
         """
-        events = store.read_events(self.session_dir)
+        events = self._read_local_events()
         present = self._present_row_ids(events)
-        records = store.fold(events, now_ms, present_ids=present)
+        records = self._fold_local_events(events, present, now_ms)
         self._apply_relay_derivation(records, now_ms)
         return records, present
 

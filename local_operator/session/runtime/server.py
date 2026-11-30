@@ -1339,10 +1339,32 @@ def _idle_refusal_reason(handle: Any) -> str:
 #: ever sends it on a shared connection. The cut is pinned by test so widening
 #: it is a visible choice.
 #:
+#: Advertised on both ``SessionRecord.capabilities`` and the welcome frame's
+#: ``capabilities`` map so attached clients know this runtime routes queued-ask
+#: mutations onto :attr:`_ClientConn.ask_chain` and live gate answers off
+#: :attr:`_ClientConn.op_chain`, making live-client reuse HOL-safe.
+ASK_LANE_CAPABILITY = "ask-lane-v1"
+
+#: Live gate answers (``approval_answer``, ``ask_answer``) resolve an in-memory
+#: pending waiter in O(1) and must never stall behind a parked prompt or slow
+#: slash command on ``conn.op_chain``.
+#:
 #: Everything else keeps its place in the chain, because ordering is what stops
 #: two mutations interleaving. An exempt op never becomes the chain head — see
 #: :meth:`RuntimeServer._dispatch_frame`.
-_UNCHAINED_OPS = frozenset({"ping", "abort"})
+_UNCHAINED_OPS = frozenset({"ping", "abort", "approval_answer", "ask_answer"})
+
+#: Queued-ask control mutations routed onto :attr:`_ClientConn.ask_chain`.
+#:
+#: Why a dedicated chain rather than unchained: preserves strict FIFO ordering
+#: *among* queued-ask mutations from the same client (e.g. ``ask_respond``
+#: followed immediately by ``ask_revise`` on the same ask id) while completely
+#: decoupling them from ``conn.op_chain`` (turns, prompts, steals, slash
+#: commands) and ``conn.switch_chain``. ``stop`` and ``cancel`` stay on
+#: ``conn.op_chain`` (pinned by test).
+_ASK_QUEUE_OPS = frozenset(
+    {"ask_respond", "ask_revise", "ask_decline", "ask_dismiss", "bridge_decide"}
+)
 
 #: The error frame's message bound. A refusal's prose is unbounded in principle
 #: (provider text, nested causes), and every reader prints it on one receipt.
@@ -2819,6 +2841,11 @@ class _ClientConn:
     #: hold them, while still running in order among themselves — see
     #: :data:`_SWITCH_OPS`.
     switch_chain: asyncio.Task[None] | None = None
+    #: The last queued-ask mutation admitted on this connection. Queued-ask ops
+    #: wait on THIS rather than on ``op_chain`` so a parked prompt/turn/command
+    #: cannot head-of-line block ask answers, while preserving FIFO ordering
+    #: among ask mutations — see :data:`_ASK_QUEUE_OPS`.
+    ask_chain: asyncio.Task[None] | None = None
     #: Set once the most recently admitted ``defer_ok`` switch on this
     #: connection has written its ``queued`` ack. A later deferred switch
     #: acks only after it, so acks stay in send order even though each ack
@@ -3320,6 +3347,9 @@ class RuntimeServer:
                 # code (see the constant), and the connector reads the string
                 # to decide whether it may route a Team Bridge message here.
                 + [TEAM_BRIDGE_ROUTED_INBOX_CAPABILITY]
+                # Unconditional: the dedicated ask control lane is a property
+                # of this server's frame dispatcher, not of the handle.
+                + [ASK_LANE_CAPABILITY]
                 + [INLINE_UI_V1]
                 + ([FRONTEND_CAPABILITY] if hasattr(handle, "subscribe_frontend") else [])
                 + (["completion-ack-v1"] if hasattr(handle, "acknowledge_attention") else [])
@@ -6123,12 +6153,18 @@ class RuntimeServer:
         # ``_on_request``. This check must therefore never become a second,
         # crashing gate in front of it: a non-dict frame is chained like any
         # other and left to the dispatch to reject.
-        chained = not (isinstance(frame, dict) and frame.get("op") in _UNCHAINED_OPS)
+        op = frame.get("op") if isinstance(frame, dict) else None
+        chained = op not in _UNCHAINED_OPS
         # A switch waits only on the switch before it, never on the main chain:
         # see :data:`_SWITCH_OPS` for the measured stall and what ordering is kept.
         switch = chained and _is_switch_frame(frame)
+        # Queued-ask mutations wait only on the ask mutation before them, never
+        # on ``op_chain`` or ``switch_chain``: see :data:`_ASK_QUEUE_OPS`.
+        ask_queue = chained and not switch and op in _ASK_QUEUE_OPS
         if switch:
             previous = conn.switch_chain
+        elif ask_queue:
+            previous = conn.ask_chain
         else:
             previous = conn.op_chain if chained else None
 
@@ -6167,6 +6203,11 @@ class RuntimeServer:
                 conn.op_chain = join_task
                 conn.op_tasks.add(join_task)
                 join_task.add_done_callback(conn.op_tasks.discard)
+        elif ask_queue:
+            # Completely decoupled from ``op_chain``: later turns/prompts/commands
+            # do not stall behind ask mutations, and ``stop``/``cancel`` keep
+            # their exact chaining on ``op_chain``.
+            conn.ask_chain = task
         elif chained:
             conn.op_chain = task
         conn.op_tasks.add(task)
@@ -11540,7 +11581,13 @@ class RuntimeServer:
         """
         conn.sending_welcome = True
         try:
-            frame = self._welcome_frame(conn)
+            frame = dict(self._welcome_frame(conn))
+            # Advertise the dedicated ask lane on the welcome handshake so
+            # attached clients can verify HOL-safe reuse directly from welcome.
+            raw_caps = frame.get("capabilities")
+            caps = dict(raw_caps) if isinstance(raw_caps, Mapping) else {}
+            caps["ask_lane"] = True
+            frame["capabilities"] = caps
             proof = self._welcome_operator_proof(conn)
             if proof is not None:
                 # Salt alongside the proof, because the client needs both

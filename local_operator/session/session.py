@@ -6407,6 +6407,10 @@ class Session:
         # of the rows: the snapshot and the write have to happen together, which
         # is what this lock is for (review round 1, MAJOR 4).
         self._ask_wake_lock = asyncio.Lock()
+        # Single-flight background maintenance for Team Bridge ask standing
+        # refreshes and 24 h unclaimed-row repair scans deferred off ask ACKs.
+        self._bridge_ask_maintenance_task: asyncio.Task[Any] | None = None
+        self._bridge_ask_maintenance_rerun: bool = False
         self._ask_reach: Callable[[], Any] | None = None
         #: The host's wire publisher for the ask fold (design §4, N2). A
         #: runtime/terminal host registers one so the queue's own change path
@@ -14870,45 +14874,39 @@ class Session:
         # dedupe still prevents any second ask. ASK-only, bounded window.
         self._repair_unclaimed_bridge_rows(runtime, store, owner)
 
-    def _repair_unclaimed_bridge_rows(self, runtime: Any, store: Any, owner: Any) -> None:
-        """H5-F3-4: an append-before-claim kill leaves a durable bridge row
-        with no issuance record, and nothing else would ever ask about it.
-
-        The scan is BOUNDED on purpose (newest 20 TEAM_BRIDGE rows, 24h): the
-        kill window is seconds wide, while an unbounded rescan of ancient rows
-        whose ask logs were since pruned could re-ask a settled message. The
-        SAME envelope validator runs for each hit; the durable claim plus the
-        tri-state lookup still prevent any second ask. ASK-only — never a
-        decision POST (the S5 wrote-guard is a separate door).
-        """
-
-        import time as _time
-
+    def _scan_recent_bridge_rows(self, now: float) -> list[Any]:
+        """Read the newest 24 h Team Bridge transcript rows off disk (pure read)."""
         from local_operator.asks import store as asks_store
         from local_operator.session import transcript as transcript_mod
-        from local_operator.team_bridge import ask_issuance as ledger_mod
 
         directory = asks_store.session_dir(self._config_dir, self.session_id)
-        now = _time.time()
         try:
             # A delivered bridge row is a CustomMessage, persisted as a
             # ``message`` row (payload kind ``custom``) — never a ``custom``
             # entry, so ``custom_messages`` is what makes this scan see it at
             # all. ``min_ts`` is the repair's own 24 h window pushed into the
-            # walk: this runs synchronously on the event loop at every turn
-            # start, ask op and deadline tick, and without the bound its cost
-            # tracked the journal's whole size (1.07 s warm on a 688 MB one,
-            # while matching nothing). With both, it reads back only as far as
-            # the window or the 20th row, whichever comes first.
-            rows = transcript_mod.read_custom_entries(
-                directory,
-                TEAM_BRIDGE_MESSAGE_TYPE,
-                max_rows=20,
-                custom_messages=True,
-                min_ts=now - 86400,
+            # walk: without the bound its cost tracked the journal's whole size
+            # (1.07 s warm on a 688 MB one, while matching nothing). With both,
+            # it reads back only as far as the window or the 20th row, whichever
+            # comes first.
+            return list(
+                transcript_mod.read_custom_entries(
+                    directory,
+                    TEAM_BRIDGE_MESSAGE_TYPE,
+                    max_rows=20,
+                    custom_messages=True,
+                    min_ts=now - 86400,
+                )
             )
         except Exception:  # noqa: BLE001 — repair is best-effort, never a crash
-            return
+            return []
+
+    def _apply_unclaimed_bridge_rows(
+        self, runtime: Any, store: Any, owner: Any, rows: Sequence[Any], now: float
+    ) -> None:
+        """Apply repaired unclaimed bridge rows on the session event loop."""
+        from local_operator.team_bridge import ask_issuance as ledger_mod
+
         ledger = ledger_mod.AskIssuance(runtime.config_dir)
         for entry in rows:
             if now - float(getattr(entry, "ts", 0.0) or 0.0) > 86400:
@@ -14933,7 +14931,145 @@ class Session:
                 local_row_id=str(getattr(entry, "id", "") or ""),
             )
 
-    async def reconcile_asks(self, now_ms: int | None = None, *, load_time: bool = False) -> None:
+    def _repair_unclaimed_bridge_rows(self, runtime: Any, store: Any, owner: Any) -> None:
+        """H5-F3-4: an append-before-claim kill leaves a durable bridge row
+        with no issuance record, and nothing else would ever ask about it.
+
+        The scan is BOUNDED on purpose (newest 20 TEAM_BRIDGE rows, 24h): the
+        kill window is seconds wide, while an unbounded rescan of ancient rows
+        whose ask logs were since pruned could re-ask a settled message. The
+        SAME envelope validator runs for each hit; the durable claim plus the
+        tri-state lookup still prevent any second ask. ASK-only — never a
+        decision POST (the S5 wrote-guard is a separate door).
+        """
+        import time as _time
+
+        now = _time.time()
+        rows = self._scan_recent_bridge_rows(now)
+        if rows:
+            self._apply_unclaimed_bridge_rows(runtime, store, owner, rows, now)
+
+    def _retry_granted_bridge_issuances(self, runtime: Any, store: Any, owner: Any) -> None:
+        """Drive grant-scoped retries for durably PENDING request asks."""
+        from local_operator.team_bridge.ask_issuance import AskIssuance
+
+        grants = getattr(self, "_standing_grants", {}) or {}
+        for record in AskIssuance(runtime.config_dir).pending(owner):
+            message_id = str(record.get("message_id") or "")
+            if not message_id:
+                continue
+            grant = grants.get(message_id)
+            if grant is None:
+                continue
+            meta = {
+                "message_id": message_id,
+                "delivery_ref": str(record.get("delivery_ref") or ""),
+            }
+            meta.update(grant.get("display") or {})
+            self._authorize_bridge_envelope(
+                runtime,
+                store,
+                owner,
+                meta,
+                message_id,
+                str(record.get("delivery_ref") or ""),
+                local_row_id=str(record.get("local_row_id") or ""),
+            )
+
+    async def _retry_pending_bridge_issuances_async(self) -> None:
+        """Async variant for background ask maintenance: runs 24 h scan off-loop."""
+        if (
+            "_retry_pending_bridge_issuances" in self.__dict__
+            or type(self)._retry_pending_bridge_issuances
+            is not Session._retry_pending_bridge_issuances
+        ):
+            self._retry_pending_bridge_issuances()
+            return
+        runtime = self.bridge_runtime
+        if runtime is None:
+            return
+        from local_operator.team_bridge.authority import authority_fence
+        from local_operator.team_bridge.store import Store
+
+        if authority_fence(runtime) is not None:
+            return
+        store = Store(runtime.config_dir)
+        owner = await asyncio.to_thread(store.active_owner)
+        if owner is None:
+            return
+        self._retry_granted_bridge_issuances(runtime, store, owner)
+        if (
+            "_repair_unclaimed_bridge_rows" in self.__dict__
+            or type(self)._repair_unclaimed_bridge_rows is not Session._repair_unclaimed_bridge_rows
+        ):
+            self._repair_unclaimed_bridge_rows(runtime, store, owner)
+            return
+        import time as _time
+
+        now = _time.time()
+        rows = await asyncio.to_thread(self._scan_recent_bridge_rows, now)
+        if rows:
+            self._apply_unclaimed_bridge_rows(runtime, store, owner, rows, now)
+
+    async def _run_bridge_ask_maintenance_once(self) -> None:
+        """Run one pass of Team Bridge standing refresh + retry + off-loop repair."""
+        bridge_runtime = self.bridge_runtime
+        if bridge_runtime is None:
+            return
+        from local_operator.team_bridge.store import Store as _BridgeStore
+
+        bridge_owner = await asyncio.to_thread(
+            lambda: _BridgeStore(bridge_runtime.config_dir).active_owner()
+        )
+        if bridge_owner is not None:
+            await self._refresh_stale_pending_standing(bridge_owner)
+        await self._retry_pending_bridge_issuances_async()
+
+    def _schedule_bridge_ask_maintenance(self) -> None:
+        """Coalesce Team Bridge ask maintenance onto one single-flight background task.
+
+        Why single-flight + background: ask RPC ACKs (``ask_respond``,
+        ``bridge_decide``, ``ask_revise``, ``ask_decline``, ``ask_dismiss``)
+        only need the local durable ask fold + delivery handoff before ACKing.
+        Running outbound standing HTTP pulls and the 24 h transcript repair
+        scan inline added multi-second stalls to every ask answer. Coalescing
+        keeps at most one maintenance loop in flight per session (recording a
+        single trailing rerun if another ask settles mid-run) and registers the
+        task on ``_background_tasks`` so ``Session.dispose`` cancels it cleanly.
+        """
+        if self.bridge_runtime is None:
+            return
+        task = getattr(self, "_bridge_ask_maintenance_task", None)
+        if task is not None and not task.done():
+            self._bridge_ask_maintenance_rerun = True
+            return
+
+        async def _runner() -> None:
+            try:
+                while True:
+                    self._bridge_ask_maintenance_rerun = False
+                    await self._run_bridge_ask_maintenance_once()
+                    if not getattr(self, "_bridge_ask_maintenance_rerun", False):
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — background bridge maintenance is best-effort
+                logger.warning("ask: background bridge maintenance failed", exc_info=True)
+            finally:
+                if getattr(self, "_bridge_ask_maintenance_task", None) is asyncio.current_task():
+                    self._bridge_ask_maintenance_task = None
+
+        spawned = self._spawn_background(_runner())
+        if spawned is not None:
+            self._bridge_ask_maintenance_task = spawned
+
+    async def reconcile_asks(
+        self,
+        now_ms: int | None = None,
+        *,
+        load_time: bool = False,
+        schedule_bridge_maintenance: bool = False,
+    ) -> None:
         """Level-triggered: deliver whatever the ask log says is owed.
 
         Called at runtime boot (beside ``process._drain_inbox_into``), at turn
@@ -14946,11 +15082,21 @@ class Session:
         what arms the "lapsed while the session was stopped" annotation, which the
         design scopes to the reopen (review round 2, M1). Every other caller is a
         path where the session is running, so the annotation cannot be true there.
+
+        ``schedule_bridge_maintenance=True`` (used by live ask RPC handlers) runs
+        the local durable ask fold + delivery handoff synchronously and defers
+        Team Bridge standing HTTP refreshes and 24 h transcript repair scans to
+        :meth:`_schedule_bridge_ask_maintenance` so ask ACKs never block on
+        outbound HTTP or disk scans. The default ``False`` preserves exact
+        synchronous semantics for boot/turn-start callers and direct tests.
         """
         queue = self.ask_queue()
         if queue is None:
             return
         await queue.reconcile(now_ms, load_time=load_time)
+        if schedule_bridge_maintenance:
+            self._schedule_bridge_ask_maintenance()
+            return
         # H5a: the same boundary also retries durably PENDING bridge request
         # asks (ASK only — never a decide), so an open-ask-cap refusal is not a
         # silent loss. S-8: the boundary FIRST refreshes server standing for
@@ -42683,12 +42829,19 @@ class Session:
                 if _parked:
                     held: list[AgentMessage] = list(_parked)
                     await self._hold_deliveries_at_admission(held)
+            self._bridge_ask_maintenance_rerun = False
+            maintenance_task = getattr(self, "_bridge_ask_maintenance_task", None)
+            if maintenance_task is not None and not maintenance_task.done():
+                maintenance_task.cancel()
             for task in list(self._background_tasks):
                 if not task.done():
                     task.cancel()
             if self._background_tasks:
                 await asyncio.gather(*self._background_tasks, return_exceptions=True)
             self._background_tasks.clear()
+            if maintenance_task is not None and not maintenance_task.done():
+                await asyncio.gather(maintenance_task, return_exceptions=True)
+            self._bridge_ask_maintenance_task = None
             if self._tg_stack is not None:
                 with contextlib.suppress(Exception):
                     await self._tg_stack.aclose()
