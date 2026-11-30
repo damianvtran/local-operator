@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.team_integrations",
-  "history_sha256": "cbb9f2a15a8e785daea353f76f32216f5c65d19daa50698e3ab6536c1cd859a4",
+  "history_sha256": "065291f7f114b62ee3b45ef2e32586ccb8397670dab1cdf6192064ae73715712",
   "entries": [
     {
       "locale": "zh-CN",
@@ -52,6 +52,31 @@
       },
       "status": "translated",
       "note": "Translator-only receipt (Simplified Chinese): ONE new key, wire.team_integrations.scope.chat_history, added to the 22-key namespace at English head fe5f8329a605 (en source sha256 0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3); the 22 previously audited values are byte-identical to the last passed receipt's target and were not retranslated. The new English value changed the namespace source hash, so the prior passed row is stale and zh-CN must not be treated as carrying an audited wire.team_integrations until an independent i18n-auditor appends a passed receipt against this source hash. Plain-words scope explanation for the read-only chat:history permission (read recent messages in its channels; read-only; cannot post). Glossary i18n/glossary.md and i18n/style-guides/zh-CN.md; 'channel' and 'message' terms match the namespace's existing ask.details.channels / scope.chat_write values. No placeholders, no plural/select branches, no manual bidi controls. Consent-surface copy: the 'cannot post' meaning needs independent semantic audit. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "4c33ed022a5cfa41c2b07a1ef68fc9fca98f7fcafc894af8f64b7af7d7c9ba28",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "reviewer (acting i18n auditor; roster has no i18n-auditor)",
+        "session": "0d861b73abe5",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "Independent audit of new key scope.chat_history: accurate, 只读/不能发布 keeps consent meaning; full-width （；） per guide; 频道/发布 match namespace terms; verb-first like siblings. No findings."
     }
   ]
 }
