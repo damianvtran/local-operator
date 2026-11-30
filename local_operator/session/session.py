@@ -268,7 +268,10 @@ from local_operator.monitors.spec import (
     MonitorSpec,
 )
 from local_operator.projects import (
+    ATTACHMENT_MAX_BYTES,
     Project,
+    active_projects_fingerprint,
+    active_projects_for_session,
     reported_age,
     stale_projects_fingerprint,
     stale_projects_for_session,
@@ -2735,6 +2738,35 @@ def _stamped_project_fingerprint(
             continue
         try:
             out.append((str(item[0]), str(item[1]), int(item[2]), int(item[3])))
+        except (TypeError, ValueError):
+            continue
+    return tuple(out)
+
+
+def _stamped_sync_fingerprint(
+    details: Mapping[str, Any],
+) -> tuple[tuple[str, str, int, int, int, int], ...]:
+    """Normalized 6-tuple active-project fingerprint carried by a sync reminder.
+
+    Arity must match :func:`active_projects_fingerprint`. Malformed entries are
+    dropped so an unverifiable reminder expires safely on the next render.
+    """
+    stamped = details.get("sync_fingerprint") or ()
+    out: list[tuple[str, str, int, int, int, int]] = []
+    for item in stamped:
+        if not isinstance(item, (list, tuple)) or len(item) != 6:
+            continue
+        try:
+            out.append(
+                (
+                    str(item[0]),
+                    str(item[1]),
+                    int(item[2]),
+                    int(item[3]),
+                    int(item[4]),
+                    int(item[5]),
+                )
+            )
         except (TypeError, ValueError):
             continue
     return tuple(out)
@@ -6066,6 +6098,18 @@ class Session:
         # one would be asking for a report on nothing. Reset beside the two
         # latches in _run_turn_pipeline.
         self._turn_tool_calls = 0
+        # Warm-prefix project-sync check state (Pillar 3): monotonic turn
+        # counter for sync-reminder expiry across user turns, hard 1/turn latch,
+        # and per-turn tool/todo/artifact signals reset in _run_turn_pipeline.
+        self._project_sync_turn_seq: int = 0
+        self._project_sync_checked_turn: bool = False
+        self._turn_tool_args: dict[str, dict[str, Any]] = {}
+        self._turn_work_signals: int = 0
+        self._turn_todos_completed: list[str] = []
+        self._turn_project_written_since_work: bool = False
+        self._turn_milestone_completed_bare: bool = False
+        self._turn_artifact_paths: list[str] = []
+        self._turn_secondary_artifact_paths: list[str] = []
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -7154,15 +7198,34 @@ class Session:
         if not any(_is_project_reminder(message) for message in messages):
             return messages
         registry = self.project_registry
-        current = stale_projects_fingerprint(
+        current_stale = stale_projects_fingerprint(
             stale_projects_for_session(registry, self._session_id) if registry is not None else []
+        )
+        has_sync = any(
+            _is_project_reminder(message)
+            and isinstance(message.details, Mapping)
+            and "sync_fingerprint" in message.details
+            for message in messages
+        )
+        current_active = (
+            active_projects_fingerprint(
+                active_projects_for_session(registry, self._session_id)
+                if registry is not None
+                else []
+            )
+            if has_sync
+            else ()
         )
 
         def expired(message: AgentMessage) -> bool:
-            return (
-                _is_project_reminder(message)
-                and _stamped_project_fingerprint(message.details) != current
-            )
+            if not _is_project_reminder(message):
+                return False
+            details = message.details if isinstance(message.details, Mapping) else {}
+            if "sync_fingerprint" in details:
+                if details.get("sync_turn_seq") != self._project_sync_turn_seq:
+                    return True
+                return _stamped_sync_fingerprint(details) != current_active
+            return _stamped_project_fingerprint(details) != current_stale
 
         return [message for message in messages if not expired(message)]
 
@@ -23798,6 +23861,15 @@ class Session:
         # in a PREVIOUS user turn must not license a nudge in this one.
         self._project_reminder_fingerprint = None
         self._turn_tool_calls = 0
+        self._project_sync_turn_seq += 1
+        self._project_sync_checked_turn = False
+        self._turn_tool_args.clear()
+        self._turn_work_signals = 0
+        self._turn_todos_completed.clear()
+        self._turn_project_written_since_work = False
+        self._turn_milestone_completed_bare = False
+        self._turn_artifact_paths.clear()
+        self._turn_secondary_artifact_paths.clear()
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -25509,7 +25581,10 @@ class Session:
                 if isinstance(event, (ToolExecutionStartEvent, ToolExecutionEndEvent)):
                     if event.tool_name != "no_reply":
                         self._turn_tool_calls += 1
+                if isinstance(event, ToolExecutionStartEvent):
+                    self._turn_tool_args[event.tool_call_id] = dict(event.args or {})
                 if isinstance(event, ToolExecutionEndEvent):
+                    tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
                     if details.get(FAULT_KEY) == FAULT_DENIED:
                         # The terminal producer must not ask the model to find a
@@ -25523,6 +25598,8 @@ class Session:
                         and details.get("session_id") == self._session_id
                     ):
                         self._todo_terminal_parked = True
+                    if not event.is_error:
+                        self._record_project_sync_tool_end(event.tool_name, tool_args, details)
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -30781,73 +30858,222 @@ class Session:
         self._todo_projections = {message.id: (pending, due)}
         return [message]
 
-    async def _project_continuation(self) -> list[AgentMessage]:
-        """The completion-time project check: re-assert stale project rows at the yield boundary.
+    def _record_turn_artifact_path(self, raw: Any, *, tool_name: str) -> None:
+        """Record an existing non-sensitive attachable file path from this turn."""
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        from local_operator.session import project_sync
 
-        The todo guardrail's twin, one store over (design §V2.C). A project
-        this session is linked to whose recorded progress has gone stale gets
-        its row put back in front of the model when the turn is about to end:
-        the yield boundary is the last point at which the model can still act
-        on it, and the act (``project op='update'``) is what keeps the
-        operator's record true. In-process and at the boundary by
-        construction — injecting into a live turn is something only the
-        process running that turn's loop can do, which is why no background
-        sweep exists (§V2.C.4).
+        candidate = Path(raw.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(self._cwd) / candidate
+        bucket = project_sync.classify_artifact_path(candidate, tool_name)
+        if bucket is None:
+            return
+        try:
+            st = candidate.stat()
+            if not candidate.is_file() or st.st_size > ATTACHMENT_MAX_BYTES:
+                return
+        except OSError:
+            return
+        resolved = str(candidate)
+        target = (
+            self._turn_artifact_paths
+            if bucket == "priority"
+            else self._turn_secondary_artifact_paths
+        )
+        target[:] = [item for item in target if item != resolved][-15:] + [resolved]
 
-        Fires only while the turn is MOVING and the record is quiet: at least
-        one tool-execution event landed this turn (``_turn_tool_calls`` — a
-        turn that ran no tools cannot have moved a project's state), and the
-        stale set (``stale_projects_for_session``: WORK-linked, in-flight
-        (``PROJECT_LIVE_STATUSES``), content-stale AND not asserted within the
-        window) has moved since the last nudge THIS turn. The latch is the
-        stale-set fingerprint
-        ``(id, status, int(progress_updated_at or 0), int(progress_refreshed_at or 0))``:
-        a byte-identical set is never nudged twice (a model yielding twice on
-        it is stuck, and the reminder's own exits — update / refresh / unlink —
-        are what move it), while a refresh or a status change moves the
-        fingerprint and lets the REMAINING stale projects earn another nudge in
-        the same turn (a refresh lands a stamp newer than the content it
-        asserts about, so it cannot collide with the values it replaces — see
-        ``stale_projects_fingerprint``). A fresh user
-        turn re-arms it (see ``_run_turn_pipeline``).
+    def _record_project_sync_tool_end(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        details: Mapping[str, Any],
+    ) -> None:
+        """Update per-turn work/todo/milestone/artifact signals for Tier 2 project sync."""
+        from local_operator.session import file_provenance, project_sync
 
-        PAGE-SCOPED: the stale set is derived from the store's recency page
-        (``stale_projects_for_session``), so a project that has aged off the
-        page is never nudged here. That is the same bound every listing
-        carries; addressed reads (``project op='show'``) still resolve it (m2).
+        if tool_name == "todo" and args.get("op") in ("done", "drop"):
+            resolved = details.get("resolved")
+            names: list[str] = []
+            if isinstance(resolved, list):
+                names = [str(item) for item in resolved if isinstance(item, str) and item.strip()]
+            elif isinstance(args.get("items"), list):
+                names = [
+                    str(item) for item in args["items"] if isinstance(item, str) and item.strip()
+                ]
+            for name in names:
+                if len(self._turn_todos_completed) >= 12:
+                    break
+                if name not in self._turn_todos_completed:
+                    self._turn_todos_completed.append(name)
+            if names:
+                self._turn_project_written_since_work = False
+        elif tool_name == "project" and args.get("op") in (
+            "update",
+            "milestone",
+            "refresh",
+            "create",
+        ):
+            self._turn_project_written_since_work = True
+            if args.get("op") == "milestone":
+                if (
+                    args.get("milestone_completed") is True
+                    and not str(args.get("progress") or "").strip()
+                ):
+                    self._turn_milestone_completed_bare = True
+                elif str(args.get("progress") or "").strip():
+                    self._turn_milestone_completed_bare = False
+            elif args.get("op") == "update" and str(args.get("progress") or "").strip():
+                self._turn_milestone_completed_bare = False
+        elif project_sync.is_work_signal_tool(tool_name, args):
+            self._turn_work_signals += 1
+            self._turn_project_written_since_work = False
 
-        Budget: shares ``max_follow_up_continuations`` with the todo producer
-        through the ONE hook below (``_guardrail_continuations``), so the
-        loop's batch rule — a mixed todos+projects batch re-enters once,
-        charged to the follow-up budget — applies unchanged; it never touches
-        the steering/aside budget.
+        # Candidate attachable artifacts produced by this tool call (edit calls
+        # and sensitive/secret paths are filtered by project_sync.classify_artifact_path).
+        for candidate in file_provenance.native_result_candidates(tool_name, details):
+            self._record_turn_artifact_path(candidate.reference, tool_name=tool_name)
+        if tool_name == "bash":
+            deliver = args.get("deliver")
+            if isinstance(deliver, str):
+                self._record_turn_artifact_path(deliver, tool_name=tool_name)
+            elif isinstance(deliver, list):
+                for item in deliver:
+                    self._record_turn_artifact_path(item, tool_name=tool_name)
+        elif tool_name == "generate_image":
+            self._record_turn_artifact_path(details.get("path"), tool_name=tool_name)
 
-        Ephemeral exactly as the todo nudge is: appended by the follow-up
-        drain with no AgentEvent, never in the run's ``new_messages``, never
-        persisted (``PROJECT_REMINDER_MESSAGE_TYPE`` is NOT in
-        ``_PERSISTABLE_CUSTOM_TYPES``), and it stops being SENT the moment
-        the stale set moves — see :meth:`_live_project_reminders`.
+    def _last_turn_assistant_text(self) -> str:
+        """Latest assistant text produced in the current user turn, or ``""``."""
+        for message in reversed(self._context.messages):
+            if isinstance(message, Message):
+                if message.role == "user":
+                    break
+                if message.role == "assistant":
+                    return message.text
+        return ""
+
+    async def _project_continuation(self, *, allow_sync_fork: bool = True) -> list[AgentMessage]:
+        """Two-tier completion-time project check at the yield boundary.
+
+        Tier 1 (0 LLM calls) is the deterministic staleness fast-path for
+        work-linked in-flight projects older than ``projects.stale_after_hours``
+        (or missing progress) on any worked turn.
+
+        Tier 2 (at most 1 warm-prefix fork per user turn) runs only when Tier 1
+        did not fire and a high-signal condition holds on a work-linked
+        in-flight project: unsynced todo completions, unsynced substantive work,
+        all milestones complete (``M N/N``) or bare milestone completion with
+        captured artifacts, or a 0-tool-call operator wrap-up / closure turn.
+        Fails open on timeout/error/unparseable output and emits zero
+        transcript or event trace.
         """
         registry = self.project_registry
         if registry is None:
             return []
-        if self._turn_tool_calls <= 0:
+        if self._todo_retry_forbidden() or self._quiet_requested_by_body:
             return []
-        stale = stale_projects_for_session(registry, self._session_id)
-        if not stale:
+
+        # -- Tier 1 (0 LLM calls): deterministic staleness fast-path ----------
+        if self._turn_tool_calls > 0:
+            stale = stale_projects_for_session(registry, self._session_id)
+            if stale:
+                fingerprint = stale_projects_fingerprint(stale)
+                if fingerprint == self._project_reminder_fingerprint:
+                    return []
+                self._project_reminder_fingerprint = fingerprint
+                return [
+                    CustomMessage(
+                        custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
+                        attribution="system",
+                        # The fingerprint rides ALONG with the text, as on the todo
+                        # side: it is what the render path compares to decide the
+                        # assertion is still true (see :meth:`_live_project_reminders`).
+                        details={"text": _project_reminder_text(stale), "fingerprint": fingerprint},
+                    )
+                ]
+
+        # -- Tier 2 (warm-prefix forked check, <= 1/turn) ---------------------
+        if not allow_sync_fork or self._project_sync_checked_turn:
             return []
-        fingerprint = stale_projects_fingerprint(stale)
-        if fingerprint == self._project_reminder_fingerprint:
+        from local_operator.session import project_sync
+
+        if not project_sync.sync_check_enabled():
             return []
-        self._project_reminder_fingerprint = fingerprint
+        in_flight = active_projects_for_session(registry, self._session_id)
+        if not in_flight:
+            return []
+
+        all_milestones_done = any(
+            project.milestones and all(milestone.completed_at for milestone in project.milestones)
+            for project in in_flight
+        )
+        todo_unsynced = (
+            bool(self._turn_todos_completed) and not self._turn_project_written_since_work
+        )
+        work_unsynced = self._turn_work_signals > 0 and not self._turn_project_written_since_work
+        milestone_gap = self._turn_tool_calls > 0 and (
+            all_milestones_done
+            or (
+                self._turn_milestone_completed_bare
+                and bool(self._turn_artifact_paths or self._turn_secondary_artifact_paths)
+            )
+        )
+        zero_tool_wrapup = (
+            self._turn_tool_calls == 0
+            and self._run_typed_user
+            and (
+                project_sync.matches_operator_wrapup_cue(self._run_user_text)
+                or project_sync.matches_assistant_closure_cue(self._last_turn_assistant_text())
+                or all_milestones_done
+            )
+        )
+        if not (todo_unsynced or work_unsynced or milestone_gap or zero_tool_wrapup):
+            return []
+
+        # Latch BEFORE calling the fork so at most one sync check ever runs per
+        # user turn even on errors, timeouts, or follow-up yields.
+        self._project_sync_checked_turn = True
+        prioritized_artifacts = project_sync.prioritize_artifact_paths(
+            self._turn_artifact_paths,
+            self._turn_secondary_artifact_paths,
+        )
+        prompt = project_sync.build_sync_prompt(
+            in_flight,
+            completed_todos=self._turn_todos_completed,
+            artifact_paths=prioritized_artifacts,
+            zero_tool_wrapup=zero_tool_wrapup,
+        )
+        try:
+            async with asyncio.timeout(project_sync.PROJECT_SYNC_TIMEOUT_S):
+                raw = await self.complete_project_sync(
+                    [Message.user(prompt)],
+                    signal=self._signal,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — fail open so a fork error never blocks a turn
+            logger.debug("project sync fork failed; failing open", exc_info=True)
+            return []
+
+        if self._todo_retry_forbidden() or (self._signal is not None and self._signal.aborted):
+            return []
+
+        verdict = project_sync.parse_sync_verdict(raw)
+        if verdict is None or verdict.verdict != "update":
+            return []
+
+        sync_fp = active_projects_fingerprint(in_flight)
         return [
             CustomMessage(
                 custom_type=PROJECT_REMINDER_MESSAGE_TYPE,
                 attribution="system",
-                # The fingerprint rides ALONG with the text, as on the todo
-                # side: it is what the render path compares to decide the
-                # assertion is still true (see :meth:`_live_project_reminders`).
-                details={"text": _project_reminder_text(stale), "fingerprint": fingerprint},
+                details={
+                    "text": project_sync.build_sync_reminder(verdict.actions),
+                    "sync_fingerprint": sync_fp,
+                    "sync_turn_seq": self._project_sync_turn_seq,
+                },
             )
         ]
 
@@ -30860,9 +31086,14 @@ class Session:
         ``_collect_yield_injections`` / the outer-loop tail), so the two
         producers compose here instead of registering through a second seam
         the charging rule does not know about. Order is stable — todos first,
-        then projects — so a mixed batch's contents are deterministic.
+        then projects — so a mixed batch's contents are deterministic. When
+        open todos already force re-entry, Tier 1 deterministic staleness still
+        batches cleanly while Tier 2 waits until todos settle so the sync fork
+        runs at most once at the real end of the turn.
         """
-        return [*await self._todo_continuation(), *await self._project_continuation()]
+        todos = await self._todo_continuation()
+        projects = await self._project_continuation(allow_sync_fork=not todos)
+        return [*todos, *projects]
 
     # -- compaction ------------------------------------------------------------
 
@@ -36107,56 +36338,32 @@ class Session:
 
         raise AsideUnanswered()
 
-    async def complete_clearance(self, turns: Sequence[AgentMessage]) -> str:
-        """One off-the-record request that reads the live conversation and writes nothing.
+    async def _complete_warm_fork(
+        self,
+        turns: Sequence[AgentMessage],
+        *,
+        purpose: str,
+        tool_call_refusal: str,
+        signal: AbortSignal | None = None,
+    ) -> str:
+        """One off-the-record read-only fork on the live turn's warm cache prefix.
 
-        The former ask gate's fork (design docs/design/ask-gate.md §2.1), no
-        longer used for queued ask admission. Like :meth:`complete_aside`, it
-        READS the live
-        system blocks (including the frozen-vs-desired epoch check and the
-        system-state delta message), the wire-legal snapshot of the live
-        history (:meth:`_wire_legal_snapshot` pairs pending ``tool_use``s with
-        placeholders, so the call is legal mid-batch), the caller's appended
-        gate message, and ``bound_replay_payloads`` over the result — and
-        WRITES nothing: no transcript entry, no ``_context.messages`` append,
-        no event fan-out, on every path including failure.
+        Reads the live system blocks (including the frozen-vs-desired epoch
+        check and the system-state delta message), the wire-legal snapshot of
+        the live history, and the caller's appended message — and writes
+        NOTHING to transcript, ``_context.messages``, or event streams on every
+        path including failure.
 
-        The request shape is the aside's, with the deltas the design tables:
-
-        * ``purpose="clearance"`` — a new string, honest in the request ledger
-          and the counter the later "material reduction" measurement reads
-          (``purpose`` is open-valued; consumers compare ``"turn"``/
-          ``"compaction"`` only);
-        * ``tools=self._side_channel_tools()`` — the tools block is the FRONT of
-          the provider cache prefix, so ``[]`` would force a full re-process;
-        * ``tool_choice="none"`` — same value the aside sends; the wire mapping
-          (Anthropic sends the turn's own choice) is inherited unchanged, and
-          this method consumes text only, so a tool call in the answer is
-          inert;
-        * ``replayable=True`` — nothing is shown until the whole answer is
-          parsed, so a stalled read may be discarded and retried whole;
-        * ``isolated`` left absent (``False``) — LOAD-BEARING: ``isolated=True``
-          strips the session's cache key and puts the call on a cold namespace
-          (the advisor's docstring measures 92.9% cache-read against ~25.6%
-          cost when isolated). The gate must stay on the turn's warm prefix —
-          it rides the session's own ``_stream_fn``, which is what keeps the
-          cache lineage key.
-
-        Mechanics inherited from :meth:`complete_aside`, including the one
-        bounded retry when the answer is a bare tool call (the rejected call is
-        handed back, paired, with ``tools=[]`` for this request only). If the
-        retry still yields no text, this raises :class:`AsideUnanswered`.
-
-        Deliberately NO ``on_delta``/``on_usage`` in v1: no surface watches the
-        gate run, and cost accounting is the request ledger's, as for every
-        other request.
+        Preserves the provider cache prefix by sending
+        ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
+        ``isolated=False``, and ``replayable=True``. Retries once with
+        ``tools=[]`` and ``tool_call_refusal`` if the model replies with a bare
+        tool call and no text.
         """
-        from local_operator.session import clearance
-
         blocks, messages = await self._read_only_prompt(turns)
         request = ChatRequest(
             model=self._model,
-            purpose="clearance",
+            purpose=purpose,
             system_blocks=list(blocks),
             # Same head row as the turn on a thinking wire, or the replayed
             # signed blocks lose their prefix (``_settle_inline_ui_head_latch``);
@@ -36171,38 +36378,27 @@ class Session:
             tools=self._side_channel_tools(),
             tool_choice="none",
             # Same prefix as the turn, so the same size — the session stamps its
-            # own hint because the shared stream fn holds none. On Anthropic a
-            # clearance is an auxiliary errand at 5m regardless, and still reads
-            # the turn's 1h prefix in full (``anthropic_cache_ttl``).
+            # own hint because the shared stream fn holds none. On Anthropic an
+            # auxiliary errand at 5m still reads the turn's 1h prefix in full.
             context_tokens_hint=self._context_tokens_hint,
             # Nothing here reaches a screen until the whole answer is parsed, so
-            # a stalled read may be discarded and retried whole (the advisor's
-            # argument, verbatim).
+            # a stalled read may be discarded and retried whole.
             replayable=True,
         )
         parts: list[str] = []
         called_tool = False
-        # Per-index accumulation of the call the wire carried, keyed by the
-        # delta's own ``index``: an answer that is nothing BUT a call is handed
-        # back to the model on the retry below.
         calls: dict[int, dict[str, Any]] = {}
-        async for event in self._stream_fn(request, None):
+        async for event in self._stream_fn(request, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
             elif isinstance(event, StreamToolCallDelta):
-                # Inert by design (see the docstring): recorded only so an
-                # answer that was NOTHING BUT a call can be corrected below.
                 called_tool = True
                 _collect_tool_call_delta(calls, event)
         if parts or not called_tool:
             return "".join(parts)
-        # Tool call and no text: the model tried to act instead of answering.
-        # Hand the rejected call back — the assistant turn verbatim, paired with
-        # one error result per call id — and retry once with no tools at all.
-        # The refusal sentence is the clearance-specific one (the gate's
-        # question, not a user question) while the PAIRING mechanics are the
-        # aside's, unchanged.
-        logger.debug("ask gate: clearance answered with a bare tool call; retrying without tools")
+        if signal is not None and signal.aborted:
+            return ""
+        logger.debug("%s warm fork answered with a bare tool call; retrying without tools", purpose)
         rejected = _assemble_aside_tool_calls(calls)
         correction: list[AgentMessage] = [
             Message(role="assistant", content=[], tool_calls=rejected)
@@ -36210,7 +36406,7 @@ class Session:
         correction.extend(
             Message(
                 role="tool",
-                content=[TextContent(text=clearance.CLEARANCE_TOOL_CALL_REFUSAL)],
+                content=[TextContent(text=tool_call_refusal)],
                 tool_call_id=call.id,
                 tool_name=call.name,
             )
@@ -36219,16 +36415,48 @@ class Session:
         retry = request.model_copy(
             update={"tools": [], "messages": [*request.messages, *correction]}
         )
-        async for event in self._stream_fn(retry, None):
+        async for event in self._stream_fn(retry, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
         if parts:
             return "".join(parts)
-        # A second bare call, or an empty answer AFTER being corrected: the
-        # model will not answer this in text. Use the same failure as the aside.
         from local_operator.session.errors import AsideUnanswered
 
         raise AsideUnanswered()
+
+    async def complete_clearance(self, turns: Sequence[AgentMessage]) -> str:
+        """One off-the-record request that reads the live conversation and writes nothing.
+
+        Delegates to :meth:`_complete_warm_fork` with ``purpose="clearance"``
+        and the clearance bare-tool-call refusal.
+        """
+        from local_operator.session import clearance
+
+        return await self._complete_warm_fork(
+            turns,
+            purpose="clearance",
+            tool_call_refusal=clearance.CLEARANCE_TOOL_CALL_REFUSAL,
+        )
+
+    async def complete_project_sync(
+        self,
+        turns: Sequence[AgentMessage],
+        *,
+        signal: AbortSignal | None = None,
+    ) -> str:
+        """One off-the-record warm-prefix project-sync check that writes nothing.
+
+        Delegates to :meth:`_complete_warm_fork` with ``purpose="project_sync"``
+        and the project-sync bare-tool-call refusal.
+        """
+        from local_operator.session import project_sync
+
+        return await self._complete_warm_fork(
+            turns,
+            purpose="project_sync",
+            tool_call_refusal=project_sync.PROJECT_SYNC_TOOL_CALL_REFUSAL,
+            signal=signal,
+        )
 
     async def advise_compaction(self, turns: Sequence[AgentMessage]) -> str:
         """One off-loop request asking the model WHEN to compact (BETA).
@@ -37505,8 +37733,14 @@ class Session:
             logger.warning("aida: reconcile failed; leaving the list as given", exc_info=True)
             return schedules
 
-    async def _aida_reconcile_now(self) -> None:
-        """Reconcile the LIVE list and persist only when something moved."""
+    async def _aida_reconcile_now(self) -> bool:
+        """Reconcile the LIVE list and persist only when something moved.
+
+        Returns ``True`` when the reconcile completed cleanly (whether or not
+        schedules changed) and ``False`` when persisting failed so callers
+        (such as ``ServingSessionHandle.tick_aida_triggers``) leave the pending
+        trigger file unlatched for retry on the next heartbeat.
+        """
         outcome = "unchanged"
         try:
             current = list(self._wake.schedules)
@@ -37534,7 +37768,7 @@ class Session:
         # which is what keeps :meth:`_sync_aida_display_name` (which a rename
         # rings) from ringing the watcher straight back.
         if not getattr(self, "_aida_duty", False):
-            return
+            return outcome != "failed"
         try:
             from local_operator.aida import naming as aida_naming
             from local_operator.paths import config_dir
@@ -37544,6 +37778,7 @@ class Session:
                 self.set_conversation_name(wanted, user_set=True)
         except Exception:  # noqa: BLE001 — an instrument never fails a turn
             logger.warning("aida: could not apply the configured name", exc_info=True)
+        return outcome != "failed"
 
     async def _aida_settle_triggers_after_persist(self) -> None:
         """Receipt + compare-and-delete for a consumed trigger record.

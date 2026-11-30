@@ -5000,6 +5000,9 @@ class RuntimeServer:
                 tick_goal_recovery = getattr(self._handle, "tick_goal_recovery", None)
                 if self._goal_recovery_enabled and callable(tick_goal_recovery):
                     tick_goal_recovery()
+                tick_aida_triggers = getattr(self._handle, "tick_aida_triggers", None)
+                if callable(tick_aida_triggers):
+                    tick_aida_triggers()
                 # The FLOOR for the record's ``busy`` bit, not its fix: the
                 # handle republishes at every turn boundary (the session's
                 # ``on_turn_settled`` hook), and this only bounds how stale a

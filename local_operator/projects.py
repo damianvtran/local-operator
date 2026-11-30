@@ -1083,6 +1083,33 @@ class ProjectUpdate:
         self.dropped = dropped
 
 
+class MilestoneUpdate:
+    """What one :meth:`ProjectRegistry.set_milestone_with_progress` call did.
+
+    ``action`` is ``"added"``, ``"updated"``, ``"removed"`` or ``"unchanged"``
+    for the milestone edit itself; ``progress_changed``, ``progress_refreshed``
+    and ``dropped`` report the atomic progress/attachment update that rode the
+    same store lock acquisition.
+    """
+
+    __slots__ = ("project", "action", "progress_changed", "progress_refreshed", "dropped")
+
+    def __init__(
+        self,
+        project: Project,
+        *,
+        action: str,
+        progress_changed: bool = False,
+        progress_refreshed: bool = False,
+        dropped: int = 0,
+    ) -> None:
+        self.project = project
+        self.action = action
+        self.progress_changed = progress_changed
+        self.progress_refreshed = progress_refreshed
+        self.dropped = dropped
+
+
 def stale_after_s(config_dir: Path | str | None = None) -> float:
     """The configured staleness window, in SECONDS.
 
@@ -1580,6 +1607,52 @@ def store_error_text(exc: Exception) -> str:
     return str(exc)
 
 
+def active_projects_for_session(
+    registry: ProjectRegistry,
+    session_id: str,
+) -> list[Project]:
+    """The in-flight projects ``session_id`` WORKS ON, name-sorted.
+
+    WORK LINKS ONLY (``session_id in project.sessions``) and LIVE statuses
+    (``planning`` / ``active`` / ``qa`` / ``validation`` —
+    :data:`PROJECT_LIVE_STATUSES`). Shared by :func:`stale_projects_for_session`,
+    the warm-prefix project-sync check, and the ``todo op='done'`` receipt hint
+    so all three agree on which projects belong to this session.
+    """
+    return [
+        project
+        for project in registry.projects_for_session(session_id)
+        if session_id in project.sessions and project.status in PROJECT_LIVE_STATUSES
+    ]
+
+
+def active_projects_fingerprint(
+    projects: Sequence[Project],
+) -> tuple[tuple[str, str, int, int, int, int], ...]:
+    """Sub-second change identity of an in-flight project set.
+
+    Sorted 6-tuple per project:
+    ``(id, status, updated_ms, update_count, milestones_done, refreshed_ms)``.
+    Any mutation — status transition, milestone flip, progress append or
+    refresh — moves the fingerprint even within the same wall-clock second or
+    under a frozen test clock, retiring the ephemeral sync reminder on the next
+    render.
+    """
+    return tuple(
+        sorted(
+            (
+                project.id,
+                project.status,
+                int(round(project.updated_at * 1000)),
+                len(project.updates),
+                sum(1 for milestone in project.milestones if milestone.completed_at),
+                int(round((project.progress_refreshed_at or 0.0) * 1000)),
+            )
+            for project in projects
+        )
+    )
+
+
 def stale_projects_for_session(
     registry: ProjectRegistry,
     session_id: str,
@@ -1619,10 +1692,8 @@ def stale_projects_for_session(
     window_s = stale_after_s(registry.config_dir) if window is None else window
     return [
         project
-        for project in registry.projects_for_session(session_id)
-        if session_id in project.sessions
-        and project.status in PROJECT_LIVE_STATUSES
-        and progress_is_stale(project, now=moment, window=window_s)
+        for project in active_projects_for_session(registry, session_id)
+        if progress_is_stale(project, now=moment, window=window_s)
         and not progress_asserted_within(project, now=moment, window=window_s)
     ]
 
@@ -2983,86 +3054,19 @@ class ProjectRegistry:
                 if fields.status == "done" and not was_done and "completed_at" not in supplied:
                     candidate.completed_at = _today_iso()
 
-            new_text = (fields.progress or "") if "progress" in supplied else ""
-            # The classification, computed before any mutation: normalized
-            # equality is refresh, normalized difference is update, empty is
-            # clear. There is NO similarity threshold (see _normalize_progress).
-            new_normalized = _normalize_progress(new_text)
-            stored_normalized = _normalize_progress(current.progress)
-            appends = bool(new_normalized) and new_normalized != stored_normalized
-            # The attachment contract, checked BEFORE any mutation: files
-            # attach to the entry a NEW line appends, so a refresh, an identical
-            # re-send, a clear or an update without ``progress`` has nothing to
-            # carry them.
-            if attachments and not appends:
-                raise ValueError(
-                    "attachments ride a NEW progress line: send progress=<text> "
-                    "with attach in the same update (a refresh, an identical "
-                    "re-send or a clear appends no entry to carry them)"
+            progress_changed, refreshed, dropped, stored_attachments = (
+                self._apply_progress_update_locked(
+                    candidate,
+                    current,
+                    progress=fields.progress,
+                    progress_supplied="progress" in supplied,
+                    reporter=reporter,
+                    attachments=attachments,
+                    now=now,
                 )
-            stored_attachments: list[ProjectAttachment] = []
-            dropped = 0
-            if "progress" in supplied:
-                if appends:
-                    candidate.progress = new_text
-                    candidate.progress_updated_at = now
-                    candidate.progress_reported_by = reporter
-                    # The old assertion described superseded text; an append is
-                    # exactly what clears it (T3's clock rule).
-                    candidate.progress_refreshed_at = None
-                    candidate.progress_refreshed_by = ""
-                    stored_attachments = self._store_attachments(project_id, attachments, now=now)
-                    appended = [
-                        *candidate.updates,
-                        ProjectUpdateEntry(
-                            at=_utc_stamp(now),
-                            text=new_text,
-                            by=reporter,
-                            attachments=stored_attachments,
-                        ),
-                    ]
-                    # THE CAP TRIMS TEXT, NEVER EVIDENCE. An entry that carries
-                    # attachments is kept even when it is older than the newest
-                    # UPDATES_MAX entries: the entry is the only record
-                    # ATTRIBUTING a file to a history line, so dropping it
-                    # orphans the evidence from every surface — the file still
-                    # exists on disk, but no row, receipt or renderer names it.
-                    # (Deleting the ROW removes its attachment directory, which
-                    # is the one place the files themselves are reclaimed.)
-                    # Only text-only entries are dropped, oldest first, and
-                    # their count rides the receipt. Order is preserved:
-                    # protected parents stay ahead of the kept tail.
-                    keep = appended[-UPDATES_MAX:]
-                    overflow = appended[:-UPDATES_MAX]
-                    protected = [entry for entry in overflow if entry.attachments]
-                    candidate.updates = [*protected, *keep]
-                    dropped = len(overflow) - len(protected)
-                    changed = True
-                elif not new_normalized:
-                    # An empty (or whitespace-only) snippet IS "no progress
-                    # recorded": clearing the text clears BOTH pairs with it —
-                    # the freshness pair and the refresh assertion, which
-                    # described text that no longer exists — so a reader never
-                    # sees a timestamp over nothing.
-                    candidate.progress = ""
-                    candidate.progress_updated_at = None
-                    candidate.progress_reported_by = ""
-                    candidate.progress_refreshed_at = None
-                    candidate.progress_refreshed_by = ""
-                    changed = True
-                elif progress_is_stale(candidate, now=now, window=stale_after_s(self.config_dir)):
-                    # REFRESH: identical-normalized text on a stale record. No
-                    # append and the content clock is NEVER moved — the stale
-                    # badge keeps reading the truth about content age — while
-                    # the assertion pair quiets the completion check for one
-                    # window. The checker is attributed separately from the
-                    # reporter: the line's authorship did not change.
-                    candidate.progress_refreshed_at = now
-                    candidate.progress_refreshed_by = reporter
-                    changed = True
-                    refreshed = True
-                # else: identical-normalized text on a fresh record — the
-                # documented no-op, no write ("no reason to send it every turn").
+            )
+            if progress_changed:
+                changed = True
 
             # Re-validate the merged candidate through the model's own rules
             # before anything touches disk (dates order, caps, grammar).
@@ -3104,6 +3108,113 @@ class ProjectRegistry:
             # guard above and for ``delete_project``, where the row itself is
             # going away (agent review round 1, F1).
             return ProjectUpdate(saved, changed=changed, refreshed=refreshed, dropped=dropped)
+
+    def _apply_progress_update_locked(
+        self,
+        candidate: Project,
+        current: Project,
+        *,
+        progress: str | None,
+        progress_supplied: bool,
+        reporter: str,
+        attachments: Sequence[str | Path],
+        now: float,
+    ) -> tuple[bool, bool, int, list[ProjectAttachment]]:
+        """Apply refresh-vs-append, attachments, and evidence-preserving trim on ``candidate``.
+
+        Shared by :meth:`update_project` and :meth:`set_milestone_with_progress`
+        so milestone+progress updates obey the exact same classification,
+        attachment contract, and ``UPDATES_MAX`` trim rules under one store lock.
+        Returns ``(changed, refreshed, dropped, stored_attachments)``.
+        """
+        new_text = (progress or "") if progress_supplied else ""
+        if progress_supplied and len(new_text) > PROGRESS_MAX:
+            raise ValueError(
+                f"project 'progress' is over the {PROGRESS_MAX}-character cap "
+                f"(submitted {len(new_text)}) — shorten it; earlier updates stay in the history."
+            )
+        # The classification, computed before any mutation: normalized
+        # equality is refresh, normalized difference is update, empty is
+        # clear. There is NO similarity threshold (see _normalize_progress).
+        new_normalized = _normalize_progress(new_text)
+        stored_normalized = _normalize_progress(current.progress)
+        appends = bool(new_normalized) and new_normalized != stored_normalized
+        # The attachment contract, checked BEFORE any mutation: files
+        # attach to the entry a NEW line appends, so a refresh, an identical
+        # re-send, a clear or an update without ``progress`` has nothing to
+        # carry them.
+        if attachments and not appends:
+            raise ValueError(
+                "attachments ride a NEW progress line: send progress=<text> "
+                "with attach in the same update (a refresh, an identical "
+                "re-send or a clear appends no entry to carry them)"
+            )
+        stored_attachments: list[ProjectAttachment] = []
+        changed = False
+        refreshed = False
+        dropped = 0
+        if progress_supplied:
+            if appends:
+                candidate.progress = new_text
+                candidate.progress_updated_at = now
+                candidate.progress_reported_by = reporter
+                # The old assertion described superseded text; an append is
+                # exactly what clears it (T3's clock rule).
+                candidate.progress_refreshed_at = None
+                candidate.progress_refreshed_by = ""
+                stored_attachments = self._store_attachments(candidate.id, attachments, now=now)
+                appended = [
+                    *candidate.updates,
+                    ProjectUpdateEntry(
+                        at=_utc_stamp(now),
+                        text=new_text,
+                        by=reporter,
+                        attachments=stored_attachments,
+                    ),
+                ]
+                # THE CAP TRIMS TEXT, NEVER EVIDENCE. An entry that carries
+                # attachments is kept even when it is older than the newest
+                # UPDATES_MAX entries: the entry is the only record
+                # ATTRIBUTING a file to a history line, so dropping it
+                # orphans the evidence from every surface — the file still
+                # exists on disk, but no row, receipt or renderer names it.
+                # (Deleting the ROW removes its attachment directory, which
+                # is the one place the files themselves are reclaimed.)
+                # Only text-only entries are dropped, oldest first, and
+                # their count rides the receipt. Order is preserved:
+                # protected parents stay ahead of the kept tail.
+                keep = appended[-UPDATES_MAX:]
+                overflow = appended[:-UPDATES_MAX]
+                protected = [entry for entry in overflow if entry.attachments]
+                candidate.updates = [*protected, *keep]
+                dropped = len(overflow) - len(protected)
+                changed = True
+            elif not new_normalized:
+                # An empty (or whitespace-only) snippet IS "no progress
+                # recorded": clearing the text clears BOTH pairs with it —
+                # the freshness pair and the refresh assertion, which
+                # described text that no longer exists — so a reader never
+                # sees a timestamp over nothing.
+                candidate.progress = ""
+                candidate.progress_updated_at = None
+                candidate.progress_reported_by = ""
+                candidate.progress_refreshed_at = None
+                candidate.progress_refreshed_by = ""
+                changed = True
+            elif progress_is_stale(candidate, now=now, window=stale_after_s(self.config_dir)):
+                # REFRESH: identical-normalized text on a stale record. No
+                # append and the content clock is NEVER moved — the stale
+                # badge keeps reading the truth about content age — while
+                # the assertion pair quiets the completion check for one
+                # window. The checker is attributed separately from the
+                # reporter: the line's authorship did not change.
+                candidate.progress_refreshed_at = now
+                candidate.progress_refreshed_by = reporter
+                changed = True
+                refreshed = True
+            # else: identical-normalized text on a fresh record — the
+            # documented no-op, no write ("no reason to send it every turn").
+        return changed, refreshed, dropped, stored_attachments
 
     def refresh_project(self, project_id: str, *, reporter: str = "") -> ProjectUpdate:
         """Record a CHECK that the stored progress line still describes reality.
@@ -3291,16 +3402,26 @@ class ProjectRegistry:
             saved = self._save_project_locked(candidate, stored=current)
             return saved, "unlinked" if unlinked else "merged"
 
-    def set_milestone(self, project_id: str, fields: MilestoneEdit) -> tuple[Project, str]:
-        """Add, update or remove one milestone by name. Returns ``(project, action)``.
+    def set_milestone_with_progress(
+        self,
+        project_id: str,
+        fields: MilestoneEdit,
+        *,
+        progress: str | None = None,
+        reporter: str = "",
+        attachments: Sequence[str | Path] = (),
+    ) -> MilestoneUpdate:
+        """Atomically update one milestone and an optional progress line + attachments.
 
-        ``action`` is ``"added"``, ``"updated"`` or ``"removed"`` — the receipt
-        the tool and the routes report. Renaming is remove + add, documented
-        and deliberate: two names in one call is a rename vocabulary the surgical
-        op does not need.
+        Runs both mutations under ONE ``_persistence_lock()`` acquisition so a
+        milestone completion and its dated key-results line + evidence land in
+        a single atomic row write — and any validation or attachment refusal
+        aborts before the row touches disk (zero partial state).
         """
         project_id = validate_project_id(project_id)
         supplied = fields.model_fields_set
+        progress_supplied = progress is not None
+        now = _utc_now()
         with self._persistence_lock():
             self._load()
             current = self._resolve_locked(project_id)
@@ -3338,18 +3459,75 @@ class ProjectRegistry:
                     # round 1 remediation record).
                     milestone.completed_at = _today_iso() if fields.completed else None
                 if milestone.model_dump(mode="json") == before:
-                    # Nothing supplied (or nothing moved): report the truthful
-                    # no-change instead of churning ``updated_at`` on the row.
-                    return current, "unchanged"
-                candidate.milestones[index] = ProjectMilestone.model_validate(
-                    milestone.model_dump(mode="json")
+                    action = "unchanged"
+                else:
+                    candidate.milestones[index] = ProjectMilestone.model_validate(
+                        milestone.model_dump(mode="json")
+                    )
+                    action = "updated"
+            if action != "unchanged":
+                # The shared validator runs on the whole list BEFORE any
+                # attachment file is copied, so a milestone refusal never
+                # touches the attachment directory.
+                candidate.milestones = validate_milestones(candidate.milestones)
+
+            progress_changed, progress_refreshed, dropped, stored_attachments = (
+                self._apply_progress_update_locked(
+                    candidate,
+                    current,
+                    progress=progress,
+                    progress_supplied=progress_supplied,
+                    reporter=reporter,
+                    attachments=attachments,
+                    now=now,
                 )
-                action = "updated"
-            # The shared validator runs on the whole list, so the surgical op
-            # and the full-replace form cannot disagree about what is legal.
-            candidate.milestones = validate_milestones(candidate.milestones)
-            candidate.updated_at = _utc_now()
-            return self._save_project_locked(candidate, stored=current), action
+            )
+            if action == "unchanged" and not progress_changed:
+                # Nothing supplied (or nothing moved): report the truthful
+                # no-change instead of churning ``updated_at`` on the row.
+                return MilestoneUpdate(
+                    current,
+                    action="unchanged",
+                    progress_changed=False,
+                    progress_refreshed=progress_refreshed,
+                )
+            try:
+                candidate = Project.model_validate(candidate.model_dump(mode="json", by_alias=True))
+                if candidate == current:
+                    return MilestoneUpdate(
+                        current,
+                        action="unchanged",
+                        progress_changed=False,
+                        progress_refreshed=progress_refreshed,
+                    )
+                candidate.updated_at = now
+                saved = self._save_project_locked(candidate, stored=current)
+            except BaseException:
+                if stored_attachments and not self._row_references_paths(
+                    project_id, [attachment.path for attachment in stored_attachments]
+                ):
+                    self._reclaim_attachment_files(
+                        attachment.path for attachment in stored_attachments
+                    )
+                raise
+            return MilestoneUpdate(
+                saved,
+                action=action,
+                progress_changed=progress_changed,
+                progress_refreshed=progress_refreshed,
+                dropped=dropped,
+            )
+
+    def set_milestone(self, project_id: str, fields: MilestoneEdit) -> tuple[Project, str]:
+        """Add, update or remove one milestone by name. Returns ``(project, action)``.
+
+        ``action`` is ``"added"``, ``"updated"`` or ``"removed"`` — the receipt
+        the tool and the routes report. Renaming is remove + add, documented
+        and deliberate: two names in one call is a rename vocabulary the surgical
+        op does not need.
+        """
+        outcome = self.set_milestone_with_progress(project_id, fields)
+        return outcome.project, outcome.action
 
     def delete_project(self, project_id: str) -> None:
         """Permanently remove one row. Session directories are never touched."""

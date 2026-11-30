@@ -1231,6 +1231,8 @@ class ServingSessionHandle(SessionHandle):
         self._goal_continuations_open = True
         self._goal_stopping = False
         self._goal_recovery_queued = False
+        self._aida_trigger_drain_queued = False
+        self._aida_trigger_seen_stat: tuple[int, int, int] | None = None
         self._active_prompt_command_id: str | None = None
         self._desktop_mcp: Any = None
         self._desktop_cwd = cwd
@@ -2538,7 +2540,7 @@ class ServingSessionHandle(SessionHandle):
         self._command_reservations.clear()
         await self._session.dispose()
 
-    def is_busy(self) -> bool:
+    def is_busy(self, *, _exclude_task: asyncio.Task[Any] | None = None) -> bool:
         """True while the session holds work a clean exit would destroy.
 
         The child reaper's WORK signal (design §4.1): a turn under the lock,
@@ -2549,7 +2551,11 @@ class ServingSessionHandle(SessionHandle):
 
         Reads private session state (``_turn_lock``, ``_compacting``) the way
         the session's own prompt guard does; the alternative — exposing each
-        flag — would widen the session's public surface for one caller."""
+        flag — would widen the session's public surface for one caller.
+
+        ``_exclude_task`` is keyword-only and inlined here (rather than on a
+        helper method on ``self``) because some tests invoke ``is_busy`` as an
+        unbound method on minimal duck-typed hosts."""
         if self._disposing:
             # Disposal has explicitly rejected the admission queue and owns
             # teardown now; stale provider streaming flags must not wedge exit.
@@ -2598,7 +2604,7 @@ class ServingSessionHandle(SessionHandle):
         # reminder the operator is still due.
         if getattr(session, "_parked_wakes", None):
             return True
-        if any(not task.done() for task in self._background_tasks):
+        if any(not task.done() and task is not _exclude_task for task in self._background_tasks):
             return True
         return False
 
@@ -5318,12 +5324,106 @@ class ServingSessionHandle(SessionHandle):
         # Annotated explicitly: ``getattr`` with a default reads as ``Any``, and
         # a bare ``await reconcile()`` on it is a pyright error ("object is not
         # awaitable") even though the guard above proves callability.
-        reconcile: Callable[[], Awaitable[None]] | None = getattr(
+        reconcile: Callable[[], Awaitable[Any]] | None = getattr(
             session, "_aida_reconcile_now", None
         )
         if not callable(reconcile):
             return
         await reconcile()
+
+    def tick_aida_triggers(self) -> None:
+        """Consume a newly written pending trigger record on a live-idle Aida runtime.
+
+        Invoked from ``RuntimeServer._heartbeat_loop`` (every 15 s) so a pending
+        trigger record written while Aida's runtime is already live and idle is
+        picked up without waiting for a restart or an unrelated turn. Zero I/O
+        for every non-Aida session (single attribute check); single-flight and
+        idle-only for Aida (when busy, ``_aida_after_turn`` drains when the turn
+        finishes).
+
+        Anti-spam guard: if a clean reconcile leaves the exact same pending file
+        revision ``(st_mtime_ns, st_size, st_ino)`` on disk (declined by pause/
+        disable, or blocked at the 16-schedule cap), latch that revision so
+        subsequent heartbeats do not re-run reconcile every 15 s. A transient
+        reconcile failure (``False`` return or raised exception) stays unlatched
+        so the next heartbeat retries. A newer merge replaces the file with a
+        fresh stat key, and config/schedule changes reconcile through their own
+        seams.
+        """
+        session = self._session
+        if not getattr(session, "_aida_duty", False):
+            return
+        if (
+            self._disposing
+            or self._aida_trigger_drain_queued
+            or self._loop.is_closed()
+            or self.is_busy()
+        ):
+            return
+        root = self._config_dir or getattr(session, "_config_dir", None)
+        session_id = str(
+            getattr(session, "session_id", "") or getattr(session, "_session_id", "") or ""
+        )
+        if root is None or not session_id:
+            return
+        from local_operator.wakes import triggers
+
+        path = triggers.pending_path(Path(root), session_id)
+        try:
+            st = path.stat()
+        except OSError:
+            self._aida_trigger_seen_stat = None
+            return
+        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if stat_key == self._aida_trigger_seen_stat:
+            return
+        reconcile: Callable[[], Awaitable[Any]] | None = getattr(
+            session, "_aida_reconcile_now", None
+        )
+        if not callable(reconcile):
+            return
+        self._aida_trigger_drain_queued = True
+
+        async def _run() -> None:
+            try:
+                # Exclude this task itself from the busy check: ``_enqueue``
+                # registers it in ``_background_tasks`` so teardown awaits it,
+                # and calling ``self.is_busy()`` directly would always see our
+                # own running task and self-deadlock before reconcile ran.
+                current = asyncio.current_task()
+                if self._disposing or self.is_busy(_exclude_task=current):
+                    return
+                result = await reconcile()
+                if result is False:
+                    return
+                try:
+                    post = path.stat()
+                except OSError:
+                    self._aida_trigger_seen_stat = None
+                else:
+                    post_key = (post.st_mtime_ns, post.st_size, post.st_ino)
+                    self._aida_trigger_seen_stat = stat_key if post_key == stat_key else None
+            except Exception:  # noqa: BLE001 — trigger drain must never break serving
+                logger.debug("aida trigger heartbeat drain failed", exc_info=True)
+            finally:
+                self._aida_trigger_drain_queued = False
+
+        def _enqueue() -> None:
+            if self._disposing or self.is_busy():
+                self._aida_trigger_drain_queued = False
+                return
+            try:
+                task = asyncio.ensure_future(_run())
+            except RuntimeError:
+                self._aida_trigger_drain_queued = False
+                return
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        try:
+            self._loop.call_soon_threadsafe(_enqueue)
+        except RuntimeError:  # loop closed between the stat and the enqueue
+            self._aida_trigger_drain_queued = False
 
     @_on_session_loop
     async def run_headless_prompt(self, text: str, *, owner_typed: bool = True) -> bool:

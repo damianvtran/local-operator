@@ -773,7 +773,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # 1098 -> 1143 is the ONLY entry that moved — the ``attach`` description now
     # names its occasion (frame/chart/log) and the copy-and-limit contract;
     # re-measured through this test's own printed table, not pasted.
-    "project": 1143,
+    # RE-MEASURED (atomic op='milestone' + progress/attach): 1143 -> 1174 is the
+    # ONLY entry that moved — ``TOOL_NOTES["project"]`` gained one sentence
+    # documenting atomic ``progress`` + ``attach`` on ``op='milestone'`` while
+    # wire schema size dropped (-17 chars). Re-measured through this test's own
+    # printed table.
+    "project": 1174,
     "project_delete": 91,
     # NEW (profile proposals, PR #3704): the deferred list/show/apply/reject
     # tool for Agents proposals; 116 tokens through this test's printed table.
