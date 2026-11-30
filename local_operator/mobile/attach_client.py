@@ -1912,6 +1912,7 @@ class AttachClient:
             # rebuilt into ``ChildInputRefused`` from the closed set.
             child_code=reply.get("code"),
             resumable=reply.get("resumable"),
+            job_id=reply.get("job_id"),
         )
         if known is not None:
             raise known

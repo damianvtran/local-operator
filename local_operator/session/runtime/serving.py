@@ -10842,7 +10842,26 @@ class ServingSessionHandle(SessionHandle):
 
             return self._jobs_failure(SlashResult, _CANCEL_PHRASES["not_found"], "jobs_not_found")
 
-        cancelled = await manager.cancel(job.id)
+        comms = getattr(session, "_subagent_comms", None)
+        if getattr(job, "type", "") == "task" and callable(getattr(comms, "cancel", None)):
+            # A subagent row: the SAME attributed stop ``job_cancel`` and the
+            # ``jobs`` tool perform (docs/SUBAGENT_COMPOSER.md §3.4), so the
+            # roster's ``ended_by`` names the desktop composer rather than
+            # reading as an unexplained cancellation. This seam is reached
+            # only from the desktop route, hence the fixed actor.
+            receipt = await comms.cancel(
+                job.id, by="operator-desktop", reason="stopped from a composer"
+            )
+            if getattr(receipt, "outcome", "") != "cancelled":
+                return self._jobs_failure(
+                    SlashResult,
+                    f"job {job.id} was not cancelled "
+                    f"({getattr(receipt, 'error', '') or receipt.outcome})",
+                    "jobs_not_cancelled",
+                )
+            cancelled = True
+        else:
+            cancelled = await manager.cancel(job.id)
         if not cancelled:
             # The row passed the lookup but the manager still refused: it
             # settled in the window between. The tool's own honest sentence
@@ -13062,21 +13081,18 @@ class ServingSessionHandle(SessionHandle):
         Optional capability, getattr-probed by the dispatch — no
         ``PROTOCOL_VERSION`` move.
 
-        THE DELIBERATE OMISSION (review round 1, R1-2). The ``jobs`` TOOL's
-        cancel path additionally attributes a deliberate stop for ``task``
-        rows — ``SubagentComms.begin_stop`` stamps ``ended_by``/
-        ``cancel_reason`` and stages the durable ``subagent-stop-<job>.v1.json``
-        receipt — and this op deliberately does NOT. The two paths agree on
-        the engine call and the receipt words; the attribution is left out
-        rather than mirrored because the actor for a phone- or peer-issued
-        cancel has no name in the wire's vocabulary yet (a new ``stopped by …``
-        string every surface would render), and the right home for the
-        alignment is a stop-issue helper shared with ``tools/builtin.py``, not
-        a second inline copy of the stamp sequence. THE CONDITION TO REVISIT:
-        when a task-job stop rides this op — a carrier cancelling ``task`` /
-        subagent rows through the rail — align it via that shared helper
-        first. Blast radius today is nil: v1 mounts no carrier, and the video
-        jobs this op was built for are not ``task`` rows.
+        TASK ROWS ARE ATTRIBUTED (docs/SUBAGENT_COMPOSER.md §3.4; it closes the
+        omission review round 1 R1-2 recorded here). A ``task`` row — a
+        subagent — is stopped through ``SubagentComms.cancel(by=…)``, the same
+        seam the ``jobs`` tool and the hub's stop use, so ``ended_by`` /
+        ``cancel_reason`` and the durable ``subagent-stop-<job>.v1.json``
+        receipt name the composer that pressed Stop (``by`` is the
+        dispatcher's ``operator-<surface>``). The engine call is unchanged —
+        ``comms.cancel`` lands on the same ``AsyncJobManager.cancel`` — and
+        every other row type (bash, eval, video) keeps the bare manager call,
+        because it has no comms record to stamp. The desktop's
+        ``POST …/jobs/{id}/cancel`` reaches the same stamp through
+        :meth:`_jobs_slash`.
         """
         self._check_loop_thread()
         job = self._session.jobs.get(job_id)

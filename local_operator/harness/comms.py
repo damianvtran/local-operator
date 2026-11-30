@@ -3629,13 +3629,13 @@ class SubagentComms:
     def _operator_notice_details(
         record: _ChildRecord, excerpt: str, count: int, resumed_as: str | None
     ) -> dict[str, Any]:
-        times = f" ({count} messages; latest shown)" if count > 1 else ""
+        times = f" ({count} messages so far; latest shown)" if count > 1 else ""
         verb = (
             f"resumed your subagent {record.label} ({record.job_id}) as {resumed_as} with"
-            if (resumed_as)
+            if resumed_as
             else f"messaged your subagent {record.label} ({record.job_id}) directly:"
         )
-        body = f'The operator {verb}{times} "{excerpt}"'
+        body = f'The operator {verb} "{excerpt}"{times}'
         return {
             "direction": "to_parent",
             "job_id": record.job_id,

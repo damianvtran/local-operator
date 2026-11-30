@@ -1083,6 +1083,7 @@ def admission_error(
     filename: str | None = None,
     child_code: str | None = None,
     resumable: bool | None = None,
+    job_id: str | None = None,
 ) -> ValueError | None:
     """Decode only an enumerated category, never owner-supplied message text.
 
@@ -1198,8 +1199,12 @@ def admission_error(
         # The child-op family: ``code`` is one token from ``CHILD_INPUT_CODES``
         # (the constructor coerces anything else to ``unknown_job``) and
         # ``resumable`` a bool; both rebuild the sentence locally.
+        # ``job_id`` is bounded and shape-checked like ``filename``: an id is
+        # the one piece of far-side text the sentence may name.
+        safe_id = job_id if isinstance(job_id, str) and len(job_id) <= 64 else ""
         return ChildInputRefused(
             child_code if isinstance(child_code, str) else "",
+            job_id=safe_id,
             resumable=resumable is True,
         )
     return None

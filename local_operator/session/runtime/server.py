@@ -8454,6 +8454,8 @@ class RuntimeServer:
                 frame["error_code"] = exc.error_code
                 frame["code"] = exc.code
                 frame["resumable"] = exc.resumable
+                if exc.job_id:
+                    frame["job_id"] = exc.job_id
             elif isinstance(exc, AttachmentMissing):
                 # The same family's ``attachment_missing`` arm, on the class the
                 # parent's prompt/steer already raise.

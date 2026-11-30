@@ -364,6 +364,41 @@ async def test_job_cancel_routes_a_task_row_through_comms_with_the_actor() -> No
 
 
 @pytest.mark.asyncio
+async def test_the_desktop_jobs_cancel_seam_attributes_a_task_row_too() -> None:
+    """``POST …/jobs/{id}/cancel`` reaches ``_jobs_slash``, not ``job_cancel``.
+
+    Both are the contract's one stop (§3.6 maps the route to the same
+    attribution), so a subagent stopped from the desktop reads ``ended_by:
+    operator-desktop`` rather than an unexplained cancellation; a bash row on
+    the same seam keeps the bare manager call (nothing to stamp).
+    """
+    from types import SimpleNamespace
+
+    handle, session = make_handle()
+    comms = _StopRecordingComms()
+    session._subagent_comms = comms  # type: ignore[attr-defined]
+
+    async def never(job_id, signal, report_progress):  # noqa: ANN001, ANN202
+        await asyncio.sleep(30)
+
+    task_id = session.jobs.register("task", "worker", never)
+    bash_id = session.jobs.register("bash", "a build", never)
+    await asyncio.sleep(0.05)
+    try:
+        result = await handle._jobs_slash(
+            session, json.dumps({"op": "cancel", "job_id": task_id}), SimpleNamespace
+        )
+        assert comms.cancels == [(task_id, "operator-desktop", "stopped from a composer")]
+        assert result.kind == "notice" and result.data == {"job_id": task_id, "cancelled": True}
+        await handle._jobs_slash(
+            session, json.dumps({"op": "cancel", "job_id": bash_id}), SimpleNamespace
+        )
+        assert len(comms.cancels) == 1
+    finally:
+        await session.jobs.cancel(task_id)
+
+
+@pytest.mark.asyncio
 async def test_child_ops_on_a_session_that_never_delegated_are_unknown_job() -> None:
     handle, _session = make_handle()
     with pytest.raises(ChildInputRefused) as refused:

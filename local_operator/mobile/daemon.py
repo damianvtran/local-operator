@@ -6610,6 +6610,7 @@ class MobileDaemon:
                 # the same carriage ``attach_client`` performs.
                 child_code=reply.get("code"),
                 resumable=reply.get("resumable"),
+                job_id=reply.get("job_id"),
             )
             if known is not None:
                 raise known

@@ -1379,6 +1379,44 @@ none to fall back on, so trimming the seed would silently truncate a child's
 history instead of letting the reader fetch the rest), which is why it is a
 follow-up rather than part of this op.
 
+### Messaging a child from its reader (`.../children/{child_id}/{messages,model,recall,pause,status}`)
+
+Capability: `features.subagent_messaging` (see the keys table). Design contract:
+`docs/SUBAGENT_COMPOSER.md` §3.6. The child reader's composer is the PARENT's
+composer, pointed at one subagent: the same `Prompt` body, the same attachment
+upload (`POST /v1/desktop/attachments` is content-addressed, not session-scoped),
+the same receipt journal keyed by `request_id`. Each route is one control op on
+the parent's runtime; the child is addressed by the job id the roster shows.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST …/children/{child_id}/messages` | `Prompt` verbatim (`text`, `images`, `files`, `audio`, `input_mode`, `input_path`, `inline_ui`) + `delivery?: steer\|queue\|both`, `resume?: bool`, `model?: "provider/model_id"\|"inherit"` (resume only). `mode` is ignored — a message to a child is always a steer. | `{status: "admitted", command_id, job_id, outcome: injected\|queued\|resumed, resumed_from?, detail}`. `job_id` is the CANONICAL id after the call: a resume returns the NEW child's id and the old id keeps resolving to it. |
+| `POST …/children/{child_id}/model` | `{request_id, provider?, model_id?, effort?}` — omit the pair to change effort alone | `{detail, model_label, effort, effort_choices}` |
+| `POST …/children/{child_id}/recall` | `{request_id, command_id}` — the id of a queued send | `{recalled: bool}` (`false` when the row already ran) |
+| `POST …/children/{child_id}/pause` | `{request_id, reason?}` | `{detail, job_id, outcome: "paused"}`; the child becomes resumable |
+| `GET …/children/{child_id}/status` | — | `{job_id, status, live, paused, resumable, streaming, queued_steers, input_ready, model{provider, model_id, label, requested_label}, effort, effort_choices, audio_capable, session_id, label}` — the composer's header facts, read once on open; the roster row's `streaming`/`queued_steers`/`input_ready`/`paused` fields keep it current between reads. |
+
+Refusals carry a `code` beside the ladder's `text`, and `resumable` on every
+child-op refusal, so the reader keys on the condition rather than the prose:
+
+| Status | `code` | Meaning / what the reader does |
+|---|---|---|
+| 404 | `unknown_job` | the id names no job of this conversation |
+| 404 | `foreign_job` | the id is a job here but not a subagent (a `bash`/`video` row has no composer) |
+| 409 | `child_not_live` (`resumable: true`) | the child settled or is paused: offer "send to resume" (repeat the send with `resume: true`); `model`/`pause` are refused the same way — pick the model ON the resume |
+| 409 | `attachment_missing` | a `files` digest is no longer in the store; nothing was sent — remove and re-attach |
+| 409 | `model_refused` | the owner refused the pair/effort (unknown model, no such level) |
+| 422 | — | an oversized body (`Prompt` bounds: 8 images, 8 files, 1 audio) |
+
+What lands in the child is a real user row, never a parent aside: the text is
+wrapped in `<operator-message>…</operator-message>` and the row's
+`provider_payload.hub_receipt` marker reads `{actor: "operator", surface:
+"desktop", steer: true, body}`, which the child reader renders as "You" rather
+than as a hub exchange. The parent is told once, as an aside coalesced per job,
+that the operator spoke to its child. Stopping a child from the reader is the
+existing `POST …/jobs/{job_id}/cancel`: a `task` row stopped there is attributed
+(`ended_by: operator-desktop`) exactly as one stopped from the TUI.
+
 ### A read never needs an answering owner
 
 Every route in the endpoint table marked **read envelope** answers from the
@@ -4046,6 +4084,7 @@ no Discard for it, and never count it.
 | `tunnel` | 1 | `GET /v1/desktop/tunnel`, and `radient_login`/`tunnel_remedy` on `GET /v1/auth/status` | the app shows no tunnel state and no sign-in callout, and the account section keeps its current wording — it must not read the absent key as "the tunnel is fine" |
 | `tunnel_setup` | 1 | local-only setup GET; explicit fresh plan/run POST with owner/quote binding | no phone-setup block and no setup calls; existing health/sign-in behavior remains |
 | `subagent_trajectory` | 1 | `POST`/`DELETE /v1/desktop/sessions/{id}/children/{job}/trajectory` and the per-job `job_trajectory_appends`/`job_trajectory_replacements` fields they turn on | the child reader keeps its durable pager, opens no watch, and its session's frames carry the empty pair they always have (the opt-in is per session, so an app that opens no reader for ANY child gets exactly today's frames) |
+| `subagent_messaging` | 1 | `POST …/children/{child_id}/{messages,model,recall,pause}` and `GET …/children/{child_id}/status`, plus the roster row's `streaming`/`queued_steers`/`input_ready`/`paused` fields | the child reader shows no composer (read-only trajectory, as before); the roster rows carry the fields they always had |
 | `session_draft_warm` | 1 | `POST /v1/desktop/sessions/draft`, the `draft_id` field on `POST /v1/desktop/sessions`, and the five-door resolution of a registered draft id (`snapshot`, `history`, `watch`, `warm`, `events`) | the app never mints a draft and sends every create exactly as today (`draft_id` omitted), paying the cold engage on a new chat's first send; it must NOT gate any existing surface on this key — the warm is an optimisation on a send path that already works |
 | `session_catalogue_page` | 1 | `scope_kind`/`scope_name`/`cursor`/`with_counts` on `GET `/v1/desktop/sessions``, and `next_cursor`/`cursor_missing`/`scope`/`counts` in its answer | the app keeps today's exact behaviour: one unscoped `limit=500` request is the only shape it may send. It must NOT send a scope or a cursor to a daemon that does not advertise this key -- unknown query parameters are IGNORED rather than refused, so a scope would be answered with the unfiltered listing drawn under that group's name, and a cursor with page one again |
 | `ask_dismiss` | 1 | the optional `dismiss:true` + `reason` on `POST .../{id}/answers` (`{ask_id,dismiss:true,reason?}`), for putting an OPEN ask away from its card — accepted while the agent runs and boots nothing (see the answers row). The key is a BUILD fact; whether the OWNER can settle the ask is the queue's own verdict, answered in words rather than stripped | the card draws no Dismiss door and the row behaves exactly as today. A renderer that sent `dismiss` to an old backend gets a `422` (`Answer` forbids unknown keys) — never a silent drop |
