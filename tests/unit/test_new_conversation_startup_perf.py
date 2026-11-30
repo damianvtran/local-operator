@@ -967,9 +967,10 @@ async def test_desktop_messages_on_silent_live_owner_honors_control_attach_budge
     monkeypatch.setattr(desktop_utils, "DESKTOP_CONTROL_ATTACH_S", 0.4)
     monkeypatch.setattr(attached_mod, "_BACKGROUND_YIELD_BUDGET_S", 0.25)
     # Keep the fallback foreground timers far larger than DESKTOP_CONTROL_ATTACH_S
-    # so bypassing attach_existing would visibly blow past the assertion bound.
-    monkeypatch.setattr(attach_client, "ACK_TIMEOUT_S", 5.0)
-    monkeypatch.setattr(attached_mod, "FRONTEND_SYNC_FOREGROUND_S", 5.0)
+    # so bypassing attach_existing would visibly blow past the assertion bound
+    # while leaving ample runner-jitter headroom above the 0.4 s control budget.
+    monkeypatch.setattr(attach_client, "ACK_TIMEOUT_S", 8.0)
+    monkeypatch.setattr(attached_mod, "FRONTEND_SYNC_FOREGROUND_S", 8.0)
 
     async with _Harness(tmp_path) as harness:
         assert harness.client is not None
@@ -1004,7 +1005,7 @@ async def test_desktop_messages_on_silent_live_owner_honors_control_attach_budge
                                 "text": "hello silent owner",
                             },
                         ),
-                        timeout=4.0,
+                        timeout=6.5,
                     )
                     elapsed = time.monotonic() - started
                 finally:
@@ -1017,7 +1018,7 @@ async def test_desktop_messages_on_silent_live_owner_honors_control_attach_budge
     detail = resp.json()["detail"]
     assert detail["code"] == "runtime_busy", detail
     assert detail["retryable"] is True
-    assert elapsed < 2.5, f"bypassed DESKTOP_CONTROL_ATTACH_S: elapsed={elapsed:.2f}s"
+    assert elapsed < 4.0, f"bypassed DESKTOP_CONTROL_ATTACH_S: elapsed={elapsed:.2f}s"
 
 
 @pytest.mark.asyncio

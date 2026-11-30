@@ -1213,15 +1213,58 @@ def test_no_chunk_boundary_publishes_what_one_pass_would_mask() -> None:
     """
     for offset in (4090, 4094, 4095, 4096, 4097, 8190, 8191, 8192):
         body = "." * offset + SENTINEL + "." * 20000
-        for chunk in (7, 4096, 8192, 8193):
+        expected = scrub_secrets(body)
+        raw = body.encode()
+        for chunk in (4096, 8192, 8193):
             redactor = builtin._PipeRedactor([])
-            raw = body.encode()
             published = [redactor.feed(raw[i : i + chunk]) for i in range(0, len(raw), chunk)]
             published.append(redactor.feed(b"", final=True))
-            assert b"".join(published).decode() == scrub_secrets(body), (
+            assert b"".join(published).decode() == expected, (
                 f"streamed output diverged from the one-piece pass at offset {offset}, "
                 f"chunk {chunk}"
             )
+
+    # Tiny prime-sized chunks (7 bytes): exercise every mod-7 slice alignment
+    # across BOTH sentinel ingestion AND the ``_PIPE_DEFERRAL_LIMIT`` (8 KiB)
+    # cap-forced flush window where ``_PipeRedactor._cut_outside`` chooses cut
+    # positions across the sentinel (55/55 interior cuts), plus one pure-7-byte
+    # pass through ``_PIPE_DEFERRAL_LIMIT`` without paying 8 x 20 KiB of
+    # redundant steady-state 7-byte flushes over trailing dots.
+    sentinel_len = len(SENTINEL.encode())
+    defer = builtin._PIPE_DEFERRAL_LIMIT
+    for offset in (4090, 4091, 4092, 4093, 4094, 4095, 4096, 8190, 8191, 8192):
+        body = "." * offset + SENTINEL + "." * 9000
+        expected = scrub_secrets(body)
+        raw = body.encode()
+        ingest_start = max(0, ((offset - 21) // 7) * 7)
+        ingest_end = min(len(raw), offset + sentinel_len + 21)
+        flush_start = max(ingest_end, ((offset + defer - 21) // 7) * 7)
+        flush_end = min(len(raw), offset + defer + sentinel_len + 21)
+        redactor = builtin._PipeRedactor([])
+        published: list[bytes] = []
+        for seg_start, seg_end, step in (
+            (0, ingest_start, 4096),
+            (ingest_start, ingest_end, 7),
+            (ingest_end, flush_start, 4096),
+            (flush_start, flush_end, 7),
+            (flush_end, len(raw), 4096),
+        ):
+            for i in range(seg_start, seg_end, step):
+                published.append(redactor.feed(raw[i : min(i + step, seg_end)]))
+        published.append(redactor.feed(b"", final=True))
+        assert b"".join(published).decode() == expected, (
+            f"streamed output diverged from the one-piece pass at offset {offset}, "
+            "chunk 7 (sentinel + deferral-flush windows)"
+        )
+
+    pure_body = "." * 4095 + SENTINEL + "." * 9000
+    pure_raw = pure_body.encode()
+    pure_redactor = builtin._PipeRedactor([])
+    pure_published = [pure_redactor.feed(pure_raw[i : i + 7]) for i in range(0, len(pure_raw), 7)]
+    pure_published.append(pure_redactor.feed(b"", final=True))
+    assert b"".join(pure_published).decode() == scrub_secrets(
+        pure_body
+    ), "streamed output diverged from the one-piece pass at offset 4095, chunk 7"
 
 
 def test_the_boundary_hold_is_bounded_and_still_streams() -> None:
