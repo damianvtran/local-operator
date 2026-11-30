@@ -1720,3 +1720,259 @@ def test_touch_index_is_strictly_monotone_inside_one_millisecond(
     # The client's currency is the revision in ms (route ``_revision``): it
     # must move too, or the frame dedupe swallows the second touch.
     assert int(second * 1000) > int(first * 1000)
+
+
+# ---------------------------------------------------------------------------
+# body_excerpt projection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", [None, "", "   \n\t  ", 123, ["text"], {"body": "x"}])
+def test_body_excerpt_returns_none_for_non_string_or_blank(raw: Any) -> None:
+    assert service._body_excerpt(raw) is None
+
+
+def test_body_excerpt_strips_html_comments_and_comment_only_becomes_none() -> None:
+    only_comments = "<!-- PR template\nmultiline instructions\n-->\n  <!-- another -->  "
+    assert service._body_excerpt(only_comments) is None
+
+    with_template = (
+        "<!-- Describe your changes below.\nDo not leave blank. -->\n"
+        "Fixes the reconnect backoff timer.\n"
+        "<!-- Checklist follows -->"
+    )
+    assert service._body_excerpt(with_template) == "Fixes the reconnect backoff timer."
+
+
+def test_body_excerpt_strips_fenced_code_blocks_images_and_html_tags() -> None:
+    raw = (
+        "Adds retry jitter.\n\n"
+        "```python\n"
+        "def backoff(n):\n"
+        "    return 2 ** n\n"
+        "```\n\n"
+        "~~~bash\n"
+        "echo ignored\n"
+        "~~~\n\n"
+        "![screenshot](https://example.com/screen.png)\n"
+        "[![badge](https://example.com/ci.svg)](https://example.com/builds/1)\n"
+        "<details><summary>Logs</summary><br/>See attached output.</details>\n"
+    )
+    assert service._body_excerpt(raw) == "Adds retry jitter. Logs See attached output."
+
+
+def test_body_excerpt_unwraps_links_and_cleans_markdown_syntax() -> None:
+    raw = (
+        "## Summary\n"
+        "> > Quoted **important** context with __emphasis__ and ~~old~~ `body_excerpt`\n"
+        "- [x] Ship [the docs](https://example.com/docs)\n"
+        "- [ ] Follow up on #1234\n"
+        "* Bullet star\n"
+        "- Bullet dash\n"
+        "+ Bullet plus\n"
+        "1. Numbered step\n"
+    )
+    assert service._body_excerpt(raw) == (
+        "Summary Quoted important context with emphasis and old body_excerpt "
+        "Ship the docs Follow up on #1234 Bullet star Bullet dash Bullet plus Numbered step"
+    )
+
+
+def test_body_excerpt_collapses_whitespace_and_respects_exact_boundary() -> None:
+    exact = "a" * 320
+    assert service._body_excerpt(f"  \n\t{exact}\n  ") == exact
+
+    # 321 chars across words truncates at the last word boundary <= 319 and
+    # strips trailing punctuation before appending U+2026.
+    words = " ".join(f"word{i:03d}" for i in range(60))
+    assert len(words) > 320
+    excerpt = service._body_excerpt(words)
+    assert excerpt is not None
+    assert excerpt.endswith("\u2026")
+    assert len(excerpt) <= 320
+    # Must not cut mid-word: the token before "…" is a full wordNNN.
+    assert excerpt[:-1].split()[-1].startswith("word")
+    assert len(excerpt[:-1].split()[-1]) == 7
+
+    # Trailing punctuation before the word boundary is stripped before "…".
+    punct = ("alpha beta, " * 30).strip()
+    punct_excerpt = service._body_excerpt(punct, max_chars=25)
+    assert punct_excerpt is not None
+    assert len(punct_excerpt) <= 25
+    assert punct_excerpt.endswith("\u2026")
+    assert not punct_excerpt[:-1].endswith((",", " "))
+
+
+def test_body_excerpt_hard_cuts_single_giant_token_safely() -> None:
+    giant = "x" * 500
+    excerpt = service._body_excerpt(giant)
+    assert excerpt is not None
+    assert len(excerpt) == 320
+    assert excerpt == ("x" * 319) + "\u2026"
+
+    # A tiny prefix followed by a giant token also hard-cuts instead of
+    # collapsing to a 2-character excerpt.
+    prefixed = "hi " + ("y" * 500)
+    prefixed_excerpt = service._body_excerpt(prefixed)
+    assert prefixed_excerpt is not None
+    assert len(prefixed_excerpt) == 320
+    assert prefixed_excerpt.startswith("hi yyy")
+    assert prefixed_excerpt.endswith("\u2026")
+
+
+def test_view_row_projects_body_excerpt_without_leaking_raw_body() -> None:
+    raw_body = (
+        "<!-- template -->\n"
+        "## What changed\n"
+        "Project `body_excerpt` from cached [PR bodies](https://example.com/pr).\n"
+    )
+    entry = _entry(
+        summary={
+            "state": "open",
+            "draft": False,
+            "title": "Add excerpt",
+            "head_sha": "a" * 12,
+            "head_ref": "feat/excerpt",
+            "base_ref": "main",
+            "author": "octocat",
+            "created_at": 1759366800.0,
+            "updated_at": 1759366900.0,
+            "body": raw_body,
+        }
+    )
+    row = service.view_row(ROW, entry)
+    assert row["summary"] is not None
+    assert row["summary"]["body_excerpt"] == (
+        "What changed Project body_excerpt from cached PR bodies."
+    )
+    assert "body" not in row["summary"]
+
+    # Absent or empty body projects body_excerpt=None and still omits raw body.
+    for body_case in ({}, {"body": ""}, {"body": "<!-- only comment -->"}):
+        minimal = _entry(summary={"state": "open", "head_sha": "a" * 12, **body_case})
+        empty_row = service.view_row(ROW, minimal)
+        assert empty_row["summary"] is not None
+        assert empty_row["summary"]["body_excerpt"] is None
+        assert "body" not in empty_row["summary"]
+
+
+@pytest.mark.parametrize(
+    ("label", "payload", "expected"),
+    [
+        ("backticks-120k", "`" * 120_000, None),
+        ("unclosed-html-comments", "<!-- " * 25_000, None),
+        ("unclosed-md-images", "![alt" * 25_000, "bounded"),
+        ("unclosed-md-links", "[text" * 25_000, "bounded"),
+        ("unclosed-link-parens", "[a](" * 30_000, "bounded"),
+        ("unclosed-html-tags", "<div " * 25_000, "bounded"),
+        ("unclosed-link-parens-with-tail", ("[a](" * 30_000) + ")", "bounded"),
+        ("unclosed-links-with-tail", ("[text" * 25_000) + "](https://example.com)", "bounded"),
+        ("thematic-break-nonmatch", ("-" * 120_000) + "a", "bounded"),
+    ],
+)
+def test_body_excerpt_adversarial_inputs_run_in_linear_time(
+    label: str, payload: str, expected: str | None
+) -> None:
+    """R1-1 / Q1: untrusted >100 KB adversarial PR bodies must never trigger ReDoS."""
+    start = time.perf_counter()
+    result = service._body_excerpt(payload)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5, f"{label} took {elapsed:.3f}s (expected linear < 0.5s)"
+    if expected is None:
+        assert result is None
+    else:
+        assert isinstance(result, str)
+        assert len(result) <= service.BODY_EXCERPT_MAX_CHARS
+
+
+def test_body_excerpt_preserves_prose_after_large_template_comment() -> None:
+    """A 150 KB HTML comment template before real prose must not truncate the prose away."""
+    raw = f"<!-- {'template instructions ' * 7_000}-->\nFixes the reconnect loop."
+    start = time.perf_counter()
+    result = service._body_excerpt(raw)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5
+    assert result == "Fixes the reconnect loop."
+
+
+def test_body_excerpt_commonmark_fences_preserve_intervening_prose_and_inline_spans() -> None:
+    """R1-2 / Q2: literal triple backticks inside a code block must not close it early,
+    inline triple-backtick spans must survive, and longer fences must hold shorter ones."""
+    raw = (
+        "Intro prose.\n\n"
+        "```python\n"
+        's = "```"\n'
+        "print(s)\n"
+        "```\n\n"
+        "Important prose between two code blocks.\n\n"
+        "```python\n"
+        "second_block()\n"
+        "```\n\n"
+        "````markdown\n"
+        "```python\n"
+        "nested_fence_example()\n"
+        "```\n"
+        "````\n\n"
+        "Inline ```code span``` stays visible.\n"
+        "```leading-inline``` also stays visible.\n"
+    )
+    assert service._body_excerpt(raw) == (
+        "Intro prose. Important prose between two code blocks. "
+        "Inline code span stays visible. leading-inline also stays visible."
+    )
+
+
+def test_body_excerpt_discards_unclosed_comments_and_unclosed_fences() -> None:
+    """R1-1 / R1-2 / Q2: unclosed comments and unclosed code fences discard cleanly to EOF."""
+    assert service._body_excerpt("Lead summary.\n<!-- unclosed template\nsecret") == "Lead summary."
+    assert service._body_excerpt("<!-- unclosed comment only") is None
+
+    assert service._body_excerpt("Before fence.\n```python\nleaked_code()\n") == "Before fence."
+    assert service._body_excerpt("~~~bash\nunclosed tilde fence\n") is None
+
+
+def test_body_excerpt_unwraps_links_with_balanced_parentheses() -> None:
+    """Q2: Wikipedia-style balanced parentheses inside URLs must not leave a stray ')'."""
+    raw = (
+        "See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) and "
+        "[Nested](https://example.com/a_(b_(c))) plus "
+        "[![badge](https://example.com/ci_(v1).svg)](https://example.com/runs/1_(final))."
+    )
+    assert service._body_excerpt(raw) == "See Foo and Nested plus ."
+
+
+def test_body_excerpt_strips_horizontal_rules() -> None:
+    """R1-3: standalone thematic break lines (---, ***, ___) must not leak stray punctuation."""
+    raw = (
+        "First section.\n"
+        "---\n"
+        "Second section.\n"
+        "  * * *  \n"
+        "Third section.\n"
+        "___\n"
+        "> ---\n"
+        "Inline a --- b stays.\n"
+    )
+    assert (
+        service._body_excerpt(raw)
+        == "First section. Second section. Third section. Inline a --- b stays."
+    )
+    assert service._body_excerpt("---\n***\n___\n") is None
+
+
+def test_body_excerpt_max_chars_and_all_punctuation_edges() -> None:
+    """R1-4: cover max_chars <= 0, max_chars == 1, and all-punctuation truncation fallback."""
+    assert service._body_excerpt("hello world", max_chars=0) is None
+    assert service._body_excerpt("hello world", max_chars=-5) is None
+    assert service._body_excerpt("hello world", max_chars=1) == "\u2026"
+    assert service._body_excerpt("a", max_chars=1) == "a"
+
+    # When rstrip(_TRAILING_PUNCT) empties the candidate prefix, fall back to
+    # the hard slice so we never emit a bare ellipsis for non-empty text.
+    punct_words = service._body_excerpt(",,,, ,,,, ,,,,", max_chars=8)
+    assert punct_words == ",,,, ,,\u2026"
+    assert len(punct_words) == 8
+
+    punct_solid = service._body_excerpt("..........", max_chars=5)
+    assert punct_solid == "....\u2026"
+    assert len(punct_solid) == 5
