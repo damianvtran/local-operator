@@ -36,10 +36,7 @@ from local_operator.model import discovery
 from local_operator.model.discovery import DiscoveredModel
 from local_operator.providers.auth_store import AuthStore, OAuthAccess
 from local_operator.providers.controller import ProviderController
-from local_operator.server.routes import (
-    auth,
-    capabilities,
-)
+from local_operator.server.routes import auth, capabilities
 from local_operator.server.routes import config as config_route
 from local_operator.server.routes import desktop_catalogues, desktop_preferences
 from local_operator.server.routes import models as models_route

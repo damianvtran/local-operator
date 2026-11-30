@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -456,41 +457,42 @@ def test_notification_store_memoizes_schema_and_wal_by_inode_and_rechecks_replac
         if p.exists():
             p.unlink()
 
-    with sqlite3.connect(store.path) as legacy:
-        legacy.execute("""
-            CREATE TABLE items (
-              id TEXT PRIMARY KEY,
-              seq INTEGER NOT NULL UNIQUE,
-              session_id TEXT NOT NULL,
-              session_title TEXT NOT NULL DEFAULT '',
-              agent_id TEXT NOT NULL DEFAULT '',
-              team_id TEXT NOT NULL DEFAULT '',
-              priority TEXT NOT NULL,
-              title TEXT NOT NULL,
-              body_md TEXT NOT NULL DEFAULT '',
-              links_json TEXT NOT NULL DEFAULT '[]',
-              key TEXT NOT NULL DEFAULT '',
-              content_hash TEXT NOT NULL,
-              revision INTEGER NOT NULL DEFAULT 1,
-              repeat_count INTEGER NOT NULL DEFAULT 1,
-              anchor_id TEXT NOT NULL DEFAULT '',
-              created_at INTEGER NOT NULL,
-              updated_at INTEGER NOT NULL,
-              read_rev INTEGER NOT NULL DEFAULT 0,
-              read_at INTEGER,
-              read_via TEXT,
-              dismissed_at INTEGER,
-              dismissed_via TEXT,
-              delivered_rev INTEGER NOT NULL DEFAULT 0,
-              delivered_by TEXT
+    with closing(sqlite3.connect(store.path)) as legacy:
+        with legacy:
+            legacy.execute("""
+                CREATE TABLE items (
+                  id TEXT PRIMARY KEY,
+                  seq INTEGER NOT NULL UNIQUE,
+                  session_id TEXT NOT NULL,
+                  session_title TEXT NOT NULL DEFAULT '',
+                  agent_id TEXT NOT NULL DEFAULT '',
+                  team_id TEXT NOT NULL DEFAULT '',
+                  priority TEXT NOT NULL,
+                  title TEXT NOT NULL,
+                  body_md TEXT NOT NULL DEFAULT '',
+                  links_json TEXT NOT NULL DEFAULT '[]',
+                  key TEXT NOT NULL DEFAULT '',
+                  content_hash TEXT NOT NULL,
+                  revision INTEGER NOT NULL DEFAULT 1,
+                  repeat_count INTEGER NOT NULL DEFAULT 1,
+                  anchor_id TEXT NOT NULL DEFAULT '',
+                  created_at INTEGER NOT NULL,
+                  updated_at INTEGER NOT NULL,
+                  read_rev INTEGER NOT NULL DEFAULT 0,
+                  read_at INTEGER,
+                  read_via TEXT,
+                  dismissed_at INTEGER,
+                  dismissed_via TEXT,
+                  delivered_rev INTEGER NOT NULL DEFAULT 0,
+                  delivered_by TEXT
+                )
+                """)
+            legacy.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+            legacy.execute("INSERT INTO meta(k, v) VALUES ('next_seq', '1')")
+            legacy.execute(
+                "CREATE TABLE ref_state (ref TEXT PRIMARY KEY, read_at INTEGER, seq INTEGER)"
             )
-            """)
-        legacy.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
-        legacy.execute("INSERT INTO meta(k, v) VALUES ('next_seq', '1')")
-        legacy.execute(
-            "CREATE TABLE ref_state (ref TEXT PRIMARY KEY, read_at INTEGER, seq INTEGER)"
-        )
-        legacy.execute("PRAGMA user_version=3")
+            legacy.execute("PRAGMA user_version=3")
 
     traced_sql.clear()
     unread, hw, marks = store.counts_and_ref_states([])
@@ -498,3 +500,67 @@ def test_notification_store_memoizes_schema_and_wal_by_inode_and_rechecks_replac
     assert any("table_info" in sql for sql in traced_sql)
     assert any("ALTER TABLE items ADD COLUMN read_surface" in sql for sql in traced_sql)
     assert any("ALTER TABLE items ADD COLUMN delivered_at" in sql for sql in traced_sql)
+
+
+def test_notification_store_recovers_from_same_inode_truncation(tmp_path: Path) -> None:
+    """In-place truncation (same inode, 0 bytes) evicts memo, reads empty, and heals on write."""
+    store = NotificationStore(tmp_path)
+    store.notify(SID, title="Before truncate")
+    assert store.counts()[0] == 1
+    assert store.counts_and_ref_states([ask_ref(SID, "a1")])[0] == 1
+
+    before_stat = store.path.stat()
+    with store.path.open("r+b") as fh:
+        fh.truncate(0)
+    after_stat = store.path.stat()
+    assert after_stat.st_dev == before_stat.st_dev
+    assert after_stat.st_ino == before_stat.st_ino
+    assert after_stat.st_size == 0
+
+    # Read-only paths must report empty cleanly without raising OperationalError
+    # or recreating tables on disk.
+    assert store.counts() == (0, 0)
+    assert store.counts_and_ref_states([ask_ref(SID, "a1")]) == (0, 0, {})
+    assert store.path.stat().st_size == 0
+
+    # Subsequent write re-initializes the schema on the same inode and succeeds.
+    outcome = store.notify(SID, title="After truncate")
+    assert outcome.action == "created"
+    assert store.counts()[0] == 1
+    assert store.counts_and_ref_states([ask_ref(SID, "a1")])[0] == 1
+
+
+def test_notification_store_recovers_from_same_inode_schema_reset(tmp_path: Path) -> None:
+    """Dropping ``items`` on the same inode invalidates schema_version memo cleanly."""
+    store = NotificationStore(tmp_path)
+    store.notify(SID, title="Before schema reset")
+    assert store.counts()[0] == 1
+
+    before_stat = store.path.stat()
+    with closing(sqlite3.connect(store.path)) as raw:
+        with raw:
+            # Keeps the same inode, non-zero st_size, and user_version == SCHEMA_VERSION,
+            # while bumping PRAGMA schema_version and removing ``items``.
+            raw.execute("DROP TABLE items")
+    after_stat = store.path.stat()
+    assert after_stat.st_dev == before_stat.st_dev
+    assert after_stat.st_ino == before_stat.st_ino
+    assert after_stat.st_size > 0
+
+    # Read-only paths notice PRAGMA schema_version changed, see missing ``items``,
+    # and report empty without mutating the file.
+    assert store.counts() == (0, 0)
+    assert store.counts_and_ref_states([ask_ref(SID, "a1")]) == (0, 0, {})
+    with closing(sqlite3.connect(store.path)) as check:
+        assert (
+            check.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'"
+            ).fetchone()
+            is None
+        )
+
+    # Subsequent write detects the missing table, recreates the schema, and succeeds.
+    outcome = store.notify(SID, title="After schema reset")
+    assert outcome.action == "created"
+    assert store.counts()[0] == 1
+    assert store.counts_and_ref_states([ask_ref(SID, "a1")])[0] == 1

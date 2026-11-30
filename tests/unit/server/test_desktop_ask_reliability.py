@@ -821,3 +821,259 @@ async def test_default_reconcile_asks_remains_synchronous_for_direct_callers(
         assert session._bridge_ask_maintenance_task is None
     finally:
         await session.dispose()
+
+
+def _install_test_operator_key(config_root: Path) -> Any:
+    """Install a real ``file-only`` ES256 operator key + staged anchor in ``config_root``."""
+    from local_operator.operator.keychain import FILE_ONLY
+    from local_operator.operator.sign import anchor_for_handle, create_key
+    from local_operator.operator.trust import anchor_bytes, staging_path
+
+    handle = create_key(config_root=config_root, preference=FILE_ONLY)
+    anchor = anchor_for_handle(handle, label="ask-reliability-test")
+    staged = staging_path(config_root)
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_bytes(anchor_bytes(anchor))
+    return anchor
+
+
+@pytest.mark.asyncio
+async def test_operator_signed_approval_and_ask_ops_bypass_parked_prompt_over_real_attach_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ``RuntimeServer`` + ``AttachClient`` with operator signing enabled.
+
+    When ``conn.op_chain`` is parked on an active ``prompt``, an attach client
+    without a spawn capability must request ``op='operator_challenge'`` over the
+    wire before sending operator-signed ``approval_answer`` / ``bridge_decide``.
+    Because ``operator_challenge`` is unchained, BOTH operator-signed gate/bridge
+    decisions AND queued-ask ``ask_respond`` / ``ask_revise`` complete promptly
+    (< 0.5 s each) without waiting on the parked ``prompt``, and ``AttachClient``
+    records ``ask_lane`` from ``welcome['capabilities']``.
+    """
+    from local_operator.harness.approval import reset_operator_caps_for_tests
+    from local_operator.paths import config_dir
+
+    reset_operator_caps_for_tests()
+    anchor = _install_test_operator_key(config_dir())
+    handle = _ParkedTurnAskHandle()
+    server = RuntimeServer(
+        handle,
+        operator_cap=mint_operator_cap(),
+        operator_anchor=anchor,
+    )
+    challenges_seen: list[tuple[str, str]] = []
+    orig_on_request = server._on_request
+
+    async def _spy_on_request(frame: dict[str, Any], conn: Any) -> None:
+        if frame.get("op") == "operator_challenge":
+            challenges_seen.append((str(frame.get("action", "")), str(frame.get("request_id", ""))))
+        await orig_on_request(frame, conn)
+
+    monkeypatch.setattr(server, "_on_request", _spy_on_request)
+    server.start()
+    client: AttachClient | None = None
+    prompt_task: asyncio.Task[str] | None = None
+    try:
+        record = await _wait_record()
+        client = AttachClient(
+            on_projection=lambda _proj: None,
+            on_disconnected=lambda _reason: None,
+        )
+        await client.connect(record, record.session_id)
+        assert not client._authority_bearing, "test must exercise operator signing, not spawn cap"
+        assert client.ask_lane_supported is True
+        assert client.capabilities.get("ask_lane") is True
+
+        # Park conn.op_chain on a slow prompt.
+        prompt_task = asyncio.create_task(client.prompt("slow turn"))
+        assert await asyncio.to_thread(handle.prompt_entered.wait, 5.0), "prompt never parked"
+
+        # 1. Operator-signed approval_answer (requires operator_challenge -> approval_answer).
+        t0 = time.monotonic()
+        approval_detail = await asyncio.wait_for(
+            client.approval_answer("g-signed", True), timeout=2.0
+        )
+        approval_elapsed = time.monotonic() - t0
+        assert approval_detail == "approval_answer ok"
+        assert approval_elapsed < 0.5, f"signed approval_answer stalled: {approval_elapsed:.3f}s"
+        assert not prompt_task.done()
+
+        # 2. Operator-signed bridge_decide (requires operator_challenge -> ask_chain).
+        t0 = time.monotonic()
+        bridge_detail = await asyncio.wait_for(
+            client.bridge_decide("a-bridge", "bmsg_1", "approve"), timeout=2.0
+        )
+        bridge_elapsed = time.monotonic() - t0
+        assert bridge_detail == "decided"
+        assert bridge_elapsed < 0.5, f"signed bridge_decide stalled: {bridge_elapsed:.3f}s"
+        assert not prompt_task.done()
+
+        # 3. Queued-ask ask_respond + ask_revise on conn.ask_chain while prompt stays parked.
+        t0 = time.monotonic()
+        resp_detail = await asyncio.wait_for(
+            client.ask_respond("a-signed", {"q0": ["yes"]}, by="desktop", operator_ask=True),
+            timeout=2.0,
+        )
+        revise_detail = await asyncio.wait_for(
+            client.ask_revise("a-signed", {"q0": ["revised"]}, by="desktop", operator_ask=True),
+            timeout=2.0,
+        )
+        ask_elapsed = time.monotonic() - t0
+        assert resp_detail == "answered"
+        assert revise_detail == "revised"
+        assert ask_elapsed < 0.5, f"ask_respond/ask_revise stalled: {ask_elapsed:.3f}s"
+        assert not prompt_task.done()
+
+        # Prove real wire operator_challenge round-trips occurred for both signed ops.
+        assert ("approve", "g-signed") in challenges_seen
+        assert ("decide", "a-bridge#bmsg_1#approve") in challenges_seen
+        assert any(
+            name == "approval_answer" and args == ("g-signed", True, False)
+            for name, args, _ in handle.calls
+        )
+        assert handle.ask_order == [
+            "bridge:a-bridge:bmsg_1:approve",
+            "respond:a-signed:enter",
+            "respond:a-signed:exit",
+            "revise:a-signed:enter",
+            "revise:a-signed:exit",
+        ]
+
+        # Now release the parked prompt and verify it finishes cleanly.
+        handle.release_prompt.set()
+        assert await asyncio.wait_for(prompt_task, timeout=2.0) == "prompt ok"
+    finally:
+        handle.release_prompt.set()
+        if prompt_task is not None and not prompt_task.done():
+            prompt_task.cancel()
+            try:
+                await prompt_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if client is not None:
+            client.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_attach_client_records_ask_lane_from_welcome_capabilities_without_record_token(
+    tmp_path: Path,
+) -> None:
+    """``AttachClient`` parses ``welcome['capabilities']`` even when the record omits the token."""
+    sid = "sess-welcome-caps"
+
+    async def _serve_welcome(
+        welcome_caps: dict[str, Any] | None,
+    ) -> tuple[asyncio.AbstractServer, int]:
+        async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                raw = await reader.readline()
+                if not raw:
+                    return
+                frame: dict[str, Any] = {
+                    "op": "welcome",
+                    "data": {
+                        "session_id": sid,
+                        "pid": 12345,
+                        "conversation_name": "Welcome Caps",
+                        "cwd": str(tmp_path),
+                        "model_label": "test",
+                    },
+                }
+                if welcome_caps is not None:
+                    frame["capabilities"] = welcome_caps
+                writer.write((json.dumps(frame) + "\n").encode("utf-8"))
+                await writer.drain()
+                await reader.read(1)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+        srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        return srv, port
+
+    # 1. Server omits ASK_LANE_CAPABILITY on record, advertises ask_lane=True in welcome.
+    srv_yes, port_yes = await _serve_welcome({"ask_lane": True, "other_flag": "v1"})
+    client_yes = AttachClient(
+        on_projection=lambda _p: None,
+        on_disconnected=lambda _r: None,
+    )
+    try:
+        rec_yes = _record(sid, port_yes, cwd=tmp_path)
+        rec_yes.capabilities = []
+        await client_yes.connect(rec_yes, sid)
+        assert client_yes.ask_lane_supported is True
+        assert client_yes.capabilities == {"ask_lane": True, "other_flag": "v1"}
+    finally:
+        client_yes.close()
+        srv_yes.close()
+        await srv_yes.wait_closed()
+
+    # 2. Pre-upgrade server omits both record token and welcome capabilities.
+    srv_no, port_no = await _serve_welcome(None)
+    client_no = AttachClient(
+        on_projection=lambda _p: None,
+        on_disconnected=lambda _r: None,
+    )
+    try:
+        rec_no = _record(sid, port_no, cwd=tmp_path)
+        rec_no.capabilities = []
+        await client_no.connect(rec_no, sid)
+        assert client_no.ask_lane_supported is False
+        assert client_no.capabilities == {}
+    finally:
+        client_no.close()
+        srv_no.close()
+        await srv_no.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_call_ensure_bound_bounded_forwards_remaining_deadline_to_owner_engage(
+    tmp_path: Path,
+) -> None:
+    """``_call_ensure_bound_bounded`` bounds ``owner.engage`` instead of using its 30 s default."""
+    sid = "sess-bounded-engage"
+    await _seed(tmp_path, session_id=sid)
+    observed_deadlines: list[float | None] = []
+
+    from local_operator.session.owner import LOCAL_PLACEMENT, SessionPlacement
+
+    class _RecordingOwner:
+        @property
+        def placement(self) -> SessionPlacement:
+            return LOCAL_PLACEMENT
+
+        def locate(self) -> tuple[Any, Any]:
+            return (None, None)
+
+        async def engage(self, *, cwd: str, warm: Any, **kwargs: Any) -> Any:
+            observed_deadlines.append(kwargs.get("deadline_s"))
+            raise TimeoutError("simulated bounded engage timeout")
+
+        def make_client(
+            self, on_projection: Any, on_disconnected: Any, **kwargs: Any
+        ) -> AttachClient:  # pragma: no cover
+            raise AssertionError("should not dial when engage timed out")
+
+    session = await _cold_viewer(tmp_path, session_id=sid)
+    session._owner = _RecordingOwner()
+    try:
+        # 1. Bounded 6 s deadline is forwarded as deadline_s <= 6.0 (never None / 30 s).
+        with pytest.raises(ConnectionError):
+            await session._call_ensure_bound_bounded(deadline=time.monotonic() + 6.0)
+        assert len(observed_deadlines) == 1
+        forwarded = observed_deadlines[0]
+        assert isinstance(forwarded, float)
+        assert 0.0 < forwarded <= 6.0, f"expected bounded deadline_s in (0, 6], got {forwarded}"
+
+        # 2. Already-expired deadline fails fast with ConnectionError without calling engage.
+        with pytest.raises(ConnectionError):
+            await session._call_ensure_bound_bounded(deadline=time.monotonic() - 0.1)
+        assert len(observed_deadlines) == 1, "expired deadline must not invoke owner.engage"
+    finally:
+        await session.dispose()

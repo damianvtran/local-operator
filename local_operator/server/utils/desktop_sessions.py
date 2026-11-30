@@ -75,10 +75,7 @@ from local_operator.server.utils.executors import run_interactive
 # one module owns the scan, its cache and its invalidation, and this adapter is
 # only the door. Imported as a module so tests can drive its decision paths off
 # the bridge without a second seam.
-from local_operator.session import (
-    index_read_model,
-    open_trace,
-)
+from local_operator.session import index_read_model, open_trace
 from local_operator.session import row_clip as _row_clip
 from local_operator.session import transcript_find, transcript_index
 
@@ -10904,8 +10901,11 @@ class DesktopSessions:
         Loop-only mutation, never across an await (``self.drafts``).
         """
         deadline = time.monotonic() - DRAFT_TTL_S
-        for draft_id in [key for key, draft in self.drafts.items() if draft.created < deadline]:
+        expired = [key for key, draft in self.drafts.items() if draft.created < deadline]
+        for draft_id in expired:
             del self.drafts[draft_id]
+        if expired:
+            self.bump_list_epoch()
 
     async def files_target(self, session_id: str) -> tuple[str, Path | None]:
         """Where a session's FILE INDEX lives, without taking a bridge: ``(kind, directory)``.

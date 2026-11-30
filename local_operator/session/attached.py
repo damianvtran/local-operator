@@ -4625,12 +4625,13 @@ class AttachedSession:
 
     def _client_supports_ask_lane(self, client: Any) -> bool:
         """Whether ``client`` is attached to a runtime with a dedicated ask lane."""
-        if getattr(client, "ask_lane_supported", False) or getattr(
-            client, "_ask_lane_supported", False
+        if (
+            getattr(client, "ask_lane_supported", None) is True
+            or getattr(client, "_ask_lane_supported", None) is True
         ):
             return True
         caps = getattr(client, "capabilities", None)
-        if isinstance(caps, Mapping) and bool(caps.get("ask_lane")):
+        if isinstance(caps, Mapping) and caps.get("ask_lane") is True:
             return True
         if client is self._client:
             record = getattr(self, "_runtime_record", None)
@@ -5618,7 +5619,19 @@ class AttachedSession:
                     raise ActionableConnectionError(error.actionable) from error
                 raise ConnectionError(self._unavailable_reason()) from error
 
-        outcome = await _engage()
+        if deadline is not None:
+            # Forward the caller's remaining deadline into the initial engage so
+            # bounded callers (e.g. ``_call_ensure_bound_bounded``'s 6 s ask
+            # self-heal) do not fall through to ``engage_runtime``'s 30 s default.
+            # Per ``launch.py::engage_runtime``, a shorter ``deadline_s`` only
+            # yields waiting — any candidate already spawned finishes cleanly on
+            # its own and is never orphaned.
+            engage_remaining = max(0.0, deadline - time.monotonic())
+            if engage_remaining <= 0.0:
+                raise ConnectionError(self._unavailable_reason())
+            outcome = await _engage(deadline_s=engage_remaining)
+        else:
+            outcome = await _engage()
         # THE OWNER WAS RETIRING WHEN WE ENGAGED. ``engage_runtime`` answers a
         # warm engage on a ``leaving`` record with ``LEAVING_DETAIL`` and spawns
         # nothing, because the record is still published. A retiring owner

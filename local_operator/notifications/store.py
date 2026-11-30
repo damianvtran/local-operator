@@ -178,39 +178,58 @@ SESSION_ID_PATTERN = (
 _T = TypeVar("_T")
 
 # Process-local bounded inode memos skipping redundant schema / WAL checks on
-# already-verified ``notifications.db`` files. Strictly keyed by
-# ``(realpath, st_dev, st_ino)`` so deleted/recreated/quarantined DBs miss and
-# re-verify automatically, and never populated for absent or version-0 files.
+# already-verified ``notifications.db`` files. Keyed by
+# ``(realpath, st_dev, st_ino)`` and storing the verified
+# ``PRAGMA schema_version`` (the ``AttentionStore`` contract):
+# - deleted/recreated/quarantined DBs change inode and miss automatically;
+# - in-place truncation (``fh.truncate(0)``) flips ``st_size == 0`` and evicts;
+# - same-inode schema resets (e.g. ``DROP TABLE items``) change
+#   ``PRAGMA schema_version``, causing the single header-page check on hit to
+#   evict and re-verify cleanly.
 _SCHEMA_MEMO_LOCK = threading.Lock()
 _SCHEMA_MEMO_MAX = 32
-_VERIFIED_READ_INODES: OrderedDict[tuple[str, int, int], None] = OrderedDict()
-_VERIFIED_WRITE_INODES: OrderedDict[tuple[str, int, int], None] = OrderedDict()
+_VERIFIED_READ_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+_VERIFIED_WRITE_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
 
 
-def _inode_key(path: Path) -> tuple[str, int, int] | None:
+def _inode_key(path: Path) -> tuple[tuple[str, int, int] | None, bool]:
+    """Return ``((realpath, st_dev, st_ino), st_size > 0)`` or ``(None, False)``."""
     try:
         info = os.stat(path)
     except OSError:
-        return None
-    return (os.path.realpath(path), info.st_dev, info.st_ino)
+        return None, False
+    return (os.path.realpath(path), info.st_dev, info.st_ino), info.st_size > 0
 
 
-def _memo_contains(
-    memo: OrderedDict[tuple[str, int, int], None], key: tuple[str, int, int]
-) -> bool:
+def _memo_get(
+    memo: OrderedDict[tuple[str, int, int], int], key: tuple[str, int, int]
+) -> int | None:
     with _SCHEMA_MEMO_LOCK:
-        if key not in memo:
-            return False
+        version = memo.get(key)
+        if version is None:
+            return None
         memo.move_to_end(key)
-        return True
+        return version
 
 
-def _memo_add(memo: OrderedDict[tuple[str, int, int], None], key: tuple[str, int, int]) -> None:
+def _memo_set(
+    memo: OrderedDict[tuple[str, int, int], int],
+    key: tuple[str, int, int],
+    schema_version: int,
+) -> None:
+    if schema_version <= 0:
+        return
     with _SCHEMA_MEMO_LOCK:
-        memo[key] = None
+        memo[key] = schema_version
         memo.move_to_end(key)
         while len(memo) > _SCHEMA_MEMO_MAX:
             memo.popitem(last=False)
+
+
+def _memo_discard(key: tuple[str, int, int]) -> None:
+    with _SCHEMA_MEMO_LOCK:
+        _VERIFIED_READ_INODES.pop(key, None)
+        _VERIFIED_WRITE_INODES.pop(key, None)
 
 
 def _memo_evict_path(path: Path) -> None:
@@ -345,6 +364,30 @@ def _is_contention(error: sqlite3.OperationalError) -> bool:
         return name in BUSY_ERRONAMES
     message = str(error).lower()
     return "locked" in message or "busy" in message
+
+
+def _is_missing_table(error: sqlite3.Error) -> bool:
+    """True when SQLite reports a missing table (e.g. in-place truncation or reset)."""
+    return "no such table" in str(error).lower()
+
+
+#: Core tables every read-only open requires (compatible with legacy v1/v2 DBs
+#: that predate ``bulk_*`` tables and still open read-only cleanly).
+_READ_TABLES: frozenset[str] = frozenset({"items", "ref_state", "meta"})
+
+#: Complete table set ensured by :meth:`NotificationStore._connect_once` so a
+#: same-inode schema reset (e.g. ``DROP TABLE items``) recreates every table.
+_SCHEMA_TABLES: frozenset[str] = frozenset(
+    {"items", "item_history", "ref_state", "meta", "bulk_tokens", "bulk_rows", "bulk_ask_refs"}
+)
+
+
+def _has_tables(conn: sqlite3.Connection, required: frozenset[str]) -> bool:
+    present = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    return required.issubset(present)
 
 
 @dataclass(frozen=True)
@@ -624,29 +667,54 @@ class NotificationStore:
     def _connect_once(self) -> sqlite3.Connection:
         """One connection attempt: create, migrate, adopt WAL."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        key = _inode_key(self.path)
+        key, non_empty = _inode_key(self.path)
         if key is None:
             # Private before SQLite writes anything: item bodies are the
             # operator's own findings (metrics, PR names, abuse attempts).
             self.path.touch(mode=0o600)
-            key = _inode_key(self.path)
+            key, non_empty = _inode_key(self.path)
+        elif not non_empty:
+            # In-place truncation (``fh.truncate(0)``) preserves the inode while
+            # wiping all pages; drop any stale memo so schema creation runs.
+            _memo_discard(key)
         conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_S)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            if key is not None and _memo_contains(_VERIFIED_WRITE_INODES, key):
-                # Schema, added columns, and WAL mode are already verified for
-                # this exact inode. Keep the cheap primary-key meta lookup so an
-                # external test/operator reset of the backfill flag still runs.
-                if not conn.execute("SELECT 1 FROM meta WHERE k=?", (CLEANUP_META_KEY,)).fetchone():
-                    self._cleanup_remote_backfill(conn)
-                return conn
-            if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
+            if key is not None and non_empty:
+                cached_version = _memo_get(_VERIFIED_WRITE_INODES, key)
+                if cached_version is not None:
+                    current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                    if current_version == cached_version and current_version > 0:
+                        # Schema, added columns, and WAL mode are verified for
+                        # this exact inode & schema_version. Keep the cheap
+                        # primary-key meta lookup so an external reset of the
+                        # backfill flag still runs.
+                        try:
+                            has_cleanup = conn.execute(
+                                "SELECT 1 FROM meta WHERE k=?", (CLEANUP_META_KEY,)
+                            ).fetchone()
+                        except sqlite3.OperationalError as error:
+                            if not _is_missing_table(error):
+                                raise
+                            _memo_discard(key)
+                        else:
+                            if not has_cleanup:
+                                self._cleanup_remote_backfill(conn)
+                            return conn
+                    else:
+                        _memo_discard(key)
+            if int(
+                conn.execute("PRAGMA user_version").fetchone()[0]
+            ) < SCHEMA_VERSION or not _has_tables(conn, _SCHEMA_TABLES):
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     # Re-checked under the lock: two processes racing a fresh
-                    # file both see version 0, and only the winner creates.
-                    if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
+                    # or schema-reset file both see version < SCHEMA_VERSION or
+                    # missing tables, and only the winner creates.
+                    if int(
+                        conn.execute("PRAGMA user_version").fetchone()[0]
+                    ) < SCHEMA_VERSION or not _has_tables(conn, _SCHEMA_TABLES):
                         for statement in _SCHEMA:
                             conn.execute(statement)
                         conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES ('next_seq', '1')")
@@ -661,14 +729,15 @@ class NotificationStore:
             self._ensure_columns(conn)
             self._cleanup_remote_backfill(conn)
             wal_ok = self._adopt_wal(conn)
-            verified_key = _inode_key(self.path)
-            if verified_key is not None:
-                _memo_add(_VERIFIED_READ_INODES, verified_key)
+            schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            verified_key, verified_non_empty = _inode_key(self.path)
+            if verified_key is not None and verified_non_empty and schema_version > 0:
+                _memo_set(_VERIFIED_READ_INODES, verified_key, schema_version)
                 if wal_ok:
-                    _memo_add(_VERIFIED_WRITE_INODES, verified_key)
+                    _memo_set(_VERIFIED_WRITE_INODES, verified_key, schema_version)
             return conn
         except sqlite3.DatabaseError as error:
-            if _is_corrupt(error):
+            if _is_corrupt(error) or _is_missing_table(error):
                 _memo_evict_path(self.path)
             conn.close()
             raise
@@ -888,8 +957,13 @@ class NotificationStore:
         a machine where no agent has notified yet, and a reader that created it
         would move the doorbell it is about to be woken by.
         """
-        key = _inode_key(self.path)
+        key, non_empty = _inode_key(self.path)
         if key is None:
+            return None
+        if not non_empty:
+            # A 0-byte placeholder or in-place truncated file has no tables;
+            # evict any stale memo and answer empty without creating tables.
+            _memo_discard(key)
             return None
         conn = sqlite3.connect(
             f"{self.path.as_uri()}?mode=ro", uri=True, timeout=_CONNECT_TIMEOUT_S
@@ -897,10 +971,21 @@ class NotificationStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-            if _memo_contains(_VERIFIED_READ_INODES, key):
-                return conn
+            cached_version = _memo_get(_VERIFIED_READ_INODES, key)
+            if cached_version is not None:
+                current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if current_version == cached_version and current_version > 0:
+                    return conn
+                _memo_discard(key)
             if int(conn.execute("PRAGMA user_version").fetchone()[0]) < 1:
                 # A placeholder a first writer has not populated yet.
+                _memo_discard(key)
+                conn.close()
+                return None
+            if not _has_tables(conn, _READ_TABLES):
+                # Same-inode schema reset (e.g. ``DROP TABLE items``) leaves a
+                # non-empty file without core tables; stay read-only and report empty.
+                _memo_discard(key)
                 conn.close()
                 return None
             # AN OLD STORE IS NOT A READ ERROR (R5-1 review, MAJOR). A reader
@@ -914,9 +999,11 @@ class NotificationStore:
             if any(column not in present for column, _ in _ADDED_COLUMNS):
                 conn.close()
                 return self._connect_once()
-            _memo_add(_VERIFIED_READ_INODES, key)
+            schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            if schema_version > 0:
+                _memo_set(_VERIFIED_READ_INODES, key, schema_version)
         except sqlite3.DatabaseError as error:
-            if _is_corrupt(error):
+            if _is_corrupt(error) or _is_missing_table(error):
                 _memo_evict_path(self.path)
             conn.close()
             raise
@@ -945,25 +1032,46 @@ class NotificationStore:
 
     def _write(self, body: Callable[[sqlite3.Connection], _T], what: str) -> _T:
         def run() -> _T:
-            with closing(self._connect()) as conn:
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    return body(conn)
+            for attempt in range(2):
+                with closing(self._connect()) as conn:
+                    try:
+                        with conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            return body(conn)
+                    except sqlite3.OperationalError as error:
+                        if _is_missing_table(error) and attempt == 0:
+                            _memo_evict_path(self.path)
+                            continue
+                        raise
+                    except sqlite3.DatabaseError as error:
+                        if _is_corrupt(error):
+                            _memo_evict_path(self.path)
+                        raise
+            raise RuntimeError("unreachable")  # pragma: no cover
 
         return self._retry(run, what)
 
     def _read(self, body: Callable[[sqlite3.Connection], _T], empty: _T, what: str) -> _T:
         def run() -> _T:
-            conn = self._connect_read_only()
-            if conn is None:
-                return empty
-            with closing(conn):
-                try:
-                    return body(conn)
-                except sqlite3.DatabaseError as error:
-                    if _is_corrupt(error):
-                        _memo_evict_path(self.path)
-                    raise
+            for attempt in range(2):
+                conn = self._connect_read_only()
+                if conn is None:
+                    return empty
+                with closing(conn):
+                    try:
+                        return body(conn)
+                    except sqlite3.OperationalError as error:
+                        if _is_missing_table(error):
+                            _memo_evict_path(self.path)
+                            if attempt == 0:
+                                continue
+                            return empty
+                        raise
+                    except sqlite3.DatabaseError as error:
+                        if _is_corrupt(error):
+                            _memo_evict_path(self.path)
+                        raise
+            return empty
 
         return self._retry(run, what)
 

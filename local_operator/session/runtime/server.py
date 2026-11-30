@@ -1346,13 +1346,18 @@ def _idle_refusal_reason(handle: Any) -> str:
 ASK_LANE_CAPABILITY = "ask-lane-v1"
 
 #: Live gate answers (``approval_answer``, ``ask_answer``) resolve an in-memory
-#: pending waiter in O(1) and must never stall behind a parked prompt or slow
-#: slash command on ``conn.op_chain``.
+#: pending waiter in O(1), and ``operator_challenge`` mints a single-use
+#: connection-local nonce before operator-signed ``approval_answer`` /
+#: ``bridge_decide`` / authority-increasing requests. None of them touch the
+#: session turn loop, and none may stall behind a parked prompt or slow slash
+#: command on ``conn.op_chain`` (``_MAX_CHALLENGES_PER_CONN``,
+#: ``_MAX_LIVE_CHALLENGES``, single-use ``pop``, and ``site_card_verified``
+#: checks inside the ``operator_challenge`` handler remain unchanged).
 #:
 #: Everything else keeps its place in the chain, because ordering is what stops
 #: two mutations interleaving. An exempt op never becomes the chain head — see
 #: :meth:`RuntimeServer._dispatch_frame`.
-_UNCHAINED_OPS = frozenset({"ping", "abort", "approval_answer", "ask_answer"})
+_UNCHAINED_OPS = frozenset({"ping", "abort", "approval_answer", "ask_answer", "operator_challenge"})
 
 #: Queued-ask control mutations routed onto :attr:`_ClientConn.ask_chain`.
 #:

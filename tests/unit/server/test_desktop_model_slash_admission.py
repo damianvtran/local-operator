@@ -752,3 +752,329 @@ async def test_cold_local_setting_switch_delegates_to_applier_offline_without_sp
         receipts = getattr(app.state, "desktop_receipts", None)
         if receipts is not None:
             receipts.close()
+
+
+def _build_cold_command_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    current_model: str | None = "openai/o3",
+    existing_slots: dict[str, dict[str, Any]] | None = None,
+    seen_requests: set[str] | None = None,
+    raise_replaced: bool = False,
+) -> tuple[FastAPI, Any]:
+    from local_operator.server.utils.settings_intents import Current, RequestReplaced
+
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+
+    class _ColdRemote:
+        is_cold = True
+
+        async def bind_runtime(self, **_kwargs: Any) -> None:
+            raise AssertionError("cold setting switch must not spawn or bind a runtime")
+
+    class _ColdBridge:
+        def __init__(self) -> None:
+            self.remote = _ColdRemote()
+            self.remote_row = None
+
+        async def refresh_watch(self) -> None:
+            return None
+
+    class _ColdPool:
+        def __init__(self) -> None:
+            self.bridge = _ColdBridge()
+            self.bumped = 0
+
+        @contextlib.asynccontextmanager
+        async def session(self, session_id: str, *, read: bool = False):
+            del read
+            assert session_id == SESSION
+            yield self.bridge
+
+        def bump_list_epoch(self) -> None:
+            self.bumped += 1
+
+    class _Driver:
+        async def current(self, session_id: str) -> Current:
+            assert session_id == SESSION
+            return Current(model=current_model, effort=None, fast=False)
+
+    class _Applier:
+        def __init__(self) -> None:
+            self.driver = _Driver()
+            self.slots: dict[str, dict[str, Any]] = dict(existing_slots or {})
+            self.seen: set[str] = set(seen_requests or set())
+            self.submitted: list[dict[str, Any]] = []
+            self._gen = 0
+
+        async def snapshot(self, session_id: str) -> dict[str, dict[str, Any]]:
+            return {session_id: dict(self.slots)}
+
+        async def seen_request(self, session_id: str, request_id: str) -> bool:
+            assert session_id == SESSION
+            return request_id in self.seen
+
+        async def submit(
+            self,
+            session_id: str,
+            *,
+            kind: str,
+            value: Any,
+            effort: str | None = None,
+            request_id: str,
+            base: Any = None,
+        ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
+            if raise_replaced:
+                raise RequestReplaced("superseded while validating")
+            self._gen += 1
+            slot = {
+                "kind": kind,
+                "value": value,
+                "effort": effort,
+                "request_id": request_id,
+                "generation": self._gen,
+                "state": "pending",
+            }
+            self.slots[kind] = slot
+            self.seen.add(request_id)
+            self.submitted.append({**slot, "session_id": session_id, "base": base})
+            return True, slot, dict(self.slots)
+
+    app = FastAPI()
+    app.state.config_manager = ConfigManager(tmp_path)
+    applier = _Applier()
+    app.state.desktop_sessions = _ColdPool()
+    app.state.settings_applier = applier
+    app.include_router(desktop_sessions.router)
+    return app, applier
+
+
+@pytest.mark.asyncio
+async def test_cold_invalid_model_retry_same_request_id_never_strands_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refusing a cold /model switch leaves no NULL receipt; same request_id retries as 422."""
+    app, applier = _build_cold_command_app(tmp_path, monkeypatch)
+    req_id = "66666666-6666-4666-8666-666666666661"
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            for _ in range(2):
+                resp = await client.post(
+                    f"/v1/desktop/sessions/{SESSION}/commands",
+                    json={
+                        "request_id": req_id,
+                        "command": "model",
+                        "args": "bogus/nonexistent-model",
+                        "images": [],
+                    },
+                )
+                assert resp.status_code == 422, resp.text
+                assert resp.json()["detail"]["code"] == "model_unknown"
+        assert applier.submitted == []
+        assert not (tmp_path / "desktop-receipts.db").exists()
+    finally:
+        receipts = getattr(app.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_effort_on_unconfigured_slash_model_and_invalid_effort_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh Current(model='/') accepts valid effort and rejects bogus effort without 409."""
+    # 1. Valid `/effort high` on a fresh unconfigured session (`Current(model="/")`) succeeds.
+    app, applier = _build_cold_command_app(tmp_path / "slash", monkeypatch, current_model="/")
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            ok = await client.post(
+                f"/v1/desktop/sessions/{SESSION}/commands",
+                json={
+                    "request_id": "66666666-6666-4666-8666-666666666662",
+                    "command": "effort",
+                    "args": "high",
+                    "images": [],
+                },
+            )
+            assert ok.status_code == 200, ok.text
+            res = ok.json()["result"]["result"]
+            assert res["kind"] == "notice"
+            assert res["text"] == "queued"
+            assert res["data"]["queued"] is True
+            assert len(applier.submitted) == 1
+            assert applier.submitted[0]["kind"] == "effort"
+            assert applier.submitted[0]["value"] == "high"
+    finally:
+        receipts = getattr(app.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()
+
+    # 2. Invalid effort token when target is "", "/", or None is refused with 422 (never 200/409).
+    for idx, unresolved in enumerate(("", "/", None)):
+        case_root = tmp_path / f"bad-effort-{idx}"
+        bad_app, bad_applier = _build_cold_command_app(
+            case_root, monkeypatch, current_model=unresolved
+        )
+        req_id = f"66666666-6666-4666-8666-66666666667{idx}"
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=bad_app),
+                base_url="http://localhost",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as client:
+                for _ in range(2):
+                    resp = await client.post(
+                        f"/v1/desktop/sessions/{SESSION}/commands",
+                        json={
+                            "request_id": req_id,
+                            "command": "effort",
+                            "args": "definitely_invalid_effort",
+                            "images": [],
+                        },
+                    )
+                    assert resp.status_code == 422, resp.text
+                    assert resp.json()["detail"]["code"] == "effort_unsupported"
+            assert bad_applier.submitted == []
+        finally:
+            receipts = getattr(bad_app.state, "desktop_receipts", None)
+            if receipts is not None:
+                receipts.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_command_replay_before_validation_and_superseded_seen_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active slot replay short-circuits validation; superseded seen_request 409s cleanly."""
+    from local_operator.server.routes import desktop_settings_intents
+
+    # 1. Active slot replay succeeds BEFORE validation (even if _validate_model would refuse).
+    replay_id = "66666666-6666-4666-8666-666666666681"
+    app_replay, applier_replay = _build_cold_command_app(
+        tmp_path / "replay",
+        monkeypatch,
+        existing_slots={
+            "model": {
+                "kind": "model",
+                "value": "openai/retired-model",
+                "effort": "high",
+                "request_id": replay_id,
+                "generation": 7,
+                "state": "pending",
+            }
+        },
+        seen_requests={replay_id},
+    )
+
+    async def fail_validate(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("validation must not run on an already-admitted replay")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop_settings_intents, "_validate_model", fail_validate)
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app_replay),
+                base_url="http://localhost",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as client:
+                resp = await client.post(
+                    f"/v1/desktop/sessions/{SESSION}/commands",
+                    json={
+                        "request_id": replay_id,
+                        "command": "model",
+                        "args": "openai/retired-model high",
+                        "images": [],
+                    },
+                )
+                assert resp.status_code == 200, resp.text
+                res = resp.json()["result"]["result"]
+                assert res["data"] == {
+                    "queued": True,
+                    "request_id": replay_id,
+                    "intent_id": f"{SESSION}:model:7",
+                }
+                assert applier_replay.submitted == []
+        finally:
+            receipts = getattr(app_replay.state, "desktop_receipts", None)
+            if receipts is not None:
+                receipts.close()
+
+    # 2. Superseded request_id already in seen_request returns 409 generation_moved without
+    # stranding a receipt; retrying returns the same 409 generation_moved.
+    stale_id = "66666666-6666-4666-8666-666666666682"
+    app_stale, applier_stale = _build_cold_command_app(
+        tmp_path / "stale",
+        monkeypatch,
+        existing_slots={
+            "model": {
+                "kind": "model",
+                "value": "openai/o3",
+                "effort": None,
+                "request_id": "66666666-6666-4666-8666-666666666699",
+                "generation": 8,
+                "state": "pending",
+            }
+        },
+        seen_requests={stale_id, "66666666-6666-4666-8666-666666666699"},
+    )
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_stale),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            for _ in range(2):
+                resp = await client.post(
+                    f"/v1/desktop/sessions/{SESSION}/commands",
+                    json={
+                        "request_id": stale_id,
+                        "command": "model",
+                        "args": "openai/o3",
+                        "images": [],
+                    },
+                )
+                assert resp.status_code == 409, resp.text
+                assert resp.json()["detail"]["code"] == "generation_moved"
+        assert applier_stale.submitted == []
+    finally:
+        receipts = getattr(app_stale.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()
+
+    # 3. RequestReplaced raised inside applier.submit releases the receipt via Unclaimed so
+    # retries still receive 409 generation_moved (never 409 ReceiptConflict).
+    race_id = "66666666-6666-4666-8666-666666666683"
+    app_race, _ = _build_cold_command_app(tmp_path / "race", monkeypatch, raise_replaced=True)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_race),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            for _ in range(2):
+                resp = await client.post(
+                    f"/v1/desktop/sessions/{SESSION}/commands",
+                    json={
+                        "request_id": race_id,
+                        "command": "model",
+                        "args": "openai/o3",
+                        "images": [],
+                    },
+                )
+                assert resp.status_code == 409, resp.text
+                assert resp.json()["detail"]["code"] == "generation_moved"
+    finally:
+        receipts = getattr(app_race.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()

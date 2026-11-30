@@ -3466,6 +3466,7 @@ async def create_session(body: CreateSession, request: Request):
             await asyncio.to_thread(
                 _seed_created_peer_row, host(request).root, body.peer, peer_reply
             )
+            _bump_list_epoch(host(request))
             return created
         pool = host(request)
         target = body.target.model_dump() if body.target else None
@@ -5316,6 +5317,48 @@ def _parse_cold_setting_switch(command: str, args: str) -> tuple[str, Any, str |
     return None
 
 
+def _resolved_model_selector(candidate: str | None) -> str | None:
+    """Return a well-formed ``provider/model_id`` selector, or ``None``.
+
+    ``BridgeDriver.current()`` returns ``Current(model="/")`` on a fresh
+    unconfigured install where neither the session nor ``config.yml`` specifies
+    a default model. Passing ``"/"`` to ``_validate_model`` would refuse valid
+    ``/effort`` picks as ``model_unknown: "/"``, so any candidate missing either
+    side of ``/`` is treated as unresolved.
+    """
+    if not candidate:
+        return None
+    provider, sep, model_id = candidate.partition("/")
+    if not sep or not provider.strip() or not model_id.strip():
+        return None
+    return f"{provider.strip()}/{model_id.strip()}"
+
+
+def _cold_queued_command_payload(
+    command_name: str,
+    session_id: str,
+    kind: str,
+    slot: Mapping[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
+    """Build the immediate ``CommandReceipt`` payload for a queued cold setting switch."""
+    intent_id = f"{session_id}:{kind}:{slot.get('generation', 0)}"
+    queued_outcome = SlashResult(
+        kind="notice",
+        text="queued",
+        style="info",
+        data={
+            "queued": True,
+            "request_id": request_id,
+            "intent_id": intent_id,
+        },
+    )
+    return {
+        "command": command_name,
+        "result": queued_outcome.model_dump(mode="json"),
+    }
+
+
 def _has_runtime_record(root: pathlib.Path, session_id: str) -> bool:
     """Whether a live PID or non-stale discovery record exists for ``session_id``.
 
@@ -5403,101 +5446,130 @@ async def command(session_id: str, body: Command, request: Request):
         raise HTTPException(422, refusal)
     pool = host(request)
     async with errors(request), pool.session(session_id) as bridge:
+        receipt_key = session_id + ":" + body.request_id
+        is_native_only = (
+            (spec.name == "team" and (body.args == "chart" or body.args.startswith("chart ")))
+            or (
+                spec.name == "approvals"
+                and (body.args == "default" or body.args.startswith("default "))
+            )
+            or spec.name not in OWNER_COMMANDS
+            or (
+                not body.args
+                and spec.name
+                in {"rename", "model", "effort", "fast", "approvals", "team", "agent", "loop"}
+            )
+        )
+        deferrable = (
+            not is_native_only
+            and _is_deferrable_setting_switch(spec.name, body.args)
+            and not body.bridge_ack
+            and not body.images
+        )
+        # On genuinely cold local sessions (no bound owner AND no live/stale
+        # runtime record on disk) with a configured SettingsApplier, run the
+        # replay-before-validation check, ``seen_request`` guard, and offline
+        # model/effort/fast validation BEFORE claiming ``DesktopReceipts`` so a
+        # 422 or 409 refusal never strands an unfinished ``NULL`` receipt row.
+        applier = getattr(request.app.state, "settings_applier", None) or getattr(
+            request.app.state, "settings_intents", None
+        )
+        cold_submit: tuple[Any, str, Any, str | None, Any] | None = None
+        if (
+            deferrable
+            and applier is not None
+            and bridge.remote is not None
+            and bool(getattr(bridge.remote, "is_cold", False))
+            and getattr(bridge, "remote_row", None) is None
+        ):
+            parsed = _parse_cold_setting_switch(spec.name, body.args)
+            if (
+                parsed is not None
+                and not await run_interactive(request.app, receipts(request).recorded, receipt_key)
+                and not await run_interactive(
+                    request.app, _has_runtime_record, store_root(request), session_id
+                )
+            ):
+                from local_operator.model.effort import TIER_EFFORTS
+                from local_operator.server.routes import desktop_settings_intents
+                from local_operator.server.utils.settings_intents import (
+                    ACTIVE_STATES,
+                    Current,
+                )
+
+                kind, value, effort_arg = parsed
+                existing = (await applier.snapshot(session_id)).get(session_id, {})
+                replay = existing.get(kind)
+                if replay is None or replay.get("request_id") != body.request_id:
+                    seen_fn = getattr(applier, "seen_request", None)
+                    if seen_fn is not None and await seen_fn(session_id, body.request_id):
+                        raise desktop_settings_intents._generation_moved()
+                if replay is not None and replay.get("request_id") == body.request_id:
+                    # Replay precedes catalogue/target validation (matching
+                    # ``desktop_settings_intents.submit_settings_intent``): a
+                    # cached row disappearing after durable admission must not
+                    # turn a retry into a refusal.
+                    return reply(
+                        _cold_queued_command_payload(
+                            spec.name, session_id, kind, replay, body.request_id
+                        )
+                    )
+                try:
+                    current = await applier.driver.current(session_id)
+                except Exception:  # noqa: BLE001 — validate what we can without a reading
+                    current = Current()
+                model_slot = existing.get("model")
+                raw_target = (
+                    str(model_slot["value"])
+                    if model_slot and model_slot.get("state") in ACTIVE_STATES
+                    else current.model
+                )
+                target = _resolved_model_selector(raw_target)
+                if kind == "model":
+                    await desktop_settings_intents._validate_model(str(value), effort_arg)
+                elif kind == "effort":
+                    if target is not None:
+                        await desktop_settings_intents._validate_model(target, str(value))
+                    elif str(value) not in TIER_EFFORTS:
+                        raise HTTPException(
+                            422,
+                            _wd.effort_not_in_levels(
+                                model=spec.name,
+                                levels=", ".join(TIER_EFFORTS),
+                                effort=str(value),
+                            ).envelope(code="effort_unsupported"),
+                        )
+                elif kind == "fast" and value is True:
+                    if target is not None:
+                        await desktop_settings_intents._validate_fast(target)
+                cold_submit = (applier, kind, value, effort_arg, current.of(kind))
 
         async def execute():
-            if (
-                (spec.name == "team" and (body.args == "chart" or body.args.startswith("chart ")))
-                or (
-                    spec.name == "approvals"
-                    and (body.args == "default" or body.args.startswith("default "))
-                )
-                or spec.name not in OWNER_COMMANDS
-                or (
-                    not body.args
-                    and spec.name
-                    in {"rename", "model", "effort", "fast", "approvals", "team", "agent", "loop"}
-                )
-            ):
+            if is_native_only:
                 return {"command": spec.name, "result": native_action(spec, session_id, body.args)}
+            if cold_submit is not None:
+                from local_operator.server.utils.desktop_receipts import Unclaimed
+                from local_operator.server.utils.settings_intents import RequestReplaced
+
+                cold_applier, kind, value, effort_arg, base = cold_submit
+                try:
+                    _created, slot, _slots = await cold_applier.submit(
+                        session_id,
+                        kind=kind,
+                        value=value,
+                        effort=effort_arg if kind == "model" else None,
+                        request_id=body.request_id,
+                        base=base,
+                    )
+                except RequestReplaced:
+                    # Release the unfinished receipt claim inside the journal's
+                    # lock so a concurrent superseding race never strands a NULL row.
+                    raise Unclaimed({"__generation_moved__": True}) from None
+                _bump_list_epoch(pool)
+                return _cold_queued_command_payload(
+                    spec.name, session_id, kind, slot, body.request_id
+                )
             assert bridge.remote is not None
-            deferrable = (
-                _is_deferrable_setting_switch(spec.name, body.args)
-                and not body.bridge_ack
-                and not body.images
-            )
-            # On genuinely cold local sessions (no bound owner AND no live/stale
-            # runtime record on disk) with a configured SettingsApplier, validate
-            # offline with the exact settings-intent validators and queue the
-            # intent in the background rather than blocking HTTP 200 on an inline
-            # runtime spawn.
-            applier = getattr(request.app.state, "settings_applier", None) or getattr(
-                request.app.state, "settings_intents", None
-            )
-            if (
-                deferrable
-                and applier is not None
-                and bool(getattr(bridge.remote, "is_cold", False))
-                and getattr(bridge, "remote_row", None) is None
-            ):
-                parsed = _parse_cold_setting_switch(spec.name, body.args)
-                if parsed is not None and not await run_interactive(
-                    request.app, _has_runtime_record, store_root(request), session_id
-                ):
-                    from local_operator.server.routes import desktop_settings_intents
-                    from local_operator.server.utils.settings_intents import (
-                        ACTIVE_STATES,
-                        Current,
-                        RequestReplaced,
-                    )
-
-                    kind, value, effort_arg = parsed
-                    existing = (await applier.snapshot(session_id)).get(session_id, {})
-                    try:
-                        current = await applier.driver.current(session_id)
-                    except Exception:  # noqa: BLE001 — validate what we can without a reading
-                        current = Current()
-                    model_slot = existing.get("model")
-                    target = (
-                        str(model_slot["value"])
-                        if model_slot and model_slot.get("state") in ACTIVE_STATES
-                        else current.model
-                    )
-                    if kind == "model":
-                        await desktop_settings_intents._validate_model(str(value), effort_arg)
-                    elif kind == "effort":
-                        if target:
-                            await desktop_settings_intents._validate_model(target, str(value))
-                    elif kind == "fast" and value is True:
-                        if target:
-                            await desktop_settings_intents._validate_fast(target)
-                    try:
-                        _created, slot, _slots = await applier.submit(
-                            session_id,
-                            kind=kind,
-                            value=value,
-                            effort=effort_arg if kind == "model" else None,
-                            request_id=body.request_id,
-                            base=current.of(kind),
-                        )
-                    except RequestReplaced:
-                        raise desktop_settings_intents._generation_moved() from None
-                    _bump_list_epoch(pool)
-                    intent_id = f"{session_id}:{kind}:{slot.get('generation', 0)}"
-                    queued_outcome = SlashResult(
-                        kind="notice",
-                        text="queued",
-                        style="info",
-                        data={
-                            "queued": True,
-                            "request_id": body.request_id,
-                            "intent_id": intent_id,
-                        },
-                    )
-                    return {
-                        "command": spec.name,
-                        "result": queued_outcome.model_dump(mode="json"),
-                    }
-
             await bridge.remote.bind_runtime()
             pending_watch = _schedule_bridge_refresh_watch(bridge)
             if pending_watch is not None:
@@ -5611,11 +5683,12 @@ async def command(session_id: str, body: Command, request: Request):
             _bump_list_epoch(pool)
             return {"command": spec.name, "result": result}
 
-        return reply(
-            await receipts(request).run(
-                session_id + ":" + body.request_id, body.model_dump(), execute
-            )
-        )
+        receipt_outcome = await receipts(request).run(receipt_key, body.model_dump(), execute)
+        if receipt_outcome.get("__generation_moved__"):
+            from local_operator.server.routes import desktop_settings_intents
+
+            raise desktop_settings_intents._generation_moved()
+        return reply(receipt_outcome)
 
 
 async def decode_images(images: list[Image]):
@@ -7026,6 +7099,7 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
                     "background_jobs": _running_work_counts(bridge.remote.frontend_state)[1],
                 }
             receipt = await bridge.remote.interrupt()
+            _bump_list_epoch(host(request))
             # Read AGAIN, after the press: "what survived" is a different question
             # from "was there work", and the children settle in between.
             children_running, background_jobs = _running_work_counts(bridge.remote.frontend_state)
@@ -7113,7 +7187,9 @@ async def cancel_job(session_id: str, job_id: JobId, request: Request) -> Any:
     """
     async with errors(request), host(request).session(session_id) as bridge:
         assert bridge.remote is not None
-        return reply(await _cancel_job_on_owner(bridge, session_id, job_id))
+        cancelled = await _cancel_job_on_owner(bridge, session_id, job_id)
+        _bump_list_epoch(host(request))
+        return reply(cancelled)
 
 
 async def _cancel_job_on_owner(bridge: Any, session_id: str, job_id: str) -> dict[str, Any]:
@@ -7346,11 +7422,11 @@ async def supplement_cancel(
     """
     async with errors(request), host(request).session(session_id) as bridge:
         assert bridge.remote is not None
-        return reply(
-            await _supplement_receipt(
-                bridge.remote, session_id=session_id, op="cancel", anchor=body.anchor, job=job
-            )
+        outcome = await _supplement_receipt(
+            bridge.remote, session_id=session_id, op="cancel", anchor=body.anchor, job=job
         )
+        _bump_list_epoch(host(request))
+        return reply(outcome)
 
 
 @router.post(
@@ -7384,16 +7460,16 @@ async def supplement_steer(
     """
     async with errors(request), host(request).session(session_id) as bridge:
         assert bridge.remote is not None
-        return reply(
-            await _supplement_receipt(
-                bridge.remote,
-                session_id=session_id,
-                op="steer",
-                anchor=body.anchor,
-                job=job,
-                text=body.text,
-            )
+        outcome = await _supplement_receipt(
+            bridge.remote,
+            session_id=session_id,
+            op="steer",
+            anchor=body.anchor,
+            job=job,
+            text=body.text,
         )
+        _bump_list_epoch(host(request))
+        return reply(outcome)
 
 
 @router.post(
@@ -7415,11 +7491,11 @@ async def supplement_restart(
     """
     async with errors(request), host(request).session(session_id) as bridge:
         assert bridge.remote is not None
-        return reply(
-            await _supplement_receipt(
-                bridge.remote, session_id=session_id, op="restart", anchor=body.anchor, job=job
-            )
+        outcome = await _supplement_receipt(
+            bridge.remote, session_id=session_id, op="restart", anchor=body.anchor, job=job
         )
+        _bump_list_epoch(host(request))
+        return reply(outcome)
 
 
 @router.post(
