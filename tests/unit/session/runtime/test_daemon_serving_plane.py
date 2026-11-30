@@ -161,13 +161,18 @@ def _request(
         sock.close()
 
 
-def _sample_states(samples: list[tuple[str, float]], stop: threading.Event) -> None:
+def _sample_states(
+    samples: list[tuple[str, float]],
+    stop: threading.Event,
+    *,
+    interval_s: float = 2.0,
+) -> None:
     while not stop.is_set():
         found = registry.scan()
         if found:
             record, state = found[0]
             samples.append((state, max(0.0, time.time() - record.heartbeat_at)))
-        time.sleep(2.0)
+        time.sleep(interval_s)
 
 
 async def _let_the_server_settle() -> None:
@@ -198,15 +203,32 @@ async def _boot(tmp_path: Path, stream: Any, *, kind: str = "daemon") -> tuple[A
 
 @pytest.mark.asyncio
 async def test_a_busy_session_never_reads_wedged_and_still_answers(
-    isolated_config: Path, tmp_path: Path
+    isolated_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """THE REGRESSION TEST: the operator's sentence, asserted against.
 
     Three readings in one run, because they must all hold DURING the same block:
     the record never reads `wedged`, a fresh dial gets a welcome inside the
     client's own bound, and `ping` answers — while the session's loop is parked
-    in a synchronous step of 50 s.
+    in a synchronous step longer than `HEARTBEAT_TIMEOUT_S`.
     """
+    from local_operator.session.runtime import control as runtime_control
+    from local_operator.session.runtime import server as runtime_server
+    from local_operator.session.runtime import types as runtime_types
+
+    # Scale the heartbeat interval and timeout proportionally so a 1.5 s
+    # synchronous block (2.5x timeout — tighter relative discrimination than
+    # 50 s / 45 s) still triggers ``wedged`` if the serving plane shares the
+    # blocked session loop, without sleeping 50 wall seconds per CI run.
+    beat_interval_s = 0.2
+    beat_timeout_s = 0.6
+    block_s = 1.5
+    assert beat_timeout_s <= HEARTBEAT_TIMEOUT_S
+    for mod in (runtime_types, runtime_server, registry):
+        monkeypatch.setattr(mod, "HEARTBEAT_INTERVAL_S", beat_interval_s)
+    for mod in (runtime_types, registry, runtime_control):
+        monkeypatch.setattr(mod, "HEARTBEAT_TIMEOUT_S", beat_timeout_s)
+
     session, _handle, runtime = await _boot(tmp_path, _recording_stream([]))
     try:
         record = runtime.record
@@ -219,22 +241,27 @@ async def test_a_busy_session_never_reads_wedged_and_still_answers(
         samples: list[tuple[str, float]] = []
         stop = threading.Event()
         sampler = threading.Thread(
-            target=_sample_states, args=(samples, stop), name="p3a-sampler", daemon=True
+            target=_sample_states,
+            args=(samples, stop),
+            kwargs={"interval_s": 0.15},
+            name="p3a-sampler",
+            daemon=True,
         )
         sampler.start()
 
         results: dict[str, Any] = {}
 
         def during_the_block() -> None:
-            time.sleep(1.0)
+            time.sleep(0.25)
             results["welcome"] = _dial(record)
             results["ping"] = _request(record, {"op": "ping", "req": 7})
 
         worker = threading.Thread(target=during_the_block, name="p3a-client", daemon=True)
         worker.start()
         # The step itself: the SESSION's loop (this test's loop) is held for
-        # BLOCK_S while everything above keeps running on the other plane.
-        time.sleep(BLOCK_S)
+        # ``block_s`` (> 2x ``beat_timeout_s``) while everything above keeps
+        # running on the other plane.
+        time.sleep(block_s)
         worker.join(timeout=2 * ACK_TIMEOUT_S)
         stop.set()
         sampler.join(timeout=5)
@@ -242,7 +269,7 @@ async def test_a_busy_session_never_reads_wedged_and_still_answers(
         states = {state for state, _age in samples}
         assert samples, "the sampler never read a record"
         assert "wedged" not in states, f"the beat went stale while the turn worked: {samples}"
-        assert max(age for _state, age in samples) < HEARTBEAT_TIMEOUT_S
+        assert max(age for _state, age in samples) < beat_timeout_s
 
         welcome, welcome_s = results["welcome"]
         assert welcome is not None and welcome.get("op") == "projection"

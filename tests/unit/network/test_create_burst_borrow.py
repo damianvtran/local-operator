@@ -52,15 +52,19 @@ from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by im
     devices,
 )
 
-#: The creates' first-turn wait here: far enough past the borrower's deadline
-#: that a borrow queued behind the creates' workers cannot be served in time.
-_WAIT_S = 15.0
+#: Scaled borrower deadline and creates' first-turn wait: preserves the same
+#: discrimination (every create holds its worker well past the borrower's
+#: deadline, so a borrow queued behind the creates' workers still fails as
+#: ``owner_offline``) without sleeping 35+ wall seconds across both parametrized
+#: cells.
+_DEADLINE_S = 2.0
+_WAIT_S = 5.0
 
 
 class _LongTurn(_TimedHandle):
     """A first turn that outlives the wait, so every create holds its worker."""
 
-    delay_s = _WAIT_S + 3.0
+    delay_s = _WAIT_S + 1.5
 
 
 @pytest.mark.parametrize("creates", [4, 6])
@@ -69,8 +73,9 @@ def test_a_borrow_during_a_burst_of_slow_creates_is_served(
 ) -> None:
     rig: Any = request.getfixturevalue("mesh")
     _server_a, _server_b, host, port = request.getfixturevalue("devices")
-    # The borrow goes out ~4 s into the burst; a queued one must outwait 8 s.
-    assert _WAIT_S - 5.0 > CLIENT_DEADLINE_S, "the rig must hold creates past the deadline"
+    # The borrow goes out ~1.2 s into the burst; a queued one must outwait _DEADLINE_S.
+    assert _DEADLINE_S <= CLIENT_DEADLINE_S
+    assert _WAIT_S - 2.0 > _DEADLINE_S, "the rig must hold creates past the deadline"
     _share(rig)
     assert _pulled_or_held(rig, STUB_PROVIDER)
     monkeypatch.setattr(relay, "FIRST_TURN_WAIT_S", _WAIT_S)
@@ -107,10 +112,12 @@ def test_a_borrow_during_a_burst_of_slow_creates_is_served(
         # still inside its turn wait when the borrow below is issued.
         for worker in workers:
             worker.start()
-            time.sleep(0.4)
-        time.sleep(1.0)
+            time.sleep(0.15)
+        time.sleep(0.3)
         asked = time.monotonic()
-        grant = _borrower_client(rig).request_grant_sync(STUB_PROVIDER, session_id="burst-borrow")
+        client = _borrower_client(rig)
+        client.deadline_s = _DEADLINE_S
+        grant = client.request_grant_sync(STUB_PROVIDER, session_id="burst-borrow")
         latency = time.monotonic() - asked
         for worker in workers:
             worker.join(timeout=hop + 5.0)
@@ -125,7 +132,7 @@ def test_a_borrow_during_a_burst_of_slow_creates_is_served(
         shown = turn.get("turn") if isinstance(turn, dict) else None
         print(f"  create {req}: {finished.get(req, -1):.1f}s {reply and reply.get('op')} {shown}")
     assert isinstance(grant, Grant), grant
-    assert latency < CLIENT_DEADLINE_S, latency
+    assert latency < _DEADLINE_S, latency
     # EVERY CREATE GOT A RECEIPT: an ack with its turn's state, or the lane's own
     # sentence — never ``None``, which the CLI prints as "stopped answering".
     assert sorted(replies) == [700 + i for i in range(creates)], replies
