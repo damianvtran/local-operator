@@ -62,7 +62,9 @@ from local_operator.session.runtime import registry
 from tests.e2e.harness import NO_NOTIFY_ENV
 from tests.e2e.test_runtime_refresh_e2e import (
     ARMED_HOLD_S,
+    _parked_bash_pgid,
     _parked_sleep_pids,
+    _reap_parked_bash,
     _release_parked_sleep,
 )
 from tests.e2e.watchdog import bounded
@@ -463,6 +465,7 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
     update_mod.write_stable_launchers(first)
 
     child = _spawn(config, session_id, first)
+    parked_pgid = None
     try:
         record = _wait_for_record(config, session_id)
         assert record.pid == child.pid
@@ -494,6 +497,8 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
         )
         parked = _parked_sleep_pids(child.pid, ARMED_HOLD_S)
         assert parked, "the turn must still be executing bash before the first promotion"
+        parked_pgid = _parked_bash_pgid(child)
+        assert parked_pgid is not None, "the parked tool must own a detached process group"
 
         previous = first
         for _ in range(2):
@@ -551,7 +556,10 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
             == recorded
         ), "the install wrote over the tree the runtime is importing from"
     finally:
-        _reap(child)
+        try:
+            _reap_parked_bash(child, parked_pgid)
+        finally:
+            _reap(child)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and signals")

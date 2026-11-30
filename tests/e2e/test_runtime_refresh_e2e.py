@@ -29,6 +29,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -184,7 +185,11 @@ def _descendant_commands(root_pid: int) -> list[tuple[int, str, bool]]:
     empty headers parses the same on macOS and the Linux runner.
     """
     table = subprocess.run(
-        ["ps", "-A", "-o", "pid=,ppid=,args="], capture_output=True, text=True, timeout=30
+        ["ps", "-A", "-o", "pid=,ppid=,args="],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
     ).stdout
     children: dict[int, list[int]] = {}
     commands: dict[int, str] = {}
@@ -211,11 +216,13 @@ def _parked_sleep_pids(root_pid: int, seconds: int) -> list[int]:
     and a wrapper's argv repeats the command line; the leaf is the one that is
     actually sleeping, and the one safe to signal.
     """
-    wanted = f"sleep {seconds}"
     return [
         pid
         for pid, args, leaf in _descendant_commands(root_pid)
-        if leaf and args.strip().split("/")[-1].endswith(wanted)
+        if leaf
+        and len(argv := args.split()) == 2
+        and Path(argv[0]).name == "sleep"
+        and argv[1] == str(seconds)
     ]
 
 
@@ -235,6 +242,48 @@ def _release_parked_sleep(root_pid: int, seconds: int) -> int:
         except ProcessLookupError:
             pass
     return signalled
+
+
+# Give the runtime a chance to reap the tool before reaping the runtime itself.
+BUSY_REAP_TIMEOUT_S = 10
+
+
+def _parked_bash_pgid(child: subprocess.Popen[bytes]) -> int | None:
+    """Prove that the mock sleep belongs to a detached tool of OUR runtime."""
+    if not _alive(child):
+        return None
+    parked = _parked_sleep_pids(child.pid, ARMED_HOLD_S)
+    if len(parked) != 1:
+        return None
+    try:
+        pgid = os.getpgid(parked[0])
+        sid = os.getsid(parked[0])
+    except ProcessLookupError:
+        return None
+    # A descendant cannot join a different session's group. The tool creates
+    # its own session, whose leader PID is also the group ID; neither the
+    # runtime's own group nor an ambiguous process-table match is usable.
+    if pgid == sid and pgid > 1 and pgid not in (child.pid, os.getpgrp()) and _alive(child):
+        return pgid
+    return None
+
+
+def _reap_parked_bash(child: subprocess.Popen[bytes], recorded_pgid: int | None) -> None:
+    # Do not signal a cached PGID after its process might have exited/reused it.
+    # Look under the live test-owned runtime again; this also covers a failure
+    # before the normal path got as far as recording the tool group.
+    pgid = _parked_bash_pgid(child)
+    if pgid is None or (recorded_pgid is not None and recorded_pgid != pgid):
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+        deadline = time.monotonic() + BUSY_REAP_TIMEOUT_S
+        while time.monotonic() < deadline:
+            os.killpg(pgid, 0)
+            time.sleep(0.05)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"test-owned Bash group {pgid} was not reaped by runtime {child.pid}")
 
 
 async def _never_take_over() -> Any:
@@ -867,6 +916,7 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
 
     monkeypatch.setattr(launch, "_spawn_runtime", track_spawn)
     viewer = None
+    parked_pgid = None
     try:
         record = await _wait_for_record(config, session_id)
         old_pid = int(record.pid)
@@ -893,6 +943,8 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
                     await asyncio.sleep(0.05)
                 else:
                     raise AssertionError("the turn never reached its bash tool")
+                parked_pgid = _parked_bash_pgid(child)
+                assert parked_pgid is not None, "the parked tool must own a detached process group"
 
                 _flip(prefix)
                 middle_ref = NEW_MARKER.split()[0][:7]
@@ -963,15 +1015,18 @@ async def test_a_busy_runtime_waits_and_refreshes_when_its_turn_ends(
                     "Hello from the mock provider!" in text
                 ), "the turn that was live during the update must have completed"
     finally:
-        if viewer is not None:
-            try:
-                await viewer.dispose()
-            except Exception:  # noqa: BLE001
-                pass
-        closing.set()
-        for pid in tuple(spawned):
-            kill_group(pid)
-        child.wait(timeout=10)
+        try:
+            _reap_parked_bash(child, parked_pgid)
+        finally:
+            if viewer is not None:
+                try:
+                    await viewer.dispose()
+                except Exception:  # noqa: BLE001
+                    pass
+            closing.set()
+            for pid in tuple(spawned):
+                kill_group(pid)
+            child.wait(timeout=BUSY_REAP_TIMEOUT_S)
 
 
 def test_an_unwatched_idle_runtime_retires_and_spawns_nothing(
