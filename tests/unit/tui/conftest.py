@@ -163,6 +163,7 @@ _SHORT_UI_WORKER_GROUPS = frozenset(
         "bridge-card-body",
         "ask-fleet",
         "ask-fleet-total",
+        "quota-prewarm",
     }
 )
 
@@ -535,16 +536,21 @@ def _install_tui_harness_speedups() -> Iterator[None]:
         await self.pause()
         target: Any = None
         before_region: Any = None
+        click_xy: tuple[int, int] | None = None
         if widget is not None:
             screen = self.app.screen
             target = widget if isinstance(widget, Widget) else screen.query_one(widget)
             before_region = target.region
+            click_xy = (before_region.x + offset[0], before_region.y + offset[1])
         hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
         if (
-            not hit
-            and target is not None
+            target is not None
             and getattr(target, "is_attached", False)
             and target.region != before_region
+            and (
+                not hit
+                or (click_xy is not None and not target.region.contains_point(click_xy))
+            )
         ):
             await self.pause()
             hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
