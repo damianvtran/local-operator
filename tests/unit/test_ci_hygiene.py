@@ -570,11 +570,13 @@ _PR_MATRIX_EXPR_RE = re.compile(
     r"(?:github\.event_name\s*==\s*'pull_request'"
     r"|\(\s*github\.event_name\s*==\s*'pull_request'\s*\|\|\s*"
     r"\(\s*github\.event_name\s*==\s*'schedule'\s*&&\s*"
-    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)\s*\))\s*"
+    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)"
+    r"(?:\s*\|\|\s*needs\.precondition\.outputs\.release_bump_batch\s*==\s*'true')?\s*\))\s*"
     r"&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _DYNAMIC_SHARD_EXPR_RE = re.compile(
-    r"^\$\{\{\s*fromJSON\(\s*needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
+    r"^\$\{\{\s*fromJSON\(\s*(?:needs\.precondition\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*)?"
+    r"needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _PR_BOOL_EXPR_RE = re.compile(r"^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*\}\}$")
 
@@ -1290,10 +1292,11 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
     if "--cov-append" in ordinary_run or ".coverage." in ordinary_run:
         problems.append("the ordinary run must not append or rename coverage data")
     # #4074: shard 0 only, and only when full or a serial-control file is in the tiered plan.
-    if (
-        serial.get("if")
-        != "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false'"
-    ):
+    expected_serial_if = (
+        "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' "
+        "&& needs.precondition.outputs.run_serial_controls != 'false'"
+    )
+    if serial.get("if") != expected_serial_if:
         problems.append(f"the serial step must run on shard 0 only, has if={serial.get('if')!r}")
     if serial.get("continue-on-error"):
         problems.append("the serial step must not continue-on-error")
@@ -3877,12 +3880,14 @@ def test_pr_merge_gate_path_still_runs_every_shard() -> None:
     unit_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
         "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.unit != 'false' && "
-        "needs.changes.outputs.run_unit != 'false'"
+        "needs.changes.outputs.run_unit != 'false' && "
+        "needs.precondition.outputs.run_unit != 'false'"
     )
     e2e_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
         "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.tui != 'false' && "
-        "needs.changes.outputs.run_e2e != 'false'"
+        "needs.changes.outputs.run_e2e != 'false' && "
+        "needs.precondition.outputs.run_e2e != 'false'"
     )
     assert " ".join(jobs["test"]["if"].split()) == unit_gate
     assert " ".join(jobs["tui-e2e"]["if"].split()) == e2e_gate
@@ -5112,8 +5117,11 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
     assert jobs["test"]["outputs"] == {
         "gate_base": "${{ needs.changes.outputs.gate_base }}",
         # #4074: pass-through so `coverage-report` (needs: test only) can skip itself
-        "lane": "${{ needs.changes.outputs.lane }}",
-        "run_coverage": "${{ needs.changes.outputs.run_coverage }}",
+        "lane": "${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}",
+        "run_coverage": (
+            "${{ needs.precondition.outputs.release_bump_batch == 'true' "
+            "&& 'false' || needs.changes.outputs.run_coverage }}"
+        ),
     }
     # The greppable per-job line the requester asked for, and the comment
     # that tells a log reader how to check it.
@@ -6080,3 +6088,79 @@ def test_local_check_changed_runs_folded_i18n_and_budget_checks() -> None:
         {"lint": (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)},
     )
     assert tests_only_cmds["lint"] == (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)
+
+
+def test_ci_release_bump_skip_snippet_executes_cleanly_on_real_git_repo(tmp_path: Path) -> None:
+    """Regression guard: `ci.yml` push-main release-bump skip detects 1-line bumps."""
+    changes_steps = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]["changes"]["steps"]
+    classify_run = next(s["run"] for s in changes_steps if s.get("id") == "classify")
+    pattern = (
+        r'is_bump="\$\(python - "\$RUNNER_TEMP/ci_scope\.py" '
+        r'"\$base" "\$GITHUB_WORKSPACE" <<\'PY\'\n(.*?)\nPY'
+    )
+    m = re.search(pattern, classify_run, re.DOTALL)
+    assert m is not None, "release-bump skip snippet missing from ci.yml classify step"
+    snippet = m.group(1)
+
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def run_git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=git_env, text=True).strip()
+
+    run_git("init", "-b", "main")
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "init")
+    base = run_git("rev-parse", "HEAD")
+
+    # 1-line version bump -> snippet MUST print "true".
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.1"\n', encoding="utf-8")
+    run_git("commit", "-am", "chore(release): bump version to 0.1.1")
+    out = subprocess.check_output(
+        [sys.executable, "-c", snippet, str(REPO / "scripts" / "ci_scope.py"), base, str(tmp_path)],
+        cwd=tmp_path,
+        env=git_env,
+        text=True,
+    ).strip()
+    assert out == "true", f"expected release-bump snippet to print 'true', got {out!r}"
+
+    # Touching an extra file -> snippet MUST print "false".
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    run_git("commit", "-am", "feat: extra file")
+    out2 = subprocess.check_output(
+        [sys.executable, "-c", snippet, str(REPO / "scripts" / "ci_scope.py"), base, str(tmp_path)],
+        cwd=tmp_path,
+        env=git_env,
+        text=True,
+    ).strip()
+    assert out2 == "false", f"expected non-bump snippet to print 'false', got {out2!r}"
+
+
+def test_mobile_web_cache_key_covers_all_build_inputs_across_workflows() -> None:
+    """Every workflow caching `mobile/web/dist` must hash all mobile web inputs (incl. scripts)."""
+    for wf_path in (
+        CI_YML,
+        REPO / ".github" / "workflows" / "release-gate.yml",
+        REPO / ".github" / "workflows" / "publish.yml",
+    ):
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        cache_steps = [
+            step
+            for job in data["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("id") == "mobile_web_cache"
+        ]
+        assert len(cache_steps) == 1, f"{wf_path.name} missing mobile_web_cache step"
+        key = str(cache_steps[0]["with"]["key"])
+        assert "local_operator/mobile/web/**" in key, (wf_path.name, key)
+        assert "!local_operator/mobile/web/dist/**" in key, (wf_path.name, key)
+        assert "!local_operator/mobile/web/node_modules/**" in key, (wf_path.name, key)

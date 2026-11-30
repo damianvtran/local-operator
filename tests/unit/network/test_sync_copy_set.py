@@ -1792,7 +1792,19 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
 }
 
 
-def _derived_constants(source: str) -> dict[str, str]:
+#: Sound prefilter: both `_derived_constants` and `_computed_path_constants`
+#: match ONLY module-level Assign/AnnAssign targets matching `_UPPER_NAME` with
+#: a `_PATH_SUFFIX` (or `FILENAMES`). Any module without such an assignment line
+#: cannot produce a candidate.
+_PATH_CONST_CANDIDATE_RE = re.compile(
+    r"(?:^|[=;(])\s*_?[A-Z0-9_]*"
+    r"(?:NAMES|NAME|FILENAMES|FILENAME|DIRNAME|FILE|DIR|SIDECAR|MARKER|RECORD|STEM|PATH|"
+    r"BASENAME|PREFIX|SUFFIX)\b",
+    re.MULTILINE,
+)
+
+
+def _derived_constants(source: str, *, tree: ast.Module | None = None) -> dict[str, str]:
     """``constant -> value`` for every module-level path-shaped name constant in ``source``.
 
     Deliberately syntactic: a module-level assignment of a STRING LITERAL. Aliases
@@ -1800,8 +1812,11 @@ def _derived_constants(source: str) -> dict[str, str]:
     nothing about whether the value is a session entry — the constant it points at is
     itself a candidate wherever it is defined.
     """
+    if tree is None and not _PATH_CONST_CANDIDATE_RE.search(source):
+        return {}
     found: dict[str, str] = {}
-    for node in ast.parse(source).body:
+    parsed = tree if tree is not None else ast.parse(source)
+    for node in parsed.body:
         if isinstance(node, ast.Assign):
             targets: list[ast.expr] = list(node.targets)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -1852,7 +1867,7 @@ _COMPUTED_PATH_CONSTANTS: dict[str, dict[str, str]] = {
 _FILENAMES_NAME = re.compile(r"^_?[A-Z][A-Z0-9_]*FILENAMES$")
 
 
-def _computed_path_constants(source: str) -> list[str]:
+def _computed_path_constants(source: str, *, tree: ast.Module | None = None) -> list[str]:
     """Module-level ``*_FILENAMES`` constants in ``source`` whose value is not a literal.
 
     The half of the derivation that cannot be syntactic (see
@@ -1862,8 +1877,11 @@ def _computed_path_constants(source: str) -> list[str]:
     session refuse to move (review round 3, M-1). A candidate here must be declared by
     name, and the declaration must say which list carries it.
     """
+    if tree is None and "FILENAMES" not in source:
+        return []
     found: list[str] = []
-    for node in ast.parse(source).body:
+    parsed = tree if tree is not None else ast.parse(source)
+    for node in parsed.body:
         if isinstance(node, ast.Assign):
             targets: list[ast.expr] = list(node.targets)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -1887,18 +1905,21 @@ def _unclassified_in_module(source: str, module: str, *, ignore_row: bool = Fals
     computed declarations: that is how the row's COUNT is measured, without the row
     vouching for itself.
     """
+    if not _PATH_CONST_CANDIDATE_RE.search(source):
+        return []
+    tree = ast.parse(source)
     declared = None if ignore_row else _DERIVED_DECLARATIONS.get(module)
     if declared and declared[0] == 0:
         declared = None
     computed_declared = _COMPUTED_PATH_CONSTANTS.get(module, {})
     out: list[str] = []
-    for name, value in sorted(_derived_constants(source).items()):
+    for name, value in sorted(_derived_constants(source, tree=tree).items()):
         if _classified(value):
             continue
         if declared:
             continue
         out.append(f"{name}={value!r}")
-    for name in sorted(_computed_path_constants(source)):
+    for name in sorted(_computed_path_constants(source, tree=tree)):
         if name in computed_declared:
             continue
         out.append(f"{name}=<computed>")
@@ -2876,3 +2897,16 @@ def test_profile_backup_before_images_are_origin_local_for_copy_and_move(tmp_pat
         name.startswith(PROFILE_BACKUPS_DIRNAME) for name in sync.copy_set(tmp_path, "s1")
     )
     assert backup.read_text() == '{"before": "origin-private"}'
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'X = 1; SESSION_FILE = "session.json"\n',
+        '(SESSION_FILE) = "session.json"\n',
+        'X = 1; SESSION_FILE: str = "session.json"\n',
+    ],
+)
+def test_path_const_prefilter_matches_semicolon_and_parenthesized_assigns(snippet: str) -> None:
+    """Regression guard: `_PATH_CONST_CANDIDATE_RE` matches every module-level Assign/AnnAssign."""
+    assert _derived_constants(snippet) == {"SESSION_FILE": "session.json"}

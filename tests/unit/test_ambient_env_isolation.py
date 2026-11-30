@@ -225,13 +225,13 @@ def _env_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
     oses: set[str] = {"os"}
     environs: set[str] = set()
     getenvs: set[str] = set()
+    environ_assigns: list[tuple[str, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "os":
                     oses.add(alias.asname or "os")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "os":
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
             for alias in node.names:
                 if alias.name == "environ":
                     environs.add(alias.asname or alias.name)
@@ -244,9 +244,11 @@ def _env_aliases(tree: ast.Module) -> tuple[set[str], set[str], set[str]]:
             and isinstance(node.value, ast.Attribute)
             and node.value.attr == "environ"
             and isinstance(node.value.value, ast.Name)
-            and node.value.value.id in oses
         ):
-            environs.add(node.targets[0].id)
+            environ_assigns.append((node.targets[0].id, node.value.value.id))
+    for target_name, owner_name in environ_assigns:
+        if owner_name in oses:
+            environs.add(target_name)
     return oses, environs, getenvs
 
 
@@ -313,20 +315,36 @@ def _env_read_sites(
     return found
 
 
+_ENV_CONST_LINE_RE = re.compile(
+    r"(?:^|[;(])\s*[A-Za-z_][A-Za-z0-9_]*\s*\)?\s*=\s*(?:[rRuUbBfF]{0,2}[\"']|\(|\\)",
+    re.MULTILINE,
+)
+_ENV_READ_RE = re.compile(r"\b(?:environ|getenv)\b|\.(?:\s|\\\r?\n)*(?:get|pop|setdefault)\b")
+
+
 @functools.lru_cache(maxsize=1)
 def env_reads() -> dict[str, set[str]]:
     """Variable name → the ``file:line`` sites that read it (cached once per module)."""
     # First pass: every env-shaped module constant across the package, so a
     # constant defined in ``terminals.py`` and read in ``spawn/cmux.py``
-    # resolves.
+    # resolves. Sound prefilter skips `ast.parse` only on files that contain no
+    # top-level string/parenthesized/continued constant assignment AND no
+    # environ/getenv/.get/.pop/.setdefault read (allowing whitespace/backslashes).
     shared: dict[str, str] = {}
     trees: list[tuple[str, ast.Module, dict[str, str]]] = []
     for path in sorted(PACKAGE.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        has_read = bool(_ENV_READ_RE.search(source))
+        has_const = bool(_ENV_CONST_LINE_RE.search(source))
+        if not has_read and not has_const:
+            continue
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        tree = ast.parse(source, filename=rel)
         local = _module_constants(tree)
-        trees.append((rel, tree, local))
-        shared.update(local)
+        if has_read:
+            trees.append((rel, tree, local))
+        if local:
+            shared.update(local)
 
     reads: dict[str, set[str]] = {}
 
@@ -518,3 +536,29 @@ def test_every_harmless_entry_has_a_reason() -> None:
     """
     missing = [name for name in sorted(_HARMLESS) if not _HARMLESS[name].strip()]
     assert not missing, f"_HARMLESS entries missing a reason: {missing}"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'MY_VAR = r"OPENAI_API_KEY"\n',
+        'MY_VAR = """OPENAI_API_KEY"""\n',
+        'MY_VAR = \\\n    "OPENAI_API_KEY"\n',
+        'MY_VAR = "OP" "ENAI_API_KEY"\n',
+        'X = 1; MY_VAR = "OPENAI_API_KEY"\n',
+        '(MY_VAR) = "OPENAI_API_KEY"\n',
+    ],
+)
+def test_env_const_prefilter_matches_every_valid_constant_form(snippet: str) -> None:
+    """Regression guard: `_ENV_CONST_LINE_RE` never skips valid `_module_constants` forms."""
+    assert _module_constants(ast.parse(snippet)) == {"MY_VAR": "OPENAI_API_KEY"}
+    assert _ENV_CONST_LINE_RE.search(snippet), snippet
+
+
+def test_env_read_prefilter_matches_multiline_and_escaped_dotted_reads() -> None:
+    """Regression guard: `_ENV_READ_RE` catches whitespace/backslash dotted `.get`/`.pop`."""
+    for snippet in (
+        "def f(env):\n    return env.\\\n    get(WORKSPACE_ENV)\n",
+        "def f(env):\n    return (env\n    .pop(WORKSPACE_ENV, None))\n",
+    ):
+        assert _ENV_READ_RE.search(snippet), snippet

@@ -302,13 +302,14 @@ def _scan_scope(
 
 
 def scan_source(source: str, path: str) -> list[_Flag]:
-    # Substring prefilter: skip ``ast.parse`` on modules that mention neither
-    # ``"transcript"`` nor any of ``_FIXED_NAMES``. Prefiltering on
-    # ``"transcript"`` (rather than ``"transcript.jsonl"``) ensures implicit
-    # literal concatenation such as ``"transcript" ".jsonl"`` still parses;
-    # the only unparsed shape would be an adversarial mid-word split like
-    # ``"trans" "cript"``.
-    if "transcript" not in source and not any(name in source for name in _FIXED_NAMES):
+    # Substring prefilter: skip ``ast.parse`` on modules that contain neither
+    # both ``"transcript"`` and ``"jsonl"`` (covers implicit concat like
+    # ``"transcript" ".jsonl"`` and ``"transcript." "jsonl"``) nor any of
+    # ``_FIXED_NAMES``.
+    if not (
+        ("transcript" in source and "jsonl" in source)
+        or any(name in source for name in _FIXED_NAMES)
+    ):
         return []
     tree = ast.parse(source)
     names = _literal_names(tree)
