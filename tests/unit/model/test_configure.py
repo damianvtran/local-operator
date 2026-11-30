@@ -6097,7 +6097,8 @@ async def test_paid_shared_bypass_blocks_only_exhausted_spark(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_path) -> None:
+@pytest.mark.parametrize("route", ["oauth", "api_key"])
+async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_path, route) -> None:
     """The preflight's per-account cache row names the account it measured.
 
     Through the real configure wiring: the fetch backfills neither field, so an
@@ -6105,17 +6106,28 @@ async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_pa
     could claim. The ref is the SAME spelling the controller stamps on its own
     reports (``ProviderController._credential_ref``), or a reset chip beside
     the preflight's numbers would name a different login than the panel's.
+
+    The API-key route stays UNTAGGED: its row is keyed by a digest of the
+    secret, which is not an account label a card could be named by.
     """
     from local_operator.providers.controller import ProviderController
     from local_operator.providers.usage_cache import (
         UsageCacheStore,
         account_preflight_key,
+        fingerprint_secret,
     )
 
     store = AuthStore(tmp_path / "auth.db")
-    row = store.upsert_credential(
-        "anthropic", {**_oauth("oauth-b", "account-b"), "email": "b@example.com"}
-    )
+    if route == "oauth":
+        row = store.upsert_credential(
+            "anthropic", {**_oauth("oauth-b", "account-b"), "email": "b@example.com"}
+        )
+        label = "b@example.com"
+        expected = ("b@example.com", ProviderController._credential_ref(row))
+    else:
+        store.upsert_credential("anthropic", {"key": "sk-ant-synthetic", "source": "login"})
+        label = fingerprint_secret("sk-ant-synthetic")
+        expected = (None, None)
     stream = create_stream_fn(
         store, {"retry": {"usageAwareFallback": True}}, session_id="synthetic-tag"
     )
@@ -6125,11 +6137,19 @@ async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_pa
         with patch(
             "local_operator.providers.usage.fetch_usage", return_value=_anthropic_usage(20.0)
         ):
-            await stream.preflight_usage(ModelSpec(provider="anthropic", model_id="claude-opus"))
-        cached = cache.get(account_preflight_key("anthropic", "b@example.com"))
+            if route == "oauth":
+                await stream.preflight_usage(
+                    ModelSpec(provider="anthropic", model_id="claude-opus")
+                )
+            else:
+                # The boundary preflight returns early for an API-key access;
+                # the key is probed on the fallback-availability route.
+                await stream._provider_quota_availability(
+                    "anthropic", "claude-opus", reserve_percent=10, cache={}
+                )
+        cached = cache.get(account_preflight_key("anthropic", label))
         assert cached is not None
-        assert cached[0].identity == "b@example.com"
-        assert cached[0].credential_ref == ProviderController._credential_ref(row)
+        assert (cached[0].identity, cached[0].credential_ref) == expected
     finally:
         await stream.close()
         cache.close()

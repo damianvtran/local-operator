@@ -128,3 +128,45 @@ async def test_the_cached_route_returns_the_second_accounts_preflight_reading(de
     assert b["limits"][0]["amount"]["used"] == 70.0
     a = by_id["a@example.com"]
     assert (a["fetched_at"], a["credential_ref"]) == (now - HOUR_MS, refs[0])
+
+
+@pytest.mark.parametrize("scenario", ["dead_grant", "missing_card"])
+async def test_the_cached_route_fills_only_data_and_derives_a_missing_cards_ref(
+    desktop, scenario
+) -> None:
+    """Round-1 QA B18 and Q1 over the real route and real ``AuthStore``.
+
+    ``dead_grant``: B's card carries the re-login verdict with its last
+    success's ``fetched_at``; an untagged pf 200 from between that success and
+    the grant's death must not clear it. ``missing_card``: the set row has no
+    card for B, and the legacy untagged pf row still yields a card whose ref
+    is B's stored row's, so its reset chip has a login to spend on.
+    """
+    client, store, cache, rows = desktop
+    controller = ProviderController(store, login_callbacks=None, usage_cache=cache)
+    refs = [ProviderController._credential_ref(row) for row in rows]
+    now = int(time.time() * 1000)
+    set_row = [_report(0.0, now - HOUR_MS, "a@example.com", refs[0])]
+    if scenario == "dead_grant":
+        dead = _report(63.0, now - 2 * HOUR_MS, "b@example.com", refs[1])
+        dead.credential_invalid = True
+        set_row.append(dead)
+    cache.set(controller._usage_cache_key("anthropic"), "anthropic", set_row, expires_at_ms=now - 1)
+    cache.set(
+        account_preflight_key("anthropic", "b@example.com"),
+        "anthropic",
+        [_report(70.0, now - HOUR_MS, None, None)],
+        expires_at_ms=now + 60_000,
+    )
+
+    response = await client.get("/v1/desktop/usage", params={"provider": "anthropic"})
+
+    assert response.status_code == 200, response.text
+    by_id = {row["identity"]: row for row in response.json()["result"]["reports"]}
+    b = by_id["b@example.com"]
+    if scenario == "dead_grant":
+        assert (b["state"], b["fetched_at"]) == ("reauth_required", now - 2 * HOUR_MS)
+        assert b["limits"][0]["amount"]["used"] == 63.0
+    else:
+        assert (b["credential_ref"], b["fetched_at"]) == (refs[1], now - HOUR_MS)
+        assert b["limits"][0]["amount"]["used"] == 70.0

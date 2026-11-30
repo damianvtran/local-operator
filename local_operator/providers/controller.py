@@ -2106,9 +2106,24 @@ class ProviderController:
           login it measured.
         * A reading that names a DIFFERENT account is ignored, never moved.
         * The swap happens only when the preflight reading is strictly newer, and
-          the result carries the card's own ``identity``/``credential_ref`` so the
-          panel attaches it to that card (and its reset chip still spends on
-          that row).
+          it moves only the reading's DATA (limits, notes, reset credits,
+          ``fetched_at``). The card keeps its ``identity``/``credential_ref`` so
+          the panel attaches it to that card (and its reset chip still spends on
+          that row), and keeps its failure streak, backoff schedule and
+          unavailable ceiling: those pace the PANEL's own probe, and a preflight
+          200 resetting them every message boundary made a failing probe retry on
+          every warm instead of following its backoff ladder.
+        * A card carrying a dead-grant verdict (``credential_invalid``) is never
+          filled. The verdict has no timestamp of its own -- ``_mark_account_invalid``
+          keeps the last success's ``fetched_at`` -- so a newer-looking preflight
+          200 may predate the grant's death (a writer that sets the verdict
+          without this merge, e.g. an older ``lop`` on the same cache file), and
+          swapping it in would erase the only line telling the user to re-login.
+          The panel's own next 200 clears the verdict (``_mark_account_success``).
+        * A card the set row lacks gets its ``credential_ref`` from the stored
+          row (:func:`credential_ref_for_row`), not only from the reading: a row
+          the preflight wrote before readings were tagged carries none, and a
+          card without a ref offers no reset chip.
 
         Read-only and exception-safe: any failure leaves ``reports`` as they were.
         """
@@ -2118,26 +2133,62 @@ class ProviderController:
         if not expected:
             return reports
         storage = self._storage_id(provider)
+        rows_by_label: dict[str, list[Any]] = {}
+        try:
+            for row in self.auth_store.list_credentials(storage):
+                if getattr(row, "credential_type", None) != "oauth":
+                    continue
+                label = self._stored_row_label(row)
+                if label:
+                    rows_by_label.setdefault(label, []).append(row)
+        except Exception:  # noqa: BLE001 — refs are labels; the fill still runs
+            rows_by_label = {}
         merged = list(reports)
         position = {report.identity: i for i, report in enumerate(merged) if report.identity}
         for identity in dict.fromkeys(expected):
             if expected.count(identity) > 1:
                 continue
-            try:
-                rows = cache.get(account_preflight_key(storage, identity), include_expired=True)
-            except Exception:  # noqa: BLE001 — a bad read keeps the set row's answer
-                rows = None
-            if not rows:
-                continue
-            reading = rows[0]
-            if reading.identity and reading.identity != identity:
+            stored = rows_by_label.get(identity, [])
+            row = stored[0] if len(stored) == 1 else None
+            # A row with no email or account id is labelled by its identity_key
+            # here, but the preflight's accesses carry no such fallback and key
+            # it ``cred:<id>``; reading only this label left its card stale.
+            labels = [identity]
+            if row is not None and getattr(row, "id", 0):
+                labels.append(f"cred:{row.id}")
+            reading = None
+            for label in dict.fromkeys(labels):
+                try:
+                    rows = cache.get(account_preflight_key(storage, label), include_expired=True)
+                except Exception:  # noqa: BLE001 — a bad read keeps the set row's answer
+                    rows = None
+                if rows and not (rows[0].identity and rows[0].identity != label):
+                    reading = rows[0]
+                    break
+            if reading is None:
                 continue
             at = position.get(identity)
             card = merged[at] if at is not None else None
-            if card is not None and reading.fetched_at <= card.fetched_at:
+            if card is not None and (
+                card.credential_invalid or reading.fetched_at <= card.fetched_at
+            ):
                 continue
-            ref = (card.credential_ref if card is not None else None) or reading.credential_ref
-            filled = dataclasses.replace(reading, identity=identity, credential_ref=ref)
+            ref = (
+                (card.credential_ref if card is not None else None)
+                or (credential_ref_for_row(row) if row is not None else None)
+                or reading.credential_ref
+            )
+            if card is None:
+                filled = dataclasses.replace(reading, identity=identity, credential_ref=ref)
+            else:
+                filled = dataclasses.replace(
+                    card,
+                    fetched_at=reading.fetched_at,
+                    limits=list(reading.limits),
+                    notes=reading.notes,
+                    resets_available=reading.resets_available,
+                    credential_ref=ref,
+                )
             if at is None:
                 position[identity] = len(merged)
                 merged.append(filled)
