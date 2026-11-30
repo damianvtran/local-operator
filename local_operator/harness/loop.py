@@ -170,6 +170,10 @@ _ONE_TURN_SECRET_SCRUB_ERROR = "One-turn secret response could not be safely pub
 _ONE_TURN_SECRET_TOOL_ERROR = "Tool failed safely during a one-turn secret scope."
 
 
+class _PreDispatchAborted(RequestAdmissionRefused):
+    """Internal sentinel: abort landed while preparing blocks before dispatch."""
+
+
 def _notice(
     message: Msg,
     *,
@@ -4534,12 +4538,68 @@ class AgentLoop:
             # A durable host-state publication failed. Sending the old prompt
             # could ignore a newly tightened constraint; this call must stop
             # before reaching the provider instead of silently using stale
-            # authority. Generic accessor bugs retain the legacy fallback.
+            # authority. Generic accessor bugs retain the legacy fallback only
+            # when a non-empty prior snapshot exists (never dispatch ``[]`` on
+            # turn 1).
             raise
-        except Exception:  # host accessor bug — never fatal to a running turn
+        except Exception:  # host accessor bug — never fatal when a snapshot exists
+            if not context.system_blocks:
+                raise
             logger.exception("get_system_blocks resolver failed; using the run's snapshot")
             return list(context.system_blocks)
         return list(live) if live is not None else list(context.system_blocks)
+
+    @classmethod
+    async def _resolve_turn_system_blocks(
+        cls,
+        context: LoopContext,
+        config: LoopConfig,
+        model: "ModelSpec",
+    ) -> tuple[list[str], Exception | None]:
+        """Resolve system blocks ahead of ``_model_turn``'s stream ``try:`` block.
+
+        Fatal standing-instruction prefix ``OSError``s (tagged
+        ``_fatal_prefix_error``) and turn-1 empty-snapshot resolver failures
+        propagate straight out of ``_model_turn`` so the loop never appends a
+        synthetic error ``AssistantMessage`` or emits a misleading incident.
+        Non-fatal dynamic state-delta ``OSError``s (e.g. ``session_state``
+        append failure) are returned to be raised inside ``try:``, keeping the
+        provider-stopped error-event contract without adding branches to
+        ``_model_turn`` or ``run()``.
+        """
+        try:
+            return await cls._current_system_blocks(context, config, model), None
+        except OSError as exc:
+            if getattr(exc, "_fatal_prefix_error", False):
+                raise
+            return [], exc
+
+    @classmethod
+    def _resolve_turn_model(
+        cls,
+        config: LoopConfig,
+        recovery: "_InterruptedRecovery | None",
+    ) -> tuple["ModelSpec", bool]:
+        """Resolve the per-call model and apply any valid same-route recovery pin."""
+        model = cls._current_model(config)
+        same_route_retry = False
+        if recovery is not None and (
+            model.provider == recovery.requested.provider
+            and model.model_id == recovery.requested.model_id
+        ):
+            attempted = recovery.attempted
+            assert attempted is not None
+            model = attempted
+            same_route_retry = True
+        return model, same_route_retry
+
+    @staticmethod
+    def _check_pre_dispatch_state(signal: AbortSignal | None, prep_error: Exception | None) -> None:
+        """Surface non-fatal prep errors or pre-dispatch aborts inside ``try:``."""
+        if prep_error is not None:
+            raise prep_error
+        if signal is not None and signal.aborted:
+            raise _PreDispatchAborted("aborted before dispatch")
 
     # (``_abortable_stream`` is a module-level helper; see below the class.)
 
@@ -4867,43 +4927,18 @@ class AgentLoop:
         yield TurnStartEvent()
         yield MessageStartEvent(message=assistant)
 
+        # Resolve every live session setting at the LAST safe point after
+        # step-start handlers have run, BEFORE ``try:`` so fatal standing-prefix
+        # ``OSError``s and turn-1 empty-snapshot resolver failures propagate
+        # cleanly without appending a synthetic error AssistantMessage or
+        # leaking an incident, while non-fatal ``session_state`` ``OSError``s
+        # are routed into ``try:`` via ``prep_error``.
+        preparing_at = time.monotonic()
+        model, same_route_retry = self._resolve_turn_model(config, recovery)
+        system_blocks, prep_error = await self._resolve_turn_system_blocks(context, config, model)
+
         try:
-            # Resolve every live session setting at the LAST safe point after
-            # step-start handlers have run. The model snapshot is passed INTO the
-            # async block build so its env label and the request model cannot tear
-            # across that await. If /model changes during the build, the next call
-            # sees it; this call remains internally consistent, exactly like an
-            # already-open provider stream does.
-            preparing_at = time.monotonic()
-            model = self._current_model(config)
-            # Same-route recovery pin: re-ask the interrupted turn on the
-            # EFFECTIVE API selector of the failed attempt -- the fault-only
-            # selector the failover stamped onto the marked end
-            # (``attempted_selector``), which is the route that actually
-            # carried the failure. The gate armed this pin only when that
-            # selector exists, so an unknown route has already refused rather
-            # than guess. PINNED ONLY when the host's resolution still
-            # matches the failed turn's requested spec -- ``same_route_retry``
-            # would otherwise force a route the host (or the user) has since
-            # switched AWAY from, which is a rewrite the flag must never
-            # perform. A mismatch cancels the choice and the turn proceeds
-            # ordinary.
-            same_route_retry = False
-            if recovery is not None:
-                if (
-                    model.provider == recovery.requested.provider
-                    and model.model_id == recovery.requested.model_id
-                ):
-                    # The gate armed this recovery only with a KNOWN effective
-                    # selector (``attempted_selector is not None``); the
-                    # assertion re-proves that narrowing locally so the static
-                    # type follows the same fact the gate enforces -- no cast,
-                    # no suppression.
-                    attempted = recovery.attempted
-                    assert attempted is not None
-                    model = attempted
-                    same_route_retry = True
-            system_blocks = await self._current_system_blocks(context, config, model)
+            self._check_pre_dispatch_state(signal, prep_error)
             # Resolving the prompt can publish a durable host-state update
             # (new goal, credentials, knowledge) into the append-only history.
             # Snapshot AFTER that boundary so the request that prompted the
@@ -5416,8 +5451,9 @@ class AgentLoop:
                 )
             raise
         except RequestAdmissionRefused:
-            # The policy declined before dispatch. Use the existing aborted
-            # terminal path without rendering or retrying a provider failure.
+            # The policy declined or an abort landed before dispatch. Use the
+            # existing aborted terminal path without rendering or retrying a
+            # provider failure.
             stop_reason = "aborted"
         except Exception as exc:
             # `error` below is handed straight to the UI, which prints it as a

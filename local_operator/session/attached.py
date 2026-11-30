@@ -5667,6 +5667,32 @@ class AttachedSession:
             return
         if client is None or self._recovering or self.is_cold:
             raise ConnectionError(_MODEL_INTENT_PENDING)
+        # Skip the redundant synchronous ``set_model`` RPC when the freshly
+        # synced owner already serves the exact requested birth model (and no
+        # fallback pin is active that an explicit selection would withdraw).
+        frontend = getattr(self, "frontend_state", None)
+        live = getattr(frontend, "selected_model", None)
+        effective = getattr(frontend, "effective_model", None)
+        fallback_active = (
+            effective is not None
+            and live is not None
+            and (effective.provider, effective.model_id) != (live.provider, live.model_id)
+        )
+        requested_effort = getattr(requested, "reasoning_effort", None)
+        requested_fast = bool(getattr(requested, "fast_mode", False))
+        if (
+            live is not None
+            and not fallback_active
+            and live.provider == requested.provider
+            and live.model_id == requested.model_id
+            and (
+                requested_effort is None
+                or getattr(live, "reasoning_effort", None) == requested_effort
+            )
+            and bool(getattr(live, "fast_mode", False)) == requested_fast
+        ):
+            self._model_selection_override = False
+            return
         # The chosen reasoning level rides WITH the pair rather than in a second
         # RPC, and that is a correctness requirement rather than tidiness: the
         # owner's ``set_model`` rebuilds the spec from the model's own metadata,
@@ -5676,7 +5702,6 @@ class AttachedSession:
         # on the very send that consumes the intent. Sent only when a level was
         # chosen, so every caller who chose none (the CLI's ``--model`` birth,
         # and every older client) sends exactly the frame it always sent.
-        requested_effort = getattr(requested, "reasoning_effort", None)
         if requested_effort:
             await client.set_model(requested.provider, requested.model_id, requested_effort)
         else:

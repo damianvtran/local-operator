@@ -2224,6 +2224,7 @@ class DesktopSessionBridge:
         *,
         read: bool = False,
         control_only: bool = False,
+        join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
     ) -> AttachedSession:
         """Take one reference on this bridge, binding the owner if it is cold.
@@ -2366,11 +2367,38 @@ class DesktopSessionBridge:
                         if not done:
                             self.read_attach_outran.add(task)
                 elif not control_only:
-                    # A durable ask is validated by ID at its owner, independently
-                    # of display epochs. Do not require a canonical snapshot before
-                    # delivering it: older owners can exceed the snapshot line cap
-                    # while their control socket remains fully operational.
-                    await remote.attach_existing(control_budget=DESKTOP_CONTROL_ATTACH_S)
+                    # Only skip the bounded ``attach_existing`` probe when an
+                    # active warm/engage is spawning a brand-new local runtime
+                    # (no live owner record or pid exists yet). If an owner
+                    # already exists — including a live-but-silent/SIGSTOPped
+                    # owner — we MUST run ``attach_existing(control_budget=...)``
+                    # so the 3.0 s desktop control envelope always holds.
+                    # ``lease_warm_task`` is intentionally excluded because it
+                    # stays alive sleeping in backoff for the entire lifetime of
+                    # a visible ``/watch`` subscription.
+                    warm_in_flight = (
+                        join_warm
+                        and remote.is_cold
+                        and self.remote_row is None
+                        and (
+                            (self.warm_task is not None and not self.warm_task.done())
+                            or remote.engage_in_flight
+                        )
+                    )
+                    skip_existing_attach = False
+                    if warm_in_flight:
+                        from local_operator.mobile import attach_client
+
+                        record, owner_pid = await asyncio.to_thread(
+                            attach_client.find_runtime_record, self.root, self.session_id
+                        )
+                        skip_existing_attach = record is None and owner_pid is None
+                    if not skip_existing_attach:
+                        # A durable ask is validated by ID at its owner, independently
+                        # of display epochs. Do not require a canonical snapshot before
+                        # delivering it: older owners can exceed the snapshot line cap
+                        # while their control socket remains fully operational.
+                        await remote.attach_existing(control_budget=DESKTOP_CONTROL_ATTACH_S)
             except BaseException:
                 # SHIELDED, the shape the routes' ``_give_the_bridge_back`` settled in
                 # review rounds 2 and 3 (review round 1 of this change, F4).
@@ -11764,6 +11792,7 @@ class DesktopSessions:
         read: bool = False,
         allow_draft: bool = False,
         control_only: bool = False,
+        join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
         interactive_open: bool = False,
     ) -> AsyncIterator[DesktopSessionBridge]:
@@ -12083,6 +12112,8 @@ class DesktopSessions:
                 )
             elif control_only:
                 await bridge.acquire(read=read, control_only=True)
+            elif join_warm:
+                await bridge.acquire(read=read, join_warm=True)
             else:
                 await bridge.acquire(read=read)
         finally:

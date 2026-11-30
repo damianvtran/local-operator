@@ -5058,7 +5058,17 @@ async def prompt(session_id: str, body: Prompt, request: Request):
         admitted = False
         try:
             try:
-                async with host(request).session(session_id) as bridge:
+                # ``admit_prompt`` binds/engages via ``_ensure_bound`` right below,
+                # so opt into ``join_warm`` on real ``DesktopSessions`` pools to
+                # avoid preempting an already-in-flight warm with a redundant
+                # ``attach_existing`` probe.
+                pool = host(request)
+                session_cm = (
+                    pool.session(session_id, join_warm=True)
+                    if isinstance(pool, DesktopSessions)
+                    else pool.session(session_id)
+                )
+                async with session_cm as bridge:
 
                     async def admit(inline_ui: bool):
                         nonlocal admitted
