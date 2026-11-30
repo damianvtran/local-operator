@@ -138,15 +138,18 @@ def test_delete_inside_a_worktree_is_not_a_worktree_delete(home: Path, mobile: P
     creator ``S`` keeps the ordinary LOW this test was written for.
     """
     wt = mobile / ".worktrees" / "refused-connect"
+    (wt / "data").mkdir()
     (wt / "build").mkdir()
-    # ``build`` moved the root's ctime, the Linux stamp (``_record``'s WHY).
+    # ``data``/``build`` moved the root's ctime, the Linux stamp (``_record``'s WHY).
     _record(home, wt)
-    v = _rank(home, f"rm -rf {wt}/build", S)
+    v = _rank(home, f"rm -rf {wt}/data", S)
     assert v.risk is Risk.LOW, v.targets[0].reason
-    v = _rank(home, f"rm -rf {wt}/build", S2)
+    v = _rank(home, f"rm -rf {wt}/data", S2)
     assert v.risk is Risk.HIGH, v.targets[0].reason
     assert f"created by another session ({S}" in v.targets[0].reason
     assert "linked worktree" not in v.targets[0].reason
+    # Regenerable build output inside a foreign worktree ranks LOW directly.
+    assert _rank(home, f"rm -rf {wt}/build", S2).risk is Risk.LOW
 
 
 def test_rm_of_a_symlink_to_a_worktree_removes_only_the_link(home: Path, mobile: Path) -> None:

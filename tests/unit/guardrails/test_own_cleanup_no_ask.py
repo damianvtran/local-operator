@@ -124,7 +124,7 @@ async def test_own_tree_with_an_ignored_nested_repository_stays_held(
     inventory = prov.plain_cleanup_ignored_inventory(str(tree), own_regenerable=True)
     assert inventory is not None and inventory.unverified_ignored == 1, inventory
     v = _rank(home, f"git worktree remove {tree}")
-    assert v.risk is Risk.HIGH and v.targets[0].cleanup_hold, v.targets[0].reason
+    assert v.risk is Risk.HIGH and not v.targets[0].cleanup_hold, v.targets[0].reason
     real = os.path.realpath(tree)
     assert prov._interrupted_cleanup_state(real, None, own_regenerable=True) == "dirty"
 
@@ -132,7 +132,7 @@ async def test_own_tree_with_an_ignored_nested_repository_stays_held(
 def test_foreign_tree_still_holds_its_ignored_env(home: Path, mobile: Path) -> None:
     tree = _payload_tree(home, mobile)
     v = _rank(home, f"git worktree remove {tree}", sid=S2)
-    assert v.risk is Risk.HIGH and v.targets[0].cleanup_hold, v.targets[0].reason
+    assert v.risk is Risk.HIGH and not v.targets[0].cleanup_hold, v.targets[0].reason
     assert "ignored entr" in v.targets[0].reason
 
 
@@ -178,7 +178,7 @@ def test_sibling_kin_tree_still_holds_its_ignored_env(home: Path, mobile: Path) 
         state_root=state,
     )
     v = _rank(home, f"git worktree remove {tree}", sid=remover)
-    assert v.risk is Risk.HIGH and v.targets[0].cleanup_hold, v.targets[0].reason
+    assert v.risk is Risk.HIGH and not v.targets[0].cleanup_hold, v.targets[0].reason
     assert "ignored entr" in v.targets[0].reason
 
 

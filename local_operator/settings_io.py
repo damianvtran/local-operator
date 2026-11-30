@@ -5134,7 +5134,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="guardrails",
         label=_t(_gr.judge_timeout_s_label()),
         kind=Kind.FLOAT,
-        default=20.0,
+        default=30.0,
         help=_t(_gr.judge_timeout_s_help()),
         minimum=1.0,
         maximum=120.0,
@@ -5442,7 +5442,7 @@ SETTINGS: tuple[Setting, ...] = (
         section="query_budget",
         label=_t(_ws.bash_query_budget_seconds_label()),
         kind=Kind.INT,
-        default=60,
+        default=120,
         help=(_t(_ws.bash_query_budget_seconds_help())),
     ),
     # -- shell_environment ----------------------------------------------

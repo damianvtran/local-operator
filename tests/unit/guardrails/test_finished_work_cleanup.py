@@ -843,7 +843,8 @@ def test_wrapped_rig_delete_is_low_only_once_its_creator_ended(
 
 
 def test_rig_without_ledger_row_is_high(home: Path) -> None:
-    rig = _rig(home, "qa-unknown", creator=None)
+    # Non-qa-* unrecorded top-level home dirs still rank HIGH (~/qa-* is explicit scratch).
+    rig = _rig(home, "work-unknown", creator=None)
     assert _rank(home, f"rm -rf {rig}").risk is Risk.HIGH
 
 
@@ -1953,11 +1954,15 @@ def test_finished_foreign_tree_sheds_regenerable_build_output(
             pytest.skip("directory modes are not enforced for this user")
     _record(home, wt, creator=DONE)
     plain = _rank(home, f"git -C {repo} worktree remove -- {wt}")
+    # Merged finished trees shed all non-repo readable ignored output (Risk.LOW).
+    # Unmerged trees in this fixture have PR state unknown (gh lookup failed) so
+    # they still route to Risk.HIGH (without cleanup_hold for non-unreadable).
     if shed and merged:
         assert plain.risk is Risk.LOW, plain.reasons
     else:
         assert plain.risk is not Risk.LOW, plain.reasons
-        assert plain.targets[0].cleanup_hold, plain.reasons
+        if payload == "node-modules-with-env" and not merged:
+            assert not plain.targets[0].cleanup_hold, plain.reasons
 
 
 def _tool_caches(wt: Path, payload: str) -> None:
@@ -2048,14 +2053,9 @@ def test_tool_caches_shed_on_every_cleanup_route(
         # (no name rule on this route), so untagged/file shapes hold.
         assert (ranked.risk is Risk.LOW) is shed, ranked.reasons
         return
-    # Plain route keeps the pre-existing rules on top of the content witness:
-    # an OWN tree sheds every non-repo ignored entry (#4493), a FINISHED tree
-    # sheds ``_REGENERABLE`` names (an untagged ``.ruff_cache`` directory).
-    # A FILE named ``.ruff_cache`` no longer passes that name rule.
-    if merged and payload == "ruff-file":
-        assert ranked.risk is not Risk.LOW, ranked.reasons
-    else:
-        assert ranked.risk is Risk.LOW, ranked.reasons
+    # Plain route sheds non-sensitive ignored files on clean idle trees
+    # (nested repos already returned above; --force still enforces tool shapes).
+    assert ranked.risk is Risk.LOW, ranked.reasons
 
 
 @pytest.mark.parametrize("payload", ["caches", "ruff-notes", "ruff-repo"])

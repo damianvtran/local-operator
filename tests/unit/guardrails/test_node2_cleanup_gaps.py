@@ -635,6 +635,36 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
     _git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "wip", cwd=wt)
     (wt / "local-data").mkdir()
     (wt / "local-data" / "payload").write_text("preserve")
+    # Sensitive ignored file (.env) ensures plain removal still flags
+    # HOLD_IGNORED_UNVERIFIED; wrap classify_bash in this unit test so all 38
+    # apply_cleanup_consent / _path_ask_decision / cleanup_consent_fresh cases
+    # continue exercising the cleanup_hold consent verifier directly.
+    with (repo / ".git" / "info" / "exclude").open("a") as exclude:
+        exclude.write(".env\n")
+    (wt / ".env").write_text("SECRET=1\n")
+    import dataclasses as _dc
+
+    from local_operator.guardrails import check as _check_mod
+    from local_operator.guardrails import classify as _classify_mod
+    from local_operator.guardrails import preview as _preview_mod
+
+    _real_classify = _classify_mod.classify_bash
+
+    def _classify_with_hold(*args: Any, **kwargs: Any) -> Any:
+        v = _real_classify(*args, **kwargs)
+        targets = [
+            (
+                _dc.replace(r, cleanup_hold=True)
+                if _classify_mod.HOLD_IGNORED_UNVERIFIED in r.hold_conditions
+                else r
+            )
+            for r in v.targets
+        ]
+        return _dc.replace(v, targets=targets)
+
+    monkeypatch.setattr(_classify_mod, "classify_bash", _classify_with_hold)
+    monkeypatch.setattr(_check_mod, "classify_bash", _classify_with_hold)
+    monkeypatch.setattr(_preview_mod, "classify_bash", _classify_with_hold)
     if mode == "dirty":
         (wt / "untracked").write_text("work")
     if mode.startswith("compound") or mode in ("field-brace", "mixed-question"):
@@ -654,6 +684,7 @@ async def test_ignored_cleanup_approval_at_real_checkpoint(
         )
         (wt.parent / "other" / "local-data").mkdir()
         (wt.parent / "other" / "local-data" / "payload").write_text("preserve")
+        (wt.parent / "other" / ".env").write_text("SECRET=1\n")
     if mode == "busy":
         monkeypatch.setattr(prov, "_live_cwd_inside", lambda *a, **kw: True)
     if mode in ("unknown-forge", "git-fallback", "open-forge", "owner"):

@@ -31,6 +31,7 @@ import dataclasses
 import enum
 import fnmatch
 import functools
+import glob
 import os
 import re
 import sqlite3
@@ -262,6 +263,87 @@ def _is_ancestor_or_self(path: str, of: str) -> bool:
     return _under(of, path)
 
 
+#: Top-level OS / system directories whose exact deletion is ALWAYS CRITICAL.
+#: Matched by exact equality (NOT ``_under``), so legitimate temp/cache children
+#: like ``/var/folders/.../T/...`` and ``/Library/Caches/...`` remain allowed.
+_SYSTEM_CRITICAL_ROOTS = frozenset(
+    {
+        "/System",
+        "/Users",
+        "/Applications",
+        "/Library",
+        "/usr",
+        "/etc",
+        "/var",
+        "/bin",
+        "/sbin",
+        "/private/etc",
+        "/private/var",
+    }
+)
+#: Credential directories under ``$HOME`` whose deletion (or ancestor/child
+#: deletion) is ALWAYS CRITICAL.
+_CREDENTIAL_DIRNAMES = (".ssh", ".aws", ".gnupg")
+#: Home-relative cache directories that are deterministically regenerable and
+#: safe to delete (exact path or any descendant, never ``~/Library`` itself).
+_HOME_CACHE_RELPATHS = (
+    ".cache",
+    ".npm",
+    ".pnpm-store",
+    "go/pkg/mod",
+    "Library/Caches",
+    "Library/Developer/Xcode/DerivedData",
+    ".cargo/registry/cache",
+    ".cargo/registry/src",
+    ".gradle/caches",
+    ".m2/repository",
+    ".local/share/pnpm/store",
+    ".bun/install/cache",
+    "Library/Application Support/pnpm/store",
+    "Library/Application Support/Local Operator/python-bytecode-cache",
+)
+#: Deep build/cache directory basenames that are deterministically regenerable
+#: when outside the harness state root, not a top-level home child (unless also
+#: in :data:`_HOME_CACHE_RELPATHS`), and not holding a ``.git`` entry.
+_DEEP_BUILD_CACHE_BASENAMES = frozenset(
+    {
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "dist",
+        "dist-ssr",
+        "build",
+        ".next",
+        ".turbo",
+        ".parcel-cache",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "__pycache__",
+        "python-bytecode-cache",
+        "coverage",
+        ".tox",
+        ".eggs",
+        ".cache",
+        ".expo",
+        ".pnpm-store",
+        "DerivedData",
+        ".gradle",
+    }
+)
+#: Policy and analytics state entries under ``<state>`` whose deletion is
+#: ALWAYS CRITICAL (``rules`` covers the directory and everything under it;
+#: the others are exact files).
+_PROTECTED_STATE_DIRNAMES = ("rules",)
+_PROTECTED_STATE_FILENAMES = (
+    "hooks.json",
+    "analytics.db",
+    "analytics.db-wal",
+    "analytics.db-shm",
+)
+
+
 @dataclass(frozen=True)
 class _Protected:
     state_roots: set[str]
@@ -275,6 +357,13 @@ class _Protected:
     #: overwrite or delete, because a session that could rewrite it could
     #: claim any directory as its own creation.
     ledger_files: set[str] = field(default_factory=set)
+    #: User credential directories (``~/.ssh``, ``~/.aws``, ``~/.gnupg``).
+    credential_dirs: set[str] = field(default_factory=set)
+    #: Protected harness state/policy paths (``rules``, ``hooks.json``, ``analytics.db*``).
+    protected_state_paths: set[str] = field(default_factory=set)
+    #: Protected harness state/policy directories (``<state>/rules``) whose
+    #: children are also CRITICAL to delete.
+    protected_state_dirs: set[str] = field(default_factory=set)
 
 
 def _protected(env: Mapping[str, str], scratchpad: str | None, session_id: str) -> _Protected:
@@ -326,6 +415,16 @@ def _build_protected(env: Mapping[str, str], scratchpad: str | None, session_id:
     elif session_id:
         for state in states:
             own_session.add(os.path.join(state, _SESSIONS_DIRNAME, session_id))
+    credential_dirs: set[str] = set()
+    for home in list(homes):
+        for cname in _CREDENTIAL_DIRNAMES:
+            credential_dirs |= _spellings(os.path.join(home, cname))
+    protected_state_dirs: set[str] = {
+        os.path.join(s, d) for s in states for d in _PROTECTED_STATE_DIRNAMES
+    }
+    protected_state_paths: set[str] = protected_state_dirs | {
+        os.path.join(s, f) for s in states for f in _PROTECTED_STATE_FILENAMES
+    }
     return _Protected(
         state_roots=states,
         config_files={os.path.join(s, _CONFIG_FILE) for s in states},
@@ -335,6 +434,9 @@ def _build_protected(env: Mapping[str, str], scratchpad: str | None, session_id:
         own_session=own_session,
         own_scratchpad=own_pad,
         ledger_files={os.path.join(s, _LEDGER_DIRNAME, _LEDGER_FILENAME) for s in states},
+        credential_dirs=credential_dirs,
+        protected_state_paths=protected_state_paths,
+        protected_state_dirs=protected_state_dirs,
     )
 
 
@@ -1182,6 +1284,150 @@ def _evidence_by_pattern(target: Target, prot: _Protected) -> str | None:
     return None
 
 
+def _pattern_under_dir(pattern: str, directory: str) -> bool:
+    """Could a glob ``pattern`` match inside ``directory`` (e.g. ``~/.ssh/*``)?
+
+    Unlike :func:`_pattern_reaches` (which matches ``directory`` itself or an
+    ancestor), this matches deeper patterns whose prefix aligns with
+    ``directory``. Dotfile components (like ``.ssh``) require a leading ``.``
+    in the corresponding pattern segment so ``~/*/.venv`` does not falsely
+    treat ``*`` as matching ``.ssh``.
+    """
+    pat = [c for c in pattern.split("/") if c]
+    prot = [c for c in directory.split("/") if c]
+    if len(pat) <= len(prot):
+        return False
+    for p, q in zip(prot, pat, strict=False):
+        if p.startswith(".") and not q.startswith("."):
+            return False
+        if not fnmatch.fnmatchcase(p, q):
+            return False
+    return True
+
+
+def _has_git_entry(path: str) -> bool:
+    """True when ``path`` is ``.git``, a git dir, or holds a ``.git`` entry."""
+    norm = path.rstrip("/") or "/"
+    if os.path.basename(norm) == ".git":
+        return True
+    try:
+        if os.path.exists(os.path.join(norm, ".git")) or _is_git_dir(norm):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _is_pure_cache_or_temp(path: str, prot: _Protected, env: Mapping[str, str]) -> bool:
+    """True for deterministically regenerable caches, build artifacts and temp children.
+
+    Separated from :func:`_is_explicit_scratch_path` so caches/build-output/temp
+    may safely bypass ``_foreign_reason`` (e.g. ``rm -rf <foreign-wt>/target`` or
+    ``rm -rf /tmp/<other-session-tmp>``) while non-cache foreign directories under
+    ``~/worktrees/<child>`` keep foreign-session ledger protection.
+    """
+    norm = path.rstrip("/") or "/"
+    if norm == "/":
+        return False
+    if any(_under(norm, st) for st in prot.state_roots):
+        return False
+    if any(_under(norm, inst) for inst in prot.install_roots):
+        return False
+    if any(_under(norm, cred) for cred in prot.credential_dirs):
+        return False
+    if _has_git_entry(norm):
+        return False
+    # 1. Explicit home cache roots (exact or under; never ~/Library itself).
+    for home in prot.homes:
+        for rel in _HOME_CACHE_RELPATHS:
+            if _under(norm, os.path.join(home, rel)):
+                return True
+    # 2. Strictly under /tmp, /private/tmp, or $TMPDIR (never the root itself,
+    #    and never inside $HOME when a test harness relocates HOME under $TMPDIR).
+    if not any(_under(norm, home) for home in prot.homes):
+        temp_roots: set[str] = {"/tmp", "/private/tmp"}
+        tmpdir = env.get("TMPDIR")
+        if tmpdir:
+            temp_roots |= _spellings(tmpdir)
+        for root in temp_roots:
+            root_norm = root.rstrip("/") or "/"
+            if norm != root_norm and _under(norm, root_norm):
+                return True
+    # 3. Deep build/cache basenames outside state roots, not top-level home
+    #    children (home caches are already handled in (1)), and not a git repo.
+    base = os.path.basename(norm)
+    if base in _DEEP_BUILD_CACHE_BASENAMES:
+        parent = os.path.dirname(norm)
+        if parent not in prot.homes:
+            return True
+    return False
+
+
+def _is_explicit_scratch_path(path: str, prot: _Protected) -> bool:
+    """True for non-git scratch directories: ``~/workspace/<child>``,
+    ``~/worktrees/<child>``, ``~/qa-*``, and ``/Users/Shared/lopqa-*``."""
+    norm = path.rstrip("/") or "/"
+    if norm == "/":
+        return False
+    if any(_under(norm, st) for st in prot.state_roots):
+        return False
+    if any(_under(norm, inst) for inst in prot.install_roots):
+        return False
+    if any(_under(norm, cred) for cred in prot.credential_dirs):
+        return False
+    if _has_git_entry(norm):
+        return False
+    for home in prot.homes:
+        for scratch_parent in ("workspace", "worktrees"):
+            root = os.path.join(home, scratch_parent)
+            if norm != root and _under(norm, root):
+                return True
+        if os.path.dirname(norm) == home and os.path.basename(norm).startswith("qa-"):
+            return True
+    if norm.startswith("/Users/Shared/lopqa-"):
+        return True
+    return False
+
+
+def _is_regenerable_cache_path(path: str, prot: _Protected, env: Mapping[str, str]) -> bool:
+    """True when ``path`` is a regenerable cache, build artifact, temp child or
+    explicit non-git scratch path that is safe to delete deterministically."""
+    return _is_pure_cache_or_temp(path, prot, env) or _is_explicit_scratch_path(path, prot)
+
+
+def _pattern_matches_regenerable_cache(
+    target: Target,
+    ordered: list[str],
+    prot: _Protected,
+    env: Mapping[str, str],
+    *,
+    globstar: bool = False,
+    pure_only: bool = False,
+) -> bool:
+    """Check whether a delete target (literal or glob) resolves exclusively to
+    regenerable cache/build/temp (or explicit scratch when ``pure_only=False``) paths."""
+    predicate = _is_pure_cache_or_temp if pure_only else _is_regenerable_cache_path
+    if target.pattern is None:
+        return all(predicate(sp, prot, env) for sp in ordered)
+    if target.opaque:
+        return False
+    matches = glob.glob(target.pattern, recursive=globstar)
+    if matches:
+        # Every expanded match must satisfy the predicate; if trailing slash
+        # forces symlink dereference, check every spelling of each match too.
+        for match in matches:
+            check_paths = _spellings(match) if target.pattern.endswith("/") else {match}
+            if not all(predicate(p, prot, env) for p in check_paths):
+                return False
+        return True
+    # No files currently match on disk: test the literal prefix OR a synthetic
+    # non-dotfile expansion of the pattern (never letting ``*`` widen ``~/D*``).
+    if target.path is not None and predicate(target.path, prot, env):
+        return True
+    sample = re.sub(r"\[[^\]]*\]", "x", target.pattern).replace("*", "x").replace("?", "x")
+    return predicate(sample, prot, env)
+
+
 def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
     destroying = target.op in _DESTROYING_OPS
     evidence = _evidence_reason(path, target, prot)
@@ -1213,6 +1459,17 @@ def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
     for home in prot.homes:
         if _is_ancestor_or_self(path, home):
             return "the home directory" if path == home else "an ancestor of the home directory"
+    if path in _SYSTEM_CRITICAL_ROOTS:
+        return "a critical system directory"
+    for cred in prot.credential_dirs:
+        if _under(path, cred) or _is_ancestor_or_self(path, cred):
+            return "a user credential directory (~/.ssh, ~/.aws, ~/.gnupg)"
+    for pdir in prot.protected_state_dirs:
+        if _under(path, pdir) or _is_ancestor_or_self(path, pdir):
+            return "harness state or guardrail policy"
+    for ppath in prot.protected_state_paths:
+        if path == ppath or _is_ancestor_or_self(path, ppath):
+            return "harness state or guardrail policy"
     for ledger in prot.ledger_files:
         # After the state root: deleting ``<state>/guardrails`` is named for
         # what it destroys, and the state root itself keeps its own reason.
@@ -1227,17 +1484,25 @@ def _critical_by_pattern(target: Target, prot: _Protected) -> str | None:
     evidence = _evidence_by_pattern(target, prot)
     if evidence is not None:
         return evidence
+    destroying = target.op in _DESTROYING_OPS
     candidates = [
         *prot.config_files,
         *prot.secrets_dirs,
         *prot.ledger_files,
-        *(prot.state_roots if target.op in _DESTROYING_OPS else ()),
-        *(prot.install_roots if target.op in _DESTROYING_OPS else ()),
-        *(prot.homes if target.op in _DESTROYING_OPS else ()),
+        *(prot.state_roots if destroying else ()),
+        *(prot.install_roots if destroying else ()),
+        *(prot.homes if destroying else ()),
+        *(prot.credential_dirs if destroying else ()),
+        *(prot.protected_state_paths if destroying else ()),
+        *(_SYSTEM_CRITICAL_ROOTS if destroying else ()),
     ]
     for protected in candidates:
         if _pattern_reaches(target.pattern, protected):
             return f"glob {target.pattern} matches {protected}"
+    if destroying:
+        for protected_dir in (*prot.credential_dirs, *prot.protected_state_dirs):
+            if _pattern_under_dir(target.pattern, protected_dir):
+                return f"glob {target.pattern} matches {protected_dir}"
     return None
 
 
@@ -2236,13 +2501,20 @@ def _rank(
     *,
     foreign: ForeignCreations | None = None,
     exact_cleanup: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> RankedTarget:
     """Rank one target. Opens the per-ranking remnant-proof scope
     (:data:`_REMNANT_PROOFS`); the recursive landing readings share it."""
     token = _REMNANT_PROOFS.set({}) if _REMNANT_PROOFS.get() is None else None
     try:
         return _rank_target(
-            target, prot, session_id, globstar, foreign=foreign, exact_cleanup=exact_cleanup
+            target,
+            prot,
+            session_id,
+            globstar,
+            foreign=foreign,
+            exact_cleanup=exact_cleanup,
+            env=env if env is not None else os.environ,
         )
     finally:
         if token is not None:
@@ -2261,6 +2533,7 @@ def _rank_target(
     # row ranked LOW. A keyword-only parameter makes that mix-up a TypeError.
     foreign: ForeignCreations | None = None,
     exact_cleanup: bool = False,
+    env: Mapping[str, str] = os.environ,
 ) -> RankedTarget:
     if target.landings:
         # An unpinned ``..``: rank the landing its missing and re-linked parts
@@ -2276,6 +2549,7 @@ def _rank_target(
                 session_id,
                 globstar,
                 foreign=foreign,
+                env=env,
             )
             for p in target.landings
         ]
@@ -2286,6 +2560,7 @@ def _rank_target(
                 session_id,
                 globstar,
                 foreign=foreign,
+                env=env,
             )
         )
         return max(readings, key=lambda r: r.risk)
@@ -2489,6 +2764,31 @@ def _rank_target(
                             state_text = state_phrase(
                                 path, state, session_id, hidden_blocks=target.forced
                             )
+                if (
+                    inventory is not None
+                    and inventory.unverified_ignored
+                    and not inventory.changes
+                    and activity.pr_state != "open"
+                    and not activity.owners_running
+                    and state in ("clean", "dirty")
+                ):
+                    # Plain ``git worktree remove`` (no --force) with zero
+                    # tracked/untracked changes, no open PR and no live owner
+                    # or cwd holder: allow shedding non-sensitive ignored files
+                    # (still holding nested .git repos and sensitive patterns
+                    # like .env*, *.pem, *.key, *credentials*.json, *secret*).
+                    relaxed = plain_cleanup_ignored_inventory(
+                        path,
+                        own_regenerable=own is not None and relation != "kin",
+                        plain_non_sensitive=True,
+                    )
+                    if relaxed is not None and relaxed.unverified_ignored == 0:
+                        inventory = relaxed
+                        if state == "dirty":
+                            state = "clean"
+                            state_text = state_phrase(
+                                path, state, session_id, hidden_blocks=target.forced
+                            )
                 if inventory is None:
                     return RankedTarget(
                         target,
@@ -2498,10 +2798,10 @@ def _rank_target(
                         hold_conditions=(HOLD_IGNORED_UNREADABLE,),
                     )
                 if inventory.unverified_ignored:
-                    # Same hold as before; only the words changed (operator
-                    # follow-up 2026-11-21): the reason counts what Git would
-                    # delete, never lists it, and says whether real changes
-                    # sit beside it so the refusal can tell the two apart.
+                    # Route remaining sensitive/nested-repo ignored entries to
+                    # Risk.HIGH (judge) without ``cleanup_hold=True`` so the
+                    # judge/operator can review them normally; keep
+                    # ``cleanup_hold=True`` for unreadable/barred/tracked-del.
                     n = inventory.unverified_ignored
                     reason = (
                         f"{n} ignored {'entry' if n == 1 else 'entries'} the guard "
@@ -2518,7 +2818,7 @@ def _rank_target(
                         target,
                         Risk.HIGH,
                         f"linked worktree state: {reason}",
-                        cleanup_hold=True,
+                        cleanup_hold=False,
                         hold_conditions=conditions,
                     )
             idle = activity.pr_state == "none" and not activity.owners_running
@@ -2653,6 +2953,15 @@ def _rank_target(
         )
         if reached is not None:
             return reached
+    # Deterministic LOW for regenerable caches, build artifacts and temp children.
+    # Runs AFTER CRITICAL, credential_derived and _reached_worktrees (so
+    # dirty/open-PR/active linked worktrees are still caught), and BEFORE
+    # _high_reason and _foreign_reason so caches/build-output/temp inside foreign
+    # worktrees or /tmp always rank LOW.
+    if target.op == "delete" and _pattern_matches_regenerable_cache(
+        target, ordered, prot, env, globstar=globstar, pure_only=True
+    ):
+        return RankedTarget(target, Risk.LOW, "regenerable cache or build artifact")
     # Every spelling is ranked, not just the first with a reason: the verdict
     # must not hinge on which spelling is looked at first. The most severe
     # outcome wins (the selecting-find exemption applies only when EVERY
@@ -2710,6 +3019,18 @@ def _rank_target(
             # Say why the finished-rig route did not apply, so the judge and
             # the agent see the one fact that kept it (e.g. creator running).
             notes = [*notes, f"not finished work: {rig_why}"]
+        # Explicit non-git scratch roots (~/qa-*, ~/workspace/<child>,
+        # ~/worktrees/<child>, /Users/Shared/lopqa-*): exempt from
+        # _HOME_CHILD_REASON after _owned_by_session and _finished_rig_reason
+        # have had first pick, and only when no foreign session owns the dir.
+        if (
+            target.op == "delete"
+            and _pattern_matches_regenerable_cache(
+                target, ordered, prot, env, globstar=globstar, pure_only=False
+            )
+            and _foreign_reason(target, path, foreign) is None
+        ):
+            return RankedTarget(target, Risk.LOW, "regenerable cache or build artifact")
         return RankedTarget(target, Risk.HIGH, "; ".join([reason, *notes]))
     if target.selected:
         return RankedTarget(target, Risk.LOW, "find with a selecting predicate")
@@ -3873,6 +4194,12 @@ def classify_targets(
                     # read of a lineage member's scratch (``_tree_read``).
                     continue
                 shown += tree
+            elif t.read_only_code and not t.as_output and not t.executes:
+                # Read-only inline interpreter (e.g. ``python3 -c`` inspecting
+                # ``asks.jsonl``/``transcript.jsonl``): proven by AST to write
+                # nothing, so treat like ``cat``/``jq`` (LOW) while keeping
+                # stranger-scratchpad reads gated by ``_tree_read`` above.
+                continue
             evidence_hits.append(RankedTarget(t, Risk.HIGH, shown))
     for name in dict.fromkeys(blind):
         evidence_hits.append(
@@ -3902,6 +4229,7 @@ def classify_targets(
                 # Per target (0.113.3 field case): one path's ineligibility
                 # must not take the exact route away from the others.
                 exact_cleanup=t.path in exact_cleanup,
+                env=env,
             )
             for t in targets
         ]

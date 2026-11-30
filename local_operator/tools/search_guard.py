@@ -853,22 +853,55 @@ def _shell_c_inner(segment: str, *, depth: int = 0) -> str | None:
         rest = after.lstrip()
 
 
+_HOME_VAR_RE = re.compile(r"(?:\$\{HOME\}|\$HOME(?=/|$))")
+_TMPDIR_VAR_RE = re.compile(r"(?:\$\{TMPDIR\}|\$TMPDIR(?=/|$))")
+_CMD_SUB_RE = re.compile(r"`|\$\(")
+_FOR_LOOP_RE = re.compile(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+)")
+_SIMPLE_VAR_PATH_RE = re.compile(
+    r"^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})(/.*)?$"
+)
+
+
+def _expand_known_env(path: str) -> str:
+    """Expand ``$HOME``/``${HOME}`` (to ``~``) and ``$TMPDIR``/``${TMPDIR}``
+    (when set in ``os.environ``) before unresolved-variable checks.
+
+    Mapping ``$HOME`` to ``~`` ensures bare ``$HOME`` / ``$HOME/`` stays blocked
+    as unbounded while ``$HOME/Library/Caches`` resolves cleanly to
+    ``<home>/Library/Caches`` and ``$HOME/.local-operator`` stays classified as
+    the session store.
+    """
+    out = _HOME_VAR_RE.sub("~", path)
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir:
+        out = _TMPDIR_VAR_RE.sub(lambda _: tmpdir.rstrip("/") or "/", out)
+    return out
+
+
 def _is_file_like(path: str) -> bool:
     """Does the final segment read as a FILENAME rather than a directory?
 
     A single named file is never a tree walk, even under a heavy directory:
     ``grep -rn foo build/notes.txt`` and ``grep -rn foo .worktrees/wt/src/x.py``
     read one file, and the fleet reads worktrees by path every day (review M1).
-    Recognised by a filename suffix on the last segment, so a bare directory name
-    (``node_modules``) and a trailing slash (``node_modules/``) still read as
-    directories, and a dotfile (``.gitignore``) does too.
+    Recognised by a filename suffix on the last segment, or by a best-effort
+    ``os.path.isfile`` check so existing extensionless files (``Makefile``,
+    ``Dockerfile``, ``LICENSE``) never look like directory walks.
     """
-    p = _unquote(path).strip()
+    p = _expand_known_env(_unquote(path).strip())
     parts = [seg for seg in re.split(r"[/\\]", p) if seg and seg != "."]
     if not parts:
         return False
     last = parts[-1]
-    return bool(re.search(r"\.[A-Za-z0-9]{1,6}$", last)) and not last.startswith(".")
+    if bool(re.search(r"\.[A-Za-z0-9]{1,6}$", last)) and not last.startswith("."):
+        return True
+    resolved = _resolve(p)
+    if resolved is not None:
+        try:
+            return os.path.isfile(resolved)
+        except OSError:
+            return False
+    return False
 
 
 def _is_unbounded_root(path: str) -> bool:
@@ -878,7 +911,7 @@ def _is_unbounded_root(path: str) -> bool:
     by :func:`_classify_root`, which calls this last so an existing verdict is
     never lost to a probe.
     """
-    p = _unquote(path).strip()
+    p = _expand_known_env(_unquote(path).strip())
     if not p or _UNRESOLVED_RE.search(p):
         # No path, or one that does not resolve here ($VAR, $(...), backticks):
         # what it points at cannot be vouched for, so it is treated as unbounded.
@@ -899,13 +932,13 @@ def _is_unbounded_root(path: str) -> bool:
 def _resolve(path: str) -> str | None:
     """Best-effort absolute path for a CONCRETE operand, or ``None``.
 
-    ``$VAR``/``$(...)``/backtick roots return ``None`` so the unresolved rule
-    keeps them: expanding them here would guess at the shell's environment and
-    could classify a path the command will not actually walk. Nothing here
-    raises — a path this layer cannot even make absolute is simply not a
-    candidate for the filesystem probes below.
+    Known environment roots (``$HOME``, ``$TMPDIR``) are expanded first via
+    :func:`_expand_known_env`; other ``$VAR``/``$(...)``/backtick roots return
+    ``None`` so the unresolved rule keeps them. Nothing here raises — a path
+    this layer cannot even make absolute is simply not a candidate for the
+    filesystem probes below.
     """
-    p = _unquote(path).strip()
+    p = _expand_known_env(_unquote(path).strip())
     if not p or _UNRESOLVED_RE.search(p):
         return None
     try:
@@ -1102,7 +1135,67 @@ class _Reason:
     allow_env: str = ALLOW_ENV
 
 
-def _search_reason(segment: str) -> _Reason | None:
+def _safe_for_loop_vars(command: str) -> set[str]:
+    """Variables bound by a ``for <var> in <list>`` loop in ``command`` whose
+    iteration list does not name ``/``, ``~``, ``.``, ``..``, a bare glob, a
+    command substitution, or the session store."""
+    safe: set[str] = set()
+    for match in _FOR_LOOP_RE.finditer(command):
+        var = match.group(1)
+        items = _words(match.group(2))
+        if not items:
+            continue
+        ok = True
+        for raw in items:
+            item = _expand_known_env(_unquote(raw).strip())
+            if (
+                not item
+                or item in (".", "./", "..", "../", "/", "~", "~/")
+                or _BARE_GLOB_RE.match(item)
+                or _CMD_SUB_RE.search(item)
+                or _is_store_root(item)
+            ):
+                ok = False
+                break
+        if ok:
+            safe.add(var)
+    return safe
+
+
+def _du_root_class(path: str, *, loop_vars: set[str]) -> str | None:
+    """Narrow root classification for ``du`` only.
+
+    Unlike recursive content searches (``grep``/``rg``), measuring disk usage
+    on ``HEAVY_DIRS`` (``target``, ``node_modules``, ``.worktrees``, ``.venv``,
+    ``build``, ``dist``), named repository roots, ``$HOME/<subdir>``,
+    ``$TMPDIR``, regular files, and safe ``for``-loop variables is the exact
+    purpose of ``du``. Only bare/relative/filesystem/home roots, the session
+    store, and unresolved command substitutions or unbound variables stay
+    blocked.
+    """
+    p = _unquote(path).strip()
+    if not p or _CMD_SUB_RE.search(p):
+        return "unbounded"
+    expanded = _expand_known_env(p)
+    if _is_scratchpad_path(expanded):
+        return None
+    m = _SIMPLE_VAR_PATH_RE.match(expanded)
+    if m is not None:
+        var = m.group(1) or m.group(2)
+        tail = m.group(3) or ""
+        if var in loop_vars and not _UNRESOLVED_RE.search(tail):
+            return None
+        return "unbounded"
+    if _UNRESOLVED_RE.search(expanded):
+        return "unbounded"
+    if _is_store_root(expanded):
+        return "store"
+    if expanded in (".", "./", "..", "../", "/", "~", "~/") or _BARE_GLOB_RE.match(expanded):
+        return "unbounded"
+    return None
+
+
+def _search_reason(segment: str, *, full_command: str = "") -> _Reason | None:
     """The reason this segment is an unbounded search, or None if it is fine."""
     # `_peel` consumes the env assignments, the command word and any wrapper
     # chain, so `timeout 300 find /` is judged as `find` and its operands are read
@@ -1111,7 +1204,7 @@ def _search_reason(segment: str) -> _Reason | None:
     if program is None:
         return None
     if program in WALK_BY_CONSTRUCTION:
-        return _walker_reason(program, segment)
+        return _walker_reason(program, segment, full_command=full_command)
     if program not in SEARCH_PROGRAMS:
         return None
     if not rest.strip():
@@ -1175,13 +1268,15 @@ def _search_reason(segment: str) -> _Reason | None:
     return None
 
 
-def _walker_reason(program: str, segment: str) -> _Reason | None:
+def _walker_reason(program: str, segment: str, *, full_command: str = "") -> _Reason | None:
     """The du-shaped arm: a walker with no recursive flag and no depth escape.
 
-    ``du`` descends by construction, and given no operand at all it starts at
-    ``.`` exactly as ``find`` does — so the ROOT is the whole decision, and there
-    is no ``-maxdepth`` rule to apply because the tool's own ``-d``/``--max-depth``
-    is a reporting bound rather than a walk bound the string layer can vouch for.
+    ``du`` measures disk usage, so it uses its own narrow root check
+    (:func:`_du_root_class`) instead of grep's ``HEAVY_DIRS`` / repo-root
+    rules: measuring ``target``, ``node_modules``, ``.worktrees``, named repo
+    roots, ``$HOME/<subdir>``, ``$TMPDIR``, files, and safe ``for``-loop
+    variables is allowed, while bare/unbounded roots, the session store, and
+    unresolved substitutions stay blocked.
     """
     _, rest = _peel(segment)
     if not rest.strip():
@@ -1190,8 +1285,9 @@ def _walker_reason(program: str, segment: str) -> _Reason | None:
             text=_root_text(program, ".", "unbounded", walking=True), advice=_advice("du", None)
         )
     paths = _path_operands(rest, program) or ["."]
+    loop_vars = _safe_for_loop_vars(full_command) if program == "du" and full_command else set()
     for root in paths:
-        cls = _classify_root(root)
+        cls = _du_root_class(root, loop_vars=loop_vars) if program == "du" else _classify_root(root)
         if cls is None:
             continue
         return _Reason(text=_root_text(program, root, cls, walking=True), advice=_advice("du", cls))
@@ -1496,7 +1592,7 @@ def check_search_interception(
         # silently global and invisible in the transcript (review m1).
         if _truthy(assigns.get(ALLOW_ENV)):
             continue
-        reason = _search_reason(stripped)
+        reason = _search_reason(stripped, full_command=command)
         if reason is None:
             continue
         return _block_message(reason, command, blocked=block_unbounded)

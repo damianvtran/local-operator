@@ -458,8 +458,8 @@ def test_system_md_stops_research_at_sufficiency_and_fans_out_only_needed_calls(
     assert "**Parallelize only calls needed whatever the others return**" in text
     assert "batch calls" not in text
     assert (
-        "Start shallow, deepen on signals; stop at one read source per claim unless "
-        "sources conflict, look stale or the task requires more; per item means its own "
+        "Start with a fast overview, then drill down into every gap, anomaly or large "
+        "contributor until the full task is verified complete; per item means its own "
         "page, not an index."
     ) in text
     assert "corroboration is requested" not in text
@@ -2329,7 +2329,10 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     from local_operator.prompts_api import render_template
 
     base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
-    wake = "; arm a wake or monitor for\nexternal waits."
+    wake = (
+        "; arm a monitor (or one wake) only\n"
+        "when waiting on a real external event — never loop wakes over blocked work."
+    )
     ask_clause = "or what you `ask` (ask notifies)"
 
     held = render_template("system.md", {**base, "has_notify": True})
@@ -2338,7 +2341,7 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     bare = render_template(
         "system.md", {**base, "has_notify": True, "has_wake_monitor": False, "has_ask": False}
     )
-    assert "arm a wake or monitor" not in bare
+    assert "arm a monitor" not in bare
     assert "Re-check each `block`ed item before finishing. A `block` waiting" in bare
     assert "(ask notifies)" not in bare
     assert "never progress. Its title must say what happened" in bare

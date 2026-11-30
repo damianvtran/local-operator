@@ -242,6 +242,12 @@ def _detach(home: Path, repo: Path, wt: Path) -> None:
 
 
 def _stale_origin(home: Path, repo: Path, wt: Path) -> None:
+    # Make wt's HEAD unmerged relative to local refs/remotes/origin/main AND
+    # advance origin/main remotely so local origin/main is stale and cannot
+    # prove wt's HEAD merged without a fetch.
+    (wt / "unmerged.txt").write_text("u\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "local commit", cwd=wt)
     other = home / "other"
     _git("clone", "-q", str(home / "origin.git"), str(other), cwd=home)
     (other / "b.txt").write_text("b\n")
