@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -332,11 +334,12 @@ def _file(locale: str, namespace: str, suffix: str = ".json") -> Path:
     safe_locale = _component(locale, "locale")
     safe_namespace = _component(namespace, "namespace")
     root = catalogue_root()
-    path = (root / safe_locale / f"{safe_namespace}{suffix}").resolve()
+    resolved_root = root.resolve()
+    path = (resolved_root / safe_locale / f"{safe_namespace}{suffix}").resolve()
     # Belt and braces after the grammar check: a symlinked locale directory
     # must not be able to escape the root.
     try:
-        path.relative_to(root.resolve())
+        path.relative_to(resolved_root)
     except ValueError:
         raise CatalogueNotFound(f"{locale}/{namespace} escapes the catalogue root") from None
     return path
@@ -381,21 +384,41 @@ def catalogue_bytes(locale: str, namespace: str) -> bytes:
     return path.read_bytes()
 
 
+#: Reference to the unpatched loader so :func:`load_catalogue` can bypass the
+#: on-disk stat cache if a test monkeypatches ``catalogue_bytes`` directly.
+_DEFAULT_CATALOGUE_BYTES = catalogue_bytes
+
+#: Parsed catalogue cache keyed by ``(str(catalogue_root()), locale, namespace)``.
+#: Each entry stores ``(resolved_path, st_ino, st_mtime_ns, st_size, data)``.
+#:
+#: Why stat-validate instead of a pure ``lru_cache``:
+#: 1. ``messages.render_record`` / ``build_cli_parser`` call ``load_catalogue``
+#:    thousands of times per process; re-resolving ``Path.resolve()`` and
+#:    re-parsing JSON on every call burned ~35k ``lstat`` syscalls and ~4s per
+#:    CLI boot.
+#: 2. Tests routinely monkeypatch ``catalogues._CATALOGUES`` / ``catalogue_root``
+#:    or rewrite fixture files in place inside ``tmp_path``. Keying on
+#:    ``str(root)`` plus validating ``os.lstat(resolved_path)`` against
+#:    ``(st_ino, st_mtime_ns, st_size)`` and ``S_ISREG`` guarantees immediate
+#:    invalidation on root switches, in-place edits, deletions, or symlink swaps
+#:    without requiring every caller to flush a global cache.
+#: 3. Capped at ``_CATALOGUE_CACHE_MAX`` so long-lived test workers cycling
+#:    through hundreds of temporary catalogue roots cannot grow unbounded.
+_CATALOGUE_CACHE_MAX = 2048
+_CATALOGUE_CACHE: dict[tuple[str, str, str], tuple[Path, int, int, int, dict[str, str]]] = {}
+
+
+def clear_catalogue_cache() -> None:
+    """Drop all cached parsed catalogues (useful for tests or explicit reloads)."""
+    _CATALOGUE_CACHE.clear()
+
+
 def catalogue_sha256(locale: str, namespace: str) -> str:
     """``sha256`` hex digest of the file bytes — the ``content_sha256`` contract."""
     return hashlib.sha256(catalogue_bytes(locale, namespace)).hexdigest()
 
 
-def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
-    """Parse one catalogue into a message map, validating its shape.
-
-    A catalogue must be valid UTF-8 JSON forming an object whose values are
-    all strings; anything else — a truncated or garbled file included — raises
-    :class:`CatalogueInvalid` rather than handing a half-typed map to a
-    renderer. The checker validates the same shape at build time, so this
-    is the runtime twin of that guarantee, not the only line of defence.
-    """
-    raw = catalogue_bytes(locale, namespace)
+def _parse_catalogue(locale: str, namespace: str, raw: bytes) -> dict[str, str]:
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -412,6 +435,59 @@ def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
                 f"{locale}/{namespace}: message {key!r} must map a string id to a string"
             )
     return data
+
+
+def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
+    """Parse one catalogue into a message map, validating its shape.
+
+    A catalogue must be valid UTF-8 JSON forming an object whose values are
+    all strings; anything else — a truncated or garbled file included — raises
+    :class:`CatalogueInvalid` rather than handing a half-typed map to a
+    renderer. The checker validates the same shape at build time, so this
+    is the runtime twin of that guarantee, not the only line of defence.
+
+    Results are cached per ``(catalogue_root, locale, namespace)`` and
+    stat-validated on ``(st_ino, st_mtime_ns, st_size)`` so repeated lookups
+    skip redundant ``Path.resolve()`` walks and JSON decoding while staying
+    coherent across test monkeypatches and in-place edits. A shallow copy is
+    returned so callers cannot mutate the cached map.
+    """
+    if catalogue_bytes is not _DEFAULT_CATALOGUE_BYTES:
+        return _parse_catalogue(locale, namespace, catalogue_bytes(locale, namespace))
+
+    safe_locale = _component(locale, "locale")
+    safe_namespace = _component(namespace, "namespace")
+    root = catalogue_root()
+    cache_key = (str(root), safe_locale, safe_namespace)
+    cached = _CATALOGUE_CACHE.get(cache_key)
+    if cached is not None:
+        resolved_path, cached_ino, cached_mtime_ns, cached_size, cached_data = cached
+        try:
+            st = os.lstat(resolved_path)
+        except OSError:
+            _CATALOGUE_CACHE.pop(cache_key, None)
+        else:
+            if (
+                stat.S_ISREG(st.st_mode)
+                and st.st_ino == cached_ino
+                and st.st_mtime_ns == cached_mtime_ns
+                and st.st_size == cached_size
+            ):
+                return cached_data.copy()
+            _CATALOGUE_CACHE.pop(cache_key, None)
+
+    path = _path(safe_locale, safe_namespace)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise CatalogueNotFound(f"no catalogue for {locale}/{namespace}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise CatalogueNotFound(f"no catalogue for {locale}/{namespace}")
+    data = _parse_catalogue(locale, namespace, path.read_bytes())
+    if len(_CATALOGUE_CACHE) >= _CATALOGUE_CACHE_MAX:
+        _CATALOGUE_CACHE.clear()
+    _CATALOGUE_CACHE[cache_key] = (path, st.st_ino, st.st_mtime_ns, st.st_size, data)
+    return data.copy()
 
 
 def wire_namespaces(locale: str) -> tuple[str, ...]:

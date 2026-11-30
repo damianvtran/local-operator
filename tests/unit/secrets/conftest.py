@@ -20,8 +20,28 @@ from pathlib import Path
 import pytest
 
 from local_operator.paths import CONFIG_DIR_ENV
+from local_operator.secrets import keys as _secret_keys
 from local_operator.secrets.crypto import generate_master_key
 from local_operator.secrets.store import SecretStore
+
+#: Fast scrypt work factor for unit tests under ``tests/unit/secrets/``.
+#: Production ships ``SCRYPT_N = 2**15`` (~182-400 ms per wrap/unwrap); keeping
+#: that cost across dozens of passphrase/broker unit tests burns tens of CPU
+#: seconds without testing KDF strength. ``test_hardening.py`` carries an
+#: explicit unpatched test (``_use_shipped_scrypt = True``) verifying the
+#: shipped production defaults (``2**15``, ``r=8``, ``p=1``) and running one
+#: real wrap/unwrap round-trip at production cost.
+_TEST_SCRYPT_N = 2**10
+
+
+@pytest.fixture(autouse=True)
+def fast_scrypt_for_secrets_unit_tests(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lower ``keys.SCRYPT_N`` in-process for unit tests unless opted out."""
+    if getattr(request.function, "_use_shipped_scrypt", False):
+        return
+    monkeypatch.setattr(_secret_keys, "SCRYPT_N", _TEST_SCRYPT_N)
 
 
 @pytest.fixture

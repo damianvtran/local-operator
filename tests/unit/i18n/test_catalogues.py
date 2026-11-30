@@ -444,3 +444,78 @@ def test_the_bundle_identity_covers_the_eager_set(
     )
     # Identical file bytes, different split: the identity must still differ.
     assert eager["content_sha256"] != deferred["content_sha256"]
+
+
+def test_load_catalogue_caches_hits_and_defends_against_caller_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated ``load_catalogue`` reads hit the cache and return isolated copies."""
+    root = tmp_path / "catalogues"
+    (root / "en").mkdir(parents=True)
+    (root / "en" / "demo.json").write_text(json.dumps({"demo.hello": "Hello"}), encoding="utf-8")
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root)
+    catalogues.clear_catalogue_cache()
+
+    loads_count = 0
+    real_loads = json.loads
+
+    def counting_loads(raw: str) -> object:
+        nonlocal loads_count
+        loads_count += 1
+        return real_loads(raw)
+
+    monkeypatch.setattr(catalogues.json, "loads", counting_loads)
+
+    first = catalogues.load_catalogue("en", "demo")
+    second = catalogues.load_catalogue("en", "demo")
+    assert first == {"demo.hello": "Hello"}
+    assert second == {"demo.hello": "Hello"}
+    assert loads_count == 1
+
+    # Mutating the returned dict must not corrupt the cached entry.
+    first["demo.hello"] = "Mutated"
+    assert catalogues.load_catalogue("en", "demo") == {"demo.hello": "Hello"}
+    assert loads_count == 1
+
+    # Explicit cache clear forces a fresh parse.
+    catalogues.clear_catalogue_cache()
+    assert catalogues.load_catalogue("en", "demo") == {"demo.hello": "Hello"}
+    assert loads_count == 2
+
+
+def test_load_catalogue_invalidates_on_root_override_and_file_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Root overrides, in-place edits, and deletions never serve stale data."""
+    root_a = tmp_path / "a"
+    root_b = tmp_path / "b"
+    (root_a / "en").mkdir(parents=True)
+    (root_b / "en").mkdir(parents=True)
+    file_a = root_a / "en" / "demo.json"
+    file_b = root_b / "en" / "demo.json"
+    file_a.write_text(json.dumps({"demo.k": "from-a"}), encoding="utf-8")
+    file_b.write_text(json.dumps({"demo.k": "from-b"}), encoding="utf-8")
+
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root_a)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-a"}
+
+    # Switching _CATALOGUES immediately serves the new root.
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root_b)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-b"}
+
+    # Editing the file in place (same size, bumped mtime; and different size) invalidates.
+    file_b.write_text(json.dumps({"demo.k": "from-b-v2"}), encoding="utf-8")
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-b-v2"}
+
+    # Same-length rewrite with distinct mtime_ns also invalidates.
+    prev_st = file_b.stat()
+    file_b.write_text(json.dumps({"demo.k": "from-b-v3"}), encoding="utf-8")
+    import os
+
+    os.utime(file_b, ns=(prev_st.st_atime_ns, prev_st.st_mtime_ns + 1_000_000))
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-b-v3"}
+
+    # Deleting a previously cached file raises CatalogueNotFound immediately.
+    file_b.unlink()
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
