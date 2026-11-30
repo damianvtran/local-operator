@@ -4492,9 +4492,10 @@ _rt_types.LIVE_FRESHNESS_BUDGET_S = 2.5
 
 def _spin() -> None:
     while True:
-        sum(range(50_000))
-        # Tiny yield keeps the GIL from starving boot imports or the runtime's
-        # heartbeat loops while still burning well above PROGRESS_CPU_FLOOR (5%).
+        sum(range(300_000))
+        # Short yield keeps the GIL from starving boot imports or the runtime's
+        # heartbeat loops while still burning ~45-50% of a core (well above
+        # PROGRESS_CPU_FLOOR = 5% even under macOS/Windows timer coalescing).
         time.sleep(0.002)
 
 
@@ -4551,11 +4552,12 @@ def test_a_real_runtime_child_fires_the_progress_leg(
     proof of BOTH wiring lines, because with no probe and no published handle the
     probe answers "in flight" forever and no progress fire is reachable.
 
-    A ``slow`` cell by construction: the operator-facing bound floors at 45 s
-    (``MIN_BOUND_FLOOR_TICKS`` x ``HEARTBEAT_INTERVAL_S``), so the positive needs
-    its bound plus a boot and the negative has to outlast it. That floor is the
-    reason the bound cannot be shortened here — ``arm`` itself is unfloored, but
-    the entry point reads the environment, which is the path under test.
+    A ``slow`` cell by construction: the operator-facing bound floors at
+    ``MIN_BOUND_FLOOR_TICKS`` x ``HEARTBEAT_INTERVAL_S`` (45 s in production;
+    scaled to 3 x 2.5 s = 7.5 s inside the child via ``_SPIN_SITECUSTOMIZE`` so
+    the entry point still reads ``LOP_RUNTIME_STALL_SECONDS`` and still applies
+    the real floor check without burning 3+ minutes per shard). The positive
+    needs its bound plus a boot and the negative has to outlast it.
     """
     from local_operator.session.runtime import launch as launch_module
     from tests.unit.session.runtime.test_runtime_detachment import (

@@ -241,7 +241,10 @@ def _workflow_shards(workflow: str, *, require_default_checkout: bool = False) -
             and shards.tag == "tag:yaml.org,2002:str"
             and (fallback := _DYNAMIC_SHARD_FALLBACK_RE.fullmatch(shards.value.strip()))
         ):
-            values = [int(item) for item in json.loads(fallback.group(1))]
+            try:
+                values = [int(item) for item in json.loads(fallback.group(1))]
+            except ValueError as exc:
+                raise ValueError("source workflow: shard fallback is not valid JSON") from exc
         elif not isinstance(shards, SequenceNode) or any(
             not isinstance(value, ScalarNode)
             or value.tag != "tag:yaml.org,2002:int"

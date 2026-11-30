@@ -13,13 +13,11 @@ THE RIG is QA's burst-borrow row, scaled: the credential-owner fixture
 (``mesh``: A owns an expired stub-provider login, B borrows it over both relay
 legs) with A ALSO serving sessions whose first turn outlives the borrower's
 deadline. B opens a link to A, fires a burst of creates with a first prompt, and
-borrows while every create is inside its turn wait. The borrower's 8 s deadline
-is the shipped one, untouched: the creates' wait (``FIRST_TURN_WAIT_S``) is
-shortened to 15 s, so a run costs ~20-35 s rather than minutes. 15 and not 10:
-the borrow is issued 3-4 s into the burst, and with 10 s waits a borrow queued
-behind them on ``c0fb45f6`` was served in 6.9-7.1 s — inside its deadline, so
-the test could not tell the broken lane from the fixed one. At 15 s the queued
-borrow outwaits its 8 s deadline, exactly as QA's 45 s waits did.
+borrows while every create is inside its turn wait. Both the borrower deadline
+(``_DEADLINE_S = 2.0 s``) and the creates' wait (``_WAIT_S = 5.0 s``) are
+proportionally scaled so every create still holds its worker well past the
+borrower's deadline (a queued borrow fails as ``owner_offline``) without
+sleeping 35+ wall seconds across both parametrized cells.
 """
 
 from __future__ import annotations

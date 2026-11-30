@@ -31,10 +31,10 @@ loop, so a join behind a 50 s step is answered when that step yields. The change
 stops the LIE; it does not make attach instant, and no assertion here says it
 does (see §4.4 of the audit).
 
-The one expensive test is expensive on purpose. The defect is a beat that goes
-stale while work is in flight, so a block shorter than `HEARTBEAT_TIMEOUT_S`
-cannot produce the reading at all and would pass against the shape this change
-removes. 50 s, once, is the price of a regression test that can fail.
+The busy-session test scales `HEARTBEAT_INTERVAL_S` and `HEARTBEAT_TIMEOUT_S`
+proportionally (`0.2 s` / `0.6 s`) and holds the session loop for `1.5 s`
+(`2.5x` the timeout), preserving the exact same failure discrimination against
+an in-process serving plane without sleeping 50 wall seconds per CI shard.
 """
 
 from __future__ import annotations
