@@ -393,6 +393,7 @@ def _install_tui_harness_speedups() -> Iterator[None]:
     orig_parse_rules = Stylesheet._parse_rules
     orig_wait_for_idle = textual_wait_mod.wait_for_idle
     orig_pilot_pause = Pilot.pause
+    orig_post_mouse_events = Pilot._post_mouse_events
     orig_press_keys = App._press_keys
     orig_headless_send = HeadlessDriver.send_message
     orig_warm_fn = session_factory_mod.warm_session_imports
@@ -497,13 +498,15 @@ def _install_tui_harness_speedups() -> Iterator[None]:
             await _drain_app(self.app)
         # When real async work (a Textual worker, a mid-dispatch `to_thread`
         # handler, a short one-shot UI timer, or an active session turn) is in
-        # flight, yield up to 30 ms in 2 ms slices before re-draining. Fast
-        # `to_thread` calls settle in ~2 ms and idle apps cost 0 ms, while
-        # `for _ in range(N): await pilot.pause()` polling loops still grant
-        # OS threads and short timers real wall time under CI contention.
+        # flight, yield in 2 ms slices before re-draining. Active
+        # `asyncio.to_thread` calls (e.g. 2560x1440 PIL image resize in a
+        # 2-pause `_paste()` helper or cold boot disk reads under 2-vCPU CI
+        # load) get up to 250 ms per pause while non-thread workers/timers stay
+        # capped at 30 ms; fast calls settle in ~2 ms and idle apps cost 0 ms.
         if getattr(self.app, "_exception", None) is None and _app_has_async_work(self.app):
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + 0.030
+            budget = 0.250 if _has_active_to_thread() else 0.030
+            deadline = loop.time() + budget
             while loop.time() < deadline:
                 await asyncio.sleep(0.002)
                 await _drain_app(self.app)
@@ -513,6 +516,40 @@ def _install_tui_harness_speedups() -> Iterator[None]:
                     break
             else:
                 await _drain_app(self.app)
+
+    async def fast_post_mouse_events(
+        self: Pilot[Any],
+        events: Any,
+        widget: Any = None,
+        offset: tuple[int, int] = (0, 0),
+        *args: Any,
+        **kwargs: Any,
+    ) -> bool:
+        # Stock `Pilot._post_mouse_events` snapshots `target_widget.region`
+        # BEFORE its internal `await self.pause()`. Draining first (0 ms when
+        # idle) settles pending layout updates, and if the target widget still
+        # relocates during Textual's internal pause (e.g. `WelcomeView`
+        # resizing as boot settles, shifting `Editor`), retry once at the
+        # settled region while leaving genuinely obscured widgets untouched.
+        if not _FAST_PILOT_ACTIVE:
+            return await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
+        await self.pause()
+        target: Any = None
+        before_region: Any = None
+        if widget is not None:
+            screen = self.app.screen
+            target = widget if isinstance(widget, Widget) else screen.query_one(widget)
+            before_region = target.region
+        hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
+        if (
+            not hit
+            and target is not None
+            and getattr(target, "is_attached", False)
+            and target.region != before_region
+        ):
+            await self.pause()
+            hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
+        return hit
 
     async def fast_warm_session_imports() -> None:
         # `_prepay_session_import_warmup` already imported `_WARM_IMPORTS` once
@@ -536,6 +573,7 @@ def _install_tui_harness_speedups() -> Iterator[None]:
     HeadlessDriver.send_message = fast_headless_send  # type: ignore[method-assign]
     App._press_keys = fast_press_keys  # type: ignore[method-assign]
     Pilot.pause = fast_pilot_pause  # type: ignore[method-assign]
+    Pilot._post_mouse_events = fast_post_mouse_events  # type: ignore[method-assign]
     setattr(OperatorApp, "_warm_session_imports", staticmethod(fast_warm_session_imports))
     try:
         yield
@@ -547,6 +585,7 @@ def _install_tui_harness_speedups() -> Iterator[None]:
         HeadlessDriver.send_message = orig_headless_send  # type: ignore[method-assign]
         App._press_keys = orig_press_keys  # type: ignore[method-assign]
         Pilot.pause = orig_pilot_pause  # type: ignore[method-assign]
+        Pilot._post_mouse_events = orig_post_mouse_events  # type: ignore[method-assign]
         setattr(OperatorApp, "_warm_session_imports", staticmethod(orig_warm_method))
         parse_cache.clear()
 
