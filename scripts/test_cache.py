@@ -1352,6 +1352,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             env = {
                 "HOME": str(iso_home),
                 "LOCAL_OPERATOR_CONFIG_DIR": str(iso_home / ".local-operator"),
+                "LOCAL_OPERATOR_NO_NOTIFICATIONS": "1",
                 "PATH": os.environ.get("PATH", ""),
                 "TERM": os.environ.get("TERM", "xterm-256color"),
                 "PYTHONPATH": str(repo),
@@ -1382,6 +1383,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 env["TMPDIR"] = os.environ["TMPDIR"]
         else:
             env = dict(os.environ)
+            env.setdefault("LOCAL_OPERATOR_NO_NOTIFICATIONS", "1")
             env[RECORD_DIR_ENV] = str(frag_dir)
             env[REPO_ROOT_ENV] = str(repo)
 
