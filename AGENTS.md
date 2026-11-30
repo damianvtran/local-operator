@@ -5117,11 +5117,37 @@ workflow authors must follow these rules so the suite stays fast and affordable.
     pushes skip heavy work when `HEAD^` already has a green `full-suite.yml`
     verdict; unverified or red-parent release commits still run in full).
   * A **6-hourly rolling batch** (`41 */6 * * *`) tests `main`'s tip on Python
-    3.13 + Linux `tui-e2e` (skipping tips already covered).
+    3.13 + Linux `tui-e2e` (skipping tips already covered, and reusing verified
+    unchanged pure-Python unit test results from nightly's content-addressed
+    cache while always running cache misses, `GUARD_TESTS`, and subprocess/walk
+    tests).
   * A **daily nightly** (`17 7 * * *` in `full-suite.yml` and `17 6 * * *` in
-    `ci.yml`) runs the full 3.12 + 3.13 + Linux/macOS `tui-e2e` + `--cov`
-    (`core = "sysmon"`) + whole-tree `pyright`/`lint`/`pip-audit`/`xplat-probe`
-    backstop.
+    `ci.yml`) runs the full **100% uncached** 3.12 + 3.13 + Linux/macOS `tui-e2e`
+    + `--cov` (`core = "sysmon"`) + whole-tree `pyright`/`lint`/`pip-audit`/
+    `xplat-probe` backstop and publishes the refreshed Python 3.13 test cache.
+
+### Local & cross-branch test caching (`make test-cached`)
+
+Use `make test-cached` (or `make test-cached TESTS=tests/unit/<pkg>/`) to run
+unit tests with the shared cross-worktree cache
+(`~/.cache/local-operator/test-cache/v1/`):
+
+* Pure in-process unit test files (~78.6% of `tests/unit/`) record their exact
+  runtime executed `.py` files (`sys.monitoring`), imported modules
+  (`builtins.__import__` / `importlib.import_module`), top-level static import
+  closure, opened non-`.py` repo files, scanned directories (`os.scandir` /
+  `os.listdir`), touched `local_operator/<subpkg>` package-data trees, and
+  environment fingerprint (`env_key`).
+* Up to 8 recent passing digests are kept per `(env_key, test_file)`, so
+  branches cut off `main` (and sibling worktrees) reuse `main`'s passing results
+  automatically until any direct or transitive input changes.
+* **Fail-closed exclusions (never cached):** `GUARD_TESTS`, `tests/e2e/`, any
+  test mentioning or triggering a subprocess/fork/exec (`sys.addaudithook`),
+  repo-walk/manifest/snapshot/version-metadata tests, repo-tree writers
+  (`test-artifacts/**`), partial runs (`-k`, `-m`, `--deselect`, `path::node`),
+  and failing tests (which actively evict stale entries). Bypass lookup
+  explicitly with `NO_CACHE=1 make test-cached` (or
+  `python scripts/test_cache.py run --no-cache ...`).
 
 ### Test authoring rules
 
