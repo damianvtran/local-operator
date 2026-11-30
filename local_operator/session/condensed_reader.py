@@ -421,6 +421,8 @@ def _segment_to_wire(
         "media_count": media_count,
         "stamp_ts": seg.stamp_ts,
         "carries_turn_head": seg.carries_turn_head,
+        "has_internal_origin": seg.has_internal_origin,
+        "exits_receipt_context": seg.exits_receipt_context,
     }
 
 

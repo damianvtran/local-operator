@@ -2060,7 +2060,8 @@ surrounding condensed runs with the single collapsed segment containing
   (including leading empty tool-call-only assistant rows so lazy expand
   restores tool arguments), structural parity flags (`saw_work`, `is_step`,
   `closes_quietly`, `quiet_close_id`, `has_narration_rows`,
-  `all_cross_session`), language-neutral `action_buckets` for client i18n,
+  `all_cross_session`, `has_internal_origin`, `exits_receipt_context`),
+  language-neutral `action_buckets` for client i18n,
   `group` / `internal` facts, and hydrated attachment-backed `media` refs
   (base64 inline media rows stay verbatim in `entries`).
 - `next_before_id: string | null` — earliest journal entry id covered by the

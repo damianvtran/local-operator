@@ -2812,6 +2812,8 @@ class CondensedSegmentSummary:
     stamp_ts: float | None  # seconds epoch
     carries_turn_head: bool
     has_cross_session: bool = False
+    has_internal_origin: bool = False
+    exits_receipt_context: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2851,6 +2853,8 @@ class CondensedSegmentSummary:
             "stamp_ts": self.stamp_ts,
             "carries_turn_head": self.carries_turn_head,
             "has_cross_session": self.has_cross_session,
+            "has_internal_origin": self.has_internal_origin,
+            "exits_receipt_context": self.exits_receipt_context,
         }
 
     @classmethod
@@ -2907,6 +2911,8 @@ class CondensedSegmentSummary:
             stamp_ts=float(raw["stamp_ts"]) if raw.get("stamp_ts") is not None else None,
             carries_turn_head=bool(raw.get("carries_turn_head", False)),
             has_cross_session=bool(raw.get("has_cross_session", False)),
+            has_internal_origin=bool(raw.get("has_internal_origin", False)),
+            exits_receipt_context=bool(raw.get("exits_receipt_context", False)),
         )
 
 
@@ -3177,6 +3183,22 @@ def _project_mode_segments(
         seg_complete = complete and not any(r.record.body_dropped for r in seg.rows)
         carries_head = any(r.record.id in heads for r in seg.rows)
 
+        # Track whether this segment carried an internal-episode origin and
+        # whether it exits in ``receipt_context`` (exact ``internal_episode_pins``
+        # state machine) so the UI can preserve boundary/artifact pinning on
+        # rows following the placeholder even when ``internal`` is ``None``.
+        has_internal_origin = False
+        exits_receipt_context = False
+        for r in seg.rows:
+            rec = r.record
+            if is_internal_episode_origin(rec):
+                has_internal_origin = True
+                exits_receipt_context = True
+            if exits_receipt_context and internal_episode_boundary(rec):
+                exits_receipt_context = False
+            if rec.kind == "user":
+                exits_receipt_context = False
+
         segments_out.append(
             CondensedSegmentSummary(
                 id=f"seg-span:{span_start_id}",
@@ -3223,6 +3245,8 @@ def _project_mode_segments(
                 stamp_ts=(seg.stamp_ts / 1000.0) if seg.stamp_ts is not None else None,
                 carries_turn_head=carries_head,
                 has_cross_session=has_cross,
+                has_internal_origin=has_internal_origin,
+                exits_receipt_context=exits_receipt_context,
             )
         )
 

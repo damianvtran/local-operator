@@ -939,6 +939,8 @@ class CollapsedSegment(BaseModel):
     media_count: int = 0
     stamp_ts: float | None = None
     carries_turn_head: bool = False
+    has_internal_origin: bool = False
+    exits_receipt_context: bool = False
 
 
 class HistorySpanPage(BaseModel):

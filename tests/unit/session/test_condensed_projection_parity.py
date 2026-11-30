@@ -840,3 +840,179 @@ def test_owns_detached_music_job_requires_progress_details_discriminator() -> No
     )
     assert with_total_item is not None
     assert with_total_item.is_music_job is True
+
+
+def test_segment_internal_origin_and_receipt_context_flags_when_internal_is_none() -> None:
+    """B2-residual: emit internal-origin and receipt-context flags even when internal is None."""
+    from local_operator.session.condensed_projection import CondensedSegmentSummary
+
+    # 1. Single-receipt peer turn (no prior answer): peer -> bash -> send -> gen_image -> no_reply
+    peer_img_entries = [
+        {
+            "id": "p0",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "make an image", "sender": {"conversation_name": "PeerA"}},
+            },
+        },
+        {
+            "id": "t_bash",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_bash",
+                "tool_name": "bash",
+                "content": [{"text": "prep"}],
+                "provider_payload": {"duration_s": 0.7},
+            },
+        },
+        {
+            "id": "t_send",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_send",
+                "tool_name": "send",
+                "content": [{"text": "ack"}],
+                "provider_payload": {"duration_s": 0.4},
+            },
+        },
+        {
+            "id": "t_img",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_img",
+                "tool_name": "generate_image",
+                "content": [{"text": "generated"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        },
+        {
+            "id": "t_nr",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_nr",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        },
+    ]
+    raw_peer_img = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(peer_img_entries)
+    ]
+    summary1 = project_run(raw_peer_img, settled=True)
+    assert summary1 is not None
+    # generate_image (seq 3) stays pinned visible
+    assert 3 in summary1.visible_seqs_by_turn
+    assert len(summary1.segments_by_turn) == 2
+    seg_lead, seg_tail = summary1.segments_by_turn
+    assert seg_lead.internal is None
+    assert seg_lead.has_internal_origin is True
+    assert seg_lead.exits_receipt_context is True
+    assert seg_tail.has_internal_origin is False
+    assert seg_tail.exits_receipt_context is False
+
+    # Backwards-compat deserialization when older SQLite companions omit the new keys
+    legacy_dict = seg_lead.to_dict()
+    legacy_dict.pop("has_internal_origin")
+    legacy_dict.pop("exits_receipt_context")
+    restored_legacy = CondensedSegmentSummary.from_dict(legacy_dict)
+    assert restored_legacy.has_internal_origin is False
+    assert restored_legacy.exits_receipt_context is False
+    restored_full = CondensedSegmentSummary.from_dict(seg_lead.to_dict())
+    assert restored_full.has_internal_origin is True
+    assert restored_full.exits_receipt_context is True
+
+    # 2. Chained peer episode after no_reply: no_reply -> peer -> bash -> failed bash -> answer
+    chained_entries = [
+        {
+            "id": "t_nr0",
+            "ts": 200.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_nr0",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        },
+        {
+            "id": "p1",
+            "ts": 201.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "follow-up", "sender": {"conversation_name": "PeerB"}},
+            },
+        },
+        {
+            "id": "t_ok",
+            "ts": 202.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_ok",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 0.8},
+            },
+        },
+        {
+            "id": "t_fail",
+            "ts": 203.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_fail",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "boom"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        },
+        {
+            "id": "a_done",
+            "ts": 204.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "handled error"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_chained = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(chained_entries)
+    ]
+    summary2 = project_run(raw_chained, settled=True)
+    assert summary2 is not None
+    # Failed bash (seq 3) and answer (seq 4) stay pinned visible
+    assert 3 in summary2.visible_seqs_by_turn
+    assert 4 in summary2.visible_seqs_by_turn
+    assert len(summary2.segments_by_turn) == 1
+    seg_chain = summary2.segments_by_turn[0]
+    assert seg_chain.internal is None
+    assert seg_chain.has_internal_origin is True
+    assert seg_chain.exits_receipt_context is True

@@ -1611,3 +1611,153 @@ def test_around_id_pre_expands_tool_after_hidden_send_under_hide_cross_session(
         assert "ac-b1" in entry_ids, "owning assistant tool_calls row must arrive with target"
         assert "tr-s1" not in entry_ids, "hidden send tool row must stay excluded"
         assert res.collapsed_segments == [], "pre-expanded segment must not remain collapsed"
+
+
+def test_wire_collapsed_segments_emit_internal_origin_and_receipt_context_flags(
+    tmp_path: Path,
+) -> None:
+    """B2-residual: both streaming and indexed wire segments carry internal-origin pin flags."""
+    from local_operator.server.models.desktop_sessions import CollapsedSegment
+
+    # Journal with both single-receipt peer+generate_image and chained no_reply->peer->failed_bash
+    lines: list[bytes] = [
+        # Turn 0: peer_message -> bash -> send -> generate_image -> no_reply
+        _entry_line(
+            "p-img",
+            100.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "draw", "sender": {"conversation_name": "PeerA"}},
+            },
+        ),
+        _entry_line(
+            "t-prep",
+            101.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-prep",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 0.9},
+            },
+        ),
+        _entry_line(
+            "t-send-img",
+            102.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-send-img",
+                "tool_name": "send",
+                "content": [{"text": "sent"}],
+                "provider_payload": {"duration_s": 0.3},
+            },
+        ),
+        _entry_line(
+            "t-gen-img",
+            103.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-gen-img",
+                "tool_name": "generate_image",
+                "content": [{"text": "image ready"}],
+                "provider_payload": {"duration_s": 1.8},
+            },
+        ),
+        _entry_line(
+            "t-nr-img",
+            104.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-nr-img",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        ),
+        # Turn 1: user closes Turn 0 cleanly, then no_reply -> peer -> bash -> failed bash -> answer
+        _entry_line("u-chain", 200.0, "message", {"role": "user", "content": [{"text": "go"}]}),
+        _entry_line(
+            "t-nr-chain",
+            201.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-nr-chain",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        ),
+        _entry_line(
+            "p-chain",
+            202.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "ping", "sender": {"conversation_name": "PeerB"}},
+            },
+        ),
+        _entry_line(
+            "t-ok-chain",
+            203.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-ok-chain",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.1},
+            },
+        ),
+        _entry_line(
+            "t-fail-chain",
+            204.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-fail-chain",
+                "tool_name": "bash",
+                "is_error": True,
+                "content": [{"text": "failed"}],
+                "provider_payload": {"duration_s": 0.6},
+            },
+        ),
+        _entry_line(
+            "ans-chain",
+            205.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        ),
+    ]
+    sid = "sess-b2-residual-flags"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    stream_res = condensed_reader.read_condensed_tail_streaming(sdir, limit_turns=12)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    indexed_res = condensed_reader.read_condensed_page(sdir, limit_turns=12)
+
+    for res in (stream_res, indexed_res):
+        entry_ids = {e["id"] for e in res.entries}
+        assert "t-gen-img" in entry_ids
+        assert "t-fail-chain" in entry_ids
+        assert len(res.collapsed_segments) == 3
+
+        models = [CollapsedSegment.model_validate(s) for s in res.collapsed_segments]
+        seg_peer_lead, seg_peer_tail, seg_chained = models
+
+        assert seg_peer_lead.internal is None
+        assert seg_peer_lead.has_internal_origin is True
+        assert seg_peer_lead.exits_receipt_context is True
+
+        assert seg_peer_tail.has_internal_origin is False
+        assert seg_peer_tail.exits_receipt_context is False
+
+        assert seg_chained.internal is None
+        assert seg_chained.has_internal_origin is True
+        assert seg_chained.exits_receipt_context is True
