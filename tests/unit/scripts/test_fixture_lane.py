@@ -236,7 +236,8 @@ def test_workflow_runs_only_shard_zero_of_an_affected_lane_and_skips_coverage() 
     wf = yaml.safe_load(Path(".github/workflows/full-suite.yml").read_text())["jobs"]
     test = wf["test"]
     assert test["strategy"]["matrix"]["shard"] == (
-        "${{ fromJSON(needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
+        "${{ fromJSON(needs.precondition.outputs.shards_json || "
+        "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
     )
     assert "LEG_IDLE" not in (test.get("env") or {})
     # PR merge gates and 6-hourly rolling batches run Python 3.13 only; nightly,
@@ -401,7 +402,9 @@ def test_serial_controls_do_not_run_on_the_affected_lane_but_do_on_full() -> Non
     wf = yaml.safe_load(Path(".github/workflows/full-suite.yml").read_text())["jobs"]
     serial = next(s for s in wf["test"]["steps"] if s.get("id") == "serial_controls")
     assert (
-        serial["if"] == "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false'"
+        serial["if"]
+        == "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false' "
+        "&& needs.precondition.outputs.run_serial_controls != 'false'"
     )
     proof = next(s for s in wf["test"]["steps"] if s.get("id") == "serial_proof")
     assert "steps.serial_controls.outcome != 'skipped'" in proof["if"]
