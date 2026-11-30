@@ -270,9 +270,10 @@ async def test_pool_bridges_share_coordinator_and_preserve_attention_task_and_po
     monkeypatch.setattr(AttentionStore, "state", spy_state)
 
     try:
-        async with pool.session(sid1, read=True) as bridge1, pool.session(
-            sid2, read=True
-        ) as bridge2:
+        async with (
+            pool.session(sid1, read=True) as bridge1,
+            pool.session(sid2, read=True) as bridge2,
+        ):
             assert bridge1.attention_task is not None and not bridge1.attention_task.done()
             assert bridge2.attention_task is not None and not bridge2.attention_task.done()
 

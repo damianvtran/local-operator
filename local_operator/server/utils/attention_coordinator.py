@@ -224,10 +224,7 @@ class AttentionCoordinator:
             return ("quiet", fingerprint, prev_revision, None)
         revision = self.store.revision()
         revision_moved = (
-            prev_revision is None
-            or revision != prev_revision
-            or force_read
-            or db_replaced
+            prev_revision is None or revision != prev_revision or force_read or db_replaced
         )
         if revision_moved:
             fetched = self.store.state_many(identities) if identities else {}
@@ -328,10 +325,7 @@ class AttentionCoordinator:
                 new_state = self._last_states.get(sid)
             state_changed = has_fetched and new_state != self._last_states.get(sid)
             needs_notify = (
-                state_changed
-                or sub.id in initial_ids
-                or was_failed
-                or sub.error is not None
+                state_changed or sub.id in initial_ids or was_failed or sub.error is not None
             )
             if needs_notify and new_state is not None:
                 sub.revision = revision

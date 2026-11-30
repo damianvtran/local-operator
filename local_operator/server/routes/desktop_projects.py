@@ -144,9 +144,7 @@ def _registry(request: Request) -> ProjectRegistry:
     external CLI/TUI writes are visible immediately and absent directories
     create nothing.
     """
-    return shared_project_registry(
-        request.app.state.config_manager.config_dir
-    ).registry_for_read()
+    return shared_project_registry(request.app.state.config_manager.config_dir).registry_for_read()
 
 
 def _invalidate_shared(request: Request) -> None:

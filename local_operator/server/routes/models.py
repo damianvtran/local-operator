@@ -585,9 +585,7 @@ async def list_models(
                         # every route -- /health included -- so the desktop app showed
                         # "Server is offline" after sign-in. Same reason as the
                         # to_thread calls above.
-                        openrouter_models = await run_interactive(
-                            request.app, client.list_models
-                        )
+                        openrouter_models = await run_interactive(request.app, client.list_models)
 
                         # Add OpenRouter models
                         for model in openrouter_models.data:

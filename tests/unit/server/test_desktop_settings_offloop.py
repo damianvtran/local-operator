@@ -39,12 +39,11 @@ from local_operator.providers.controller import ProviderController
 from local_operator.server.routes import (
     auth,
     capabilities,
-    config as config_route,
-    desktop_catalogues,
-    desktop_preferences,
-    models as models_route,
-    settings as settings_route,
 )
+from local_operator.server.routes import config as config_route
+from local_operator.server.routes import desktop_catalogues, desktop_preferences
+from local_operator.server.routes import models as models_route
+from local_operator.server.routes import settings as settings_route
 from local_operator.server.sidebar_layout import SIDEBAR_LAYOUT_FILE
 from local_operator.server.utils.desktop_sessions import DesktopSessions
 from local_operator.server.utils.executors import ServerExecutors

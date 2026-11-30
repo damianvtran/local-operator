@@ -78,10 +78,9 @@ from local_operator.server.utils.executors import run_interactive
 from local_operator.session import (
     index_read_model,
     open_trace,
-    row_clip as _row_clip,
-    transcript_find,
-    transcript_index,
 )
+from local_operator.session import row_clip as _row_clip
+from local_operator.session import transcript_find, transcript_index
 
 # The pin store is the sidebar's OWN module, reused rather than re-implemented —
 # for the reason the `move_targets` import above cites, which is also that
@@ -11259,7 +11258,9 @@ class DesktopSessions:
                 if cached_state is not None:
                     attention[f"session/{entry.id}"] = cached_state
                 elif DECORATION_ATTENTION not in entry.row.degraded:
-                    missing_identities.append(f"session/{entry.id}")
+                    missing_identities.append(
+                        f"session/{entry.id}"  # i18n: ignore attention store identity key
+                    )
             attention_degraded = False
             if missing_identities:
                 try:

@@ -457,8 +457,7 @@ def test_notification_store_memoizes_schema_and_wal_by_inode_and_rechecks_replac
             p.unlink()
 
     with sqlite3.connect(store.path) as legacy:
-        legacy.execute(
-            """
+        legacy.execute("""
             CREATE TABLE items (
               id TEXT PRIMARY KEY,
               seq INTEGER NOT NULL UNIQUE,
@@ -485,8 +484,7 @@ def test_notification_store_memoizes_schema_and_wal_by_inode_and_rechecks_replac
               delivered_rev INTEGER NOT NULL DEFAULT 0,
               delivered_by TEXT
             )
-            """
-        )
+            """)
         legacy.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
         legacy.execute("INSERT INTO meta(k, v) VALUES ('next_seq', '1')")
         legacy.execute(

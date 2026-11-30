@@ -27,7 +27,10 @@ from fastapi.testclient import TestClient
 
 from local_operator.server.app import app, lifespan
 from local_operator.server.utils import desktop_receipts as receipts_mod
-from local_operator.server.utils.desktop_receipts import DesktopReceipts, ReceiptConflict
+from local_operator.server.utils.desktop_receipts import (
+    DesktopReceipts,
+    ReceiptConflict,
+)
 from local_operator.server.utils.executors import ServerExecutors
 from tests.unit.server.app_state import restored_app_state
 
@@ -70,9 +73,9 @@ async def test_persistent_connection_opens_and_chmods_once_across_20_cycles(
             replay = await receipts.run(f"sess:req-{i}", {"n": i}, op)
             assert replay == {"index": i, "replayed": True}
 
-        assert connect_calls == 1, (
-            f"expected 1 sqlite3.connect across 20 cycles, got {connect_calls}"
-        )
+        assert (
+            connect_calls == 1
+        ), f"expected 1 sqlite3.connect across 20 cycles, got {connect_calls}"
         assert chmod_calls == 1, f"expected 1 os.chmod across 20 cycles, got {chmod_calls}"
         assert receipts.path.stat().st_mode & 0o777 == 0o600
     finally:

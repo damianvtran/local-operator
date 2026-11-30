@@ -203,7 +203,10 @@ def _assemble_initial_catalogue_offloop(
         _price,
         _price_listing_only_rows,
     )
-    from local_operator.providers.registry import ProviderDefinition, credential_provider_id
+    from local_operator.providers.registry import (
+        ProviderDefinition,
+        credential_provider_id,
+    )
 
     cache_dir = default_cache_dir()
     cfg_dir = auth_state.config_dir if auth_state.config_dir is not None else default_config_dir()
@@ -338,9 +341,7 @@ def _read_live_auth_snapshot(
         stored = {row.provider for row in stored_rows}
         if "meta-muse" in stored and not controller.has_any_credential("meta-muse"):
             stored.discard("meta-muse")
-        oauth_providers = {
-            row.provider for row in stored_rows if row.credential_type == "oauth"
-        }
+        oauth_providers = {row.provider for row in stored_rows if row.credential_type == "oauth"}
     except sqlite3.ProgrammingError:
         raise
     except (sqlite3.Error, OSError):
@@ -1619,9 +1620,7 @@ async def failovers(session_id: str, request: Request):
         state = bridge.remote.frontend_state
         from local_operator.settings_io import read_chains
 
-        chains = await run_interactive(
-            request.app, read_chains, request.app.state.config_manager
-        )
+        chains = await run_interactive(request.app, read_chains, request.app.state.config_manager)
         return reply(
             {
                 "data": {

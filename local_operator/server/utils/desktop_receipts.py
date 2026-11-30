@@ -346,9 +346,7 @@ class DesktopReceipts:
         with self._lock:
             db = self._ensure_conn_locked()
             with db:
-                db.execute(
-                    "UPDATE receipts SET result = ? WHERE id = ?", (json.dumps(result), key)
-                )
+                db.execute("UPDATE receipts SET result = ? WHERE id = ?", (json.dumps(result), key))
 
     def _replace(self, key: str, result: dict[str, Any]) -> None:
         """Supersede a RECORDED outcome for ``key`` with a later one.

@@ -617,9 +617,7 @@ async def test_duplicate_image_steer_short_circuits_before_image_decoding(
         # must return "already admitted" WITHOUT calling _image_blocks_async!
         wire_img = [{"data_b64": "AAAA", "media_type": "image/png"}]
         assert (
-            await handle.steer(
-                "check screenshot", images=wire_img, command_id="steer-img-dup-1"
-            )
+            await handle.steer("check screenshot", images=wire_img, command_id="steer-img-dup-1")
             == "already admitted"
         )
         assert decode_calls == 0, "accepted steer retry must skip _image_blocks_async"
@@ -627,9 +625,7 @@ async def test_duplicate_image_steer_short_circuits_before_image_decoding(
         # Drain into durable transcript, then retry #2: still skips _image_blocks_async!
         await handle._session._drain_steering()  # type: ignore[attr-defined]
         assert (
-            await handle.steer(
-                "check screenshot", images=wire_img, command_id="steer-img-dup-1"
-            )
+            await handle.steer("check screenshot", images=wire_img, command_id="steer-img-dup-1")
             == "already admitted"
         )
         assert decode_calls == 0, "durable steer retry must skip _image_blocks_async"

@@ -304,9 +304,7 @@ def _live_help(setting: settings_io.Setting, live: Mapping[str, str] | None) -> 
 
 
 @router.get("/v1/settings", response_model=CRUDResponse[SettingsView])
-async def list_settings(
-    request: Request, manager: ConfigManager = Depends(get_config_manager)
-):
+async def list_settings(request: Request, manager: ConfigManager = Depends(get_config_manager)):
     def _load_settings() -> SettingsView:
         settings_io._require_readable_config(manager)
         manager.reload()

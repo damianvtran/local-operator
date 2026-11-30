@@ -349,9 +349,7 @@ async def test_admit_prompt_converts_turn_in_flight_to_steer_preserving_all_meta
         def __init__(self) -> None:
             self.calls: list[tuple[str, dict[str, Any]]] = []
 
-        async def request_ack_with_duplicate(
-            self, op: str, **fields: Any
-        ) -> tuple[str, bool]:
+        async def request_ack_with_duplicate(self, op: str, **fields: Any) -> tuple[str, bool]:
             self.calls.append((op, dict(fields)))
             if op == "prompt":
                 assert fields.get("wait_for_turn") is False
@@ -421,9 +419,7 @@ async def test_admit_prompt_does_not_convert_other_runtime_errors_to_steer() -> 
         def __init__(self) -> None:
             self.ops: list[str] = []
 
-        async def request_ack_with_duplicate(
-            self, op: str, **fields: Any
-        ) -> tuple[str, bool]:
+        async def request_ack_with_duplicate(self, op: str, **fields: Any) -> tuple[str, bool]:
             self.ops.append(op)
             raise RuntimeError("context compaction is running")
 
@@ -461,9 +457,7 @@ async def test_busy_runtime_returning_turn_in_flight_admits_immediately_over_htt
             super().__init__(*args, **kwargs)
             self.received: list[dict[str, Any]] = []
 
-        async def _handle(
-            self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
+        async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             self.conns += 1
             self._writers.append(writer)
             try:

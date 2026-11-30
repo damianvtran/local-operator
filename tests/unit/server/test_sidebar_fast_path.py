@@ -35,7 +35,10 @@ from local_operator.server.routes import desktop_sessions as routes_mod
 from local_operator.server.utils import desktop_feed as feed_mod
 from local_operator.server.utils import desktop_sessions as sessions_mod
 from local_operator.server.utils.desktop_feed import DesktopFeed
-from local_operator.server.utils.desktop_sessions import DesktopSessionBridge, DesktopSessions
+from local_operator.server.utils.desktop_sessions import (
+    DesktopSessionBridge,
+    DesktopSessions,
+)
 from local_operator.server.utils.executors import ServerExecutors
 from local_operator.session.attention import AttentionStore
 from local_operator.session.catalog import catalogue_page
@@ -124,9 +127,7 @@ async def test_desktop_sessions_list_cold_empty_attention_db_and_fallback_degrad
     cold_calls: list[list[str]] = []
     real_state_many = AttentionStore.state_many
 
-    def spy_cold_state_many(
-        self: AttentionStore, conversations: Any
-    ) -> dict[str, dict[str, Any]]:
+    def spy_cold_state_many(self: AttentionStore, conversations: Any) -> dict[str, dict[str, Any]]:
         identities = list(conversations)
         cold_calls.append(identities)
         return real_state_many(self, identities)
@@ -155,9 +156,7 @@ async def test_desktop_sessions_list_cold_empty_attention_db_and_fallback_degrad
 
     fallback_calls = 0
 
-    def fail_on_fallback(
-        self: AttentionStore, conversations: Any
-    ) -> dict[str, dict[str, Any]]:
+    def fail_on_fallback(self: AttentionStore, conversations: Any) -> dict[str, dict[str, Any]]:
         nonlocal fallback_calls
         identities = list(conversations)
         if identities == [f"session/{missing_sid}"]:
@@ -390,6 +389,7 @@ async def test_coalesced_schedule_refresh_watch_does_not_block_prompt_or_command
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """schedule_refresh_watch coalesces bursts, cancels on close, and never blocks POST 200."""
+
     # Part 1: Direct coalescing & cancellation proof on DesktopSessionBridge.
     class _DisposableRemote:
         async def dispose(self) -> None:
@@ -477,9 +477,7 @@ async def test_coalesced_schedule_refresh_watch_does_not_block_prompt_or_command
     monkeypatch.setattr(route_bridge, "refresh_watch", parked_refresh_watch)
 
     class _StubPool:
-        async def announce_admission(
-            self, _sid: str, *, request_id: str, mode: str
-        ) -> bool:
+        async def announce_admission(self, _sid: str, *, request_id: str, mode: str) -> bool:
             del request_id, mode
             return False
 

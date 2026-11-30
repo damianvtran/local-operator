@@ -3149,9 +3149,9 @@ async def serve(config_dir: Path, *, once: bool = False, move: "_BuildMove | Non
         GOAL_INDEX_SELF_HEAL_S,
         GOAL_RETRY_S,
         backfill_goal_index,
-        is_goal_index_ready,
     )
     from local_operator.wakes.goals import candidates as goal_candidates
+    from local_operator.wakes.goals import is_goal_index_ready
     from local_operator.wakes.owned_runtimes import (
         OWNER_ENV,
         SUPERVISOR_PID_ENV,

@@ -332,9 +332,7 @@ async def test_compatibility_middleware_function_exports_work_with_http_decorato
         assert evil_origin.status_code == 403
         assert "access-control-allow-origin" not in evil_origin.headers
 
-        static_resp = await client.get(
-            "/v1/static/doc", headers={"Origin": "https://evil.example"}
-        )
+        static_resp = await client.get("/v1/static/doc", headers={"Origin": "https://evil.example"})
         assert static_resp.status_code == 200
         assert static_resp.headers.get("x-content-type-options") == "nosniff"
         assert "access-control-allow-origin" not in static_resp.headers
@@ -443,9 +441,7 @@ def test_lifespan_owns_executors_and_reaps_all_pool_threads_on_exit(
             all_blocked = threading.Barrier(5)
             release = threading.Event()
             bg_futs = [
-                executors.background.submit(
-                    lambda: (all_blocked.wait(5.0), release.wait(10.0))
-                )
+                executors.background.submit(lambda: (all_blocked.wait(5.0), release.wait(10.0)))
                 for _ in range(4)
             ]
             try:

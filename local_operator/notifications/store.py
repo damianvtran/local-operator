@@ -205,9 +205,7 @@ def _memo_contains(
         return True
 
 
-def _memo_add(
-    memo: OrderedDict[tuple[str, int, int], None], key: tuple[str, int, int]
-) -> None:
+def _memo_add(memo: OrderedDict[tuple[str, int, int], None], key: tuple[str, int, int]) -> None:
     with _SCHEMA_MEMO_LOCK:
         memo[key] = None
         memo.move_to_end(key)
@@ -640,9 +638,7 @@ class NotificationStore:
                 # Schema, added columns, and WAL mode are already verified for
                 # this exact inode. Keep the cheap primary-key meta lookup so an
                 # external test/operator reset of the backfill flag still runs.
-                if not conn.execute(
-                    "SELECT 1 FROM meta WHERE k=?", (CLEANUP_META_KEY,)
-                ).fetchone():
+                if not conn.execute("SELECT 1 FROM meta WHERE k=?", (CLEANUP_META_KEY,)).fetchone():
                     self._cleanup_remote_backfill(conn)
                 return conn
             if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:

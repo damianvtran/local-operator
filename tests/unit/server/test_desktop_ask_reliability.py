@@ -47,16 +47,16 @@ import pytest
 
 from local_operator.asks import policy as ask_policy
 from local_operator.asks import store as ask_store
-from local_operator.mobile.attach_client import AttachClient
-from local_operator.session import attached as attached_mod
-from local_operator.session.attached import ASK_LANE_CAPABILITY, AttachedSession
-from local_operator.session.owner import SessionOwner
-from local_operator.session.runtime import registry
 from local_operator.harness.approval import (
     mint_operator_cap,
     operator_nonce,
     request_proof,
 )
+from local_operator.mobile.attach_client import AttachClient
+from local_operator.session import attached as attached_mod
+from local_operator.session.attached import ASK_LANE_CAPABILITY, AttachedSession
+from local_operator.session.owner import SessionOwner
+from local_operator.session.runtime import registry
 from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from tests.unit.server.test_desktop_read_without_owner import (
@@ -660,9 +660,7 @@ async def test_ask_rpc_acks_before_slow_bridge_maintenance_and_runs_scan_off_loo
             return SimpleNamespace(account_id="acct-1")
 
     monkeypatch.setattr("local_operator.team_bridge.store.Store", _FakeBridgeStore)
-    monkeypatch.setattr(
-        "local_operator.team_bridge.authority.authority_fence", lambda _rt: None
-    )
+    monkeypatch.setattr("local_operator.team_bridge.authority.authority_fence", lambda _rt: None)
 
     class _EmptyIssuance:
         def __init__(self, _config_dir: Path) -> None:
@@ -687,9 +685,7 @@ async def test_ask_rpc_acks_before_slow_bridge_maintenance_and_runs_scan_off_loo
     monkeypatch.setattr(session, "_refresh_stale_pending_standing", _slow_standing)
     monkeypatch.setattr(session, "_scan_recent_bridge_rows", _spy_scan)
     if op == "bridge_decide":
-        monkeypatch.setattr(
-            session, "bridge_decide", lambda _a, _q, _w: {"ok": True}
-        )
+        monkeypatch.setattr(session, "bridge_decide", lambda _a, _q, _w: {"ok": True})
 
     handle = ServingSessionHandle(session, loop, cwd=str(tmp_path))
     try:
@@ -704,9 +700,7 @@ async def test_ask_rpc_acks_before_slow_bridge_maintenance_and_runs_scan_off_loo
             )
             assert result == "answered"
         elif op == "ask_decline":
-            result = await asyncio.wait_for(
-                handle.ask_decline(ask_id, by="desktop"), timeout=2.0
-            )
+            result = await asyncio.wait_for(handle.ask_decline(ask_id, by="desktop"), timeout=2.0)
             assert result == "declined"
         elif op == "bridge_decide":
             result = await asyncio.wait_for(
@@ -735,9 +729,9 @@ async def test_ask_rpc_acks_before_slow_bridge_maintenance_and_runs_scan_off_loo
         await asyncio.wait_for(task, timeout=2.0)
         assert standing_calls == 2, f"expected 1 initial + 1 coalesced rerun, got {standing_calls}"
         assert len(scan_threads) == 2
-        assert all(t is not loop_thread for t in scan_threads), (
-            "24 h transcript repair scan must run off the session event loop"
-        )
+        assert all(
+            t is not loop_thread for t in scan_threads
+        ), "24 h transcript repair scan must run off the session event loop"
     finally:
         release_standing.set()
         await session.dispose()

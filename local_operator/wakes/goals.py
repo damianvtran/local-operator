@@ -47,9 +47,7 @@ def _valid_goal_session_id(session_id: str) -> bool:
     )
 
 
-def sync_goal_index_entry(
-    config_dir: Path, session_id: str, payload: Mapping[str, Any]
-) -> None:
+def sync_goal_index_entry(config_dir: Path, session_id: str, payload: Mapping[str, Any]) -> None:
     """Best-effort sync of ``<config_dir>/wakes/goals/<session_id>.json``.
 
     Creates/replaces the marker when ``payload.get("status") == "active"`` and
@@ -237,9 +235,7 @@ def permits_wake(directory: Path, due: int) -> bool:
     )
 
 
-def _candidate_row(
-    directory: Path, index: Mapping[str, Any]
-) -> tuple[str, str, int] | None:
+def _candidate_row(directory: Path, index: Mapping[str, Any]) -> tuple[str, str, int] | None:
     """Evaluate one session directory against authoritative ``goal.json``."""
     from local_operator.resume import read_goal_record
     from local_operator.session.compression import has_transcript
