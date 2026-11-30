@@ -7709,21 +7709,106 @@ _GIT_PROSE_SUBCOMMANDS = frozenset({"commit", "tag", "notes"})
 _GIT_GLOBAL_VALUE_FLAGS = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
 )
+_GIT_PROSE_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-C",
+        "--reuse-message",
+        "-c",
+        "--reedit-message",
+        "-t",
+        "--template",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--ref",
+        "-o",
+        "--output",
+    }
+)
+_GIT_PROSE_BOOL_SHORT: dict[str, str] = {
+    "commit": "asnvqeoi",
+    "tag": "asvf",
+    "notes": "f",
+}
+_GH_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--body-file",
+        "--notes-file",
+        "-R",
+        "--repo",
+        "-B",
+        "--base",
+        "-H",
+        "--head",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "-r",
+        "--reviewer",
+        "-T",
+        "--template",
+    }
+)
+_GLAB_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-R",
+        "--repo",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-b",
+        "--target-branch",
+        "-s",
+        "--source-branch",
+        "--milestone",
+        "--reviewer",
+        "--template",
+    }
+)
 
 
 def _prose_flag_word_ids(
     args: list[Expanded],
     short_flags: tuple[str, ...],
     long_flags: tuple[str, ...],
+    *,
+    skip_value_flags: frozenset[str] = frozenset(),
+    bool_short_chars: str = "",
 ) -> set[int]:
-    """Collect word ids for prose-only flag values (both ``-m val`` and glued
-    ``-mval`` / ``--message=val``). Never exempts file flags like ``-F``."""
+    """Collect word ids for prose-only flag values (both ``-m val``, combined
+    short flags like ``-am val`` when preceding letters are known boolean
+    switches, and glued ``-mval`` / ``--message=val``).
+
+    Skips value tokens of preceding value-taking flags (such as ``-F`` /
+    ``--file`` / ``-C``) so ``git commit -F -m <file>`` or ``gh pr comment 42
+    -F -b <file>`` never exempts ``<file>``. Never exempts file flags.
+    """
+    short_chars = {sf[1:] for sf in short_flags if len(sf) == 2 and sf.startswith("-")}
+    skip_short_chars = {sf[1:] for sf in skip_value_flags if len(sf) == 2 and sf.startswith("-")}
     out: set[int] = set()
     i = 0
     while i < len(args):
         text = args[i].text
         if text == "--":
             break
+        if text in skip_value_flags:
+            i += 2
+            continue
         if text in short_flags or text in long_flags:
             if i + 1 < len(args):
                 out.add(id(args[i + 1]))
@@ -7731,30 +7816,49 @@ def _prose_flag_word_ids(
             continue
         if any(text.startswith(f"{lf}=") for lf in long_flags):
             out.add(id(args[i]))
-        elif any(
-            text.startswith(sf) and len(text) > len(sf) and not text.startswith("--")
-            for sf in short_flags
-        ):
-            out.add(id(args[i]))
+            i += 1
+            continue
+        if text.startswith("-") and not text.startswith("--") and len(text) > 2:
+            # Combined short options: walk known boolean switches until we hit a
+            # prose short flag (taking the remainder or next arg) or a
+            # non-prose value flag (consuming the remainder or next arg).
+            consumed_next = False
+            for idx, ch in enumerate(text[1:]):
+                if ch in short_chars:
+                    if idx + 1 == len(text) - 1:
+                        if i + 1 < len(args):
+                            out.add(id(args[i + 1]))
+                        consumed_next = True
+                    else:
+                        out.add(id(args[i]))
+                    break
+                if ch in skip_short_chars:
+                    if idx + 1 == len(text) - 1:
+                        consumed_next = True
+                    break
+                if ch not in bool_short_chars:
+                    break
+            i += 2 if consumed_next else 1
+            continue
         i += 1
     return out
 
 
-def _git_subcommand(args: list[Expanded]) -> str | None:
-    """Return the git subcommand name, skipping leading global git options."""
+def _git_subcommand_with_index(args: list[Expanded]) -> tuple[str | None, int]:
+    """Return ``(subcommand, index)`` skipping leading global git options."""
     i = 0
     while i < len(args):
         t = args[i].text
         if t == "--":
-            return None
+            return None, i
         if t in _GIT_GLOBAL_VALUE_FLAGS:
             i += 2
             continue
         if t.startswith("-"):
             i += 1
             continue
-        return t
-    return None
+        return t, i
+    return None, len(args)
 
 
 def _read_inputs(name: str, args: list[Expanded]) -> set[int]:
@@ -7768,31 +7872,72 @@ def _read_inputs(name: str, args: list[Expanded]) -> set[int]:
     read-input exemption.
     """
     if name == "git":
-        sub = _git_subcommand(args)
+        sub, sub_idx = _git_subcommand_with_index(args)
         if sub in _GIT_PROSE_SUBCOMMANDS:
-            return _prose_flag_word_ids(args, ("-m",), ("--message",))
+            return _prose_flag_word_ids(
+                args[sub_idx + 1 :],
+                ("-m",),
+                ("--message",),
+                skip_value_flags=_GIT_PROSE_OTHER_VALUE_FLAGS,
+                bool_short_chars=_GIT_PROSE_BOOL_SHORT.get(sub, ""),
+            )
         return set()
     if name == "glab":
         positional = [w.text for w in args if not w.text.startswith("-")][:2]
         if tuple(positional) in _GLAB_PROSE_COMMANDS:
             return _prose_flag_word_ids(
-                args, ("-m", "-d", "-t"), ("--message", "--description", "--title")
+                args,
+                ("-m", "-d", "-t"),
+                ("--message", "--description", "--title"),
+                skip_value_flags=_GLAB_OTHER_VALUE_FLAGS,
             )
         return set()
     if name != "gh":
         return set()
     positional = [w.text for w in args if not w.text.startswith("-")][:2]
     out: set[int] = set()
-    if tuple(positional) in _GH_BODY_FILE_COMMANDS:
-        for i, w in enumerate(args):
-            if w.text in _GH_BODY_FILE_FLAGS and i + 1 < len(args):
+    body_file_ok = tuple(positional) in _GH_BODY_FILE_COMMANDS
+    prose_ok = tuple(positional) in _GH_PROSE_COMMANDS
+    if not body_file_ok and not prose_ok:
+        return out
+    # Single left-to-right pass so a value token for ``-F`` (e.g. ``-F -b file``)
+    # is never misread as ``-b`` (and vice versa for ``-b -F file``).
+    i = 0
+    while i < len(args):
+        w = args[i]
+        text = w.text
+        if text == "--":
+            break
+        if text in _GH_BODY_FILE_FLAGS:
+            if body_file_ok and i + 1 < len(args):
                 out.add(id(args[i + 1]))
-            elif w.text.startswith(("--body-file=", "--notes-file=")):
+            i += 2
+            continue
+        if text.startswith(("--body-file=", "--notes-file=")) or (
+            text.startswith("-F") and len(text) > 2 and not text.startswith("--")
+        ):
+            if body_file_ok:
                 out.add(id(w))
-            elif w.text.startswith("-F") and len(w.text) > 2 and not w.text.startswith("--"):
+            i += 1
+            continue
+        if text in ("-b", "-t", "--body", "--title"):
+            if prose_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body=", "--title=")) or (
+            (text.startswith("-b") or text.startswith("-t"))
+            and len(text) > 2
+            and not text.startswith("--")
+        ):
+            if prose_ok:
                 out.add(id(w))
-    if tuple(positional) in _GH_PROSE_COMMANDS:
-        out |= _prose_flag_word_ids(args, ("-b", "-t"), ("--body", "--title"))
+            i += 1
+            continue
+        if text in _GH_OTHER_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
     return out
 
 

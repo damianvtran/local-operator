@@ -771,7 +771,18 @@ def test_known_env_expansion_extensionless_file_and_du_loop_vars(
     assert C(f"grep -rn all {makefile}") is None
     assert C(f"du -sh {makefile}") is None
 
-    # Safe `for` loop variable in `du` passes; `/` or `~` loop list stays blocked.
+    # Safe `for` loop variable in `du` passes; root/root-glob/unresolved/reused
+    # and traversal loops stay blocked.
     assert C('for d in ~/Library/Caches/*; do\n du -sh "$d"\ndone') is None
     assert C('for d in /; do\n du -sh "$d"\ndone') is not None
     assert C('for d in ~; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in ~/*; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in /*; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in "$FOO"; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in $UNBOUND; do\n du -sh "$d"\ndone') is not None
+    assert (
+        C('for d in ~/Library/Caches/*; do echo "$d"; done; for d in /; do\n du -sh "$d"\ndone')
+        is not None
+    )
+    assert C('for d in ~/Library/Caches/*; do\n du -sh "$d/../../.."\ndone') is not None
+    assert C('for d in ~/Library/Caches/*; do d=/; du -sh "$d"; done') is not None

@@ -1135,31 +1135,68 @@ class _Reason:
     allow_env: str = ALLOW_ENV
 
 
+_VAR_ASSIGN_ANY_RE = re.compile(r"(?:^|[;\n|&(\s])([A-Za-z_][A-Za-z0-9_]*)=")
+
+
+def _glob_base_prefix(item: str) -> str | None:
+    """If ``item`` contains glob metacharacters, return the literal directory
+    prefix before the first globbed path segment (or ``None`` if no glob)."""
+    if not any(ch in item for ch in "*?["):
+        return None
+    leading_slash = item.startswith("/")
+    parts = [seg for seg in item.split("/") if seg]
+    prefix_parts: list[str] = []
+    for seg in parts:
+        if any(ch in seg for ch in "*?["):
+            break
+        prefix_parts.append(seg)
+    if not prefix_parts:
+        return "/" if leading_slash else ""
+    joined = "/".join(prefix_parts)
+    return f"/{joined}" if leading_slash else joined
+
+
 def _safe_for_loop_vars(command: str) -> set[str]:
-    """Variables bound by a ``for <var> in <list>`` loop in ``command`` whose
-    iteration list does not name ``/``, ``~``, ``.``, ``..``, a bare glob, a
-    command substitution, or the session store."""
+    """Variables bound by ``for <var> in <list>`` loops in ``command`` where
+    EVERY binding of ``<var>`` is safe (no ``/``, ``~``, ``.``, ``..``, root
+    glob, unresolved variable/command substitution, or session store) and the
+    variable is not reassigned via ``var=...``."""
     safe: set[str] = set()
+    unsafe: set[str] = set()
     for match in _FOR_LOOP_RE.finditer(command):
         var = match.group(1)
         items = _words(match.group(2))
         if not items:
+            unsafe.add(var)
             continue
         ok = True
         for raw in items:
             item = _expand_known_env(_unquote(raw).strip())
             if (
                 not item
-                or item in (".", "./", "..", "../", "/", "~", "~/")
+                or _UNRESOLVED_RE.search(item)
+                or ".." in re.split(r"[/\\]", item)
                 or _BARE_GLOB_RE.match(item)
-                or _CMD_SUB_RE.search(item)
-                or _is_store_root(item)
+                or item.startswith(".*")
+                or _du_root_class(item, loop_vars=set()) is not None
+            ):
+                ok = False
+                break
+            prefix = _glob_base_prefix(item)
+            if (
+                prefix is not None
+                and prefix
+                and _du_root_class(prefix, loop_vars=set()) is not None
             ):
                 ok = False
                 break
         if ok:
             safe.add(var)
-    return safe
+        else:
+            unsafe.add(var)
+    for assign in _VAR_ASSIGN_ANY_RE.finditer(command):
+        unsafe.add(assign.group(1))
+    return safe - unsafe
 
 
 def _du_root_class(path: str, *, loop_vars: set[str]) -> str | None:
@@ -1183,7 +1220,11 @@ def _du_root_class(path: str, *, loop_vars: set[str]) -> str | None:
     if m is not None:
         var = m.group(1) or m.group(2)
         tail = m.group(3) or ""
-        if var in loop_vars and not _UNRESOLVED_RE.search(tail):
+        if (
+            var in loop_vars
+            and not _UNRESOLVED_RE.search(tail)
+            and ".." not in re.split(r"[/\\]", tail)
+        ):
             return None
         return "unbounded"
     if _UNRESOLVED_RE.search(expanded):

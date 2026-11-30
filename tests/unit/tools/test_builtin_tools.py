@@ -10180,3 +10180,43 @@ async def test_bash_auto_background_disabled_when_zero_or_monitor_check(
     assert not (res_mon.details or {}).get("backgrounded")
     assert "monitored" in res_mon.text
     await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_explicit_timeout_reports_caller_timeout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M4 + R1-m3: an explicit caller timeout that auto-backgrounds reports
+    the exact caller timeout (not the remaining fraction) and formats sub-second
+    auto-background thresholds cleanly with ``:g``."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-timeout", jobs=manager)
+    tool = builtin.build_bash_tool()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg-to",
+        {"command": "sleep 5", "timeout": 0.6},
+        None,
+        None,
+        ctx,
+    )
+    assert result.is_error is False
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    assert "still running after 0.2s;" in result.text
+    job_id = str(details["job_id"])
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(
+        jid == job_id and "TIMEOUT after 0.6s (process killed)" in text for jid, text in delivered
+    ), delivered
+    await manager.dispose()

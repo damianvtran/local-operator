@@ -1673,6 +1673,9 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     still refuses any tracked or untracked change itself. Ignored files in a
     merged tree are by construction outside the work the merge shipped.
     ``--force`` never reaches this function."""
+    parts = [p for p in entry.rstrip("/").split("/") if p]
+    if any(_is_sensitive_ignored_name(p) for p in parts):
+        return False
     physical = os.path.join(real, entry.rstrip("/"))
     try:
         st = os.lstat(physical)
@@ -1702,19 +1705,25 @@ def _merged_tree_sheds(real: str, entry: str, *, tool_shaped: bool = False) -> b
     # not this blanket allowance — ``--force`` of a tagged ``.ruff_cache``
     # holding ``notes.md`` (or an untagged one) held on base and still holds.
     # Plain removal keeps #4565's allowance below for these names too.
-    parts = [p for p in entry.rstrip("/").split("/") if p]
     if tool_shaped and any(p in _TOOL_CACHE_DIRS for p in parts):
         return _verified_cache_dir(real, entry, tool_shaped=True)
     # #4565: NO name list here — the finished-tree proof already covers every
-    # ignored entry (``_regenerable`` gating belongs to the routes WITHOUT that
-    # proof: ``--force`` and plain removal of a not-provably-finished tree).
+    # non-sensitive ignored entry (``_regenerable`` gating belongs to the routes
+    # WITHOUT that proof: ``--force`` and plain removal of a not-provably-finished
+    # tree). Sensitive credential/env files (``.env*``, ``*.pem``, ``*.key``,
+    # ``*credentials*.json``, ``*secret*``) are never shed automatically so they
+    # still route to Risk.HIGH (judge) instead of silent LOW deletion.
     # #4590, type-bound like ``next-env.d.ts`` above: a FILE named like a tool
     # cache directory (``.ruff_cache`` as notes) is not the tool's output —
     # those names are only ever directories — so it is held.
     if name in _TOOL_CACHE_DIRS and not stat.S_ISDIR(st.st_mode):
         return False
     if stat.S_ISDIR(st.st_mode):
-        return _no_repository_below(physical)
+        if not _no_repository_below(physical):
+            return False
+        if name in _REGENERABLE:
+            return True
+        return _no_sensitive_below(physical)
     return stat.S_ISREG(st.st_mode)
 
 
@@ -3130,11 +3139,10 @@ class IgnoredInventory:
 
 
 #: Filename globs (case-insensitive) that plain ``git worktree remove`` never
-#: sheds automatically even on a clean idle worktree: they may hold the only
-#: copy of local secrets or credentials.
+#: sheds automatically even on a clean idle or merged worktree: they may hold
+#: the only copy of local secrets or credentials.
 _SENSITIVE_IGNORED_PATTERNS: tuple[str, ...] = (
-    ".env",
-    ".env.*",
+    ".env*",
     "*.pem",
     "*.key",
     "*credentials*.json",
@@ -3146,6 +3154,29 @@ def _is_sensitive_ignored_name(name: str) -> bool:
     """True when a basename matches :data:`_SENSITIVE_IGNORED_PATTERNS`."""
     low = name.lower()
     return any(fnmatch.fnmatchcase(low, pat) for pat in _SENSITIVE_IGNORED_PATTERNS)
+
+
+def _no_sensitive_below(physical: str) -> bool:
+    """Bounded walk: ``False`` if any descendant dir/file matches
+    :data:`_SENSITIVE_IGNORED_PATTERNS`, or on read error / scan overflow."""
+    seen = 0
+
+    def _fail(err: OSError) -> None:
+        raise err
+
+    try:
+        for _root, dirs, files in os.walk(physical, onerror=_fail):
+            for dname in dirs:
+                seen += 1
+                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(dname):
+                    return False
+            for fname in files:
+                seen += 1
+                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(fname):
+                    return False
+    except OSError:
+        return False
+    return True
 
 
 def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
@@ -3187,24 +3218,7 @@ def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
     # ``secret.py``) and were already checked for nested repos & readability above.
     if name in _REGENERABLE:
         return True
-    seen = 0
-
-    def _fail(err: OSError) -> None:
-        raise err
-
-    try:
-        for _root, dirs, files in os.walk(physical, onerror=_fail):
-            for dname in dirs:
-                seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(dname):
-                    return False
-            for fname in files:
-                seen += 1
-                if seen > _PYCACHE_SCAN_LIMIT or _is_sensitive_ignored_name(fname):
-                    return False
-    except OSError:
-        return False
-    return True
+    return _no_sensitive_below(physical)
 
 
 def plain_cleanup_ignored_inventory(

@@ -1916,9 +1916,10 @@ def _build_output(wt: Path, payload: str) -> None:
         ("node-modules", True),
         ("cache-typecheck", True),
         ("egg-info-venv", True),
-        # 2026-11-24 (guard 0.113.0): a merged, finished tree sheds ALL
-        # ignored payload but nested repositories (``_merged_tree_sheds``).
-        ("node-modules-with-env", True),
+        # Sensitive ignored files (.env*, *.pem, *.key, *credentials*.json,
+        # *secret*) are never shed automatically even on a merged tree; they
+        # route to Risk.HIGH (judge) without cleanup_hold.
+        ("node-modules-with-env", False),
         ("node-modules-repo", False),
         ("node-modules-unreadable", False),
         ("test-output", True),
@@ -1954,14 +1955,14 @@ def test_finished_foreign_tree_sheds_regenerable_build_output(
             pytest.skip("directory modes are not enforced for this user")
     _record(home, wt, creator=DONE)
     plain = _rank(home, f"git -C {repo} worktree remove -- {wt}")
-    # Merged finished trees shed all non-repo readable ignored output (Risk.LOW).
-    # Unmerged trees in this fixture have PR state unknown (gh lookup failed) so
-    # they still route to Risk.HIGH (without cleanup_hold for non-unreadable).
+    # Merged finished trees shed all non-sensitive, non-repo readable ignored
+    # output (Risk.LOW). Sensitive files (.env) and unmerged trees with unknown
+    # PR state route to Risk.HIGH (without cleanup_hold for .env).
     if shed and merged:
         assert plain.risk is Risk.LOW, plain.reasons
     else:
         assert plain.risk is not Risk.LOW, plain.reasons
-        if payload == "node-modules-with-env" and not merged:
+        if payload == "node-modules-with-env":
             assert not plain.targets[0].cleanup_hold, plain.reasons
 
 

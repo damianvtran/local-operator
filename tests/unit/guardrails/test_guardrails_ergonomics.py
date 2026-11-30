@@ -381,7 +381,7 @@ def test_plain_worktree_remove_sheds_non_sensitive_ignored_but_holds_sensitive(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _origin, repo = _make_repo_with_origin(tmp_path)
-    (repo / ".gitignore").write_text("*.log\nout/\n.env\n*.pem\n")
+    (repo / ".gitignore").write_text("*.log\nout/\n.env*\n*.pem\n")
     _git("add", ".gitignore", cwd=repo)
     _git("commit", "-q", "-m", "gitignore", cwd=repo)
     _git("push", "-q", "origin", "main", cwd=repo)
@@ -394,15 +394,12 @@ def test_plain_worktree_remove_sheds_non_sensitive_ignored_but_holds_sensitive(
     (wt_ok / "out" / "bundle.js").write_text("console.log(1)\n")
 
     monkeypatch.setattr(prov, "_live_cwd_inside", lambda _real, **_kw: False)
-    monkeypatch.setattr(
-        prov,
-        "worktree_activity",
-        lambda _path, _sid="": prov.WorktreeActivity(
-            branch="feat/non-sensitive",
-            pr_state="none",
-            owners_running=(),
-        ),
-    )
+
+    def _real_branch_activity(path: str, _sid: str = "") -> prov.WorktreeActivity:
+        branch = _git("symbolic-ref", "--short", "-q", "HEAD", cwd=Path(path))
+        return prov.WorktreeActivity(branch=branch, pr_state="none", owners_running=())
+
+    monkeypatch.setattr(prov, "worktree_activity", _real_branch_activity)
 
     v_ok = classify_bash(
         f"git -C {repo} worktree remove {wt_ok}",
@@ -413,19 +410,147 @@ def test_plain_worktree_remove_sheds_non_sensitive_ignored_but_holds_sensitive(
     )
     assert v_ok.risk is Risk.LOW, v_ok
 
-    # Sensitive ignored file (.env) must route to Risk.HIGH WITHOUT cleanup_hold=True.
-    wt_env = repo / ".worktrees" / "has-env"
-    _git("worktree", "add", "-q", "-b", "feat/has-env", str(wt_env), "origin/main", cwd=repo)
-    (wt_env / ".env").write_text("API_KEY=secret\n")
-    v_env = classify_bash(
-        f"git -C {repo} worktree remove {wt_env}",
+    # Sensitive ignored files (.env, .envrc, secret.pem) on a TRULY merged
+    # worktree must route to Risk.HIGH WITHOUT cleanup_hold=True (Q-1 / R1-m2).
+    for idx, (fname, content) in enumerate(
+        ((".env", "API_KEY=secret\n"), (".envrc", "export TOKEN=1\n"), ("secret.pem", "PEM\n"))
+    ):
+        wt_sens = repo / ".worktrees" / f"has-sens-{idx}"
+        _git(
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            f"feat/has-sens-{idx}",
+            str(wt_sens),
+            "origin/main",
+            cwd=repo,
+        )
+        (wt_sens / fname).write_text(content)
+        v_sens = classify_bash(
+            f"git -C {repo} worktree remove {wt_sens}",
+            cwd=str(home),
+            env=_env(home),
+            scratchpad=None,
+            session_id=SID,
+        )
+        assert v_sens.risk is Risk.HIGH, (fname, v_sens)
+        assert not v_sens.targets[0].cleanup_hold, (fname, v_sens)
+
+
+def test_detached_unreferenced_head_with_ignored_log_stays_high(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-B1: an unreferenced detached HEAD worktree must stay HIGH even when
+    a non-sensitive ignored file (debug.log) is present."""
+    _origin, repo = _make_repo_with_origin(tmp_path)
+    (repo / ".gitignore").write_text("*.log\n")
+    _git("add", ".gitignore", cwd=repo)
+    _git("commit", "-q", "-m", "gitignore", cwd=repo)
+    _git("push", "-q", "origin", "main", cwd=repo)
+
+    wt = repo / ".worktrees" / "detached-unreferenced"
+    wt.parent.mkdir()
+    _git("worktree", "add", "-q", "--detach", str(wt), "origin/main", cwd=repo)
+    (wt / "unpushed.txt").write_text("only on detached HEAD\n")
+    _git("add", "unpushed.txt", cwd=wt)
+    _git("commit", "-q", "-m", "detached commit", cwd=wt)
+    (wt / "debug.log").write_text("ignored log\n")
+
+    monkeypatch.setattr(prov, "_live_cwd_inside", lambda _real, **_kw: False)
+    monkeypatch.setattr(
+        prov,
+        "worktree_activity",
+        lambda _path, _sid="": prov.WorktreeActivity(branch="", pr_state="none", owners_running=()),
+    )
+
+    v = classify_bash(
+        f"git -C {repo} worktree remove {wt}",
         cwd=str(home),
         env=_env(home),
         scratchpad=None,
         session_id=SID,
     )
-    assert v_env.risk is Risk.HIGH, v_env
-    assert not v_env.targets[0].cleanup_hold
+    assert v.risk is Risk.HIGH, v
+
+
+def test_mv_for_glob_loop_checks_reached_worktrees(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-B2: moving worktrees via a glob-bound for loop runs _reached_worktrees."""
+    repo = home / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    (repo / "README.md").write_text("hi\n")
+    _git("add", "README.md", cwd=repo)
+    _git("commit", "-q", "-m", "init", cwd=repo)
+    wt = repo / ".worktrees" / "dirty-foreign"
+    wt.parent.mkdir()
+    _git("worktree", "add", "-q", "-b", "feat/dirty", str(wt), cwd=repo)
+    (wt / "wip.txt").write_text("uncommitted work\n")
+
+    monkeypatch.setattr(prov, "_live_cwd_inside", lambda _real, **_kw: False)
+    v = classify_bash(
+        'for wt in ~/repo/.worktrees/*; do mv "$wt" /tmp/x; done',
+        cwd=str(home),
+        env=_env(home),
+        scratchpad=None,
+        session_id=SID,
+    )
+    assert v.risk >= Risk.HIGH, v
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rm -rf ~/.SSH/id_*",
+        'for d in ~/.SSH/id_*; do rm -rf "$d"; done',
+        "rm -rf ~/.AWS/credentials",
+        "rm -rf ~/.local-operator/RULES/*.md",
+        "rm -rf ~/.local-operator/HOOKS.JSON",
+        "rm -rf ~/.local-operator/ANALYTICS.DB",
+    ],
+)
+def test_case_insensitive_critical_protections(
+    home: Path, cmd: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-B3: case-variant spellings stay CRITICAL on case-insensitive volumes."""
+    from local_operator.guardrails import classify as classify_mod
+
+    monkeypatch.setattr(classify_mod, "_case_insensitive", lambda _probe: True)
+    verdict = classify_bash(cmd, cwd=str(home), env=_env(home), scratchpad=None, session_id=SID)
+    assert verdict.risk is Risk.CRITICAL, (cmd, verdict)
+
+
+def test_cache_glob_symlink_escape_and_nested_repo_in_qa_scratch_blocked(home: Path) -> None:
+    """Q-2 + R1-M2: symlink escapes inside ~/Library/Caches/* and nested git
+    repos inside ~/qa-* must never rank LOW."""
+    ssh = home / ".ssh"
+    ssh.mkdir(parents=True)
+    (ssh / "id_ed25519").write_text("PRIVATE KEY\n")
+    caches = home / "Library" / "Caches"
+    caches.mkdir(parents=True)
+    (caches / "link").symlink_to(ssh)
+
+    for cmd in (
+        "rm -rf ~/Library/Caches/*/",
+        'for d in ~/Library/Caches/*; do rm -rf "$d/"; done',
+        "rm -rf ~/Library/Caches/*/id_ed25519",
+    ):
+        v = classify_bash(cmd, cwd=str(home), env=_env(home), scratchpad=None, session_id=SID)
+        assert v.risk is Risk.CRITICAL, (cmd, v)
+
+    qa_nested = home / "qa-foo" / "myrepo"
+    qa_nested.mkdir(parents=True)
+    _git("init", "-q", cwd=qa_nested)
+    v_qa = classify_bash(
+        f"rm -rf {home / 'qa-foo'}",
+        cwd=str(home),
+        env=_env(home),
+        scratchpad=None,
+        session_id=SID,
+    )
+    assert v_qa.risk is Risk.HIGH, v_qa
 
 
 # -- 5. Non-destructive false positives -------------------------------------
@@ -435,6 +560,7 @@ def test_plain_worktree_remove_sheds_non_sensitive_ignored_but_holds_sensitive(
     "cmd",
     [
         'git commit -m "fix bug referencing ~/.local-operator/sessions/abc/asks.jsonl"',
+        'git commit -am "fix bug referencing ~/.local-operator/sessions/abc/asks.jsonl"',
         'gh pr comment 42 -b "verified ~/.local-operator/sessions/abc/transcript.jsonl"',
         'glab mr note 42 -m "see ~/.local-operator/sessions/abc/transcript.jsonl"',
     ],
@@ -446,10 +572,13 @@ def test_prose_flags_do_not_trigger_backstop(home: Path, cmd: str) -> None:
 
 def test_git_commit_file_flag_not_exempt_as_prose(home: Path) -> None:
     target = home / ".local-operator" / "sessions" / OTHER / "asks.jsonl"
-    v = classify_bash(
-        f"git commit -F {target}", cwd=str(home), env=_env(home), scratchpad=None, session_id=SID
-    )
-    assert v.risk >= Risk.HIGH, v
+    for cmd in (
+        f"git commit -F {target}",
+        f"git commit -F -m {target}",
+        f"gh pr comment 42 -F -b {target}",
+    ):
+        v = classify_bash(cmd, cwd=str(home), env=_env(home), scratchpad=None, session_id=SID)
+        assert v.risk >= Risk.HIGH, (cmd, v)
 
 
 def test_read_only_python_inspecting_session_files_ranks_low(home: Path) -> None:

@@ -168,8 +168,8 @@ Treat every `ask` as QUEUED: a receipt is never consent, so run nothing the ask
 was meant to authorise until the answer arrives. Continue other work, or end
 naming what is queued. On a timeout take your own recommendation only where it is
 reversible and say what you assumed; a timeout is never consent (deletes and
-overwrites wait; for an urgent one, delegate to a `task` subagent). Before ending
-or reporting open asks, settle every ask the user's messages answered
+overwrites wait; for an urgent one, delegate the question to a `task` subagent).
+Before you end a turn or report open asks, settle every ask the user's messages answered
 (`ask_withdraw` with `answered_in_chat` and their words) or made irrelevant
 (`moot`: they dropped or handed off the work the question was about, or you
 decided it under a timeout), in that same turn. An ask the user has not

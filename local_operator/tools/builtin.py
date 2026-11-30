@@ -2761,7 +2761,9 @@ def _auto_background_seconds() -> float:
         config = ConfigManager(config_dir())
         raw = config.get_nested_value(BASH_AUTO_BACKGROUND_PATH, value)
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-            value = max(0.0, float(raw))
+            val = float(raw)
+            if math.isfinite(val):
+                value = max(0.0, val)
     except Exception:  # noqa: BLE001 — config trouble must never break bash execution
         pass
     return value
@@ -5939,7 +5941,7 @@ async def execute_bash(
             abort_waiter.cancel()
         command = params.command
         remaining_timeout = (
-            max(detached_timeout, 0.0)
+            max(detached_timeout - (loop.time() - query_started), 0.0)
             if detached_timeout is not None
             else max(deadline - loop.time(), 0.0)
         )
@@ -6290,16 +6292,17 @@ async def execute_bash(
             ):
                 # Long-running foreground command: detach to a background job so
                 # the turn is not blocked and the command finishes cleanly with
-                # automatic completion delivery.
-                rem = max(deadline - loop.time(), 0.0)
+                # automatic completion delivery. Default timeouts get extended
+                # to the detached wall-clock budget (600s from spawn); explicit
+                # caller timeouts keep their exact budget and reported timeout.
                 detached_timeout = (
-                    max(rem, BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS)
+                    BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS
                     if params.timeout == BASH_DEFAULT_TIMEOUT_SECONDS
-                    else rem
+                    else None
                 )
                 return _detach_to_job(
                     context.jobs,
-                    f"still running after {auto_bg_s:.0f}s; moved to background. "
+                    f"still running after {auto_bg_s:g}s; moved to background. "
                     "Its result will auto-deliver when it finishes — do not sleep/poll "
                     "or arm wakes; use jobs(op='peek') only if needed.",
                     detached_timeout=detached_timeout,

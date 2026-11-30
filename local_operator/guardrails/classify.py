@@ -31,7 +31,6 @@ import dataclasses
 import enum
 import fnmatch
 import functools
-import glob
 import os
 import re
 import sqlite3
@@ -263,6 +262,24 @@ def _is_ancestor_or_self(path: str, of: str) -> bool:
     return _under(of, path)
 
 
+def _eq_ci(path: str, target_path: str) -> bool:
+    if path == target_path:
+        return True
+    return _case_insensitive(target_path) and path.casefold() == target_path.casefold()
+
+
+def _under_ci(path: str, root: str) -> bool:
+    if _under(path, root):
+        return True
+    return _case_insensitive(root) and _under(path.casefold(), root.casefold())
+
+
+def _is_ancestor_or_self_ci(path: str, of: str) -> bool:
+    if _is_ancestor_or_self(path, of):
+        return True
+    return _case_insensitive(of) and _is_ancestor_or_self(path.casefold(), of.casefold())
+
+
 #: Top-level OS / system directories whose exact deletion is ALWAYS CRITICAL.
 #: Matched by exact equality (NOT ``_under``), so legitimate temp/cache children
 #: like ``/var/folders/.../T/...`` and ``/Library/Caches/...`` remain allowed.
@@ -281,6 +298,7 @@ _SYSTEM_CRITICAL_ROOTS = frozenset(
         "/private/var",
     }
 )
+_SYSTEM_CRITICAL_ROOTS_FOLDED = frozenset(p.casefold() for p in _SYSTEM_CRITICAL_ROOTS)
 #: Credential directories under ``$HOME`` whose deletion (or ancestor/child
 #: deletion) is ALWAYS CRITICAL.
 _CREDENTIAL_DIRNAMES = (".ssh", ".aws", ".gnupg")
@@ -440,11 +458,13 @@ def _build_protected(env: Mapping[str, str], scratchpad: str | None, session_id:
     )
 
 
-def _pattern_reaches(pattern: str, protected: str) -> bool:
+def _pattern_reaches(pattern: str, protected: str, *, fold: bool = False) -> bool:
     """Could a glob pattern match ``protected`` or one of its ancestors?
 
     Component-wise so ``*`` never crosses ``/`` (``fnmatch`` alone would let it).
     """
+    if fold:
+        pattern, protected = pattern.casefold(), protected.casefold()
     pat = [c for c in pattern.split("/") if c]
     prot = [c for c in protected.split("/") if c]
     if len(pat) > len(prot):
@@ -1284,7 +1304,7 @@ def _evidence_by_pattern(target: Target, prot: _Protected) -> str | None:
     return None
 
 
-def _pattern_under_dir(pattern: str, directory: str) -> bool:
+def _pattern_under_dir(pattern: str, directory: str, *, fold: bool = False) -> bool:
     """Could a glob ``pattern`` match inside ``directory`` (e.g. ``~/.ssh/*``)?
 
     Unlike :func:`_pattern_reaches` (which matches ``directory`` itself or an
@@ -1293,6 +1313,8 @@ def _pattern_under_dir(pattern: str, directory: str) -> bool:
     in the corresponding pattern segment so ``~/*/.venv`` does not falsely
     treat ``*`` as matching ``.ssh``.
     """
+    if fold:
+        pattern, directory = pattern.casefold(), directory.casefold()
     pat = [c for c in pattern.split("/") if c]
     prot = [c for c in directory.split("/") if c]
     if len(pat) <= len(prot):
@@ -1329,11 +1351,11 @@ def _is_pure_cache_or_temp(path: str, prot: _Protected, env: Mapping[str, str]) 
     norm = path.rstrip("/") or "/"
     if norm == "/":
         return False
-    if any(_under(norm, st) for st in prot.state_roots):
+    if any(_under_ci(norm, st) for st in prot.state_roots):
         return False
-    if any(_under(norm, inst) for inst in prot.install_roots):
+    if any(_under_ci(norm, inst) for inst in prot.install_roots):
         return False
-    if any(_under(norm, cred) for cred in prot.credential_dirs):
+    if any(_under_ci(norm, cred) for cred in prot.credential_dirs):
         return False
     if _has_git_entry(norm):
         return False
@@ -1369,24 +1391,38 @@ def _is_explicit_scratch_path(path: str, prot: _Protected) -> bool:
     norm = path.rstrip("/") or "/"
     if norm == "/":
         return False
-    if any(_under(norm, st) for st in prot.state_roots):
+    if any(_under_ci(norm, st) for st in prot.state_roots):
         return False
-    if any(_under(norm, inst) for inst in prot.install_roots):
+    if any(_under_ci(norm, inst) for inst in prot.install_roots):
         return False
-    if any(_under(norm, cred) for cred in prot.credential_dirs):
+    if any(_under_ci(norm, cred) for cred in prot.credential_dirs):
         return False
     if _has_git_entry(norm):
         return False
+    is_scratch = False
     for home in prot.homes:
         for scratch_parent in ("workspace", "worktrees"):
             root = os.path.join(home, scratch_parent)
             if norm != root and _under(norm, root):
-                return True
+                is_scratch = True
+                break
+        if is_scratch:
+            break
         if os.path.dirname(norm) == home and os.path.basename(norm).startswith("qa-"):
-            return True
-    if norm.startswith("/Users/Shared/lopqa-"):
-        return True
-    return False
+            is_scratch = True
+            break
+    if not is_scratch and norm.startswith("/Users/Shared/lopqa-"):
+        is_scratch = True
+    if not is_scratch:
+        return False
+    # Fail closed if an existing scratch directory contains a nested primary
+    # or bare git repository (e.g. ``~/qa-foo/myrepo/.git``).
+    if os.path.isdir(norm) and not os.path.islink(norm):
+        from local_operator.guardrails import provenance as prov
+
+        if not prov._no_repository_below(norm):
+            return False
+    return True
 
 
 def _is_regenerable_cache_path(path: str, prot: _Protected, env: Mapping[str, str]) -> bool:
@@ -1411,12 +1447,24 @@ def _pattern_matches_regenerable_cache(
         return all(predicate(sp, prot, env) for sp in ordered)
     if target.opaque:
         return False
-    matches = glob.glob(target.pattern, recursive=globstar)
+    matches = _expand_glob(target.pattern, globstar=globstar)
+    if matches is None:
+        # Fail closed when bounded glob expansion overflows.
+        return False
     if matches:
-        # Every expanded match must satisfy the predicate; if trailing slash
-        # forces symlink dereference, check every spelling of each match too.
-        for match in matches:
-            check_paths = _spellings(match) if target.pattern.endswith("/") else {match}
+        # Every expanded match must satisfy the predicate; whenever any
+        # component is a symlink, check BOTH the parent-resolved path (catches
+        # ``link/id_ed25519`` where ``link -> ~/.ssh``) AND every spelling of
+        # ``match`` (catches direct symlink targets regardless of trailing ``/``).
+        for match, linked in matches:
+            check_paths: set[str] = {match}
+            if linked:
+                check_paths |= _spellings(match)
+                try:
+                    parent_real = os.path.realpath(os.path.dirname(match))
+                    check_paths.add(os.path.join(parent_real, os.path.basename(match)))
+                except OSError:
+                    return False
             if not all(predicate(p, prot, env) for p in check_paths):
                 return False
         return True
@@ -1459,16 +1507,18 @@ def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
     for home in prot.homes:
         if _is_ancestor_or_self(path, home):
             return "the home directory" if path == home else "an ancestor of the home directory"
-    if path in _SYSTEM_CRITICAL_ROOTS:
+    if path in _SYSTEM_CRITICAL_ROOTS or (
+        _case_insensitive("/") and path.casefold() in _SYSTEM_CRITICAL_ROOTS_FOLDED
+    ):
         return "a critical system directory"
     for cred in prot.credential_dirs:
-        if _under(path, cred) or _is_ancestor_or_self(path, cred):
+        if _under_ci(path, cred) or _is_ancestor_or_self_ci(path, cred):
             return "a user credential directory (~/.ssh, ~/.aws, ~/.gnupg)"
     for pdir in prot.protected_state_dirs:
-        if _under(path, pdir) or _is_ancestor_or_self(path, pdir):
+        if _under_ci(path, pdir) or _is_ancestor_or_self_ci(path, pdir):
             return "harness state or guardrail policy"
     for ppath in prot.protected_state_paths:
-        if path == ppath or _is_ancestor_or_self(path, ppath):
+        if _eq_ci(path, ppath) or _is_ancestor_or_self_ci(path, ppath):
             return "harness state or guardrail policy"
     for ledger in prot.ledger_files:
         # After the state root: deleting ``<state>/guardrails`` is named for
@@ -1478,7 +1528,34 @@ def _critical_reason(path: str, target: Target, prot: _Protected) -> str | None:
     return None
 
 
-def _critical_by_pattern(target: Target, prot: _Protected) -> str | None:
+def _glob_matches_critical(
+    target: Target, prot: _Protected, *, globstar: bool = False
+) -> str | None:
+    """True-reason when an on-disk glob match traverses a symlink into a
+    CRITICAL path (e.g. ``~/Library/Caches/*/`` or ``~/Library/Caches/*/id_ed25519``
+    with a symlink pointing into ``~/.ssh``)."""
+    if target.pattern is None or target.opaque or target.op not in _DESTROYING_OPS:
+        return None
+    matches = _expand_glob(target.pattern, globstar=globstar)
+    if matches is None:
+        return None
+    for match, linked in matches:
+        if not linked:
+            continue
+        candidates = _spellings(match)
+        try:
+            parent_real = os.path.realpath(os.path.dirname(match))
+            candidates.add(os.path.join(parent_real, os.path.basename(match)))
+        except OSError:
+            pass
+        for cand in candidates:
+            reason = _critical_reason(cand, target, prot)
+            if reason is not None:
+                return f"glob {target.pattern} reaches {reason} (through a link)"
+    return None
+
+
+def _critical_by_pattern(target: Target, prot: _Protected, *, globstar: bool = False) -> str | None:
     if target.pattern is None:
         return None
     evidence = _evidence_by_pattern(target, prot)
@@ -1497,12 +1574,17 @@ def _critical_by_pattern(target: Target, prot: _Protected) -> str | None:
         *(_SYSTEM_CRITICAL_ROOTS if destroying else ()),
     ]
     for protected in candidates:
-        if _pattern_reaches(target.pattern, protected):
+        if _pattern_reaches(target.pattern, protected, fold=_case_insensitive(protected)):
             return f"glob {target.pattern} matches {protected}"
     if destroying:
         for protected_dir in (*prot.credential_dirs, *prot.protected_state_dirs):
-            if _pattern_under_dir(target.pattern, protected_dir):
+            if _pattern_under_dir(
+                target.pattern, protected_dir, fold=_case_insensitive(protected_dir)
+            ):
                 return f"glob {target.pattern} matches {protected_dir}"
+        linked_critical = _glob_matches_critical(target, prot, globstar=globstar)
+        if linked_critical is not None:
+            return linked_critical
     return None
 
 
@@ -2590,9 +2672,11 @@ def _rank_target(
         if target.glob_children and not target.glob_all and not target.opaque:
             # R2-5: ``rm *.log`` at $HOME removes matching CHILDREN; it is
             # CRITICAL only when the pattern itself can reach a protected name.
-            reason = _critical_by_pattern(target, prot)
+            reason = _critical_by_pattern(target, prot, globstar=globstar)
         else:
-            reason = _critical_reason(spelling, target, prot) or _critical_by_pattern(target, prot)
+            reason = _critical_reason(spelling, target, prot) or _critical_by_pattern(
+                target, prot, globstar=globstar
+            )
         if reason is not None and not target.opaque:
             return RankedTarget(target, Risk.CRITICAL, "; ".join([reason, *notes]))
         if reason is not None and target.opaque and path in prot.state_roots | prot.homes:
@@ -2785,7 +2869,16 @@ def _rank_target(
                     if relaxed is not None and relaxed.unverified_ignored == 0:
                         inventory = relaxed
                         if state == "dirty":
-                            state = "clean"
+                            # Re-verify worktree state with ignored payload
+                            # cleared so an unreferenced detached HEAD or
+                            # nested repo still stays ``dirty`` (HIGH).
+                            state = worktree_state(
+                                path,
+                                own=own is not None and (relation == "" or not target.forced),
+                                session_id=session_id,
+                                hidden_blocks=target.forced,
+                                ignored_payload_verified=True,
+                            )
                             state_text = state_phrase(
                                 path, state, session_id, hidden_blocks=target.forced
                             )
@@ -2940,7 +3033,7 @@ def _rank_target(
             target, Risk.HIGH, "protected location; cleanup is not permitted", cleanup_hold=True
         )
     scratch_facts: list[str] = []
-    if not target.worktree_remove and target.op == "delete" and not target.selected:
+    if not target.worktree_remove and target.op in ("delete", "move") and not target.selected:
         reached = _reached_worktrees(
             target,
             path,
