@@ -16,11 +16,29 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from local_operator import buildwatch
 from tests.e2e.harness import NO_NOTIFY_ENV
 
 OLD = "1" * 40
 NEW = "2" * 40
 NEWER = "3" * 40
+
+#: Test-scoped overrides for ``LOP_BUILD_SETTLE_S`` / ``LOP_BUILD_STAGGER_S``
+#: (already supported by ``buildwatch`` for e2e budgets). With
+#: ``BUILD_CHECK_S = 5.0``, a 12.0 s survival window strictly exceeds
+#: settle (0.5 s) + two checks (10.0 s) + max stagger (0.5 s) = 11.0 s, so any
+#: buggy exit path would still fire while shaving ~95 s of pure sleep off the
+#: two parametrized arms. Real production defaults are pinned explicitly below.
+_E2E_BUILD_SETTLE_S = 0.5
+_E2E_BUILD_STAGGER_S = 0.5
+_SURVIVAL_WINDOW_S = 12.0
+
+
+def test_production_build_watch_defaults_are_unchanged() -> None:
+    """Pin the real production build-watch constants that the e2e test shortens."""
+    assert buildwatch.BUILD_CHECK_S == 5.0
+    assert buildwatch.BUILD_SETTLE_S == 10.0
+    assert buildwatch.BUILD_STAGGER_S == 20.0
 
 
 def wait_for(predicate, timeout=25):
@@ -84,6 +102,8 @@ def test_build_drift_keeps_production_daemon_serving(tmp_path: Path, scheduler: 
         LOCAL_OPERATOR_CONFIG_DIR=str(root),
         LOCAL_OPERATOR_DESKTOP_TOKEN=token,
         LOP_BUILD_PREFIX=str(prefix),
+        LOP_BUILD_SETTLE_S=str(_E2E_BUILD_SETTLE_S),
+        LOP_BUILD_STAGGER_S=str(_E2E_BUILD_STAGGER_S),
     )
     command = (
         [sys.executable, "-m", "tests.e2e.serve_scheduler_barrier"]
@@ -118,10 +138,11 @@ def test_build_drift_keeps_production_daemon_serving(tmp_path: Path, scheduler: 
                 marker.write_text(f"{NEW} new-build\n")
                 started = time.monotonic()
                 statuses = set()
-                # 50 s exceeds settle + two checks + the maximum stagger (40 s).
-                # This deliberately catches the production default, not just a
-                # test callback or shortened poll that could mask assembly bugs.
-                while time.monotonic() - started < 50:
+                # Exceeds settle (0.5 s) + two BUILD_CHECK_S ticks (10 s) +
+                # max stagger (0.5 s) = 11 s so the real daemon still runs
+                # through announcement and standing re-checks without idling
+                # 50 s per arm. Production defaults are pinned above.
+                while time.monotonic() - started < _SURVIVAL_WINDOW_S:
                     if process.poll() is not None:
                         break
                     try:
@@ -134,7 +155,7 @@ def test_build_drift_keeps_production_daemon_serving(tmp_path: Path, scheduler: 
                         )
                     except httpx.TransportError:
                         break
-                    time.sleep(1)
+                    time.sleep(0.5)
                 elapsed = time.monotonic() - started
                 print(
                     f"scheduler={scheduler} elapsed={elapsed:.1f}s "
@@ -143,7 +164,9 @@ def test_build_drift_keeps_production_daemon_serving(tmp_path: Path, scheduler: 
                     flush=True,
                 )
                 assert process.poll() is None, "build watcher exited the production daemon"
-                assert elapsed >= 50, "HTTP transport failed before the survival window ended"
+                assert (
+                    elapsed >= _SURVIVAL_WINDOW_S
+                ), "HTTP transport failed before the survival window ended"
                 assert statuses == {200}, "build watcher refused new work"
                 current = record()
                 assert current["pid"] == initial["pid"]

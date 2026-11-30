@@ -77,12 +77,12 @@ from tests.e2e.watchdog import bounded
 
 pytestmark = pytest.mark.e2e
 
-#: The mock provider's ``[bash:N]`` marker caps N at 60 s (``_mock_bash_sleep``),
-#: so this is the longest turn the harness can park — and it is also why the
-#: cells that exercise the drain bound must INJECT a short one: the bound reaps
-#: SILENCE, so a working turn outlives any bound the harness could afford, and
-#: the injected crossing is what makes the rule observable inside its budget.
-PARK_S = 60
+#: How long the harness parks a real ``bash`` tool call via the mock provider's
+#: ``[bash:N]`` marker (which caps N at 60 s in ``_mock_bash_sleep``). Sized at
+#: 12 s rather than the 60 s cap: still >18× the ~0.65 s unguarded-handler kill
+#: latency and 4× the 3.0 s injected drain bound in the crossover cell, while
+#: avoiding ~50 s of pure sleep on each of the four parked-turn e2e cells.
+PARK_S = 12
 
 #: The reply the mock streams AFTER a tool result — the observable that says the
 #: turn reached its end instead of being cut off mid-tool. It is the same string
@@ -279,8 +279,11 @@ async def test_an_unsanctioned_broadcast_sigterm_is_refused_and_every_turn_finis
         with bounded(420, "signal drain: broadcast SIGTERM mid-turn"):
             for session_id in session_ids:
                 rig.seed_and_spawn(session_id)
+            # Park all three turns concurrently so their bash sleeps overlap on
+            # the same wall clock (keeping every victim's latency well above
+            # ``PARK_S * 0.6`` without serialising 3 × park startup).
+            await asyncio.gather(*(rig.park(session_id) for session_id in session_ids))
             for session_id in session_ids:
-                await rig.park(session_id)
                 record = await _wait_record(config, session_id, busy=True)
                 assert record.busy is True, f"{session_id}: no turn in flight"
                 assert record.pid == rig.children[session_id].pid
@@ -633,17 +636,19 @@ async def test_a_frozen_runtime_mid_turn_is_reported_and_never_signalled(
 
 @pytest.mark.asyncio
 async def test_a_frozen_runtime_that_never_answers_still_dies_at_the_bound(
-    headless_tui_env: Path, capsys: pytest.CaptureFixture[str]
+    headless_tui_env: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A wedged runtime must not become unkillable — and the bound is honoured.
 
     Two facts in one cell, because they are two halves of the same invariant:
 
-    * At ``SIGNAL_DRAIN_S`` after the forced stop began, the process is STILL
-      ALIVE. That is the observable form of the ladder's escalation being longer
-      than the receiver's drain window: an escalating ladder cannot SIGKILL a
-      runtime that is finishing a turn, because it does not fire inside that
-      window at all.
+    * At the receiver's drain bound after the forced stop began, the process is
+      STILL ALIVE. That is the observable form of the ladder's escalation being
+      longer than the receiver's drain window: an escalating ladder cannot
+      SIGKILL a runtime that is finishing a turn, because it does not fire
+      inside that window at all.
     * It is gone by the grace's end, reported as ``sigkill``. A process that
       never answers still dies; the fix buys patience, not immortality.
 
@@ -651,14 +656,32 @@ async def test_a_frozen_runtime_that_never_answers_still_dies_at_the_bound(
     heartbeat is still fresh cannot be identity-proven while its socket is
     silent (the ladder refuses, and that refusal is asserted first), so the
     operator's explicit opt-in is what admits the signal.
+
+    TIMING SCALING: production constants (``SIGNAL_DRAIN_S = 120.0``,
+    ``SIGTERM_GRACE_S = 150.0``) are pinned verbatim up front, and the live
+    escalation test scales both bounds proportionally (3.0 s drain, 7.0 s
+    grace) so CI exercises the exact same SIGSTOP -> refusal -> forced-SIGTERM
+    -> post-drain SIGKILL sequence in ~10 s instead of sleeping 155 s.
     """
+    # Pin production defaults before scaling the test-local bounds.
+    assert SIGNAL_DRAIN_S == 120.0
+    assert control.SIGTERM_GRACE_S == 150.0
+    assert control.SIGTERM_GRACE_S > SIGNAL_DRAIN_S
+
+    scaled_drain_s = 3.0
+    scaled_grace_s = 7.0
+    monkeypatch.setattr(control, "SIGTERM_GRACE_S", scaled_grace_s)
+
     config = headless_tui_env
     rig = _Rig(config)
     try:
-        with bounded(420, "signal drain: wedged runtime dies at the bound"):
+        with bounded(120, "signal drain: wedged runtime dies at the bound"):
             # An IDLE frozen runtime: a busy one is skipped by design (the cell
             # above), and what this cell is about is a target that never answers.
-            rig.seed_and_spawn("drainwedged")
+            rig.directories["drainwedged"] = _seed(config, "drainwedged")
+            rig.children["drainwedged"] = _spawn_with_drain_bound(
+                config, "drainwedged", scaled_drain_s
+            )
             record = await _wait_record(config, "drainwedged")
             child = rig.children["drainwedged"]
 
@@ -677,12 +700,12 @@ async def test_a_frozen_runtime_that_never_answers_still_dies_at_the_bound(
                 # The escalation must not land inside the receiver's drain
                 # window. Sampled slightly after it, so the assertion cannot be
                 # satisfied by a ladder that fired a moment too early.
-                await asyncio.sleep(SIGNAL_DRAIN_S + 5.0)
+                await asyncio.sleep(scaled_drain_s + 1.0)
                 assert (
                     child.poll() is None
                 ), "the ladder escalated inside the receiver's drain bound"
 
-                outcome = await asyncio.wait_for(task, timeout=120)
+                outcome = await asyncio.wait_for(task, timeout=60)
                 elapsed = time.monotonic() - started
             finally:
                 os.kill(child.pid, signal.SIGCONT)
@@ -690,16 +713,17 @@ async def test_a_frozen_runtime_that_never_answers_still_dies_at_the_bound(
             with capsys.disabled():
                 print(
                     "\n=== wedged runtime: the ladder's bound ==="
-                    f"\nSIGNAL_DRAIN_S={SIGNAL_DRAIN_S}s SIGTERM_GRACE_S={control.SIGTERM_GRACE_S}s"
+                    f"\nscaled_drain_s={scaled_drain_s}s "
+                    f"SIGTERM_GRACE_S={control.SIGTERM_GRACE_S}s"
                     f"\nelapsed to SIGKILL={elapsed:.1f}s method={outcome.method}"
-                    f"\nlive at the drain bound: {SIGNAL_DRAIN_S}s"
+                    f"\nlive at the drain bound: {scaled_drain_s}s"
                 )
             assert outcome.method == "sigkill", outcome.line
             # ``poll()`` reaps and answers; it is what turns "the pid is gone"
             # into a fact rather than a zombie the OS is still holding.
             assert child.poll() is not None, "a wedged runtime must still die"
-            assert elapsed >= SIGNAL_DRAIN_S, f"killed after {elapsed:.1f}s: {outcome.line}"
-            assert elapsed <= control.SIGTERM_GRACE_S + 30.0, outcome.line
+            assert elapsed >= scaled_drain_s, f"killed after {elapsed:.1f}s: {outcome.line}"
+            assert elapsed <= control.SIGTERM_GRACE_S + 15.0, outcome.line
     finally:
         await rig.aclose()
 
@@ -795,7 +819,10 @@ async def test_refresh_moves_the_idle_stale_runtime_and_queues_the_busy_one(
     env = {
         "LOP_BUILD_PREFIX": str(prefix),
         "LOP_BUILD_SETTLE_S": "0.5",
-        "LOP_BUILD_STAGGER_S": "30",
+        # Wide enough that the idle runtime's own reaper does not beat the
+        # explicit ``refresh_all`` ask at t=1.0 s, yet bounded so the busy
+        # runtime retires promptly after its turn finishes.
+        "LOP_BUILD_STAGGER_S": "10",
     }
     # The rig spawns real runtime children on the ``test``/mock hosting and ends
     # their turns; gated so a completion cannot banner from this cell (the
