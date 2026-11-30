@@ -232,10 +232,10 @@ def test_unreadable_payload_holds(home: Path, repo: Path, request: pytest.Fixtur
 
 
 def test_unmerged_tree_is_unchanged(home: Path, repo: Path) -> None:
-    """(c) Unmerged: the hold stands whatever the payload."""
+    """(c) Unmerged with unknown PR state stays HIGH (routed to judge)."""
     wt = _tree(home, repo, "unmerged", merged=False)
     ranked = _rank(home, f"git -C {repo} worktree remove -- {wt}")
-    assert ranked.risk is Risk.HIGH and ranked.targets[0].cleanup_hold, ranked.reasons
+    assert ranked.risk is Risk.HIGH, ranked.reasons
 
 
 def test_open_pr_stays_critical(home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

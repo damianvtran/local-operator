@@ -297,6 +297,19 @@ GREP_MATCH_LIMIT = 200
 GLOB_RESULT_LIMIT = 500
 #: Default timeout for bash commands (seconds).
 BASH_DEFAULT_TIMEOUT_SECONDS = 120.0
+#: Foreground auto-background threshold (seconds). A foreground command still
+#: running after this long detaches to a background job instead of stalling the
+#: turn (0 disables). Set to 90 s — just below the 120 s default foreground
+#: timeout so 60 s turns and normal <90 s builds/tests stay synchronous while
+#: long commands detach before hitting the kill cap. Configurable via
+#: ``bash.auto_background_seconds``.
+BASH_AUTO_BACKGROUND_SECONDS = 90.0
+#: Detached timeout floor when an auto-backgrounded command used the default
+#: foreground timeout (120 s), so long audits/cleanups finish without dying at
+#: the short foreground cap. Callers who passed an explicit timeout keep it.
+BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS = 600.0
+#: Config key path for :data:`BASH_AUTO_BACKGROUND_SECONDS`.
+BASH_AUTO_BACKGROUND_PATH: tuple[str, ...] = ("bash", "auto_background_seconds")
 #: Hard cap on the per-command timeout; longer runs are a session bug, not a
 #: tool feature.
 BASH_MAX_TIMEOUT_SECONDS = 3600.0
@@ -2734,6 +2747,29 @@ def _search_interception_config() -> tuple[bool, bool, bool]:
     except Exception:  # noqa: BLE001 — config trouble must never block a command
         pass
     return enabled, block, rg_excludes
+
+
+def _auto_background_seconds() -> float:
+    """Read ``bash.auto_background_seconds`` at CALL time (0 disables).
+
+    Mirrors :func:`_query_budget_config`: unreadable or invalid config degrades
+    to :data:`BASH_AUTO_BACKGROUND_SECONDS` without touching ``config.yml``.
+    """
+    value = BASH_AUTO_BACKGROUND_SECONDS
+    try:
+        from local_operator.tools.shell_env import _config_file_is_unreadable
+
+        if _config_file_is_unreadable(config_dir() / CONFIG_FILE_NAME):
+            return value
+        config = ConfigManager(config_dir())
+        raw = config.get_nested_value(BASH_AUTO_BACKGROUND_PATH, value)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                value = max(0.0, val)
+    except Exception:  # noqa: BLE001 — config trouble must never break bash execution
+        pass
+    return value
 
 
 def _query_budget_config() -> query_budget.Budget:
@@ -5877,16 +5913,17 @@ async def execute_bash(
             return True
         return False
 
-    def _detach_to_job(jobs: Any, headline: str) -> ToolResult:
+    def _detach_to_job(
+        jobs: Any, headline: str, *, detached_timeout: float | None = None
+    ) -> ToolResult:
         """Hand the running process to a background job and return its id.
 
-        Shared by the two ways a command stops being awaited: the caller asked
-        for ``background=True`` up front, and steering interrupted a foreground
-        call. Both want identical ownership semantics — the process keeps
-        running in its own session group, the pipe readers stay alive so a full
-        pipe cannot block it, output keeps flowing to the peek buffer, and the
-        original timeout budget still applies — so they share one
-        implementation rather than two that drift.
+        Shared by the three ways a command stops being awaited: explicit
+        ``background=True``, foreground auto-backgrounding after
+        ``bash.auto_background_seconds``, and steering interruption. All three
+        share identical ownership semantics — the process keeps running in its
+        own session group, pipe readers keep draining, and output flows to the
+        peek buffer.
         """
         partial = _bash_output_summary(
             _redact_tool_text(
@@ -5906,7 +5943,12 @@ async def execute_bash(
         if abort_waiter is not None and not abort_waiter.done():
             abort_waiter.cancel()
         command = params.command
-        remaining_timeout = max(deadline - loop.time(), 0.0)
+        remaining_timeout = (
+            max(detached_timeout - (loop.time() - query_started), 0.0)
+            if detached_timeout is not None
+            else max(deadline - loop.time(), 0.0)
+        )
+        effective_timeout = detached_timeout if detached_timeout is not None else params.timeout
 
         async def _detached(job_id: str, job_signal: Any, report_progress: Any) -> str:
             # Owns the process from here: waits with the ORIGINAL timeout
@@ -6046,7 +6088,7 @@ async def execute_bash(
                 _decode_and_redact_streams, stdout_chunks, stderr_chunks, context
             )
             code = process.returncode if process.returncode is not None else -1
-            head = f"TIMEOUT after {params.timeout}s (process killed)" if timed_out_bg else ""
+            head = f"TIMEOUT after {effective_timeout:g}s (process killed)" if timed_out_bg else ""
             # Pad before memory: both can fire in the same tick, and the pad
             # line names the remedy the operator has to take on disk. Same head
             # position and structured keys as the foreground result.
@@ -6196,6 +6238,8 @@ async def execute_bash(
             "its result auto-delivers when it finishes.",
         )
 
+    auto_bg_s = _auto_background_seconds()
+    started = query_started
     try:
         while True:
             # Pipe EOF can precede exit (a child may close both descriptors and
@@ -6241,6 +6285,31 @@ async def execute_bash(
             # noticed is a quarter-second of the very thing it exists to bound.
             if _query_tick():
                 break
+            jobs = getattr(context, "jobs", None)
+            if (
+                jobs is not None
+                and not getattr(context, "monitor_check", False)
+                and auto_bg_s > 0
+                and params.timeout > auto_bg_s
+                and (loop.time() - started) >= auto_bg_s
+            ):
+                # Long-running foreground command: detach to a background job so
+                # the turn is not blocked and the command finishes cleanly with
+                # automatic completion delivery. Default timeouts get extended
+                # to the detached wall-clock budget (600s from spawn); explicit
+                # caller timeouts keep their exact budget and reported timeout.
+                detached_timeout = (
+                    BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS
+                    if params.timeout == BASH_DEFAULT_TIMEOUT_SECONDS
+                    else None
+                )
+                return _detach_to_job(
+                    jobs,
+                    f"still running after {auto_bg_s:g}s; moved to background. "
+                    "Its result will auto-deliver when it finishes — do not sleep/poll "
+                    "or arm wakes; use jobs(op='peek') only if needed.",
+                    detached_timeout=detached_timeout,
+                )
             if loop.time() >= next_update:
                 _emit_update()
                 next_update = loop.time() + 0.5

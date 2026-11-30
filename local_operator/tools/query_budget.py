@@ -91,15 +91,14 @@ QUERY_BUDGET_ENABLED_DEFAULT = True
 #: Off turns the stop into a warn-only arm: the advisory still fires, nothing is
 #: killed. Separate from ``enabled`` so an operator can watch before enforcing.
 QUERY_BUDGET_STOP_DEFAULT = True
-#: The stop threshold. Deliberately well below ``bash.timeout``'s 120 s default:
-#: the budget is about the COMMAND SHAPE, and a query still running at a minute
-#: is not going to get narrow on its own.
-QUERY_BUDGET_SECONDS_DEFAULT = 60
+#: The stop threshold. Raised to 120 s so legitimate deep ``find``/``rg``
+#: audits finish without being killed at 60 s while runaway whole-store walks
+#: remain bounded.
+QUERY_BUDGET_SECONDS_DEFAULT = 120
 
-#: When the advisory fires. Ten seconds is "this is no longer a lookup": the
-#: scoped shapes the static guard steers to measure in milliseconds, and the
-#: whole-store loops this exists for measure in minutes.
-ADVISORY_AFTER_S = 10.0
+#: When the advisory fires. Raised to 25 s so legitimate scoped audits are not
+#: prematurely interrupted by an advisory at 10 s.
+ADVISORY_AFTER_S = 25.0
 
 #: The inline grant. Read off the COMMAND's own assignments, never the process
 #: environment — an inherited value would make the grant global and invisible in
@@ -142,9 +141,10 @@ class Budget:
 _MAX_DEPTH = 3
 
 #: A walker with no recursion flag to detect: it descends by construction, and
-#: with no operand it starts at ``.``. Same set the static guard's ROOT rules
-#: apply to, so the two arms of the norm agree about what a "walk" is.
-_ALWAYS_WALKERS = frozenset({"find", "fd", "locate", "du"})
+#: with no operand it starts at ``.``. ``du`` is deliberately excluded: disk
+#: usage audits legitimately take >60 s on large trees and are already bounded
+#: by ``bash.timeout`` plus foreground auto-backgrounding.
+_ALWAYS_WALKERS = frozenset({"find", "fd", "locate"})
 
 #: grep-family programs that walk only WHEN given a recursion flag. A bare
 #: ``grep -c x f.txt`` reads one file and is not a query — which is what keeps
