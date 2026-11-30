@@ -111,9 +111,19 @@ async def test_cold_resolution_deadline_cannot_mutate_after_expiry(
     release = threading.Event()
     applied = []
     built = []
+    from local_operator.providers import shared_catalogue
+
+    async def _noop_prepare(*_a: object, **_kw: object) -> None:
+        return None
+
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     monkeypatch.setattr(serving, "_switch_executor", lambda: pool)
-    monkeypatch.setattr(serving, "_MODEL_SWITCH_RESOLVE_S", 0.05, raising=False)
+    # Stub `shared_catalogue.prepare_selection` (and pre-import the module
+    # above) so cold import / credential-store I/O for `"openai"` cannot consume
+    # the resolve budget before `build_model_spec` is reached, and give
+    # `building` 250ms with a pre-warmed worker thread for loaded CI shards.
+    monkeypatch.setattr(shared_catalogue, "prepare_selection", _noop_prepare)
+    monkeypatch.setattr(serving, "_MODEL_SWITCH_RESOLVE_S", 0.05 if queued else 0.25, raising=False)
     monkeypatch.setattr(configure, "warm_model_info", lambda *_: None)
     monkeypatch.setattr(session, "set_model", lambda *a, **kw: applied.append(a), raising=False)
 
@@ -124,10 +134,13 @@ async def test_cold_resolution_deadline_cannot_mutate_after_expiry(
         return ModelSpec(provider=provider, model_id=model_id)
 
     monkeypatch.setattr(configure, "build_model_spec", build)
-    if queued:
-        pool.submit(lambda: (entered.set(), release.wait(5)))
-        assert await asyncio.to_thread(entered.wait, 2)
     try:
+        # Pre-warm the single worker thread so cold OS thread creation cannot
+        # consume the resolve deadline before `build()` starts.
+        await asyncio.wrap_future(pool.submit(lambda: None))
+        if queued:
+            pool.submit(lambda: (entered.set(), release.wait(5)))
+            assert await asyncio.to_thread(entered.wait, 2)
         with pytest.raises(TimeoutError):
             await handle.set_model("openai", "synthetic-cold")
         assert applied == []
