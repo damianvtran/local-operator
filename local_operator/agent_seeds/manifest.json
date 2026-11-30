@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-10-08T15:00:00Z",
-  "generator_version": "0.68.7",
+  "generated_at": "2026-11-30T18:29:11Z",
+  "generator_version": "0.113.33",
   "source": "https://github.com/damianvtran/local-operator",
   "seeds": [
     {
@@ -151,9 +151,9 @@
       "label": "Manager",
       "description": "Coordinates delegated work and reports honest status: what is done, what is in flight, what is blocked and on whom.",
       "when_to_use": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
-      "version": "1.6.20",
-      "instructions_sha256": "79c1e9458dfda5c989c853e2151883dca6b0f4e34f5be3bcd2324b3c1838b4e3",
-      "instructions_chars": 4225,
+      "version": "1.6.21",
+      "instructions_sha256": "46563f96f2ef0c9996213cc2a875f320df8492615a8e64469458be34bbc92a8a",
+      "instructions_chars": 4002,
       "tools": [
         "read",
         "glob",

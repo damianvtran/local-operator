@@ -356,7 +356,7 @@ def _transaction_id(proposal_id: str, after_commitment: str) -> str:
 
 
 def instruction_receipt_generation(root: Path) -> tuple[int, ...] | None:
-    """Cheap invalidation for the two atomic instruction receipt writers."""
+    """Cheap invalidation for the two atomic role continuation receipt writers."""
     generation = []
     for directory in (proposals_dir(root), root / "profile-transactions"):
         try:
@@ -368,44 +368,68 @@ def instruction_receipt_generation(root: Path) -> tuple[int, ...] | None:
     return tuple(generation) if generation else None
 
 
-def desktop_instruction_binding(before: Any, after: Any) -> dict[str, Any] | None:
-    """Seal only exact instruction edits from the authenticated Desktop writer.
+def desktop_prose_binding(before: Any, after: Any) -> dict[str, Any] | None:
+    """Seal only exact prose changes from the authenticated Desktop writer.
 
-    This callback is passed by the server route, never derived from a request
-    field or a model/tool's attribution. Both images are fresh reads made by
-    the transaction under its cross-process definition lock.
+    The callback is selected by the server, not by a request field or a tool's
+    claimed attribution. Both images are fresh reads under the definition lock.
     """
     if not isinstance(before, dict) or not isinstance(after, dict):
         return None
-    instructions = before.get("instructions")
+    prior_row, row = before.get("row"), after.get("row")
+    if (
+        not isinstance(prior_row, dict)
+        or not isinstance(row, dict)
+        or not isinstance(row.get("id"), str)
+    ):
+        return None
+    instructions, description = before.get("instructions"), prior_row.get("description")
     if (
         not isinstance(instructions, str)
         or not isinstance(after.get("instructions"), str)
-        or instructions == after["instructions"]
-        or before != {**after, "instructions": instructions}
+        or not isinstance(description, str)
+        or not isinstance(row.get("description"), str)
+        or before == after
     ):
         return None
-    row = after.get("row")
-    if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+    allowed_before = {
+        **after,
+        "instructions": instructions,
+        "row": {**row, "description": description},
+    }
+    if before != allowed_before:
         return None
-    return {"actor": "desktop", "kind": "agent-instructions", "id": row["id"]}
+    # Keep legacy receipts usable but never interpret one as approval for a
+    # description change: only a writer that knew about prose can attest that.
+    kind = "agent-prose" if description != row["description"] else "agent-instructions"
+    return {"actor": "desktop", "kind": kind, "id": row["id"]}
 
 
-def desktop_instruction_preimages(root: Path, current: dict[str, Any] | None) -> Iterable[str]:
-    """Walk exact completed Desktop saves backwards from the live after-image."""
+def desktop_prose_preimages(
+    root: Path, current: dict[str, Any] | None
+) -> Iterable[tuple[str, str]]:
+    """Walk completed Desktop saves back from the exact live image; yield old prose."""
     transactions = root / "profile-transactions"
     if current is None or transactions.is_symlink():
         return
     identity = current.get("row")
     if not isinstance(identity, dict) or not isinstance(identity.get("id"), str):
         return
-    trusted = {"actor": "desktop", "kind": "agent-instructions", "id": identity["id"]}
+    trusted = tuple(
+        {"actor": "desktop", "kind": kind, "id": identity["id"]}
+        for kind in ("agent-instructions", "agent-prose")
+    )
     incoming: dict[str, list[dict[str, Any]]] = {}
     for path in transactions.glob("desktop-instructions-*.json"):
         if path.is_symlink() or not path.is_file():
             continue
         row = _read(path)
-        if row is None or row.get("state") != "complete" or row.get("binding") != trusted:
+        if (
+            row is None
+            or row.get("schema") != 1
+            or row.get("state") != "complete"
+            or row.get("binding") not in trusted
+        ):
             continue
         after = row.get("after")
         if isinstance(after, str):
@@ -423,7 +447,7 @@ def desktop_instruction_preimages(root: Path, current: dict[str, Any] | None) ->
             before = row.get("before_image")
             if (
                 not isinstance(before, dict)
-                or desktop_instruction_binding(before, image) != trusted
+                or desktop_prose_binding(before, image) != row["binding"]
             ):
                 continue
             predecessor = commitment(before)
@@ -431,7 +455,7 @@ def desktop_instruction_preimages(root: Path, current: dict[str, Any] | None) ->
                 continue
             seen.add(predecessor)
             pending.append((predecessor, before))
-            yield before["instructions"]
+            yield before["instructions"], before["row"]["description"]
 
 
 def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Iterable[str]:

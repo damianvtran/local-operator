@@ -291,16 +291,6 @@
         "effort": null,
         "delegate": true,
         "class": "proactive"
-      },
-      {
-        "sha": "d3648e8f78cdbc470d3a397d11ba4fa3b65b2092",
-        "version": "1.5.8",
-        "instructions_sha256": "22eb1a035a1e250e45ac7df50add0acee0454c7222bf11ccf921b076f02b2783",
-        "description": "Handing a request to a team or specialist, starting parallel work across agents, or asking for a status roll-up of everything in flight.",
-        "tools": null,
-        "effort": null,
-        "delegate": true,
-        "class": "proactive"
       }
     ],
     "architect": [
@@ -1737,30 +1727,9 @@
         "class": null
       },
       {
-        "sha": "d3648e8f78cdbc470d3a397d11ba4fa3b65b2092",
+        "sha": "b1c422496df5dfbf61caa974862bf639664379b6",
         "version": "1.6.20",
-        "instructions_sha256": "a9e4cd1f7c297a3296b9c57738c644ac1743b478edaaa712b45bfdcf174521d1",
-        "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
-        "tools": [
-          "read",
-          "glob",
-          "grep",
-          "list_variables",
-          "read_variable",
-          "bash",
-          "todo",
-          "project",
-          "web_search",
-          "web_fetch"
-        ],
-        "effort": null,
-        "delegate": true,
-        "class": null
-      },
-      {
-        "sha": "f6b988b9f12c4c4b6ee63454aa83565f4dcc314f",
-        "version": "1.6.20",
-        "instructions_sha256": "79c1e9458dfda5c989c853e2151883dca6b0f4e34f5be3bcd2324b3c1838b4e3",
+        "instructions_sha256": "5a2e760ad5f72d84f9c4b858be31ab6c13f42e5bea667102db1bec696b34819b",
         "description": "Coordinating and tracking multi-part work across several agents or repositories, chasing what is blocked, or producing a status roll-up or progress report.",
         "tools": [
           "read",
