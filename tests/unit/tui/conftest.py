@@ -498,15 +498,14 @@ def _install_tui_harness_speedups() -> Iterator[None]:
             await _drain_app(self.app)
         # When real async work (a Textual worker, a mid-dispatch `to_thread`
         # handler, a short one-shot UI timer, or an active session turn) is in
-        # flight, yield in 2 ms slices before re-draining. Active
-        # `asyncio.to_thread` calls (e.g. 2560x1440 PIL image resize in a
-        # 2-pause `_paste()` helper or cold boot disk reads under 2-vCPU CI
-        # load) get up to 250 ms per pause while non-thread workers/timers stay
-        # capped at 30 ms; fast calls settle in ~2 ms and idle apps cost 0 ms.
+        # flight, yield up to 30 ms in 2 ms slices before re-draining. Fast
+        # `to_thread` calls settle in ~2 ms and idle apps cost 0 ms, while
+        # `for _ in range(N): await pilot.pause()` polling loops still grant
+        # OS threads and short timers real wall time without turning parked
+        # background threads into multi-minute stalls.
         if getattr(self.app, "_exception", None) is None and _app_has_async_work(self.app):
             loop = asyncio.get_running_loop()
-            budget = 0.250 if _has_active_to_thread() else 0.030
-            deadline = loop.time() + budget
+            deadline = loop.time() + 0.030
             while loop.time() < deadline:
                 await asyncio.sleep(0.002)
                 await _drain_app(self.app)
