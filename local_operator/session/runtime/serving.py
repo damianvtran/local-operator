@@ -2540,7 +2540,7 @@ class ServingSessionHandle(SessionHandle):
         self._command_reservations.clear()
         await self._session.dispose()
 
-    def is_busy(self) -> bool:
+    def is_busy(self, *, _exclude_task: asyncio.Task[Any] | None = None) -> bool:
         """True while the session holds work a clean exit would destroy.
 
         The child reaper's WORK signal (design §4.1): a turn under the lock,
@@ -2551,11 +2551,11 @@ class ServingSessionHandle(SessionHandle):
 
         Reads private session state (``_turn_lock``, ``_compacting``) the way
         the session's own prompt guard does; the alternative — exposing each
-        flag — would widen the session's public surface for one caller."""
-        return self._is_busy_excluding(None)
+        flag — would widen the session's public surface for one caller.
 
-    def _is_busy_excluding(self, exclude_task: asyncio.Task[Any] | None) -> bool:
-        """Shared work-in-flight probe, optionally excluding one self-tracked task."""
+        ``_exclude_task`` is keyword-only and inlined here (rather than on a
+        helper method on ``self``) because some tests invoke ``is_busy`` as an
+        unbound method on minimal duck-typed hosts."""
         if self._disposing:
             # Disposal has explicitly rejected the admission queue and owns
             # teardown now; stale provider streaming flags must not wedge exit.
@@ -2604,7 +2604,7 @@ class ServingSessionHandle(SessionHandle):
         # reminder the operator is still due.
         if getattr(session, "_parked_wakes", None):
             return True
-        if any(not task.done() and task is not exclude_task for task in self._background_tasks):
+        if any(not task.done() and task is not _exclude_task for task in self._background_tasks):
             return True
         return False
 
@@ -5391,7 +5391,7 @@ class ServingSessionHandle(SessionHandle):
                 # and calling ``self.is_busy()`` directly would always see our
                 # own running task and self-deadlock before reconcile ran.
                 current = asyncio.current_task()
-                if self._disposing or self._is_busy_excluding(current):
+                if self._disposing or self.is_busy(_exclude_task=current):
                     return
                 result = await reconcile()
                 if result is False:
