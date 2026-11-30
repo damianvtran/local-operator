@@ -191,6 +191,29 @@ def _short_ui_worker_pending(app: Any) -> bool:
     return False
 
 
+#: Exact code object for ``asyncio.to_thread`` so ``_app_has_async_work`` can
+#: detect in-flight thread-pool work (e.g. ``Session.prompt`` transcript
+#: persistence before ``is_streaming`` flips True) with zero false positives on
+#: parked ``Event.wait()`` / ``Queue.get()`` coroutines.
+_TO_THREAD_CODE = asyncio.to_thread.__code__
+
+
+def _has_active_to_thread() -> bool:
+    """True when any non-current task on the running loop is inside ``asyncio.to_thread``."""
+    cur = asyncio.current_task()
+    for task in asyncio.all_tasks():
+        if task is cur or task.done():
+            continue
+        frame: Any = task.get_coro()
+        depth = 0
+        while frame is not None and depth < 32:
+            if getattr(frame, "cr_code", None) is _TO_THREAD_CODE:
+                return True
+            frame = getattr(frame, "cr_await", None)
+            depth += 1
+    return False
+
+
 def _app_has_async_work(app: Any) -> bool:
     """True when background workers, mid-dispatch pumps, short one-shot timers,
     or session background tasks are actively in flight.
@@ -223,6 +246,8 @@ def _app_has_async_work(app: Any) -> bool:
             conn_task = getattr(src, "connection_task", None)
             if conn_task is not None and not conn_task.done():
                 return True
+    if _has_active_to_thread():
+        return True
     if not app.screen_stack:
         return False
     screen = app.screen
