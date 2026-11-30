@@ -511,7 +511,7 @@ def _release_bump_incremental_ok(jobs: list[dict[str, Any]]) -> bool:
 
 
 _ROOT_MD_RE = re.compile(r"^[^/]+\.md$")
-_BUMP_INERT_PREFIXES = ("docs/", "extension/", "local_operator/mobile/web/")
+_BUMP_INERT_PREFIXES = ("extension/", "local_operator/mobile/web/")
 _BUMP_E2E_PREFIXES = (
     "local_operator/tui/",
     "local_operator/session/",
@@ -530,23 +530,48 @@ _BUMP_DENYLIST_EXACT = frozenset(
         "local_operator/config.py",
         "local_operator/types.py",
         "local_operator/cli.py",
+        "local_operator/operator.py",
+        "local_operator/agent_shell.py",
         "local_operator/session_factory.py",
+        # HUB_FILES from merge_gate_plan.py (Tier 3A 2-shard / smoke-pack files):
+        # fall back to the full 3.13/Linux batch rather than risking an under-sharded
+        # incremental release-bump plan.
+        "local_operator/session/session.py",
+        "local_operator/harness/types.py",
+        "local_operator/harness/loop.py",
+        "local_operator/tui/app.py",
+        "local_operator/tui/local_operator.tcss",
+        "local_operator/server/app.py",
         "tests/ci_order_owned_first.py",
         "tests/tree_identity.py",
     }
 )
+_REQUIRED_BATCH_UNIT_SHARDS = frozenset({"0", "1", "2", "3", "4", "5"})
+_REQUIRED_BATCH_E2E_SHARDS = frozenset({"0", "1"})
 
 
 def _is_bump_inert(path: str) -> bool:
+    # Match ci_scope.py: `docs/**/*.py` and `docs/**/*.pyi` are LIVE (flake8
+    # walks them; merge_gate_plan classifies them as CAT_OTHER -> Tier 3B).
+    if path.startswith("docs/"):
+        return not path.endswith((".py", ".pyi"))
     return path.startswith(_BUMP_INERT_PREFIXES) or bool(_ROOT_MD_RE.match(path))
+
+
+def _is_test_module_path(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
 def _plan_release_bump_delta(changed_files: list[str] | None) -> dict[str, str]:
     """Pure-API, fail-safe shard plan for a release-bump delta since last green ``main``.
 
-    Returns an empty dict (falling back to full 6-shard 3.13 + 2-shard Linux
-    batch) whenever the compare list is unavailable, truncated (>=300), large
-    (>40 files), or touches any denylist / conftest / script / workflow path.
+    Strictly conservative relative to ``scripts/merge_gate_plan.py``: returns an
+    empty dict (falling back to full 6-shard 3.13 + 2-shard Linux batch)
+    whenever the compare list is unavailable, truncated (>=300), large (>40
+    files), touches any denylist/hub/conftest/script/workflow path, touches
+    non-test helpers/fixtures under ``tests/unit/`` or ``tests/e2e/``, or
+    touches non-Python data under ``local_operator/``.
     """
     if changed_files is None or len(changed_files) >= 300 or len(changed_files) > 40:
         return {}
@@ -575,21 +600,28 @@ def _plan_release_bump_delta(changed_files: list[str] | None) -> dict[str, str]:
             or not p.startswith(_BUMP_SAFE_PROD_PREFIXES)
         ):
             return {}
-        # Top-level `local_operator/<x>.py` without a package subdir may have no mirror dir.
-        if p.startswith("local_operator/") and p.count("/") == 1:
+        # Top-level `local_operator/<x>` or non-Python data under `local_operator/`
+        # may be unplaced or escalate to Tier 3B in `merge_gate_plan.py`.
+        if p.startswith("local_operator/") and (p.count("/") == 1 or not p.endswith(".py")):
+            return {}
+        # Non-test helpers/fixtures under `tests/unit/` or `tests/e2e/` escalate
+        # in `merge_gate_plan.py`; never under-shard or downgrade them.
+        if p.startswith(("tests/unit/", "tests/e2e/")) and not _is_test_module_path(p):
             return {}
     live = [p for p in changed_files if not _is_bump_inert(p)]
     e2e_only = all(p.startswith("tests/e2e/") for p in live)
     tests_only = all(p.startswith("tests/unit/") for p in live)
     has_e2e = any(p.startswith(_BUMP_E2E_PREFIXES) for p in live)
     shards_json = "[0]" if (tests_only or len(live) <= 15) else "[0, 1]"
-    serial = any(
+    # Tier 2/3A `merge_gate_plan` includes `CORE_SMOKE_PACK` (which selects
+    # `test_session_factory.py`), so enable the ~15s shard-0 serial controls step
+    # whenever unit tests run on an incremental prod delta.
+    serial = (not e2e_only and not tests_only) or any(
         p
         in (
             "tests/unit/test_session_factory.py",
             "tests/unit/network/test_membership_convergence.py",
         )
-        or p.startswith("local_operator/network/")
         for p in live
     )
     return {
@@ -710,6 +742,8 @@ def classify_main_push_detail(
                 )
                 base_str = base_sha or ""
                 delta_plan = _plan_release_bump_delta(delta_files) if base_str else {}
+                if delta_plan:
+                    delta_plan = {**delta_plan, "release_bump_parent": parent_sha}
                 detail = (
                     f"incremental delta {base_str[:12]}..{parent_sha[:12]} "
                     f"(lane={delta_plan.get('lane', 'full')})"
@@ -819,14 +853,23 @@ def _matrix_jobs(jobs: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]
 
 
 def _has_full_verdict(jobs: list[dict[str, Any]]) -> bool:
-    """The suite RAN and the aggregate judged it, green or red (not cancelled/skipped)."""
+    """The full suite RAN and the aggregate judged it, green or red (not 1-shard incremental).
+
+    A RED verdict with any real test job counts (an owner already has the failure);
+    a GREEN verdict only counts when it covered either the full nightly matrix or
+    a complete 6-shard 3.13 + 2-shard Linux batch, so a 1-2 shard incremental
+    release-bump run never suppresses the 6-hourly batch or anchors future diffs.
+    """
     gates = [j for j in jobs if j.get("name") == MERGE_GATE_JOB]
+    if len(gates) != 1:
+        return False
+    conclusion = gates[0].get("conclusion")
     tests = _matrix_jobs(jobs, "test")
-    return (
-        len(gates) == 1
-        and gates[0].get("conclusion") in ("success", "failure")
-        and any(t.get("conclusion") in ("success", "failure") for t in tests)
-    )
+    if conclusion == "failure":
+        return any(t.get("conclusion") in ("success", "failure") for t in tests)
+    if conclusion == "success":
+        return not full_matrix_problems(jobs) or not batch_or_full_problems(jobs)
+    return False
 
 
 def _sha_is_covered(fetch: Fetch, repo: str, sha: str, run_id: int) -> tuple[bool, str]:
@@ -938,15 +981,52 @@ def full_matrix_problems(jobs: list[dict[str, Any]]) -> list[str]:
     )
 
 
+def _matrix_shards(jobs: list[dict[str, Any]], prefix: str, axis_value: str) -> set[str]:
+    """Return shard identifiers seen in ``<prefix> (<axis_value>, <shard>)`` job names."""
+    shards: set[str] = set()
+    head = prefix + " ("
+    for job in jobs:
+        name = str(job.get("name") or "")
+        if not name.startswith(head) or not name.endswith(")"):
+            continue
+        inner = name[len(head) : -1]
+        parts = [p.strip() for p in inner.split(",")]
+        if len(parts) >= 2 and parts[0] == axis_value:
+            shards.add(parts[1])
+    return shards
+
+
 def batch_or_full_problems(jobs: list[dict[str, Any]]) -> list[str]:
-    """Why ``jobs`` (one attempt) is NOT a real green full-suite verdict (6h batch or nightly)."""
-    return _axis_problems(
+    """Why ``jobs`` (one attempt) is NOT a real green full-suite verdict (6h batch or nightly).
+
+    Accepts a full nightly matrix OR a complete 3.13/Linux batch covering all 6
+    unit shards (`0..5`) and both Linux E2E shards (`0..1`). Rejects 1-2 shard
+    incremental ``release_bump_tiered`` runs so they never masquerade as full
+    coverage for ``check_hourly`` or ``find_last_green_main_ancestor``.
+    """
+    if not full_matrix_problems(jobs):
+        return []
+    problems = _axis_problems(
         jobs,
         (
             ("test", BATCH_PYTHONS),
             ("tui-e2e", BATCH_OSES),
         ),
     )
+    unit_shards = _matrix_shards(jobs, "test", "3.13")
+    missing_unit = sorted(_REQUIRED_BATCH_UNIT_SHARDS - unit_shards)
+    if missing_unit:
+        problems.append(
+            f"test (3.13) missing full batch shards {', '.join(missing_unit)} (incremental subset)"
+        )
+    e2e_shards = _matrix_shards(jobs, "tui-e2e", "ubuntu-latest")
+    missing_e2e = sorted(_REQUIRED_BATCH_E2E_SHARDS - e2e_shards)
+    if missing_e2e:
+        problems.append(
+            f"tui-e2e (ubuntu-latest) missing full batch shards {', '.join(missing_e2e)} "
+            "(incremental subset)"
+        )
+    return problems
 
 
 def check_release(fetch: Fetch, repo: str, sha: str) -> tuple[bool, str]:

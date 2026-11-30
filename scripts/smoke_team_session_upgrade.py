@@ -478,7 +478,11 @@ def install(python, device, spec, expected):
                 not cached_whl.is_file()
                 or hashlib.sha256(cached_whl.read_bytes()).hexdigest() != expected_sha
             ):
-                tmp_whl = cached_whl.with_suffix(".tmp")
+                import secrets as _secrets
+
+                tmp_whl = cached_whl.with_name(
+                    f"{cached_whl.name}.tmp.{os.getpid()}.{_secrets.token_hex(4)}"
+                )
                 with _urlreq.urlopen(url, timeout=RUNTIME_TIMEOUT) as resp:  # noqa: S310
                     data = resp.read()
                 actual_sha = hashlib.sha256(data).hexdigest()

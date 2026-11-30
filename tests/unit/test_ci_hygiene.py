@@ -6088,3 +6088,79 @@ def test_local_check_changed_runs_folded_i18n_and_budget_checks() -> None:
         {"lint": (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)},
     )
     assert tests_only_cmds["lint"] == (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)
+
+
+def test_ci_release_bump_skip_snippet_executes_cleanly_on_real_git_repo(tmp_path: Path) -> None:
+    """Regression guard: `ci.yml` push-main release-bump skip detects 1-line bumps."""
+    changes_steps = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]["changes"]["steps"]
+    classify_run = next(s["run"] for s in changes_steps if s.get("id") == "classify")
+    pattern = (
+        r'is_bump="\$\(python - "\$RUNNER_TEMP/ci_scope\.py" '
+        r'"\$base" "\$GITHUB_WORKSPACE" <<\'PY\'\n(.*?)\nPY'
+    )
+    m = re.search(pattern, classify_run, re.DOTALL)
+    assert m is not None, "release-bump skip snippet missing from ci.yml classify step"
+    snippet = m.group(1)
+
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def run_git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=git_env, text=True).strip()
+
+    run_git("init", "-b", "main")
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    run_git("add", ".")
+    run_git("commit", "-m", "init")
+    base = run_git("rev-parse", "HEAD")
+
+    # 1-line version bump -> snippet MUST print "true".
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.1"\n', encoding="utf-8")
+    run_git("commit", "-am", "chore(release): bump version to 0.1.1")
+    out = subprocess.check_output(
+        [sys.executable, "-c", snippet, str(REPO / "scripts" / "ci_scope.py"), base, str(tmp_path)],
+        cwd=tmp_path,
+        env=git_env,
+        text=True,
+    ).strip()
+    assert out == "true", f"expected release-bump snippet to print 'true', got {out!r}"
+
+    # Touching an extra file -> snippet MUST print "false".
+    (tmp_path / "app.py").write_text("x = 2\n", encoding="utf-8")
+    run_git("commit", "-am", "feat: extra file")
+    out2 = subprocess.check_output(
+        [sys.executable, "-c", snippet, str(REPO / "scripts" / "ci_scope.py"), base, str(tmp_path)],
+        cwd=tmp_path,
+        env=git_env,
+        text=True,
+    ).strip()
+    assert out2 == "false", f"expected non-bump snippet to print 'false', got {out2!r}"
+
+
+def test_mobile_web_cache_key_covers_all_build_inputs_across_workflows() -> None:
+    """Every workflow caching `mobile/web/dist` must hash all mobile web inputs (incl. scripts)."""
+    for wf_path in (
+        CI_YML,
+        REPO / ".github" / "workflows" / "release-gate.yml",
+        REPO / ".github" / "workflows" / "publish.yml",
+    ):
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        cache_steps = [
+            step
+            for job in data["jobs"].values()
+            for step in job.get("steps", [])
+            if step.get("id") == "mobile_web_cache"
+        ]
+        assert len(cache_steps) == 1, f"{wf_path.name} missing mobile_web_cache step"
+        key = str(cache_steps[0]["with"]["key"])
+        assert "local_operator/mobile/web/**" in key, (wf_path.name, key)
+        assert "!local_operator/mobile/web/dist/**" in key, (wf_path.name, key)
+        assert "!local_operator/mobile/web/node_modules/**" in key, (wf_path.name, key)

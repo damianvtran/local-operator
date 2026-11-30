@@ -1797,7 +1797,7 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
 #: a `_PATH_SUFFIX` (or `FILENAMES`). Any module without such an assignment line
 #: cannot produce a candidate.
 _PATH_CONST_CANDIDATE_RE = re.compile(
-    r"(?:^|=)\s*_?[A-Z0-9_]*"
+    r"(?:^|[=;(])\s*_?[A-Z0-9_]*"
     r"(?:NAMES|NAME|FILENAMES|FILENAME|DIRNAME|FILE|DIR|SIDECAR|MARKER|RECORD|STEM|PATH|"
     r"BASENAME|PREFIX|SUFFIX)\b",
     re.MULTILINE,
@@ -2897,3 +2897,16 @@ def test_profile_backup_before_images_are_origin_local_for_copy_and_move(tmp_pat
         name.startswith(PROFILE_BACKUPS_DIRNAME) for name in sync.copy_set(tmp_path, "s1")
     )
     assert backup.read_text() == '{"before": "origin-private"}'
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'X = 1; SESSION_FILE = "session.json"\n',
+        '(SESSION_FILE) = "session.json"\n',
+        'X = 1; SESSION_FILE: str = "session.json"\n',
+    ],
+)
+def test_path_const_prefilter_matches_semicolon_and_parenthesized_assigns(snippet: str) -> None:
+    """Regression guard: `_PATH_CONST_CANDIDATE_RE` matches every module-level Assign/AnnAssign."""
+    assert _derived_constants(snippet) == {"SESSION_FILE": "session.json"}

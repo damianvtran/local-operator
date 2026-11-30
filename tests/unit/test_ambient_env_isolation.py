@@ -316,10 +316,10 @@ def _env_read_sites(
 
 
 _ENV_CONST_LINE_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:[\"'](?:[A-Z][A-Z0-9_]{2,}|SystemRoot)[\"']|\()",
+    r"(?:^|[;(])\s*[A-Za-z_][A-Za-z0-9_]*\s*\)?\s*=\s*(?:[rRuUbBfF]{0,2}[\"']|\(|\\)",
     re.MULTILINE,
 )
-_ENV_READ_TOKENS = ("environ", "getenv", ".get", ".pop", ".setdefault")
+_ENV_READ_RE = re.compile(r"\b(?:environ|getenv)\b|\.(?:\s|\\\r?\n)*(?:get|pop|setdefault)\b")
 
 
 @functools.lru_cache(maxsize=1)
@@ -327,19 +327,20 @@ def env_reads() -> dict[str, set[str]]:
     """Variable name → the ``file:line`` sites that read it (cached once per module)."""
     # First pass: every env-shaped module constant across the package, so a
     # constant defined in ``terminals.py`` and read in ``spawn/cmux.py``
-    # resolves. Sound prefilter skips `ast.parse` on files that define no
-    # env-shaped top-level constant and contain none of `_ENV_READ_TOKENS`.
+    # resolves. Sound prefilter skips `ast.parse` only on files that contain no
+    # top-level string/parenthesized/continued constant assignment AND no
+    # environ/getenv/.get/.pop/.setdefault read (allowing whitespace/backslashes).
     shared: dict[str, str] = {}
     trees: list[tuple[str, ast.Module, dict[str, str]]] = []
     for path in sorted(PACKAGE.rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        has_read = any(tok in source for tok in _ENV_READ_TOKENS)
+        has_read = bool(_ENV_READ_RE.search(source))
         has_const = bool(_ENV_CONST_LINE_RE.search(source))
         if not has_read and not has_const:
             continue
         rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(source, filename=rel)
-        local = _module_constants(tree) if has_const else {}
+        local = _module_constants(tree)
         if has_read:
             trees.append((rel, tree, local))
         if local:
@@ -535,3 +536,29 @@ def test_every_harmless_entry_has_a_reason() -> None:
     """
     missing = [name for name in sorted(_HARMLESS) if not _HARMLESS[name].strip()]
     assert not missing, f"_HARMLESS entries missing a reason: {missing}"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'MY_VAR = r"OPENAI_API_KEY"\n',
+        'MY_VAR = """OPENAI_API_KEY"""\n',
+        'MY_VAR = \\\n    "OPENAI_API_KEY"\n',
+        'MY_VAR = "OP" "ENAI_API_KEY"\n',
+        'X = 1; MY_VAR = "OPENAI_API_KEY"\n',
+        '(MY_VAR) = "OPENAI_API_KEY"\n',
+    ],
+)
+def test_env_const_prefilter_matches_every_valid_constant_form(snippet: str) -> None:
+    """Regression guard: `_ENV_CONST_LINE_RE` never skips valid `_module_constants` forms."""
+    assert _module_constants(ast.parse(snippet)) == {"MY_VAR": "OPENAI_API_KEY"}
+    assert _ENV_CONST_LINE_RE.search(snippet), snippet
+
+
+def test_env_read_prefilter_matches_multiline_and_escaped_dotted_reads() -> None:
+    """Regression guard: `_ENV_READ_RE` catches whitespace/backslash dotted `.get`/`.pop`."""
+    for snippet in (
+        "def f(env):\n    return env.\\\n    get(WORKSPACE_ENV)\n",
+        "def f(env):\n    return (env\n    .pop(WORKSPACE_ENV, None))\n",
+    ):
+        assert _ENV_READ_RE.search(snippet), snippet

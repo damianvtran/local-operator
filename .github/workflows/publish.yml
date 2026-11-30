@@ -214,7 +214,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: local_operator/mobile/web/dist
-          key: mobile-web-dist-v1-${{ hashFiles('local_operator/mobile/web/package.json', 'local_operator/mobile/web/pnpm-lock.yaml', 'local_operator/mobile/web/index.html', 'local_operator/mobile/web/vite.config.*', 'local_operator/mobile/web/tsconfig*.json', 'local_operator/mobile/web/src/**', 'local_operator/mobile/web/public/**') }}
+          key: mobile-web-dist-v2-${{ hashFiles('local_operator/mobile/web/**', '!local_operator/mobile/web/dist/**', '!local_operator/mobile/web/node_modules/**') }}
 
       - name: Build the mobile web bundle
         if: ${{ steps.tag-check.outputs.skip_build == 'false' }}

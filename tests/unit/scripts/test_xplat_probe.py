@@ -763,3 +763,28 @@ def test_parallel_jobs_preserve_canonical_probe_order_and_isolated_sandboxes(
     assert [r["name"] for r in payload["results"]] == ["fake.slow", "fake.fast"]
     assert seen_homes["slow"] != seen_homes["fast"]
     assert payload["counts"] == {"PASS": 2}
+
+
+def test_static_posix_attribute_prefilter_catches_multiline_and_escaped_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard: multiline `os\\n.getuid()` and `os.\\nkill(pid, 0)` never evade scan."""
+    pkg = tmp_path / "local_operator"
+    pkg.mkdir()
+    (pkg / "sample.py").write_text(
+        "import os\n"
+        "def f(pid):\n"
+        "    uid = (\n"
+        "        os\n"
+        "        .getuid()\n"
+        "    )\n"
+        "    os.\\\n"
+        "        kill(pid, 0)\n"
+        "    return uid\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(xplat_probe, "REPO", tmp_path)
+    res = xplat_probe.probe_static_posix_attributes({})
+    assert res.status == "FAIL", res
+    fatals = "\n".join(res.extra["fatal"])
+    assert "os.getuid" in fatals and "os.kill(pid, 0)" in fatals

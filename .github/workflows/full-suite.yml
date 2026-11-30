@@ -77,6 +77,7 @@ jobs:
       release_bump_skip: ${{ steps.gate.outputs.release_bump_skip }}
       release_bump_batch: ${{ steps.gate.outputs.release_bump_batch }}
       release_bump_base: ${{ steps.gate.outputs.release_bump_base }}
+      release_bump_parent: ${{ steps.gate.outputs.release_bump_parent }}
       tier: ${{ steps.gate.outputs.tier }}
       lane: ${{ steps.gate.outputs.lane }}
       lane_reason: ${{ steps.gate.outputs.lane_reason }}
@@ -377,32 +378,45 @@ jobs:
           SHARD_INDEX: ${{ matrix.shard }}
           SHARDS_JSON: ${{ needs.precondition.outputs.shards_json || needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]' }}
           RELEASE_BUMP_BASE: ${{ needs.precondition.outputs.release_bump_base }}
+          RELEASE_BUMP_PARENT: ${{ needs.precondition.outputs.release_bump_parent }}
           PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
         run: |
           if [ "$LANE" = release_bump_tiered ] && [ -n "$RELEASE_BUMP_BASE" ]; then
+            if [ -z "$RELEASE_BUMP_PARENT" ]; then
+              git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true
+              RELEASE_BUMP_PARENT="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+            else
+              git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_PARENT" || true
+            fi
             git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_BASE" || true
-            parent="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || echo HEAD)"
+            if [ -z "$RELEASE_BUMP_PARENT" ] || ! git cat-file -e "${RELEASE_BUMP_PARENT}^{commit}" 2>/dev/null; then
+              echo "::error::release-bump tiered lane could not resolve parent commit $RELEASE_BUMP_PARENT"
+              exit 1
+            fi
             mkdir -p "$(dirname "$PLAN_PATH")"
             python scripts/merge_gate_plan.py \
-              --event pull_request --base "$RELEASE_BUMP_BASE" --head "$parent" \
+              --event pull_request --base "$RELEASE_BUMP_BASE" --head "$RELEASE_BUMP_PARENT" \
               --root "$GITHUB_WORKSPACE" --labels-json '[]' --plan-out "$PLAN_PATH"
             python3 - <<'PY' > shard_tests.txt
           import json, os, pathlib, sys
           sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
-          import shard_tests
+          import merge_gate_plan, shard_tests
           plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
           total = len(json.loads(os.environ["SHARDS_JSON"]))
           idx = int(os.environ["SHARD_INDEX"])
           all_targets = [t for bucket in (plan.get("unit_shards") or []) for t in bucket]
           if not all_targets:
-              # Fallback: planner escalated to full or returned skip; shard full unit tree across booted shards.
-              all_targets = shard_tests.collect_test_files(pathlib.Path("."), tree="unit")
+              if plan.get("lane") == "skip":
+                  sys.exit("release-bump tiered lane unexpectedly planned lane=skip")
+              sys.exit(
+                  f"release-bump tiered lane escalated to {plan.get('tier')}/{plan.get('lane')} "
+                  f"({plan.get('reason')}); refusing to overload {total} shard(s) with full suite"
+              )
           weights, fallback = shard_tests.load_weights(pathlib.Path("tests/durations.json"))
-          buckets = shard_tests.partition(all_targets, weights, fallback, total)
-          targets = buckets[idx] if idx < len(buckets) else []
-          if not targets:
-              # Keep shard non-empty if total_targets < total_shards
-              targets = all_targets[:1]
+          # Use merge_gate_plan._balance_targets (no 1680s shard-0 preload) so 2-shard
+          # incremental deltas split evenly instead of stacking everything on shard 1.
+          buckets, _ = merge_gate_plan._balance_targets(all_targets, weights, fallback, total)
+          targets = list(buckets[idx]) if idx < len(buckets) else all_targets[:1]
           print("\n".join(targets))
           PY
             [ -s shard_tests.txt ] || { echo "::error::release-bump tiered lane produced no targets"; exit 1; }
@@ -670,21 +684,34 @@ jobs:
         env:
           E2E_MODE: ${{ needs.precondition.outputs.e2e_mode || needs.changes.outputs.e2e_mode }}
           RELEASE_BUMP_BASE: ${{ needs.precondition.outputs.release_bump_base }}
+          RELEASE_BUMP_PARENT: ${{ needs.precondition.outputs.release_bump_parent }}
           PLAN_PATH: ${{ runner.temp }}/merge-gate-plan/merge-gate-plan.json
         run: |
           if [ "$E2E_MODE" = release_bump_tiered ] && [ -n "$RELEASE_BUMP_BASE" ]; then
+            if [ -z "$RELEASE_BUMP_PARENT" ]; then
+              git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true
+              RELEASE_BUMP_PARENT="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+            else
+              git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_PARENT" || true
+            fi
             git fetch --no-tags --depth=1 origin "$RELEASE_BUMP_BASE" || true
-            parent="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || echo HEAD)"
+            if [ -z "$RELEASE_BUMP_PARENT" ] || ! git cat-file -e "${RELEASE_BUMP_PARENT}^{commit}" 2>/dev/null; then
+              echo "::error::release-bump e2e mode could not resolve parent commit $RELEASE_BUMP_PARENT"
+              exit 1
+            fi
             mkdir -p "$(dirname "$PLAN_PATH")"
             python scripts/merge_gate_plan.py \
-              --event pull_request --base "$RELEASE_BUMP_BASE" --head "$parent" \
+              --event pull_request --base "$RELEASE_BUMP_BASE" --head "$RELEASE_BUMP_PARENT" \
               --root "$GITHUB_WORKSPACE" --labels-json '[]' --plan-out "$PLAN_PATH"
             python3 - <<'PY' > e2e_tests.txt
           import json, os, pathlib, sys
           sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
-          import merge_gate_plan
+          import shard_tests
           plan = json.loads(open(os.environ["PLAN_PATH"], encoding="utf-8").read())
-          targets = plan.get("e2e_targets") or list(merge_gate_plan.CORE_E2E_SMOKE)
+          targets = plan.get("e2e_targets") or []
+          if not targets:
+              # Fail safe: run the full e2e tree rather than silently downgrading to CORE_E2E_SMOKE.
+              targets = shard_tests.collect_test_files(pathlib.Path("."), tree="e2e")
           print("\n".join(targets))
           PY
             [ -s e2e_tests.txt ] || { echo "::error::release-bump e2e mode produced no targets"; exit 1; }
@@ -775,7 +802,6 @@ jobs:
           PLANNER_BLOB: ${{ needs.changes.outputs.lane_planner_blob }}
           PRECONDITION_RESULT: ${{ needs.precondition.result }}
           RELEASE_BUMP_SKIP: ${{ needs.precondition.outputs.release_bump_skip }}
-          RELEASE_BUMP_BATCH: ${{ needs.precondition.outputs.release_bump_batch }}
           TEST_RESULT: ${{ needs.test.result }}
           E2E_RESULT: ${{ needs.tui-e2e.result }}
           COVERAGE_RESULT: ${{ needs.coverage-report.result }}

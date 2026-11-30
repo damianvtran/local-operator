@@ -150,10 +150,11 @@ jobs:
           import importlib.util, pathlib, sys
           spec = importlib.util.spec_from_file_location("ci_scope_base", sys.argv[1])
           mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
           spec.loader.exec_module(mod)
           root = pathlib.Path(sys.argv[3])
-          paths = mod.collect_paths(root, sys.argv[2])
-          diff = mod.pyproject_diff(root, sys.argv[2])
+          paths = mod.collect_paths(sys.argv[2], False, cwd=root)
+          diff = mod.manifest_diff(sys.argv[2], False, cwd=root)
           print("true" if (paths is not None and mod.is_release_bump(paths, diff)) else "false")
           PY
               )"
@@ -474,7 +475,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: local_operator/mobile/web/dist
-          key: mobile-web-dist-v1-${{ hashFiles('local_operator/mobile/web/package.json', 'local_operator/mobile/web/pnpm-lock.yaml', 'local_operator/mobile/web/index.html', 'local_operator/mobile/web/vite.config.*', 'local_operator/mobile/web/tsconfig*.json', 'local_operator/mobile/web/src/**', 'local_operator/mobile/web/public/**') }}
+          key: mobile-web-dist-v2-${{ hashFiles('local_operator/mobile/web/**', '!local_operator/mobile/web/dist/**', '!local_operator/mobile/web/node_modules/**') }}
 
       - name: Build the mobile web bundle
         working-directory: local_operator/mobile/web
@@ -534,7 +535,7 @@ jobs:
               raise SystemExit(0)
 
           proc = subprocess.run(
-              ["git", "diff", "-z", "--name-only", "HEAD^1", "HEAD"],
+              ["git", "diff", "-z", "--name-only", "--no-renames", "HEAD^1", "HEAD"],
               capture_output=True,
               text=True,
           )

@@ -811,8 +811,9 @@ BUMP_PATCH = '@@ -5,3 +5,3 @@\n-version = "0.113.27"\n+version = "0.113.28"'
 GREEN_BATCH = jobs(
     ("changes", "success"),
     ("precondition", "success"),
-    ("test (3.13, 0)", "success"),
+    *(("test (3.13, " + str(i) + ")", "success") for i in range(6)),
     ("tui-e2e (ubuntu-latest, 0)", "success"),
+    ("tui-e2e (ubuntu-latest, 1)", "success"),
     ("Merge gate (full suite)", "success"),
 )
 
@@ -1048,14 +1049,89 @@ def test_plan_release_bump_delta_tiers_and_fails_safe():
     tui = fgc._plan_release_bump_delta(["local_operator/tui/widgets/foo.py"])
     assert tui["lane"] == "release_bump_tiered" and tui["run_e2e"] == "true"
 
-    # Hard denylist / conftest / scripts / truncated (>=300) -> fail-safe full 3.13/Linux
+    # Hard denylist / hubs / non-test helpers / docs/*.py / truncated (>=300) -> fail-safe full
     for risky in (
         None,
         ["pyproject.toml"],
         ["tests/conftest.py"],
         ["local_operator/config.py"],
+        ["local_operator/tui/app.py"],
+        ["local_operator/session/session.py"],
+        ["local_operator/harness/loop.py"],
+        ["local_operator/i18n/catalogues/en/common.json"],
+        ["docs/example.py"],
+        ["tests/e2e/helpers.py"],
+        ["tests/unit/fixture.json"],
         [".github/workflows/ci.yml"],
         ["scripts/ci_scope.py"],
         [f"local_operator/teams/f{i}.py" for i in range(45)],
     ):
         assert fgc._plan_release_bump_delta(risky) == {}, risky
+
+    # Incremental prod delta always enables shard-0 serial controls.
+    assert small["run_serial_controls"] == "true"
+
+
+def test_one_shard_incremental_run_is_not_treated_as_full_batch_verdict(serve, tmp_path):
+    """A 1-shard incremental release-bump run must never suppress 6h batch or anchor diffs."""
+    from scripts import fast_gate_check as fgc
+
+    one_shard = jobs(
+        ("changes", "success"),
+        ("precondition", "success"),
+        ("test (3.13, 0)", "success"),
+        ("tui-e2e (ubuntu-latest, 0)", "success"),
+        ("Merge gate (full suite)", "success"),
+    )
+    assert fgc.batch_or_full_problems(one_shard["jobs"]) != []
+    assert fgc._has_full_verdict(one_shard["jobs"]) is False
+
+    # 6-hourly batch MUST NOT skip a tip that only had a 1-shard incremental run.
+    assert hourly(serve, tmp_path, [full_run(1, event="push")], {1: one_shard})[0] == "false"
+
+    # A subsequent release bump MUST NOT RELEASE BUMP SKIP off a 1-shard parent run.
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA, event="push")]
+        },
+        attempt(77): one_shard,
+    }
+    code, _, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+def test_verified_release_bump_emits_release_bump_parent_for_incremental_delta(serve, tmp_path):
+    """Incremental release-bump plans emit `release_bump_parent` for shallow checkouts."""
+    ancestor = "9" * 40
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA, event="push")]
+        },
+        attempt(77): BATCHED,
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?branch=main&status=success": {
+            "workflow_runs": [
+                {
+                    **full_run(88, sha=ancestor, event="schedule"),
+                    "created_at": "2026-11-30T10:00:00Z",
+                    "run_started_at": "2026-11-30T10:00:00Z",
+                    "updated_at": "2026-11-30T10:15:00Z",
+                }
+            ]
+        },
+        attempt(88): GREEN_BATCH,
+        f"/repos/{REPO}/compare/{ancestor}...{PARENT_SHA}": {
+            "status": "ahead",
+            "files": [{"filename": "local_operator/teams/resume.py"}],
+        },
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["lane"], o["release_bump_base"], o["release_bump_parent"]) == (
+        0,
+        "release_bump_tiered",
+        ancestor,
+        PARENT_SHA,
+    ), (out, o)

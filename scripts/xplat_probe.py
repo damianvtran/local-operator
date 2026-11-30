@@ -1605,14 +1605,13 @@ def probe_static_posix_attributes(env: dict[str, str]) -> Result:
     warn: list[str] = []
     gated: list[str] = []
     guarded_count = 0
-    prefilter_tokens = (
-        *(f"os.{k}" for k in FATAL_TARGETS),
-        "os.chmod",
-        "os.getlogin",
-        "os.nice",
-        "signal.SIG",
-        "add_signal_handler",
-        ".kill",
+    ws = r"(?:\s|\\\r?\n)*"
+    os_attrs = "|".join(
+        re.escape(k) for k in sorted(set(FATAL_TARGETS) | {"chmod", "getlogin", "nice"})
+    )
+    posix_attr_prefilter = re.compile(
+        rf"\b(?:os{ws}\.{ws}(?:{os_attrs})|signal{ws}\.{ws}SIG[A-Z0-9_]*|add_signal_handler)\b"
+        rf"|\.{ws}kill\b"
     )
     for path in sorted((REPO / "local_operator").rglob("*.py")):
         try:
@@ -1620,8 +1619,10 @@ def probe_static_posix_attributes(env: dict[str, str]) -> Result:
         except UnicodeDecodeError:
             continue
         # Sound prefilter: `_scan_posix_uses` only emits hits on attributes in
-        # FATAL_TARGETS / LEAD_TARGETS, `add_signal_handler`, or `.kill(..., 0)`.
-        if not any(token in source for token in prefilter_tokens):
+        # FATAL_TARGETS / LEAD_TARGETS (`os.*`, `signal.SIG*`), `add_signal_handler`,
+        # or `.kill(..., 0)`. Regex allows arbitrary whitespace/newlines/backslashes
+        # around `.` so multiline attribute chains never evade the scan.
+        if not posix_attr_prefilter.search(source):
             continue
         try:
             tree = ast.parse(source)
