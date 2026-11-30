@@ -7672,7 +7672,11 @@ async def test_a_failed_second_attention_read_is_named_not_published_as_a_verdic
 
     def flaky(self, identities):
         calls["n"] += 1
-        if calls["n"] == 2:
+        # ``DesktopSessions.list`` reuses ``catalogue_page``'s single
+        # ``state_many`` read, so call #1 is the only attention read for the
+        # page; its failure must still mark ``degraded == ["attention"]`` and
+        # omit ``attention`` rather than publishing a silent negative.
+        if calls["n"] == 1:
             raise sqlite3.OperationalError("database is locked")
         return real(self, identities)
 
@@ -7681,10 +7685,7 @@ async def test_a_failed_second_attention_read_is_named_not_published_as_a_verdic
     answer = await client.get("/v1/desktop/sessions?limit=500")
 
     assert answer.status_code == 200, answer.text
-    # The catalogue's own read is first and the route's is second; if that order
-    # ever changes this test injects the failure somewhere else, and it should
-    # fail loudly rather than pass for the wrong reason.
-    assert calls["n"] == 2, "the route reads attention once, after the catalogue's read"
+    assert calls["n"] == 1, "DesktopSessions.list reuses catalogue_page's single attention read"
     result = answer.json()["result"]
     assert result["degraded"] == ["attention"]
     assert [row["degraded"] for row in result["sessions"]] == [["attention"], ["attention"]]
@@ -7740,7 +7741,10 @@ def test_a_stamped_page_still_names_a_failed_attention_read(tmp_path, monkeypatc
 
     def flaky(self, identities):
         calls["n"] += 1
-        if calls["n"] == 2:
+        # ``DesktopSessions.list`` reuses ``catalogue_page``'s single
+        # ``state_many`` read; failing that single read must preserve the feed
+        # status stamps while still marking ``degraded == ["attention"]``.
+        if calls["n"] == 1:
             raise sqlite3.OperationalError("database is locked")
         return real(self, identities)
 
@@ -7756,7 +7760,7 @@ def test_a_stamped_page_still_names_a_failed_attention_read(tmp_path, monkeypatc
     assert row["status_revision"] == stamps[1][sid]
     assert row["degraded"] == ["attention"], "and so does the marker beside it"
     assert "attention" not in row
-    assert calls["n"] == 2, "the catalogue's read succeeded; the second one is the failure"
+    assert calls["n"] == 1, "DesktopSessions.list reuses catalogue_page's single attention read"
 
 
 #: Drafts a user may legitimately SEND as a message. Every one of them opened

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import inspect
 import json
 import logging
 import pathlib
@@ -120,6 +121,7 @@ from local_operator.server.utils.desktop_sessions import (
     PeerAttachmentRetryable,
     PeerAttachmentUnavailable,
     PeerSessionUnreachable,
+    PreEncodedFrame,
     SessionDeletionRefused,
     SubagentChildUnavailable,
     TemporaryRefusal,
@@ -127,6 +129,7 @@ from local_operator.server.utils.desktop_sessions import (
     resolve_working_directory,
     temporary_deleted_refusal,
 )
+from local_operator.server.utils.executors import run_interactive
 from local_operator.server.utils.store_failures import (
     STORE_BUSY,
     STORE_OUT_OF_SPACE,
@@ -1785,6 +1788,22 @@ class Interrupt(Input):
     request_id: RequestID
 
 
+def _bump_list_epoch(pool: Any) -> None:
+    """Advance ``pool``'s listing mutation epoch when supported (no-op on test doubles)."""
+    bump = getattr(pool, "bump_list_epoch", None)
+    if callable(bump):
+        bump()
+
+
+def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
+    """Schedule coalesced background watch refresh; returns awaitable only for legacy doubles."""
+    schedule = getattr(bridge, "schedule_refresh_watch", None)
+    if callable(schedule):
+        schedule()
+        return None
+    return cast(Awaitable[None], bridge.refresh_watch())
+
+
 def host(request: Request) -> DesktopSessions:
     pool = getattr(request.app.state, "desktop_sessions", None)
     if pool is None:
@@ -1798,6 +1817,7 @@ def host(request: Request) -> DesktopSessions:
             # (and with the same 503) as one built before it.
             retiring=lambda: bool(getattr(request.app.state, RETIRING_STATE_ATTR, False))
             or stopping(request.app),
+            executors=getattr(request.app.state, "executors", None),
         )
         request.app.state.desktop_sessions = pool
     return pool
@@ -1806,7 +1826,10 @@ def host(request: Request) -> DesktopSessions:
 def receipts(request: Request) -> DesktopReceipts:
     value = getattr(request.app.state, "desktop_receipts", None)
     if value is None:
-        value = DesktopReceipts(request.app.state.config_manager.config_dir)
+        value = DesktopReceipts(
+            request.app.state.config_manager.config_dir,
+            executors=getattr(request.app.state, "executors", None),
+        )
         request.app.state.desktop_receipts = value
     return value
 
@@ -5117,9 +5140,13 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                         )
                         admitted = True
                         # Admission can bind a cold viewer while an event
-                        # subscription is already open. Apply only its still-live
-                        # lease, never resurrect one.
-                        await bridge.refresh_watch()
+                        # subscription is already open. Apply its still-live
+                        # lease in the background so HTTP 200 never stalls up
+                        # to 5 s waiting for a watch-ack round trip.
+                        pending_watch = _schedule_bridge_refresh_watch(bridge)
+                        if pending_watch is not None:
+                            await pending_watch
+                        _bump_list_epoch(pool)
                         return {
                             "status": "admitted",
                             "command_id": body.request_id,
@@ -5164,6 +5191,7 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # admitted one: publishing ``admission.failed`` would tell every
                 # viewer the text was dropped while it is in the owner's inbox.
                 admitted = True
+                _bump_list_epoch(host(request))
                 return reply(queued)
         except BaseException as error:
             # ``announced`` rather than an unconditional publish: a request this
@@ -5238,6 +5266,92 @@ def desktop_viewer_must_submit(receipt_type: Any) -> bool:
     )
 
 
+_MODEL_NON_SWITCH_SUBCOMMANDS = frozenset(
+    {"saved", "default", "list", "status", "clear", "reset", "--all"}
+)
+_EFFORT_NON_SWITCH_SUBCOMMANDS = frozenset({"status", "show", "list"})
+_FAST_SWITCH_TOKENS = frozenset({"on", "off", "true", "false"})
+
+
+def _is_deferrable_setting_switch(command: str, args: str) -> bool:
+    """Whether ``/command args`` is a setting-switch mutation eligible for fast deferral.
+
+    Read-only or config-persisting forms (e.g. ``/model saved``, ``/model
+    default``, ``/effort status``, ``/fast status``) stay synchronous on the
+    owner so their exact reply text is preserved.
+    """
+    trimmed = (args or "").strip()
+    if not trimmed:
+        return False
+    first = trimmed.split(None, 1)[0].lower()
+    if command == "model":
+        return first not in _MODEL_NON_SWITCH_SUBCOMMANDS
+    if command == "effort":
+        return first not in _EFFORT_NON_SWITCH_SUBCOMMANDS
+    if command == "fast":
+        return first in _FAST_SWITCH_TOKENS
+    return False
+
+
+def _parse_cold_setting_switch(command: str, args: str) -> tuple[str, Any, str | None] | None:
+    """Parse ``(kind, value, effort)`` for cold ``SettingsApplier`` delegation, or ``None``."""
+    parts = (args or "").strip().split()
+    if not parts:
+        return None
+    if command == "model":
+        if len(parts) > 2:
+            return None
+        return ("model", parts[0], parts[1].lower() if len(parts) == 2 else None)
+    if command == "effort":
+        if len(parts) != 1:
+            return None
+        return ("effort", parts[0].lower(), None)
+    if command == "fast":
+        if len(parts) != 1:
+            return None
+        token = parts[0].lower()
+        if token not in _FAST_SWITCH_TOKENS:
+            return None
+        return ("fast", token in {"on", "true"}, None)
+    return None
+
+
+def _has_runtime_record(root: pathlib.Path, session_id: str) -> bool:
+    """Whether a live PID or non-stale discovery record exists for ``session_id``.
+
+    Guards cold ``SettingsApplier`` delegation so sessions with an existing
+    (possibly mute/busy or freshly gone) runtime record keep the exact owner
+    dial + ``503 runtime_busy`` / ``runtime_unreachable`` classification.
+    """
+    from local_operator.mobile import attach_client
+    from local_operator.session.runtime import registry
+
+    record, owner_pid = attach_client.find_runtime_record(root, session_id)
+    if record is not None or owner_pid is not None:
+        return True
+    try:
+        for rec, state in registry.scan(root, check_zombie=False, reap=False):
+            if getattr(rec, "session_id", None) == session_id and state != "stale":
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _route_shared_slash_supports_defer(remote: Any) -> bool:
+    """Whether ``remote.route_shared_slash`` accepts ``defer_ok`` and ``request_id``."""
+    method = getattr(remote, "route_shared_slash", None)
+    if not callable(method):
+        return False
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "defer_ok" in params and "request_id" in params
+
+
 @router.post(
     "/v1/desktop/sessions/{session_id}/commands", response_model=CRUDResponse[CommandReceipt]
 )
@@ -5287,7 +5401,8 @@ async def command(session_id: str, body: Command, request: Request):
         # — the `/mcp logout` / `/login openai` class where a control was accepted
         # as a message while the route would still have run it.
         raise HTTPException(422, refusal)
-    async with errors(request), host(request).session(session_id) as bridge:
+    pool = host(request)
+    async with errors(request), pool.session(session_id) as bridge:
 
         async def execute():
             if (
@@ -5305,8 +5420,88 @@ async def command(session_id: str, body: Command, request: Request):
             ):
                 return {"command": spec.name, "result": native_action(spec, session_id, body.args)}
             assert bridge.remote is not None
+            deferrable = (
+                _is_deferrable_setting_switch(spec.name, body.args)
+                and not body.bridge_ack
+                and not body.images
+            )
+            # On genuinely cold local sessions (no bound owner AND no live/stale
+            # runtime record on disk) with a configured SettingsApplier, validate
+            # offline with the exact settings-intent validators and queue the
+            # intent in the background rather than blocking HTTP 200 on an inline
+            # runtime spawn.
+            applier = getattr(request.app.state, "settings_applier", None) or getattr(
+                request.app.state, "settings_intents", None
+            )
+            if (
+                deferrable
+                and applier is not None
+                and bool(getattr(bridge.remote, "is_cold", False))
+                and getattr(bridge, "remote_row", None) is None
+            ):
+                parsed = _parse_cold_setting_switch(spec.name, body.args)
+                if parsed is not None and not await run_interactive(
+                    request.app, _has_runtime_record, store_root(request), session_id
+                ):
+                    from local_operator.server.routes import desktop_settings_intents
+                    from local_operator.server.utils.settings_intents import (
+                        ACTIVE_STATES,
+                        Current,
+                        RequestReplaced,
+                    )
+
+                    kind, value, effort_arg = parsed
+                    existing = (await applier.snapshot(session_id)).get(session_id, {})
+                    try:
+                        current = await applier.driver.current(session_id)
+                    except Exception:  # noqa: BLE001 — validate what we can without a reading
+                        current = Current()
+                    model_slot = existing.get("model")
+                    target = (
+                        str(model_slot["value"])
+                        if model_slot and model_slot.get("state") in ACTIVE_STATES
+                        else current.model
+                    )
+                    if kind == "model":
+                        await desktop_settings_intents._validate_model(str(value), effort_arg)
+                    elif kind == "effort":
+                        if target:
+                            await desktop_settings_intents._validate_model(target, str(value))
+                    elif kind == "fast" and value is True:
+                        if target:
+                            await desktop_settings_intents._validate_fast(target)
+                    try:
+                        _created, slot, _slots = await applier.submit(
+                            session_id,
+                            kind=kind,
+                            value=value,
+                            effort=effort_arg if kind == "model" else None,
+                            request_id=body.request_id,
+                            base=current.of(kind),
+                        )
+                    except RequestReplaced:
+                        raise desktop_settings_intents._generation_moved() from None
+                    _bump_list_epoch(pool)
+                    intent_id = f"{session_id}:{kind}:{slot.get('generation', 0)}"
+                    queued_outcome = SlashResult(
+                        kind="notice",
+                        text="queued",
+                        style="info",
+                        data={
+                            "queued": True,
+                            "request_id": body.request_id,
+                            "intent_id": intent_id,
+                        },
+                    )
+                    return {
+                        "command": spec.name,
+                        "result": queued_outcome.model_dump(mode="json"),
+                    }
+
             await bridge.remote.bind_runtime()
-            await bridge.refresh_watch()
+            pending_watch = _schedule_bridge_refresh_watch(bridge)
+            if pending_watch is not None:
+                await pending_watch
             # THE THIRD DOOR, AND THE ONE THAT ALREADY BOUNDS ON THIS SIDE:
             # ``decode_images`` IS the owner's ingest (``image_blocks``), so the
             # blocks sent here are the bytes the owner journals — whether the
@@ -5329,6 +5524,18 @@ async def command(session_id: str, body: Command, request: Request):
             if body.bridge_ack:
                 outcome = await bridge.remote.route_shared_slash(
                     spec.name, body.args, images=slash_images, bridge_ack=True
+                )
+            elif deferrable and _route_shared_slash_supports_defer(bridge.remote):
+                # Live/bound model, effort, and fast switches ride the runtime's
+                # ``switch_chain`` with ``defer_ok=True`` so busy turns ACK
+                # ``queued`` in milliseconds without bypassing ``require_owner_provider``
+                # admission (which runs inside ``route_shared_slash`` before send).
+                outcome = await bridge.remote.route_shared_slash(
+                    spec.name,
+                    body.args,
+                    images=slash_images,
+                    defer_ok=True,
+                    request_id=body.request_id,
                 )
             else:
                 outcome = await bridge.remote.route_shared_slash(
@@ -5401,6 +5608,7 @@ async def command(session_id: str, body: Command, request: Request):
                     "detail": admission.detail,
                     "duplicate": admission.duplicate,
                 }
+            _bump_list_epoch(pool)
             return {"command": spec.name, "result": result}
 
         return reply(
@@ -5987,6 +6195,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     probe = getattr(bridge.remote, "ask_consent_bearing", None)
                     stamped = bool(callable(probe) and probe())
                 consent_bearing = stamped
+            _bump_list_epoch(host(request))
             return reply({"detail": str(detail), "consent_bearing": consent_bearing})
         if body.epoch != bridge.remote.frontend_state.epoch:
             raise HTTPException(409, _wd.answer_epoch_mismatch().envelope())
@@ -6039,6 +6248,7 @@ async def answer(session_id: str, body: Answer, request: Request):
             ) from None
         except RuntimeError:
             raise HTTPException(409, _wd.question_no_longer_pending().envelope()) from None
+        _bump_list_epoch(host(request))
         return reply({"detail": detail})
 
 
@@ -6098,6 +6308,7 @@ async def seen(session_id: str, body: Seen, request: Request):
         # below stays byte-identical for local ids.
         forwarded = await _remote_receipt(request, session_id, body.completion_token)
         if forwarded is not None:
+            _bump_list_epoch(host(request))
             return reply(forwarded)
         return reply(await host(request).acknowledge_attention(session_id, body.completion_token))
 
@@ -6333,6 +6544,7 @@ async def archive(session_id: str, body: Archive, request: Request):
             request, session_id, action="archive" if body.archived else "unarchive"
         )
         if remote is not None:
+            _bump_list_epoch(host(request))
             return reply(remote)
         return reply(await host(request).set_archived(session_id, body.archived))
 
@@ -6423,6 +6635,7 @@ async def delete_session_route(session_id: str, body: ConfirmDeletion, request: 
             request, session_id, action="delete", confirm=bool(body.confirmed)
         )
         if remote is not None:
+            _bump_list_epoch(host(request))
             return reply(remote)
         result = await host(request).delete(session_id)
     if result.get("deleted"):
@@ -7301,7 +7514,9 @@ async def move(session_id: str, body: MoveSession, request: Request):
 
         async def execute():
             try:
-                return (await move_session(bridge, body.cwd)).model_dump(mode="json")
+                moved = (await move_session(bridge, body.cwd)).model_dump(mode="json")
+                _bump_list_epoch(host(request))
+                return moved
             except RuntimeError as error:
                 raise HTTPException(409, str(error)) from None
 
@@ -7340,8 +7555,12 @@ def _sse_data(frame: Any) -> str:
 
     ``wire_json`` is shared with ``session.row_clip`` on purpose: the row and
     page budgets are counted in exactly this encoding, so the bound and the
-    record it bounds cannot drift apart.
+    record it bounds cannot drift apart. Pre-encoded fan-out frames
+    (:class:`PreEncodedFrame`) already carry the exact wire chunk and return
+    in O(1) without re-serializing per subscriber.
     """
+    if isinstance(frame, PreEncodedFrame):
+        return frame.sse_chunk
     return "data: " + wire_json(frame) + "\n\n"
 
 
@@ -7530,7 +7749,10 @@ async def events(
                 try:
                     async for frame in frames:
                         if not inline_ui:
-                            frame = without_desktop_inline_ui(frame)
+                            if isinstance(frame, PreEncodedFrame):
+                                frame = frame.without_inline_ui()
+                            else:
+                                frame = without_desktop_inline_ui(frame)
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"
@@ -7627,6 +7849,7 @@ def feed(request: Request) -> DesktopFeed:
             # bridges that will actually announce — see
             # ``DesktopSessions.bridged_notify_sessions``.
             bridged=pool.bridged_notify_sessions,
+            executors=getattr(request.app.state, "executors", None),
         )
         request.app.state.desktop_feed = value
     return value

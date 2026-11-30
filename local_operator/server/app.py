@@ -1001,6 +1001,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if desktop_auth is not None:
             await desktop_auth.close()
             app.state.desktop_auth = None
+        desktop_feed_host = getattr(app.state, "desktop_feed", None)
+        if desktop_feed_host is not None:
+            await desktop_feed_host.close()
+            app.state.desktop_feed = None
         desktop_sessions_host = getattr(app.state, "desktop_sessions", None)
         if desktop_sessions_host is not None:
             await desktop_sessions_host.close()
@@ -1041,6 +1045,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
         app.state.boot_warmup_task = None
+        # Always close desktop feed and session pool (including its shared
+        # AttentionCoordinator) before shutting down server executors.
+        desktop_feed_host = getattr(app.state, "desktop_feed", None)
+        if desktop_feed_host is not None:
+            try:
+                await desktop_feed_host.close()
+            except Exception:  # noqa: BLE001 — teardown of feed never raises
+                logger.debug("desktop feed close failed at shutdown", exc_info=True)
+            app.state.desktop_feed = None
+        desktop_sessions_host = getattr(app.state, "desktop_sessions", None)
+        if desktop_sessions_host is not None:
+            try:
+                await desktop_sessions_host.close()
+            except Exception:  # noqa: BLE001 — teardown of session pool never raises
+                logger.debug("desktop sessions close failed at shutdown", exc_info=True)
+            app.state.desktop_sessions = None
         # Always close any persistent WAL handle on desktop_receipts so no
         # open mmap outlives a test tmp_path (prevents SIGBUS on cleanup).
         desktop_receipts = getattr(app.state, "desktop_receipts", None)

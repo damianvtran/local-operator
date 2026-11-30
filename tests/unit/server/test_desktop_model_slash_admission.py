@@ -516,3 +516,239 @@ async def test_owner_inventory_survives_peer_projection_before_model_slash(
         await asyncio.wait_for(settled.wait(), 2)
         if transport._reader_task is not None:
             await transport._reader_task
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "expected"),
+    [
+        ("model", "openai/gpt-5", True),
+        ("model", "openai/gpt-5 medium", True),
+        ("model", "", False),
+        ("model", "saved", False),
+        ("model", "default openai/gpt-5", False),
+        ("model", "list", False),
+        ("model", "status", False),
+        ("model", "clear", False),
+        ("model", "reset", False),
+        ("model", "--all", False),
+        ("effort", "high", True),
+        ("effort", "", False),
+        ("effort", "status", False),
+        ("effort", "show", False),
+        ("effort", "list", False),
+        ("fast", "on", True),
+        ("fast", "off", True),
+        ("fast", "true", True),
+        ("fast", "false", True),
+        ("fast", "", False),
+        ("fast", "status", False),
+        ("help", "model", False),
+    ],
+)
+def test_deferrable_setting_switch_classifier(command: str, args: str, expected: bool) -> None:
+    """Only mutating model/effort/fast switches are eligible for fast deferral."""
+    assert desktop_sessions._is_deferrable_setting_switch(command, args) is expected
+
+
+@pytest.mark.asyncio
+async def test_live_owner_setting_switches_pass_defer_ok_while_read_forms_stay_sync(
+    desktop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live/bound owners receive defer_ok=True + request_id on switches, False on read forms."""
+    client, facade = desktop
+    recorded: list[tuple[str, str, bool, str | None, bool]] = []
+
+    async def spy_slash_result(
+        command: str,
+        args: str,
+        images: list[dict[str, str]] | None = None,
+        *,
+        bridge_ack: bool = False,
+        defer_ok: bool = False,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        del images
+        recorded.append((command, args, defer_ok, request_id, bridge_ack))
+        return {"kind": "notice", "text": "ok", "style": "info"}
+
+    monkeypatch.setattr(facade._client, "slash_result", spy_slash_result)
+
+    cases = [
+        ("model", "openai/fixture-new", "44444444-4444-4444-8444-444444444441", True),
+        ("effort", "high", "44444444-4444-4444-8444-444444444442", True),
+        ("fast", "on", "44444444-4444-4444-8444-444444444443", True),
+        ("model", "saved", "44444444-4444-4444-8444-444444444444", False),
+        ("effort", "status", "44444444-4444-4444-8444-444444444445", False),
+        ("fast", "status", "44444444-4444-4444-8444-444444444446", False),
+    ]
+    for command, args, req_id, expected_defer in cases:
+        resp = await client.post(
+            f"/v1/desktop/sessions/{SESSION}/commands",
+            json={"request_id": req_id, "command": command, "args": args, "images": []},
+        )
+        assert resp.status_code == 200, resp.text
+        last_cmd, last_args, got_defer, got_req_id, got_bridge_ack = recorded[-1]
+        assert (last_cmd, last_args) == (command, args)
+        assert got_defer is expected_defer
+        assert got_bridge_ack is False
+        if expected_defer:
+            assert got_req_id == req_id
+
+
+@pytest.mark.asyncio
+async def test_cold_local_setting_switch_delegates_to_applier_offline_without_spawning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Genuinely cold local sessions validate offline and delegate to SettingsApplier cleanly."""
+    from local_operator.server.utils.settings_intents import Current
+
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+
+    class _ColdRemote:
+        is_cold = True
+
+        async def bind_runtime(self, **_kwargs: Any) -> None:
+            raise AssertionError("cold setting switch must not spawn or bind a runtime")
+
+    class _ColdBridge:
+        def __init__(self) -> None:
+            self.remote = _ColdRemote()
+            self.remote_row = None
+
+        async def refresh_watch(self) -> None:
+            return None
+
+    class _ColdPool:
+        def __init__(self) -> None:
+            self.bridge = _ColdBridge()
+            self.bumped = 0
+
+        @contextlib.asynccontextmanager
+        async def session(self, session_id: str, *, read: bool = False):
+            del read
+            assert session_id == SESSION
+            yield self.bridge
+
+        def bump_list_epoch(self) -> None:
+            self.bumped += 1
+
+    class _StubDriver:
+        async def current(self, session_id: str) -> Current:
+            assert session_id == SESSION
+            return Current(model="openai/o3", effort="low", fast=False)
+
+    class _StubApplier:
+        def __init__(self) -> None:
+            self.driver = _StubDriver()
+            self.submitted: list[dict[str, Any]] = []
+            self._gen = 0
+
+        async def snapshot(self, session_id: str) -> dict[str, dict[str, Any]]:
+            return {session_id: {}}
+
+        async def submit(
+            self,
+            session_id: str,
+            *,
+            kind: str,
+            value: Any,
+            effort: str | None = None,
+            request_id: str,
+            base: Any = None,
+        ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
+            self._gen += 1
+            slot = {
+                "kind": kind,
+                "value": value,
+                "effort": effort,
+                "request_id": request_id,
+                "generation": self._gen,
+                "state": "pending",
+            }
+            self.submitted.append({**slot, "session_id": session_id, "base": base})
+            return True, slot, {kind: slot}
+
+    app = FastAPI()
+    app.state.config_manager = ConfigManager(tmp_path)
+    pool = _ColdPool()
+    applier = _StubApplier()
+    app.state.desktop_sessions = pool
+    app.state.settings_applier = applier
+    app.include_router(desktop_sessions.router)
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        ) as client:
+            # Invalid provider is refused offline with 422 and zero submits/spawns.
+            bad = await client.post(
+                f"/v1/desktop/sessions/{SESSION}/commands",
+                json={
+                    "request_id": "55555555-5555-4555-8555-555555555551",
+                    "command": "model",
+                    "args": "nonexistent-provider-xyz/fake-model",
+                    "images": [],
+                },
+            )
+            assert bad.status_code == 422, bad.text
+            assert bad.json()["detail"]["code"] == "model_unknown"
+            assert applier.submitted == []
+
+            # Valid cold /model, /effort, and /fast off delegate cleanly without spawning.
+            valid_cases = [
+                (
+                    "model",
+                    "openai/o3 high",
+                    "55555555-5555-4555-8555-555555555552",
+                    "model",
+                    "openai/o3",
+                    "high",
+                ),
+                (
+                    "effort",
+                    "medium",
+                    "55555555-5555-4555-8555-555555555553",
+                    "effort",
+                    "medium",
+                    None,
+                ),
+                (
+                    "fast",
+                    "off",
+                    "55555555-5555-4555-8555-555555555554",
+                    "fast",
+                    False,
+                    None,
+                ),
+            ]
+            for expected_gen, (cmd, args, req_id, exp_kind, exp_val, exp_effort) in enumerate(
+                valid_cases, start=1
+            ):
+                ok = await client.post(
+                    f"/v1/desktop/sessions/{SESSION}/commands",
+                    json={"request_id": req_id, "command": cmd, "args": args, "images": []},
+                )
+                assert ok.status_code == 200, ok.text
+                res = ok.json()["result"]["result"]
+                assert res["kind"] == "notice"
+                assert res["text"] == "queued"
+                assert res["style"] == "info"
+                assert res["data"] == {
+                    "queued": True,
+                    "request_id": req_id,
+                    "intent_id": f"{SESSION}:{exp_kind}:{expected_gen}",
+                }
+                entry = applier.submitted[-1]
+                assert entry["kind"] == exp_kind
+                assert entry["value"] == exp_val
+                assert entry["effort"] == exp_effort
+                assert entry["request_id"] == req_id
+            assert pool.bumped == 3
+    finally:
+        receipts = getattr(app.state, "desktop_receipts", None)
+        if receipts is not None:
+            receipts.close()
