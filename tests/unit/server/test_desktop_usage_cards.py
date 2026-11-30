@@ -1,0 +1,130 @@
+"""``GET /v1/desktop/usage`` -- every account's card carries its newest reading.
+
+WHY THIS EXISTS
+---------------
+The desktop panel keys each card on ``provider:identity`` and ages it against
+the report it is handed. With two Anthropic logins, the routing preflight kept
+a fresh per-account row for the second one while the panel's own provider-set
+row stayed an hour old, and the route returned only the latter: the card read
+"Last known 1h ago" however often the user asked providers. This drives the
+REAL route over a REAL ``ProviderController``, ``AuthStore`` and usage cache
+(all on a temp HOME, synthetic logins, no network) and checks the row the
+desktop receives for that account.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from local_operator.config import ConfigManager
+from local_operator.providers.auth_store import AuthStore
+from local_operator.providers.controller import ProviderController
+from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
+from local_operator.providers.usage_cache import UsageCacheStore, account_preflight_key
+from local_operator.server.routes import auth, desktop_catalogues
+from local_operator.server.utils.desktop_auth import DesktopAuth
+
+TOKEN = "desktop-usage-cards-test-token"
+HOUR_MS = 3_600_000
+
+pytestmark = pytest.mark.asyncio
+
+
+def _report(percent: float, fetched_at: int, identity: str | None, ref: str | None) -> UsageReport:
+    return UsageReport(
+        provider="anthropic",
+        fetched_at=fetched_at,
+        identity=identity,
+        credential_ref=ref,
+        limits=[
+            UsageLimit(
+                id="anthropic:7d",
+                label="7 day",
+                amount=UsageAmount(
+                    used=percent, limit=100.0, used_fraction=percent / 100, unit="percent"
+                ),
+                window="7 day",
+                shared=True,
+            )
+        ],
+    )
+
+
+@pytest_asyncio.fixture
+async def desktop(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = AuthStore(tmp_path / "auth.db")
+    cache = UsageCacheStore(tmp_path / "usage_cache.db")
+    rows = [
+        store.upsert_credential(
+            "anthropic",
+            {
+                "access": f"access-{name}",
+                "refresh": f"refresh-{name}",
+                "expires": 10**15,
+                "email": f"{name}@example.com",
+                "account_id": f"acct-{name}",
+            },
+        )
+        for name in ("a", "b")
+    ]
+    monkeypatch.setattr(
+        DesktopAuth,
+        "controller",
+        lambda self: ProviderController(store, login_callbacks=None, usage_cache=cache),
+    )
+    app = FastAPI()
+    app.include_router(auth.router)
+    app.include_router(desktop_catalogues.router)
+    app.state.config_manager = ConfigManager(tmp_path)
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    ) as client:
+        yield client, store, cache, rows
+    if getattr(app.state, "desktop_auth", None):
+        await app.state.desktop_auth.close()
+    cache.close()
+    store.close()
+
+
+async def test_the_cached_route_returns_the_second_accounts_preflight_reading(desktop) -> None:
+    client, store, cache, rows = desktop
+    controller = ProviderController(store, login_callbacks=None, usage_cache=cache)
+    refs = [ProviderController._credential_ref(row) for row in rows]
+    now = int(time.time() * 1000)
+    cache.set(
+        controller._usage_cache_key("anthropic"),
+        "anthropic",
+        [
+            _report(0.0, now - HOUR_MS, "a@example.com", refs[0]),
+            _report(63.0, now - HOUR_MS, "b@example.com", refs[1]),
+        ],
+        expires_at_ms=now - 1,
+    )
+    # The preflight's untagged row for B, as written before the source fix.
+    cache.set(
+        account_preflight_key("anthropic", "b@example.com"),
+        "anthropic",
+        [_report(70.0, now, None, None)],
+        expires_at_ms=now + 60_000,
+    )
+
+    response = await client.get("/v1/desktop/usage", params={"provider": "anthropic"})
+
+    assert response.status_code == 200, response.text
+    by_id = {row["identity"]: row for row in response.json()["result"]["reports"]}
+    assert set(by_id) == {"a@example.com", "b@example.com"}
+    b = by_id["b@example.com"]
+    assert (b["fetched_at"], b["credential_ref"]) == (now, refs[1])
+    assert b["limits"][0]["amount"]["used"] == 70.0
+    a = by_id["a@example.com"]
+    assert (a["fetched_at"], a["credential_ref"]) == (now - HOUR_MS, refs[0])

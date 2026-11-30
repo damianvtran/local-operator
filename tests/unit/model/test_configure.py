@@ -6097,6 +6097,43 @@ async def test_paid_shared_bypass_blocks_only_exhausted_spark(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_preflight_row_is_tagged_with_its_accounts_identity_and_ref(tmp_path) -> None:
+    """The preflight's per-account cache row names the account it measured.
+
+    Through the real configure wiring: the fetch backfills neither field, so an
+    untagged row reached the desktop panel as a nameless report that no card
+    could claim. The ref is the SAME spelling the controller stamps on its own
+    reports (``ProviderController._credential_ref``), or a reset chip beside
+    the preflight's numbers would name a different login than the panel's.
+    """
+    from local_operator.providers.controller import ProviderController
+    from local_operator.providers.usage_cache import UsageCacheStore, account_preflight_key
+
+    store = AuthStore(tmp_path / "auth.db")
+    row = store.upsert_credential(
+        "anthropic", {**_oauth("oauth-b", "account-b"), "email": "b@example.com"}
+    )
+    stream = create_stream_fn(
+        store, {"retry": {"usageAwareFallback": True}}, session_id="synthetic-tag"
+    )
+    cache = UsageCacheStore(tmp_path / "usage.db")
+    stream._usage_cache = cache
+    try:
+        with patch(
+            "local_operator.providers.usage.fetch_usage", return_value=_anthropic_usage(20.0)
+        ):
+            await stream.preflight_usage(ModelSpec(provider="anthropic", model_id="claude-opus"))
+        cached = cache.get(account_preflight_key("anthropic", "b@example.com"))
+        assert cached is not None
+        assert cached[0].identity == "b@example.com"
+        assert cached[0].credential_ref == ProviderController._credential_ref(row)
+    finally:
+        await stream.close()
+        cache.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("plan,paid", [(1, 0.25), (0.25, 1)])
 async def test_legacy_paid_cache_preflight_keeps_serviceable_account(tmp_path, plan, paid) -> None:
     from local_operator.providers.usage_cache import (
