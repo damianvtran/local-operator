@@ -199,10 +199,10 @@ def _error_names_remedy(entry: Mapping[str, Any] | None) -> bool:
 def link_only_hint(ref: Mapping[str, Any] | None) -> str:
     """One line of remedy copy for a link-only row, per FORGE (finding X3).
 
-    A UI cannot infer this: a gitea row is not "sign in with gh" — there is no
-    CLI in scope for a detect-and-link-only forge at all — and naming the
-    wrong CLI teaches the wrong fix. gh and glab are the two logins this slice
-    can actually consume, so only they are named, each against its own family.
+    A UI cannot infer this: a detect-and-link-only forge has no CLI in scope,
+    and naming the wrong CLI teaches the wrong fix. ``gh``, ``glab``, and
+    ``tea`` are the three logins this slice can consume, so each is named
+    against its own family.
     """
     data = ref if isinstance(ref, Mapping) else {}
     forge = str(data.get("forge") or "")
@@ -219,6 +219,13 @@ def link_only_hint(ref: Mapping[str, Any] | None) -> str:
             "sign in with the glab CLI"
             if host == "gitlab.com"
             else f"sign in with the glab CLI (`glab auth login --hostname {host}`)"
+        )
+        return f"Link only — {remedy} to track this one."
+    if forge == "gitea":
+        remedy = (
+            "sign in with the tea CLI"
+            if host in ("gitea.com", "codeberg.org")
+            else f"sign in with the tea CLI (`tea login add --url https://{host}`)"
         )
         return f"Link only — {remedy} to track this one."
     return "Link only — this host isn't tracked yet."
@@ -1334,6 +1341,7 @@ async def _handle_fetch_error(
 
 
 _REJECTED = "credential rejected — sign in again with gh/glab, then refresh"
+_REJECTED_GITEA = "credential rejected — sign in again with tea, then refresh"
 
 
 def _rejected_message(token: Token) -> str:
@@ -1341,10 +1349,12 @@ def _rejected_message(token: Token) -> str:
 
     "Sign in again with gh" is the wrong remedy on a mesh node — the login the
     forge rejected lives on the device that lent it, and a local sign-in would
-    only shadow the arrangement. Every local arm keeps :data:`_REJECTED`.
+    only shadow the arrangement. Every local arm keeps its CLI-matching copy.
     """
     if token.source == "brokered":
         return borrowed_expired_message(token.lender)
+    if token.forge == "gitea":
+        return _REJECTED_GITEA
     return _REJECTED
 
 

@@ -493,17 +493,26 @@ async def test_a_link_only_row_carries_its_per_forge_hint(desktop):
     client, root = desktop
     _seed_urls_session(
         root,
-        ["https://codeberg.org/o/r/pulls/3", "https://ghe.example.com/o/r/pull/4"],
+        [
+            "https://bitbucket.org/o/r/pull-requests/3",
+            "https://ghe.example.com/o/r/pull/4",
+            "https://git.unconfirmed.example/o/r/pulls/5",
+        ],
     )
     body = await _settled_rows(client, root)
     rows = {row["host"]: row for row in body["rows"]}
-    assert "codeberg.org" in rows, body
-    assert rows["codeberg.org"]["link_only"] is True
-    assert rows["codeberg.org"]["link_only_hint"] == "Link only — this host isn't tracked yet."
-    assert rows["codeberg.org"]["fetch_state"] == "untracked"
+    assert "bitbucket.org" in rows, body
+    assert rows["bitbucket.org"]["link_only"] is True
+    assert rows["bitbucket.org"]["link_only_hint"] == "Link only — this host isn't tracked yet."
+    assert rows["bitbucket.org"]["fetch_state"] == "untracked"
     assert "gh CLI" in rows["ghe.example.com"]["link_only_hint"]
     assert "glab" not in rows["ghe.example.com"]["link_only_hint"]
     assert rows["ghe.example.com"]["fetch_state"] == "untracked"
+    assert "tea CLI" in rows["git.unconfirmed.example"]["link_only_hint"]
+    assert "tea login add --url https://git.unconfirmed.example" in (
+        rows["git.unconfirmed.example"]["link_only_hint"]
+    )
+    assert rows["git.unconfirmed.example"]["fetch_state"] == "untracked"
 
 
 @pytest.mark.asyncio
