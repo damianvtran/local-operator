@@ -15,7 +15,7 @@
 #
 
 # Declare all targets as phony (not representing files)
-.PHONY: server dev-server cli openapi test test-affected merge-gate fast-gate release-check coverage format lint type-check check-changed adapter-osworld security clean help setup-python install
+.PHONY: server dev-server cli openapi test test-affected test-cached merge-gate fast-gate release-check coverage format lint type-check check-changed adapter-osworld security clean help setup-python install
 
 # Default target when running 'make' without arguments
 .DEFAULT_GOAL := help
@@ -148,6 +148,20 @@ check-changed: ## Run the CI gates this branch's diff can affect
 test-affected: ## Run the tests this branch's diff affects; print PR evidence
 	@base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
 	.venv/bin/python scripts/affected_tests.py --since "$$base" --python .venv/bin/python --evidence
+
+# Run unit tests with content-addressed cross-branch caching (shared across local
+# worktrees in ~/.cache/local-operator/test-cache/v1/). Pure in-process unit test
+# files whose exact runtime + top-level-import + data + directory + env inputs are
+# unchanged skip instantly; GUARD_TESTS, subprocess/walk tests, tests/e2e/, and
+# any edited/impacted test always run. Pass TESTS="tests/unit/..." to target a
+# directory or file; default runs the branch's affected selection.
+test-cached: ## Run unit tests with cross-branch content-addressed caching
+	@if [ -n "$(TESTS)" ]; then \
+		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python $(TESTS); \
+	else \
+		base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
+		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python --affected --since "$$base"; \
+	fi
 
 # RE-ARM THE MERGE GATE on PR=<number>.
 #
