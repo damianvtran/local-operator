@@ -804,6 +804,81 @@ def test_cold_from_import_new_ancestor_conftest_and_session_fixture_invalidate(
     assert set(fres_s.misses) == {"tests/unit/sfix/test_s1.py", "tests/unit/sfix/test_s2.py"}
 
 
+def test_nested_cold_import_data_bubbles_to_parent_module_both_orders(tmp_path: Path) -> None:
+    """W2-B2: `pkg.a -> pkg.b` import-time data reads bubble to `pkg.a` regardless of order."""
+    # Case 1: test_1 imports pkg.a cold (which imports pkg.b cold, reading b.txt),
+    # then test_2 imports pkg.a warm (no fromlist). Editing b.txt MUST miss BOTH.
+    repo1 = _make_mini_repo(tmp_path / "case1")
+    pkg1 = repo1 / "local_operator" / "nested"
+    pkg1.mkdir(parents=True)
+    (pkg1 / "__init__.py").write_text("", encoding="utf-8")
+    fx1 = repo1 / "fixtures"
+    fx1.mkdir()
+    (fx1 / "b.txt").write_text("v1\n", encoding="utf-8")
+    (pkg1 / "b.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[2] / 'fixtures' / 'b.txt').read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (pkg1 / "a.py").write_text(
+        "from local_operator.nested import b\nOUT = b.VAL\n",
+        encoding="utf-8",
+    )
+    (repo1 / "tests" / "unit" / "test_1.py").write_text(
+        "def test_1():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo1 / "tests" / "unit" / "test_2.py").write_text(
+        "def test_2():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    cache1 = tmp_path / "cache1.json"
+    t1 = ["tests/unit/test_1.py", "tests/unit/test_2.py"]
+    rc, stats = _run_pytest_record(repo1, t1, cache1)
+    assert rc == 0 and stats.cached == 2
+    assert set(tc.filter_targets(repo1, cache1, t1).hits) == set(t1)
+    (fx1 / "b.txt").write_text("v2\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo1, cache1, t1).misses) == set(t1)
+
+    # Case 2: test_0 warms pkg.b first, test_1 imports pkg.a cold (pkg.b warm),
+    # test_2 imports pkg.a warm. Editing b.txt MUST invalidate all three.
+    repo2 = _make_mini_repo(tmp_path / "case2")
+    pkg2 = repo2 / "local_operator" / "nested"
+    pkg2.mkdir(parents=True)
+    (pkg2 / "__init__.py").write_text("", encoding="utf-8")
+    fx2 = repo2 / "fixtures"
+    fx2.mkdir()
+    (fx2 / "b.txt").write_text("v1\n", encoding="utf-8")
+    (pkg2 / "b.py").write_text(
+        "from pathlib import Path\n"
+        "VAL = (Path(__file__).resolve().parents[2] / 'fixtures' / 'b.txt').read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (pkg2 / "a.py").write_text(
+        "from local_operator.nested import b\nOUT = b.VAL\n",
+        encoding="utf-8",
+    )
+    (repo2 / "tests" / "unit" / "test_0.py").write_text(
+        "def test_0():\n    import local_operator.nested.b as b\n    assert b.VAL == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo2 / "tests" / "unit" / "test_1.py").write_text(
+        "def test_1():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo2 / "tests" / "unit" / "test_2.py").write_text(
+        "def test_2():\n    import local_operator.nested.a as a\n    assert a.OUT == 'v1'\n",
+        encoding="utf-8",
+    )
+    cache2 = tmp_path / "cache2.json"
+    t2 = ["tests/unit/test_0.py", "tests/unit/test_1.py", "tests/unit/test_2.py"]
+    rc2, stats2 = _run_pytest_record(repo2, t2, cache2)
+    assert rc2 == 0 and stats2.cached == 3
+    assert set(tc.filter_targets(repo2, cache2, t2).hits) == set(t2)
+    (fx2 / "b.txt").write_text("v2\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo2, cache2, t2).misses) == set(t2)
+
+
 def test_env_key_cross_interpreter_parity_and_cli_passthrough_and_edge_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

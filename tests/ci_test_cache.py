@@ -136,10 +136,11 @@ def _resolve_fd_path(fd: int) -> str | None:
     """Resolve an open file/directory descriptor to an absolute path, or None."""
     if fd < 0:
         return None
-    if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+    f_getpath = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+    if fcntl is not None and isinstance(f_getpath, int):
         try:
             # Python's fcntl.fcntl enforces a 1024-byte buffer cap (= MAXPATHLEN on macOS).
-            buf = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\x00" * 1024)
+            buf = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024)
             raw = buf.split(b"\x00", 1)[0]
             if raw:
                 return os.fsdecode(raw)
@@ -437,10 +438,21 @@ class _DependencyRecorder:
                 self._record_py_dep(cur, rel)
         return sys.monitoring.DISABLE
 
+    def _bubble_module_import_reads(self, mrel: str) -> None:
+        """Bubble previously recorded cold-import reads into an enclosing import frame."""
+        if not self._import_stack:
+            return
+        parent = self._import_stack[-1]
+        if mrel in self._module_import_data:
+            parent.data_files |= self._module_import_data[mrel]
+        if mrel in self._module_import_dirs:
+            parent.dir_deps |= self._module_import_dirs[mrel]
+
     def _record_module_and_ancestors(self, mod: Any, cur: str) -> str | None:
         rel = self._resolve_module_file(mod)
         if rel is not None and rel.endswith(".py"):
             self._record_py_dep(cur, rel)
+            self._bubble_module_import_reads(rel)
         mod_name = getattr(mod, "__name__", None)
         if isinstance(mod_name, str) and "." in mod_name:
             parts = mod_name.split(".")
@@ -450,6 +462,7 @@ class _DependencyRecorder:
                     prel = self._resolve_module_file(parent)
                     if prel is not None and prel.endswith(".py"):
                         self._record_py_dep(cur, prel)
+                        self._bubble_module_import_reads(prel)
         return rel
 
     def _record_loaded_module(
@@ -505,9 +518,10 @@ class _DependencyRecorder:
                     self._module_import_data[mrel] |= frame.data_files
                 if frame.dir_deps:
                     self._module_import_dirs[mrel] |= frame.dir_deps
-        elif self._import_stack and (frame.data_files or frame.dir_deps):
-            # Bubble reads up to an enclosing import frame if no repo module was
-            # newly added in this innermost call.
+        if self._import_stack and (frame.data_files or frame.dir_deps):
+            # Always bubble reads up to the enclosing import frame so parent
+            # modules (`pkg/a.py`) inherit cold-import reads from nested
+            # imports (`pkg/b.py`), even when `new_py_files` is non-empty.
             self._import_stack[-1].data_files |= frame.data_files
             self._import_stack[-1].dir_deps |= frame.dir_deps
         return new_py_files
