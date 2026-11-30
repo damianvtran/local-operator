@@ -728,7 +728,10 @@ def test_a_module_a_test_runs_with_dash_m_is_an_input(tmp_path):
 
 
 @pytest.mark.slow
-def test_a_repo_python_file_a_test_names_is_always_selected():
+@pytest.mark.xdist_group("real_repo_graph")
+def test_a_repo_python_file_a_test_names_is_always_selected(
+    real_repo_graph: ci_scope.ImportGraph,
+):
     """The same property over the REAL tree, so a rename cannot hide the case.
 
     `scripts/visual_gallery.py` → `tests/unit/tui/test_visual_gallery.py` is the
@@ -737,8 +740,8 @@ def test_a_repo_python_file_a_test_names_is_always_selected():
     changes. White-box (`build_import_graph` + `_select_tests`) because building
     the real graph once is the only affordable way to ask it ~100 times.
     """
-    root = Path(__file__).resolve().parents[2]
-    graph = ci_scope.build_import_graph(root)
+    root = REPO
+    graph = real_repo_graph
     universe = ci_scope._test_universe(graph, "tests/unit")
     basenames = ci_scope._repo_basenames(sorted(graph.files))
     # Driven from the LITERALS each test carries, not from `graph.referrers`: the
@@ -746,9 +749,14 @@ def test_a_repo_python_file_a_test_names_is_always_selected():
     # invisible to it — which is exactly how the round-2 MAJOR survived a test
     # written to guard that class.
     by_target: dict[str, list[str]] = {}
+    name_cache: dict[str, tuple[str, ...]] = {}
     for test in universe:
         for literal in graph.literals_of(test):
-            for target in ci_scope._name_target(root, literal, basenames):
+            targets = name_cache.get(literal)
+            if targets is None:
+                targets = ci_scope._name_target(root, literal, basenames)
+                name_cache[literal] = targets
+            for target in targets:
                 if target != test:
                     by_target.setdefault(target, []).append(test)
 
@@ -784,8 +792,9 @@ def test_a_repo_python_file_a_test_names_is_always_selected():
     assert scanned, "no covered scripts/*.py to scan"
     for scanner in scanners:
         assert scanner in universe, f"{scanner} moved; update this guard"
-        for target in scanned:
-            selected = set(ci_scope._select_tests(graph, [target], universe)[0])
+    for target in scanned:
+        selected = set(ci_scope._select_tests(graph, [target], universe)[0])
+        for scanner in scanners:
             assert scanner in selected, f"{scanner} reads {target} by glob and must be selected"
 
 
@@ -1383,9 +1392,49 @@ def test_a_boot_closure_change_is_a_barrier_and_an_outside_module_is_not(tmp_pat
     assert "tests/unit/test_outside.py" in outside.targets
 
 
-def test_the_boot_closure_is_the_app_and_leaves_modules_outside_it():
+@pytest.fixture(scope="module")
+def real_repo_graph(
+    tmp_path_factory: pytest.TempPathFactory,
+    worker_id: str,
+) -> ci_scope.ImportGraph:
+    """Build the whole-repo import graph ONCE per pytest session across xdist workers.
+
+    Under `--dist worksteal`, pytest-xdist can place the two real-repo tests on
+    different workers; caching the pure-string `ImportGraph` in the shared xdist
+    basetemp avoids parsing all ~5,000 repository files twice in parallel.
+    """
+    if worker_id == "master":
+        return ci_scope.build_import_graph(REPO)
+    import pickle
+
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Windows fallback
+        return ci_scope.build_import_graph(REPO)
+
+    shared_root = tmp_path_factory.getbasetemp().parent
+    cache_path = shared_root / "ci_scope_real_repo_graph.pkl"
+    lock_path = shared_root / "ci_scope_real_repo_graph.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if cache_path.is_file():
+                return pickle.loads(cache_path.read_bytes())
+            graph = ci_scope.build_import_graph(REPO)
+            tmp_file = shared_root / f"ci_scope_real_repo_graph.{os.getpid()}.tmp"
+            tmp_file.write_bytes(pickle.dumps(graph, protocol=pickle.HIGHEST_PROTOCOL))
+            os.replace(tmp_file, cache_path)
+            return graph
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@pytest.mark.xdist_group("real_repo_graph")
+def test_the_boot_closure_is_the_app_and_leaves_modules_outside_it(
+    real_repo_graph: ci_scope.ImportGraph,
+):
     """Over the REAL tree: the closure exists, and it is not the whole package."""
-    graph = ci_scope.build_import_graph(REPO)
+    graph = real_repo_graph
 
     assert set(ci_scope.BOOT_ROOTS) <= graph.boot
     local = {rel for rel in graph.files if rel.startswith("local_operator/")}
@@ -1405,7 +1454,10 @@ def test_the_barrier_is_a_barrier_and_not_a_constant(tmp_path):
     assert ci_scope._test_barriers(graph, ["local_operator/alpha.py"], universe) == []
 
 
-def test_no_changed_file_can_be_narrowed_while_the_graph_has_unresolved_references():
+@pytest.mark.xdist_group("real_repo_graph")
+def test_no_changed_file_can_be_narrowed_while_the_graph_has_unresolved_references(
+    real_repo_graph: ci_scope.ImportGraph,
+):
     """The property, asserted over the REAL tree rather than over a fixture.
 
     This is the shape the previous guard got wrong: it walked the resolver's own
@@ -1414,7 +1466,7 @@ def test_no_changed_file_can_be_narrowed_while_the_graph_has_unresolved_referenc
     class through while an unresolvable reference is standing fails here, whatever
     the class looks like.
     """
-    graph = ci_scope.build_import_graph(REPO)
+    graph = real_repo_graph
     universe = ci_scope._test_universe(graph, "tests/unit")
 
     assert graph.unresolved_sites(), "this tree has no unresolved site — re-derive this guard"

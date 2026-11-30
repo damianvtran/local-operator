@@ -10951,7 +10951,11 @@ def test_real_mp3_waveform_http_writes_and_serves_sidecar(tmp_path, monkeypatch,
         assert len(payload["peaks"]) == 240 and max(payload["peaks"]) > 0
         assert store.get_peaks(digest) == payload
         # A resumed/cold owner and subsequent requests use the persisted repair.
-        monkeypatch.setattr(app.state, "desktop_sessions", DesktopSessions(tmp_path))
+        # Mutate the already-monkeypatched attribute in place rather than calling
+        # monkeypatch.setattr twice on Starlette's State (which stores attributes
+        # in _state rather than __dict__, so two setattr calls push two delattr
+        # undos and raise KeyError on teardown under pytest 9 + starlette 1.10).
+        app.state.desktop_sessions = DesktopSessions(tmp_path)
         assert client.get(path, headers={"Authorization": "Bearer token"}).json() == payload
     assert pool.bridges == {}, "waveform recovery must not start a session owner"
 

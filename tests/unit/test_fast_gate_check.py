@@ -418,7 +418,7 @@ HOURLY = (
     "--event",
     "schedule",
     "--schedule",
-    "41 * * * *",
+    "41 */6 * * *",
     "--ref",
     "refs/heads/main",
     "--sha",
@@ -802,3 +802,161 @@ def test_link_to_another_origin_is_never_followed(serve, tmp_path):
     api = serve(routes)
     code, out, o = cli(api, tmp_path, *PUSH)
     assert (code, o["superseded"]) == (0, "false") and "off the GitHub API origin" in out
+
+
+# --- release-bump paradox fix (GH #4074) -----------------------------------
+
+PARENT_SHA = "d" * 40
+BUMP_PATCH = '@@ -5,3 +5,3 @@\n-version = "0.113.27"\n+version = "0.113.28"'
+GREEN_BATCH = jobs(
+    ("changes", "success"),
+    ("precondition", "success"),
+    ("test (3.13, 0)", "success"),
+    ("tui-e2e (ubuntu-latest, 0)", "success"),
+    ("Merge gate (full suite)", "success"),
+)
+
+
+def _bump_commit(
+    *,
+    subject: str = "chore(release): bump version to 0.113.28",
+    parent: str = PARENT_SHA,
+    files: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "sha": SHA,
+        "parents": [{"sha": parent}],
+        "commit": {"message": subject},
+        "files": (
+            files
+            if files is not None
+            else [
+                {
+                    "filename": "pyproject.toml",
+                    "status": "modified",
+                    "changes": 2,
+                    "patch": BUMP_PATCH,
+                }
+            ]
+        ),
+    }
+
+
+@pytest.mark.parametrize("parent_jobs", [GREEN_FULL, GREEN_BATCH])
+def test_verified_release_bump_skips_heavy_jobs_when_parent_is_green(serve, tmp_path, parent_jobs):
+    """Release-bump paradox fix: skip full suite when HEAD^ already has a green verdict."""
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): parent_jobs,
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["superseded"], o["release_bump_skip"]) == (
+        0,
+        "false",
+        "false",
+        "true",
+    )
+    assert "RELEASE BUMP SKIP" in out and PARENT_SHA in out
+
+
+@pytest.mark.parametrize(
+    "parent_runs,parent_job_map",
+    [
+        ([], {}),  # HEAD^ never ran full-suite
+        ([full_run(77, sha=PARENT_SHA, event="push")], {77: BATCHED}),  # HEAD^ was only BATCHED
+        ([full_run(77, sha=PARENT_SHA, conclusion="failure")], {77: RED_FULL}),  # HEAD^ is red
+    ],
+)
+def test_verified_release_bump_runs_full_suite_when_parent_is_not_green(
+    serve, tmp_path, parent_runs, parent_job_map
+):
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": parent_runs
+        },
+        **{attempt(r): b for r, b in parent_job_map.items()},
+    }
+    code, out, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["superseded"], o["release_bump_skip"]) == (
+        0,
+        "true",
+        "false",
+        "false",
+    ), out
+
+
+def test_release_commit_touching_extra_file_or_non_version_line_runs_in_full(serve, tmp_path):
+    for files in (
+        [
+            {"filename": "pyproject.toml", "status": "modified", "changes": 2, "patch": BUMP_PATCH},
+            {
+                "filename": "local_operator/cli.py",
+                "status": "modified",
+                "changes": 1,
+                "patch": "+x",
+            },
+        ],
+        [
+            {
+                "filename": "pyproject.toml",
+                "status": "modified",
+                "changes": 2,
+                "patch": '@@ -1,2 +1,2 @@\n-dependencies = ["a"]\n+dependencies = ["b"]',
+            }
+        ],
+    ):
+        routes = {
+            f"/repos/{REPO}/commits/{SHA}": _bump_commit(files=files),
+            REFS: [],
+            f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+                "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+            },
+            attempt(77): GREEN_FULL,
+        }
+        code, _, o = cli(serve(routes), tmp_path, *PUSH)
+        assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+def test_tagged_release_bump_still_runs_in_full(serve, tmp_path):
+    routes = {
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        REFS: [lightweight(SHA, "v0.113.28")],
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_FULL,
+    }
+    code, _, o = cli(serve(routes), tmp_path, *PUSH)
+    assert (code, o["ok"], o["release_bump_skip"]) == (0, "true", "false")
+
+
+def test_release_check_accepts_green_parent_for_verified_release_bump(serve, tmp_path):
+    routes = {
+        FULL: {"workflow_runs": []},
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_BATCH,
+    }
+    code, out, _ = cli(serve(routes), tmp_path, *RELEASE)
+    assert code == 0 and "RELEASE CHECK OK" in out and PARENT_SHA in out, out
+
+
+def test_batch_cron_skips_release_bump_tip_when_parent_already_covered(serve, tmp_path):
+    routes = {
+        FULL: {"workflow_runs": []},
+        f"/repos/{REPO}/commits/{SHA}": _bump_commit(),
+        f"/repos/{REPO}/actions/workflows/full-suite.yml/runs?head_sha={PARENT_SHA}": {
+            "workflow_runs": [full_run(77, sha=PARENT_SHA)]
+        },
+        attempt(77): GREEN_BATCH,
+    }
+    code, out, o = cli(serve(routes), tmp_path, *HOURLY, "--run-id", str(ME))
+    assert (code, o["superseded"]) == (0, "true") and "HOURLY SKIP" in out, out
