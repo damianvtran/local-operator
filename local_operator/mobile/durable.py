@@ -1422,34 +1422,28 @@ class _VerifiedJournal:
         self, anchor: str | None
     ) -> tuple[Sequence[TranscriptEntry], TranscriptEntry | None, bool] | None:
         if anchor is None:
-            raw = _read_resolved_transcript_page(self.path, limit=_ARCHIVE_READ_LIMIT, strict=True)
+            raw = _read_resolved_transcript_page(
+                self.path, limit=_ARCHIVE_READ_LIMIT, expected_source=self.stamp
+            )
             self._check_path()
             return raw.entries, None, raw.has_more
+        anchor_end = None
         if self.index is not None:
-            # Once we have byte positions, no second id search or raw lookahead
-            # through the newer side. Use the canonical backward reader below
-            # for the unindexed common case.
-            seq = self.index.journal_rows.get(anchor)
-            if seq is None:
+            # A range from this exact source can skip the ID search. Otherwise
+            # use the canonical backward reader without acquiring an index.
+            span = self.index.journal_ranges.get(anchor)
+            if span is None:
                 return None
-            raw = _read_resolved_transcript_page(
-                self.path,
-                around_id=anchor,
-                before=_ARCHIVE_READ_LIMIT,
-                after=0,
-                limit=_ARCHIVE_READ_LIMIT + 1,
-                anchor_end=self.index.journal_ranges[anchor][1],
-                strict=True,
-            )
-        else:
-            raw = _read_resolved_transcript_page(
-                self.path,
-                around_id=anchor,
-                before=_ARCHIVE_READ_LIMIT,
-                after=0,
-                limit=_ARCHIVE_READ_LIMIT + 1,
-                strict=True,
-            )
+            anchor_end = span[1]
+        raw = _read_resolved_transcript_page(
+            self.path,
+            around_id=anchor,
+            before=_ARCHIVE_READ_LIMIT,
+            after=0,
+            limit=_ARCHIVE_READ_LIMIT + 1,
+            anchor_end=anchor_end,
+            expected_source=self.stamp,
+        )
         self._check_path()
         if raw.reconciled or not raw.entries:
             return None

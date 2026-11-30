@@ -354,6 +354,7 @@ async def save_profile(
                 # account write, so no tool consent is involved.
                 scope="global",
                 expected_definition_revision=expected,
+                desktop_instruction_edit=not creating and payload.keys() == {"instructions"},
             )
         except DefinitionRevisionMismatch as mismatch:
             raise HTTPException(

@@ -509,7 +509,7 @@ class StripMemo:
       must not mutate it at all before ``_frame_answer``).
     """
 
-    __slots__ = ("supplements", "diff_bindings", "_seen")
+    __slots__ = ("supplements", "diff_bindings", "_seen", "_wire_sizes")
 
     def __init__(self, *, supplements: bool = False, diff_bindings: str | None = None) -> None:
         self.supplements = supplements
@@ -517,6 +517,10 @@ class StripMemo:
         # fixed per memo for the same reason as ``supplements``.
         self.diff_bindings = diff_bindings
         self._seen: dict[int, tuple[Mapping[str, Any], dict[str, Any] | None]] = {}
+        # Memoized UTF-8 wire sizes keyed by stripped row ``id(entry)`` (with
+        # identity guard), eliminating repeated ``json.dumps`` serialization
+        # between ``served_bytes`` and ``build_frame`` on the same request.
+        self._wire_sizes: dict[int, tuple[Mapping[str, Any], int]] = {}
 
     def __call__(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
         hit = self._seen.get(id(row))
@@ -525,6 +529,15 @@ class StripMemo:
         stripped = strip_entry(row, supplements=self.supplements, diff_bindings=self.diff_bindings)
         self._seen[id(row)] = (row, stripped)
         return stripped
+
+    def wire_size(self, entry: Mapping[str, Any]) -> int:
+        """Memoized :func:`row_clip.wire_size` for an unmutated stripped row."""
+        hit = self._wire_sizes.get(id(entry))
+        if hit is not None and hit[0] is entry:
+            return hit[1]
+        size = wire_size(entry)
+        self._wire_sizes[id(entry)] = (entry, size)
+        return size
 
 
 def _stripper(
@@ -753,15 +766,19 @@ def align_page(
     return order[paintable[base][0] :], False
 
 
-def served_bytes(entries: Sequence[Mapping[str, Any]]) -> int:
+def served_bytes(entries: Sequence[Mapping[str, Any]], *, memo: StripMemo | None = None) -> int:
     """The bytes a page costs on the wire, measured the way the wire measures.
 
     Compact separators and no ``sort_keys`` — the same ``json.dumps`` shape the
     route serialises with — so a cap stated in bytes cannot be defeated by the
     encoder's whitespace. One row at a time so a pathological row cannot make
-    the accounting itself the cost.
+    the accounting itself the cost. When ``memo`` is supplied, per-row sizes
+    are cached so ``build_frame`` reuses the exact measurement without calling
+    ``json.dumps`` a second time on the same rows.
     """
-    return sum(len(json.dumps(entry, separators=(",", ":"))) for entry in entries)
+    if memo is not None:
+        return sum(memo.wire_size(entry) for entry in entries)
+    return sum(wire_size(entry) for entry in entries)
 
 
 def _run_start_ordinal(runs: Sequence[RunRecord], seq: int) -> int:
@@ -918,7 +935,8 @@ def build_frame(
     # that row too.
     pairs = [(raw, stripped) for raw in ordered if (stripped := strip(raw)) is not None]
     painted = [stripped for _, stripped in pairs]
-    sizes = [wire_size(entry) for entry in painted]
+    size_of = memo.wire_size if memo is not None else wire_size
+    sizes = [size_of(entry) for entry in painted]
     # A ROW OVER THE WHOLE PAGE BUDGET IS PROJECTED, NOT DROPPED. Such a row can
     # only ever be admitted alone (the newest-row and anchor exceptions above),
     # and admitted whole it made the opening snapshot larger than the
@@ -937,7 +955,7 @@ def build_frame(
                     budget=OPEN_FRAME_MAX_BYTES,
                 )
             )
-            sizes[pos] = wire_size(painted[pos])
+            sizes[pos] = size_of(painted[pos])
     anchor_index = None
     if anchor_id is not None:
         anchor_index = next(

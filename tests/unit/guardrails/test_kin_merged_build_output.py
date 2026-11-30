@@ -207,12 +207,13 @@ async def test_a_field_case_is_low_with_no_judge_call(home: Path, repo: Path) ->
 
 
 def test_b_ignored_env_beside_target_sheds_but_nested_repo_holds(home: Path, repo: Path) -> None:
-    """#4565 (operator directive 2026-11-24): a merged, finished tree sheds
-    ANY ignored entry, an ignored ``.env`` included; only a nested repository
-    (or an unwalkable entry) still holds. Was "``.env`` is held" before."""
+    """Sensitive ignored files (``.env*``) route to Risk.HIGH (without
+    cleanup_hold) even on a merged, finished tree; a nested repository holds."""
     (_wt(repo) / ".env").write_text("TOKEN=synthetic\n")
     for command in _spellings(repo):
-        assert _rank(home, repo, command).risk is Risk.LOW
+        v = _rank(home, repo, command)
+        assert v.risk is Risk.HIGH, v
+        assert not v.targets[0].cleanup_hold
     _git("init", "-q", str(_wt(repo) / "vendored"), cwd=home)
     for command in _spellings(repo):
         assert _rank(home, repo, command).risk is not Risk.LOW
@@ -241,10 +242,12 @@ def test_d_foreign_caller_gets_main_finished_tree_policy(home: Path, repo: Path)
     v = _rank(home, repo, _spellings(repo)[1], sid=F)
     assert v.risk is Risk.LOW, v.targets[0].reason
     assert "created by" not in v.targets[0].reason  # not an ownership grant
-    # #4565: an ignored ``.env`` no longer holds a merged tree; a nested
-    # repository still does.
+    # Sensitive ignored ``.env`` routes to Risk.HIGH (no cleanup_hold); a
+    # nested repository also stays off LOW.
     (_wt(repo) / ".env").write_text("TOKEN=local-only-fixture")
-    assert _rank(home, repo, _spellings(repo)[1], sid=F).risk is Risk.LOW
+    v_env = _rank(home, repo, _spellings(repo)[1], sid=F)
+    assert v_env.risk is Risk.HIGH, v_env
+    assert not v_env.targets[0].cleanup_hold
     _git("init", "-q", str(_wt(repo) / "vendored"), cwd=home)
     assert _rank(home, repo, _spellings(repo)[1], sid=F).risk is not Risk.LOW
 

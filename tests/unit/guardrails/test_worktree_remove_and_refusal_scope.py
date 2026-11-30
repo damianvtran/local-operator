@@ -184,13 +184,12 @@ def test_regenerable_ignored_output_keeps_a_worktree_clean(home: Path, repo: Pat
     (wt / "scripts").mkdir()
     (wt / "scripts" / "_table-pager-range-22269.bundle.mjs").write_text("bundle")
     assert prov.worktree_state(str(wt)) == "clean"
-    # A generated-looking name is not the shared-link witness covered by
-    # test_plain_exact_own_checkout_accepts_shared_link_witness.
+    # Plain `git worktree remove` (no --force) on a clean idle tree sheds
+    # non-sensitive ignored output (caches, egg-info, bundles) without blocking.
     plain = _verdict(home, f"git -C {repo} worktree remove {wt}")
-    assert plain.risk is Risk.HIGH and plain.targets[0].cleanup_hold, plain.reasons
-    assert "the guard cannot prove regenerable" in plain.targets[0].reason
+    assert plain.risk is Risk.LOW, plain.reasons
     assert marker.read_text() == "local data with no rebuild witness\n"
-    # Still dirty: a non-regenerable ignored file, and an untracked file.
+    # Still HIGH: a sensitive ignored file (.env), and an untracked file.
     (wt / ".env").write_text("SECRET=1")
     assert prov.worktree_state(str(wt)) == "dirty"
     assert _verdict(home, f"git -C {repo} worktree remove {wt}").risk is Risk.HIGH
@@ -348,12 +347,10 @@ def test_system_prompt_and_guide_scope_finality_and_keep_import_a_reroute() -> N
     # The system prompt folds "prescribed narrowing" into the one sentence below
     # (the budget gate forced the shorter wording); the refusal text keeps the long form.
     assert (
-        "`BLOCKED by guardrail` is final for that effect on those targets, by any "
-        "route: report it. Fresh work of your own, or resubmitting as the refusal "
-        "prescribes (a literal path you can verify, inside your own scratchpad or "
-        "worktree), is a new action, not a reroute; the guard checks it afresh."
+        "`BLOCKED by guardrail` is final for that effect on those targets, by any route: "
+        "report it (fresh work or refusal-prescribed narrowing is a new action)."
     ) in prompt
-    assert "or their own `ask` reply names the exact path" in prompt
+    assert "`ask` reply naming the exact path" in prompt
     root = Path(prov.__file__).resolve().parents[1]
     guide = " ".join((root / "guides" / "guardrails" / "GUIDE.md").read_text().split())
     _scope_phrases(guide)

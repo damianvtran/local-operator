@@ -1116,6 +1116,16 @@ REFUSAL_MATRIX: tuple[_DoorRoute, ...] = (
         "GET",
         "/v1/desktop/sessions/{session_id}/history/rows/{ref}",
     ),
+    # Bounded forward raw slice for lazy collapsed-bar expansion: a READ under
+    # the door beside ``history`` (``docs/DESKTOP_API.md`` §"Condensed
+    # transcript loading"). ``from_id`` and ``to_id`` are required by the route
+    # so the request reaches the door instead of failing validation with 422.
+    _DoorRoute(
+        "history_span",
+        "GET",
+        "/v1/desktop/sessions/{session_id}/history/span",
+        query="from_id=a&to_id=b",
+    ),
     # The checkpoint rail's manifest: a READ beside ``history``. It no longer
     # takes a bridge (CORE-PROFILE L1: ``DesktopSessions.checkpoints`` answers
     # from the index without building the cold facade), so it is named in

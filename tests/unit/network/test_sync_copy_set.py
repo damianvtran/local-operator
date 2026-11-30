@@ -475,9 +475,9 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "pattern, never an entry of a session directory.",
     ),
     "local_operator/guardrails/classify.py": (
-        6,
+        7,
         "_CONFIG_FILE, _SECRETS_DIRNAME, _SESSIONS_DIRNAME, _STATE_DIRNAME, "
-        "_LEDGER_DIRNAME and _LEDGER_FILENAME "
+        "_LEDGER_DIRNAME, _LEDGER_FILENAME and _PROTECTED_STATE_FILENAMES "
         "name protected state-root paths used for static deletion classification, "
         "not entries to copy within an individual session directory. In particular "
         "sessions names the parent of session directories, not a session child.",
@@ -1157,6 +1157,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "the transcript index cache directory under the cache root, a store-level record; "
         "and the tool name whose rows the desktop hides when display.hide_cross_session is "
         "on, a comparison word rather than a path",
+    ),
+    "local_operator/session/condensed_projection.py": (
+        2,
+        "``CROSS_SESSION_TOOL_NAME`` ('send') and ``_MCP_PREFIX`` ('mcp__'): tool-name "
+        "comparison constants for desktop projection, never paths or session-directory entries",
     ),
     "local_operator/session/retention.py": (
         1,

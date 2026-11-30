@@ -1,5 +1,6 @@
 """Canonical catalogue and authoring parity without a runtime or legacy chat row."""
 
+import json
 import os
 import uuid
 from pathlib import Path
@@ -420,6 +421,211 @@ async def test_install_edit_preserves_policy_and_provenance(api):
     assert again.json()["result"]["instructions"] == "Review carefully."
     kind, profile, _, _ = resolve_profile_or_specialist("reviewer", registry=AgentRegistry(root))
     assert kind == "role" and profile is not None and profile.instructions == "Review carefully."
+
+
+async def test_desktop_prompt_edit_proves_a_cold_team_continuation(api):
+    from local_operator.definition_transaction import agent_image
+    from local_operator.profile_proposals import desktop_instruction_preimages
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    client, root = api
+    # Older role rows are recognized by their tags and can have no categories.
+    agents = AgentRegistry(root)
+    lead = agents.create_agent(
+        AgentEditFields.model_validate(
+            {"name": "receipt-lead", "tags": ["role", "tools:read"], "categories": []}
+        )
+    )
+    agents.set_agent_system_prompt(lead.id, "Original briefing.")
+    before = agent_image(agents, lead.name)
+    assert before is not None
+    team = TeamRegistry(root).create_team(
+        TeamEditFields(
+            name="receipt-team", manager="receipt-lead", members=[TeamMember(role="receipt-lead")]
+        )
+    )
+    owner, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    owner.attach_team(team)
+    await owner.dispose()
+    path = "/v1/desktop/profiles/receipt-lead"
+    rejected = await client.patch(
+        path,
+        json=mutation(instructions="Unauthorized text."),
+        headers={"Authorization": "Bearer wrong"},
+    )
+    assert rejected.status_code == 401
+    assert agent_image(agents, lead.name) == before
+    revision = (await client.get(path)).json()["result"]["definition_revision"]
+    saved = await client.patch(
+        path,
+        json=mutation(
+            instructions="Approved editor briefing.", expected_definition_revision=revision
+        ),
+    )
+    assert saved.status_code == 200, saved.text
+    current = agent_image(agents, lead.name)
+    assert current == {**before, "instructions": "Approved editor briefing."}
+    assert list(desktop_instruction_preimages(root, current)) == ["Original briefing."]
+    (journal,) = (root / "profile-transactions").glob("desktop-instructions-*.json")
+    complete = journal.read_bytes()
+    incomplete = json.loads(complete)
+    incomplete["state"] = "prepared"
+    journal.write_text(json.dumps(incomplete))
+    assert not list(desktop_instruction_preimages(root, current))
+    journal.write_bytes(complete)
+    resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
+    try:
+        assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+        await resumed.prompt("Continue existing team")
+        assert "Approved editor briefing." in stream.requests[0].model_dump_json()
+    finally:
+        await resumed.dispose()
+    broader = await client.patch(
+        path,
+        json=mutation(instructions="Broader edit.", description="Also changed authority metadata."),
+    )
+    assert broader.status_code == 200, broader.text
+    current = agent_image(agents, "receipt-lead")
+    assert current is not None and not list(desktop_instruction_preimages(root, current))
+
+
+@pytest.mark.parametrize("first_edge", ["intact", "missing", "modified", "autonomous"])
+async def test_desktop_prompt_edits_chain_only_across_exact_receipts(api, first_edge):
+    from local_operator import profile_approval, profile_proposals
+    from local_operator.definition_transaction import agent_image
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    client, root = api
+    agents = AgentRegistry(root)
+    lead = agents.create_agent(
+        AgentEditFields.model_validate(
+            {"name": "chain-lead", "tags": ["role", "tools:read"], "categories": ["role"]}
+        )
+    )
+    agents.set_agent_system_prompt(lead.id, "Original chain briefing.")
+    original = agent_image(agents, lead.name)
+    assert original is not None
+    team = TeamRegistry(root).create_team(TeamEditFields(name="chain-team", manager=lead.name))
+    owner, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    owner.attach_team(team)
+    await owner.dispose()
+
+    path = "/v1/desktop/profiles/chain-lead"
+    revision = (await client.get(path)).json()["result"]["definition_revision"]
+    middle = "Intermediate briefing."
+    if first_edge == "autonomous":
+        before = profile_approval.snapshot(root, "agent", lead.id)
+        assert before is not None
+        proposal = profile_proposals.file(
+            root,
+            profile_kind="agent",
+            operation="update",
+            target_id=lead.id,
+            name=lead.name,
+            before=before,
+            after={**before, "instructions": middle},
+            session_id="test-owner",
+        )
+        profile_proposals.apply(root, proposal["id"], actor="agent:test-owner")
+    else:
+        first = await client.patch(
+            path, json=mutation(instructions=middle, expected_definition_revision=revision)
+        )
+        assert first.status_code == 200, first.text
+        assert agent_image(agents, lead.name) == {**original, "instructions": middle}
+        (journal,) = (root / "profile-transactions").glob("desktop-instructions-*.json")
+        if first_edge == "missing":
+            journal.unlink()
+        elif first_edge == "modified":
+            record = json.loads(journal.read_bytes())
+            record["before_image"]["row"]["categories"] = []
+            journal.write_text(json.dumps(record))
+
+    stale = await client.patch(
+        path, json=mutation(instructions="Stale write.", expected_definition_revision=revision)
+    )
+    assert stale.status_code == 409, stale.text
+    final = await client.patch(path, json=mutation(instructions="Final operator briefing."))
+    assert final.status_code == 200, final.text
+    current = agent_image(agents, lead.name)
+    assert current == {**original, "instructions": "Final operator briefing."}
+    expected = [middle, original["instructions"]] if first_edge == "intact" else [middle]
+    assert list(profile_proposals.desktop_instruction_preimages(root, current)) == expected
+
+    resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
+    try:
+        if first_edge == "intact":
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            await resumed.prompt("Continue existing team")
+            assert "Final operator briefing." in stream.requests[0].model_dump_json()
+        else:
+            assert not resumed.active_team_name and resumed.attachment_restore_notice
+    finally:
+        await resumed.dispose()
+
+
+async def test_desktop_receipt_cannot_authorize_a_different_already_resolved_prompt(
+    api, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from local_operator import profile_proposals
+    from local_operator.definition_transaction import (
+        DefinitionTransactionConflict,
+        definition_lock,
+    )
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    client, root = api
+    created = await client.post(
+        "/v1/desktop/profiles",
+        json=mutation(name="race-lead", description="Leads.", instructions="Original briefing."),
+    )
+    assert created.status_code == 200, created.text
+    agents = AgentRegistry(root)
+    lead = agents.get_agent_by_name("race-lead")
+    assert lead is not None
+    team = TeamRegistry(root).create_team(TeamEditFields(name="race-team", manager=lead.name))
+    owner, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    owner.attach_team(team)
+    await owner.dispose()
+
+    approved = "Authorized alternate briefing."
+    saved = await client.patch(
+        "/v1/desktop/profiles/race-lead", json=mutation(instructions=approved)
+    )
+    assert saved.status_code == 200, saved.text
+    unapproved = "Unapproved already resolved briefing."
+    agents.set_agent_system_prompt(lead.id, unapproved)
+
+    def compete_for_definition_write():
+        try:
+            with definition_lock(root, timeout=0):
+                AgentRegistry(root).set_agent_system_prompt(lead.id, approved)
+        except DefinitionTransactionConflict:
+            return "blocked"
+        return "published"
+
+    comparisons = []
+    original = profile_proposals.approved_instruction_preimages
+
+    def interleave(root, image):
+        # The proposal-format image already describes the unapproved snapshot.
+        # Try switching the store to the genuinely approved alternate image
+        # before the continuation can begin checking Desktop evidence.
+        assert image["instructions"] == unapproved
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            comparisons.append(executor.submit(compete_for_definition_write).result(timeout=5))
+        return original(root, image)
+
+    monkeypatch.setattr(profile_proposals, "approved_instruction_preimages", interleave)
+    resumed, _ = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
+    try:
+        assert not resumed.active_team_name and resumed.attachment_restore_notice
+        assert comparisons == ["blocked"]
+        assert agents.get_agent_system_prompt(lead.id) == unapproved
+    finally:
+        await resumed.dispose()
 
 
 async def test_specialist_metadata_and_independent_extension(api):

@@ -55,16 +55,15 @@ _CLASS_GATED_MARKERS = (
     "Edit, don't rewrite.",
     "Treat unknown files as the user's work",
     "(`guide://credentials`)",
-    "Never delete or move a path you did not create",
+    "Never delete or move user files, primary repos, credentials",
     "Guardrail rules: `<config_dir>/rules/*.md`",
     "Prefer the most specific tool",
     "`read tool://` lists tools",
     "`spill://` handle",
     "`scratchpad://`",
     "### Resources",
-    # The Resources section's guide cue (reworded by the resource-reread PR:
-    # read-unless-in-view instead of an unconditional re-read).
-    "- `<guides>`: MUST read applicable `guide://<name>` before acting or answering.",
+    # The Resources section's guide cue.
+    "- `<guides>`: Read a relevant `guide://<name>`",
     "`<skills>`: before proceeding, read applicable `skill://<name>`",
     "`web_search`/`web_fetch`",
     "delegate self-contained slices",
@@ -88,9 +87,9 @@ _ALWAYS_ON_MARKERS = (
     "**Verify results.**",
     # PR #4375 B1: truncation is universal, so this rides every session.
     "Page through a capped or truncated",
-    # Research economy: the stopping rule and the fan-out criterion are
-    # judgement, not capability prose, so every session carries them.
-    "stop at one read",
+    # Thoroughness and fan-out criterion are judgement, not capability prose,
+    # so every session carries them.
+    "Start with a fast overview, then drill down",
     "**Parallelize only calls needed whatever the others return**",
     "**Be concise.**",
     "**Do real work fully.**",
@@ -186,7 +185,7 @@ def test_mcp_only_session_drops_class_prose_and_keeps_the_always_on_rules() -> N
     assert "never print credentials, tokens or keys.\n" in head
     # Wave 5's short arms, each in place of the workspace prose it replaces.
     assert "\nAct directly with your tools; use them before answering from memory.\n\n" in head
-    assert "- **Use tools before answering.** Start shallow, deepen on signals" in head
+    assert "- **Use tools before answering.** Start with a fast overview, then drill down" in head
     assert "- **Verify results.** Read actual responses; errors aren't success." in head
     assert "Claim success only when observable" in head
     assert "- `BLOCKED by guardrail` is final for that effect: report it; never reroute.\n" in head
@@ -221,7 +220,7 @@ def test_a_shell_only_session_keeps_the_filesystem_safety_rules() -> None:
     ``has_workspace`` (files OR shell), never ``has_files`` alone."""
     head, inventory, _env, tail = _blocks(["bash"], host_has_console=False)
     for kept in (
-        "Never delete or move a path you did not create",
+        "Never delete or move user files, primary repos, credentials",
         "Treat unknown files as the user's work",
         "(bang-mode)",
         "Deliverables surface themselves.",

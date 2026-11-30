@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""Risk-tiered PR Merge Gate planner for `.github/workflows/full-suite.yml`.
+
+WHY THIS EXISTS (GH #4074)
+--------------------------
+Running all 6 unit shards + 2 e2e shards (~207-233 runner-min) on every PR
+merge gate burned ~9,900 weekday runner-min/day even for 1-line test fixes and
+localized product edits, while the ultra-narrow `fixture_lane.py` fired on <2%
+of PRs and still spawned 5 idle VMs plus the full e2e matrix.
+
+This planner classifies every pull request diff into one of five explicit risk
+tiers, emits dynamic shard arrays (`shards_json`, `e2e_shards_json`) so ZERO
+idle VMs are ever booted, and writes LPT-balanced per-shard target lists to a
+JSON plan artifact:
+
+* **Tier 0 (`skip`)**: inert changes (`docs/**`, `mobile/web/**`, `extension/**`)
+  or verified 1-line `release_bump` PRs -> 0 unit VMs, 0 e2e VMs.
+* **Tier 1 (`tests-only`)**: changes confined to `tests/**`, inert docs, or
+  non-infra `scripts/**` (no root/shared `conftest.py`) -> changed unit tests
+  + direct importers + whole-tree test readers on 1 dynamic shard; targeted e2e
+  only if `tests/e2e/**` or e2e-imported scripts changed.
+* **Tier 2 (`scoped-prod`)**: standard non-hub `local_operator/**` / `i18n/**`
+  PRs whose depth-1 + mirror selection fits within <=250 files and <=25% of
+  unit suite weight -> 1-2 dynamic unit shards + 1 fast Linux e2e smoke shard
+  ONLY when `tui/`, `session/`, `harness/`, or `mcp/` is touched.
+* **Tier 3A (`hub-subsystem`)**: high-churn hub files (`session/session.py`,
+  `harness/types.py`, `harness/loop.py`, `tui/app.py`, `tui/local_operator.tcss`,
+  `cli.py`, `session_factory.py`) or non-infra PRs with >25% fan-out -> owning
+  subsystem unit tests + direct importers + curated Cross-Subsystem Core Smoke
+  Pack on 2 dynamic shards + 1 fast Linux e2e smoke shard.
+* **Tier 3B (`full`)**: hard denylist (`.github/**`, root/shared `conftest.py`,
+  shard/watchdog plugins, CI scoping scripts, non-version `pyproject.toml`,
+  `uv.lock`, core config/paths/types, unplaced product files, or PR label
+  `run-full-suite`) OR any non-PR event OR any error -> full 6-shard unit suite
+  + full 2-shard e2e suite.
+
+BACKSTOP & TRUST
+----------------
+Any indirect cross-package regression that escapes Tier 2 / Tier 3A is caught
+automatically by the 6-hourly rolling `main` batch (`41 */6 * * *`) and daily
+nightly full matrix (`17 7 * * *`) with `red_range` reporting. The workflow
+extracts this script and its stdlib siblings from the TESTED BASE (`HEAD^1`),
+so a PR cannot weaken its own tier assignment. Any unexpected error fails SAFE
+to Tier 3B (`full`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+if __package__:
+    from . import ci_scope, pyright_scope, shard_tests
+else:  # pragma: no cover - invoked directly by workflow steps
+    import ci_scope
+    import pyright_scope
+    import shard_tests
+
+GIT_TIMEOUT_S = 60
+OPT_IN_FULL_LABEL = "run-full-suite"
+
+#: Hard denylist paths that ALWAYS escalate to Tier 3B (full 6-shard + full e2e).
+HARD_DENYLIST_PATHS: frozenset[str] = frozenset(
+    {
+        "conftest.py",
+        "tests/conftest.py",
+        "tests/unit/conftest.py",
+        "tests/e2e/conftest.py",
+        "tests/ci_order_owned_first.py",
+        "tests/tree_identity.py",
+        "scripts/ci_scope.py",
+        "scripts/affected_tests.py",
+        "scripts/shard_tests.py",
+        "scripts/fast_gate_check.py",
+        "scripts/merge_gate_plan.py",
+        "scripts/pyright_scope.py",
+        "scripts/fixture_lane.py",
+        "scripts/run_bounded.py",
+        "scripts/gate_merge_base.py",
+        "uv.lock",
+        "local_operator/__init__.py",
+        "local_operator/paths.py",
+        "local_operator/config.py",
+        "local_operator/types.py",
+    }
+)
+
+HARD_DENYLIST_PREFIXES: tuple[str, ...] = (
+    ".github/",
+    "tests/shard_",
+)
+
+#: High-churn business-logic hub files -> Tier 3A (owning subsystem + smoke pack).
+HUB_FILES: frozenset[str] = frozenset(
+    {
+        "local_operator/session/session.py",
+        "local_operator/harness/types.py",
+        "local_operator/harness/loop.py",
+        "local_operator/tui/app.py",
+        "local_operator/tui/local_operator.tcss",
+        "local_operator/cli.py",
+        "local_operator/session_factory.py",
+    }
+)
+
+#: Product subtrees whose edits arm the 1-shard Linux e2e smoke check in Tier 2.
+E2E_PROD_PREFIXES: tuple[str, ...] = (
+    "local_operator/tui/",
+    "local_operator/session/",
+    "local_operator/harness/",
+    "local_operator/mcp/",
+)
+
+E2E_TOUCHING_PREFIXES: tuple[str, ...] = (*E2E_PROD_PREFIXES, "tests/e2e/")
+
+#: Above this many targeted e2e files, split across the full 2-shard e2e matrix.
+MAX_SMOKE_E2E_FILES = 30
+
+#: Scripts imported by tests/e2e/ (e.g. test_fork_e2e, test_mcp_failure_reaches_the_viewer_e2e).
+E2E_IMPORTED_SCRIPTS: frozenset[str] = frozenset(
+    {
+        "scripts/probe_isolation.py",
+        "scripts/visual_capture.py",
+        "scripts/run_bounded.py",
+    }
+)
+
+#: Whole-tree test readers that must accompany tests-only Tier 1 selections.
+GLOBAL_TEST_READERS: tuple[str, ...] = (
+    "tests/unit/tools/test_ask_tool.py::test_no_test_still_pins_the_retired_refusal_sentence",
+    "tests/unit/test_notification_isolation.py"
+    "::test_no_test_nests_a_fixture_scoped_patch_under_the_opt_in",
+)
+
+#: Files owning the six SERIAL_CONTROLS in full-suite.yml.
+SERIAL_CONTROL_FILES: frozenset[str] = frozenset(
+    {
+        "tests/unit/test_session_factory.py",
+        "tests/unit/network/test_membership_convergence.py",
+    }
+)
+
+#: Curated Cross-Subsystem Core Smoke Pack for Tier 3A (~19 fast, high-signal files
+#: spanning CLI, config, paths, session, harness, TUI, server, MCP, network, tools,
+#: providers, skills, asks). Every entry is verified to exist by unit tests.
+CORE_SMOKE_PACK: tuple[str, ...] = (
+    "tests/unit/test_config.py",
+    "tests/unit/test_paths.py",
+    "tests/unit/test_cli_sessions_resume.py",
+    "tests/unit/test_cli_stop.py",
+    "tests/unit/session/test_session.py",
+    "tests/unit/session/test_approval_policy.py",
+    "tests/unit/harness/test_loop.py",
+    "tests/unit/harness/test_types.py",
+    "tests/unit/harness/test_approval.py",
+    "tests/unit/tui/test_boot_wait.py",
+    "tests/unit/tui/test_assistant_boundary.py",
+    "tests/unit/server/test_server_app.py",
+    "tests/unit/server/test_app_state_restore.py",
+    "tests/unit/mcp/test_manager.py",
+    "tests/unit/network/test_addresses.py",
+    "tests/unit/tools/test_registry.py",
+    "tests/unit/providers/test_controller.py",
+    "tests/unit/skills/test_api.py",
+    "tests/unit/asks/test_queue.py",
+)
+
+#: Curated fast Linux e2e smoke pack (~66 s serial total in tests/durations-e2e.json),
+#: covering TUI boot, interactive turn, viewer attach, fork, MCP OAuth/failure,
+#: session survival journal, ask tool, config propagation, and desktop API.
+CORE_E2E_SMOKE: tuple[str, ...] = (
+    "tests/e2e/test_tui_e2e.py",
+    "tests/e2e/test_tui_boot_e2e.py",
+    "tests/e2e/test_viewer_attach_e2e.py",
+    "tests/e2e/test_fork_e2e.py",
+    "tests/e2e/test_mcp_failure_reaches_the_viewer_e2e.py",
+    "tests/e2e/test_mcp_oauth_rotation_e2e.py",
+    "tests/e2e/test_session_survival_journal_e2e.py",
+    "tests/e2e/test_ask_tool_e2e.py",
+    "tests/e2e/test_config_propagation.py",
+    "tests/e2e/test_desktop_api.py",
+    "tests/e2e/test_viewer_cold_semantics_e2e.py",
+)
+
+#: Tier 2 ceilings: above these, promote to Tier 3A (bounded subsystem + smoke).
+TIER2_MAX_FILES = 250
+TIER2_MAX_WEIGHT_FRACTION = 0.25
+#: Single-shard weight threshold (serial test-seconds; ~40 test-min = ~10m wall on 4 workers).
+ONE_SHARD_MAX_SECONDS = 2400.0
+#: Cap for huge TUI subsystem in Tier 3A so 2 shards always stay well inside timeout.
+TUI_HUB_MAX_FILES = 80
+TUI_HUB_MAX_SECONDS = 2200.0
+
+
+@dataclass(frozen=True)
+class GatePlan:
+    """Resolved merge-gate execution plan for one run."""
+
+    tier: str  # "0" | "1" | "2" | "3a" | "3b" | "full"
+    lane: str  # "skip" | "tiered" | "full"
+    reason: str
+    run_unit: bool
+    shards: tuple[int, ...]
+    unit_shards: tuple[tuple[str, ...], ...]
+    e2e_mode: str  # "skip" | "smoke" | "full"
+    run_e2e: bool
+    e2e_shards: tuple[int, ...]
+    e2e_targets: tuple[str, ...]
+    run_serial_controls: bool
+    projected_unit_seconds: float = 0.0
+
+    def to_plan_json(self) -> dict[str, object]:
+        return {
+            "tier": self.tier,
+            "lane": self.lane,
+            "reason": self.reason,
+            "run_unit": self.run_unit,
+            "shards": list(self.shards),
+            "unit_shards": [list(s) for s in self.unit_shards],
+            "e2e_mode": self.e2e_mode,
+            "run_e2e": self.run_e2e,
+            "e2e_shards": list(self.e2e_shards),
+            "e2e_targets": list(self.e2e_targets),
+            "run_serial_controls": self.run_serial_controls,
+            "projected_unit_seconds": round(self.projected_unit_seconds, 1),
+        }
+
+
+def _full_plan(tier: str, reason: str) -> GatePlan:
+    return GatePlan(
+        tier=tier,
+        lane="full",
+        reason=reason,
+        run_unit=True,
+        shards=(0, 1, 2, 3, 4, 5),
+        unit_shards=(),
+        e2e_mode="full",
+        run_e2e=True,
+        e2e_shards=(0, 1),
+        e2e_targets=(),
+        run_serial_controls=True,
+    )
+
+
+def _skip_plan(reason: str) -> GatePlan:
+    # Emit a non-empty placeholder matrix `[0]` alongside `run_unit=False` /
+    # `run_e2e=False` so `fromJSON(...)` never sees an empty JSON array even if
+    # GitHub validates matrix schema eagerly; the job `if:` skips it with 0 VMs.
+    return GatePlan(
+        tier="0",
+        lane="skip",
+        reason=reason,
+        run_unit=False,
+        shards=(0,),
+        unit_shards=(),
+        e2e_mode="skip",
+        run_e2e=False,
+        e2e_shards=(0,),
+        e2e_targets=(),
+        run_serial_controls=False,
+    )
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(
+        ["git", "-c", "core.quotePath=false", *args],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=GIT_TIMEOUT_S,
+        check=False,
+    )
+
+
+def _changed_paths(root: Path, base: str, head: str) -> list[str] | None:
+    """Both sides of renames, POSIX-normalized; None on git failure."""
+    verify = _git(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    if verify.returncode != 0:
+        return None
+    proc = _git(root, "diff", "--name-status", "-z", "-M", base, head)
+    if proc.returncode != 0:
+        return None
+    parts = [p for p in proc.stdout.split("\0") if p]
+    paths: list[str] = []
+    i = 0
+    while i < len(parts):
+        status = parts[i]
+        if status[:1] in ("R", "C") and i + 2 < len(parts):
+            paths.append(ci_scope._norm(parts[i + 1]))
+            paths.append(ci_scope._norm(parts[i + 2]))
+            i += 3
+        elif i + 1 < len(parts):
+            paths.append(ci_scope._norm(parts[i + 1]))
+            i += 2
+        else:
+            break
+    return sorted(set(p for p in paths if p))
+
+
+def _pyproject_diff(root: Path, base: str, head: str) -> str | None:
+    proc = _git(root, "diff", base, head, "--", "pyproject.toml")
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _is_hard_denylisted(path: str, *, release_bump: bool) -> bool:
+    if path == "pyproject.toml" and not release_bump:
+        return True
+    if path in HARD_DENYLIST_PATHS:
+        return True
+    return any(path.startswith(prefix) for prefix in HARD_DENYLIST_PREFIXES)
+
+
+def _is_unit_test_file(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return (
+        rel.startswith("tests/unit/")
+        and name.endswith(".py")
+        and (name.startswith("test_") or name.endswith("_test.py"))
+    )
+
+
+def _is_e2e_test_file(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return (
+        rel.startswith("tests/e2e/")
+        and name.endswith(".py")
+        and (name.startswith("test_") or name.endswith("_test.py"))
+    )
+
+
+def _module_of(rel: str) -> str | None:
+    if not rel.endswith(".py"):
+        return None
+    return ci_scope._module_name(rel)
+
+
+def _fast_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
+    """AST-backed extraction of direct imported modules (shared with pyright_scope)."""
+    return pyright_scope.direct_imported_modules(text, rel=rel)
+
+
+def _all_unit_tests(root: Path) -> list[str]:
+    base = root / "tests" / "unit"
+    if not base.is_dir():
+        return []
+    return sorted(
+        p.relative_to(root).as_posix()
+        for p in base.rglob("*.py")
+        if _is_unit_test_file(p.relative_to(root).as_posix())
+    )
+
+
+def _find_direct_importers_by_module(
+    root: Path, unit_tests: Sequence[str], target_modules: set[str]
+) -> dict[str, set[str]]:
+    """Map each module in ``target_modules`` to unit test files directly importing it."""
+    by_mod: dict[str, set[str]] = {m: set() for m in target_modules}
+    if not target_modules:
+        return by_mod
+    # Sound stem+parent prefilter so files mentioning none of the target module
+    # pairs skip AST parsing completely (<0.5 s across 2.7k unit test files).
+    filters, init_pkg_prefixes = pyright_scope._build_prefilter(target_modules)
+    for rel in unit_tests:
+        try:
+            text = (root / rel).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not pyright_scope._may_import_target(rel, text, filters, init_pkg_prefixes):
+            continue
+        matched = _fast_imported_modules(text, rel=rel) & target_modules
+        for mod in matched:
+            by_mod[mod].add(rel)
+    return by_mod
+
+
+def _find_direct_importers(
+    root: Path, unit_tests: Sequence[str], target_modules: set[str]
+) -> set[str]:
+    """Return unit test files directly importing any module in ``target_modules``."""
+    hits: set[str] = set()
+    for tests in _find_direct_importers_by_module(root, unit_tests, target_modules).values():
+        hits.update(tests)
+    return hits
+
+
+def _mirror_unit_tests(root: Path, unit_tests: Sequence[str], rel: str) -> set[str]:
+    """Tests named after ``rel`` in its mirroring ``tests/unit/<pkg>`` subtree."""
+    raw_parts = rel.split("/")[:-1]
+    pkg_candidates: list[tuple[str, ...]] = []
+    if raw_parts and raw_parts[0] in ("local_operator", "tests"):
+        stripped = raw_parts[1:]
+        if stripped and stripped[0] == "unit":
+            stripped = stripped[1:]
+        pkg_candidates.append(tuple(stripped))
+    elif raw_parts and raw_parts[0] == "scripts":
+        # Script tests live either under `tests/unit/scripts/test_<stem>*.py`
+        # (e.g. `tests/unit/scripts/test_merge_gate_plan.py`) or at root
+        # `tests/unit/test_<stem>*.py` (e.g. `tests/unit/test_slim_wheel.py`).
+        pkg_candidates.append(tuple(raw_parts))
+        pkg_candidates.append(tuple(raw_parts[1:]))
+    else:
+        pkg_candidates.append(tuple(raw_parts))
+
+    stem = rel.rsplit("/", 1)[-1]
+    if stem.endswith(".py"):
+        stem = stem[:-3]
+    primary_pkg = pkg_candidates[0]
+    if stem == "__init__" and primary_pkg:
+        stem = primary_pkg[-1]
+
+    hits: set[str] = set()
+    for test in unit_tests:
+        tdir = tuple(test.split("/")[2:-1])
+        tname = test.rsplit("/", 1)[-1]
+        for pkg in pkg_candidates:
+            in_scope = (not tdir) if not pkg else (tdir[: len(pkg)] == pkg)
+            if in_scope and (tname == f"test_{stem}.py" or tname.startswith(f"test_{stem}_")):
+                hits.add(test)
+                break
+            if pkg and (
+                tname == f"test_{pkg[-1]}_{stem}.py" or tname.startswith(f"test_{pkg[-1]}_{stem}_")
+            ):
+                hits.add(test)
+                break
+    return hits
+
+
+def _nearest_mirror_tests(root: Path, unit_tests: Sequence[str], rel: str) -> list[str]:
+    """All unit tests in the deepest existing ``tests/unit/<pkg>`` directory."""
+    parts = rel.split("/")[:-1]
+    if parts and parts[0] in ("local_operator", "tests"):
+        parts = parts[1:]
+        if parts and parts[0] == "unit":
+            parts = parts[1:]
+    while parts:
+        prefix = "tests/unit/" + "/".join(parts) + "/"
+        matched = [t for t in unit_tests if t.startswith(prefix)]
+        if matched:
+            return matched
+        parts = parts[:-1]
+    return []
+
+
+def _existing(root: Path, paths: Sequence[str]) -> list[str]:
+    result: list[str] = []
+    for item in paths:
+        file_part = item.split("::", 1)[0]
+        if (root / file_part).is_file():
+            result.append(item)
+    return result
+
+
+def _balance_targets(
+    targets: Sequence[str],
+    weights: dict[str, float],
+    fallback: float,
+    num_shards: int,
+) -> tuple[tuple[tuple[str, ...], ...], float]:
+    """Deterministic LPT split of ``targets`` across ``num_shards``."""
+    unique = sorted(set(targets))
+    if not unique or num_shards <= 0:
+        return (), 0.0
+    total_sec = sum(weights.get(t.split("::", 1)[0], fallback) for t in unique)
+    actual_shards = min(num_shards, len(unique))
+    buckets: list[list[str]] = [[] for _ in range(actual_shards)]
+    loads = [0.0 for _ in range(actual_shards)]
+    for item in sorted(unique, key=lambda t: (-weights.get(t.split("::", 1)[0], fallback), t)):
+        idx = min(range(actual_shards), key=lambda i: (loads[i], i))
+        buckets[idx].append(item)
+        loads[idx] += weights.get(item.split("::", 1)[0], fallback)
+    return tuple(tuple(sorted(b)) for b in buckets), total_sec
+
+
+def _needs_serial_controls(targets: Sequence[str]) -> bool:
+    return any(t.split("::", 1)[0] in SERIAL_CONTROL_FILES for t in targets)
+
+
+def _plan_e2e_for_tiered(
+    root: Path,
+    changed: Sequence[str],
+    *,
+    include_core_smoke: bool,
+) -> tuple[str, bool, tuple[int, ...], tuple[str, ...]]:
+    """Compute ``(e2e_mode, run_e2e, e2e_shards, e2e_targets)`` for Tier 2/3A.
+
+    Always unions surviving changed/added ``tests/e2e/**/test_*.py`` files into
+    ``e2e_targets`` (alongside ``CORE_E2E_SMOKE`` when ``include_core_smoke`` is
+    True), and escalates to ``e2e_mode="full"`` whenever any non-test helper or
+    fixture under ``tests/e2e/`` or any script in ``E2E_IMPORTED_SCRIPTS`` changed.
+    """
+    e2e_changed: list[str] = []
+    e2e_helper_changed = False
+    for rel in changed:
+        if _is_e2e_test_file(rel):
+            if (root / rel).is_file():
+                e2e_changed.append(rel)
+        elif rel.startswith("tests/e2e/") or rel in E2E_IMPORTED_SCRIPTS:
+            e2e_helper_changed = True
+
+    if e2e_helper_changed:
+        return "full", True, (0, 1), ()
+
+    targets: set[str] = set(e2e_changed)
+    if include_core_smoke:
+        core = _existing(root, CORE_E2E_SMOKE)
+        if not core and not targets:
+            return "full", True, (0, 1), ()
+        targets.update(core)
+
+    if not targets:
+        return "skip", False, (0,), ()
+
+    ordered = tuple(sorted(targets))
+    if len(ordered) > MAX_SMOKE_E2E_FILES:
+        return "full", True, (0, 1), ()
+    return "smoke", True, (0,), ordered
+
+
+def _plan_tier1_tests_only(
+    root: Path,
+    changed: Sequence[str],
+    unit_tests: Sequence[str],
+    weights: dict[str, float],
+    fallback: float,
+) -> GatePlan:
+    selected: set[str] = set()
+    helper_modules: set[str] = set()
+    exec_modules_by_rel: dict[str, str] = {}
+    exec_needs_placement: list[str] = []
+    e2e_changed: list[str] = []
+    e2e_helper_changed = False
+    inert_cats = {ci_scope.CAT_DOCS, ci_scope.CAT_WEB, ci_scope.CAT_EXTENSION}
+
+    for rel in changed:
+        cat = ci_scope.category_of(rel)
+        if cat in inert_cats:
+            continue
+        if _is_unit_test_file(rel):
+            if (root / rel).is_file():
+                selected.add(rel)
+            else:
+                mod = _module_of(rel)
+                if mod:
+                    helper_modules.add(mod)
+        elif rel.startswith("tests/unit/") and rel.endswith(".py"):
+            # Subdir conftest.py or test helper -> run all unit tests in that subdir.
+            subdir = rel.rsplit("/", 1)[0] + "/"
+            selected.update(t for t in unit_tests if t.startswith(subdir))
+            mod = _module_of(rel)
+            if mod:
+                helper_modules.add(mod)
+        elif rel.startswith("tests/unit/"):
+            subdir = rel.rsplit("/", 1)[0] + "/"
+            subdir_tests = (
+                [] if subdir == "tests/unit/" else [t for t in unit_tests if t.startswith(subdir)]
+            )
+            if subdir_tests:
+                selected.update(subdir_tests)
+            else:
+                exec_needs_placement.append(rel)
+        elif _is_e2e_test_file(rel):
+            if (root / rel).is_file():
+                e2e_changed.append(rel)
+        elif rel.startswith("tests/e2e/"):
+            e2e_helper_changed = True
+        elif cat in (ci_scope.CAT_SCRIPTS, ci_scope.CAT_AUX_PYTHON) or rel.startswith("tests/"):
+            if rel in E2E_IMPORTED_SCRIPTS:
+                e2e_helper_changed = True
+            mod = _module_of(rel)
+            if mod:
+                exec_modules_by_rel[rel] = mod
+            mirror = _mirror_unit_tests(root, unit_tests, rel) if rel.endswith(".py") else set()
+            if mirror:
+                selected.update(mirror)
+            elif rel not in E2E_IMPORTED_SCRIPTS:
+                exec_needs_placement.append(rel)
+
+    all_lookup_modules = helper_modules | set(exec_modules_by_rel.values())
+    importers_by_mod = (
+        _find_direct_importers_by_module(root, unit_tests, all_lookup_modules)
+        if all_lookup_modules
+        else {}
+    )
+    for mod_hits in importers_by_mod.values():
+        selected.update(mod_hits)
+
+    # Never silently downgrade executable `scripts/**` or `CAT_AUX_PYTHON`
+    # (`benchmarks/**`, `examples/**`) edits with zero matching tests to Tier 0 SKIP.
+    unmapped_exec = [
+        rel
+        for rel in exec_needs_placement
+        if not (exec_modules_by_rel.get(rel) and importers_by_mod.get(exec_modules_by_rel[rel]))
+    ]
+    if unmapped_exec:
+        return _full_plan(
+            "3b",
+            f"Tier 3B: unmapped script/aux file(s) with no matching unit tests: "
+            f"{', '.join(unmapped_exec[:3])}",
+        )
+
+    # Add global test-tree readers whenever unit test files were edited.
+    if any(p.startswith("tests/unit/") for p in changed):
+        for node in _existing(root, GLOBAL_TEST_READERS):
+            if node.split("::", 1)[0] not in selected:
+                selected.add(node)
+
+    # E2E plan for Tier 1.
+    if e2e_helper_changed or len(set(e2e_changed)) > MAX_SMOKE_E2E_FILES:
+        e2e_mode = "full"
+        run_e2e = True
+        e2e_shards: tuple[int, ...] = (0, 1)
+        e2e_targets: tuple[str, ...] = ()
+    elif e2e_changed:
+        e2e_mode = "smoke"
+        run_e2e = True
+        e2e_shards = (0,)
+        e2e_targets = tuple(sorted(set(e2e_changed)))
+    else:
+        e2e_mode = "skip"
+        run_e2e = False
+        e2e_shards = (0,)
+        e2e_targets = ()
+
+    if not selected:
+        if not run_e2e:
+            return _skip_plan(
+                f"Tier 1 tests/scripts-only diff ({len(changed)} path(s)) "
+                "with zero surviving unit/e2e targets"
+            )
+        return GatePlan(
+            tier="1",
+            lane="tiered",
+            reason=(
+                f"Tier 1 e2e-only diff ({len(changed)} path(s)): "
+                f"{len(e2e_targets) or 'full'} e2e target(s)"
+            ),
+            run_unit=False,
+            shards=(0,),
+            unit_shards=(),
+            e2e_mode=e2e_mode,
+            run_e2e=True,
+            e2e_shards=e2e_shards,
+            e2e_targets=e2e_targets,
+            run_serial_controls=False,
+        )
+
+    total_est = sum(weights.get(t.split("::", 1)[0], fallback) for t in selected)
+    n_shards = 1 if total_est <= ONE_SHARD_MAX_SECONDS else 2
+    buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)
+    return GatePlan(
+        tier="1",
+        lane="tiered",
+        reason=(
+            f"Tier 1 tests/scripts-only ({len(changed)} path(s)): "
+            f"{len(selected)} unit target(s) (~{total_sec / 60:.1f} test-min) "
+            f"on {len(buckets)} shard(s), e2e={e2e_mode}"
+        ),
+        run_unit=True,
+        shards=tuple(range(len(buckets))),
+        unit_shards=buckets,
+        e2e_mode=e2e_mode,
+        run_e2e=run_e2e,
+        e2e_shards=e2e_shards,
+        e2e_targets=e2e_targets,
+        run_serial_controls=_needs_serial_controls(sorted(selected)),
+        projected_unit_seconds=total_sec,
+    )
+
+
+def _plan_tier3a_hub(
+    root: Path,
+    changed: Sequence[str],
+    unit_tests: Sequence[str],
+    weights: dict[str, float],
+    fallback: float,
+    *,
+    why_prefix: str,
+) -> GatePlan:
+    selected: set[str] = set(_existing(root, CORE_SMOKE_PACK))
+    non_hub_modules: set[str] = set()
+
+    for rel in changed:
+        if _is_unit_test_file(rel):
+            if (root / rel).is_file():
+                selected.add(rel)
+            continue
+        if rel.startswith("tests/unit/") and rel.endswith(".py"):
+            # Mirror Tier 2: subdir conftest.py or helper pulls in all unit tests
+            # in that subdir plus any cross-subdir direct importers.
+            subdir = rel.rsplit("/", 1)[0] + "/"
+            selected.update(t for t in unit_tests if t.startswith(subdir))
+            mod = _module_of(rel)
+            if mod:
+                non_hub_modules.add(mod)
+            continue
+        if rel in ("local_operator/tui/app.py", "local_operator/tui/local_operator.tcss"):
+            # `tests/unit/tui/**` holds >300 files (~306 test-min). Select fast
+            # direct importers + core TUI tests bounded to fit cleanly in 2 shards.
+            tui_tests = [t for t in unit_tests if t.startswith("tests/unit/tui/")]
+            importers = _find_direct_importers(root, tui_tests, {"local_operator.tui.app"})
+            ranked = sorted(
+                importers or tui_tests,
+                key=lambda t: (weights.get(t, fallback), t),
+            )
+            budget = 0.0
+            picked = 0
+            for t in ranked:
+                w = weights.get(t, fallback)
+                if picked >= TUI_HUB_MAX_FILES or (picked > 0 and budget + w > TUI_HUB_MAX_SECONDS):
+                    break
+                selected.add(t)
+                budget += w
+                picked += 1
+        elif rel == "local_operator/cli.py":
+            selected.update(t for t in unit_tests if t.startswith("tests/unit/test_cli"))
+        elif rel == "local_operator/session_factory.py":
+            selected.update(
+                t for t in unit_tests if t.startswith("tests/unit/test_session_factory")
+            )
+        elif rel.startswith("local_operator/"):
+            subsys_parts = rel.split("/")[1:-1]
+            if subsys_parts:
+                subsys_prefix = f"tests/unit/{subsys_parts[0]}/"
+                subsys_tests = [t for t in unit_tests if t.startswith(subsys_prefix)]
+                if subsys_parts[0] == "tui" and len(subsys_tests) > TUI_HUB_MAX_FILES:
+                    # Keep bounded when a non-app TUI file escalated by fan-out.
+                    mod = _module_of(rel)
+                    direct = _find_direct_importers(root, subsys_tests, {mod}) if mod else set()
+                    ranked = sorted(
+                        direct or subsys_tests,
+                        key=lambda t: (weights.get(t, fallback), t),
+                    )
+                    budget = 0.0
+                    for idx, t in enumerate(ranked):
+                        w = weights.get(t, fallback)
+                        if idx >= TUI_HUB_MAX_FILES or (
+                            idx > 0 and budget + w > TUI_HUB_MAX_SECONDS
+                        ):
+                            break
+                        selected.add(t)
+                        budget += w
+                else:
+                    selected.update(subsys_tests)
+            if rel not in HUB_FILES:
+                mod = _module_of(rel)
+                if mod:
+                    non_hub_modules.add(mod)
+        elif rel.startswith("scripts/") and rel.endswith(".py"):
+            selected.update(_mirror_unit_tests(root, unit_tests, rel))
+            mod = _module_of(rel)
+            if mod:
+                non_hub_modules.add(mod)
+
+    selected.update(_find_direct_importers(root, unit_tests, non_hub_modules))
+    buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, 2)
+    e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
+        root, changed, include_core_smoke=True
+    )
+    e2e_note = (
+        f"{len(e2e_targets)} Linux e2e smoke file(s)" if e2e_mode == "smoke" else "full Linux e2e"
+    )
+    return GatePlan(
+        tier="3a",
+        lane="tiered",
+        reason=(
+            f"Tier 3A {why_prefix}: {len(selected)} unit file(s) "
+            f"(~{total_sec / 60:.1f} test-min) on {len(buckets)} shard(s) + {e2e_note}"
+        ),
+        run_unit=True,
+        shards=tuple(range(len(buckets))),
+        unit_shards=buckets,
+        e2e_mode=e2e_mode,
+        run_e2e=run_e2e,
+        e2e_shards=e2e_shards,
+        e2e_targets=e2e_targets,
+        run_serial_controls=_needs_serial_controls(sorted(selected)),
+        projected_unit_seconds=total_sec,
+    )
+
+
+def plan(
+    root: Path,
+    *,
+    event: str,
+    base: str,
+    head: str = "HEAD",
+    labels: Sequence[str] = (),
+    changed_paths: Sequence[str] | None = None,
+    pyproject_diff: str | None = None,
+) -> GatePlan:
+    """Compute the risk-tiered merge-gate plan. Any error fails safe to Tier 3B."""
+    try:
+        if event != "pull_request":
+            return _full_plan("full", f"event {event or '?'} always runs the full suite")
+
+        label_set = {str(lbl).strip() for lbl in labels if str(lbl).strip()}
+        if OPT_IN_FULL_LABEL in label_set:
+            return _full_plan("3b", f"Tier 3B: PR carries `{OPT_IN_FULL_LABEL}` label")
+
+        changed = (
+            sorted({ci_scope._norm(p) for p in changed_paths if p})
+            if changed_paths is not None
+            else _changed_paths(root, base, head)
+        )
+        if not changed:
+            return _full_plan("3b", "Tier 3B: diff unavailable or empty (fail-safe full suite)")
+
+        if pyproject_diff is None and "pyproject.toml" in changed and changed_paths is None:
+            pyproject_diff = _pyproject_diff(root, base, head)
+
+        flags = ci_scope.classify(changed, pyproject_diff)
+        release_bump = bool(flags.get("release_bump", False))
+
+        # Tier 0: inert docs/web/extension or verified 1-line release bump.
+        if release_bump or not flags.get("unit", True):
+            why = (
+                "Tier 0: verified version-only release bump"
+                if release_bump
+                else f"Tier 0: inert diff ({len(changed)} path(s), unit=false)"
+            )
+            return _skip_plan(why)
+
+        # Tier 3B: hard denylist (infra, conftest, CI scripts, deps, core config/types).
+        denied = [p for p in changed if _is_hard_denylisted(p, release_bump=release_bump)]
+        if denied:
+            sample = ", ".join(denied[:3]) + (
+                f" (+{len(denied) - 3} more)" if len(denied) > 3 else ""
+            )
+            return _full_plan("3b", f"Tier 3B: hard-denylisted path(s): {sample}")
+
+        unit_tests = _all_unit_tests(root)
+        weights, fallback = shard_tests.load_weights(root / "tests" / "durations.json")
+
+        # Tier 1: tests-only / inert / non-infra scripts-only (no product code or i18n).
+        tier1_cats = {
+            ci_scope.CAT_TESTS,
+            ci_scope.CAT_DOCS,
+            ci_scope.CAT_SCRIPTS,
+            ci_scope.CAT_WEB,
+            ci_scope.CAT_EXTENSION,
+            ci_scope.CAT_AUX_PYTHON,
+        }
+        if all(ci_scope.category_of(p) in tier1_cats for p in changed):
+            return _plan_tier1_tests_only(root, changed, unit_tests, weights, fallback)
+
+        # Tier 3A: high-churn hub files.
+        hub_hits = [p for p in changed if p in HUB_FILES]
+        if hub_hits:
+            return _plan_tier3a_hub(
+                root,
+                changed,
+                unit_tests,
+                weights,
+                fallback,
+                why_prefix=f"hub file(s) ({', '.join(hub_hits[:3])})",
+            )
+
+        # Tier 2: standard non-hub product PR.
+        selected: set[str] = set()
+        prod_modules_by_rel: dict[str, str] = {}
+        needs_placement: list[str] = []
+
+        for rel in changed:
+            if _is_unit_test_file(rel):
+                if (root / rel).is_file():
+                    selected.add(rel)
+                continue
+            if rel.startswith("tests/unit/") and rel.endswith(".py"):
+                subdir = rel.rsplit("/", 1)[0] + "/"
+                selected.update(t for t in unit_tests if t.startswith(subdir))
+                mod = _module_of(rel)
+                if mod:
+                    prod_modules_by_rel[rel] = mod
+                continue
+            cat = ci_scope.category_of(rel)
+            if cat in {
+                ci_scope.CAT_DOCS,
+                ci_scope.CAT_WEB,
+                ci_scope.CAT_EXTENSION,
+            }:
+                continue
+            if cat == ci_scope.CAT_I18N:
+                selected.update(t for t in unit_tests if t.startswith("tests/unit/i18n/"))
+                continue
+            if rel.startswith("tests/e2e/"):
+                continue
+
+            mod = _module_of(rel)
+            if mod:
+                prod_modules_by_rel[rel] = mod
+            mirror_hits = (
+                _mirror_unit_tests(root, unit_tests, rel) if rel.endswith(".py") else set()
+            )
+            if mirror_hits:
+                selected.update(mirror_hits)
+            elif rel not in E2E_IMPORTED_SCRIPTS:
+                needs_placement.append(rel)
+
+        # Single-pass direct-importer scan for all changed prod/script/aux modules.
+        importers_by_mod = (
+            _find_direct_importers_by_module(root, unit_tests, set(prod_modules_by_rel.values()))
+            if prod_modules_by_rel
+            else {}
+        )
+        for mod_hits in importers_by_mod.values():
+            selected.update(mod_hits)
+
+        unplaced_prod: list[str] = []
+        for rel in needs_placement:
+            mod = prod_modules_by_rel.get(rel)
+            if mod and importers_by_mod.get(mod):
+                continue
+            if rel.startswith("local_operator/"):
+                nearest = _nearest_mirror_tests(root, unit_tests, rel)
+                if nearest:
+                    selected.update(nearest)
+                else:
+                    unplaced_prod.append(rel)
+            else:
+                # Unmapped executable scripts/aux files fail safe to Tier 3B.
+                unplaced_prod.append(rel)
+
+        if unplaced_prod:
+            return _full_plan(
+                "3b",
+                f"Tier 3B: unplaced product/script file(s) with no matching unit tests: "
+                f"{', '.join(unplaced_prod[:3])}",
+            )
+
+        total_suite_weight = sum(weights.get(t, fallback) for t in unit_tests) or 1.0
+        selected_weight = sum(weights.get(t.split("::", 1)[0], fallback) for t in selected)
+
+        # If Tier 2 fan-out exceeds 250 files or 25% of suite weight, bound it via Tier 3A.
+        if (
+            len(selected) > TIER2_MAX_FILES
+            or (selected_weight / total_suite_weight) > TIER2_MAX_WEIGHT_FRACTION
+        ):
+            return _plan_tier3a_hub(
+                root,
+                changed,
+                unit_tests,
+                weights,
+                fallback,
+                why_prefix=(
+                    f"high fan-out ({len(selected)} files, "
+                    f"{100 * selected_weight / total_suite_weight:.0f}% weight)"
+                ),
+            )
+
+        if not selected:
+            return _full_plan("3b", "Tier 3B: zero unit tests selected for non-inert product diff")
+
+        n_shards = 1 if selected_weight <= ONE_SHARD_MAX_SECONDS else 2
+        buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)
+
+        touches_prod_e2e = any(p.startswith(E2E_PROD_PREFIXES) for p in changed)
+        e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
+            root, changed, include_core_smoke=touches_prod_e2e
+        )
+
+        return GatePlan(
+            tier="2",
+            lane="tiered",
+            reason=(
+                f"Tier 2 scoped product PR ({len(changed)} path(s)): "
+                f"{len(selected)} unit file(s) (~{total_sec / 60:.1f} test-min) "
+                f"on {len(buckets)} shard(s), e2e={e2e_mode}"
+            ),
+            run_unit=True,
+            shards=tuple(range(len(buckets))),
+            unit_shards=buckets,
+            e2e_mode=e2e_mode,
+            run_e2e=run_e2e,
+            e2e_shards=e2e_shards,
+            e2e_targets=e2e_targets,
+            run_serial_controls=_needs_serial_controls(sorted(selected)),
+            projected_unit_seconds=total_sec,
+        )
+    except Exception as exc:  # noqa: BLE001 -- fail-safe to full suite on any planner defect
+        return _full_plan("3b", f"Tier 3B: planner error ({exc.__class__.__name__}: {exc})")
+
+
+def _sanitize(value: str) -> str:
+    return value.replace("\r", " ").replace("\n", " ")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Risk-tiered PR merge-gate planner")
+    ap.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", ""))
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--root", default=".")
+    ap.add_argument("--labels-json", default="[]")
+    ap.add_argument("--planner-blob", default="")
+    ap.add_argument("--plan-out", help="Write the full JSON shard plan to this path")
+    ap.add_argument("--github-output")
+    ap.add_argument("--summary")
+    ns = ap.parse_args(argv)
+
+    try:
+        parsed_labels = json.loads(ns.labels_json or "[]")
+        labels = [str(x) for x in parsed_labels] if isinstance(parsed_labels, list) else []
+    except ValueError:
+        labels = []
+
+    result = plan(
+        Path(ns.root).resolve(),
+        event=ns.event,
+        base=ns.base,
+        head=ns.head,
+        labels=labels,
+    )
+
+    if ns.plan_out:
+        out_file = Path(ns.plan_out)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(result.to_plan_json(), indent=2) + "\n", encoding="utf-8")
+
+    outputs = [
+        f"tier={result.tier}",
+        f"lane={result.lane}",
+        f"reason={_sanitize(result.reason)}",
+        f"run_unit={'true' if result.run_unit else 'false'}",
+        f"shards_json={json.dumps(list(result.shards))}",
+        f"shard_count={len(result.shards) if result.run_unit else 0}",
+        f"e2e_mode={result.e2e_mode}",
+        f"run_e2e={'true' if result.run_e2e else 'false'}",
+        f"e2e_shards_json={json.dumps(list(result.e2e_shards))}",
+        f"run_serial_controls={'true' if result.run_serial_controls else 'false'}",
+        f"planner_base={_sanitize(ns.base)}",
+        f"planner_blob={_sanitize(ns.planner_blob)}",
+    ]
+
+    if ns.github_output:
+        with open(ns.github_output, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(outputs) + "\n")
+
+    if ns.summary:
+        e2e_list = list(result.e2e_shards) if result.run_e2e else []
+        with open(ns.summary, "a", encoding="utf-8") as fh:
+            fh.write(
+                f"### Merge gate plan: Tier {result.tier.upper()} ({result.lane})\n\n"
+                f"{result.reason}\n\n"
+                f"- unit shards: `{list(result.shards) if result.run_unit else []}`\n"
+                f"- e2e mode: `{result.e2e_mode}` (`{e2e_list}`)\n"
+                f"- planner base `{ns.base}` blob `{ns.planner_blob}`\n"
+            )
+
+    print("\n".join(outputs))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

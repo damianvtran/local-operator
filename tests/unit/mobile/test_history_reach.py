@@ -1300,10 +1300,12 @@ def _history_client() -> TestClient:
     )
 
 
+@pytest.mark.parametrize("journal_limit", [200, 64])
 def test_opt_in_journal_tail_reaches_the_marker_after_all_clipped_kept_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal_limit: int
 ) -> None:
     from local_operator.mobile import durable
+    from local_operator.session import transcript_index
 
     config = tmp_path / "config"
     _build_many_preserved(config, turns=20, kept_turns=106, marker_last=True)
@@ -1312,7 +1314,7 @@ def test_opt_in_journal_tail_reaches_the_marker_after_all_clipped_kept_rows(
     marker = _journal_entries(directory)[-1]
     assert marker.type == ENTRY_COMPACTION
     expected = [row.id for row in _journal_rows(directory)]
-    assert expected[-1] == marker.id
+    assert expected[-1] == marker.id and len(expected) > journal_limit
 
     with _history_client() as client:
         assert client.get(_HISTORY_URL, params={"journal": "1"}).status_code == 401
@@ -1327,6 +1329,7 @@ def test_opt_in_journal_tail_reaches_the_marker_after_all_clipped_kept_rows(
 
             warm.setattr(durable, "_read_journal_prunes", unexpected_scan)
             warm.setattr(durable, "journal_rows_page", unexpected_scan)
+            warm.setattr(transcript_index, "read_source_index", unexpected_scan)
             projection = _durable_projection(SESSION_ID)
             assert projection is not None
             assert marker.id not in {row.id for row in projection.transcript}
@@ -1342,8 +1345,8 @@ def test_opt_in_journal_tail_reaches_the_marker_after_all_clipped_kept_rows(
         assert [row["id"] for row in before_latest["entries"]] == expected[-202:-2]
 
         seen: list[str] = []
-        params = {"journal": "1", "limit": "200"}
-        for _ in range(3):
+        params = {"journal": "1", "limit": str(journal_limit)}
+        for _ in range((len(expected) + journal_limit - 1) // journal_limit):
             response = client.get(_HISTORY_URL, params=params)
             assert response.status_code == 200
             body = response.json()
@@ -1377,13 +1380,14 @@ def test_journal_history_distinguishes_reset_refusal_and_unavailable(
         mark_session_origin(private, ORIGIN_SUBAGENT)
         refused = client.get("/api/sessions/private-child/history", params={"journal": "1"})
         assert refused.status_code == 404 and "entries" not in refused.json()
-        for params in (
+        refused_queries: tuple[dict[str, str] | tuple[tuple[str, str], ...], ...] = (
             {"journal": "2"},
             {"journal": "1", "after": ""},
             {"journal": "1", "after": expected[0]},
             {"journal": "1", "before": ""},
-            [("journal", "1"), ("journal", "1")],
-        ):
+            (("journal", "1"), ("journal", "1")),
+        )
+        for params in refused_queries:
             refused = client.get(_HISTORY_URL, params=params)
             assert refused.status_code == 400
             assert "journal_v1" not in refused.json() and "entries" not in refused.json()
@@ -1413,10 +1417,56 @@ def test_journal_history_distinguishes_reset_refusal_and_unavailable(
         assert disappeared.status_code == 404 and "journal_v1" not in disappeared.json()
 
 
+def test_journal_history_refuses_a_page_from_a_different_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / SESSION_ID
+    transcript = Transcript(directory)
+    try:
+        asyncio.run(transcript.append_message(Message.user("original", id="original")))
+    finally:
+        transcript.close()
+    original = directory / "transcript.jsonl"
+    replacement = tmp_path / "other.jsonl"
+    replacement.write_bytes(original.read_bytes().replace(b"original", b"switched"))
+    assert original.stat().st_ino != replacement.stat().st_ino
+    opened = Path.open
+    switched = False
+
+    def switch_descriptor(
+        path: Path, mode: str = "r", buffering: int = -1, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal switched
+        # Simulate the path resolving to another inode only between the
+        # generation check and open. The pathname still names the old source
+        # when checked again, so only the page FD can disprove the match.
+        if path == original and mode == "rb" and buffering == -1:
+            switched = True
+            path = replacement
+        return opened(path, mode, buffering, *args, **kwargs)
+
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        before = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert before.status_code == 200
+        assert [row["id"] for row in before.json()["entries"]] == ["original"]
+        monkeypatch.setattr(Path, "open", switch_descriptor)
+        refused = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert switched
+        assert refused.status_code == 200
+        assert refused.json() == {
+            "entries": [],
+            "has_more": False,
+            "unavailable": "journal_unavailable",
+        }
+
+
 def test_journal_tail_only_looks_for_older_display_rows_and_keeps_tool_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from local_operator.mobile import durable
+    from local_operator.session.tail_anchor import read_prune_spans
 
     monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
     monkeypatch.setattr(durable, "_ARCHIVE_READ_LIMIT", 3)
@@ -1453,6 +1503,16 @@ def test_journal_tail_only_looks_for_older_display_rows_and_keeps_tool_groups(
             transcript.close()
 
     asyncio.run(write())
+    path = directory / "transcript.jsonl"
+    raw = path.read_bytes().splitlines(keepends=True)[-1]
+    assert b'"type":"prune"' in raw
+    source = path.stat()
+    assert read_prune_spans(directory, source) == ((source.st_size - len(raw), source.st_size),)
+
+    def no_prune_scan(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("writer-witnessed prune must not trigger a whole-source prune scan")
+
+    monkeypatch.setattr(durable, "_read_journal_prunes", no_prune_scan)
     with _history_client() as client:
         assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
         page = client.get(_HISTORY_URL, params={"journal": "1", "limit": 2}).json()
@@ -1518,10 +1578,14 @@ def test_journal_history_keeps_persisted_wrapped_send(
         assert len(rows) == 5
         assert rows[0]["id"] == history[0].id and rows[-1]["id"] == "new"
         assert rows[0]["details"]["peer_cycle"]["member_ids"] == [row["id"] for row in rows[:-1]]
+        parent = history[1]
+        assert isinstance(parent, Message)
+        calls = parent.tool_calls
+        assert calls is not None and len(calls) == 2
         assert [row["tool_call_id"] for row in rows[1:-1]] == [
-            history[1].tool_calls[0].id,
+            calls[0].id,
             record["child_rows"][0]["tool_call_id"],
-            history[1].tool_calls[1].id,
+            calls[1].id,
         ]
         assert [row["tool_state"] for row in rows if row["kind"] == "tool"] == ["done"] * 3
         assert "SYNTHETIC_SECRET" not in json.dumps(rows)
@@ -1532,9 +1596,9 @@ def test_journal_history_keeps_persisted_wrapped_send(
         assert interior["unavailable"] == "journal_unavailable"
         assert "journal_v1" not in interior
         if compress:
-            assert compression.compress_session(directory).status == "compressed"
+            assert compression.compress_session(directory, codec="gzip").status == "compressed"
             archive = compression.archive_path(directory)
-            assert archive is not None
+            assert archive is not None and archive.suffix == ".gz"
             packed = archive.read_bytes()
             assert client.get(url, params=params).json() == body
             assert client.get(url, params={**params, "before": rows[0]["id"]}).json() == older
@@ -1556,6 +1620,7 @@ def test_journal_tail_read_bytes_and_prune_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from local_operator.harness.types import ToolResult
+    from local_operator.session.tail_anchor import read_prune_spans
     from local_operator.session.transcript import TRANSCRIPT_FILENAME
 
     directory = tmp_path / "sessions" / SESSION_ID
@@ -1674,7 +1739,9 @@ def test_journal_tail_read_bytes_and_prune_generation(
             out.seek(0, os.SEEK_END)
             out.write(TranscriptEntry("suffix", 0, "custom", {}).to_json().encode() + b"\n")
         os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
-        assert path.stat().st_ino == original.st_ino and path.stat().st_size > original.st_size
+        rewritten = path.stat()
+        assert rewritten.st_ino == original.st_ino and rewritten.st_size > original.st_size
+        assert read_prune_spans(directory, rewritten) is None
         older, _ = get(client, before="tail-0", limit=1)
         assert "[scrubbed]" in json.dumps(older) and secret not in json.dumps(older)
         replacement = directory / "replacement.jsonl"

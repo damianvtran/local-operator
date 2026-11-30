@@ -10099,3 +10099,125 @@ async def test_grep_with_every_match_on_screen_writes_no_spill_footer(
     assert "a.txt:1:needle one" in result.text and "b.txt:1:needle two" in result.text
     assert "SAVED at" not in result.text and "range=" not in result.text
     assert not (result.details or {}).get("spill")
+
+
+@pytest.mark.asyncio
+async def test_bash_foreground_auto_backgrounds_after_threshold(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long foreground bash command auto-detaches to a background job past
+    ``BASH_AUTO_BACKGROUND_SECONDS`` and still finishes cleanly."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    assert builtin.BASH_AUTO_BACKGROUND_SECONDS == 90.0
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg", jobs=manager)
+    tool = builtin.build_bash_tool()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg",
+        {"command": "echo boot; sleep 0.6; echo finished"},
+        None,
+        None,
+        ctx,
+    )
+    elapsed = loop.time() - started
+    assert result.is_error is False
+    assert elapsed < 3.0, f"auto-background bash blocked for {elapsed:.1f}s"
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    job_id = str(details["job_id"])
+    assert "moved to background" in result.text
+
+    # Wait for the detached job to complete and auto-deliver its full output.
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(jid == job_id and "finished" in text for jid, text in delivered), delivered
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_disabled_when_zero_or_monitor_check(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setting ``bash.auto_background_seconds`` to 0 or running a monitor check
+    keeps foreground commands attached until completion."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.0)
+    manager = AsyncJobManager()
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-off", jobs=manager)
+    tool = builtin.build_bash_tool()
+    res = await tool.execute(  # type: ignore[operator]
+        "c-off",
+        {"command": "sleep 0.3; echo done"},
+        None,
+        None,
+        ctx,
+    )
+    assert res.is_error is False
+    assert not (res.details or {}).get("backgrounded")
+    assert "done" in res.text
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.1)
+    mon_ctx = ToolContext(
+        cwd=str(tmp_path), session_id="autobg-mon", jobs=manager, monitor_check=True
+    )
+    res_mon = await tool.execute(  # type: ignore[operator]
+        "c-mon",
+        {"command": "sleep 0.3; echo monitored"},
+        None,
+        None,
+        mon_ctx,
+    )
+    assert res_mon.is_error is False
+    assert not (res_mon.details or {}).get("backgrounded")
+    assert "monitored" in res_mon.text
+    await manager.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bash_auto_background_explicit_timeout_reports_caller_timeout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-M4 + R1-m3: an explicit caller timeout that auto-backgrounds reports
+    the exact caller timeout (not the remaining fraction) and formats sub-second
+    auto-background thresholds cleanly with ``:g``."""
+    from local_operator.harness.jobs import AsyncJobManager
+
+    monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
+    delivered: list[tuple[str, str]] = []
+    manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))
+    ctx = ToolContext(cwd=str(tmp_path), session_id="autobg-timeout", jobs=manager)
+    tool = builtin.build_bash_tool()
+    result = await tool.execute(  # type: ignore[operator]
+        "c-autobg-to",
+        {"command": "sleep 5", "timeout": 0.6},
+        None,
+        None,
+        ctx,
+    )
+    assert result.is_error is False
+    details = result.details or {}
+    assert details.get("backgrounded") is True
+    assert "still running after 0.2s;" in result.text
+    job_id = str(details["job_id"])
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    record = manager.get(job_id)
+    while loop.time() < deadline and (record is None or record.status == "running"):
+        await asyncio.sleep(0.05)
+        record = manager.get(job_id)
+    assert record is not None and record.status == "completed"
+    assert any(
+        jid == job_id and "TIMEOUT after 0.6s (process killed)" in text for jid, text in delivered
+    ), delivered
+    await manager.dispose()

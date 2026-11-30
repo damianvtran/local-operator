@@ -43,10 +43,13 @@ from typing import Any, Callable
 from local_operator import procstate
 from local_operator.atomic_files import atomic_write_text, unique_temp
 from local_operator.session import transcript_index as ti
+from local_operator.session.condensed_projection import CondensedRunSummary
 
 #: Bumped whenever the companion's tables/semantics change. An older companion
 #: is then *unsupported* (fallback), never misread.
-SCHEMA = 3
+#: 4: adds ``byte_start, byte_end`` on ``nodes``, ``condensed_runs`` table,
+#:    and ``tail_facts`` byte-range pointers in ``meta``.
+SCHEMA = 4
 PROJECTION = 1
 
 #: How long a relay link thread may wait for one bounded projection. The page
@@ -206,6 +209,48 @@ class FrameFacts:
     #: surface that reads ``runs`` never takes that path, and a fabricated summary
     #: would be a statement about a scan this read never performed.
     summary: FrameSummary | None = None
+
+
+@dataclass(frozen=True)
+class TailFacts:
+    """Witnessed byte-range pointers for cold-open metadata resolution."""
+
+    frontend_checkpoint: tuple[int, int] | None
+    spend: tuple[int, int] | None
+    usage: tuple[int, int] | None
+    selection_ranges: tuple[tuple[int, int], ...]
+    selection_complete: bool
+    last_shrink_offset: int | None
+    covered_end: int
+    covered_last_id: str
+    source: tuple[int, int, float]
+    is_prefix: bool
+    covered_rows: int = 0
+    frontend_checkpoint_seq: int | None = None
+    spend_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class CondensedWindowSelection:
+    """Bounded companion selection for one condensed history page."""
+
+    runs: list[CondensedRunSummary]
+    #: Byte ranges keyed by journal ordinal ``seq`` -> ``(id, byte_start, byte_end)``.
+    node_ranges: dict[int, tuple[str, int, int]]
+    #: Ordinals to force-expand when ``around_id`` lands inside a collapsed span.
+    pre_expand_span_ids: tuple[str, ...]
+    target_seq: int | None
+    cursor_seq: int | None
+    has_more: bool
+    has_newer: bool
+    journal_generation: str
+    source: tuple[int, int, float]
+    is_prefix: bool
+    covered_end: int
+    covered_rows: int
+    covered_last_id: str
+    total_runs: int
+    selected_positions: tuple[int, ...]
 
 
 def _token_for(values: dict[str, Any]) -> str:
@@ -482,6 +527,8 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
         "checkpoint_count": len(index.checkpoints),
         "run_count": len(index.runs),
         "last_run": len(index.runs) - 1,
+        "condensed_run_count": len(index.condensed_runs),
+        "tail_facts": index.tail_facts,
         "coverage_complete": True,
     }
     try:
@@ -493,14 +540,22 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
                 PRAGMA journal_mode=DELETE;
                 CREATE TABLE meta(payload TEXT NOT NULL);
                 -- ONE table where the projection used to keep two: the id->ordinal
-                -- map and the role/injected witness answer the same question about
-                -- the same row, and shared every id.
+                -- map, byte range and role/injected witness answer every question
+                -- about one row without a second index over every id.
                 CREATE TABLE nodes(id TEXT PRIMARY KEY, seq INTEGER NOT NULL,
-                                   role TEXT, injected INTEGER);
+                                   role TEXT, injected INTEGER,
+                                   byte_start INTEGER NOT NULL,
+                                   byte_end INTEGER NOT NULL);
                 CREATE INDEX nodes_seq ON nodes(seq);
                 CREATE TABLE runs(position INTEGER PRIMARY KEY, first_seq INTEGER, last_seq INTEGER,
                                   payload BLOB NOT NULL);
                 CREATE INDEX runs_first ON runs(first_seq);
+                CREATE TABLE condensed_runs(position INTEGER PRIMARY KEY,
+                                            first_seq INTEGER NOT NULL,
+                                            last_seq INTEGER NOT NULL,
+                                            payload BLOB NOT NULL);
+                CREATE INDEX condensed_runs_first ON condensed_runs(first_seq);
+                CREATE INDEX condensed_runs_last ON condensed_runs(last_seq);
                 CREATE TABLE checkpoints(position INTEGER PRIMARY KEY, id TEXT, seq INTEGER,
                                          payload BLOB NOT NULL);
                 CREATE INDEX checkpoints_id ON checkpoints(id, position);
@@ -513,11 +568,19 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
                 for m in index.messages
                 if m.role in ("user", "assistant")
             }
+            ranges = index.journal_ranges
             db.executemany(
-                "INSERT INTO nodes VALUES (?,?,?,?)",
+                "INSERT INTO nodes VALUES (?,?,?,?,?,?)",
                 (
-                    (row_id, seq, *(roles.get(row_id) or (None, None)))
+                    (
+                        row_id,
+                        seq,
+                        *(roles.get(row_id) or (None, None)),
+                        ranges[row_id][0],
+                        ranges[row_id][1],
+                    )
                     for row_id, seq in index.journal_rows.items()
+                    if row_id in ranges
                 ),
             )
             db.executemany(
@@ -525,6 +588,13 @@ def publish(root: str | Path, sid: str, index: ti.TranscriptIndex) -> str | None
                 (
                     (n, r.first_seq, r.last_seq, _packed(r.to_payload()))
                     for n, r in enumerate(index.runs)
+                ),
+            )
+            db.executemany(
+                "INSERT INTO condensed_runs VALUES (?,?,?,?)",
+                (
+                    (n, cr.first_seq, cr.last_seq, _packed(cr.to_payload()))
+                    for n, cr in enumerate(index.condensed_runs)
                 ),
             )
             db.executemany(
@@ -1323,6 +1393,301 @@ def frame_facts(
         )
 
     return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+def _condensed_run(payload: Any) -> CondensedRunSummary:
+    parsed = CondensedRunSummary.from_payload(_unpacked(payload))
+    if parsed is None:
+        raise ValueError("invalid condensed run projection")
+    return parsed
+
+
+def byte_range(
+    root: str | Path,
+    sid: str,
+    entry_id: str,
+    source: tuple[int, int, float] | None = None,
+    *,
+    prefix_ok: bool = False,
+) -> Result:
+    """O(1) witnessed ``(byte_start, byte_end)`` lookup for one journal row id.
+
+    Used by ``page_cache.py`` to supply verified ``cursor_offset_hint`` for
+    ``before_id`` / ``around_id`` cursor seeks across Desktop, Mobile, Mesh,
+    Subagent Viewer and TUI, and by ``condensed_reader.py`` for ``/history/span``.
+    """
+    if not entry_id:
+        return Result("missing")
+
+    def select(
+        db: sqlite3.Connection, pub: Publication, _meta: dict[str, Any]
+    ) -> tuple[int, int] | None:
+        if source is not None:
+            _prefix_source(pub, source, prefix_ok)
+        row = db.execute(
+            "SELECT byte_start, byte_end FROM nodes WHERE id=?", (entry_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        start, end = int(row[0]), int(row[1])
+        if not (0 <= start < end <= pub.signature[1]):
+            raise ValueError("node byte range outside covered journal")
+        return (start, end)
+
+    result = _read(root, sid, select, prefix_ok=prefix_ok)
+    if result.state == "ready" and result.value is None:
+        return Result("missing")
+    return result
+
+
+def cold_tail_facts(
+    root: str | Path,
+    sid: str,
+    source: tuple[int, int, float] | None = None,
+    *,
+    prefix_ok: bool = False,
+) -> Result:
+    """O(1) witnessed byte-range pointers for cold-open metadata resolution.
+
+    Returns exact byte ranges (or proven ``None`` absence across ``[0, covered_end)``)
+    for ``frontend_state_checkpoint_v1``, ``session_spend.v1``, newest post-shrink
+    ``usage``, and ``selected_model`` rows. When ``is_prefix`` is True, the caller
+    must also inspect only the appended suffix ``[covered_end, live_size)``.
+    """
+
+    def select(db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]) -> TailFacts:
+        is_prefix = False
+        if source is not None:
+            is_prefix = _prefix_source(pub, source, prefix_ok)
+        else:
+            live = _journal_signature(pub.root, pub.sid)
+            if live is not None and live != pub.signature:
+                is_prefix = True
+        validated = ti._valid_tail_facts(meta.get("tail_facts"), pub.signature[1])
+        if validated is None:
+            raise ValueError("invalid tail_facts metadata")
+
+        def _pair(val: Any) -> tuple[int, int] | None:
+            if val is None:
+                return None
+            return (int(val[0]), int(val[1]))
+
+        scan = ti.ScanState.from_payload(meta.get("scan"))
+        covered_rows = scan.rows if scan is not None else 0
+        return TailFacts(
+            frontend_checkpoint=_pair(validated["frontend_checkpoint"]),
+            spend=_pair(validated["spend"]),
+            usage=_pair(validated["usage"]),
+            selection_ranges=tuple((int(r[0]), int(r[1])) for r in validated["selection_ranges"]),
+            selection_complete=bool(validated["selection_complete"]),
+            last_shrink_offset=validated["last_shrink_offset"],
+            covered_end=pub.signature[1],
+            covered_last_id=str(pub.header["sig"].get("last_id") or ""),
+            source=pub.signature,
+            is_prefix=is_prefix,
+            covered_rows=covered_rows,
+            frontend_checkpoint_seq=validated.get("frontend_checkpoint_seq"),
+            spend_seq=validated.get("spend_seq"),
+        )
+
+    return _read(root, sid, select, prefix_ok=prefix_ok)
+
+
+def condensed_window(
+    root: str | Path,
+    sid: str,
+    *,
+    before_id: str | None = None,
+    around_id: str | None = None,
+    limit_turns: int = 12,
+    display_mode: str = "by-turn",
+    source: tuple[int, int, float] | None = None,
+    prefix_ok: bool = False,
+) -> Result:
+    """Select ``limit_turns`` condensed runs and their visible/media row byte ranges in O(limit).
+
+    Never reads the journal itself; returns the exact ``(id, byte_start, byte_end)``
+    coordinates for every row the caller must ``pread`` so the caller touches only
+    the visible rows and media-bearing attachment refs.
+    """
+    limit_clamped = max(1, min(int(limit_turns), 50))
+
+    def select(
+        db: sqlite3.Connection, pub: Publication, meta: dict[str, Any]
+    ) -> CondensedWindowSelection | None:
+        is_prefix = False
+        if source is not None:
+            is_prefix = _prefix_source(pub, source, prefix_ok)
+        else:
+            live = _journal_signature(pub.root, pub.sid)
+            if live is not None and live != pub.signature:
+                is_prefix = True
+        scan = ti.ScanState.from_payload(meta["scan"])
+        if scan is None:
+            raise ValueError("invalid scan metadata")
+        total_runs = int(meta.get("condensed_run_count", 0))
+        covered_end = pub.signature[1]
+        covered_last_id = str(pub.header["sig"].get("last_id") or "")
+        generation = str(meta["journal_generation"])
+
+        if total_runs == 0:
+            if before_id is not None or around_id is not None:
+                return None
+            return CondensedWindowSelection(
+                runs=[],
+                node_ranges={},
+                pre_expand_span_ids=(),
+                target_seq=None,
+                cursor_seq=None,
+                has_more=False,
+                has_newer=False,
+                journal_generation=generation,
+                source=pub.signature,
+                is_prefix=is_prefix,
+                covered_end=covered_end,
+                covered_rows=scan.rows,
+                covered_last_id=covered_last_id,
+                total_runs=0,
+                selected_positions=(),
+            )
+
+        target_seq: int | None = None
+        cursor_seq: int | None = None
+        rows_fetched: list[tuple[int, Any]] = []
+
+        if around_id is not None:
+            hit = db.execute("SELECT seq FROM nodes WHERE id=?", (around_id,)).fetchone()
+            if hit is None:
+                return None
+            target_seq = int(hit[0])
+            center_row = db.execute(
+                "SELECT position FROM condensed_runs WHERE first_seq<=? "
+                "ORDER BY first_seq DESC, position DESC LIMIT 1",
+                (target_seq,),
+            ).fetchone()
+            center_pos = int(center_row[0]) if center_row is not None else 0
+            half = max(0, (limit_clamped - 1) // 2)
+            start_pos = max(0, center_pos - half)
+            end_pos = min(total_runs - 1, start_pos + limit_clamped - 1)
+            start_pos = max(0, end_pos - limit_clamped + 1)
+            rows_fetched = list(
+                db.execute(
+                    "SELECT position, payload FROM condensed_runs "
+                    "WHERE position BETWEEN ? AND ? ORDER BY position ASC",
+                    (start_pos, end_pos),
+                ).fetchall()
+            )
+        elif before_id is not None:
+            hit = db.execute("SELECT seq FROM nodes WHERE id=?", (before_id,)).fetchone()
+            if hit is None:
+                return None
+            cursor_seq = int(hit[0])
+            desc = list(
+                db.execute(
+                    "SELECT position, payload FROM condensed_runs "
+                    "WHERE first_seq<? ORDER BY position DESC LIMIT ?",
+                    (cursor_seq, limit_clamped),
+                ).fetchall()
+            )
+            desc.reverse()
+            rows_fetched = desc
+        else:
+            desc = list(
+                db.execute(
+                    "SELECT position, payload FROM condensed_runs "
+                    "ORDER BY position DESC LIMIT ?",
+                    (limit_clamped,),
+                ).fetchall()
+            )
+            desc.reverse()
+            rows_fetched = desc
+
+        positions: list[int] = []
+        runs: list[CondensedRunSummary] = []
+        for pos, blob in rows_fetched:
+            positions.append(int(pos))
+            runs.append(_condensed_run(blob))
+
+        node_ranges: dict[int, tuple[str, int, int]] = {}
+        needed_seqs: set[int] = set()
+        pre_expand_span_ids: list[str] = []
+
+        def _fetch_seq_range(seq_lo: int, seq_hi: int) -> None:
+            for nid, nseq, bstart, bend in db.execute(
+                "SELECT id, seq, byte_start, byte_end FROM nodes "
+                "WHERE seq BETWEEN ? AND ? ORDER BY seq ASC",
+                (seq_lo, seq_hi),
+            ):
+                s_i, e_i = int(bstart), int(bend)
+                if not (0 <= s_i < e_i <= covered_end):
+                    raise ValueError("node byte range outside covered journal")
+                node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+
+        for run in runs:
+            if not run.settled:
+                _fetch_seq_range(run.first_seq, run.last_seq)
+                continue
+            if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
+                # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
+                _fetch_seq_range(run.first_seq, cursor_seq - 1)
+                continue
+            needed_seqs.update(run.visible_seqs_by_turn)
+            if display_mode == "by-response":
+                needed_seqs.update(run.narration_seqs)
+            segs = (
+                run.segments_by_response
+                if (display_mode == "by-response" and run.segments_by_response is not None)
+                else run.segments_by_turn
+            )
+            for seg in segs:
+                needed_seqs.update(seg.media_seqs)
+                if (
+                    target_seq is not None
+                    and seg.first_seq is not None
+                    and seg.last_seq is not None
+                    and seg.first_seq <= target_seq <= seg.last_seq
+                ):
+                    pre_expand_span_ids.append(seg.id)
+                    _fetch_seq_range(seg.first_seq, seg.last_seq)
+
+        # Fetch remaining discrete visible/media seqs in bounded chunks
+        missing_seqs = sorted(s for s in needed_seqs if s not in node_ranges)
+        for idx in range(0, len(missing_seqs), 128):
+            chunk = missing_seqs[idx : idx + 128]
+            slots = ",".join("?" for _ in chunk)
+            for nid, nseq, bstart, bend in db.execute(
+                f"SELECT id, seq, byte_start, byte_end FROM nodes WHERE seq IN ({slots})",
+                chunk,
+            ):
+                s_i, e_i = int(bstart), int(bend)
+                if not (0 <= s_i < e_i <= covered_end):
+                    raise ValueError("node byte range outside covered journal")
+                node_ranges[int(nseq)] = (str(nid), s_i, e_i)
+
+        has_more = bool(positions and positions[0] > 0)
+        has_newer = bool(positions and positions[-1] < total_runs - 1)
+        return CondensedWindowSelection(
+            runs=runs,
+            node_ranges=node_ranges,
+            pre_expand_span_ids=tuple(pre_expand_span_ids),
+            target_seq=target_seq,
+            cursor_seq=cursor_seq,
+            has_more=has_more,
+            has_newer=has_newer,
+            journal_generation=generation,
+            source=pub.signature,
+            is_prefix=is_prefix,
+            covered_end=covered_end,
+            covered_rows=scan.rows,
+            covered_last_id=covered_last_id,
+            total_runs=total_runs,
+            selected_positions=tuple(positions),
+        )
+
+    result = _read(root, sid, select, prefix_ok=prefix_ok)
+    if result.state == "ready" and result.value is None:
+        return Result("missing")
+    return result
 
 
 def schedule_materialize(root: str | Path, sid: str, index: ti.TranscriptIndex) -> None:

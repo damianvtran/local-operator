@@ -5077,8 +5077,8 @@ class Session:
         self._unresolved_team_reason: str = ""
         self._pending_moved_team: PendingMovedTeam | None = None
         self._pending_local_instructions: PendingLocalInstructions | None = None
-        self._bound_team_generation_seen: tuple[int, int, int, int] | None = None
-        self._bound_team_retry: tuple[tuple[int, int, int, int], float] | None = None
+        self._bound_team_generation_seen: tuple[int, ...] | None = None
+        self._bound_team_retry: tuple[tuple[int, ...], float] | None = None
         #: Monotonic time of the last re-resolve attempt for those names (see
         #: :meth:`_reresolve_unresolved_attachment`); ``None`` until the first.
         self._attachment_reresolved_at: float | None = None
@@ -10350,7 +10350,7 @@ class Session:
         self._restore_attachment()
 
     def _retry_bound_team_for_admission(self) -> None:
-        """Consume a new apply/receipt generation, not a new authorization."""
+        """Consume a new definition or receipt generation, not a new authorization."""
         move = self._pending_moved_team
         local = self._pending_local_instructions if move is None else None
         pending = move or local
@@ -10365,13 +10365,21 @@ class Session:
         ):
             return
         from local_operator.network.definitions import index_path
-        from local_operator.network.move_team import TeamIdentityRefused, restore_bound
+        from local_operator.network.move_team import (
+            TeamIdentityRefused,
+            local_roster_generation,
+            restore_bound,
+        )
         from local_operator.profile_proposals import instruction_receipt_generation
         from local_operator.session.errors import ProfileRegistryUnavailable
         from local_operator.types import TeamRegistryRecoveryError
 
         if local is not None:
-            applied = instruction_receipt_generation(teams.config_dir)
+            applied = (
+                local_roster_generation(teams.config_dir, local.binding)
+                if local.roster
+                else instruction_receipt_generation(teams.config_dir)
+            )
         else:
             try:
                 # Definitions apply atomically replaces the index AFTER writing

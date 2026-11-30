@@ -43,6 +43,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, Set
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Literal, Sequence, TextIO
@@ -1765,6 +1766,28 @@ def _locate_row_in_bytes(handle: BinaryIO, end_of_file: int, raw: bytes) -> int 
     return None
 
 
+@contextmanager
+def _verify_page_source(
+    handle: BinaryIO, expected_source: tuple[int, int, int, int, int] | None
+) -> Iterator[None]:
+    if expected_source is None:
+        yield
+        return
+    from local_operator.session.tail_anchor import source_stamp
+
+    # A path stat cannot prove that the descriptor behind a page (including
+    # a cursor miss) saw the generation that licensed prunes and ranges.
+    def check() -> None:
+        if source_stamp(os.fstat(handle.fileno())) != expected_source:
+            raise OSError("journal source changed while reading page")
+
+    check()
+    try:
+        yield
+    finally:
+        check()
+
+
 def _transcript_page_entry(raw: bytes, *, strict: bool) -> TranscriptEntry | None:
     if not strict:
         return TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
@@ -1774,6 +1797,53 @@ def _transcript_page_entry(raw: bytes, *, strict: bool) -> TranscriptEntry | Non
     return entry
 
 
+#: Maximum line length the cursor-offset hint verifier will read before
+#: declining to the full byte-search locator. Matches `_CUSTOM_NEEDLE_LOOKBACK_BYTES`.
+_MAX_CURSOR_HINT_LINE_BYTES = 4 << 20
+
+
+def _verify_cursor_offset_hint(
+    handle: BinaryIO,
+    end_of_file: int,
+    cursor_id: str,
+    offset_hint: int | None,
+) -> int | None:
+    """Verify a caller-supplied ``byte_start`` hint for ``cursor_id`` in O(1).
+
+    Returns the row's END byte offset (just past its terminating newline,
+    matching :func:`_locate_cursor_row`) iff ``offset_hint`` sits on a line
+    boundary and the row at that offset parses to ``entry.id == cursor_id``.
+    Any mismatch, stale offset, or oversized line returns ``None`` so the
+    caller silently falls back to :func:`_locate_cursor_row`.
+    """
+    if (
+        offset_hint is None
+        or type(offset_hint) is not int
+        or offset_hint < 0
+        or offset_hint >= end_of_file
+    ):
+        return None
+    try:
+        if offset_hint > 0:
+            handle.seek(offset_hint - 1)
+            if handle.read(1) != b"\n":
+                return None
+        else:
+            handle.seek(0)
+        raw = handle.readline(_MAX_CURSOR_HINT_LINE_BYTES + 1)
+        if not raw or len(raw) > _MAX_CURSOR_HINT_LINE_BYTES or not raw.endswith(b"\n"):
+            return None
+        line_end = offset_hint + len(raw)
+        if line_end > end_of_file:
+            return None
+        entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+        if entry is None or entry.id != cursor_id:
+            return None
+        return line_end
+    except OSError:
+        return None
+
+
 def _read_around_page(
     path: Path,
     around_id: str,
@@ -1781,8 +1851,9 @@ def _read_around_page(
     before: int | None,
     after: int | None,
     limit: int,
+    cursor_offset_hint: int | None = None,
     anchor_end: int | None = None,
-    strict: bool = False,
+    expected_source: tuple[int, int, int, int, int] | None = None,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -1819,15 +1890,20 @@ def _read_around_page(
         before = limit // 2
     if after is None:
         after = max(0, limit - before - 1)
-    with path.open("rb") as handle:
+    strict = expected_source is not None
+    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
-        located_end = (
-            anchor_end
-            if anchor_end is not None
-            else _locate_cursor_row(handle, end_of_file, around_id)
-        )
+        # An exact-source range has already supplied the row end. A caller's
+        # hint is only a byte start and must be verified on this open handle.
+        located_end = anchor_end
+        if located_end is None:
+            located_end = _verify_cursor_offset_hint(
+                handle, end_of_file, around_id, cursor_offset_hint
+            )
+        if located_end is None:
+            located_end = _locate_cursor_row(handle, end_of_file, around_id)
         anchor: TranscriptEntry | None = None
         anchor_bytes: bytes | None = None
         older: list[TranscriptEntry] = []
@@ -1920,6 +1996,7 @@ def read_transcript_page(
     before: int | None = None,
     after: int | None = None,
     limit: int = 100,
+    cursor_offset_hint: int | None = None,
     read_only: bool = False,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
@@ -2003,6 +2080,8 @@ def read_transcript_page(
     own walk means an anchor that exists only under a row layout the needle
     cannot name is still served (see :func:`_read_around_page`).
 
+    ``cursor_offset_hint`` is an optional byte start for the requested cursor.
+    It only skips the byte search when the row verifies on the open handle.
     ``read_only`` allows a cached copy of a compressed journal but never
     restores that journal in place just to serve a page.
 
@@ -2038,6 +2117,7 @@ def read_transcript_page(
         before=before,
         after=after,
         limit=limit,
+        cursor_offset_hint=cursor_offset_hint,
     )
 
 
@@ -2050,10 +2130,11 @@ def _read_resolved_transcript_page(
     before: int | None = None,
     after: int | None = None,
     limit: int,
+    cursor_offset_hint: int | None = None,
     anchor_end: int | None = None,
-    strict: bool = False,
+    expected_source: tuple[int, int, int, int, int] | None = None,
 ) -> TranscriptPage:
-    """Read this path, not a separately resolved generation of the session."""
+    """Read one resolved path; an expected source also requires strict parsing."""
     if around_id is not None:
         return _read_around_page(
             path,
@@ -2061,8 +2142,9 @@ def _read_resolved_transcript_page(
             before=before,
             after=after,
             limit=limit,
+            cursor_offset_hint=cursor_offset_hint,
             anchor_end=anchor_end,
-            strict=strict,
+            expected_source=expected_source,
         )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
@@ -2074,18 +2156,18 @@ def _read_resolved_transcript_page(
     # row is kept the moment it matches; ``before_id`` is exclusive, so its row
     # only ends the skip.
     skipping = before_id is not None or through_id is not None
-    with path.open("rb") as handle:
+    strict = expected_source is not None
+    with path.open("rb") as handle, _verify_page_source(handle, expected_source):
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
         cursor_id = through_id if through_id is not None else before_id
         if cursor_id is not None:
-            # THE CURSOR FIRST, in bytes, so the walk below starts next to it
-            # instead of next to EOF. A ``None`` here is not "not found": it
-            # means neither byte search could vouch for a row, and the walk then
-            # runs from EOF exactly as it always did — the only path that can
-            # answer whether the cursor exists at all.
-            located = _locate_cursor_row(handle, end_of_file, cursor_id)
+            # Verify any index-supplied byte_start hint in O(1) first; on ANY
+            # mismatch silently fall back to the stateless byte-search locator.
+            located = _verify_cursor_offset_hint(handle, end_of_file, cursor_id, cursor_offset_hint)
+            if located is None:
+                located = _locate_cursor_row(handle, end_of_file, cursor_id)
             if located is not None:
                 end_of_file = located
         for _chunk_start, lines in _iter_complete_lines_backward(handle, end_of_file):
@@ -2114,7 +2196,7 @@ def _read_resolved_transcript_page(
     if through_id is not None and not found:
         return TranscriptPage((), False, True)
     if before_id is not None and not found:
-        tail = _read_resolved_transcript_page(path, limit=limit, strict=strict)
+        tail = _read_resolved_transcript_page(path, limit=limit, expected_source=expected_source)
         return TranscriptPage(
             tail.entries, tail.has_more, True, source_signature=tail.source_signature
         )
@@ -2619,6 +2701,14 @@ class ReplaySuffix:
     absence_needles: tuple[bytes, ...] = ()
     #: Recovery is a met checkpoint, not a certificate of its absence.
     recovered_checkpoint: bool = False
+    #: :func:`read_cold_tail` only: chronological ``custom`` payloads sufficient
+    #: to run ``model_selection.selection_from_payloads`` without a second scan
+    #: of the journal when ``tail-anchor.v1.json`` is absent. Populated ONLY
+    #: when the backward tail walk either settled on a valid ``version == 2``
+    #: ``selected_model`` row (in which case no older row can alter the answer)
+    #: OR reached BOF (``low == 0``). ``None`` means selection was not proven
+    #: by the tail walk and the caller must fall back to ``read_selection_reading``.
+    selection_payloads: tuple[dict[str, Any], ...] | None = None
 
 
 #: Ceiling on the bytes BELOW the bounded tail that :func:`read_cold_tail` will
@@ -2888,7 +2978,7 @@ def read_cold_tail(
     *,
     checkpoint_types: tuple[str, ...],
     max_bytes: int = 4 * 1024 * 1024,
-    max_rows: int = 256,
+    max_rows: int = 1024,
     max_scan_bytes: int = ABSENCE_SCAN_MAX_BYTES,
     known_absent: tuple[int, frozenset[bytes]] | None = None,
     desktop_source: tuple[int, int, int, int] | None = None,
@@ -3008,6 +3098,11 @@ def read_cold_tail(
     from local_operator.session.compression import transcript_source
 
     # Lazy: usage_seed -> model_selection -> this module.
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+        _selection,
+    )
     from local_operator.session.usage_seed import parse_usage
 
     # Only fixed reasons, never row content or exception strings, go to the
@@ -3027,6 +3122,12 @@ def read_cold_tail(
     # A receipt that VALIDATES. Only that one may stop the walk at a shrink,
     # because only a parseable reading is guaranteed to be eager's seed.
     have_seed = False
+    # Piggyback model-selection evidence onto the SAME single backward pass so
+    # ``build_cold_tail_metadata`` avoids a second scan of the journal when
+    # ``tail-anchor.v1.json`` is absent. Only trusted when a valid v2
+    # ``selected_model`` row was met OR the walk reached BOF (``low == 0``).
+    selection_seen_rev: list[dict[str, Any]] = []
+    selection_settled = False
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -3078,6 +3179,27 @@ def read_cold_tail(
                         if name in checkpoint_types and name not in checkpoints:
                             checkpoints[name] = dict(entry.payload.get("details", {}))
                             order[name] = len(parsed)
+                        if not selection_settled and name in (
+                            SELECTED_MODEL_CUSTOM_TYPE,
+                            "frontend_state_checkpoint_v1",
+                        ):
+                            selection_seen_rev.append(entry.payload)
+                            if name == SELECTED_MODEL_CUSTOM_TYPE:
+                                details = entry.payload.get("details")
+                                if (
+                                    isinstance(details, dict)
+                                    and details.get("version") == SELECTION_VERSION
+                                    and _selection(
+                                        details.get("selector"),
+                                        details.get("effort"),
+                                        authoritative=True,
+                                        boot=details.get("boot"),
+                                        fast=details.get("fast"),
+                                        auth_route_default=details.get("auth_route_default"),
+                                    )
+                                    is not None
+                                ):
+                                    selection_settled = True
                     if entry.type == ENTRY_MESSAGE and isinstance(entry.payload.get("usage"), dict):
                         have_usage = True
                         if not have_seed and parse_usage(entry.payload["usage"]) is not None:
@@ -3101,6 +3223,11 @@ def read_cold_tail(
                             checkpoint_order=order,
                             bytes_read=end - start,
                             rows_read=len(parsed),
+                            selection_payloads=(
+                                tuple(reversed(selection_seen_rev))
+                                if (selection_settled or low == 0)
+                                else None
+                            ),
                         )
                 first = False
                 if stopped:
@@ -3202,6 +3329,11 @@ def read_cold_tail(
                 absence_covered_end=low if needles else 0,
                 absence_needles=tuple(needles),
                 recovered_checkpoint=recovery is not None,
+                selection_payloads=(
+                    tuple(reversed(selection_seen_rev))
+                    if (selection_settled or (low == 0 and not stopped))
+                    else None
+                ),
             )
     except (OSError, UnicodeError, TypeError, ValueError):
         return decline("read_error")
@@ -6238,9 +6370,9 @@ def read_indexed_raw_rows(
     """PROTOTYPE bounded raw read, NOT an arbitrary settled-body projector.
 
     The same index's offsets and ordinals share a source witness. A complete
-    line/identity check and FD/path recheck refuse rewrites while reading. This
-    does not detect preserved-stat external mutation or discover prune/call/
-    injection dependencies; callers must not label these raw bodies projected.
+    line/identity check and FD/path recheck refuse rewrites while reading. An
+    exact-source scan adds a full descriptor stamp; a persisted index only has
+    its legacy signature. Neither makes these raw bodies a settled projection.
     None means source unavailable, never an absence partition.
     """
     if (
@@ -6252,17 +6384,16 @@ def read_indexed_raw_rows(
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("positive byte budget required")
     source = (index.sig.get("inode"), index.sig.get("size"), index.sig.get("mtime"))
-    path = resolved_path if resolved_path is not None else directory / TRANSCRIPT_FILENAME
-    if resolved_path is None and compression.archive_path(directory) is not None:
-        # Default callers use the live index. A caller specifying a resolved
-        # path must have derived its offsets from that path, not the live index.
-        # An indexed read's spans are byte offsets into the PLAIN journal and its
-        # witness is that journal's inode. A compressed session has neither:
-        # the bytes are the same conversation, but no file exists whose identity
-        # can be re-checked under the read. The honest answer is "unavailable"
-        # (None) — never an invented absence — and answering it here avoids
-        # decompressing an archive only to fail the witness on the cache copy.
-        return None
+    exact_source = getattr(index, "exact_source_stamp", None)
+    if resolved_path is not None:
+        # Its ranges must come from the resolved file itself, not the live index.
+        path = resolved_path
+    else:
+        # Default callers hold ranges for the plain inode. An archive cannot
+        # supply that witness, even if decoded to an identical cache copy.
+        if compression.archive_path(directory) is not None:
+            return None
+        path = directory / TRANSCRIPT_FILENAME
     rows, missing, remaining, unavailable = [], [], [], []
     used = 0
 
@@ -6270,7 +6401,7 @@ def read_indexed_raw_rows(
         return st.st_ino, st.st_size, st.st_mtime
 
     try:
-        with path.open("rb") as handle:
+        with path.open("rb") as handle, _verify_page_source(handle, exact_source):
             if witness(os.fstat(handle.fileno())) != source:
                 return None
             for id_ in dict.fromkeys(ids):

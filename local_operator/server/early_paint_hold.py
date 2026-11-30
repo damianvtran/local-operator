@@ -95,12 +95,12 @@ def _client_stream_id(scope: Scope) -> str | None:
 
 
 def _is_first_paint(query: bytes) -> bool:
-    """``open_frame=1`` in the query, the desktop's first-paint open.
+    """``open_frame=1`` or ``condensed=1`` in the query, the desktop's first-paint open.
 
-    A reconnect (``after_seq``, no ``open_frame``) also takes the route's hold,
+    A reconnect (``after_seq``, neither flag) also takes the route's hold,
     but has no snapshot budget at stake; it keeps today's timing.
     """
-    return any(part == b"open_frame=1" for part in query.split(b"&"))
+    return any(part in (b"open_frame=1", b"condensed=1") for part in query.split(b"&"))
 
 
 def _root(app: Any) -> Any:

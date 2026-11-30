@@ -98,10 +98,9 @@ from local_operator.tools.builtin import (
 )
 from local_operator.tools.confinement import confinement_of
 
-#: Per-call wall clock. Kernel calls are expected to be short (they replace
-#: one-shot bash snippets, not training runs); 30s catches the runaway case
-#: without punishing a slow first ``import``.
-EVAL_DEFAULT_TIMEOUT_SECONDS = 30.0
+#: Per-call wall clock. 120 s allows multi-step data/disk inspection scripts to
+#: complete without premature kernel kills while still catching true runaways.
+EVAL_DEFAULT_TIMEOUT_SECONDS = 120.0
 #: Hard cap on the caller-chosen timeout — same role as bash's: a call longer
 #: than this is a session bug, not a tool feature.
 EVAL_MAX_TIMEOUT_SECONDS = 300.0
@@ -1489,7 +1488,9 @@ async def execute_eval(
                 details={FAULT_KEY: FAULT_ABORTED},
             )
         return _lost_state_error(
-            tool_call_id, f"TIMEOUT after {params.timeout}s: kernel killed mid-run"
+            tool_call_id,
+            f"TIMEOUT after {params.timeout}s: kernel killed mid-run. "
+            "For longer disk/data scripts, pass timeout=300 or background=true.",
         )
     if crash is not None:
         _retire(kernel)
