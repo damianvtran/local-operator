@@ -493,17 +493,26 @@ async def test_a_link_only_row_carries_its_per_forge_hint(desktop):
     client, root = desktop
     _seed_urls_session(
         root,
-        ["https://codeberg.org/o/r/pulls/3", "https://ghe.example.com/o/r/pull/4"],
+        [
+            "https://bitbucket.org/o/r/pull-requests/3",
+            "https://ghe.example.com/o/r/pull/4",
+            "https://git.unconfirmed.example/o/r/pulls/5",
+        ],
     )
     body = await _settled_rows(client, root)
     rows = {row["host"]: row for row in body["rows"]}
-    assert "codeberg.org" in rows, body
-    assert rows["codeberg.org"]["link_only"] is True
-    assert rows["codeberg.org"]["link_only_hint"] == "Link only — this host isn't tracked yet."
-    assert rows["codeberg.org"]["fetch_state"] == "untracked"
+    assert "bitbucket.org" in rows, body
+    assert rows["bitbucket.org"]["link_only"] is True
+    assert rows["bitbucket.org"]["link_only_hint"] == "Link only — this host isn't tracked yet."
+    assert rows["bitbucket.org"]["fetch_state"] == "untracked"
     assert "gh CLI" in rows["ghe.example.com"]["link_only_hint"]
     assert "glab" not in rows["ghe.example.com"]["link_only_hint"]
     assert rows["ghe.example.com"]["fetch_state"] == "untracked"
+    assert "tea CLI" in rows["git.unconfirmed.example"]["link_only_hint"]
+    assert "tea login add --url https://git.unconfirmed.example" in (
+        rows["git.unconfirmed.example"]["link_only_hint"]
+    )
+    assert rows["git.unconfirmed.example"]["fetch_state"] == "untracked"
 
 
 @pytest.mark.asyncio
@@ -568,3 +577,86 @@ async def test_failed_and_stale_rows_state_themselves_not_a_sign_in(desktop):
     assert "sign in" not in (rows[7]["reason"] or "")
     assert rows[8]["fetch_state"] == "stale"
     assert rows[8]["link_only"] is False and rows[8]["summary"] is not None
+
+
+@pytest.mark.asyncio
+async def test_fetched_row_serializes_body_excerpt_without_raw_body(desktop):
+    """The listing wire projects a bounded ``summary.body_excerpt`` for hover
+    previews and never leaks the raw cached markdown ``summary.body``."""
+    client, root = desktop
+    _seed_urls_session(root, ["https://github.com/o/r/pull/42"])
+    await _settled_rows(client, root)
+    ref = parse_any("https://github.com/o/r/pull/42")
+    assert ref is not None
+    assert code_requests_cache.write_entry(
+        root,
+        {
+            "pieces": {"summary": {"raw_state": "open", "title": "Preview", "head_sha": "b" * 12}},
+            "summary": {
+                "state": "open",
+                "draft": False,
+                "title": "Preview",
+                "head_sha": "b" * 12,
+                "head_ref": "feat/preview",
+                "base_ref": "main",
+                "author": "damianvtran",
+                "created_at": 1759366800.0,
+                "updated_at": 1759366900.0,
+                "body": (
+                    "<!-- PR template -->\n"
+                    "## Summary\n"
+                    "Adds **inline** [hover previews](https://example.com) for PR pills.\n"
+                    "```python\nignored()\n```\n"
+                ),
+            },
+            "stale": False,
+            "checked_at": time.time(),
+            "fetched_at": time.time(),
+        },
+        ref=ref,
+    )
+    response = await client.get(f"/v1/desktop/sessions/{SESSION}/code-requests")
+    assert response.status_code == 200
+    rows = response.json()["result"]["rows"]
+    assert len(rows) == 1
+    summary = rows[0]["summary"]
+    assert summary["body_excerpt"] == "Summary Adds inline hover previews for PR pills."
+    assert "body" not in summary
+
+
+@pytest.mark.asyncio
+async def test_fetched_row_without_body_serializes_null_body_excerpt(desktop):
+    """R1-4: a cached summary lacking ``body`` serializes ``summary.body_excerpt`` as null."""
+    client, root = desktop
+    _seed_urls_session(root, ["https://github.com/o/r/pull/43"])
+    await _settled_rows(client, root)
+    ref = parse_any("https://github.com/o/r/pull/43")
+    assert ref is not None
+    assert code_requests_cache.write_entry(
+        root,
+        {
+            "pieces": {"summary": {"raw_state": "open", "title": "No body", "head_sha": "c" * 12}},
+            "summary": {
+                "state": "open",
+                "draft": False,
+                "title": "No body",
+                "head_sha": "c" * 12,
+                "head_ref": "feat/no-body",
+                "base_ref": "main",
+                "author": "damianvtran",
+                "created_at": 1759366800.0,
+                "updated_at": 1759366900.0,
+            },
+            "stale": False,
+            "checked_at": time.time(),
+            "fetched_at": time.time(),
+        },
+        ref=ref,
+    )
+    response = await client.get(f"/v1/desktop/sessions/{SESSION}/code-requests")
+    assert response.status_code == 200
+    rows = response.json()["result"]["rows"]
+    assert len(rows) == 1
+    summary = rows[0]["summary"]
+    assert summary["body_excerpt"] is None
+    assert "body" not in summary

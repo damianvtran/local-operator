@@ -110,8 +110,11 @@ class CodeRequestRow(BaseModel):
     evidence: list[dict[str, Any]] = Field(default_factory=list)
     first_at: float | None = None
     last_at: float | None = None
-    #: Filled by the adapter slice: ``{state, draft, title, head_sha, ci, comments,
-    #: updated_at}`` — ``comments`` is the host's comment count, null when not reported.
+    #: Filled by the adapter slice: ``{state, draft, title, head_sha, head_ref,
+    #: base_ref, author, created_at, updated_at, body_excerpt, ci, url, comments}`` —
+    #: ``body_excerpt`` is a bounded plain-text preview (never the unbounded raw
+    #: markdown body), and ``comments`` is the host's comment count, null when not
+    #: reported.
     summary: dict[str, Any] | None = None
     #: The parsed review lanes, once comments have been fetched.
     lanes: list[dict[str, Any]] | None = None
