@@ -2846,6 +2846,11 @@ class _ClientConn:
     #: cannot head-of-line block ask answers, while preserving FIFO ordering
     #: among ask mutations — see :data:`_ASK_QUEUE_OPS`.
     ask_chain: asyncio.Task[None] | None = None
+    #: The last ``steer`` admitted on this connection. Steers wait only on this
+    #: chain and any in-flight ``switch_chain`` (never on a parked prompt or
+    #: slow command on ``op_chain``), preserving FIFO among steers and switch
+    #: ordering while eliminating head-of-line stalls on busy sessions.
+    steer_chain: asyncio.Task[None] | None = None
     #: Set once the most recently admitted ``defer_ok`` switch on this
     #: connection has written its ``queued`` ack. A later deferred switch
     #: acks only after it, so acks stay in send order even though each ack
@@ -6161,16 +6166,33 @@ class RuntimeServer:
         # Queued-ask mutations wait only on the ask mutation before them, never
         # on ``op_chain`` or ``switch_chain``: see :data:`_ASK_QUEUE_OPS`.
         ask_queue = chained and not switch and op in _ASK_QUEUE_OPS
+        # Steers inject into the running turn and must never head-of-line block
+        # behind a parked prompt, slow non-switch slash command, or watch op on
+        # ``op_chain``. They still wait on earlier steers (FIFO) and any active
+        # model/effort switch on ``switch_chain``.
+        steer = chained and not switch and not ask_queue and op == "steer"
+        previous: asyncio.Task[None] | None = None
+        wait_set: set[asyncio.Task[None]] = set()
         if switch:
             previous = conn.switch_chain
+            if previous is not None:
+                wait_set.add(previous)
         elif ask_queue:
             previous = conn.ask_chain
-        else:
-            previous = conn.op_chain if chained else None
+            if previous is not None:
+                wait_set.add(previous)
+        elif steer:
+            for dep in (conn.steer_chain, conn.switch_chain):
+                if dep is not None and not dep.done():
+                    wait_set.add(dep)
+        elif chained:
+            previous = conn.op_chain
+            if previous is not None:
+                wait_set.add(previous)
 
         async def run() -> None:
-            if previous is not None:
-                await asyncio.wait({previous})
+            if wait_set:
+                await asyncio.wait(wait_set)
             # ADMITTED BEFORE IT RUNS, and released when it settles however it
             # settles: this span is what ``_shutdown_impl`` waits on so the
             # reply to an admitted request is written before the socket it
@@ -6185,11 +6207,15 @@ class RuntimeServer:
             task = asyncio.create_task(self._run_deferrable_switch(conn, frame, previous))
         else:
             task = asyncio.create_task(run())
-        if switch:
-            conn.switch_chain = task
+        if switch or steer:
+            if switch:
+                conn.switch_chain = task
+            else:
+                conn.steer_chain = task
             # The head becomes the JOIN of everything admitted so far, so an op
-            # admitted after this switch still waits for it AND for whatever
-            # the switch overtook — the chain stays transitive.
+            # admitted after this switch/steer (e.g. ``stop``, ``cancel``, or a
+            # later ``prompt``) still waits for it AND for whatever it overtook
+            # — the chain stays transitive.
             head = conn.op_chain
             if head is None or head.done():
                 conn.op_chain = task

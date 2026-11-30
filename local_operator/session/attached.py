@@ -4787,11 +4787,23 @@ class AttachedSession:
             # Step 3: Bounded owner-readiness / bind recovery (handles cold
             # sessions, remote owners, mid-recovery ``_recovering == True``,
             # and stale/retiring located records whose dial failed above).
+            if time.monotonic() >= deadline and last_error is not None:
+                break
             before_client = self._client
             before_ready = bool(getattr(self, "_ready_for_events", False))
             try:
                 await self._await_owner_ready_for_ask(deadline=deadline)
-            except (ConnectionError, OSError, TimeoutError) as exc:
+            except TimeoutError as exc:
+                # Never overwrite a concrete closed-port / refused-dial
+                # ConnectionError with a synthetic deadline-expiry TimeoutError:
+                # doing so would let _refusal_while_reconnecting misclassify a
+                # dead port whose stale record still names an alive PID as busy.
+                if not (
+                    isinstance(last_error, ConnectionError)
+                    and not getattr(last_error, "owner_alive", False)
+                ):
+                    last_error = exc
+            except (ConnectionError, OSError) as exc:
                 last_error = exc
             else:
                 client = self._client

@@ -728,6 +728,105 @@ async def _reconcile_asks_for_rpc(session: Any) -> None:
         await typed_reconcile()
 
 
+def _is_already_accepted_steer(host: Any, command_id: str) -> bool:
+    """Whether ``command_id`` is ALREADY durably admitted or accepted as a steer.
+
+    Used by :meth:`ServingSessionHandle.steer` BEFORE decoding base64/PIL image
+    blocks or taking ``_steer_admission_lock``, so client retries of an image
+    steer that already landed return ``"already admitted"`` in O(1) instead of
+    re-decoding megabytes of attachments under load.
+
+    Strictly checks ALREADY-ACCEPTED state — never a merely pending reservation
+    mid-spool (which could still fail and call ``reject``) and never a rejected
+    or recalled id (whose ``holds(command_id)`` immediately drops to False).
+    """
+    if not command_id:
+        return False
+    reservations = getattr(host, "_command_reservations", None)
+    if reservations is None:
+        return False
+    has_admitted = getattr(reservations, "_has_admitted", None)
+    if callable(has_admitted) and has_admitted(command_id):
+        mark_durable = getattr(reservations, "mark_durable", None)
+        if callable(mark_durable):
+            mark_durable(command_id)
+        accepted = getattr(host, "_accepted_steers", None)
+        if isinstance(accepted, set):
+            accepted.discard(command_id)
+        return True
+    accepted = getattr(host, "_accepted_steers", None)
+    if isinstance(accepted, set) and command_id in accepted:
+        holds = getattr(reservations, "holds", None)
+        if callable(holds) and holds(command_id):
+            return True
+        accepted.discard(command_id)
+    return False
+
+
+def _mark_steer_accepted(host: Any, command_id: str) -> None:
+    """Record ``command_id`` as accepted so duplicate retries short-circuit early."""
+    if not command_id:
+        return
+    accepted = getattr(host, "_accepted_steers", None)
+    if not isinstance(accepted, set):
+        accepted = set()
+        host._accepted_steers = accepted
+    accepted.add(command_id)
+    # Bounded cleanup: MAX_PENDING_STEERS is 32, so pruning released entries
+    # past 64 keeps this set O(active steers) over long-lived runtimes.
+    if len(accepted) > 64:
+        reservations = getattr(host, "_command_reservations", None)
+        holds = getattr(reservations, "holds", None)
+        if callable(holds):
+            for cid in list(accepted):
+                if not holds(cid):
+                    accepted.discard(cid)
+
+
+def _schedule_raise_successor_reader_on(host: Any) -> None:
+    """Coalesce best-effort wake-supervisor nudges onto one background task.
+
+    ``_raise_successor_reader`` invokes ``launchctl`` in a worker thread (15 s
+    worst case). By the time ``steer`` reaches this point the row is already
+    durable in ``inbox.jsonl`` and queued in ``Session.steer``, so awaiting
+    ``launchctl`` inline stalled busy-session steer ACKs past ``ACK_TIMEOUT_S``.
+    Single-flight coalescing keeps at most one nudge in flight (recording a
+    trailing rerun if another steer lands mid-flight) and cancels cleanly in
+    :meth:`ServingSessionHandle.dispose`.
+    """
+    if getattr(host, "_disposing", False):
+        return
+    task = getattr(host, "_raise_reader_task", None)
+    if task is not None and not task.done():
+        host._raise_reader_rerun = True
+        return
+
+    async def _runner() -> None:
+        try:
+            while not getattr(host, "_disposing", False):
+                host._raise_reader_rerun = False
+                await host._raise_successor_reader()
+                if not getattr(host, "_raise_reader_rerun", False):
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — raising the reader is best-effort
+            logger.debug("serving: background successor reader nudge failed", exc_info=True)
+        finally:
+            if getattr(host, "_raise_reader_task", None) is asyncio.current_task():
+                host._raise_reader_task = None
+
+    try:
+        spawned = asyncio.create_task(_runner())
+    except RuntimeError:
+        return
+    host._raise_reader_task = spawned
+    bg = getattr(host, "_background_tasks", None)
+    if isinstance(bg, set):
+        bg.add(spawned)
+        spawned.add_done_callback(bg.discard)
+
+
 def _file_admission_for(
     locality: str | None, capabilities: Iterable[str] | None, operation: str
 ) -> Any:
@@ -1526,6 +1625,13 @@ class ServingSessionHandle(SessionHandle):
         # a pinned property (``test_distinct_concurrent_steers_keep_fifo_order``),
         # and an ``asyncio.Lock`` hands its waiters the slot in arrival order.
         self._steer_admission_lock = asyncio.Lock()
+        # Coalesced single-flight task for best-effort wake-supervisor nudges
+        # after plain steer spools (kept off the steer ACK hot path).
+        self._raise_reader_task: asyncio.Task[None] | None = None
+        self._raise_reader_rerun: bool = False
+        # Accepted steer command_ids still live in ``_command_reservations`` so
+        # duplicate retries short-circuit before decoding images/acquiring locks.
+        self._accepted_steers: set[str] = set()
         # Prompt and steer share one identity namespace. In particular, an idle
         # projection may race a turn start and transfer the rejected prompt's
         # identity to steer rather than admitting the same producer twice.
@@ -2490,6 +2596,12 @@ class ServingSessionHandle(SessionHandle):
         to ``self._session`` so the ordering (deny gates first) stays in one
         place and hosts cannot forget the claim release."""
         self._disposing = True
+        self._raise_reader_rerun = False
+        raise_task = getattr(self, "_raise_reader_task", None)
+        if raise_task is not None and not raise_task.done():
+            raise_task.cancel()
+            await asyncio.gather(raise_task, return_exceptions=True)
+        self._raise_reader_task = None
         # THE RETRY LADDER ENDS WITH THE RUNTIME (R7). A pending attempt sleeps
         # up to the ladder's last delay, and a runtime that is going away must
         # not keep a task — or a banner scheduled behind it — alive afterwards.
@@ -2561,6 +2673,7 @@ class ServingSessionHandle(SessionHandle):
                 grant.cancel()
         self._unsubscribe_admitted_commands()
         self._command_reservations.clear()
+        self._accepted_steers.clear()
         await self._session.dispose()
 
     def is_busy(self, *, _exclude_task: asyncio.Task[Any] | None = None) -> bool:
@@ -6131,6 +6244,12 @@ class ServingSessionHandle(SessionHandle):
         # ``input_surface``: see ``prompt`` — the ADR 0009 origin of this steer.
         self._check_loop_thread()
         command_id = command_id or str(uuid.uuid4())
+        # Duplicate retry fast-path: if this ``command_id`` is ALREADY accepted
+        # (durable in transcript or live-accepted in ``_command_reservations``),
+        # return immediately BEFORE decoding base64/PIL images or waiting on
+        # ``_steer_admission_lock``.
+        if _is_already_accepted_steer(self, command_id):
+            return "already admitted"
         # Bounded BEFORE the reservation, deliberately: the bound is a thread
         # hop, and awaiting between reserving a producer identity and handing
         # the steer to the session would open a suspension point inside that
@@ -6200,11 +6319,17 @@ class ServingSessionHandle(SessionHandle):
                 )
             )
             receipt, raise_successor = await self._await_steer_admission(admission)
-        # OUTSIDE the lock: raising the read side is a ``launchctl`` hop (15 s
-        # worst case), and holding the arrival-order mutex across it would
-        # serialize every other steer behind a system call.
+        # OUTSIDE the lock and OFF the ACK path: raising the read side is a
+        # ``launchctl`` hop (15 s worst case). The row is already durable in
+        # ``inbox.jsonl`` and queued on ``Session.steer``, so coalesce the
+        # best-effort nudge onto a single background task instead of blocking
+        # the steer ACK.
         if raise_successor:
-            await self._raise_successor_reader()
+            scheduler = getattr(self, "_schedule_raise_successor_reader", None)
+            if callable(scheduler):
+                scheduler()
+            else:
+                _schedule_raise_successor_reader_on(self)
         return receipt
 
     async def _await_steer_admission(
@@ -6261,6 +6386,10 @@ class ServingSessionHandle(SessionHandle):
         from local_operator.wakes.spooled import _raise_reader
 
         await asyncio.to_thread(_raise_reader, config_dir(), directory.name)
+
+    def _schedule_raise_successor_reader(self) -> None:
+        """Fire-and-forget coalesced wrapper around :meth:`_raise_successor_reader`."""
+        _schedule_raise_successor_reader_on(self)
 
     async def _admit_steer(
         self,
@@ -6441,6 +6570,7 @@ class ServingSessionHandle(SessionHandle):
             self._command_reservations.reject(command_id)
             raise
         self._command_reservations.accept(command_id)
+        _mark_steer_accepted(self, command_id)
         self._projection.queued_count += 1
         # Register the echo under the id the session will actually announce, so
         # the drain's MessageStartEvent upgrades THIS row rather than being
@@ -9415,6 +9545,9 @@ class ServingSessionHandle(SessionHandle):
         if not recalled:
             raise ValueError("that steering message is no longer queued")
         self._command_reservations.reject(command_id)
+        accepted = getattr(self, "_accepted_steers", None)
+        if isinstance(accepted, set):
+            accepted.discard(command_id)
         # THE SPOOL IS THE OTHER HALF OF THE RETRACTION: every accepted steer is
         # spooled before it is acknowledged, so dropping only the live queue entry
         # would let a successor deliver the message the user just recalled.
