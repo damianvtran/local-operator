@@ -60,6 +60,13 @@ import pytest
 from local_operator import update as update_mod
 from local_operator.session.runtime import registry
 from tests.e2e.harness import NO_NOTIFY_ENV
+from tests.e2e.test_runtime_refresh_e2e import (
+    ARMED_HOLD_S,
+    _parked_bash_pgid,
+    _parked_sleep_pids,
+    _reap_parked_bash,
+    _release_parked_sleep,
+)
 from tests.e2e.watchdog import bounded
 
 pytestmark = pytest.mark.e2e
@@ -70,12 +77,6 @@ pytestmark = pytest.mark.e2e
 #: ref-only comparison necessary.
 OLD = "46a4e9b1234567890abcdef"
 NEW = "f4a70b991234567890abcdef"
-
-#: The wake text hands the mock provider a REAL ``bash sleep`` tool call
-#: (``MockClient``'s ``[bash:N]`` marker). It is the only way to park an
-#: assembled runtime on a wait-shaped tool from outside, which is what makes
-#: "the swap landed while the runtime was busy" a fact rather than a hope.
-BUSY_TEXT = "hold this turn open [bash:8]"
 
 
 def _env(config: Path, session_id: str) -> dict[str, str]:
@@ -386,11 +387,19 @@ def _incidents(directory: Path) -> list[str]:
 
 
 def _reap(child: subprocess.Popen[bytes]) -> None:
+    # The runtime was started in its own session; reap its exact group even
+    # if the leader has already exited while a descendant still holds it open.
     try:
-        child.terminate()
+        os.killpg(child.pid, 15)
         child.wait(timeout=20)
-    except Exception:  # noqa: BLE001 — a test teardown must not raise
-        child.kill()
+    except ProcessLookupError:
+        child.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, 9)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=20)
 
 
 def _install_new_generation() -> Path:
@@ -406,20 +415,11 @@ def _install_new_generation() -> Path:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and signals")
 def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> None:
-    """The incident prevented: the fleet stays up while the install proceeds.
+    """Two installs and their retention passes complete without waiting for a turn.
 
-    A runtime parked on a real ``bash`` tool (``sleep 8``, issued by the mock
-    provider) must survive a real install-and-flip of a NEW generation: the
-    promotion lands in its OWN tree and moves a pointer, never rewriting the
-    imports of this process, so busy admission is unnecessary and the install
-    SUCCEEDS while the fleet is busy. The old runtime keeps its pid, its
-    current and its ROOT, and its in-flight turn FINISHES (the runtime returns
-    to not-busy) without the process dying — asserted on what the operator
-    would have lost: the same pid, a turn that finishes, and NO
-    ``runtime-killed`` / ``install-mid-update`` incident. This is the operator
-    decision recorded on the branch: 24x7 users must still update, so central
-    components promote promptly, a running session keeps running and rolls onto
-    the new build at its own idle, and a NEW start uses the new build at once.
+    A real bash tool holds the turn open through both promotions. The second
+    retention pass must keep the runtime's original tree on the strength of
+    its record, not because it was current or the target of the previous flip.
 
     The child is launched through ``<gen>/tools/local-operator/bin/python3``
     (see :func:`_spawn`), and the tree it started from is asserted from the
@@ -447,11 +447,25 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
     config = layout_home
     session_id = "genbusy001"
     directory = _seed(config, session_id)
+    with (config / "config.yml").open("a", encoding="utf-8") as config_file:
+        config_file.write(
+            "  tool_approval_mode: auto\n  update:\n    auto_prune: true\n    keep_generations: 0\n"
+        )
     first = _plain_generation("20260101T000000Z-old", Path(sys.prefix))
+    # An unmarked tree would get the in-flight install protection and could
+    # survive pruning even if the live runtime's reference were ignored.
+    old_marker = first / "tools" / "local-operator" / ".lop-source"
+    old_stamp = f"{OLD} old\n"
+    old_marker.write_text(old_stamp, encoding="utf-8")
+    # Control: a completed, unreferenced generation should actually be removed,
+    # so neither an inactive retention tail nor a keep-everything policy passes.
+    unused = _plain_generation("20251231T000000Z-unused", Path(sys.prefix))
+    (unused / "tools" / "local-operator" / ".lop-source").write_text(old_stamp, encoding="utf-8")
     update_mod.flip_pointer(first)
     update_mod.write_stable_launchers(first)
 
     child = _spawn(config, session_id, first)
+    parked_pgid = None
     try:
         record = _wait_for_record(config, session_id)
         assert record.pid == child.pid
@@ -472,63 +486,58 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
         )
         assert recorded, "the fixture must point at a tree with this distribution in it"
 
-        sent = _wake(config, session_id, BUSY_TEXT)
+        sent = _wake(config, session_id, f"hold this turn open [bash:{ARMED_HOLD_S}]")
         assert sent.returncode == 0, sent.stdout + sent.stderr
-        _wait_for(config, session_id, lambda found: found.busy, timeout=90, what="a busy runtime")
-        assert child.poll() is None, "the runtime died before the swap"
-
-        # Immutable generations make busy admission unnecessary: the promotion
-        # lands in its OWN tree and moves the POINTER, so it never rewrites the
-        # imports of a running process. The install therefore SUCCEEDS while this
-        # runtime is genuinely busy (a live ``bash`` turn), and the real
-        # install-and-flip machinery below is exercised as-is — no stub, no
-        # force, no admission fixture suppression. The mutable/in-place refusal
-        # (``_admit_install``) is deliberately NOT on this path; it is kept for
-        # the pip/pipx shape only (``perform_upgrade``).
-        second = _install_new_generation()
-        print(
-            f"ACTUAL busy install succeeded; pid={child.pid} old_current={first.name} "
-            f"new_current={second.name}"
-        )
-        assert second != first
-        # The NEW generation becomes current promptly, so a fresh start resolves
-        # it at once — the convergence half of the operator decision. ``current``
-        # is narrowed to a non-optional local: pyright cannot know the real
-        # promotion above left the pointer resolvable, and the assertion is what
-        # says so (the ``.name`` read was redundant with the equality).
-        current = update_mod.current_generation()
-        assert current is not None, "the pointer must resolve after a real promotion"
-        assert current == second
-        # But the OLD runtime is left entirely alone: same pid, still alive, still
-        # on the root it launched from. A promotion must not move a live runtime's
-        # world out from under it.
-        assert child.poll() is None, "the runtime died during the install and flip"
-        assert _wait_for_record(config, session_id).pid == record.pid
-        assert (
-            Path(_wait_for_record(config, session_id).install_root).resolve() == launched_from
-        ), "the swap moved the runtime's own view of its install root"
-        assert _incidents(directory) == [], "an install must not cut a turn off"
-
-        # A fresh resolution of the pointer - what a NEW engage does - names the
-        # new generation's own interpreter, resolved CONCRETELY, so the fleet
-        # converges onto it one start at a time rather than through the mutable
-        # link.
-        resolved = update_mod.current_interpreter()
-        assert resolved is not None, "the pointer must resolve after a real promotion"
-        # The generation's OWN interpreter path, spelled concretely rather than
-        # through ``current`` — the same value a fresh spawn would hand the child.
-        assert resolved == second / "tools" / "local-operator" / "bin" / "python3"
-
-        # The in-flight turn FINISHES rather than being cut off, and the process
-        # it runs in is the SAME process: no successor was spawned under it, no
-        # incident was recorded, and the old runtime is STILL ALIVE once it goes
-        # idle - it rolls onto the new build at its own next idle, it is not
-        # killed the moment it stops being busy.
         _wait_for(
+            config,
+            session_id,
+            lambda found: found.busy and _parked_sleep_pids(child.pid, ARMED_HOLD_S),
+            timeout=90,
+            what="the runtime to enter its bash tool",
+        )
+        parked = _parked_sleep_pids(child.pid, ARMED_HOLD_S)
+        assert parked, "the turn must still be executing bash before the first promotion"
+        parked_pgid = _parked_bash_pgid(child)
+        assert parked_pgid is not None, "the parked tool must own a detached process group"
+
+        previous = first
+        for _ in range(2):
+            promoted = _install_new_generation()
+            assert promoted not in (first, previous)
+            assert update_mod.current_generation() == promoted
+            assert (
+                update_mod.current_interpreter()
+                == promoted / "tools" / "local-operator" / "bin" / "python3"
+            )
+            plan = update_mod.reclaim_after_promotion(promoted, previous=previous)
+            assert plan is not None and plan.references_complete, plan
+            if previous == first:
+                assert plan.removed == (unused,) and not unused.exists(), plan
+            kept = [decision.reason for decision in plan.kept if decision.path == first]
+            assert kept == ["a live or saved session record names it"], plan
+            assert old_marker.read_text(encoding="utf-8") == old_stamp
+
+            # The very same in-flight tool must still be running when the whole
+            # update tail returns: a busy flag alone can lag an ended turn.
+            assert child.poll() is None, "the runtime died during the promotion"
+            assert _parked_sleep_pids(child.pid, ARMED_HOLD_S) == parked
+            live = _wait_for_record(config, session_id)
+            assert live.pid == child.pid
+            assert Path(live.install_root).resolve() == launched_from
+            assert live.busy
+            assert _incidents(directory) == [], "an install must not cut a turn off"
+            print(f"ACTUAL busy install and reclaim: pid={child.pid} current={promoted.name}")
+            previous = promoted
+
+        assert _release_parked_sleep(child.pid, ARMED_HOLD_S) == len(parked)
+
+        # This editable fixture cannot retire at idle (see the docstring), so
+        # the same runtime must still own the session when the turn finishes.
+        idle = _wait_for(
             config, session_id, lambda found: not found.busy, timeout=120, what="the turn to finish"
         )
         assert child.poll() is None, "the runtime left after its turn"
-        assert _wait_for_record(config, session_id).pid == child.pid
+        assert idle.pid == child.pid
         assert _incidents(directory) == [], "an install must not cut a turn off"
         # And the tree it was launched from is untouched: the install wrote a
         # NEW generation, not over this one. The same path, still the same tree,
@@ -537,7 +546,7 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
         # head 57523116f) because the runner's interpreter is not in a venv.
         assert (first / "tools" / "local-operator").resolve() == launched_from
         assert (
-            Path(_wait_for_record(config, session_id).install_root).resolve() == launched_from
+            Path(idle.install_root).resolve() == launched_from
         ), "the swap moved the runtime's own view of its install root"
         assert site_packages.is_dir(), "the running generation's site-packages vanished"
         assert (
@@ -547,7 +556,10 @@ def test_a_busy_runtime_survives_a_real_install_and_flip(layout_home: Path) -> N
             == recorded
         ), "the install wrote over the tree the runtime is importing from"
     finally:
-        _reap(child)
+        try:
+            _reap_parked_bash(child, parked_pgid)
+        finally:
+            _reap(child)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and signals")
