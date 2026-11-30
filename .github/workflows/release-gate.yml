@@ -128,6 +128,7 @@ jobs:
           name: release-gate-wheel
           path: dist/release-gate/*.whl
           retention-days: 1
+          overwrite: true
 
   # Smoke-test the single shared wheel artifact on every declared interpreter.
   release-artifact:

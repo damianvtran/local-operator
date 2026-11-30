@@ -23,6 +23,7 @@ Stdlib only, so a broken install never decides what gets type-checked.
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
 import os
 import re
@@ -97,12 +98,19 @@ def _module_name(rel: str) -> str | None:
     return ".".join(parts)
 
 
-def _direct_imported_modules(text: str) -> set[str]:
+def _add_with_ancestors(modules: set[str], dotted: str) -> None:
+    parts = dotted.split(".")
+    for idx in range(1, len(parts) + 1):
+        modules.add(".".join(parts[:idx]))
+
+
+def _regex_imported_modules(text: str) -> set[str]:
+    """Fallback single-line extractor used only when a file fails `ast.parse`."""
     modules: set[str] = set()
     for match in _IMPORT_LINE_RE.finditer(text):
         from_mod, from_names, imp_names = match.groups()
         if from_mod:
-            modules.add(from_mod)
+            _add_with_ancestors(modules, from_mod)
             if from_names:
                 for item in from_names.split(","):
                     name = item.strip().split(" as ", 1)[0].strip().strip("()")
@@ -112,68 +120,220 @@ def _direct_imported_modules(text: str) -> set[str]:
             for item in imp_names.split(","):
                 name = item.strip().split(" as ", 1)[0].strip()
                 if name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", name):
-                    modules.add(name)
+                    _add_with_ancestors(modules, name)
     return modules
 
 
+def direct_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
+    """Return dotted module names directly imported by Python source ``text``.
+
+    Uses ``ast.parse`` so multiline parenthesized ``from pkg import (...)``,
+    ``if TYPE_CHECKING:`` blocks, lazy function-local imports, and relative
+    imports (``from .store import ...``, ``from ..pkg import ...``, resolved
+    against ``rel``) are all captured accurately. Shared with
+    ``scripts/merge_gate_plan.py`` (stdlib-only so both scripts remain runnable
+    standalone when extracted from trusted ``HEAD^1``).
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return _regex_imported_modules(text)
+
+    pkg_parts: list[str] | None = None
+    if rel:
+        norm_rel = rel.replace("\\", "/").removeprefix("./")
+        pkg_parts = norm_rel.split("/")[:-1]
+
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name:
+                    _add_with_ancestors(modules, alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                if pkg_parts is None:
+                    continue
+                up = node.level - 1
+                if up > len(pkg_parts):
+                    continue
+                base_parts = pkg_parts[: len(pkg_parts) - up] if up else list(pkg_parts)
+                if node.module:
+                    base_parts.extend(node.module.split("."))
+                from_mod = ".".join(base_parts)
+            else:
+                from_mod = node.module or ""
+
+            if from_mod:
+                _add_with_ancestors(modules, from_mod)
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        modules.add(f"{from_mod}.{alias.name}")
+            else:
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        modules.add(alias.name)
+    return modules
+
+
+def _direct_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
+    return direct_imported_modules(text, rel=rel)
+
+
+def _git_env() -> dict[str, str]:
+    # Prevent partial clones / promisor remotes from hanging on network fetches
+    # when verifying a missing commit SHA; non-interactive fail-open is required.
+    env = dict(os.environ)
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def _repo_python_files(root: Path, excludes: Sequence[str]) -> list[str]:
-    proc = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "ls-files", "-z", "--", "*.py"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        timeout=GIT_TIMEOUT_S,
-        check=False,
-    )
-    if proc.returncode == 0:
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "ls-files", "-z", "--", "*.py"],
+            cwd=root,
+            env=_git_env(),
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        proc = None
+    if proc is not None and proc.returncode == 0:
         candidates = [p for p in proc.stdout.split("\0") if p and (root / p).is_file()]
     else:
         candidates = [p.relative_to(root).as_posix() for p in root.rglob("*.py") if p.is_file()]
     return sorted(p for p in candidates if not _is_excluded(p, excludes))
 
 
+def _build_prefilter(
+    target_modules: set[str],
+    changed_paths: Sequence[str] = (),
+) -> tuple[tuple[tuple[str, str | None, str | None], ...], tuple[str, ...]]:
+    """Build mathematically sound substring/path prefilters for ``target_modules``.
+
+    Any file outside ``a/b/`` that statically imports ``a.b.c`` must name BOTH
+    ``b`` and ``c`` in its source text (even via relative ``from ..b import c``);
+    only files inside ``a/b/`` can omit ``b`` via ``from .c`` / ``from ..c``.
+    Files inside an edited package's ``__init__.py`` directory can also omit
+    the package name via ``from . import X``.
+    """
+    filters: list[tuple[str, str | None, str | None]] = []
+    for mod in sorted(target_modules):
+        parts = mod.split(".")
+        stem = parts[-1]
+        if len(parts) >= 2:
+            filters.append((stem, parts[-2], "/".join(parts[:-1]) + "/"))
+        else:
+            filters.append((stem, None, None))
+    init_pkg_prefixes = tuple(
+        sorted(
+            {rel[: -len("__init__.py")] for rel in changed_paths if rel.endswith("/__init__.py")}
+        )
+    )
+    return tuple(filters), init_pkg_prefixes
+
+
+def _may_import_target(
+    rel: str,
+    text: str,
+    filters: Sequence[tuple[str, str | None, str | None]],
+    init_pkg_prefixes: Sequence[str],
+) -> bool:
+    if init_pkg_prefixes and any(rel.startswith(prefix) for prefix in init_pkg_prefixes):
+        return True
+    for stem, parent, parent_dir in filters:
+        if stem not in text:
+            continue
+        if (
+            parent is None
+            or parent in text
+            or (parent_dir is not None and rel.startswith(parent_dir))
+        ):
+            return True
+    return False
+
+
 def _depth1_importers(root: Path, changed_py: Sequence[str], excludes: Sequence[str]) -> set[str]:
-    target_modules = {m for rel in changed_py if (m := _module_name(rel))}
+    changed_set = set(changed_py)
+    target_modules = {m for rel in changed_set if (m := _module_name(rel))}
     if not target_modules:
         return set()
-    stems = tuple({m.rsplit(".", 1)[-1] for m in target_modules})
+    filters, init_pkg_prefixes = _build_prefilter(target_modules, tuple(changed_set))
     importers: set[str] = set()
     for rel in _repo_python_files(root, excludes):
-        if rel in changed_py:
+        if rel in changed_set:
             continue
         try:
             text = (root / rel).read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if not any(stem in text for stem in stems):
+        if not _may_import_target(rel, text, filters, init_pkg_prefixes):
             continue
-        if _direct_imported_modules(text) & target_modules:
+        if direct_imported_modules(text, rel=rel) & target_modules:
             importers.add(rel)
     return importers
 
 
-def _git_diff_names(
-    root: Path,
-    base: str,
-    head: str,
-    *,
-    flags: Sequence[str] = (),
-    pathspecs: Sequence[str] = (),
-) -> list[str] | None:
-    cmd = ["git", "-c", "core.quotePath=false", "diff", "-z", "--name-only", *flags, base, head]
-    if pathspecs:
-        cmd.extend(["--", *pathspecs])
-    proc = subprocess.run(
-        cmd,
-        cwd=root,
-        capture_output=True,
-        text=True,
-        timeout=GIT_TIMEOUT_S,
-        check=False,
-    )
+def _verify_commit(root: Path, rev: str) -> bool:
+    """Return True only when ``rev`` resolves locally to a real commit object."""
+    try:
+        verify = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            cwd=root,
+            env=_git_env(),
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return verify.returncode == 0
+
+
+def _git_diff_changed_paths(root: Path, base: str, head: str) -> list[str] | None:
+    """Return all changed paths between ``base`` and ``head`` (both sides of renames).
+
+    Uses ``--name-status -z -M`` so deleted (``D``) and renamed (``R``) modules
+    keep their old paths for reverse-importer lookup. Returns ``None`` on any
+    git error or timeout so callers fail open to ``mode="full"``.
+    """
+    cmd = ["git", "-c", "core.quotePath=false", "diff", "--name-status", "-z", "-M", base, head]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=root,
+            env=_git_env(),
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if proc.returncode != 0:
         return None
-    return [p for p in proc.stdout.split("\0") if p]
+    parts = [p for p in proc.stdout.split("\0") if p]
+    paths: list[str] = []
+    idx = 0
+    while idx < len(parts):
+        status = parts[idx]
+        code = status[:1]
+        if code in ("R", "C") and idx + 2 < len(parts):
+            if code == "R":
+                paths.append(parts[idx + 1])
+            paths.append(parts[idx + 2])
+            idx += 3
+        elif idx + 1 < len(parts):
+            paths.append(parts[idx + 1])
+            idx += 2
+        else:
+            break
+    return sorted(set(p.replace("\\", "/").removeprefix("./") for p in paths if p))
 
 
 def select(
@@ -195,22 +355,14 @@ def select(
         )
 
     if all_changed is None:
-        verify = subprocess.run(
-            ["git", "rev-parse", "--verify", base],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
-        )
-        if verify.returncode != 0:
+        if not _verify_commit(root, base):
             return PyrightScope(
                 mode="full",
                 reason=f"{base} unresolvable (fail-open)",
                 files=(),
                 benchmarks_changed=True,
             )
-        all_changed = _git_diff_names(root, base, head)
+        all_changed = _git_diff_changed_paths(root, base, head)
         if all_changed is None:
             return PyrightScope(
                 mode="full",
@@ -219,7 +371,7 @@ def select(
                 benchmarks_changed=True,
             )
 
-    changed_list = [p for p in all_changed if p]
+    changed_list = [p.replace("\\", "/").removeprefix("./") for p in all_changed if p]
     if not changed_list:
         return PyrightScope(
             mode="full",
@@ -239,26 +391,25 @@ def select(
             benchmarks_changed=True,
         )
 
-    if existing_py_changed is None:
-        raw_py = _git_diff_names(
-            root, base, head, flags=("--diff-filter=ACMR",), pathspecs=("*.py",)
-        )
-        if raw_py is None:
-            return PyrightScope(
-                mode="full",
-                reason="git diff *.py failed (fail-open)",
-                files=(),
-                benchmarks_changed=True,
-            )
-        existing_py_changed = [p for p in raw_py if (root / p).is_file()]
-
     excludes = _load_pyright_excludes(root)
-    changed_py = sorted(
-        p
-        for p in existing_py_changed
-        if p.endswith(".py") and (root / p).is_file() and not _is_excluded(p, excludes)
+    # Include deleted and renamed-from `.py` paths when looking up reverse
+    # importers so callers with newly broken `reportMissingImports` are still
+    # type-checked, while passing ONLY files that still exist on disk to pyright.
+    py_candidates = sorted(
+        {
+            p
+            for p in (
+                *changed_list,
+                *(
+                    p.replace("\\", "/").removeprefix("./")
+                    for p in (existing_py_changed or ())
+                    if p
+                ),
+            )
+            if p.endswith(".py") and not _is_excluded(p, excludes)
+        }
     )
-    if not changed_py:
+    if not py_candidates:
         return PyrightScope(
             mode="none",
             reason=f"0 unexcluded .py files in diff ({len(changed_list)} path(s) changed)",
@@ -266,8 +417,20 @@ def select(
             benchmarks_changed=benchmarks_changed,
         )
 
-    importers = _depth1_importers(root, changed_py, excludes)
-    targets = tuple(sorted(set(changed_py) | importers))
+    existing_py = sorted(p for p in py_candidates if (root / p).is_file())
+    importers = _depth1_importers(root, py_candidates, excludes)
+    targets = tuple(sorted(set(existing_py) | importers))
+    if not targets:
+        return PyrightScope(
+            mode="none",
+            reason=(
+                f"0 surviving .py files and 0 depth-1 importers "
+                f"({len(py_candidates)} deleted .py path(s))"
+            ),
+            files=(),
+            benchmarks_changed=benchmarks_changed,
+        )
+
     if len(targets) > MAX_SCOPED_FILES:
         return PyrightScope(
             mode="full",
@@ -279,9 +442,14 @@ def select(
             benchmarks_changed=benchmarks_changed,
         )
 
+    deleted_count = len(py_candidates) - len(existing_py)
+    deleted_note = f" + {deleted_count} deleted/renamed .py path(s)" if deleted_count else ""
     return PyrightScope(
         mode="changed",
-        reason=f"{len(changed_py)} changed .py file(s) + {len(importers)} depth-1 importer(s)",
+        reason=(
+            f"{len(existing_py)} changed .py file(s){deleted_note} + "
+            f"{len(importers)} depth-1 importer(s)"
+        ),
         files=targets,
         benchmarks_changed=benchmarks_changed,
     )

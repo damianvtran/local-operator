@@ -5463,6 +5463,9 @@ def _eval_ci_concurrency(
                 if name == "startsWith":
                     assert len(args) == 2
                     return str(args[0]).startswith(str(args[1]))
+                if name == "contains":
+                    assert len(args) == 2
+                    return str(args[1]).lower() in str(args[0]).lower()
                 if name == "format":
                     assert len(args) >= 1
                     return str(args[0]).format(*args[1:])
@@ -5509,9 +5512,16 @@ def _ci_concurrency_problems(concurrency: Mapping[str, Any]) -> list[str]:
         ref="refs/heads/main",
         event_name="push",
         sha="dddd4444",
-        commit_message="chore(release): bump version to 0.99.1 (#4251)",
+        commit_message="Merge pull request #4251\n\nchore(release): bump version to 0.99.1",
     )
-    if g_rel1 == "ci-main" or "cccc3333" not in g_rel1 or g_rel1 == g_rel2 or c_rel1:
+    if (
+        g_rel1 == "ci-main"
+        or g_rel2 == "ci-main"
+        or "cccc3333" not in g_rel1
+        or "dddd4444" not in g_rel2
+        or g_rel1 == g_rel2
+        or c_rel1
+    ):
         problems.append(
             "chore(release) pushes on main must be isolated per SHA with cancel=false, "
             f"got {g_rel1!r}/{g_rel2!r} cancel={c_rel1}"
@@ -5863,12 +5873,210 @@ def test_ci_and_full_suite_use_uv_with_cache() -> None:
 
 
 def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
-    """PR type-check scopes pyright to changed .py files + depth-1 importers via pyright_scope."""
+    """PR type-check runs trusted base `pyright_scope.py` and fails open to `mode=full`."""
     steps = _steps("type-check")
     selector = next((s for s in steps if s.get("id") == "pyright_targets"), None)
     assert selector is not None, "type-check missing pyright_targets selector step"
-    assert "scripts/pyright_scope.py" in str(selector.get("run", ""))
+    run_script = str(selector.get("run", ""))
+    assert "scripts/pyright_scope.py" in run_script
+    assert 'git show "$base:scripts/pyright_scope.py"' in run_script
+    assert "$RUNNER_TEMP/pyright_scope.py" in run_script
+    assert "mode=full" in run_script
     pyright_step = next((s for s in steps if s.get("name") == "Run pyright"), None)
     assert pyright_step is not None
     assert "xargs -0 pyright <" in str(pyright_step.get("run", ""))
     assert "pyright --" not in str(pyright_step.get("run", ""))
+
+
+def test_release_gate_and_ci_unsuffixed_artifact_uploads_enable_overwrite() -> None:
+    """Unsuffixed `upload-artifact@v7` steps must set `overwrite: true` for reruns."""
+    release_gate_yml = REPO / ".github" / "workflows" / "release-gate.yml"
+    rg_jobs = yaml.safe_load(release_gate_yml.read_text(encoding="utf-8"))["jobs"]
+    rg_uploads = [
+        (job_id, step)
+        for job_id, job in rg_jobs.items()
+        for step in job.get("steps", [])
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert rg_uploads, "release-gate.yml should upload its shared release wheel"
+    for job_id, step in rg_uploads:
+        assert step.get("with", {}).get("overwrite") is True, (
+            f"release-gate.yml:{job_id} upload {step['with'].get('name')!r} "
+            "must set overwrite: true so Re-run all jobs does not hit HTTP 409"
+        )
+
+    ci_jobs = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))["jobs"]
+    for job_id, job in ci_jobs.items():
+        for step in job.get("steps", []):
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                name = str(step.get("with", {}).get("name", ""))
+                if "${{ github.run_attempt }}" not in name:
+                    assert (
+                        step.get("with", {}).get("overwrite") is True
+                    ), f"ci.yml:{job_id} unsuffixed upload {name!r} must set overwrite: true"
+
+
+def test_ci_concurrency_matches_merge_commit_releases() -> None:
+    """ci.yml concurrency uses `contains(..., 'chore(release)')` like release-gate.yml."""
+    ci_doc = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
+    group = str(ci_doc["concurrency"]["group"])
+    assert "contains(github.event.head_commit.message, 'chore(release)')" in group
+    assert "startsWith(github.event.head_commit.message, 'chore(release)')" not in group
+
+
+def test_full_suite_run_full_suite_label_forces_all_flags_and_merge_gate_enforces_tier3b(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-2: `run-full-suite` on a Tier 0 diff must emit unit=true/tui=true and run tests."""
+    full_doc = yaml.safe_load(FULL_SUITE_YML.read_text(encoding="utf-8"))
+    changes_steps = full_doc["jobs"]["changes"]["steps"]
+    classify_step = next(s for s in changes_steps if s.get("id") == "classify")
+    classify_run = str(classify_step.get("run", ""))
+    assert "run-full-suite" in classify_run
+    assert "--all" in classify_run
+
+    # Execute the real `classify` shell step on a throwaway git repo with a docs-only diff
+    # carrying `run-full-suite` to prove `unit=true` and `tui=true` are emitted.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "ci_scope.py").write_text(
+        (REPO / "scripts" / "ci_scope.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "guide.md").write_text("v1\n", encoding="utf-8")
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PATH": os.environ["PATH"],
+    }
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, env=git_env, check=True)
+    (repo / "docs" / "guide.md").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "docs/guide.md"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "docs edit"], cwd=repo, env=git_env, check=True)
+
+    gh_out = tmp_path / "gh_output.txt"
+    gh_sum = tmp_path / "gh_summary.md"
+    runner_tmp = tmp_path / "runner_tmp"
+    runner_tmp.mkdir()
+    # Provide a PATH containing the current Python interpreter as both `python` and `python3`.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    step_env = {
+        **git_env,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_WORKSPACE": str(repo),
+        "GITHUB_OUTPUT": str(gh_out),
+        "GITHUB_STEP_SUMMARY": str(gh_sum),
+        "RUNNER_TEMP": str(runner_tmp),
+        "PR_LABELS_JSON": '["ready-to-merge", "run-full-suite"]',
+        "LANE_TIER": "3b",
+    }
+    proc = subprocess.run(
+        ["bash", "-c", classify_run],
+        cwd=repo,
+        env=step_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    emitted = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+    assert emitted["unit"] == "true", emitted
+    assert emitted["tui"] == "true", emitted
+
+    # Execute the real `merge-gate` verification step to prove `tier=3b` refuses skipped jobs.
+    merge_gate_step = next(
+        s
+        for s in full_doc["jobs"]["merge-gate"]["steps"]
+        if s.get("name") == "Report the merge-gate tier and verify verdict"
+    )
+    mg_run = str(merge_gate_step["run"])
+    base_mg_env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "mg_summary.md"),
+        "TIER": "3b",
+        "LANE": "full",
+        "UNIT": "true",
+        "RUN_UNIT": "true",
+        "RUN_E2E": "true",
+        "SHARDS_JSON": "[0, 1, 2, 3, 4, 5]",
+        "E2E_MODE": "full",
+        "REASON": "Tier 3B: PR carries run-full-suite label",
+        "PLANNER_BASE": "abc",
+        "PLANNER_BLOB": "def",
+        "PRECONDITION_RESULT": "success",
+        "RELEASE_BUMP_SKIP": "false",
+        "COVERAGE_RESULT": "skipped",
+    }
+    bad_test = subprocess.run(
+        ["bash", "-c", mg_run],
+        env={**base_mg_env, "TEST_RESULT": "skipped", "E2E_RESULT": "success"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_test.returncode != 0, "tier=3b must fail when test=skipped"
+    bad_e2e = subprocess.run(
+        ["bash", "-c", mg_run],
+        env={**base_mg_env, "TEST_RESULT": "success", "E2E_RESULT": "skipped"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_e2e.returncode != 0, "tier=3b must fail when tui-e2e=skipped"
+    good = subprocess.run(
+        ["bash", "-c", mg_run],
+        env={**base_mg_env, "TEST_RESULT": "success", "E2E_RESULT": "success"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert good.returncode == 0, (good.stdout, good.stderr)
+
+
+def test_local_check_changed_runs_folded_i18n_and_budget_checks() -> None:
+    """MINOR-1: folding i18n and context-budget into `lint` preserves local gate commands."""
+    scope = _scope()
+    lint_evidence = _tool_key(_job_evidence("lint"))
+    for flag, cmds in scope.LINT_FLAG_COMMANDS.items():
+        assert flag in scope.JOB_FLAGS["lint"]
+        for cmd in cmds:
+            tool = _tool_key(scope._invoked_tool(cmd))
+            assert tool in lint_evidence, (flag, cmd, tool)
+
+    i18n_flags = scope.classify(["i18n/audit-history.json"])
+    assert i18n_flags["i18n"] is True
+    i18n_scoped = scope.scope_plan(["lint"], ["i18n/audit-history.json"], REPO).commands()
+    i18n_cmds = scope._commands_for_run(["lint"], i18n_flags, i18n_scoped)
+    for cmd in scope.LINT_FLAG_COMMANDS["i18n"]:
+        assert cmd in i18n_cmds["lint"]
+
+    budget_flags = scope.classify(["scripts/bench_context_budget.py"])
+    assert budget_flags["budget"] is True
+    budget_cmds = scope._commands_for_run(
+        ["lint"],
+        budget_flags,
+        {"lint": (".venv/bin/python -m flake8 scripts/bench_context_budget.py",)},
+    )
+    for cmd in scope.LINT_FLAG_COMMANDS["budget"]:
+        assert cmd in budget_cmds["lint"]
+
+    tests_only_flags = scope.classify(["tests/unit/test_ci_hygiene.py"])
+    assert tests_only_flags["i18n"] is False and tests_only_flags["budget"] is False
+    tests_only_cmds = scope._commands_for_run(
+        ["lint"],
+        tests_only_flags,
+        {"lint": (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)},
+    )
+    assert tests_only_cmds["lint"] == (".venv/bin/python -m flake8 tests/unit/test_ci_hygiene.py",)

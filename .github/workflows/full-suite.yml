@@ -212,10 +212,14 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           }
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
-          if [ -n "$base" ] && git cat-file -e "$base:scripts/merge_gate_plan.py" 2>/dev/null; then
+          if [ -n "$base" ] \
+            && git cat-file -e "$base:scripts/merge_gate_plan.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/shard_tests.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/pyright_scope.py" 2>/dev/null; then
             plan_dir="$RUNNER_TEMP/merge-gate-planner"
             mkdir -p "$plan_dir"
-            for f in merge_gate_plan ci_scope shard_tests; do
+            for f in merge_gate_plan ci_scope shard_tests pyright_scope; do
               git show "$base:scripts/$f.py" > "$plan_dir/$f.py"
             done
             blob="$(git rev-parse "$base:scripts/merge_gate_plan.py")"
@@ -245,10 +249,31 @@ jobs:
 
       - name: Classify the change
         id: classify
+        env:
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          LANE_TIER: ${{ steps.lane.outputs.tier }}
         run: |
           set -uo pipefail
           base="$(git rev-parse HEAD^1 2>/dev/null || true)"
-          if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+          force_all=false
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if [ "$LANE_TIER" = "3b" ] || python3 -c 'import json, os, sys; labels = json.loads(os.environ.get("PR_LABELS_JSON") or "[]"); sys.exit(0 if isinstance(labels, list) and "run-full-suite" in labels else 1)' 2>/dev/null; then
+              force_all=true
+            fi
+          fi
+          if [ "$force_all" = "true" ]; then
+            # Opt-in `run-full-suite` label or Tier 3B escalation must force
+            # unit=true and tui=true even on otherwise inert Tier 0 diffs.
+            echo "Tier 3B / run-full-suite active: forcing all ci_scope flags true."
+            if [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+              git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
+              python "$RUNNER_TEMP/ci_scope.py" --all --root "$GITHUB_WORKSPACE" \
+                --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+            else
+              python scripts/ci_scope.py --all --root "$GITHUB_WORKSPACE" \
+                --summary "$GITHUB_STEP_SUMMARY" --github-output "$GITHUB_OUTPUT"
+            fi
+          elif [ -n "$base" ] && git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
             git show "$base:scripts/ci_scope.py" > "$RUNNER_TEMP/ci_scope.py"
             python "$RUNNER_TEMP/ci_scope.py" \
               --event "$GITHUB_EVENT_NAME" --base "$base" \
@@ -729,6 +754,16 @@ jobs:
           fi
           echo "tier=${TIER:-full} lane=${LANE:-full} -> FULL suite; every needed job judged below"
           echo "### Merge gate: FULL suite (tier=${TIER:-full}, lane=${LANE:-full})" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TIER" = "3b" ]; then
+            if [ "$TEST_RESULT" != "success" ]; then
+              echo "::error title=Merge gate (full suite)::tier=3b expected test=success, got $TEST_RESULT"
+              exit 1
+            fi
+            if [ "$E2E_RESULT" != "success" ]; then
+              echo "::error title=Merge gate (full suite)::tier=3b expected tui-e2e=success, got $E2E_RESULT"
+              exit 1
+            fi
+          fi
 
       - name: Fail unless every needed job succeeded or was skipped
         env:

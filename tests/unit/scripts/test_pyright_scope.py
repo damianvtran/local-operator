@@ -182,3 +182,173 @@ def test_real_git_diff_places_revisions_before_pathspec(tmp_path: Path) -> None:
         "local_operator/beta.py",
         "tests/unit/test_alpha.py",
     }
+
+
+def _init_git_repo(repo: Path):
+    import subprocess
+
+    env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+    }
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-q", "-m", "base")
+    return git
+
+
+def test_deleted_module_selects_importers_and_omits_missing_path(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    git = _init_git_repo(repo)
+
+    git("rm", "-q", "local_operator/alpha.py")
+    git("commit", "-q", "-m", "delete alpha")
+
+    res = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
+    assert res.mode == "changed"
+    assert "local_operator/alpha.py" not in res.files
+    assert set(res.files) == {
+        "local_operator/beta.py",
+        "tests/unit/test_alpha.py",
+    }
+
+
+def test_deleted_unimported_module_selects_mode_none(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    git = _init_git_repo(repo)
+
+    git("rm", "-q", "local_operator/unrelated.py")
+    git("commit", "-q", "-m", "delete unrelated")
+
+    res = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
+    assert res.mode == "none"
+    assert res.files == ()
+
+
+def test_renamed_module_selects_new_path_and_callers_of_old_name(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    git = _init_git_repo(repo)
+
+    git("mv", "local_operator/alpha.py", "local_operator/alpha_v2.py")
+    git("commit", "-q", "-m", "rename alpha")
+
+    res = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
+    assert res.mode == "changed"
+    assert "local_operator/alpha.py" not in res.files
+    assert set(res.files) == {
+        "local_operator/alpha_v2.py",
+        "local_operator/beta.py",
+        "tests/unit/test_alpha.py",
+    }
+
+
+def test_relative_and_multiline_imports_detected(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write(repo, "local_operator/pkg/__init__.py", "")
+    _write(repo, "local_operator/pkg/store.py", "class Store:\n    pass\n")
+    _write(repo, "local_operator/pkg/sibling_from.py", "from .store import Store\n")
+    _write(repo, "local_operator/pkg/sibling_dot.py", "from . import store\n")
+    _write(
+        repo,
+        "local_operator/pkg/sub/__init__.py",
+        "",
+    )
+    _write(
+        repo,
+        "local_operator/pkg/sub/child.py",
+        "from .. import (\n    store,\n)\n",
+    )
+    _write(
+        repo,
+        "local_operator/multiline_caller.py",
+        "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n"
+        "    from local_operator.pkg import (\n        store,\n    )\n",
+    )
+
+    res = pyright_scope.select(
+        repo,
+        event="pull_request",
+        all_changed=["local_operator/pkg/store.py"],
+    )
+    assert res.mode == "changed"
+    assert {
+        "local_operator/pkg/store.py",
+        "local_operator/pkg/sibling_from.py",
+        "local_operator/pkg/sibling_dot.py",
+        "local_operator/pkg/sub/child.py",
+        "local_operator/multiline_caller.py",
+    } <= set(res.files)
+
+
+def test_real_repo_team_bridge_store_finds_all_relative_importers() -> None:
+    real_repo = Path(__file__).resolve().parents[3]
+    res = pyright_scope.select(
+        real_repo,
+        event="pull_request",
+        all_changed=["local_operator/team_bridge/store.py"],
+    )
+    assert res.mode == "changed"
+    for sibling in (
+        "ask_issuance.py",
+        "authority.py",
+        "card_body.py",
+        "host.py",
+        "pending_turn.py",
+        "tool.py",
+    ):
+        assert f"local_operator/team_bridge/{sibling}" in res.files
+
+
+def test_invalid_base_commit_and_git_errors_fail_open_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    repo = _make_repo(tmp_path)
+    _init_git_repo(repo)
+
+    res = pyright_scope.select(
+        repo,
+        event="pull_request",
+        base="deadbeef" * 5,
+        head="HEAD",
+    )
+    assert res.mode == "full"
+    assert "unresolvable" in res.reason
+
+    def raise_timeout(*args: object, **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd="git", timeout=1)
+
+    monkeypatch.setattr(pyright_scope.subprocess, "run", raise_timeout)
+    res_timeout = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
+    assert res_timeout.mode == "full"
+
+    def raise_oserror(*args: object, **kwargs: object) -> object:
+        raise OSError("git missing")
+
+    monkeypatch.setattr(pyright_scope.subprocess, "run", raise_oserror)
+    res_os = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
+    assert res_os.mode == "full"
+
+
+def test_self_modification_of_pyright_scope_falls_back_to_full(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write(repo, "scripts/pyright_scope.py", "X = 1\n")
+    git = _init_git_repo(repo)
+    _write(repo, "scripts/pyright_scope.py", "X = 2\n")
+    git("add", "scripts/pyright_scope.py")
+    git("commit", "-q", "-m", "edit pyright_scope")
+
+    res = pyright_scope.select(repo, event="pull_request", base="HEAD~1", head="HEAD")
+    assert res.mode == "full"
+    assert "scripts/pyright_scope.py" in res.reason

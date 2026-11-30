@@ -20,7 +20,7 @@ concurrency:
   group: >-
     ${{ github.event_name == 'schedule' && 'ci-nightly'
     || github.ref == 'refs/heads/main'
-      && ((github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'chore(release)'))
+      && ((github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'chore(release)'))
           && format('ci-main-release-{0}-{1}', github.event_name, github.sha)
           || 'ci-main')
     || format('{0}-{1}', github.workflow, github.ref) }}
@@ -458,6 +458,7 @@ jobs:
         with:
           name: packaging-smoke-wheel
           path: dist/packaging-smoke/*.whl
+          overwrite: true
 
   packaging-smoke:
     needs: [changes, packaging-smoke-build]
@@ -526,11 +527,34 @@ jobs:
       - name: Select pyright targets
         id: pyright_targets
         run: |
-          python scripts/pyright_scope.py \
-            --event "$GITHUB_EVENT_NAME" \
-            --base HEAD^1 --head HEAD \
-            --out-file "$RUNNER_TEMP/pyright_files.txt" \
-            --github-output "$GITHUB_OUTPUT"
+          set -uo pipefail
+          emit_full() {
+            echo "pyright scope: mode=full ($1)"
+            {
+              echo "mode=full"
+              echo "count=0"
+              echo "benchmarks_changed=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            emit_full "event is '$GITHUB_EVENT_NAME', not pull_request"
+            exit 0
+          fi
+          base="$(git rev-parse --verify --quiet 'HEAD^1^{commit}' 2>/dev/null || true)"
+          if [ -n "$base" ] && git cat-file -e "$base:scripts/pyright_scope.py" 2>/dev/null; then
+            # Run from the trusted merge-base copy so an untrusted PR edit to
+            # `scripts/pyright_scope.py` cannot weaken its own FULL_FALLBACK_PATHS.
+            git show "$base:scripts/pyright_scope.py" > "$RUNNER_TEMP/pyright_scope.py"
+            python "$RUNNER_TEMP/pyright_scope.py" \
+              --event "$GITHUB_EVENT_NAME" \
+              --base "$base" --head HEAD --root "$GITHUB_WORKSPACE" \
+              --out-file "$RUNNER_TEMP/pyright_files.txt" \
+              --github-output "$GITHUB_OUTPUT" \
+              || emit_full "pyright_scope.py exited non-zero (fail-open)"
+          else
+            echo "::warning title=Pyright target scoping unavailable::no scripts/pyright_scope.py at base commit; falling back to whole-tree pyright."
+            emit_full "no scripts/pyright_scope.py at base commit (fail-open)"
+          fi
 
       - name: Install dependencies
         run: uv pip install --system --python "$(command -v python)" -e ".[dev]"
@@ -646,6 +670,7 @@ jobs:
           name: xplat-probe-linux
           path: xplat-ubuntu.json
           retention-days: 7
+          overwrite: true
 
   # Consolidated native Windows job: merges `filesystem-boundaries-windows` and
   # `xplat-probe-windows` onto ONE Windows VM with cached `uv` (1 VM instead of
@@ -713,6 +738,7 @@ jobs:
           name: xplat-probe-windows
           path: xplat-windows.json
           retention-days: 7
+          overwrite: true
 
   guards:
     needs: [changes]

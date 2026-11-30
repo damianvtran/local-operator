@@ -21,31 +21,38 @@ WHAT IT DECIDES, by event (the job passes ``--event``):
   suite 129 times a week (~7.5k runner-min/day) and each answer was subsumed
   by the next merge's. So an ordinary push is ``superseded`` at once (no
   settle): heavy jobs skip, the aggregate reports grey with ``BATCHED``, and
-  the HOURLY schedule tests the newest tip instead. A RELEASE commit (a
-  ``chore(release)`` subject, or a ``Merge pull request`` commit whose PR
+  the 6-hourly rolling schedule tests the newest tip instead. A verified
+  1-line ``pyproject.toml`` release bump skips heavy work and reports clean
+  green when ``HEAD^`` already has a green ``full-suite.yml`` verdict (and runs
+  in full when ``HEAD^`` is not green or when tagged). Any other RELEASE commit
+  (a ``chore(release)`` subject, or a ``Merge pull request`` commit whose PR
   title is ``chore(release)``) and any TAGGED commit (every tag ref resolved,
-  annotated ones peeled) still run in full on their exact SHA: they are what
-  ships, and ``--release-check`` refuses a tag without that green run. A tag
-  lookup that cannot finish is UNKNOWN -> run in full.
-* ``schedule`` with ``--schedule`` equal to ``HOURLY_CRON``: the batch run. It
-  tests the main tip in full UNLESS that exact SHA already has a full-suite
-  run that carries a full verdict (green or red), has heavy jobs in flight, or
-  is an OLDER scheduled/release run still deciding -- quiet hours then cost
-  two tiny jobs, not ~380 runner-minutes. Anything unknown -> run in full.
+  annotated ones peeled) still run in full on their exact SHA. A tag lookup
+  that cannot finish is UNKNOWN -> run in full.
+* ``schedule`` with ``--schedule`` equal to ``HOURLY_CRON`` (now 6-hourly,
+  ``41 */6 * * *``): the rolling batch run. It tests the main tip on Python
+  3.13 + Linux ``tui-e2e`` UNLESS that exact SHA (or ``HEAD^`` for a verified
+  1-line release bump) already has a full-suite run that carries a green/red
+  verdict, has heavy jobs in flight, or is an OLDER scheduled/release run still
+  deciding -- quiet windows then cost two tiny jobs. Anything unknown -> run.
 * ``schedule`` with any other cron (the 07:17 nightly) and anything else:
-  never gated, always full (the nightly is the coverage backstop).
+  never gated, always full (the nightly is the Python 3.12+3.13, Linux+macOS,
+  and 80% coverage backstop).
 
 TWO CLIENT MODES that gate nothing in CI themselves:
 
 * ``--release-check --sha <SHA>`` (``make release-check SHA=<sha>``): exit 0
-  only when a full-suite run on EXACTLY that main SHA concluded ``success``
-  with the FULL matrix (both Python legs of ``test`` and ``coverage-report``,
-  linux and macOS ``tui-e2e``, a green ``Merge gate (full suite)``). The
-  release owner runs it before ``gh release create``. A batched/superseded
-  run is ``success`` at the run level with every heavy job skipped, which is
-  why the jobs are read rather than the run conclusion. A SHA that is not 40
-  lowercase hex is a usage error (exit 2), not "no run yet".
-* ``--red-range``: run by the aggregate of a RED main/hourly run. Names
+  when a full-suite run on EXACTLY that main SHA concluded ``success`` with
+  the FULL matrix (both Python legs of ``test`` and ``coverage-report``,
+  linux and macOS ``tui-e2e``, a green ``Merge gate (full suite)``), OR when
+  ``<sha>`` is a verified 1-line ``pyproject.toml`` release bump whose parent
+  ``HEAD^`` already has a green 6-hourly batch or full-matrix verdict on
+  ``main`` (``release-gate.yml`` still checks packaging/version/i18n on the
+  exact bump SHA). The release owner runs it before ``gh release create``. A
+  batched/superseded run is ``success`` at the run level with every heavy job
+  skipped, which is why the jobs are read rather than the run conclusion. A
+  SHA that is not 40 lowercase hex is a usage error (exit 2), not "no run yet".
+* ``--red-range``: run by the aggregate of a RED main/rolling-batch run. Names
   ``<last green full main SHA>..<this SHA>`` and the merged PRs in it, so an
   owner can fix forward from a batch that mixed many merges. Fail-soft: it
   always exits 0 and the workflow step is ``continue-on-error``.

@@ -261,16 +261,157 @@ def test_non_version_pyproject_edit_forces_tier3b(tmp_path: Path) -> None:
 
 def test_run_full_suite_label_escalates_tier0_and_tier1_to_tier3b(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
+    for paths, pyproject_diff in (
+        (["docs/guide.md"], None),
+        (["local_operator/mobile/web/src/App.tsx"], None),
+        (
+            ["pyproject.toml"],
+            '--- a/pyproject.toml\n+++ b/pyproject.toml\n-version = "0.1.0"\n+version = "0.1.1"\n',
+        ),
+    ):
+        p = merge_gate_plan.plan(
+            repo,
+            event="pull_request",
+            base="HEAD^",
+            labels=["merge-gate", "run-full-suite"],
+            changed_paths=paths,
+            pyproject_diff=pyproject_diff,
+        )
+        assert (p.tier, p.lane, p.run_unit, p.run_e2e, p.shards, p.e2e_shards) == (
+            "3b",
+            "full",
+            True,
+            True,
+            (0, 1, 2, 3, 4, 5),
+            (0, 1),
+        )
+
+
+def test_tier2_and_tier3a_include_changed_e2e_tests_and_escalate_helpers(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write(repo, "tests/e2e/test_desktop_controls.py", "def test_dc():\n    assert True\n")
+    _write(repo, "tests/e2e/test_sidebar_display_e2e.py", "def test_sb():\n    assert True\n")
+    _write(repo, "tests/e2e/watchdog.py", "TIMEOUT = 10\n")
+
+    # Tier 2 non-TUI prod + non-smoke e2e test must still run the changed e2e test.
+    p_asks = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/asks/queue.py", "tests/e2e/test_desktop_controls.py"],
+    )
+    assert p_asks.tier == "2"
+    assert p_asks.run_e2e is True
+    assert p_asks.e2e_mode == "smoke"
+    assert "tests/e2e/test_desktop_controls.py" in p_asks.e2e_targets
+
+    # Tier 2 TUI prod + non-smoke e2e test runs BOTH CORE_E2E_SMOKE and the changed e2e test.
+    p_tui = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/tui/widget.py", "tests/e2e/test_desktop_controls.py"],
+    )
+    assert p_tui.tier == "2"
+    assert p_tui.e2e_mode == "smoke"
+    assert "tests/e2e/test_tui_e2e.py" in p_tui.e2e_targets
+    assert "tests/e2e/test_desktop_controls.py" in p_tui.e2e_targets
+
+    # Tier 3A hub + non-smoke e2e test runs BOTH CORE_E2E_SMOKE and the changed e2e test.
+    p_hub = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/tui/app.py", "tests/e2e/test_sidebar_display_e2e.py"],
+    )
+    assert p_hub.tier == "3a"
+    assert p_hub.e2e_mode == "smoke"
+    assert "tests/e2e/test_tui_e2e.py" in p_hub.e2e_targets
+    assert "tests/e2e/test_sidebar_display_e2e.py" in p_hub.e2e_targets
+
+    # Non-test e2e helper escalates e2e to full in both Tier 2 and Tier 3A.
+    for prod in ("local_operator/asks/queue.py", "local_operator/tui/app.py"):
+        p_helper = merge_gate_plan.plan(
+            repo,
+            event="pull_request",
+            base="HEAD^",
+            changed_paths=[prod, "tests/e2e/watchdog.py"],
+        )
+        assert p_helper.run_e2e is True
+        assert p_helper.e2e_mode == "full"
+        assert p_helper.e2e_shards == (0, 1)
+        assert p_helper.e2e_targets == ()
+
+
+def test_tier1_mirrors_root_script_tests_and_escalates_unmapped_scripts_and_aux(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    _write(repo, "scripts/slim_wheel.py", "def slim():\n    return 1\n")
+    _write(repo, "tests/unit/test_slim_wheel.py", "def test_slim():\n    assert True\n")
+    _write(repo, "scripts/ci_install_ripgrep.sh", "#!/usr/bin/env bash\necho ok\n")
+    _write(repo, "benchmarks/harness_cost/publication.py", "X = 1\n")
+
+    slim = merge_gate_plan.plan(
+        repo, event="pull_request", base="HEAD^", changed_paths=["scripts/slim_wheel.py"]
+    )
+    assert slim.tier == "1"
+    assert slim.lane == "tiered"
+    assert slim.run_unit is True
+    assert "tests/unit/test_slim_wheel.py" in slim.unit_shards[0]
+
+    # Real repo verification for scripts/slim_wheel.py -> tests/unit/test_slim_wheel.py.
+    slim_real = merge_gate_plan.plan(
+        REPO, event="pull_request", base="HEAD^", changed_paths=["scripts/slim_wheel.py"]
+    )
+    assert slim_real.tier == "1"
+    assert slim_real.run_unit is True
+    assert "tests/unit/test_slim_wheel.py" in {t for s in slim_real.unit_shards for t in s}
+
+    # Unmapped executable scripts and benchmarks must NEVER silently downgrade to Tier 0 SKIP.
+    for unmapped in (
+        ["scripts/ci_install_ripgrep.sh"],
+        ["benchmarks/harness_cost/publication.py"],
+        ["tests/unit/asks/test_queue.py", "scripts/ci_install_ripgrep.sh"],
+        ["local_operator/asks/queue.py", "benchmarks/harness_cost/publication.py"],
+    ):
+        p = merge_gate_plan.plan(repo, event="pull_request", base="HEAD^", changed_paths=unmapped)
+        assert p.tier == "3b", (unmapped, p)
+        assert p.lane == "full", (unmapped, p)
+        assert p.run_unit is True
+
+
+def test_multiline_imports_detected_for_direct_importers(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write(repo, "local_operator/asks/extra.py", "def run():\n    return 1\n")
+    _write(
+        repo,
+        "tests/unit/test_multiline_consumer.py",
+        "from local_operator.asks import (\n    extra,\n)\n\ndef test_m():\n    assert extra\n",
+    )
     p = merge_gate_plan.plan(
         repo,
         event="pull_request",
         base="HEAD^",
-        labels=["merge-gate", "run-full-suite"],
-        changed_paths=["docs/guide.md"],
+        changed_paths=["local_operator/asks/extra.py"],
     )
-    assert p.tier == "3b"
-    assert p.lane == "full"
-    assert p.shards == (0, 1, 2, 3, 4, 5)
+    assert p.tier == "2"
+    all_selected = {t for s in p.unit_shards for t in s}
+    assert "tests/unit/test_multiline_consumer.py" in all_selected
+
+
+def test_tier3a_pulls_in_subdir_tests_when_conftest_edited_alongside_hub(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write(repo, "tests/unit/asks/conftest.py", "# subdir fixture\n")
+    p = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/session/session.py", "tests/unit/asks/conftest.py"],
+    )
+    assert p.tier == "3a"
+    all_selected = {t for s in p.unit_shards for t in s}
+    assert "tests/unit/asks/test_queue.py" in all_selected
 
 
 def test_cli_writes_outputs_and_plan_json(tmp_path: Path) -> None:

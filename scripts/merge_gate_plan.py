@@ -49,16 +49,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 if __package__:
-    from . import ci_scope, shard_tests
+    from . import ci_scope, pyright_scope, shard_tests
 else:  # pragma: no cover - invoked directly by workflow steps
     import ci_scope
+    import pyright_scope
     import shard_tests
 
 GIT_TIMEOUT_S = 60
@@ -78,6 +78,7 @@ HARD_DENYLIST_PATHS: frozenset[str] = frozenset(
         "scripts/shard_tests.py",
         "scripts/fast_gate_check.py",
         "scripts/merge_gate_plan.py",
+        "scripts/pyright_scope.py",
         "scripts/fixture_lane.py",
         "scripts/run_bounded.py",
         "scripts/gate_merge_base.py",
@@ -108,13 +109,17 @@ HUB_FILES: frozenset[str] = frozenset(
 )
 
 #: Product subtrees whose edits arm the 1-shard Linux e2e smoke check in Tier 2.
-E2E_TOUCHING_PREFIXES: tuple[str, ...] = (
+E2E_PROD_PREFIXES: tuple[str, ...] = (
     "local_operator/tui/",
     "local_operator/session/",
     "local_operator/harness/",
     "local_operator/mcp/",
-    "tests/e2e/",
 )
+
+E2E_TOUCHING_PREFIXES: tuple[str, ...] = (*E2E_PROD_PREFIXES, "tests/e2e/")
+
+#: Above this many targeted e2e files, split across the full 2-shard e2e matrix.
+MAX_SMOKE_E2E_FILES = 30
 
 #: Scripts imported by tests/e2e/ (e.g. test_fork_e2e, test_mcp_failure_reaches_the_viewer_e2e).
 E2E_IMPORTED_SCRIPTS: frozenset[str] = frozenset(
@@ -191,13 +196,6 @@ ONE_SHARD_MAX_SECONDS = 2400.0
 TUI_HUB_MAX_FILES = 80
 TUI_HUB_MAX_SECONDS = 2200.0
 
-#: Fast line-oriented regex for extracting imported dotted module names without AST parsing.
-_IMPORT_LINE_RE = re.compile(
-    r"^[ \t]*(?:from[ \t]+([A-Za-z_][A-Za-z0-9_.]*)[ \t]+import[ \t]+([^\n#]+)"
-    r"|import[ \t]+([^\n#]+))",
-    re.MULTILINE,
-)
-
 
 @dataclass(frozen=True)
 class GatePlan:
@@ -269,9 +267,13 @@ def _skip_plan(reason: str) -> GatePlan:
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
         cwd=root,
+        env=env,
         capture_output=True,
         text=True,
         timeout=GIT_TIMEOUT_S,
@@ -281,7 +283,10 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _changed_paths(root: Path, base: str, head: str) -> list[str] | None:
     """Both sides of renames, POSIX-normalized; None on git failure."""
-    proc = _git(root, "diff", "--name-status", "-z", base, head)
+    verify = _git(root, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    if verify.returncode != 0:
+        return None
+    proc = _git(root, "diff", "--name-status", "-z", "-M", base, head)
     if proc.returncode != 0:
         return None
     parts = [p for p in proc.stdout.split("\0") if p]
@@ -338,24 +343,9 @@ def _module_of(rel: str) -> str | None:
     return ci_scope._module_name(rel)
 
 
-def _fast_imported_modules(text: str) -> set[str]:
-    """Fast regex extraction of direct imported module names (avoids full AST parse)."""
-    modules: set[str] = set()
-    for match in _IMPORT_LINE_RE.finditer(text):
-        from_mod, from_names, imp_names = match.groups()
-        if from_mod:
-            modules.add(from_mod)
-            if from_names:
-                for item in from_names.split(","):
-                    name = item.strip().split(" as ", 1)[0].strip().strip("()")
-                    if name and name != "*" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                        modules.add(f"{from_mod}.{name}")
-        elif imp_names:
-            for item in imp_names.split(","):
-                name = item.strip().split(" as ", 1)[0].strip()
-                if name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", name):
-                    modules.add(name)
-    return modules
+def _fast_imported_modules(text: str, *, rel: str | None = None) -> set[str]:
+    """AST-backed extraction of direct imported modules (shared with pyright_scope)."""
+    return pyright_scope.direct_imported_modules(text, rel=rel)
 
 
 def _all_unit_tests(root: Path) -> list[str]:
@@ -376,17 +366,17 @@ def _find_direct_importers_by_module(
     by_mod: dict[str, set[str]] = {m: set() for m in target_modules}
     if not target_modules:
         return by_mod
-    # Cheap substring prefilter on module tails so files mentioning none of the
-    # changed module names skip regex scanning completely (<0.3 s across 2.7k files).
-    stems = tuple({m.rsplit(".", 1)[-1] for m in target_modules if m})
+    # Sound stem+parent prefilter so files mentioning none of the target module
+    # pairs skip AST parsing completely (<0.5 s across 2.7k unit test files).
+    filters, init_pkg_prefixes = pyright_scope._build_prefilter(target_modules)
     for rel in unit_tests:
         try:
             text = (root / rel).read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if not any(stem in text for stem in stems):
+        if not pyright_scope._may_import_target(rel, text, filters, init_pkg_prefixes):
             continue
-        matched = _fast_imported_modules(text) & target_modules
+        matched = _fast_imported_modules(text, rel=rel) & target_modules
         for mod in matched:
             by_mod[mod].add(rel)
     return by_mod
@@ -404,29 +394,43 @@ def _find_direct_importers(
 
 def _mirror_unit_tests(root: Path, unit_tests: Sequence[str], rel: str) -> set[str]:
     """Tests named after ``rel`` in its mirroring ``tests/unit/<pkg>`` subtree."""
-    parts = rel.split("/")[:-1]
-    if parts and parts[0] in ("local_operator", "tests"):
-        parts = parts[1:]
-        if parts and parts[0] == "unit":
-            parts = parts[1:]
-    pkg = tuple(parts)
+    raw_parts = rel.split("/")[:-1]
+    pkg_candidates: list[tuple[str, ...]] = []
+    if raw_parts and raw_parts[0] in ("local_operator", "tests"):
+        stripped = raw_parts[1:]
+        if stripped and stripped[0] == "unit":
+            stripped = stripped[1:]
+        pkg_candidates.append(tuple(stripped))
+    elif raw_parts and raw_parts[0] == "scripts":
+        # Script tests live either under `tests/unit/scripts/test_<stem>*.py`
+        # (e.g. `tests/unit/scripts/test_merge_gate_plan.py`) or at root
+        # `tests/unit/test_<stem>*.py` (e.g. `tests/unit/test_slim_wheel.py`).
+        pkg_candidates.append(tuple(raw_parts))
+        pkg_candidates.append(tuple(raw_parts[1:]))
+    else:
+        pkg_candidates.append(tuple(raw_parts))
+
     stem = rel.rsplit("/", 1)[-1]
     if stem.endswith(".py"):
         stem = stem[:-3]
-    if stem == "__init__" and pkg:
-        stem = pkg[-1]
+    primary_pkg = pkg_candidates[0]
+    if stem == "__init__" and primary_pkg:
+        stem = primary_pkg[-1]
 
     hits: set[str] = set()
     for test in unit_tests:
         tdir = tuple(test.split("/")[2:-1])
         tname = test.rsplit("/", 1)[-1]
-        in_scope = (not tdir) if not pkg else (tdir[: len(pkg)] == pkg)
-        if in_scope and (tname == f"test_{stem}.py" or tname.startswith(f"test_{stem}_")):
-            hits.add(test)
-        elif pkg and (
-            tname == f"test_{pkg[-1]}_{stem}.py" or tname.startswith(f"test_{pkg[-1]}_{stem}_")
-        ):
-            hits.add(test)
+        for pkg in pkg_candidates:
+            in_scope = (not tdir) if not pkg else (tdir[: len(pkg)] == pkg)
+            if in_scope and (tname == f"test_{stem}.py" or tname.startswith(f"test_{stem}_")):
+                hits.add(test)
+                break
+            if pkg and (
+                tname == f"test_{pkg[-1]}_{stem}.py" or tname.startswith(f"test_{pkg[-1]}_{stem}_")
+            ):
+                hits.add(test)
+                break
     return hits
 
 
@@ -480,6 +484,47 @@ def _needs_serial_controls(targets: Sequence[str]) -> bool:
     return any(t.split("::", 1)[0] in SERIAL_CONTROL_FILES for t in targets)
 
 
+def _plan_e2e_for_tiered(
+    root: Path,
+    changed: Sequence[str],
+    *,
+    include_core_smoke: bool,
+) -> tuple[str, bool, tuple[int, ...], tuple[str, ...]]:
+    """Compute ``(e2e_mode, run_e2e, e2e_shards, e2e_targets)`` for Tier 2/3A.
+
+    Always unions surviving changed/added ``tests/e2e/**/test_*.py`` files into
+    ``e2e_targets`` (alongside ``CORE_E2E_SMOKE`` when ``include_core_smoke`` is
+    True), and escalates to ``e2e_mode="full"`` whenever any non-test helper or
+    fixture under ``tests/e2e/`` or any script in ``E2E_IMPORTED_SCRIPTS`` changed.
+    """
+    e2e_changed: list[str] = []
+    e2e_helper_changed = False
+    for rel in changed:
+        if _is_e2e_test_file(rel):
+            if (root / rel).is_file():
+                e2e_changed.append(rel)
+        elif rel.startswith("tests/e2e/") or rel in E2E_IMPORTED_SCRIPTS:
+            e2e_helper_changed = True
+
+    if e2e_helper_changed:
+        return "full", True, (0, 1), ()
+
+    targets: set[str] = set(e2e_changed)
+    if include_core_smoke:
+        core = _existing(root, CORE_E2E_SMOKE)
+        if not core and not targets:
+            return "full", True, (0, 1), ()
+        targets.update(core)
+
+    if not targets:
+        return "skip", False, (0,), ()
+
+    ordered = tuple(sorted(targets))
+    if len(ordered) > MAX_SMOKE_E2E_FILES:
+        return "full", True, (0, 1), ()
+    return "smoke", True, (0,), ordered
+
+
 def _plan_tier1_tests_only(
     root: Path,
     changed: Sequence[str],
@@ -488,35 +533,79 @@ def _plan_tier1_tests_only(
     fallback: float,
 ) -> GatePlan:
     selected: set[str] = set()
-    script_modules: set[str] = set()
+    helper_modules: set[str] = set()
+    exec_modules_by_rel: dict[str, str] = {}
+    exec_needs_placement: list[str] = []
     e2e_changed: list[str] = []
     e2e_helper_changed = False
+    inert_cats = {ci_scope.CAT_DOCS, ci_scope.CAT_WEB, ci_scope.CAT_EXTENSION}
 
     for rel in changed:
+        cat = ci_scope.category_of(rel)
+        if cat in inert_cats:
+            continue
         if _is_unit_test_file(rel):
             if (root / rel).is_file():
                 selected.add(rel)
+            else:
+                mod = _module_of(rel)
+                if mod:
+                    helper_modules.add(mod)
         elif rel.startswith("tests/unit/") and rel.endswith(".py"):
             # Subdir conftest.py or test helper -> run all unit tests in that subdir.
             subdir = rel.rsplit("/", 1)[0] + "/"
             selected.update(t for t in unit_tests if t.startswith(subdir))
             mod = _module_of(rel)
             if mod:
-                script_modules.add(mod)
+                helper_modules.add(mod)
+        elif rel.startswith("tests/unit/"):
+            subdir = rel.rsplit("/", 1)[0] + "/"
+            subdir_tests = (
+                [] if subdir == "tests/unit/" else [t for t in unit_tests if t.startswith(subdir)]
+            )
+            if subdir_tests:
+                selected.update(subdir_tests)
+            else:
+                exec_needs_placement.append(rel)
         elif _is_e2e_test_file(rel):
             if (root / rel).is_file():
                 e2e_changed.append(rel)
         elif rel.startswith("tests/e2e/"):
             e2e_helper_changed = True
-        elif rel.startswith("scripts/") and rel.endswith(".py"):
-            mod = _module_of(rel)
-            if mod:
-                script_modules.add(mod)
-            selected.update(_mirror_unit_tests(root, unit_tests, rel))
+        elif cat in (ci_scope.CAT_SCRIPTS, ci_scope.CAT_AUX_PYTHON) or rel.startswith("tests/"):
             if rel in E2E_IMPORTED_SCRIPTS:
                 e2e_helper_changed = True
+            mod = _module_of(rel)
+            if mod:
+                exec_modules_by_rel[rel] = mod
+            mirror = _mirror_unit_tests(root, unit_tests, rel) if rel.endswith(".py") else set()
+            if mirror:
+                selected.update(mirror)
+            elif rel not in E2E_IMPORTED_SCRIPTS:
+                exec_needs_placement.append(rel)
 
-    selected.update(_find_direct_importers(root, unit_tests, script_modules))
+    all_lookup_modules = helper_modules | set(exec_modules_by_rel.values())
+    importers_by_mod = (
+        _find_direct_importers_by_module(root, unit_tests, all_lookup_modules)
+        if all_lookup_modules
+        else {}
+    )
+    for mod_hits in importers_by_mod.values():
+        selected.update(mod_hits)
+
+    # Never silently downgrade executable `scripts/**` or `CAT_AUX_PYTHON`
+    # (`benchmarks/**`, `examples/**`) edits with zero matching tests to Tier 0 SKIP.
+    unmapped_exec = [
+        rel
+        for rel in exec_needs_placement
+        if not (exec_modules_by_rel.get(rel) and importers_by_mod.get(exec_modules_by_rel[rel]))
+    ]
+    if unmapped_exec:
+        return _full_plan(
+            "3b",
+            f"Tier 3B: unmapped script/aux file(s) with no matching unit tests: "
+            f"{', '.join(unmapped_exec[:3])}",
+        )
 
     # Add global test-tree readers whenever unit test files were edited.
     if any(p.startswith("tests/unit/") for p in changed):
@@ -525,7 +614,7 @@ def _plan_tier1_tests_only(
                 selected.add(node)
 
     # E2E plan for Tier 1.
-    if e2e_helper_changed:
+    if e2e_helper_changed or len(set(e2e_changed)) > MAX_SMOKE_E2E_FILES:
         e2e_mode = "full"
         run_e2e = True
         e2e_shards: tuple[int, ...] = (0, 1)
@@ -600,8 +689,18 @@ def _plan_tier3a_hub(
     non_hub_modules: set[str] = set()
 
     for rel in changed:
-        if _is_unit_test_file(rel) and (root / rel).is_file():
-            selected.add(rel)
+        if _is_unit_test_file(rel):
+            if (root / rel).is_file():
+                selected.add(rel)
+            continue
+        if rel.startswith("tests/unit/") and rel.endswith(".py"):
+            # Mirror Tier 2: subdir conftest.py or helper pulls in all unit tests
+            # in that subdir plus any cross-subdir direct importers.
+            subdir = rel.rsplit("/", 1)[0] + "/"
+            selected.update(t for t in unit_tests if t.startswith(subdir))
+            mod = _module_of(rel)
+            if mod:
+                non_hub_modules.add(mod)
             continue
         if rel in ("local_operator/tui/app.py", "local_operator/tui/local_operator.tcss"):
             # `tests/unit/tui/**` holds >300 files (~306 test-min). Select fast
@@ -656,28 +755,33 @@ def _plan_tier3a_hub(
                 if mod:
                     non_hub_modules.add(mod)
         elif rel.startswith("scripts/") and rel.endswith(".py"):
+            selected.update(_mirror_unit_tests(root, unit_tests, rel))
             mod = _module_of(rel)
             if mod:
                 non_hub_modules.add(mod)
 
     selected.update(_find_direct_importers(root, unit_tests, non_hub_modules))
     buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, 2)
-    e2e_smoke = tuple(_existing(root, CORE_E2E_SMOKE))
+    e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
+        root, changed, include_core_smoke=True
+    )
+    e2e_note = (
+        f"{len(e2e_targets)} Linux e2e smoke file(s)" if e2e_mode == "smoke" else "full Linux e2e"
+    )
     return GatePlan(
         tier="3a",
         lane="tiered",
         reason=(
             f"Tier 3A {why_prefix}: {len(selected)} unit file(s) "
-            f"(~{total_sec / 60:.1f} test-min) on {len(buckets)} shard(s) + "
-            f"{len(e2e_smoke)} Linux e2e smoke file(s)"
+            f"(~{total_sec / 60:.1f} test-min) on {len(buckets)} shard(s) + {e2e_note}"
         ),
         run_unit=True,
         shards=tuple(range(len(buckets))),
         unit_shards=buckets,
-        e2e_mode="smoke" if e2e_smoke else "full",
-        run_e2e=True,
-        e2e_shards=(0,) if e2e_smoke else (0, 1),
-        e2e_targets=e2e_smoke,
+        e2e_mode=e2e_mode,
+        run_e2e=run_e2e,
+        e2e_shards=e2e_shards,
+        e2e_targets=e2e_targets,
         run_serial_controls=_needs_serial_controls(sorted(selected)),
         projected_unit_seconds=total_sec,
     )
@@ -773,15 +877,18 @@ def plan(
             if rel.startswith("tests/unit/") and rel.endswith(".py"):
                 subdir = rel.rsplit("/", 1)[0] + "/"
                 selected.update(t for t in unit_tests if t.startswith(subdir))
+                mod = _module_of(rel)
+                if mod:
+                    prod_modules_by_rel[rel] = mod
                 continue
-            if ci_scope.category_of(rel) in {
+            cat = ci_scope.category_of(rel)
+            if cat in {
                 ci_scope.CAT_DOCS,
                 ci_scope.CAT_WEB,
                 ci_scope.CAT_EXTENSION,
-                ci_scope.CAT_AUX_PYTHON,
             }:
                 continue
-            if ci_scope.category_of(rel) == ci_scope.CAT_I18N:
+            if cat == ci_scope.CAT_I18N:
                 selected.update(t for t in unit_tests if t.startswith("tests/unit/i18n/"))
                 continue
             if rel.startswith("tests/e2e/"):
@@ -790,13 +897,15 @@ def plan(
             mod = _module_of(rel)
             if mod:
                 prod_modules_by_rel[rel] = mod
-            mirror_hits = _mirror_unit_tests(root, unit_tests, rel)
+            mirror_hits = (
+                _mirror_unit_tests(root, unit_tests, rel) if rel.endswith(".py") else set()
+            )
             if mirror_hits:
                 selected.update(mirror_hits)
-            else:
+            elif rel not in E2E_IMPORTED_SCRIPTS:
                 needs_placement.append(rel)
 
-        # Single-pass direct-importer scan for all changed prod/script modules.
+        # Single-pass direct-importer scan for all changed prod/script/aux modules.
         importers_by_mod = (
             _find_direct_importers_by_module(root, unit_tests, set(prod_modules_by_rel.values()))
             if prod_modules_by_rel
@@ -810,16 +919,20 @@ def plan(
             mod = prod_modules_by_rel.get(rel)
             if mod and importers_by_mod.get(mod):
                 continue
-            nearest = _nearest_mirror_tests(root, unit_tests, rel)
-            if nearest:
-                selected.update(nearest)
-            elif rel.startswith("local_operator/"):
+            if rel.startswith("local_operator/"):
+                nearest = _nearest_mirror_tests(root, unit_tests, rel)
+                if nearest:
+                    selected.update(nearest)
+                else:
+                    unplaced_prod.append(rel)
+            else:
+                # Unmapped executable scripts/aux files fail safe to Tier 3B.
                 unplaced_prod.append(rel)
 
         if unplaced_prod:
             return _full_plan(
                 "3b",
-                f"Tier 3B: unplaced product file(s) with no matching unit tests: "
+                f"Tier 3B: unplaced product/script file(s) with no matching unit tests: "
                 f"{', '.join(unplaced_prod[:3])}",
             )
 
@@ -849,18 +962,10 @@ def plan(
         n_shards = 1 if selected_weight <= ONE_SHARD_MAX_SECONDS else 2
         buckets, total_sec = _balance_targets(sorted(selected), weights, fallback, n_shards)
 
-        touches_e2e = any(
-            p.startswith(E2E_TOUCHING_PREFIXES) or p in E2E_IMPORTED_SCRIPTS for p in changed
+        touches_prod_e2e = any(p.startswith(E2E_PROD_PREFIXES) for p in changed)
+        e2e_mode, run_e2e, e2e_shards, e2e_targets = _plan_e2e_for_tiered(
+            root, changed, include_core_smoke=touches_prod_e2e
         )
-        e2e_smoke = tuple(_existing(root, CORE_E2E_SMOKE)) if touches_e2e else ()
-        if touches_e2e:
-            e2e_mode = "smoke" if e2e_smoke else "full"
-            run_e2e = True
-            e2e_shards: tuple[int, ...] = (0,) if e2e_smoke else (0, 1)
-        else:
-            e2e_mode = "skip"
-            run_e2e = False
-            e2e_shards = (0,)
 
         return GatePlan(
             tier="2",
@@ -876,7 +981,7 @@ def plan(
             e2e_mode=e2e_mode,
             run_e2e=run_e2e,
             e2e_shards=e2e_shards,
-            e2e_targets=e2e_smoke,
+            e2e_targets=e2e_targets,
             run_serial_controls=_needs_serial_controls(sorted(selected)),
             projected_unit_seconds=total_sec,
         )

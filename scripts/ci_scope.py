@@ -656,6 +656,21 @@ JOB_COMMANDS: dict[str, tuple[str, ...]] = {
     "xplat-probe-windows": (".venv/bin/python scripts/xplat_probe.py",),
 }
 
+#: Conditional sub-checks folded into `ci.yml`'s consolidated `lint` job that
+#: run locally under `make check-changed` only when their scope flag is true.
+#: Kept separate from `JOB_COMMANDS["lint"]` so `scope_plan`'s `.`-marker
+#: narrowing stays strictly scoped to `flake8`/`black`/`isort`.
+LINT_FLAG_COMMANDS: dict[str, tuple[str, ...]] = {
+    "i18n": (
+        ".venv/bin/python scripts/i18n/generate.py --check",
+        ".venv/bin/python scripts/i18n/check.py",
+    ),
+    "budget": (
+        ".venv/bin/python scripts/bench_context_budget.py --verbose",
+        ".venv/bin/python scripts/bench_context_budget.py --verbose --kind child",
+    ),
+}
+
 #: Jobs in `JOB_FLAGS` that deliberately have no local command, each with the
 #: reason it cannot be one. `--run` prints these so a skipped job is legible
 #: rather than silently absent.
@@ -3173,6 +3188,27 @@ def _command_bound(command: str) -> str | None:
     return None
 
 
+def _commands_for_run(
+    selected: Sequence[str],
+    flags: Mapping[str, bool],
+    scoped: Mapping[str, Sequence[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Build per-job local commands, appending conditional `lint` sub-checks."""
+    result: dict[str, tuple[str, ...]] = {}
+    for job in selected:
+        if job == "lint":
+            lint_cmds: list[str] = []
+            if flags.get("lint", False):
+                lint_cmds.extend((scoped or JOB_COMMANDS)[job])
+            for flag, extra in LINT_FLAG_COMMANDS.items():
+                if flags.get(flag, False):
+                    lint_cmds.extend(extra)
+            result[job] = tuple(lint_cmds)
+        else:
+            result[job] = tuple((scoped or JOB_COMMANDS)[job])
+    return result
+
+
 def run_jobs(
     jobs: Sequence[str], root: Path, commands: Mapping[str, Sequence[str]] | None = None
 ) -> int:
@@ -3520,7 +3556,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             print("dry run: no gate was executed")
             return 0
-        return run_jobs(selected, root, scope.commands() if scope else None)
+        run_cmds = _commands_for_run(selected, flags, scope.commands() if scope else None)
+        return run_jobs(selected, root, run_cmds)
     return 0
 
 
