@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ru",
   "namespace": "wire.vpn",
-  "history_sha256": "588611466a69035d730aa59d651b1009325c714d2f5bf32f34782f0f3c91dae0",
+  "history_sha256": "db9d4f3f9e5c31ac91d00a35b3336b76ad09b43048a96a6a5d9bf2b2866a0ed8",
   "entries": [
     {
       "locale": "ru",
@@ -47,6 +47,27 @@
       },
       "status": "passed",
       "note": "19/19 keys audited; placeholders {profile}/{minutes} and VPN/SSO/MFA/macOS/caffeinate/lop vpn discover/AWS VPN Client/0/600 intact; labels <=29 cells; safety boundaries preserved. Nit: 'утверждение' for assertion is literal; non-blocking."
+    },
+    {
+      "locale": "ru",
+      "namespace": "wire.vpn",
+      "source_sha256": "ef44a4a47426e48992738699478ae7c39a06cb7c8f51979c9d855e05c455098c",
+      "target_sha256": "891273269111a55b40d2ec94cc08cd59d4f7e9ff8a36c6073dc8c52c132dedd4",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (11 alert/error keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "26/26 keys; 19 prior keys unchanged vs HEAD; 7 error keys audited: {value}/{min}/{max}/{detail} and --cidr/--dns/--defer-while-active/--timeout-hours/10.0.0.0/16/VPN/IP/CIDR/launchctl verbatim; bounds >0, <={max} accurate; no bidi chars."
     }
   ]
 }

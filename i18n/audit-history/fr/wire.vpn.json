@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.vpn",
-  "history_sha256": "365d83ca16e2dce926a21b9ad9e3f9de452c9965d3742deb22b3829f0146f6e2",
+  "history_sha256": "cb450adc136e6d59eaa65cde6a53286acc303dabe3ddbff01cb195f4025cd0c5",
   "entries": [
     {
       "locale": "fr",
@@ -47,6 +47,27 @@
       },
       "status": "passed",
       "note": "19/19 keys audited; placeholders {profile}/{minutes} and VPN/SSO/MFA/macOS/caffeinate/lop vpn discover/AWS VPN Client/0/600 intact; labels <=29 cells; safety boundaries preserved. Nit: enabled label drops article for width."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.vpn",
+      "source_sha256": "ef44a4a47426e48992738699478ae7c39a06cb7c8f51979c9d855e05c455098c",
+      "target_sha256": "878938b85494888c8675fc21e628650b44849f4e70f85aa88a4d973f925bd4a4",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (11 alert/error keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "26/26 keys; 19 prior keys unchanged vs HEAD; 7 error keys audited: {value}/{min}/{max}/{detail} and --cidr/--dns/--defer-while-active/--timeout-hours/10.0.0.0/16/VPN/IP/CIDR/launchctl verbatim; bounds >0, <={max} accurate; no bidi chars."
     }
   ]
 }

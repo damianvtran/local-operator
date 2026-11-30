@@ -14,13 +14,14 @@ TWO SEPARATE LOCKS BY DESIGN (B2):
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
 import re
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
@@ -56,9 +57,16 @@ _SECRET_KV_RE = re.compile(
 
 
 def default_transaction_lock_path() -> Path:
-    """Per-user host-wide lock serializing AWS VPN Client transactions across config roots."""
-    uid = os.getuid() if hasattr(os, "getuid") else "user"
-    return Path(tempfile.gettempdir()) / f"local-operator-vpn-{uid}.lock"
+    """Per-user host-wide lock serializing AWS VPN Client transactions across config roots.
+
+    On POSIX, uses ``/tmp`` directly (independent of ``TMPDIR`` and ``HOME``) so two
+    processes with different temp or config directories still contend on the same
+    per-user vendor transaction lock.
+    """
+    if hasattr(os, "getuid"):
+        return Path("/tmp") / f"local-operator-vpn-{os.getuid()}.lock"
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "local-operator" / "vpn-tx.lock"
 
 
 def _thread_lock_for(path: Path) -> threading.Lock:
@@ -156,24 +164,30 @@ class StateStore:
             tmp_path.unlink(missing_ok=True)
             raise
 
-    def update(self, mutator: Callable[[dict[str, Any]], _T]) -> _T:
-        """Atomically load -> mutate -> save ``state.json`` under ``state.lock``.
-
-        Prevents lost updates when ``lop vpn pause`` / ``reset-breaker`` races
-        with a running ``ensure()`` or supervisor cycle.
-        """
+    @contextlib.contextmanager
+    def state_lock(self) -> Iterator[None]:
+        """Serialize access to ``state.json`` across threads and processes via ``state.lock``."""
         thread_lock = _thread_lock_for(self.state_lock_file)
         with thread_lock:
             fh = _open_lock_file(self.state_lock_file)
             try:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                data = self.load()
-                result = mutator(data)
-                self.save(data)
-                return result
+                yield
             finally:
                 self.release_lock(fh)
+
+    def update(self, mutator: Callable[[dict[str, Any]], _T]) -> _T:
+        """Atomically load -> mutate -> save ``state.json`` under ``state.lock``.
+
+        Prevents lost updates when ``lop vpn pause`` / ``reset-breaker`` races
+        with a running ``ensure()`` or supervisor cycle.
+        """
+        with self.state_lock():
+            data = self.load()
+            result = mutator(data)
+            self.save(data)
+            return result
 
     def record_event(self, data: dict[str, Any], kind: str, profile: str, detail: str) -> None:
         """Append a sanitized audit event to ``data['events']``."""

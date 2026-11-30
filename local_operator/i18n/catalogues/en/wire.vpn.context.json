@@ -60,6 +60,62 @@
     "maxCells": 29,
     "note": "Row label for the master opt-in toggle vpn.enabled (default off). Must fit 29 cells."
   },
+  "wire.vpn.error.cidr_format": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "raw --cidr argument supplied by the user"
+    },
+    "note": "Keep --cidr, CIDR, 10.0.0.0/16, and {value} verbatim."
+  },
+  "wire.vpn.error.cidr_invalid": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "raw --cidr argument supplied by the user"
+    },
+    "note": "Keep --cidr and {value} verbatim."
+  },
+  "wire.vpn.error.defer_while_active": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "invalid value supplied for --defer-while-active",
+      "min": "minimum allowed integer seconds",
+      "max": "maximum allowed integer seconds"
+    },
+    "note": "Keep --defer-while-active, {value}, {min}, and {max} verbatim."
+  },
+  "wire.vpn.error.dns": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "raw --dns argument supplied by the user"
+    },
+    "note": "Keep --dns, IP, and {value} verbatim."
+  },
+  "wire.vpn.error.kickstart_failed": {
+    "role": "service sync error detail",
+    "tone": "plain, technical",
+    "placeholders": {
+      "detail": "truncated launchctl stderr or stdout error detail"
+    },
+    "note": "Keep launchctl, VPN, and {detail} verbatim."
+  },
+  "wire.vpn.error.kickstart_no_pid": {
+    "role": "service sync error detail",
+    "tone": "plain, technical",
+    "note": "Keep launchctl and VPN verbatim. Reported when kickstart returned 0 but no process PID appeared before timeout."
+  },
+  "wire.vpn.error.timeout_hours": {
+    "role": "CLI validation error",
+    "tone": "plain, technical",
+    "placeholders": {
+      "value": "invalid value supplied for --timeout-hours",
+      "max": "maximum allowed timeout hours"
+    },
+    "note": "Keep --timeout-hours, 0, {value}, and {max} verbatim."
+  },
   "wire.vpn.prevent_idle_sleep.choice.false.description": {
     "role": "choice description",
     "tone": "terse",

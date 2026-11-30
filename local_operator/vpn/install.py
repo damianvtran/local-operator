@@ -37,11 +37,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator import launchd, procname, supervisors
+from local_operator.i18n.keys import wire_vpn as _vpn_keys
+from local_operator.i18n.text import tr
 from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.paths import config_dir as default_config_dir
 from local_operator.vpn.settings import VpnSettings, vpn_dir
 
 logger = logging.getLogger(__name__)
+_t = tr("wire.vpn")
 
 LABEL = "com.local-operator.vpn"
 SYSTEMD_UNIT = "local-operator-vpn.service"
@@ -280,18 +283,25 @@ def _install_launchd(config_dir: Path) -> ServiceOutcome:
             return ServiceOutcome(CODE_CURRENT)
         if registered and not running:
             # Registered-but-stopped (for example after self-retirement exit 0 under
-            # KeepAlive: {SuccessfulExit: False}): kickstart and verify running (M3).
+            # KeepAlive: {SuccessfulExit: False}): kickstart and poll via launchd's
+            # bounded PID wait (M3) so delayed PID publication succeeds cleanly.
             kicked = _launchctl("kickstart", "-k", f"{launchd.job_domain()}/{LABEL}")
             if kicked.returncode != 0:
                 detail = (kicked.stderr or kicked.stdout or "kickstart failed").strip()[:200]
                 return ServiceOutcome(
-                    CODE_FAILED, f"launchctl could not start the VPN supervisor: {detail}"
+                    CODE_FAILED,
+                    _t(_vpn_keys.error_kickstart_failed(detail=detail)),
                 )
-            _reg_after, running_after = _query_launchd_job(path)
-            if not running_after:
+            new_pid = launchd._await_new_pid(
+                label=LABEL,
+                path=path,
+                previous=None,
+                run=_launchctl,
+            )
+            if new_pid is None:
                 return ServiceOutcome(
                     CODE_FAILED,
-                    "launchctl kickstarted the VPN supervisor, but no running process appeared",
+                    _t(_vpn_keys.error_kickstart_no_pid()),
                 )
             return ServiceOutcome(CODE_REGISTERED, "restarted stopped VPN supervisor")
         register_only = True

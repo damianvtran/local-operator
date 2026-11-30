@@ -2661,6 +2661,13 @@ export type MessageParams = {
   "wire.vpn.enabled.choice.true.description": undefined;
   "wire.vpn.enabled.help": undefined;
   "wire.vpn.enabled.label": undefined;
+  "wire.vpn.error.cidr_format": { "value": string };
+  "wire.vpn.error.cidr_invalid": { "value": string };
+  "wire.vpn.error.defer_while_active": { "value": string; "min": string; "max": string };
+  "wire.vpn.error.dns": { "value": string };
+  "wire.vpn.error.kickstart_failed": { "detail": string };
+  "wire.vpn.error.kickstart_no_pid": undefined;
+  "wire.vpn.error.timeout_hours": { "value": string; "max": string };
   "wire.vpn.prevent_idle_sleep.choice.false.description": undefined;
   "wire.vpn.prevent_idle_sleep.choice.true.description": undefined;
   "wire.vpn.prevent_idle_sleep.help": undefined;

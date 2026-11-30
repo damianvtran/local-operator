@@ -49,6 +49,34 @@ def enabled_label() -> Msg:
     return Msg("wire.vpn.enabled.label", {})
 
 
+def error_cidr_format(*, value: str) -> Msg:
+    return Msg("wire.vpn.error.cidr_format", {"value": value})
+
+
+def error_cidr_invalid(*, value: str) -> Msg:
+    return Msg("wire.vpn.error.cidr_invalid", {"value": value})
+
+
+def error_defer_while_active(*, value: str, min: str, max: str) -> Msg:
+    return Msg("wire.vpn.error.defer_while_active", {"value": value, "min": min, "max": max})
+
+
+def error_dns(*, value: str) -> Msg:
+    return Msg("wire.vpn.error.dns", {"value": value})
+
+
+def error_kickstart_failed(*, detail: str) -> Msg:
+    return Msg("wire.vpn.error.kickstart_failed", {"detail": detail})
+
+
+def error_kickstart_no_pid() -> Msg:
+    return Msg("wire.vpn.error.kickstart_no_pid", {})
+
+
+def error_timeout_hours(*, value: str, max: str) -> Msg:
+    return Msg("wire.vpn.error.timeout_hours", {"value": value, "max": max})
+
+
 def prevent_idle_sleep_choice_false_description() -> Msg:
     return Msg("wire.vpn.prevent_idle_sleep.choice.false.description", {})
 

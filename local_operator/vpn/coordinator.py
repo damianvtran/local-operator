@@ -164,8 +164,6 @@ class VpnCoordinator:
 
         obs = adapter.observe(req.profile_name)
         vstatus = str(obs.get("status", "Unknown"))
-        updated_at = obs.get("updated_at")
-        warnings: list[str] = []
 
         # Auto-clear circuit breaker when human manually restored the connection.
         if vstatus == "Connected" and breaker_open:
@@ -185,6 +183,27 @@ class VpnCoordinator:
             self.store.update(_clear_breaker)
             breaker_open = False
             breaker_reason = None
+
+        return self._report_from_observation(
+            req,
+            obs,
+            paused=paused,
+            breaker_open=breaker_open,
+            breaker_reason=breaker_reason,
+        )
+
+    def _report_from_observation(
+        self,
+        req: ProfileRequirement,
+        obs: dict[str, Any],
+        *,
+        paused: bool,
+        breaker_open: bool,
+        breaker_reason: str | None,
+    ) -> ProbeReport:
+        vstatus = str(obs.get("status", "Unknown"))
+        updated_at = obs.get("updated_at")
+        warnings: list[str] = []
 
         elapsed_s: float | None = None
         remaining_s: float | None = None
@@ -422,51 +441,120 @@ class VpnCoordinator:
             if rep.verdict == "waiting_for_identity":
                 return self._await_identity(req, auth_timeout_s)
 
-            # Active-user focus-theft guard: defer while actively typing unless forced.
+            # Run host posture queries BEFORE acquiring the state serialization lock
+            # (B2a) so any concurrent set_paused arriving during idle_fn/lock_screen_fn
+            # commits first and blocks request_connect below.
+            idle_now = self.idle_fn()
             if defer_while_active_s > 0 and not force:
-                idle_s = self.idle_fn()
-                if idle_s is not None and idle_s < defer_while_active_s:
+                if idle_now is not None and idle_now < defer_while_active_s:
                     rep.detail = (
                         f"Deferred reconnect to avoid browser focus theft "
-                        f"(user active {idle_s:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
+                        f"(user active {idle_now:.1f}s ago < {defer_while_active_s:.0f}s threshold)"
                     )
                     return rep
-
-            if force:
-                self.reset_breaker(req.name)
-
-            # Re-read fresh paused, breaker_open, and live vendor state immediately
-            # before issuing request_connect (B2) so a concurrent pause/breaker win.
-            fresh = self.probe(req)
-            if fresh.verdict in (
-                "ready",
-                "connected_unverified",
-                "degraded",
-                "paused",
-                "error",
-                "recovering",
-            ):
-                return fresh
-            if fresh.verdict == "needs_person" and not force:
-                return fresh
-            if fresh.verdict == "waiting_for_identity":
-                return self._await_identity(req, auth_timeout_s)
+            locked_now = self.lock_screen_fn()
 
             adapter = self.adapters[req.provider]
-            locked_now = self.lock_screen_fn()
-            idle_now = self.idle_fn()
-            self.store.update(
-                lambda data: self.store.record_event(
-                    data,
-                    "connect_requested",
-                    req.name,
-                    f"screen_locked={locked_now} idle_s={idle_now}",
-                )
-            )
+            early_report: ProbeReport | None = None
+            early_obs: dict[str, Any] | None = None
+            early_breaker_open = False
+            early_breaker_reason: str | None = None
+            already_waiting = False
+            connect_res: dict[str, Any] | None = None
 
-            res = adapter.request_connect(req.profile_name)
-            if not res.get("ok"):
-                err_msg = str(res.get("error") or "Native CLI connect rejected")
+            # Serialize final control-state admission (paused, breaker_open), live
+            # vendor observe check, connect_requested audit write, and request_connect
+            # under state.lock, then release state.lock BEFORE _await_identity waits (B2a).
+            with self.store.state_lock():
+                data = self.store.load()
+                raw_pstate = data["profiles"].get(req.name, {})
+                pstate = raw_pstate if isinstance(raw_pstate, dict) else {}
+                paused_now = bool(pstate.get("paused", False))
+                breaker_now = bool(pstate.get("breaker_open", False))
+                breaker_reason_now = pstate.get("breaker_reason")
+                if not isinstance(breaker_reason_now, str):
+                    breaker_reason_now = None
+
+                if paused_now:
+                    early_report = ProbeReport(
+                        requirement=req.name,
+                        profile_name=req.profile_name,
+                        provider=req.provider,
+                        verdict="paused",
+                        vendor_status=rep.vendor_status,
+                        paused=True,
+                        detail="Automation paused by kill-switch; live tunnel untouched",
+                    )
+                elif breaker_now and not force:
+                    early_report = ProbeReport(
+                        requirement=req.name,
+                        profile_name=req.profile_name,
+                        provider=req.provider,
+                        verdict="needs_person",
+                        vendor_status=rep.vendor_status,
+                        breaker_open=True,
+                        breaker_reason=breaker_reason_now,
+                        detail=str(breaker_reason_now or f"Vendor status is {rep.vendor_status}"),
+                    )
+                else:
+                    obs = adapter.observe(req.profile_name)
+                    vstatus = str(obs.get("status", "Unknown"))
+                    if vstatus == "Connected":
+                        if breaker_now:
+                            entry = data["profiles"].setdefault(req.name, {})
+                            if not isinstance(entry, dict):
+                                entry = {}
+                                data["profiles"][req.name] = entry
+                            entry["breaker_open"] = False
+                            entry["breaker_reason"] = None
+                            entry["notified_incident"] = False
+                            self.store.record_event(
+                                data, "breaker_cleared", req.name, "Observed Connected state"
+                            )
+                            self.store.save(data)
+                            breaker_now = False
+                            breaker_reason_now = None
+                        early_obs = obs
+                    elif vstatus in ("Reconnecting", "Connecting", "Unavailable", "Error"):
+                        early_obs = obs
+                        early_breaker_open = breaker_now
+                        early_breaker_reason = breaker_reason_now
+                    elif vstatus == "WaitingForIdentity":
+                        already_waiting = True
+                    else:
+                        if force and breaker_now:
+                            entry = data["profiles"].setdefault(req.name, {})
+                            if not isinstance(entry, dict):
+                                entry = {}
+                                data["profiles"][req.name] = entry
+                            entry["breaker_open"] = False
+                            entry["breaker_reason"] = None
+                            entry["notified_incident"] = False
+                            self.store.record_event(data, "breaker_reset", req.name, "Manual reset")
+                        self.store.record_event(
+                            data,
+                            "connect_requested",
+                            req.name,
+                            f"screen_locked={locked_now} idle_s={idle_now}",
+                        )
+                        self.store.save(data)
+                        connect_res = adapter.request_connect(req.profile_name)
+
+            if early_report is not None:
+                return early_report
+            if early_obs is not None:
+                return self._report_from_observation(
+                    req,
+                    early_obs,
+                    paused=False,
+                    breaker_open=early_breaker_open,
+                    breaker_reason=early_breaker_reason,
+                )
+            if already_waiting:
+                return self._await_identity(req, auth_timeout_s)
+
+            if not (connect_res or {}).get("ok"):
+                err_msg = str((connect_res or {}).get("error") or "Native CLI connect rejected")
                 return self._trip_breaker(req, err_msg, notify=True)
 
             return self._await_identity(req, auth_timeout_s)

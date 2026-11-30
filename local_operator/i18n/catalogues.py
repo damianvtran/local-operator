@@ -147,8 +147,9 @@ DEFERRED_NAMESPACES: dict[str, str] = {
     ),
     "wire.vpn": (
         "VPN keep-alive settings section, row labels, help text, choice descriptions "
-        "rendered in-process by settings_io._t, and VPN inbox alerts rendered in-process "
-        "by vpn/coordinator.py as plain strings"
+        "rendered in-process by settings_io._t, VPN inbox alerts rendered in-process by "
+        "vpn/coordinator.py, and CLI/service validation errors rendered in-process by "
+        "vpn/cli.py and vpn/install.py as plain strings"
     ),
     "wire.guardrails": (
         "guardrails section title/description and row label/help rendered by settings_io._t"

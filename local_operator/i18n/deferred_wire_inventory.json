@@ -677,7 +677,9 @@
       ],
       "references": {
         "settings_io.py": 17,
-        "vpn/coordinator.py": 6
+        "vpn/cli.py": 7,
+        "vpn/coordinator.py": 6,
+        "vpn/install.py": 4
       }
     }
   }

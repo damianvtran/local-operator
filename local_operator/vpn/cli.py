@@ -12,6 +12,8 @@ from typing import Any
 
 from local_operator import settings_io
 from local_operator.config import ConfigManager
+from local_operator.i18n.keys import wire_vpn as _vpn_keys
+from local_operator.i18n.text import tr
 from local_operator.paths import config_dir as default_config_dir
 from local_operator.vpn import install as vpn_install
 from local_operator.vpn.coordinator import (
@@ -42,6 +44,7 @@ from local_operator.vpn.settings import (
 )
 
 MAX_SESSION_TIMEOUT_HOURS = 168.0
+_t = tr("wire.vpn")
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -129,9 +132,13 @@ def _validate_enable_flags(
                 None,
                 None,
                 None,
-                f"Invalid --defer-while-active value {defer_s!r}: "
-                f"must be an integer between {MIN_VPN_DEFER_WHILE_ACTIVE_S} "
-                f"and {MAX_VPN_DEFER_WHILE_ACTIVE_S}.",
+                _t(
+                    _vpn_keys.error_defer_while_active(
+                        value=repr(defer_s),
+                        min=str(MIN_VPN_DEFER_WHILE_ACTIVE_S),
+                        max=str(MAX_VPN_DEFER_WHILE_ACTIVE_S),
+                    )
+                ),
             )
         validated_defer = defer_s
 
@@ -148,8 +155,12 @@ def _validate_enable_flags(
                 None,
                 None,
                 None,
-                f"Invalid --timeout-hours value {timeout_hours!r}: "
-                f"must be a finite number > 0 and <= {int(MAX_SESSION_TIMEOUT_HOURS)}.",
+                _t(
+                    _vpn_keys.error_timeout_hours(
+                        value=repr(timeout_hours),
+                        max=str(int(MAX_SESSION_TIMEOUT_HOURS)),
+                    )
+                ),
             )
         validated_timeout = float(timeout_hours)
 
@@ -164,7 +175,7 @@ def _validate_enable_flags(
                 None,
                 None,
                 None,
-                f"Invalid --dns IP address {dns_server!r}.",
+                _t(_vpn_keys.error_dns(value=repr(dns_server))),
             )
 
     validated_cidrs: tuple[str, ...] | None = None
@@ -178,10 +189,7 @@ def _validate_enable_flags(
                     None,
                     None,
                     None,
-                    (
-                        f"Invalid --cidr network {raw_cidr!r}: "
-                        "expected CIDR notation like 10.64.0.0/16."
-                    ),
+                    _t(_vpn_keys.error_cidr_format(value=repr(raw_cidr))),
                 )
             try:
                 net = ipaddress.ip_network(token, strict=False)
@@ -191,7 +199,7 @@ def _validate_enable_flags(
                     None,
                     None,
                     None,
-                    f"Invalid --cidr network {raw_cidr!r}.",
+                    _t(_vpn_keys.error_cidr_invalid(value=repr(raw_cidr))),
                 )
             parsed_cidrs.append(str(net))
         validated_cidrs = tuple(parsed_cidrs)
@@ -324,22 +332,9 @@ def _cmd_discover(
 
 def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    current = VpnSettings.from_config_dir(root)
-    raw_profiles: list[str] = []
-    for token in getattr(args, "profiles", []) or []:
-        for part in str(token).split(","):
-            cleaned = part.strip()
-            if cleaned and cleaned not in raw_profiles:
-                raw_profiles.append(cleaned)
-
-    profiles = raw_profiles if raw_profiles else list(current.profile_list())
-    if not profiles:
-        return _emit_error(
-            as_json,
-            "No VPN profiles specified and vpn.profiles is empty. "
-            "Run `lop vpn discover` and pass one or more profile names to `lop vpn enable`.",
-        )
-
+    # Validate all flags AND non-empty profile selection BEFORE constructing
+    # ConfigManager(root) (M1) so invalid invocations exit 2 without running
+    # ConfigManager's startup migration or touching config.yml / profiles.json.
     validated_defer, validated_timeout, validated_dns, validated_cidrs, err = (
         _validate_enable_flags(
             defer_s=getattr(args, "defer_while_active", None),
@@ -350,6 +345,23 @@ def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
     )
     if err is not None:
         return _emit_error(as_json, err)
+
+    raw_profiles: list[str] = []
+    for token in getattr(args, "profiles", []) or []:
+        for part in str(token).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in raw_profiles:
+                raw_profiles.append(cleaned)
+
+    profiles = (
+        raw_profiles if raw_profiles else list(VpnSettings.from_config_dir(root).profile_list())
+    )
+    if not profiles:
+        return _emit_error(
+            as_json,
+            "No VPN profiles specified and vpn.profiles is empty. "
+            "Run `lop vpn discover` and pass one or more profile names to `lop vpn enable`.",
+        )
 
     manager = ConfigManager(root)
     profiles_str = ", ".join(profiles)

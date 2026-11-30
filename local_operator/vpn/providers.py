@@ -15,6 +15,7 @@ SECURITY INVARIANTS:
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
@@ -55,6 +56,7 @@ _AWS_ERROR_TOKEN_RE = re.compile(
     r"\b(" + "|".join(re.escape(code) for code in AWS_ERROR_MESSAGES) + r")\b"
 )
 _SAFE_STATUS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,47}$")
+_MAX_ISO_TIMESTAMP_LEN = 64
 
 
 def _sanitize_status(value: Any, *, default: str = "Unknown") -> str:
@@ -63,6 +65,27 @@ def _sanitize_status(value: Any, *, default: str = "Unknown") -> str:
         if _SAFE_STATUS_RE.match(stripped):
             return stripped
     return default
+
+
+def _normalize_iso_timestamp(value: Any) -> str | None:
+    """Strictly parse and normalize a vendor ISO-8601 timestamp at the adapter boundary (B1).
+
+    Rejects non-strings, oversized values (>64 chars), whitespace, URLs/query strings,
+    or anything ``datetime.fromisoformat`` cannot parse. Returns canonical
+    ``dt.isoformat()`` so raw vendor text can never leak into state or JSON output.
+    """
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > _MAX_ISO_TIMESTAMP_LEN:
+        return None
+    if any(ch.isspace() for ch in value) or "://" in value or "?" in value:
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return parsed.isoformat()
 
 
 def _classify_aws_error(stdout: str, stderr: str) -> tuple[str, str]:
@@ -169,19 +192,39 @@ class AwsVpnClientAdapter:
         return {"ok": True, "rc": 0, "data": parsed}
 
     def list_connections(self) -> list[dict[str, Any]]:
-        """Return currently active/known AWS VPN Client connections."""
+        """Return currently active/known AWS VPN Client connections (sanitized at boundary)."""
         res = self._run_json(["list-connections"], timeout_s=10.0)
         if not res["ok"]:
             return []
         data = res.get("data")
+        raw_entries: list[dict[str, Any]] = []
         if isinstance(data, list):
-            return [entry for entry in data if isinstance(entry, dict)]
-        if isinstance(data, dict):
+            raw_entries = [entry for entry in data if isinstance(entry, dict)]
+        elif isinstance(data, dict):
             for key in ("connections", "active-connections", "items"):
                 val = data.get(key)
                 if isinstance(val, list):
-                    return [entry for entry in val if isinstance(entry, dict)]
-        return []
+                    raw_entries = [entry for entry in val if isinstance(entry, dict)]
+                    break
+        sanitized: list[dict[str, Any]] = []
+        for entry in raw_entries:
+            cname = entry.get("profile-name") or entry.get("profile_name") or entry.get("name")
+            cstate = entry.get("connection-status") or entry.get("status") or entry.get("state")
+            attempt = entry.get("latest-connection-attempt")
+            attempt_dict = attempt if isinstance(attempt, dict) else {}
+            raw_ts = (
+                attempt_dict.get("updated-at")
+                or entry.get("updated-at")
+                or entry.get("last-updated-at")
+            )
+            cleaned: dict[str, Any] = {
+                "connection-status": _sanitize_status(cstate),
+                "updated-at": _normalize_iso_timestamp(raw_ts),
+            }
+            if isinstance(cname, str) and cname.strip():
+                cleaned["profile-name"] = cname.strip()
+            sanitized.append(cleaned)
+        return sanitized
 
     def discover_profiles(self) -> list[dict[str, Any]]:
         """Discover installed AWS VPN Client profiles via ``list-profiles``.
@@ -282,11 +325,11 @@ class AwsVpnClientAdapter:
             }
         attempt = data.get("latest-connection-attempt")
         attempt_dict = attempt if isinstance(attempt, dict) else {}
-        updated_at = attempt_dict.get("updated-at")
+        raw_updated_at = attempt_dict.get("updated-at") or data.get("last-updated-at")
         initiated_by = attempt_dict.get("initiated-by")
         return {
             "status": _sanitize_status(data.get("connection-status")),
-            "updated_at": updated_at if isinstance(updated_at, str) else None,
+            "updated_at": _normalize_iso_timestamp(raw_updated_at),
             "initiated_by": _sanitize_status(initiated_by, default="") or None,
         }
 

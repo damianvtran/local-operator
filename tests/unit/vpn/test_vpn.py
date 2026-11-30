@@ -9,7 +9,7 @@ import logging
 import os
 import plistlib
 import subprocess
-import tempfile
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -1089,8 +1089,9 @@ def test_b2_breaker_open_with_reconnecting_to_not_connected_never_connects(
 
 
 def test_b2_cross_root_transaction_lock_excludes_second_config_dir(tmp_path: Path) -> None:
-    expected_default = Path(tempfile.gettempdir()) / f"local-operator-vpn-{os.getuid()}.lock"
-    assert _REAL_DEFAULT_TXN_LOCK_PATH() == expected_default
+    if hasattr(os, "getuid"):
+        expected_default = Path("/tmp") / f"local-operator-vpn-{os.getuid()}.lock"
+        assert _REAL_DEFAULT_TXN_LOCK_PATH() == expected_default
 
     shared_lock = tmp_path / "shared-user-vpn.lock"
     store_a = StateStore(tmp_path / "root_a", transaction_lock_path=shared_lock)
@@ -1306,26 +1307,47 @@ def test_m3_sync_vpn_service_revives_registered_but_stopped_job(
     monkeypatch.setattr(vpn_install, "_source_checkout_refusal", lambda: None)
     monkeypatch.setattr(procname, "supervised_image", lambda: launcher)
     monkeypatch.setattr(launchd, "is_own_plist", lambda path, label: path == plist_file)
-    monkeypatch.setattr(launchd, "_sleep", lambda _s: None)
+
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(launchd, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(launchd, "_sleep", fake_sleep)
 
     plist_file.parent.mkdir(parents=True, exist_ok=True)
     plist_file.write_bytes(plistlib.dumps(vpn_install.render_plist(tmp_path)))
 
-    running = [False]
+    # Delayed PID publication: after kickstart, the FIRST print still reports no PID,
+    # and the SECOND print reports pid = 5150 -> bounded poll must succeed (M3).
+    prints_after_kick = [0]
+    kickstart_delay = [1]  # number of post-kick prints without PID before PID appears
     kickstart_revives = [True]
+    kickstart_fails = [False]
+    kicked = [False]
     calls: list[tuple[str, ...]] = []
 
     def fake_launchctl(*args: str) -> subprocess.CompletedProcess[str]:
         calls.append(args)
         verb = args[0]
         if verb == "print":
-            stdout = (
-                "\tpid = 5150\n\tstate = running\n" if running[0] else "\tstate = not running\n"
+            if kicked[0]:
+                prints_after_kick[0] += 1
+                if kickstart_revives[0] and prints_after_kick[0] > kickstart_delay[0]:
+                    return subprocess.CompletedProcess(
+                        list(args), 0, stdout="\tpid = 5150\n\tstate = running\n", stderr=""
+                    )
+            return subprocess.CompletedProcess(
+                list(args), 0, stdout="\tstate = not running\n", stderr=""
             )
-            return subprocess.CompletedProcess(list(args), 0, stdout=stdout, stderr="")
         if verb == "kickstart":
-            if kickstart_revives[0]:
-                running[0] = True
+            if kickstart_fails[0]:
+                return subprocess.CompletedProcess(
+                    list(args), 1, stdout="", stderr="Could not find service"
+                )
+            kicked[0] = True
+            prints_after_kick[0] = 0
             return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
         return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
 
@@ -1334,12 +1356,24 @@ def test_m3_sync_vpn_service_revives_registered_but_stopped_job(
     revived = vpn_install.sync_vpn_service(tmp_path)
     assert revived.code == vpn_install.CODE_REGISTERED
     assert any(c[0] == "kickstart" for c in calls)
+    assert prints_after_kick[0] == 2
 
-    # If kickstart leaves job stopped, sync_vpn_service reports failure honestly.
-    running[0] = False
+    # If kickstart leaves job stopped past deadline, report localized failure honestly.
+    kicked[0] = False
     kickstart_revives[0] = False
     failed = vpn_install.sync_vpn_service(tmp_path)
     assert failed.code == vpn_install.CODE_FAILED
+    assert (
+        failed.detail
+        == "launchctl kickstarted the VPN supervisor, but no running process appeared."
+    )
+
+    # If kickstart itself returns non-zero, report localized error detail.
+    kicked[0] = False
+    kickstart_fails[0] = True
+    errored = vpn_install.sync_vpn_service(tmp_path)
+    assert errored.code == vpn_install.CODE_FAILED
+    assert errored.detail == "launchctl could not start the VPN supervisor: Could not find service"
 
 
 def test_m4_connected_with_zero_probes_is_connected_unverified(
@@ -1604,3 +1638,245 @@ def test_minor3_ownership_refusal_mentions_vpn_serve_not_wakes(tmp_path: Path) -
     assert refusal is not None
     assert "lop vpn serve" in refusal
     assert "wakes" not in refusal.lower()
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 2 Delta Regressions (B1 timestamp, B2a lock-screen pause, B2b
+#     cross-process TMPDIR exclusion, M1 unmigrated config, M7 localized errors)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_malformed_updated_at_url_dropped_at_adapter_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    injected = "https://sso.example.com/callback?SAMLResponse=LEAK_TS_999"
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = argv[1]
+        if cmd == "get-connection-status":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "connection-status": "Connected",
+                        "latest-connection-attempt": {
+                            "updated-at": injected,
+                            "initiated-by": "User",
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if cmd == "list-connections":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "profile-name": "Corp Prod",
+                            "connection-status": "Connected",
+                            "latest-connection-attempt": {"updated-at": injected},
+                        },
+                        {
+                            "profile-name": "Eng Staging",
+                            "connection-status": "Connected",
+                            "last-updated-at": "2026-11-30T10:00:00Z",
+                        },
+                    ]
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+
+    obs = adapter.observe("Corp Prod")
+    assert obs["status"] == "Connected"
+    assert obs["updated_at"] is None
+
+    conns = adapter.list_connections()
+    assert conns[0]["updated-at"] is None
+    assert conns[1]["updated-at"] == "2026-11-30T10:00:00+00:00"
+
+    # End-to-end through doctor --json: connected_since is None and callback URL never leaks.
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+    )
+    monkeypatch.setattr(vpn_cli, "build_coordinator", lambda _root: coord)
+    monkeypatch.setattr(vpn_install, "service_state", lambda _cfg: "loaded")
+    monkeypatch.setattr(vpn_cli, "get_aws_client_version", lambda: "6.3.3")
+    monkeypatch.setattr(vpn_cli, "get_hid_idle_seconds", lambda: 60.0)
+    monkeypatch.setattr(vpn_cli, "is_screen_locked", lambda: False)
+    monkeypatch.setattr(vpn_cli, "get_scutil_primary_resolvers", lambda: [])
+
+    rc = vpn_cli.main(_parse_vpn_args(["doctor", "--json"]), config_dir=tmp_path)
+    assert rc == 0
+    raw_out = capsys.readouterr().out
+    assert "LEAK_TS_999" not in raw_out
+    assert "SAMLResponse" not in raw_out
+    payload = json.loads(raw_out)
+    assert payload["requirements"][0]["connected_since"] is None
+
+
+def test_b2a_pause_during_lock_screen_fn_blocks_request_connect(tmp_path: Path) -> None:
+    adapter = FakeAdapter([{"status": "NotConnected"}, {"status": "NotConnected"}])
+    store = StateStore(tmp_path)
+    coord_holder: list[VpnCoordinator] = []
+
+    def lock_screen_with_concurrent_pause() -> bool:
+        # Simulates `lop vpn pause` landing while lock_screen_fn is executing,
+        # BEFORE the serialized state-lock admission block enters.
+        coord_holder[0].set_paused("Corp Prod", True)
+        return False
+
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lock_screen_with_concurrent_pause,
+        sleep_fn=lambda _: None,
+    )
+    coord_holder.append(coord)
+
+    rep = coord.ensure(_make_req(), defer_while_active_s=20.0)
+    assert rep.verdict == "paused"
+    assert adapter.connect_calls == []
+    assert store.load()["profiles"]["Corp Prod"]["paused"] is True
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX /tmp per-user lock check")
+def test_b2b_cross_process_default_lock_excludes_across_different_tmpdirs(
+    tmp_path: Path,
+) -> None:
+    """Two subprocesses with distinct TMPDIR and config_dir contend on the default user lock."""
+    tmp_a = tmp_path / "tmp_a"
+    tmp_b = tmp_path / "tmp_b"
+    cfg_a = tmp_path / "cfg_a"
+    cfg_b = tmp_path / "cfg_b"
+    for d in (tmp_a, tmp_b, cfg_a, cfg_b):
+        d.mkdir(parents=True, exist_ok=True)
+
+    holder_code = (
+        "import sys; from pathlib import Path; "
+        "from local_operator.vpn.state import StateStore; "
+        "s = StateStore(Path(sys.argv[1])); "
+        "fh = s.acquire_lock(non_blocking=True); "
+        "print('ACQUIRED' if fh is not None else 'CONTENDED', flush=True); "
+        "sys.stdin.read(); "
+        "s.release_lock(fh)"
+    )
+    prober_code = (
+        "import sys; from pathlib import Path; "
+        "from local_operator.vpn.state import StateStore; "
+        "s = StateStore(Path(sys.argv[1])); "
+        "fh = s.acquire_lock(non_blocking=True); "
+        "print('ACQUIRED' if fh is not None else 'CONTENDED', flush=True); "
+        "s.release_lock(fh)"
+    )
+
+    env_a = dict(os.environ, TMPDIR=str(tmp_a), HOME=str(tmp_path / "home_a"))
+    env_b = dict(os.environ, TMPDIR=str(tmp_b), HOME=str(tmp_path / "home_b"))
+
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(cfg_a)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_a,
+    )
+    try:
+        assert holder.stdout is not None
+        first_line = holder.stdout.readline().strip()
+        assert first_line == "ACQUIRED", f"unexpected holder output: {first_line!r}"
+
+        probe = subprocess.run(
+            [sys.executable, "-c", prober_code, str(cfg_b)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env_b,
+            check=True,
+        )
+        assert probe.stdout.strip() == "CONTENDED"
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.close()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait(timeout=5)
+
+    # After holder releases the lock, process B with its own TMPDIR can acquire it.
+    after = subprocess.run(
+        [sys.executable, "-c", prober_code, str(cfg_b)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env_b,
+        check=True,
+    )
+    assert after.stdout.strip() == "ACQUIRED"
+
+
+def test_m1_enable_invalid_flags_does_not_migrate_unmigrated_config_yml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid flags or missing profiles must exit 2 BEFORE ConfigManager startup migration."""
+    # Unmigrated raw config.yml without `version:` or `values:` wrapper that
+    # ConfigManager(root) would rewrite if constructed prematurely.
+    config_file = tmp_path / "config.yml"
+    raw_unmigrated = "hosting: radient\nmodel_name: example\n"
+    config_file.write_text(raw_unmigrated, encoding="utf-8")
+    profiles_file = save_profile_metadata(
+        tmp_path, {"Existing": ProfileMetadata(expected_dns_server="10.1.0.2")}
+    )
+    before_config = config_file.read_bytes()
+    before_profiles = profiles_file.read_bytes()
+
+    monkeypatch.setattr(
+        vpn_cli,
+        "ConfigManager",
+        lambda _root: (_ for _ in ()).throw(AssertionError("ConfigManager must not be called")),
+    )
+
+    # 1. Invalid --cidr format uses generic RFC 1918 example (10.0.0.0/16) from wire.vpn.
+    rc1 = vpn_cli.main(
+        _parse_vpn_args(["enable", "Corp Prod", "--cidr", "10.0.0.0", "--json"]),
+        config_dir=tmp_path,
+    )
+    assert rc1 == 2
+    p1 = json.loads(capsys.readouterr().out)
+    assert p1["ok"] is False
+    assert "10.0.0.0/16" in p1["error"]
+    assert "10.64.0.0/16" not in p1["error"]
+
+    # 2. Invalid --timeout-hours rejected before ConfigManager.
+    rc2 = vpn_cli.main(
+        _parse_vpn_args(["enable", "Corp Prod", "--timeout-hours", "0", "--json"]),
+        config_dir=tmp_path,
+    )
+    assert rc2 == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 3. Missing profiles rejected before ConfigManager.
+    rc3 = vpn_cli.main(_parse_vpn_args(["enable", "--json"]), config_dir=tmp_path)
+    assert rc3 == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    assert config_file.read_bytes() == before_config
+    assert profiles_file.read_bytes() == before_profiles
