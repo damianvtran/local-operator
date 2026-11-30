@@ -4784,7 +4784,11 @@ def _entry_dev(entry: os.DirEntry[str]) -> int:
 
 
 def _nested_repository(
-    real: str, *, worktrees: bool = False, linked_root: bool = False
+    real: str,
+    *,
+    worktrees: bool = False,
+    linked_root: bool = False,
+    bare_repos: bool = False,
 ) -> str | None:
     """Why ``real`` may hold a repository of its own (not a linked worktree), or ``None``.
 
@@ -4809,6 +4813,8 @@ def _nested_repository(
     ``worktrees=True`` also counts a ``.git`` FILE (a linked worktree inside):
     for callers with no ``_reached_worktrees`` pass of their own, such as the
     typed whole-set settlement (``check._typed_set_recoverable``, review B2).
+    ``bare_repos=True`` also flags a bare-repository layout
+    (``_BARE_REPO_MARKERS``) at ``real`` or any descendant.
     """
     try:
         root_dev = os.stat(real).st_dev
@@ -4825,7 +4831,10 @@ def _nested_repository(
         seen += len(entries)
         if seen > _WALK_ENTRIES:
             return "too many entries to rule out a nested repository"
-        if linked_root and current != real and {"HEAD", "objects"} <= {e.name for e in entries}:
+        entry_names = {e.name for e in entries}
+        if (linked_root and current != real and {"HEAD", "objects"} <= entry_names) or (
+            bare_repos and _BARE_REPO_MARKERS <= entry_names
+        ):
             return f"possible bare repository at {current}"
         for entry in entries:
             try:

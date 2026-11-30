@@ -1416,11 +1416,16 @@ def _is_explicit_scratch_path(path: str, prot: _Protected) -> bool:
     if not is_scratch:
         return False
     # Fail closed if an existing scratch directory contains a nested primary
-    # or bare git repository (e.g. ``~/qa-foo/myrepo/.git``).
+    # or bare git repository (e.g. ``~/qa-foo/myrepo/.git``), a linked
+    # worktree, a mounted volume, an unreadable subtree, or exhausts the
+    # bounded walk (``_WALK_ENTRIES``).
     if os.path.isdir(norm) and not os.path.islink(norm):
         from local_operator.guardrails import provenance as prov
 
-        if not prov._no_repository_below(norm):
+        if (
+            prov._nested_repository(os.path.realpath(norm), worktrees=True, bare_repos=True)
+            is not None
+        ):
             return False
     return True
 

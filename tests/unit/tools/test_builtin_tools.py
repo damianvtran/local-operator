@@ -10109,6 +10109,7 @@ async def test_bash_foreground_auto_backgrounds_after_threshold(
     ``BASH_AUTO_BACKGROUND_SECONDS`` and still finishes cleanly."""
     from local_operator.harness.jobs import AsyncJobManager
 
+    assert builtin.BASH_AUTO_BACKGROUND_SECONDS == 90.0
     monkeypatch.setattr(builtin, "BASH_AUTO_BACKGROUND_SECONDS", 0.2)
     delivered: list[tuple[str, str]] = []
     manager = AsyncJobManager(on_job_complete=lambda jid, text, _job: delivered.append((jid, text)))

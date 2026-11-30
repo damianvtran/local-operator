@@ -299,8 +299,11 @@ GLOB_RESULT_LIMIT = 500
 BASH_DEFAULT_TIMEOUT_SECONDS = 120.0
 #: Foreground auto-background threshold (seconds). A foreground command still
 #: running after this long detaches to a background job instead of stalling the
-#: turn (0 disables). Configurable via ``bash.auto_background_seconds``.
-BASH_AUTO_BACKGROUND_SECONDS = 45.0
+#: turn (0 disables). Set to 90 s — just below the 120 s default foreground
+#: timeout so 60 s turns and normal <90 s builds/tests stay synchronous while
+#: long commands detach before hitting the kill cap. Configurable via
+#: ``bash.auto_background_seconds``.
+BASH_AUTO_BACKGROUND_SECONDS = 90.0
 #: Detached timeout floor when an auto-backgrounded command used the default
 #: foreground timeout (120 s), so long audits/cleanups finish without dying at
 #: the short foreground cap. Callers who passed an explicit timeout keep it.

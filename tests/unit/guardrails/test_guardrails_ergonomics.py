@@ -553,6 +553,54 @@ def test_cache_glob_symlink_escape_and_nested_repo_in_qa_scratch_blocked(home: P
     assert v_qa.risk is Risk.HIGH, v_qa
 
 
+def test_explicit_scratch_mount_point_and_exhausted_walk_stay_guarded(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mount point or exhausted walk inside ~/qa-* or ~/workspace/<child>
+    must keep the directory guarded (risk > Risk.LOW / excluded from explicit
+    scratch), while a plain scratch directory still ranks Risk.LOW."""
+    from local_operator.guardrails import classify as classify_mod
+
+    plain = home / "qa-plain"
+    (plain / "sub").mkdir(parents=True)
+    v_plain = classify_bash(
+        f"rm -rf {plain}", cwd=str(home), env=_env(home), scratchpad=None, session_id=SID
+    )
+    assert v_plain.risk is Risk.LOW, v_plain
+
+    ws_plain = home / "workspace" / "scratch-plain"
+    (ws_plain / "sub").mkdir(parents=True)
+    prot = classify_mod._protected(_env(home), None, SID)
+    assert classify_mod._is_explicit_scratch_path(str(ws_plain), prot) is True
+
+    qa_mount = home / "qa-mounted"
+    (qa_mount / "mnt").mkdir(parents=True)
+    ws_mount = home / "workspace" / "scratch-mounted"
+    (ws_mount / "mnt").mkdir(parents=True)
+    root_dev = os.stat(qa_mount).st_dev
+    real_dev = prov._entry_dev
+    monkeypatch.setattr(
+        prov,
+        "_entry_dev",
+        lambda entry: root_dev + 1 if entry.name == "mnt" else real_dev(entry),
+    )
+    v_qa_mount = classify_bash(
+        f"rm -rf {qa_mount}", cwd=str(home), env=_env(home), scratchpad=None, session_id=SID
+    )
+    assert v_qa_mount.risk > Risk.LOW, v_qa_mount
+    assert classify_mod._is_explicit_scratch_path(str(ws_mount), prot) is False
+
+    qa_wide = home / "qa-wide"
+    qa_wide.mkdir()
+    for n in range(5):
+        (qa_wide / f"d{n}").mkdir()
+    monkeypatch.setattr(prov, "_WALK_ENTRIES", 3)
+    v_wide = classify_bash(
+        f"rm -rf {qa_wide}", cwd=str(home), env=_env(home), scratchpad=None, session_id=SID
+    )
+    assert v_wide.risk > Risk.LOW, v_wide
+
+
 # -- 5. Non-destructive false positives -------------------------------------
 
 
