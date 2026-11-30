@@ -472,9 +472,7 @@ def _resolve_cursor_offset_hint(
                 if span is not None:
                     return span[0]
         source = (key.inode, key.size, key.mtime) if key is not None else None
-        res = index_read_model.byte_range(
-            root, sid, cursor_id, source=source, prefix_ok=True
-        )
+        res = index_read_model.byte_range(root, sid, cursor_id, source=source, prefix_ok=True)
         if res.state == "ready" and isinstance(res.value, tuple):
             return int(res.value[0])
     except Exception:  # noqa: BLE001 — advisory O(1) hint; never fail a page read

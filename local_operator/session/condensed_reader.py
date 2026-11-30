@@ -50,21 +50,24 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 from local_operator.harness.rows import visible_transcript_rows
-from local_operator.session import compression, index_read_model, transcript_index as ti
+from local_operator.session import compression, index_read_model
+from local_operator.session import transcript_index as ti
 from local_operator.session.condensed_projection import (
     CondensedRunSummary,
     CondensedSegmentSummary,
+    CondenseRecord,
     RawRunRow,
     durable_record_from_entry,
     extract_media_refs,
     is_cross_session_record,
+    is_quiet_turn_close,
+    is_statement_row,
+    is_terminal_marker,
+    paints_something,
     project_run,
 )
-from local_operator.session.open_frame import (
-    OPEN_FRAME_MAX_BYTES,
-    StripMemo,
-    clip_row,
-)
+from local_operator.session.open_frame import OPEN_FRAME_MAX_BYTES, StripMemo, clip_row
+from local_operator.session.row_clip import wire_size
 from local_operator.session.runtime.inline_ui_egress import attach_journal_inline_ui
 from local_operator.session.transcript import (
     TranscriptEntry,
@@ -149,7 +152,7 @@ class HistorySpanResult:
     entries: list[dict[str, Any]]
     has_more_in_span: bool
     next_after_id: str | None
-    remaining_rows: int | None
+    remaining_rows: int = 0
     journal_generation: str | None = None
     journal_order_state: str | None = None
     inline_ui: dict[str, Any] | None = None
@@ -281,17 +284,20 @@ def _strip_and_clip_entries(
         stripped = strip_memo(row)
         if stripped is None:
             continue
-        out_row = dict(stripped)
-        if strip_memo.wire_size(out_row) > OPEN_FRAME_MAX_BYTES:
+        # Measure size on the unmutated memoized dict before copying and adding
+        # ``journal_seq`` so ``StripMemo._wire_sizes`` never caches a mutated dict.
+        if strip_memo.wire_size(stripped) > OPEN_FRAME_MAX_BYTES:
             out_row = dict(
                 clip_row(
-                    out_row,
+                    stripped,
                     full=row,
                     session_id=session_id,
                     reason=clip_reason,
                     budget=OPEN_FRAME_MAX_BYTES,
                 )
             )
+        else:
+            out_row = dict(stripped)
         eid = str(out_row.get("id") or "")
         if journal_order and eid in seq_by_id:
             out_row["journal_seq"] = seq_by_id[eid]
@@ -369,8 +375,8 @@ def _segment_to_wire(
     if hide_cross_session and cross_actions > 0:
         action_count = max(0, action_count - cross_actions)
         if worked_seconds is not None and cross_worked is not None:
-            rem = round(max(0.0, worked_seconds - cross_worked), 3)
-            worked_seconds = rem if action_count > 0 else None
+            rem = round(max(0.0, worked_seconds - cross_worked), 6)
+            worked_seconds = rem if (action_count > 0 and rem > 0) else None
         buckets = [b for b in buckets if b.name != "send"]
         # Zero cross-session deltas once already applied server-side so a client
         # applying local ``hideCrossSession`` subtraction never double-subtracts.
@@ -464,6 +470,36 @@ def _raw_run_rows_from_entries(
     return raw_rows
 
 
+def _run_needs_hide_cross_reprojection(run: CondensedRunSummary, display_mode: str) -> bool:
+    """Whether ``run`` carries any cross-session content needing full re-projection.
+
+    Under ``hide_cross_session=True``, simply dropping ``all_cross_session``
+    segments or subtracting ``cross_session_action_count`` cannot accurately
+    recompute failed ``send`` subtraction from ``failed_count``, single-receipt
+    peer internal episodes (``label_kind == {"kind": "peer"}`` / ``internal``),
+    or segment spans/labels after peer receipts disappear. Re-projecting any
+    run with cross-session rows guarantees bit-for-bit parity with client
+    ``visibleRecords(records, true)`` (B3).
+    """
+    if run.cross_session_visible_seqs:
+        return True
+    segs = (
+        run.segments_by_response
+        if (display_mode == "by-response" and run.segments_by_response is not None)
+        else run.segments_by_turn
+    )
+    for seg in segs:
+        if seg.all_cross_session or seg.has_cross_session or seg.cross_session_action_count > 0:
+            return True
+        if seg.label_kind is not None and seg.label_kind.get("kind") == "peer":
+            return True
+        if seg.group is not None and seg.group.get("family") in ("peer", "mixed"):
+            return True
+        if seg.internal is not None:
+            return True
+    return False
+
+
 def _reproject_run_hide_cross(
     entries_with_seq: Sequence[tuple[int, TranscriptEntry]],
     *,
@@ -475,16 +511,35 @@ def _reproject_run_hide_cross(
 ) -> CondensedRunSummary | None:
     """Re-project a single run after filtering cross-session records.
 
-    Used ONLY for the rare mixed quiet group containing both peer receipts and
-    wakes/jobs when ``hide_cross_session=True`` so quiet-group family/counts
-    match client ``visibleRecords(records, true)`` bit-for-bit.
+    Matches client ``visibleRecords(records, true)`` bit-for-bit, including
+    failed ``send`` subtraction, peer internal episodes, mixed quiet groups,
+    and dropping orphaned empty ``assistant(tool_calls=[send])`` rows.
     """
     raw_rows = _raw_run_rows_from_entries(
         entries_with_seq, supplements=supplements, diff_bindings=diff_bindings
     )
+    dropped_call_ids: set[str] = {
+        rr.record.tool_call_id
+        for rr in raw_rows
+        if rr.record is not None
+        and rr.record.kind == "tool"
+        and is_cross_session_record(rr.record)
+        and rr.record.tool_call_id
+    }
     filtered_rows: list[RawRunRow] = []
     for rr in raw_rows:
-        if rr.record is not None and is_cross_session_record(rr.record):
+        drop_record = False
+        if rr.record is not None:
+            if is_cross_session_record(rr.record):
+                drop_record = True
+            elif (
+                rr.record.kind == "assistant"
+                and not paints_something(rr.record)
+                and rr.declared_call_ids
+                and all(cid in dropped_call_ids for cid in rr.declared_call_ids)
+            ):
+                drop_record = True
+        if drop_record:
             filtered_rows.append(
                 RawRunRow(
                     seq=rr.seq,
@@ -763,6 +818,7 @@ def _read_appended_suffix(
     for raw in data[:-1].split(b"\n"):
         end_off = offset + len(raw) + 1
         if not raw.strip():
+            seq += 1
             offset = end_off
             continue
         entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
@@ -785,17 +841,8 @@ def _is_run_boundary_entry(entry: TranscriptEntry) -> tuple[bool, bool, bool]:
         if ctype == "attention_started":
             return False, False, True
         if ctype == "completion_attention":
-            details = payload.get("details")
-            if isinstance(details, Mapping) and details.get("kind") in (
-                "closed",
-                "retired",
-                "error",
-                "interrupted",
-            ):
-                return False, True, False
+            return False, True, False
         return False, False, False
-    if etype == "compaction":
-        return False, True, False
     if etype == "message" and isinstance(payload, Mapping):
         role = payload.get("role")
         if role == "user":
@@ -803,7 +850,8 @@ def _is_run_boundary_entry(entry: TranscriptEntry) -> tuple[bool, bool, bool]:
             rec = durable_record_from_entry(_wire_entry_dict(entry))
             return (rec is not None and rec.kind == "user"), False, False
         if role == "tool" and payload.get("tool_name") == "no_reply":
-            return False, True, False
+            rec = durable_record_from_entry(_wire_entry_dict(entry))
+            return False, (rec is not None and is_quiet_turn_close(rec)), False
     return False, False, False
 
 
@@ -819,8 +867,9 @@ def _partition_entries_into_runs(
     """Group chronological ``(seq, TranscriptEntry)`` pairs into condensed runs.
 
     Projects directly from already-parsed ``TranscriptEntry`` objects (zero
-    JSON re-encode / re-decode) using the exact same ``walkTurns`` closure
-    predicate as ``transcript_index._Derivation._track_condensed_run``.
+    JSON re-encode / re-decode) using the exact same ``walk_turns`` closure
+    predicates and token-bound attention-settlement rules as
+    ``transcript_index._Derivation._track_condensed_run``.
     """
     if not entries_with_seq:
         return []
@@ -832,25 +881,28 @@ def _partition_entries_into_runs(
     cur_rows: list[RawRunRow] = []
     saw_work = False
     saw_terminal = False
-    last_painter_kind: str | None = None
-    last_painter_calls_tools = False
+    saw_quiet_close = False
+    last_painter: CondenseRecord | None = None
     last_work_seq = -1
-    last_att_start_seq = -1
-    last_att_end_seq = -1
+    att_starts: dict[str, int] = {}
+    att_markers: list[tuple[int, str]] = []
     opened_from_user = False
 
     def _is_closed() -> bool:
-        if saw_terminal:
+        if not cur_rows:
             return True
-        if last_painter_kind == "assistant" and not last_painter_calls_tools:
-            return True
-        if not opened_from_user and not saw_work:
-            return True
-        return False
+        settled_tail = (
+            last_painter is not None
+            and last_painter.kind == "assistant"
+            and not last_painter.streaming
+            and not last_painter.calls_tools
+        )
+        nothing_has_run_yet = (not opened_from_user) and (not saw_work)
+        return saw_terminal or saw_quiet_close or settled_tail or nothing_has_run_yet
 
     def _flush(*, is_tail: bool, settled: bool) -> None:
-        nonlocal cur_rows, saw_work, saw_terminal, last_painter_kind
-        nonlocal last_painter_calls_tools, last_work_seq, opened_from_user
+        nonlocal cur_rows, saw_work, saw_terminal, saw_quiet_close
+        nonlocal last_painter, last_work_seq, opened_from_user
         if not cur_rows:
             return
         summary = project_run(
@@ -864,78 +916,66 @@ def _partition_entries_into_runs(
         cur_rows = []
         saw_work = False
         saw_terminal = False
-        last_painter_kind = None
-        last_painter_calls_tools = False
+        saw_quiet_close = False
+        last_painter = None
         last_work_seq = -1
         opened_from_user = False
 
     for (seq, entry), rr in zip(entries_with_seq, raw_rows):
         if entry.type == "custom" and isinstance(entry.payload, Mapping):
             ctype = entry.payload.get("custom_type")
+            details = entry.payload.get("details")
+            token = str(details.get("token", "")) if isinstance(details, Mapping) else ""
             if ctype == "attention_started":
-                last_att_start_seq = seq
+                att_starts[token] = seq
             elif ctype == "completion_attention":
-                details = entry.payload.get("details")
-                if isinstance(details, Mapping) and details.get("kind") in (
-                    "closed",
-                    "retired",
-                    "error",
-                    "interrupted",
-                ):
-                    last_att_end_seq = seq
+                att_markers.append((seq, token))
         rec = rr.record
         if rec is None:
-            if cur_rows or rr.declared_call_ids:
-                cur_rows.append(rr)
+            # Silent / bookkeeping rows (including ``attention_started`` and
+            # unanchored ``completion_attention``) never join ``cur_rows``,
+            # matching ``transcript_index._Derivation._track_condensed_run``.
             continue
         if rec.kind == "user":
-            if cur_rows and _is_closed():
+            if not cur_rows or _is_closed():
                 _flush(is_tail=False, settled=True)
-            if not cur_rows:
                 opened_from_user = True
             cur_rows.append(rr)
-            last_painter_kind = "user"
-            last_painter_calls_tools = False
             continue
         if not cur_rows:
             opened_from_user = False
         cur_rows.append(rr)
-        if rec.kind == "assistant":
+        if paints_something(rec) and not is_statement_row(rec):
+            last_painter = rec
+        if is_terminal_marker(rec):
+            saw_terminal = True
+        if is_quiet_turn_close(rec):
+            saw_quiet_close = True
+        if rec.kind in ("tool", "assistant"):
             saw_work = True
             last_work_seq = seq
-            last_painter_kind = "assistant"
-            last_painter_calls_tools = bool(rec.calls_tools)
-        elif rec.kind == "tool":
-            saw_work = True
-            last_work_seq = seq
-            last_painter_kind = "tool"
-            last_painter_calls_tools = False
-            if rec.tool_name == "no_reply" and rec.phase == "done":
-                saw_terminal = True
-        elif rec.kind == "notice" and rec.complete:
-            saw_terminal = True
-            last_painter_kind = "notice"
-            last_painter_calls_tools = False
-        elif rec.kind == "compaction":
-            saw_terminal = True
-            last_painter_kind = "compaction"
-            last_painter_calls_tools = False
-        else:
-            last_painter_kind = rec.kind
-            last_painter_calls_tools = False
 
     if cur_rows:
         first_seq = cur_rows[0].seq
-        if live_tail and tail_at_eof:
+        if not tail_at_eof:
+            # Non-EOF slice (e.g. ``before_id`` or anchored ``around_id`` with
+            # newer turns): any trailing ``attention_started`` belongs to the
+            # NEXT turn past the cut and must never de-collapse this settled run.
+            tail_settled = True
+        elif live_tail:
             tail_settled = False
-        elif last_att_start_seq >= 0 or last_att_end_seq >= 0:
-            tail_settled = (
-                last_att_end_seq > last_att_start_seq
-                and last_att_end_seq >= last_work_seq
-                and last_att_end_seq >= first_seq
-            )
         else:
-            tail_settled = _is_closed() and saw_work
+            resolvable = [m_seq for m_seq, tok in att_markers if tok in att_starts]
+            last_marker_seq = resolvable[-1] if resolvable else -1
+            last_start_seq = max(att_starts.values(), default=-1)
+            if last_start_seq >= 0 or last_marker_seq >= 0:
+                tail_settled = (
+                    last_marker_seq > last_start_seq
+                    and last_marker_seq >= last_work_seq
+                    and last_marker_seq >= first_seq
+                )
+            else:
+                tail_settled = _is_closed() and saw_work
         _flush(is_tail=tail_at_eof, settled=tail_settled)
     return runs_out
 
@@ -976,10 +1016,13 @@ def _assemble_indexed_page(
 
     # Append-prefix hybrid: when the live journal has grown past the companion's
     # coverage on the same inode (<= 8 MiB), read ONLY the appended suffix and
-    # merge it with the tail run (if serving tail or if target sits in suffix).
+    # merge it with the tail run whenever the window reaches the companion tail
+    # (tail reads, OR ``around_id`` whose target sits in the suffix OR whose
+    # companion window reaches the last companion run so ``has_newer`` and
+    # newly appended runs are computed against the combined journal — R1-7).
     if selection.is_prefix and live_size > selection.covered_end:
         need_suffix = (before_id is None and around_id is None) or (
-            around_id is not None and target_seq is None
+            around_id is not None and (target_seq is None or not selection.has_newer)
         )
         if need_suffix:
             suffix_entries, suffix_rows = _read_appended_suffix(
@@ -994,6 +1037,8 @@ def _assemble_indexed_page(
             for s, e, bstart, bend in suffix_entries:
                 appended_entries[s] = e
                 node_ranges[s] = (e.id, bstart, bend)
+            if around_id is not None and target_seq is None:
+                target_seq = next((s for s, e, _, _ in suffix_entries if e.id == around_id), None)
             # Determine if any appended row moves condensed structure.
             has_structural = any(
                 r.kind != "other" or r.condense_record is not None for r in suffix_rows
@@ -1033,10 +1078,42 @@ def _assemble_indexed_page(
                     tail_at_eof=True,
                 )
                 combined = prefix_runs + merged_tail_runs
-                if len(combined) > limit_turns:
-                    has_more = True
-                    combined = combined[-limit_turns:]
-                runs = combined
+                if around_id is not None and target_seq is not None and combined:
+                    center_pos = 0
+                    for pos, run_c in enumerate(combined):
+                        if run_c.first_seq <= target_seq:
+                            center_pos = pos
+                        else:
+                            break
+                    half = max(0, (limit_turns - 1) // 2)
+                    start_pos = max(0, center_pos - half)
+                    end_pos = min(len(combined) - 1, start_pos + limit_turns - 1)
+                    start_pos = max(0, end_pos - limit_turns + 1)
+                    if start_pos > 0:
+                        has_more = True
+                    has_newer = end_pos < len(combined) - 1
+                    runs = combined[start_pos : end_pos + 1]
+                    for run_c in runs:
+                        segs_c = (
+                            run_c.segments_by_response
+                            if (
+                                display_mode == "by-response"
+                                and run_c.segments_by_response is not None
+                            )
+                            else run_c.segments_by_turn
+                        )
+                        for seg_c in segs_c:
+                            if (
+                                seg_c.first_seq is not None
+                                and seg_c.last_seq is not None
+                                and seg_c.first_seq <= target_seq <= seg_c.last_seq
+                            ):
+                                pre_expand_ids.add(seg_c.id)
+                else:
+                    if len(combined) > limit_turns:
+                        has_more = True
+                        combined = combined[-limit_turns:]
+                    runs = combined
 
     # Empty journal / zero paintable runs.
     if not runs:
@@ -1076,26 +1153,22 @@ def _assemble_indexed_page(
         node_ranges.update(tail_ranges)
 
     # Check if any run needs mid-run re-projection (``before_id`` inside a run)
-    # or mixed quiet-group re-projection (``hide_cross_session=True``).
+    # or full cross-session re-projection (``hide_cross_session=True``, B3).
     extra_full_run_seqs: set[int] = set()
-    mixed_qg_run_indices: set[int] = set()
+    hide_cross_reproj_indices: set[int] = set()
     mid_cut_run_idx: int | None = None
     for idx, run in enumerate(runs):
         if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
             mid_cut_run_idx = idx
             for s in range(run.first_seq, cursor_seq):
                 extra_full_run_seqs.add(s)
-        elif hide_cross_session and run.settled:
-            segs = (
-                run.segments_by_response
-                if (display_mode == "by-response" and run.segments_by_response is not None)
-                else run.segments_by_turn
-            )
-            if any(
-                seg.group is not None and seg.group.get("family") in ("peer", "mixed")
-                for seg in segs
-            ):
-                mixed_qg_run_indices.add(idx)
+        elif (
+            hide_cross_session
+            and run.settled
+            and _run_needs_hide_cross_reprojection(run, display_mode)
+        ):
+            hide_cross_reproj_indices.add(idx)
+            if run.first_seq < selection.covered_rows:
                 r_ranges = _fetch_seq_range_from_store(
                     root,
                     sid,
@@ -1108,8 +1181,8 @@ def _assemble_indexed_page(
                     existing_ranges=node_ranges,
                 )
                 node_ranges.update(r_ranges)
-                for s in range(run.first_seq, run.last_seq + 1):
-                    extra_full_run_seqs.add(s)
+            for s in range(run.first_seq, run.last_seq + 1):
+                extra_full_run_seqs.add(s)
 
     # Collect all seqs we need to pread from disk (only those not already in appended_entries).
     seqs_to_load: set[int] = set(extra_full_run_seqs)
@@ -1198,24 +1271,34 @@ def _assemble_indexed_page(
             continue
 
         active_run = run
+        reprojected_hide_cross = False
         if idx == mid_cut_run_idx and cursor_seq is not None:
             cut_entries = [
-                (s, raw_by_seq[s])
-                for s in range(run.first_seq, cursor_seq)
-                if s in raw_by_seq
+                (s, raw_by_seq[s]) for s in range(run.first_seq, cursor_seq) if s in raw_by_seq
             ]
-            reproj = project_run(
-                _raw_run_rows_from_entries(
-                    cut_entries, supplements=supplements, diff_bindings=diff_bindings
-                ),
-                settled=True,
-                is_tail_run=False,
-                older_rows_exist=has_more or idx > 0,
-            )
+            if hide_cross_session:
+                reproj = _reproject_run_hide_cross(
+                    cut_entries,
+                    settled=True,
+                    is_tail_run=False,
+                    older_rows_exist=has_more or idx > 0,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                )
+                reprojected_hide_cross = True
+            else:
+                reproj = project_run(
+                    _raw_run_rows_from_entries(
+                        cut_entries, supplements=supplements, diff_bindings=diff_bindings
+                    ),
+                    settled=True,
+                    is_tail_run=False,
+                    older_rows_exist=has_more or idx > 0,
+                )
             if reproj is None:
                 continue
             active_run = reproj
-        elif idx in mixed_qg_run_indices:
+        elif idx in hide_cross_reproj_indices:
             full_entries = [
                 (s, raw_by_seq[s])
                 for s in range(run.first_seq, run.last_seq + 1)
@@ -1232,6 +1315,7 @@ def _assemble_indexed_page(
             if reproj is None:
                 continue
             active_run = reproj
+            reprojected_hide_cross = True
 
         cross_vis = set(active_run.cross_session_visible_seqs) if hide_cross_session else set()
         vis_seqs = set(active_run.visible_seqs_by_turn)
@@ -1249,13 +1333,24 @@ def _assemble_indexed_page(
                 # Pre-expand the segment containing ``around_id`` so the jump target
                 # arrives directly in ``entries``.
                 for s in range(seg.first_seq, seg.last_seq + 1):
-                    if s in raw_by_seq:
-                        vis_seqs.add(s)
+                    entry_s = raw_by_seq.get(s)
+                    if entry_s is None:
+                        continue
+                    if hide_cross_session:
+                        rec_s = durable_record_from_entry(
+                            _wire_entry_dict(entry_s),
+                            seq=s,
+                            supplements=supplements,
+                            diff_bindings=diff_bindings,
+                        )
+                        if rec_s is not None and is_cross_session_record(rec_s):
+                            continue
+                    vis_seqs.add(s)
                 continue
             wire_seg = _segment_to_wire(
                 seg,
                 raw_by_seq,
-                hide_cross_session=hide_cross_session and idx not in mixed_qg_run_indices,
+                hide_cross_session=hide_cross_session and not reprojected_hide_cross,
                 include_seqs=True,
             )
             if wire_seg is not None:
@@ -1389,6 +1484,7 @@ def _resolve_extra_ordinals(
     if not remaining:
         return
     if root is not None and sid is not None:
+
         def _lookup(db: Any, _pub: Any, _meta: dict[str, Any]) -> dict[str, int]:
             found: dict[str, int] = {}
             for idx in range(0, len(remaining), 128):
@@ -1627,13 +1723,32 @@ def read_condensed_tail_streaming(
                         if run_heads_seen >= target_back_runs:
                             stop_walk = True
                             stop_line_idx = line_idx
+                            # Include an immediately preceding ``attention_started``
+                            # in this chunk so token-bound settlement and ``reached_bof``
+                            # see the real ``[attention_started][user]`` pair.
+                            peek_idx = line_idx + 1
+                            while peek_idx < len(lines) and not lines[peek_idx].strip():
+                                peek_idx += 1
+                            if peek_idx < len(lines):
+                                peek_raw = lines[peek_idx]
+                                if b'"attention_started"' in peek_raw[: ti._ROW_HEAD_BYTES]:
+                                    peek_entry = TranscriptEntry.from_json(
+                                        peek_raw.decode("utf-8", errors="replace")
+                                    )
+                                    if (
+                                        peek_entry is not None
+                                        and peek_entry.type == "custom"
+                                        and isinstance(peek_entry.payload, Mapping)
+                                        and peek_entry.payload.get("custom_type")
+                                        == "attention_started"
+                                    ):
+                                        backward_rev.append(peek_entry)
+                                        stop_line_idx = peek_idx
                             break
                 if stop_walk:
                     # Only reached BOF if this chunk started at byte 0 AND no
                     # non-empty older lines remain after ``stop_line_idx`` in it.
-                    older_in_chunk = any(
-                        ln.strip() for ln in lines[stop_line_idx + 1 :]
-                    )
+                    older_in_chunk = any(ln.strip() for ln in lines[stop_line_idx + 1 :])
                     reached_bof = chunk_start == 0 and not older_in_chunk
                     break
                 if chunk_start == 0:
@@ -1699,9 +1814,7 @@ def read_condensed_tail_streaming(
     # Locate ``around_id`` seq in local slice for pre-expansion.
     local_target_seq: int | None = None
     if around_id is not None:
-        local_target_seq = next(
-            (s for s, e in entries_with_seq if e.id == around_id), None
-        )
+        local_target_seq = next((s for s, e in entries_with_seq if e.id == around_id), None)
 
     visible_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
     collapsed_out: list[dict[str, Any]] = []
@@ -1709,32 +1822,27 @@ def read_condensed_tail_streaming(
 
     for r_idx, run in enumerate(runs):
         active_run = run
-        if hide_cross_session and run.settled:
-            segs_check = (
-                run.segments_by_response
-                if (display_mode == "by-response" and run.segments_by_response is not None)
-                else run.segments_by_turn
+        if (
+            hide_cross_session
+            and run.settled
+            and _run_needs_hide_cross_reprojection(run, display_mode)
+        ):
+            run_entries = [
+                (s, raw_by_seq[s])
+                for s in range(run.first_seq, run.last_seq + 1)
+                if s in raw_by_seq
+            ]
+            reproj = _reproject_run_hide_cross(
+                run_entries,
+                settled=True,
+                is_tail_run=(r_idx == len(runs) - 1 and tail_at_eof),
+                older_rows_exist=has_more or r_idx > 0,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
             )
-            if any(
-                seg.group is not None and seg.group.get("family") in ("peer", "mixed")
-                for seg in segs_check
-            ):
-                run_entries = [
-                    (s, raw_by_seq[s])
-                    for s in range(run.first_seq, run.last_seq + 1)
-                    if s in raw_by_seq
-                ]
-                reproj = _reproject_run_hide_cross(
-                    run_entries,
-                    settled=True,
-                    is_tail_run=(r_idx == len(runs) - 1 and tail_at_eof),
-                    older_rows_exist=has_more or r_idx > 0,
-                    supplements=supplements,
-                    diff_bindings=diff_bindings,
-                )
-                if reproj is None:
-                    continue
-                active_run = reproj
+            if reproj is None:
+                continue
+            active_run = reproj
 
         if not active_run.settled:
             for s in range(active_run.first_seq, active_run.last_seq + 1):
@@ -1774,8 +1882,19 @@ def read_condensed_tail_streaming(
                 and seg.first_seq <= local_target_seq <= seg.last_seq
             ):
                 for s in range(seg.first_seq, seg.last_seq + 1):
-                    if s in raw_by_seq:
-                        vis_seqs.add(s)
+                    entry_s = raw_by_seq.get(s)
+                    if entry_s is None:
+                        continue
+                    if hide_cross_session:
+                        rec_s = durable_record_from_entry(
+                            _wire_entry_dict(entry_s),
+                            seq=s,
+                            supplements=supplements,
+                            diff_bindings=diff_bindings,
+                        )
+                        if rec_s is not None and is_cross_session_record(rec_s):
+                            continue
+                    vis_seqs.add(s)
                 continue
             wire_seg = _segment_to_wire(
                 seg,
@@ -1976,6 +2095,7 @@ def _resolve_span_node(
             if span is not None and 0 <= span[0] < span[1] <= live_source[1]:
                 return span[0], span[1], seq, resident_index.journal_generation
     if root is not None and sid is not None:
+
         def _select_node(
             db: Any, pub: Any, meta: dict[str, Any]
         ) -> tuple[int, int, int, str] | None:
@@ -2135,13 +2255,30 @@ def read_history_span(
                 )
             start_loc = located
 
-        # Verify optional ``to_id`` hint so we know exact end offset & remaining count.
+        # Verify optional ``to_id`` hint; on unindexed sessions or hint miss,
+        # locate ``to_id`` before streaming so missing or inverted spans return
+        # cleanly empty instead of streaming unrelated rows to EOF (R1-5).
+        end_loc: tuple[int, int, TranscriptEntry] | None = None
         if end_hint is not None:
             end_loc = _verify_entry_at_offset(handle, end_of_file, end_hint[0], to_id)
-            if end_loc is not None:
-                end_byte_cap = end_loc[1]
-            else:
+            if end_loc is None:
                 end_seq = None
+        if end_loc is None:
+            end_loc = _locate_entry_span(handle, end_of_file, to_id)
+            if end_loc is None:
+                return HistorySpanResult(
+                    entries=[],
+                    has_more_in_span=False,
+                    next_after_id=None,
+                    remaining_rows=0,
+                    journal_generation=journal_gen if (journal_order and journal_gen) else None,
+                    journal_order_state=(
+                        ("ready" if (journal_gen and start_seq is not None) else "building")
+                        if journal_order
+                        else None
+                    ),
+                )
+        end_byte_cap = end_loc[1]
 
         # Continuation ``after_id`` is EXCLUSIVE; initial ``from_id`` is INCLUSIVE.
         if after_id is not None:
@@ -2164,7 +2301,7 @@ def read_history_span(
             cur_offset = start_loc[0]
             cur_seq = start_seq
 
-        if end_byte_cap is not None and cur_offset >= end_byte_cap:
+        if end_loc[0] < cur_offset or cur_offset >= end_byte_cap:
             return HistorySpanResult(
                 entries=[],
                 has_more_in_span=False,
@@ -2180,11 +2317,8 @@ def read_history_span(
 
         # Step 2: Bounded forward stream through ``to_id`` inclusive.
         handle.seek(cur_offset)
-        read_limit_offset = (
-            min(end_of_file, end_byte_cap)
-            if end_byte_cap is not None
-            else min(end_of_file, cur_offset + _SPAN_MAX_RAW_READ_BYTES)
-        )
+        read_limit_offset = min(end_of_file, end_byte_cap, cur_offset + _SPAN_MAX_RAW_READ_BYTES)
+        row_clip_budget = min(OPEN_FRAME_MAX_BYTES, max_bytes_clamped)
 
         # Track emitted stripped rows alongside their originating raw row id/seq
         # so an assistant-to-tool-result rollback knows the exact preceding raw id.
@@ -2199,19 +2333,23 @@ def read_history_span(
         has_more_in_span = False
         next_after_id: str | None = None
         last_emitted_seq: int | None = None
+        buffered_remaining = 0
 
         while handle.tell() < read_limit_offset:
             raw_line = handle.readline()
             if not raw_line:
                 break
+            # Advance ``cur_seq`` on EVERY physical line (including blank and
+            # malformed lines) to match ``transcript_index._RowReader`` strictly
+            # and never drift ``journal_seq`` (R1-5).
+            this_seq = cur_seq
+            if cur_seq is not None:
+                cur_seq += 1
             if not raw_line.strip():
                 continue
             entry = TranscriptEntry.from_json(raw_line.decode("utf-8", errors="replace"))
             if entry is None:
                 continue
-            this_seq = cur_seq
-            if cur_seq is not None:
-                cur_seq += 1
             is_end_row = entry.id == to_id
 
             wire = _wire_entry_dict(entry)
@@ -2219,23 +2357,27 @@ def read_history_span(
             if visible_transcript_rows([wire]):
                 s_row = strip_memo(wire)
                 if s_row is not None:
-                    out_row = dict(s_row)
-                    if strip_memo.wire_size(out_row) > OPEN_FRAME_MAX_BYTES:
+                    # Measure on unmutated ``s_row`` before copying/attaching
+                    # ``journal_seq``, and clip against ``min(OPEN_FRAME_MAX_BYTES, max_bytes)``
+                    # (R1-9).
+                    if strip_memo.wire_size(s_row) > row_clip_budget:
                         out_row = dict(
                             clip_row(
-                                out_row,
+                                s_row,
                                 full=wire,
                                 session_id=eff_sid,
                                 reason="history_cap",
-                                budget=OPEN_FRAME_MAX_BYTES,
+                                budget=row_clip_budget,
                             )
                         )
+                    else:
+                        out_row = dict(s_row)
                     if journal_order and this_seq is not None:
                         out_row["journal_seq"] = this_seq
                     stripped = out_row
 
             if stripped is not None:
-                row_size = strip_memo.wire_size(stripped)
+                row_size = wire_size(stripped)
                 would_exceed = bool(emitted_rows) and (
                     len(emitted_rows) >= limit_clamped
                     or total_wire_bytes + row_size > max_bytes_clamped
@@ -2271,15 +2413,18 @@ def read_history_span(
                         if cut_idx < len(emitted_rows):
                             # Roll back to ``cut_idx - 1``; the raw id right before
                             # the rolled-back assistant row becomes ``next_after_id``.
+                            rolled_count = len(emitted_rows) - cut_idx
                             rolled_prev_raw = emitted_meta[cut_idx][2]
                             emitted_rows = emitted_rows[:cut_idx]
                             emitted_raw_entries = emitted_raw_entries[:cut_idx]
                             emitted_meta = emitted_meta[:cut_idx]
                             next_after_id = rolled_prev_raw or emitted_meta[-1][0]
                             last_emitted_seq = emitted_meta[-1][1]
+                            buffered_remaining = 1 + rolled_count
                         else:
                             next_after_id = prev_raw_id
                             last_emitted_seq = prev_raw_seq
+                            buffered_remaining = 1
                         has_more_in_span = True
                         break
 
@@ -2294,29 +2439,42 @@ def read_history_span(
                 reached_to_id = True
                 break
 
-        # Compute ``remaining_rows`` when ``has_more_in_span`` is True.
-        remaining_rows: int | None = 0
+        # Compute non-null integer ``remaining_rows`` (always >= 1 when
+        # ``has_more_in_span`` is True, and 0 when False — R1-2 / B1).
+        remaining_rows = 0
         if has_more_in_span:
             if end_seq is not None and last_emitted_seq is not None:
                 remaining_rows = max(1, end_seq - last_emitted_seq)
-            elif end_byte_cap is not None and handle.tell() < end_byte_cap:
-                # Count remaining non-empty lines within a bounded 4 MiB lookahead.
-                pos_now = handle.tell()
-                span_left = end_byte_cap - pos_now
-                if span_left <= 4 * 1024 * 1024:
-                    rest = handle.read(span_left)
-                    # Add 1 for the row that triggered ``would_exceed`` (already read).
-                    remaining_rows = 1 + sum(1 for ln in rest.splitlines() if ln.strip())
-                else:
-                    remaining_rows = None
             else:
-                remaining_rows = None
-        elif not reached_to_id and end_byte_cap is None and handle.tell() < end_of_file:
-            # Hit ``_SPAN_MAX_RAW_READ_BYTES`` without seeing ``to_id`` (unindexed).
+                pos_now = handle.tell()
+                span_left = max(0, end_byte_cap - pos_now)
+                if span_left == 0:
+                    remaining_rows = max(1, buffered_remaining)
+                elif span_left <= 4 * 1024 * 1024:
+                    rest = handle.read(span_left)
+                    remaining_rows = max(
+                        1,
+                        buffered_remaining + sum(1 for ln in rest.splitlines() if ln.strip()),
+                    )
+                else:
+                    # Bounded 4 MiB lookahead lower bound + 1 for unread tail through ``to_id``.
+                    sample = handle.read(4 * 1024 * 1024)
+                    counted = sum(1 for ln in sample.splitlines() if ln.strip())
+                    remaining_rows = max(1, buffered_remaining + counted + 1)
+        elif not reached_to_id and handle.tell() < end_byte_cap:
+            # Hit ``_SPAN_MAX_RAW_READ_BYTES`` before reaching ``to_id``.
             if prev_raw_id is not None:
                 has_more_in_span = True
                 next_after_id = prev_raw_id
-                remaining_rows = None
+                if end_seq is not None and prev_raw_seq is not None:
+                    remaining_rows = max(1, end_seq - prev_raw_seq)
+                else:
+                    pos_now = handle.tell()
+                    span_left = max(0, end_byte_cap - pos_now)
+                    sample = handle.read(min(span_left, 4 * 1024 * 1024))
+                    counted = sum(1 for ln in sample.splitlines() if ln.strip())
+                    extra = 1 if span_left > len(sample) else 0
+                    remaining_rows = max(1, counted + extra)
 
     inline_ui_sidecar: dict[str, Any] | None = None
     if inline_ui:

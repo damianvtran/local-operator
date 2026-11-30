@@ -947,7 +947,7 @@ class HistorySpanPage(BaseModel):
     entries: list[HistoryEntry]
     has_more_in_span: bool
     next_after_id: str | None = None
-    remaining_rows: int | None = None
+    remaining_rows: int = 0
     journal_generation: str | None = Field(default=None, exclude_if=lambda value: value is None)
     journal_order_state: Literal["ready", "building", "unsupported", "unavailable"] | None = Field(
         default=None, exclude_if=lambda value: value is None

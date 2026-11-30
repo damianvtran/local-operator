@@ -14,9 +14,9 @@ from local_operator.session import (
     index_read_model,
     page_cache,
     replay_cache,
-    transcript as transcript_module,
-    transcript_index as ti,
 )
+from local_operator.session import transcript as transcript_module
+from local_operator.session import transcript_index as ti
 from local_operator.session.frontend_state import FRONTEND_CHECKPOINT_CUSTOM_TYPE
 from local_operator.session.model_selection import SELECTED_MODEL_CUSTOM_TYPE
 from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE
@@ -676,3 +676,854 @@ def test_v8_to_v9_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
     assert rebuilt_doc["version"] == 9
     assert rebuilt_doc["naming"]["items"]["u-0"]["title"] == "Preserved Checkpoint Title"
+
+
+def test_cold_tail_facts_35_model_switches_resolves_newest(tmp_path: Path) -> None:
+    """R1-1: 35-switch ``selected_model`` journal resolves the 35th (newest) model."""
+    lines: list[bytes] = []
+    for i in range(34):
+        lines.append(
+            _entry_line(
+                f"sel-{i}",
+                1_700_000_000.0 + i,
+                "custom",
+                {
+                    "custom_type": SELECTED_MODEL_CUSTOM_TYPE,
+                    "details": {"version": 2, "selector": "openai/gpt-4o", "effort": "medium"},
+                },
+            )
+        )
+    lines.append(
+        _entry_line(
+            "sel-34",
+            1_700_000_100.0,
+            "custom",
+            {
+                "custom_type": SELECTED_MODEL_CUSTOM_TYPE,
+                "details": {
+                    "version": 2,
+                    "selector": "anthropic/claude-sonnet-4-5",
+                    "effort": "high",
+                },
+            },
+        )
+    )
+    lines.extend(_build_turn_lines(0, num_tools=2, with_usage=True))
+    sid = "sess-35-switches"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    idx = _build_index_and_companion(tmp_path, sid)
+
+    # Index keeps the newest 32 selection ranges (sliding window) and flags incomplete.
+    assert idx.tail_facts["selection_complete"] is False
+    assert len(idx.tail_facts["selection_ranges"]) == 32
+    last_start, last_end = idx.tail_facts["selection_ranges"][-1]
+    with (sdir / TRANSCRIPT_FILENAME).open("rb") as fh:
+        fh.seek(last_start)
+        last_sel_entry = TranscriptEntry.from_json(fh.read(last_end - last_start).decode("utf-8"))
+    assert last_sel_entry is not None and last_sel_entry.id == "sel-34"
+
+    # Cold metadata build must resolve the 35th (newest) model, never stale #32.
+    ti._reset_for_tests()
+    key = replay_cache.replay_key(
+        sdir,
+        through_id=None,
+        strict_cut=False,
+        checkpoint_types=(FRONTEND_CHECKPOINT_CUSTOM_TYPE,),
+        opportunistic_types=(SESSION_SPEND_CUSTOM_TYPE,),
+    )
+    assert key is not None
+    record = replay_cache.build_cold_tail_metadata(key, tmp_path / "cold-35.json", {})
+    assert record is not None
+    assert record.selection is not None and record.selection.selection is not None
+    assert record.selection.selection.selector == "anthropic/claude-sonnet-4-5"
+
+    # Even if a pre-fix companion kept the OLDEST 32 ranges with selection_complete=False,
+    # `_cold_metadata_from_index` declines the incomplete ranges and resolves #35!
+    comp_dir = index_read_model._directory(tmp_path) / sid
+    sqlite_files = list(comp_dir.glob("*.sqlite"))
+    assert sqlite_files
+    conn = sqlite3.connect(sqlite_files[0])
+    try:
+        raw_meta = conn.execute("SELECT payload FROM meta").fetchone()[0]
+        meta_obj = json.loads(raw_meta)
+        # Overwrite selection_ranges with ONLY the oldest range (openai/gpt-4o)
+        sel0_span = idx.journal_ranges["sel-0"]
+        meta_obj["tail_facts"]["selection_ranges"] = [[sel0_span[0], sel0_span[1]]]
+        meta_obj["tail_facts"]["selection_complete"] = False
+        conn.execute("UPDATE meta SET payload=?", (json.dumps(meta_obj),))
+        conn.commit()
+    finally:
+        conn.close()
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    record_stale = replay_cache.build_cold_tail_metadata(key, tmp_path / "cold-35-stale.json", {})
+    assert record_stale is not None
+    assert record_stale.selection is not None and record_stale.selection.selection is not None
+    assert record_stale.selection.selection.selector == "anthropic/claude-sonnet-4-5"
+
+
+def test_history_span_unindexed_600_tools_and_over_4mib_non_null_remaining_rows(
+    tmp_path: Path,
+) -> None:
+    """R1-2 / B1: unindexed 600-tool and >4 MiB spans always emit non-null int remaining_rows."""
+    from local_operator.server.models.desktop_sessions import HistorySpanPage
+
+    # 1. Unindexed 600-tool span
+    lines_600: list[bytes] = [
+        _entry_line("u0", 100.0, "message", {"role": "user", "content": [{"text": "big turn"}]})
+    ]
+    for k in range(600):
+        lines_600.append(
+            _entry_line(
+                f"t-{k}",
+                101.0 + k * 0.01,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": f"c-{k}",
+                    "tool_name": "read",
+                    "content": [{"text": f"line {k}"}],
+                },
+            )
+        )
+    sdir_600 = _write_session_journal(tmp_path, "sess-600-unindexed", lines_600)
+    # Deliberately do NOT build index or companion!
+    chunk1 = condensed_reader.read_history_span(sdir_600, from_id="t-0", to_id="t-599", limit=200)
+    assert chunk1.has_more_in_span is True
+    assert isinstance(chunk1.remaining_rows, int) and chunk1.remaining_rows >= 1
+    assert chunk1.next_after_id is not None
+
+    seen_ids = [e["id"] for e in chunk1.entries]
+    cur = chunk1
+    while cur.has_more_in_span:
+        assert isinstance(cur.remaining_rows, int) and cur.remaining_rows >= 1
+        cur = condensed_reader.read_history_span(
+            sdir_600, from_id="t-0", to_id="t-599", after_id=cur.next_after_id, limit=200
+        )
+        seen_ids.extend(e["id"] for e in cur.entries)
+    assert cur.has_more_in_span is False
+    assert cur.remaining_rows == 0
+    assert len(seen_ids) == 600
+
+    # 2. Unindexed >4 MiB span (>5.5 MiB total so >4 MiB remains after chunk 1)
+    big_text = "x" * 100_000
+    lines_big: list[bytes] = []
+    for k in range(60):
+        lines_big.append(
+            _entry_line(
+                f"b-{k}",
+                200.0 + k,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": f"bc-{k}",
+                    "tool_name": "bash",
+                    "content": [{"text": big_text}],
+                },
+            )
+        )
+    sdir_big = _write_session_journal(tmp_path, "sess-over4m-unindexed", lines_big)
+    big_c1 = condensed_reader.read_history_span(
+        sdir_big, from_id="b-0", to_id="b-59", max_bytes=250_000
+    )
+    assert big_c1.has_more_in_span is True
+    assert isinstance(big_c1.remaining_rows, int) and big_c1.remaining_rows >= 1
+    wire_model = HistorySpanPage.model_validate(
+        {
+            "entries": big_c1.entries,
+            "has_more_in_span": big_c1.has_more_in_span,
+            "next_after_id": big_c1.next_after_id,
+            "remaining_rows": big_c1.remaining_rows,
+        }
+    )
+    assert isinstance(wire_model.remaining_rows, int) and wire_model.remaining_rows >= 1
+
+    # Walk to final chunk and assert remaining_rows == 0
+    cur_big = big_c1
+    while cur_big.has_more_in_span:
+        assert isinstance(cur_big.remaining_rows, int) and cur_big.remaining_rows >= 1
+        cur_big = condensed_reader.read_history_span(
+            sdir_big,
+            from_id="b-0",
+            to_id="b-59",
+            after_id=cur_big.next_after_id,
+            max_bytes=1_500_000,
+        )
+    assert cur_big.remaining_rows == 0
+
+
+def test_streaming_partition_parity_attention_supplement_failed_noreply_incident_compaction(
+    tmp_path: Path,
+) -> None:
+    """R1-4: streaming partition matches indexed projection and ``walk_turns`` on all boundaries."""
+    from local_operator.session.condensed_projection import (
+        durable_record_from_entry,
+        walk_turns,
+    )
+
+    def _att_start(eid: str, ts: float, tok: str) -> bytes:
+        return _entry_line(
+            eid, ts, "custom", {"custom_type": "attention_started", "details": {"token": tok}}
+        )
+
+    def _att_done(eid: str, ts: float, tok: str, kind: str = "complete") -> bytes:
+        return _entry_line(
+            eid,
+            ts,
+            "custom",
+            {"custom_type": "completion_attention", "details": {"token": tok, "kind": kind}},
+        )
+
+    lines: list[bytes] = [
+        # Turn 0: [attention_started][user] + trailing supplement_v1 (must NOT glue Turn 1!)
+        _att_start("as-0", 10.0, "tok0"),
+        _entry_line("u-0", 11.0, "message", {"role": "user", "content": [{"text": "turn 0"}]}),
+        _entry_line(
+            "t-0",
+            12.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-0",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.2},
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            13.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "answer 0"}], "stop_reason": "stop"},
+        ),
+        _entry_line(
+            "sup-0",
+            14.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "supplement_v1",
+                "details": {"anchor": "ans-0", "text": "extra card"},
+            },
+        ),
+        _att_done("ca-0", 15.0, "tok0", "complete"),
+        # Turn 1: failed no_reply MUST NOT split steered user!
+        _att_start("as-1", 20.0, "tok1"),
+        _entry_line("u-1", 21.0, "message", {"role": "user", "content": [{"text": "turn 1"}]}),
+        _entry_line(
+            "nr-fail",
+            22.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-nr-fail",
+                "tool_name": "no_reply",
+                "is_error": True,
+                "content": [{"text": "error"}],
+            },
+        ),
+        _entry_line(
+            "u-1-steer",
+            23.0,
+            "message",
+            {"role": "user", "content": [{"text": "steer into turn 1"}]},
+        ),
+        _entry_line(
+            "t-1",
+            24.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.5},
+            },
+        ),
+        _entry_line(
+            "ans-1",
+            25.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "answer 1"}], "stop_reason": "stop"},
+        ),
+        _att_done("ca-1", 26.0, "tok1", "complete"),
+        # Turn 2: session_incident MUST close the run so Turn 3 opens fresh!
+        _att_start("as-2", 30.0, "tok2"),
+        _entry_line("u-2", 31.0, "message", {"role": "user", "content": [{"text": "turn 2"}]}),
+        _entry_line(
+            "t-2",
+            32.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.1},
+            },
+        ),
+        _entry_line(
+            "inc-2",
+            33.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "session_incident",
+                "details": {"text": "provider failed"},
+            },
+        ),
+        _att_done("ca-2", 34.0, "tok2", "error"),
+        # Turn 3: mid-turn compaction MUST NOT split steered user!
+        _att_start("as-3", 40.0, "tok3"),
+        _entry_line("u-3", 41.0, "message", {"role": "user", "content": [{"text": "turn 3"}]}),
+        _entry_line(
+            "t-3",
+            42.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-3",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.3},
+            },
+        ),
+        _entry_line(
+            "cmp-3",
+            43.0,
+            "compaction",
+            {"first_kept_entry_id": "u-3", "summary": "compacted mid turn"},
+        ),
+        _entry_line(
+            "u-3-steer",
+            44.0,
+            "message",
+            {"role": "user", "content": [{"text": "steer after compaction"}]},
+        ),
+        _entry_line(
+            "ans-3",
+            45.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "answer 3"}], "stop_reason": "stop"},
+        ),
+        _att_done("ca-3", 46.0, "tok3", "complete"),
+        # Turn 4: preceded by attention_started as-4 right before u-4
+        _att_start("as-4", 50.0, "tok4"),
+        _entry_line("u-4", 51.0, "message", {"role": "user", "content": [{"text": "turn 4"}]}),
+        _entry_line(
+            "t-4",
+            52.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-4",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.4},
+            },
+        ),
+        _entry_line(
+            "ans-4",
+            53.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "answer 4"}], "stop_reason": "stop"},
+        ),
+        _att_done("ca-4", 54.0, "tok4", "complete"),
+    ]
+    sid = "sess-r1-4-parity"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    # Compute ground-truth walk_turns over durable records
+    parsed = [TranscriptEntry.from_json(ln.decode("utf-8")) for ln in lines]
+    entries_with_seq = [(i, e) for i, e in enumerate(parsed) if e is not None]
+    durable_recs = [
+        rec
+        for seq, e in entries_with_seq
+        if (
+            rec := durable_record_from_entry(
+                {"id": e.id, "ts": e.ts, "type": e.type, "payload": e.payload},
+                seq=seq,
+                supplements=True,
+            )
+        )
+        is not None
+    ]
+    wt_spans = walk_turns(durable_recs)
+    assert len(wt_spans) == 5
+
+    # 1. Cold streaming (unindexed) before_id="u-4" (which includes trailing `as-4`!):
+    # Turn 3 MUST stay settled & collapsed, NOT de-collapsed into raw rows!
+    stream_before = condensed_reader.read_condensed_tail_streaming(
+        sdir, before_id="u-4", limit_turns=12, supplements=True
+    )
+    assert stream_before.condensed_state == "streaming"
+    before_entry_ids = [e["id"] for e in stream_before.entries]
+    assert "t-3" not in before_entry_ids, "Turn 3 must stay collapsed despite trailing as-4"
+    assert "ans-3" in before_entry_ids
+    assert len(stream_before.collapsed_segments) >= 4
+
+    # 2. Compare full streaming vs indexed projection bit-for-bit!
+    stream_full = condensed_reader.read_condensed_tail_streaming(
+        sdir, limit_turns=12, supplements=True
+    )
+    idx = _build_index_and_companion(tmp_path, sid)
+    assert len(idx.condensed_runs) == 5
+    ti._reset_for_tests()
+    indexed_full = condensed_reader.read_condensed_page(sdir, limit_turns=12, supplements=True)
+    indexed_before = condensed_reader.read_condensed_page(
+        sdir, before_id="u-4", limit_turns=12, supplements=True
+    )
+
+    assert [e["id"] for e in stream_full.entries] == [e["id"] for e in indexed_full.entries]
+    assert [s["span_start_id"] for s in stream_full.collapsed_segments] == [
+        s["span_start_id"] for s in indexed_full.collapsed_segments
+    ]
+    assert [e["id"] for e in stream_before.entries] == [e["id"] for e in indexed_before.entries]
+    assert [s["span_start_id"] for s in stream_before.collapsed_segments] == [
+        s["span_start_id"] for s in indexed_before.collapsed_segments
+    ]
+
+
+def test_history_span_seq_across_blank_malformed_and_unindexed_missing_inverted_to_id(
+    tmp_path: Path,
+) -> None:
+    """R1-5 / B6: blank/malformed lines preserve journal_seq; bad unindexed to_id returns empty."""
+    lines: list[bytes] = [
+        _entry_line("u-0", 10.0, "message", {"role": "user", "content": [{"text": "go"}]}),
+        _entry_line(
+            "t-0",
+            11.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-0",
+                "tool_name": "read",
+                "content": [{"text": "0"}],
+            },
+        ),
+        b"\n",  # blank line consumes an ordinal in transcript_index!
+        b"{not valid json\n",  # malformed line also consumes an ordinal!
+        _entry_line(
+            "t-1",
+            12.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-1",
+                "tool_name": "read",
+                "content": [{"text": "1"}],
+            },
+        ),
+        _entry_line(
+            "t-2",
+            13.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-2",
+                "tool_name": "read",
+                "content": [{"text": "2"}],
+            },
+        ),
+    ]
+    sid_idx = "sess-span-blank-seq"
+    sdir_idx = _write_session_journal(tmp_path, sid_idx, lines)
+    idx = _build_index_and_companion(tmp_path, sid_idx)
+    ti._reset_for_tests()
+
+    res = condensed_reader.read_history_span(
+        sdir_idx, from_id="t-0", to_id="t-2", journal_order=True
+    )
+    assert res.journal_order_state == "ready"
+    assert [e["id"] for e in res.entries] == ["t-0", "t-1", "t-2"]
+    for row in res.entries:
+        assert row["journal_seq"] == idx.journal_rows[row["id"]]
+
+    # Unindexed journal: missing to_id and inverted (from_id after to_id) return empty!
+    sdir_unidx = _write_session_journal(tmp_path, "sess-span-unindexed-bad", lines)
+    missing_res = condensed_reader.read_history_span(
+        sdir_unidx, from_id="t-0", to_id="does-not-exist"
+    )
+    assert missing_res.entries == []
+    assert missing_res.has_more_in_span is False
+    assert missing_res.remaining_rows == 0
+
+    inverted_res = condensed_reader.read_history_span(sdir_unidx, from_id="t-2", to_id="t-0")
+    assert inverted_res.entries == []
+    assert inverted_res.has_more_in_span is False
+    assert inverted_res.remaining_rows == 0
+
+
+def test_append_prefix_around_id_in_last_companion_run_reports_has_newer(tmp_path: Path) -> None:
+    """R1-7: append-prefix ``around_id`` in companion's last run reports ``has_newer=True``."""
+    lines: list[bytes] = []
+    for i in range(2):
+        lines.extend(_build_turn_lines(i, num_tools=2))
+    sid = "sess-r1-7-around-prefix"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    # Append a newer Turn 2 on the SAME inode without rebuilding the companion.
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+        for ln in _build_turn_lines(2, num_tools=2):
+            fh.write(ln)
+
+    res_one = condensed_reader.read_condensed_page(sdir, around_id="u-1", limit_turns=1)
+    assert res_one.condensed_state == "indexed"
+    assert res_one.needs_index_refresh is True
+    assert res_one.has_newer is True
+
+    res_all = condensed_reader.read_condensed_page(sdir, around_id="u-1", limit_turns=4)
+    assert res_all.condensed_state == "indexed"
+    assert res_all.has_newer is False
+    assert "ans-2" in [e["id"] for e in res_all.entries]
+
+
+def test_hide_cross_session_pure_quiet_single_peer_and_failed_send_parity(tmp_path: Path) -> None:
+    """B3: hide_cross_session matches raw visible_records on quiet, peer, and failed send turns."""
+    lines: list[bytes] = [
+        # Turn 0: pure cross-session quiet turn (peer_message -> send -> no_reply)
+        _entry_line(
+            "p-pure",
+            100.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "peer ping", "sender": {"conversation_name": "Peer1"}},
+            },
+        ),
+        _entry_line(
+            "a-pure-send",
+            101.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-pure-send", "name": "send", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "t-pure-send",
+            102.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-pure-send",
+                "tool_name": "send",
+                "content": [{"text": "sent"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _entry_line(
+            "a-pure-nr",
+            103.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-pure-nr", "name": "no_reply", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "t-pure-nr",
+            104.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-pure-nr",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        ),
+        # Turn 1: mixed peer_message + send (ok) + send (failed) + bash (ok) -> answer,
+        # followed by a single-receipt peer internal episode (peer_message + bash + no_reply).
+        _entry_line("u-1", 200.0, "message", {"role": "user", "content": [{"text": "work"}]}),
+        _entry_line(
+            "p-mix",
+            201.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "peer note", "sender": {"conversation_name": "Peer2"}},
+            },
+        ),
+        _entry_line(
+            "t-send-ok",
+            202.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-s-ok",
+                "tool_name": "send",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 0.8},
+            },
+        ),
+        _entry_line(
+            "t-send-fail",
+            203.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-s-fail",
+                "tool_name": "send",
+                "is_error": True,
+                "content": [{"text": "failed"}],
+                "provider_payload": {"duration_s": 0.3},
+            },
+        ),
+        _entry_line(
+            "t-bash-ok",
+            204.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-b-ok",
+                "tool_name": "bash",
+                "content": [{"text": "ran"}],
+                "provider_payload": {"duration_s": 1.7},
+            },
+        ),
+        _entry_line(
+            "ans-1",
+            205.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "finished"}], "stop_reason": "stop"},
+        ),
+        _entry_line(
+            "p-single-ep",
+            206.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"body": "follow up", "sender": {"conversation_name": "Peer3"}},
+            },
+        ),
+        _entry_line(
+            "t-after-bash",
+            207.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-after-b",
+                "tool_name": "bash",
+                "content": [{"text": "checked"}],
+                "provider_payload": {"duration_s": 1.2},
+            },
+        ),
+        _entry_line(
+            "t-after-nr",
+            208.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-after-nr",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        ),
+    ]
+    sid = "sess-b3-hide-cross"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    from local_operator.session.condensed_projection import (
+        build_rows,
+        collapse_plan,
+        durable_record_from_entry,
+        visible_records,
+    )
+
+    # Compute exact ground-truth collapse_plan over raw visible_records(records, True)
+    parsed_b3 = [TranscriptEntry.from_json(ln.decode("utf-8")) for ln in lines]
+    raw_recs = [
+        rec
+        for seq, e in enumerate(parsed_b3)
+        if e is not None
+        and (
+            rec := durable_record_from_entry(
+                {"id": e.id, "ts": e.ts, "type": e.type, "payload": e.payload}, seq=seq
+            )
+        )
+        is not None
+    ]
+    expected_plan = collapse_plan(build_rows(visible_records(raw_recs, True)))
+    expected_segs = [seg for rp in expected_plan.runs for seg in rp.segments if seg.collapsed]
+    assert len(expected_segs) == 2
+
+    # Check both streaming and indexed paths match raw hidden-cross-session projection bit-for-bit!
+    stream_hidden = condensed_reader.read_condensed_tail_streaming(
+        sdir, limit_turns=12, hide_cross_session=True
+    )
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    indexed_hidden = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, hide_cross_session=True
+    )
+
+    for res in (stream_hidden, indexed_hidden):
+        # Pure cross-session quiet turn produces ZERO collapsed segments!
+        segs = res.collapsed_segments
+        assert len(segs) == len(expected_segs) == 2
+        for actual_seg, exp_seg in zip(segs, expected_segs):
+            assert actual_seg["segment_key"] == exp_seg.key
+            assert actual_seg["after_answer"] == exp_seg.after_answer
+            assert actual_seg["action_count"] == exp_seg.facts.actions
+            assert actual_seg["failed_count"] == exp_seg.facts.failed
+            assert actual_seg["label_kind"] == exp_seg.label_kind
+            assert actual_seg["internal"] == (
+                exp_seg.internal.to_wire_dict(ts_in_seconds=True)
+                if exp_seg.internal is not None
+                else None
+            )
+            assert actual_seg["worked_seconds"] == pytest.approx(exp_seg.facts.duration_s)
+        # First segment: only bash(ok) remains (action_count=1, failed=0, no peer label)
+        pre_seg, post_seg = segs[0], segs[1]
+        assert pre_seg["action_count"] == 1
+        assert pre_seg["failed_count"] == 0
+        assert pre_seg["label_kind"] is None
+        assert pre_seg["worked_seconds"] == pytest.approx(1.7)
+        assert pre_seg["action_buckets"] == [{"name": "bash", "op": None, "count": 1}]
+        # Second segment (formerly single-receipt peer internal episode): peer dropped
+        assert post_seg["action_count"] == 1
+        assert post_seg["failed_count"] == 0
+        assert post_seg["label_kind"] is None
+        assert post_seg["internal"] is None
+        assert post_seg["worked_seconds"] == pytest.approx(1.2)
+        # No cross-session raw rows leak into entries
+        entry_ids = {e["id"] for e in res.entries}
+        assert "p-pure" not in entry_ids
+        assert "t-pure-send" not in entry_ids
+        assert "a-pure-send" not in entry_ids
+        assert "p-mix" not in entry_ids
+        assert "t-send-ok" not in entry_ids
+        assert "t-send-fail" not in entry_ids
+        assert "p-single-ep" not in entry_ids
+
+
+def test_dropped_oversized_tool_preserves_call_id_name_and_inline_base64_pin(
+    tmp_path: Path,
+) -> None:
+    """R1-8: >2 MiB head-scanned tools keep ``tool:<call_id>``, ``tool_name``, and base64 pin."""
+    big_text_tool = _entry_line(
+        "big-txt",
+        101.0,
+        "message",
+        {
+            "kind": "message",
+            "role": "tool",
+            "content": [{"type": "text", "text": "a" * (3 << 20)}],
+            "tool_name": "bash",
+            "tool_call_id": "call-big-bash",
+            "provider_payload": {"details": {}, "duration_s": 2.0},
+        },
+    )
+    big_inline_img = _entry_line(
+        "big-img",
+        102.0,
+        "message",
+        {
+            "kind": "message",
+            "role": "tool",
+            "content": [
+                {
+                    "type": "image",
+                    "mime_type": "image/png",
+                    "data": "B" * (3 << 20),
+                }
+            ],
+            "tool_name": "read",
+            "tool_call_id": "call-big-img",
+        },
+    )
+    lines = [
+        _entry_line("u-0", 100.0, "message", {"role": "user", "content": [{"text": "big"}]}),
+        big_text_tool,
+        big_inline_img,
+        _entry_line(
+            "ans-0",
+            103.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        ),
+    ]
+    sid = "sess-r1-8-big-tools"
+    _write_session_journal(tmp_path, sid, lines)
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None and len(idx.condensed_runs) == 1
+    run = idx.condensed_runs[0]
+    # big-txt collapsed cleanly with preserved first_id ("tool:call-big-bash") and name ("bash")
+    assert len(run.segments_by_turn) == 1
+    seg = run.segments_by_turn[0]
+    assert seg.first_id == "tool:call-big-bash"
+    assert [b.name for b in seg.action_buckets] == ["bash"]
+    # big-img (legacy inline base64) stayed pinned visible in visible_seqs_by_turn!
+    img_seq = idx.journal_rows["big-img"]
+    assert img_seq in run.visible_seqs_by_turn
+
+
+def test_history_span_clips_to_max_bytes_and_unterminated_cursor_hint_returns_none(
+    tmp_path: Path,
+) -> None:
+    """R1-9 + R1-10: span clips to min(OPEN_FRAME_MAX_BYTES, max_bytes); hint requires newline."""
+    from local_operator.session.row_clip import wire_size
+
+    lines = [
+        _entry_line(
+            "t-big",
+            100.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-big",
+                "tool_name": "bash",
+                "content": [{"text": "y" * 120_000}],
+            },
+        ),
+        _entry_line(
+            "t-small",
+            101.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-small",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+            },
+        ),
+    ]
+    sid = "sess-r1-9-clip"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    res = condensed_reader.read_history_span(
+        sdir, from_id="t-big", to_id="t-small", max_bytes=65_536, journal_order=True
+    )
+    assert len(res.entries) == 1
+    assert res.entries[0]["id"] == "t-big"
+    assert res.entries[0]["journal_seq"] == 0
+    assert wire_size(res.entries[0]) <= 65_536 + 64  # clipped to max_bytes (+ journal_seq key)
+    assert res.has_more_in_span is True
+    assert res.remaining_rows == 1
+
+    # R1-10: _verify_cursor_offset_hint rejects a line without trailing b"\n"
+    unterminated = tmp_path / "unterminated.jsonl"
+    raw_row = (
+        TranscriptEntry(
+            id="only-row",
+            ts=1.0,
+            type="message",
+            payload={"role": "user", "content": [{"text": "hi"}]},
+        )
+        .to_json()
+        .encode("utf-8")
+    )
+    unterminated.write_bytes(raw_row)  # NO trailing newline!
+    with unterminated.open("rb") as fh:
+        assert transcript_module._verify_cursor_offset_hint(fh, len(raw_row), "only-row", 0) is None

@@ -16,12 +16,8 @@ from local_operator.config import ConfigManager
 from local_operator.server.features import DESKTOP_ONLY_FEATURES, feature_flags
 from local_operator.server.routes import capabilities, desktop_sessions
 from local_operator.server.utils.desktop_sessions import DesktopSessions
-from local_operator.session import (
-    index_read_model,
-    page_cache,
-    replay_cache,
-    transcript_index as ti,
-)
+from local_operator.session import index_read_model, page_cache, replay_cache
+from local_operator.session import transcript_index as ti
 from local_operator.session.transcript import TRANSCRIPT_FILENAME, TranscriptEntry
 
 TOKEN = "synthetic-condensed-token"
@@ -91,9 +87,7 @@ def _make_dense_journal(
             # Mid-turn narration on a tool-calling assistant row collapses in
             # ``by-turn`` mode and stays visible in ``by-response`` mode.
             narr_content: list[dict[str, Any]] = (
-                [{"type": "text", "text": f"Thinking {i}"}]
-                if (with_narration and k == 1)
-                else []
+                [{"type": "text", "text": f"Thinking {i}"}] if (with_narration and k == 1) else []
             )
             ac_id = f"narr-{i}" if (with_narration and k == 1) else f"ac-{i}-{k}"
             lines.append(
@@ -450,3 +444,60 @@ async def test_sse_events_condensed_snapshot_and_parallel_watermark_atomicity(
         assert after_frame["seq"] > snap["seq"]
         assert after_frame["payload"] == {"after": "capture"}
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_honored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-6: peer fallback uses raw default limit 100 (not 12), and through_id is never bypassed."""
+    sid = "c0de00000006"
+    _make_dense_journal(tmp_path, sid, turns=5, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+
+    pool = DesktopSessions(tmp_path)
+    async with pool.session(sid, read=True) as bridge:
+        # 1. Local condensed=True with through_id="ans-1": must NOT serve rows past "ans-1"!
+        cut_page = await bridge.history(condensed=True, through_id="ans-1")
+        assert cut_page["condensed"] is False
+        assert cut_page["condensed_state"] == "unsupported"
+        cut_ids = [e["id"] for e in cut_page["entries"]]
+        assert "ans-1" in cut_ids
+        for later_turn in (2, 3, 4):
+            assert f"u-{later_turn}" not in cut_ids
+            assert f"ans-{later_turn}" not in cut_ids
+
+        # 2. Peer session condensed=True with omitted limit: fallback must receive limit=100!
+        captured_limits: list[int] = []
+
+        async def _fake_remote_history(**kwargs: Any) -> dict[str, Any]:
+            captured_limits.append(int(kwargs["limit"]))
+            return {"entries": [], "has_more": False, "cursor_missing": False}
+
+        monkeypatch.setattr(bridge, "remote_row", {"session_id": sid, "device_id": "peer-1"})
+        monkeypatch.setattr(bridge, "_remote_history", _fake_remote_history)
+
+        peer_page = await bridge.history(condensed=True)
+        assert peer_page["condensed"] is False
+        assert peer_page["condensed_state"] == "unsupported"
+        assert captured_limits == [100]
+
+    # 3. Also exercise the real HTTP route GET /history?condensed=1 on a peer session!
+    app, host_pool = _build_app(tmp_path)
+    route_limits: list[int] = []
+    async with host_pool.session(sid, read=True) as route_bridge:
+
+        async def _fake_route_remote(**kwargs: Any) -> dict[str, Any]:
+            route_limits.append(int(kwargs["limit"]))
+            return {"entries": [], "has_more": False, "cursor_missing": False}
+
+        monkeypatch.setattr(route_bridge, "remote_row", {"session_id": sid, "device_id": "peer-1"})
+        monkeypatch.setattr(route_bridge, "_remote_history", _fake_route_remote)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+            assert resp.status_code == 200
+            body = resp.json()["result"]
+            assert body["condensed"] is False
+            assert body["condensed_state"] == "unsupported"
+            assert route_limits == [100]

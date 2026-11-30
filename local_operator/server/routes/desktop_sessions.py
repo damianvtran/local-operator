@@ -93,14 +93,6 @@ from local_operator.server.models.desktop_sessions import (
     WarmReceipt,
     WatchReceipt,
 )
-from local_operator.session.condensed_reader import (
-    CONDENSED_DEFAULT_LIMIT,
-    SPAN_DEFAULT_LIMIT,
-    SPAN_DEFAULT_MAX_BYTES,
-    SPAN_MAX_LIMIT,
-    SPAN_MAX_MAX_BYTES,
-    SPAN_MIN_MAX_BYTES,
-)
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.retire import RETIRING_STATE_ATTR, DaemonRetiring
 from local_operator.server.utils.browser_owner_status import (
@@ -158,6 +150,13 @@ from local_operator.session.catalog import (
 )
 from local_operator.session.checkpoint_naming import MAX_WARM_IDS
 from local_operator.session.cold_model import synthesise_cold_state
+from local_operator.session.condensed_reader import (
+    SPAN_DEFAULT_LIMIT,
+    SPAN_DEFAULT_MAX_BYTES,
+    SPAN_MAX_LIMIT,
+    SPAN_MAX_MAX_BYTES,
+    SPAN_MIN_MAX_BYTES,
+)
 from local_operator.session.errors import (
     MoveIndeterminate,
     OperatorAuthorityRequired,
@@ -4058,7 +4057,6 @@ async def history(
     # defaults to 0, and every row keeps today's serve-stamp and today's bytes
     # (plus the additive ``ts_source: served``, which an old reader ignores).
     # The matching feature key is ``entry_ts`` in ``GET /v1/capabilities``' ``features``.
-    eff_limit = (CONDENSED_DEFAULT_LIMIT if condensed else 100) if limit is None else limit
     async with (
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
@@ -4070,7 +4068,7 @@ async def history(
                 around_id=around_id,
                 before=before,
                 after=after,
-                limit=eff_limit,
+                limit=limit,
                 entry_times=bool(entry_ts),
                 open_frame=bool(open_frame),
                 condensed=bool(condensed),

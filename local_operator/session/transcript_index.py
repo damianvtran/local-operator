@@ -143,6 +143,7 @@ from local_operator.session.condensed_projection import (
     CondenseRecord,
     RawRunRow,
     durable_record_from_entry,
+    is_image_gen_tool,
     is_quiet_turn_close,
     is_statement_row,
     is_terminal_marker,
@@ -2626,6 +2627,13 @@ def _row_is_invisible(entry: dict[str, Any]) -> bool:
     )
 
 
+_DROPPED_TOOL_CALL_ID_RE = re.compile(rb'(?<!\\)"tool_call_id"\s*:\s*"([^"\\]+)"')
+_DROPPED_TOOL_NAME_RE = re.compile(rb'(?<!\\)"tool_name"\s*:\s*"([^"\\]+)"')
+_DROPPED_INLINE_DATA_RE = re.compile(rb'(?<!\\)"data"\s*:\s*"[^"]')
+_DROPPED_ATTACHMENT_RE = re.compile(rb'(?<!\\)"attachment"\s*:\s*"[^"]')
+_DROPPED_SCAN_OVERLAP = 256
+
+
 def _carries_send_marker(pieces: list[bytes]) -> bool:
     """Whether a line's bytes, already in hand, say this is a ``send`` result.
 
@@ -2634,6 +2642,32 @@ def _carries_send_marker(pieces: list[bytes]) -> bool:
     paying.
     """
     return any(_SEND_MARKER in piece for piece in pieces)
+
+
+def _scan_dropped_tool_bytes(
+    buf: bytes,
+    *,
+    tool_call_id: str,
+    tool_name: str,
+    has_inline_media: bool,
+) -> tuple[str, str, bool]:
+    """Extract ``(tool_call_id, tool_name, has_inline_media)`` from streamed dropped tool bytes.
+
+    Runs only on >2 MiB tool rows whose body is dropped so the condensed
+    projection preserves ``first_id`` (``tool:<call_id>``), ``tool_name``, and
+    the legacy inline-base64 pin without holding the multi-megabyte line in RAM.
+    """
+    for m in _DROPPED_TOOL_CALL_ID_RE.finditer(buf):
+        tool_call_id = m.group(1).decode("utf-8", errors="replace")
+    for m in _DROPPED_TOOL_NAME_RE.finditer(buf):
+        tool_name = m.group(1).decode("utf-8", errors="replace")
+    if not has_inline_media:
+        for m in _DROPPED_INLINE_DATA_RE.finditer(buf):
+            ctx = buf[max(0, m.start() - 256) : min(len(buf), m.end() + 256)]
+            if b'"type":"document"' not in ctx and not _DROPPED_ATTACHMENT_RE.search(ctx):
+                has_inline_media = True
+                break
+    return tool_call_id, tool_name, has_inline_media
 
 
 def is_tool_head(head: bytes) -> bool:
@@ -2727,6 +2761,8 @@ def _classify(
     head: bytes,
     line: bytes | None,
     dropped_tool_name: str = "",
+    dropped_tool_call_id: str = "",
+    dropped_has_inline_media: bool = False,
 ) -> _Row:
     """One complete line -> a :class:`_Row` (dropped bodies classify from head)."""
     id_ = _head_id(head)
@@ -2741,14 +2777,19 @@ def _classify(
         cond_rec: CondenseRecord | None = None
         if is_tool_head(head):
             kind = "tool"
+            tcid = dropped_tool_call_id or id_
+            rec_id = f"tool:{tcid}" if dropped_tool_call_id else id_
             cond_rec = CondenseRecord(
                 kind="tool",
-                id=id_,
+                id=rec_id,
                 entry_id=id_,
                 seq=ordinal,
                 ts=float(round(ts * 1000.0)),
                 tool_name=dropped_tool_name,
+                tool_call_id=tcid,
                 body_dropped=True,
+                is_image_gen=is_image_gen_tool(dropped_tool_name),
+                has_inline_media=dropped_has_inline_media,
             )
         elif b'"type":"compaction"' in head:
             kind = "compaction"
@@ -3047,6 +3088,10 @@ class _RowReader:
             # Per-ROW state, reset after each yield below: it has to exist before
             # the first row streams, which is why it is initialised here too.
             send_attr = False
+            dropped_tool_call_id = ""
+            dropped_tool_name = ""
+            dropped_has_inline_media = False
+            dropped_overlap = b""
             while True:
                 if self._stop_offset is not None:
                     remaining = self._stop_offset - handle.tell()
@@ -3071,10 +3116,37 @@ class _RowReader:
                                 parts.append(piece)
                                 if line_len > _MAX_KEPT_LINE_BYTES and _skip_eligible(head):
                                     send_attr = send_attr or _carries_send_marker(parts)
+                                    if is_tool_head(head):
+                                        joined = b"".join(parts)
+                                        (
+                                            dropped_tool_call_id,
+                                            dropped_tool_name,
+                                            dropped_has_inline_media,
+                                        ) = _scan_dropped_tool_bytes(
+                                            joined,
+                                            tool_call_id=dropped_tool_call_id,
+                                            tool_name=dropped_tool_name,
+                                            has_inline_media=dropped_has_inline_media,
+                                        )
+                                        dropped_overlap = joined[-_DROPPED_SCAN_OVERLAP:]
                                     dropped = True
                                     parts.clear()
-                            elif _SEND_MARKER in piece:
-                                send_attr = True
+                            else:
+                                if _SEND_MARKER in piece:
+                                    send_attr = True
+                                if is_tool_head(head):
+                                    scan_buf = dropped_overlap + piece
+                                    (
+                                        dropped_tool_call_id,
+                                        dropped_tool_name,
+                                        dropped_has_inline_media,
+                                    ) = _scan_dropped_tool_bytes(
+                                        scan_buf,
+                                        tool_call_id=dropped_tool_call_id,
+                                        tool_name=dropped_tool_name,
+                                        has_inline_media=dropped_has_inline_media,
+                                    )
+                                    dropped_overlap = scan_buf[-_DROPPED_SCAN_OVERLAP:]
                         break
                     piece = chunk[pos:newline]
                     pos = newline + 1
@@ -3086,22 +3158,44 @@ class _RowReader:
                             parts.append(piece)
                             if line_len > _MAX_KEPT_LINE_BYTES and _skip_eligible(head):
                                 send_attr = send_attr or _carries_send_marker(parts)
+                                if is_tool_head(head):
+                                    joined = b"".join(parts)
+                                    (
+                                        dropped_tool_call_id,
+                                        dropped_tool_name,
+                                        dropped_has_inline_media,
+                                    ) = _scan_dropped_tool_bytes(
+                                        joined,
+                                        tool_call_id=dropped_tool_call_id,
+                                        tool_name=dropped_tool_name,
+                                        has_inline_media=dropped_has_inline_media,
+                                    )
+                                    dropped_overlap = joined[-_DROPPED_SCAN_OVERLAP:]
                                 dropped = True
                                 parts.clear()
-                        elif _SEND_MARKER in piece:
-                            send_attr = True
-                    if dropped and is_tool_head(head) and send_attr:
-                        # A DROPPED BODY STILL BELONGS TO A ``send``, and the
-                        # desktop hides the row by its NAME — which rides BEYOND
-                        # the head on a row this large, so it is not in ``head``.
-                        # The stream is already in hand (the reader sees every
-                        # chunk of the line while dropping it), so the marker is
-                        # caught as it goes past rather than by re-reading the
-                        # file. Without it the dropped ``send`` was an action the
-                        # facts counted but the cross-session split did not, and
-                        # the desktop's subtraction left a hidden action in the
-                        # bar (UI review round 2, M2).
-                        tool_name_override = CROSS_SESSION_TOOL_NAME
+                        else:
+                            if _SEND_MARKER in piece:
+                                send_attr = True
+                            if is_tool_head(head):
+                                scan_buf = dropped_overlap + piece
+                                (
+                                    dropped_tool_call_id,
+                                    dropped_tool_name,
+                                    dropped_has_inline_media,
+                                ) = _scan_dropped_tool_bytes(
+                                    scan_buf,
+                                    tool_call_id=dropped_tool_call_id,
+                                    tool_name=dropped_tool_name,
+                                    has_inline_media=dropped_has_inline_media,
+                                )
+                                dropped_overlap = scan_buf[-_DROPPED_SCAN_OVERLAP:]
+                    if dropped and is_tool_head(head):
+                        # Preserve the real tool_name (with ``send_attr`` fallback for
+                        # UI review round 2, M2) plus ``tool_call_id`` and inline
+                        # base64 pin (R1-8).
+                        tool_name_override = dropped_tool_name or (
+                            CROSS_SESSION_TOOL_NAME if send_attr else ""
+                        )
                     else:
                         tool_name_override = ""
                     row = _classify(
@@ -3111,6 +3205,8 @@ class _RowReader:
                         head,
                         None if dropped else b"".join(parts),
                         dropped_tool_name=tool_name_override,
+                        dropped_tool_call_id=dropped_tool_call_id if dropped else "",
+                        dropped_has_inline_media=dropped_has_inline_media if dropped else False,
                     )
                     self.rows += 1
                     self._next_ordinal += 1
@@ -3136,6 +3232,10 @@ class _RowReader:
                     head = b""
                     dropped = False
                     send_attr = False
+                    dropped_tool_call_id = ""
+                    dropped_tool_name = ""
+                    dropped_has_inline_media = False
+                    dropped_overlap = b""
             if line_len > 0:
                 self.torn = True
             self.st = os.fstat(handle.fileno())
@@ -3210,9 +3310,7 @@ class _RunBuilder:
         self.last_id = row.id
 
 
-def _clip_tail_facts(
-    previous: dict[str, Any] | None, window_offset: int
-) -> dict[str, Any]:
+def _clip_tail_facts(previous: dict[str, Any] | None, window_offset: int) -> dict[str, Any]:
     """Keep only tail-fact pointers strictly before ``window_offset`` for incremental scans."""
     if not isinstance(previous, dict) or window_offset <= 0:
         return default_tail_facts()
@@ -3410,10 +3508,13 @@ class _Derivation:
             self.tail_facts["spend_seq"] = row.ordinal
         elif tf == "selected_model":
             ranges = self.tail_facts["selection_ranges"]
-            if len(ranges) < _MAX_TRACKED_SELECTION_RANGES:
-                ranges.append([row.offset, row.end])
-            else:
+            # Maintain a sliding window of the NEWEST ``_MAX_TRACKED_SELECTION_RANGES``
+            # entries (evicting oldest on overflow) and mark ``selection_complete=False``
+            # so cold-tail readers never resolve stale switches from truncated history.
+            if len(ranges) >= _MAX_TRACKED_SELECTION_RANGES:
+                del ranges[: len(ranges) - _MAX_TRACKED_SELECTION_RANGES + 1]
                 self.tail_facts["selection_complete"] = False
+            ranges.append([row.offset, row.end])
         elif tf == "shrink":
             self.tail_facts["usage"] = None
             self.tail_facts["last_shrink_offset"] = row.offset

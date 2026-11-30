@@ -1799,7 +1799,7 @@ def _verify_cursor_offset_hint(
         else:
             handle.seek(0)
         raw = handle.readline(_MAX_CURSOR_HINT_LINE_BYTES + 1)
-        if not raw or len(raw) > _MAX_CURSOR_HINT_LINE_BYTES:
+        if not raw or len(raw) > _MAX_CURSOR_HINT_LINE_BYTES or not raw.endswith(b"\n"):
             return None
         line_end = offset_hint + len(raw)
         if line_end > end_of_file:
@@ -1860,9 +1860,7 @@ def _read_around_page(
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
-        located_end = _verify_cursor_offset_hint(
-            handle, end_of_file, around_id, cursor_offset_hint
-        )
+        located_end = _verify_cursor_offset_hint(handle, end_of_file, around_id, cursor_offset_hint)
         if located_end is None:
             located_end = _locate_cursor_row(handle, end_of_file, around_id)
         anchor: TranscriptEntry | None = None
@@ -2084,9 +2082,7 @@ def read_transcript_page(
         if cursor_id is not None:
             # Verify any index-supplied byte_start hint in O(1) first; on ANY
             # mismatch silently fall back to the stateless byte-search locator.
-            located = _verify_cursor_offset_hint(
-                handle, end_of_file, cursor_id, cursor_offset_hint
-            )
+            located = _verify_cursor_offset_hint(handle, end_of_file, cursor_id, cursor_offset_hint)
             if located is None:
                 located = _locate_cursor_row(handle, end_of_file, cursor_id)
             if located is not None:

@@ -766,9 +766,7 @@ def align_page(
     return order[paintable[base][0] :], False
 
 
-def served_bytes(
-    entries: Sequence[Mapping[str, Any]], *, memo: StripMemo | None = None
-) -> int:
+def served_bytes(entries: Sequence[Mapping[str, Any]], *, memo: StripMemo | None = None) -> int:
     """The bytes a page costs on the wire, measured the way the wire measures.
 
     Compact separators and no ``sort_keys`` — the same ``json.dumps`` shape the

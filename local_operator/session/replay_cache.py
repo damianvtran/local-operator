@@ -668,15 +668,16 @@ def _cold_metadata_from_index(
                 usage_entry = u_entry
 
             sel_payloads: list[dict[str, Any]] = []
-            for rs, re in facts.selection_ranges:
-                s_entry = _pread_entry(rs, re)
-                if (
-                    s_entry is None
-                    or s_entry.type != ENTRY_CUSTOM
-                    or s_entry.payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE
-                ):
-                    return None
-                sel_payloads.append(s_entry.payload)
+            if facts.selection_complete:
+                for rs, re in facts.selection_ranges:
+                    s_entry = _pread_entry(rs, re)
+                    if (
+                        s_entry is None
+                        or s_entry.type != ENTRY_CUSTOM
+                        or s_entry.payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE
+                    ):
+                        return None
+                    sel_payloads.append(s_entry.payload)
 
             total_rows = facts.covered_rows
             if delta > 0:
@@ -750,29 +751,32 @@ def _cold_metadata_from_index(
         else None
     )
 
-    # Resolve model selection without rescanning when ``tail_facts`` proves it:
-    # (a) any valid v2 ``selected_model`` settles selection outright;
-    # (b) when ``selection_complete`` and zero ``selected_model`` rows exist,
-    #     either zero checkpoints (proven None) or a valid newest checkpoint settles it.
+    # Resolve model selection without rescanning ONLY when ``tail_facts`` proves
+    # complete coverage of ``selected_model`` rows (so >32-switch journals or
+    # older companions with incomplete ranges fall back to ``read_selection_reading``):
+    # (a) ``selection_complete`` and any valid v2 ``selected_model`` settles selection;
+    # (b) ``selection_complete`` and zero ``selected_model`` rows exist: either zero
+    #     checkpoints (proven None) or a valid newest checkpoint settles it.
     has_valid_v2 = False
-    for payload in reversed(sel_payloads):
-        details = payload.get("details")
-        if (
-            isinstance(details, dict)
-            and details.get("version") == SELECTION_VERSION
-            and _selection(
-                details.get("selector"),
-                details.get("effort"),
-                authoritative=True,
-                boot=details.get("boot"),
-                fast=details.get("fast"),
-                auth_route_default=details.get("auth_route_default"),
-            )
-            is not None
-        ):
-            has_valid_v2 = True
-            break
-    if has_valid_v2:
+    if facts.selection_complete:
+        for payload in reversed(sel_payloads):
+            details = payload.get("details")
+            if (
+                isinstance(details, dict)
+                and details.get("version") == SELECTION_VERSION
+                and _selection(
+                    details.get("selector"),
+                    details.get("effort"),
+                    authoritative=True,
+                    boot=details.get("boot"),
+                    fast=details.get("fast"),
+                    auth_route_default=details.get("auth_route_default"),
+                )
+                is not None
+            ):
+                has_valid_v2 = True
+                break
+    if facts.selection_complete and has_valid_v2:
         selection = SelectionReading(
             selection_from_payloads(sel_payloads),
             selection_rules_fingerprint(),

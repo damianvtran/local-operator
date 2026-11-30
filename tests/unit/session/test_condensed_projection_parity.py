@@ -119,9 +119,7 @@ def _token_record(token: str, rec_id: str, idx: int) -> CondenseRecord:
     if token == "W":
         return CondenseRecord(kind="wake", id=rec_id, ts=ts, text="wake")
     if token == "P":
-        return CondenseRecord(
-            kind="peer", id=rec_id, ts=ts, body="peer", sender=PeerSender()
-        )
+        return CondenseRecord(kind="peer", id=rec_id, ts=ts, body="peer", sender=PeerSender())
     if token == "J":
         return _custom(rec_id, idx, "job_result")
     if token == "H":
@@ -418,11 +416,7 @@ def test_quiet_groups_parity_all_cases_zero_skips(case: dict[str, Any]) -> None:
         )
         actual_json = actual.to_parity_dict() if actual is not None else None
         actual_groups = [actual] if actual is not None else []
-        want_clauses = (
-            []
-            if case["expected"] is None
-            else [case["expected"]["clauseFacts"]]
-        )
+        want_clauses = [] if case["expected"] is None else [case["expected"]["clauseFacts"]]
     else:
         actual_groups = quiet_groups_of(records)
         actual_json = [g.to_parity_dict() for g in actual_groups]
@@ -619,3 +613,230 @@ def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
     # Cross-session filter helper drops peer + send
     recs = [r.record for r in raw_rows if r.record is not None]
     assert [r.id for r in visible_records(recs, True)] == ["u1", "a_narr", "a_done"]
+
+
+def test_all_cross_session_excludes_quiet_close_no_reply() -> None:
+    """B3(a): pure cross-session quiet turn sets ``all_cross_session`` despite ``no_reply``."""
+    entries = [
+        {
+            "id": "p1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "body": "ping from peer",
+                    "sender": {"conversation_name": "PeerA"},
+                },
+            },
+        },
+        {
+            "id": "a_send",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c_send", "name": "send", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_send",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_send",
+                "tool_name": "send",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 0.6},
+            },
+        },
+        {
+            "id": "a_nr",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c_nr", "name": "no_reply", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_nr",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c_nr",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+            declared_call_ids=(
+                tuple(tc["id"] for tc in e["payload"].get("tool_calls", []))
+                if e["payload"].get("role") == "assistant"
+                else ()
+            ),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    assert len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    assert seg.closes_quietly is True
+    assert seg.all_cross_session is True
+    assert seg.has_cross_session is True
+    assert seg.cross_session_action_count == 1
+    assert seg.cross_session_worked_seconds == pytest.approx(0.6)
+
+
+def test_project_run_preserves_unclamped_sub_second_worked_seconds() -> None:
+    """B5: multi-segment run with 0.4s + 2.7s emits unclamped worked_seconds summing to 3.1s."""
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"text": "two steps"}]},
+        },
+        {
+            "id": "t_fast",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "a"}],
+                "provider_payload": {"duration_s": 0.4},
+            },
+        },
+        {
+            "id": "a_mid",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Mid narration"}],
+                "tool_calls": [{"id": "c2", "name": "bash", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_slow",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "b"}],
+                "provider_payload": {"duration_s": 2.7},
+            },
+        },
+        {
+            "id": "a_done",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Done"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    assert summary.segments_by_response is not None
+    assert len(summary.segments_by_response) == 2
+    s0, s1 = summary.segments_by_response
+    assert s0.worked_seconds == pytest.approx(0.4)
+    assert s1.worked_seconds == pytest.approx(2.7)
+    assert (s0.worked_seconds or 0.0) + (s1.worked_seconds or 0.0) == pytest.approx(3.1)
+
+
+def test_owns_detached_music_job_requires_progress_details_discriminator() -> None:
+    """M1: align detached music job pinning with UI ``progressDetailsFrom`` discriminator keys."""
+    no_disc = durable_record_from_entry(
+        {
+            "id": "m0",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "mc0",
+                "tool_name": "generate_music",
+                "content": [{"text": "started"}],
+                "provider_payload": {"details": {"material": "music", "job_id": "job-plain"}},
+            },
+        },
+        seq=1,
+    )
+    assert no_disc is not None
+    assert no_disc.is_music_job is False
+
+    with_stage = durable_record_from_entry(
+        {
+            "id": "m1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "mc1",
+                "tool_name": "generate_music",
+                "content": [{"text": "queued"}],
+                "provider_payload": {
+                    "details": {"material": "music", "job_id": "job-stage", "stage": "queued"}
+                },
+            },
+        },
+        seq=2,
+    )
+    assert with_stage is not None
+    assert with_stage.is_music_job is True
+
+    with_total_item = durable_record_from_entry(
+        {
+            "id": "m2",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "mc2",
+                "tool_name": "modify_music",
+                "content": [{"text": "running"}],
+                "provider_payload": {
+                    "details": {
+                        "material": "music",
+                        "job_id": "job-batch",
+                        "total": 2,
+                        "item": 1,
+                    }
+                },
+            },
+        },
+        seq=3,
+    )
+    assert with_total_item is not None
+    assert with_total_item.is_music_job is True

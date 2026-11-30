@@ -113,6 +113,14 @@ from local_operator.session.catalog import (
 )
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
+from local_operator.session.condensed_reader import (
+    CONDENSED_DEFAULT_LIMIT,
+    CONDENSED_MAX_LIMIT,
+    SPAN_DEFAULT_LIMIT,
+    SPAN_DEFAULT_MAX_BYTES,
+    read_condensed_page,
+    read_history_span,
+)
 
 # The merge taxonomy the subscriber fold shares with the runtime's own queue
 # fold. Imported from the zero-import leaf module rather than re-spelled here:
@@ -121,14 +129,6 @@ from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.delta_merge import (
     mergeable_delta_key,
     mergeable_snapshot_key,
-)
-from local_operator.session.condensed_reader import (
-    CONDENSED_DEFAULT_LIMIT,
-    CONDENSED_MAX_LIMIT,
-    SPAN_DEFAULT_LIMIT,
-    SPAN_DEFAULT_MAX_BYTES,
-    read_condensed_page,
-    read_history_span,
 )
 from local_operator.session.errors import MoveIndeterminate
 from local_operator.session.frontend_state import (
@@ -4365,7 +4365,7 @@ class DesktopSessionBridge:
             if not want_history:
                 return {"entries": [], "has_more": False, "cursor_missing": False}
             page = await self.history(
-                limit=CONDENSED_DEFAULT_LIMIT if condensed else 100,
+                limit=None,
                 entry_times=entry_times,
                 open_frame=open_frame,
                 condensed=condensed,
@@ -4663,7 +4663,7 @@ class DesktopSessionBridge:
         around_id: str | None = None,
         before: int | None = None,
         after: int | None = None,
-        limit: int = 100,
+        limit: int | None = None,
         entry_times: bool = False,
         open_frame: bool = False,
         condensed: bool = False,
@@ -4742,7 +4742,16 @@ class DesktopSessionBridge:
         construction, so it always reads ``entry``. False — an older renderer —
         leaves the wire reader exactly as it was, serve-stamp included.
         """
-        validate_page_request(before_id, through_id, around_id, before, after, limit)
+        eff_raw_limit = 100 if limit is None else limit
+        eff_cond_limit = CONDENSED_DEFAULT_LIMIT if limit is None else limit
+        validate_page_request(
+            before_id,
+            through_id,
+            around_id,
+            before,
+            after,
+            eff_cond_limit if condensed else eff_raw_limit,
+        )
         if order_ids is not None and (
             len(order_ids) > 512
             or any(not isinstance(id_, str) or not 1 <= len(id_) <= 128 for id_ in order_ids)
@@ -4773,17 +4782,19 @@ class DesktopSessionBridge:
                 expected_generation=expected_journal_generation,
             )
         if condensed:
-            if self.remote_row is not None:
-                # Peer sessions do not serve condensed spans in Phase 1: fall
-                # back seamlessly to the existing peer page and signal
-                # ``condensed_state="unsupported"``.
-                peer_page = await self.history(
+            if self.remote_row is not None or through_id is not None:
+                # Peer sessions do not serve condensed spans in Phase 1, and
+                # ``through_id`` is a raw-page inclusive upper bound not modeled
+                # by condensed turn windows: fall back cleanly to the raw page
+                # restoring the raw default limit (100 when caller omitted
+                # ``limit``) and signal ``condensed_state="unsupported"``.
+                fallback_page = await self.history(
                     before_id=before_id,
                     through_id=through_id,
                     around_id=around_id,
                     before=before,
                     after=after,
-                    limit=limit,
+                    limit=eff_raw_limit,
                     entry_times=entry_times,
                     open_frame=open_frame,
                     journal_order=journal_order,
@@ -4794,11 +4805,11 @@ class DesktopSessionBridge:
                     deadline=deadline,
                     inline_ui=inline_ui,
                 )
-                return {**peer_page, "condensed": False, "condensed_state": "unsupported"}
+                return {**fallback_page, "condensed": False, "condensed_state": "unsupported"}
             return await self._condensed_history(
                 before_id=before_id,
                 around_id=around_id,
-                limit=limit,
+                limit=eff_cond_limit,
                 open_frame=open_frame,
                 display_mode=display_mode,
                 hide_cross_session=hide_cross_session,
@@ -4841,7 +4852,7 @@ class DesktopSessionBridge:
                 return await self._remote_history(
                     before_id=before_id,
                     through_id=through_id,
-                    limit=limit,
+                    limit=eff_raw_limit,
                     entry_times=entry_times,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     peer_journal_source=peer_journal_source,
@@ -4860,7 +4871,7 @@ class DesktopSessionBridge:
                     around_id=around_id,
                     before=before,
                     after=after,
-                    limit=limit,
+                    limit=eff_raw_limit,
                     entry_times=entry_times,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
@@ -4872,7 +4883,7 @@ class DesktopSessionBridge:
                 around_id=around_id,
                 before=before,
                 after=after,
-                limit=limit,
+                limit=eff_raw_limit,
                 entry_times=entry_times,
                 journal_order=journal_order,
                 order_ids=order_ids,
@@ -4921,7 +4932,7 @@ class DesktopSessionBridge:
             return await self._remote_history(
                 before_id=before_id,
                 through_id=through_id,
-                limit=limit,
+                limit=eff_raw_limit,
                 entry_times=entry_times,
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
@@ -4934,7 +4945,7 @@ class DesktopSessionBridge:
                 around_id=around_id,
                 before=before,
                 after=after,
-                limit=limit,
+                limit=eff_raw_limit,
             )
         except FileNotFoundError:
             return {
