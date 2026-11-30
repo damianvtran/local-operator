@@ -1766,6 +1766,7 @@ def write_profile(
                 expected_definition_revision=expected_definition_revision,
                 context=context,
                 consent_checked=consent_checked,
+                preserve_metadata=completed_binding is not None,
             )
             if after_write is not None:
                 after_write()
@@ -1783,6 +1784,7 @@ def _write_profile_locked(
     context: ToolContext | None = None,
     consent_checked: bool = False,
     preview: Callable[[dict[str, Any]], None] | None = None,
+    preserve_metadata: bool = False,
 ) -> tuple[str, str, str]:
     """Shared tool/HTTP mutation; preserve omitted policy fields and provenance.
 
@@ -2184,6 +2186,11 @@ def _write_profile_locked(
                 **suggestion_patch,
             )
         )
+    elif preserve_metadata:
+        # The authenticated Desktop patch named only instructions. Its CAS was
+        # checked under the enclosing transaction lock; don't send the row
+        # through a metadata writer that can normalize omitted legacy fields.
+        agent = existing
     else:
         agent = existing
         # An update carries only what changed: passing a None description here

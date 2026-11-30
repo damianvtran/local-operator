@@ -392,25 +392,45 @@ def desktop_instruction_binding(before: Any, after: Any) -> dict[str, Any] | Non
 
 
 def desktop_instruction_preimages(root: Path, current: dict[str, Any] | None) -> Iterable[str]:
+    """Walk exact completed Desktop saves backwards from the live after-image."""
     transactions = root / "profile-transactions"
     if current is None or transactions.is_symlink():
         return
-    current_token = commitment(current)
+    identity = current.get("row")
+    if not isinstance(identity, dict) or not isinstance(identity.get("id"), str):
+        return
+    trusted = {"actor": "desktop", "kind": "agent-instructions", "id": identity["id"]}
+    incoming: dict[str, list[dict[str, Any]]] = {}
     for path in transactions.glob("desktop-instructions-*.json"):
         if path.is_symlink() or not path.is_file():
             continue
         row = _read(path)
-        if row is None or row.get("state") != "complete" or row.get("after") != current_token:
+        if row is None or row.get("state") != "complete" or row.get("binding") != trusted:
             continue
-        before = row.get("before_image")
-        if not isinstance(before, dict):
-            continue
-        binding = desktop_instruction_binding(before, current)
-        if (
-            binding is not None
-            and row.get("binding") == binding
-            and row.get("before") == commitment(before)
-        ):
+        after = row.get("after")
+        if isinstance(after, str):
+            incoming.setdefault(after, []).append(row)
+
+    # Index once, then expand only reachable exact images. An operator can
+    # legitimately return to an earlier prompt, so a commitment may recur;
+    # visiting each only once terminates without dropping valid long chains.
+    current_token = commitment(current)
+    pending = [(current_token, current)]
+    seen = {current_token}
+    while pending:
+        token, image = pending.pop()
+        for row in incoming.pop(token, []):
+            before = row.get("before_image")
+            if (
+                not isinstance(before, dict)
+                or desktop_instruction_binding(before, image) != trusted
+            ):
+                continue
+            predecessor = commitment(before)
+            if row.get("before") != predecessor or predecessor in seen:
+                continue
+            seen.add(predecessor)
+            pending.append((predecessor, before))
             yield before["instructions"]
 
 

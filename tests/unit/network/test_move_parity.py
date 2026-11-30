@@ -869,7 +869,9 @@ async def test_local_founder_cold_restore_after_team_contraction(tmp_path: Path,
         _role(agents, name, f"Original {name} brief.")
     lead, checker = [agents.get_agent_by_name(name) for name in names[:2]]
     assert lead is not None and checker is not None
-    agents.update_agent(checker.id, AgentEditFields(tags=["role", "tools:read"]))
+    agents.update_agent(
+        checker.id, AgentEditFields.model_validate({"tags": ["role", "tools:read"]})
+    )
     original = teams.create_team(
         TeamEditFields(
             name="continuation-fixture",
@@ -928,9 +930,9 @@ async def test_local_founder_cold_restore_after_team_contraction(tmp_path: Path,
         "unrestricted-tools": ["role"],
         "new-delegation": ["role", "tools:read,browser", "delegate:yes"],
     }.get(case, ["role", "tools:read,browser"])
-    agents.update_agent(checker.id, AgentEditFields(tags=tags))
+    agents.update_agent(checker.id, AgentEditFields.model_validate({"tags": tags}))
     if case == "provider-override":
-        agents.update_agent(checker.id, AgentEditFields(hosting="openai"))
+        agents.update_agent(checker.id, AgentEditFields.model_validate({"hosting": "openai"}))
     elif case == "same-uuid-shadow":
         scoped = scope_agent_registry(agents, directory)
         scoped.session_registry.save_agent(agents.get_agent(checker.id))
@@ -1017,7 +1019,9 @@ async def test_local_founder_cold_restore_after_team_contraction(tmp_path: Path,
     if case == "contracted":
         # Once the registry matches the persisted ceiling exactly, an inherited
         # fork needs no founder exception merely to load unchanged authority.
-        agents.update_agent(checker.id, AgentEditFields(tags=["role", "tools:read"]))
+        agents.update_agent(
+            checker.id, AgentEditFields.model_validate({"tags": ["role", "tools:read"]})
+        )
         fork_id = "00000000f466"
         fork_dir = root / "sessions" / fork_id
         fork_dir.mkdir()

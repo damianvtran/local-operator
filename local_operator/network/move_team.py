@@ -1309,26 +1309,30 @@ def _compare_with_approved_instructions(
     """Substitute only independently proved old digests in a temporary record.
 
     The runtime still attaches the exact NEW snapshot. Every identity, tool,
-    delegation, shell and roster check runs unchanged against it. Only a direct
-    edge from the binding to today's exact image counts: no search through
-    intermediate versions, undo history, or arbitrary backups.
+    delegation, shell and roster check runs unchanged against it. Proposals
+    still require one direct edge; Desktop can prove a contiguous chain of
+    exact instruction-only saves, never an unapproved gap in the history.
     """
     from local_operator.agent_profiles import (
         MAX_INSTRUCTIONS_CHARS,
         resolve_profile_or_specialist_identity,
     )
     from local_operator.agents import AgentRegistry
-    from local_operator.definition_transaction import agent_image
-    from local_operator.profile_approval import read_agent_image
+    from local_operator.definition_transaction import (
+        DefinitionTransactionConflict,
+        agent_image,
+        definition_lock,
+    )
+    from local_operator.profile_approval import project_agent_image
     from local_operator.profile_proposals import (
         approved_instruction_preimages,
         desktop_instruction_preimages,
     )
-    from local_operator.profile_scope import scope_agent_registry
+    from local_operator.profile_scope import scope_agent_registry, scope_dir_for
 
     prior_roles = expected["delegation"]["roles"]
     registry = scoped = None
-    preimages: dict[tuple[str, str], tuple[AgentProfile, tuple[str, ...]] | None] = {}
+    preimages: dict[tuple[str, str], tuple[AgentProfile, str, tuple[str, ...]] | None] = {}
 
     def compare_entry(
         old: Any, entry: tuple[dict[str, Any], AgentProfile | None, str]
@@ -1356,7 +1360,7 @@ def _compare_with_approved_instructions(
                     return meta
                 # An account proposal never approves a session-scoped shadow,
                 # even if that shadow carries an identical name and UUID.
-                kind, live, _, _, resolved_id = resolve_profile_or_specialist_identity(
+                kind, live, live_prompt, _, resolved_id = resolve_profile_or_specialist_identity(
                     name, registry=scoped, strict=True
                 )
                 scoped_row = scoped.get_agent(role_id)
@@ -1367,39 +1371,62 @@ def _compare_with_approved_instructions(
                     and scoped_row is not None
                     and scoped.scope_of(scoped_row) == "global"
                 ):
-                    current = read_agent_image(registry, role_id)
+                    # Bind both receipt formats to ONE exact canonical image.
+                    # A second registry read can lend another after-image's
+                    # receipt to the prompt already resolved for this session.
+                    current = agent_image(registry, live.name)
                     if (
                         current is not None
+                        and current["row"]["id"] == role_id
+                        and current["row"] == scoped_row.model_dump(mode="json")
                         and live.instructions == current["instructions"][:MAX_INSTRUCTIONS_CHARS]
                     ):
                         preimages[key] = (
                             live,
+                            live_prompt,
                             (
-                                *approved_instruction_preimages(root, current),
-                                *desktop_instruction_preimages(root, agent_image(registry, name)),
+                                *approved_instruction_preimages(
+                                    root,
+                                    project_agent_image(current["row"], current["instructions"]),
+                                ),
+                                *desktop_instruction_preimages(root, current),
                             ),
                         )
             except (OSError, ValueError, KeyError):
                 return meta  # Missing or unreadable proof leaves the original comparison.
         evidence = preimages[key]
         if evidence is not None:
-            live, old_instructions = evidence
+            live, live_prompt, old_instructions = evidence
             # Recorded effort is already on the resolved snapshot; hosting and
             # all other authority fields still come from the fresh live role.
             # Pins do not participate in the revision digest. A local roster
             # continuation can cap them before this proof, never re-arm them.
-            if replace(live, effort=profile.effort, tools=profile.tools) == profile and any(
-                _role_digest(replace(profile, instructions=text[:MAX_INSTRUCTIONS_CHARS]), prompt)
-                == old.get("digest")
-                for text in old_instructions
+            if (
+                live_prompt == prompt
+                and replace(live, effort=profile.effort, tools=profile.tools) == profile
+                and any(
+                    _role_digest(
+                        replace(profile, instructions=text[:MAX_INSTRUCTIONS_CHARS]), prompt
+                    )
+                    == old.get("digest")
+                    for text in old_instructions
+                )
             ):
                 return {**meta, "digest": old["digest"]}
         return meta
 
-    manager = compare_entry(expected["manager"], snapshot.manager)
-    roles = {
-        name: compare_entry(prior_roles.get(name), entry) for name, entry in snapshot.roles.items()
-    }
+    try:
+        # Account writers use this boundary for the entire edit and receipt.
+        # Take it before the session store, just as a composite save does, so a
+        # session-scoped shadow cannot replace the row during the proof either.
+        with definition_lock(root), definition_lock(scope_dir_for(directory)):
+            manager = compare_entry(expected["manager"], snapshot.manager)
+            roles = {
+                name: compare_entry(prior_roles.get(name), entry)
+                for name, entry in snapshot.roles.items()
+            }
+    except (OSError, DefinitionTransactionConflict):
+        return actual  # Busy or unreadable definitions cannot prove continuation.
     if manager is actual["manager"] and roles == actual["delegation"]["roles"]:
         return actual
     return {**actual, "manager": manager, "delegation": {**actual["delegation"], "roles": roles}}
