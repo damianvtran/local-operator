@@ -1,4 +1,8 @@
 {
+  "wire.vpn.alert.expiring.body": "La sesión en el servidor vence en aproximadamente {minutes} min.",
+  "wire.vpn.alert.expiring.title": "La sesión VPN vence pronto: {profile}",
+  "wire.vpn.alert.needs_person.body": "La reconexión automática por SSO está en pausa (hace falta MFA o iniciar sesión). Vuelve a conectarte una vez para reanudarla.",
+  "wire.vpn.alert.needs_person.title": "Debes iniciar sesión en la VPN: {profile}",
   "wire.vpn.defer_while_active_s.help": "Espera a que el teclado y el ratón lleven inactivos estos segundos antes de iniciar una reconexión SSO en el navegador, para evitar robar el foco (0 a 600).",
   "wire.vpn.defer_while_active_s.label": "Posponer al escribir (s)",
   "wire.vpn.enabled.choice.false.description": "desactivado (solo VPN manual)",

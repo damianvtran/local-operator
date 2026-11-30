@@ -23858,28 +23858,32 @@ async def execute_setting(
         # The registry's / the contract's own refusal, verbatim: the sentence
         # the /settings page shows for the same input, never a paraphrase.
         return _error(tool_call_id, "setting", str(exc))
+    service_sync: dict[str, str] | None = None
     if setting.key.startswith("vpn."):
         # When an operator approves enabling/disabling vpn.* from chat via the
         # clickable approval card, reconcile the supervised com.local-operator.vpn
-        # daemon immediately (best-effort; never breaks a persisted write).
+        # daemon off the event loop (best-effort; never breaks a persisted write)
+        # and surface the sync outcome so "saved" is not mistaken for "running".
         try:
             from local_operator.vpn.install import sync_vpn_service
 
-            sync_vpn_service(manager.config_dir)
-        except Exception:  # noqa: BLE001 — best-effort daemon sync
+            outcome = await asyncio.to_thread(sync_vpn_service, manager.config_dir)
+            service_sync = {"code": outcome.code, "detail": outcome.detail}
+        except Exception as exc:  # noqa: BLE001 — best-effort daemon sync
             logger.debug("vpn service sync after setting write failed", exc_info=True)
+            service_sync = {"code": "failed", "detail": str(exc)}
     value = settings_control.read(manager, setting)
+    payload: dict[str, Any] = {
+        "key": setting.key,
+        "value": value,
+        "is_default": settings_control.is_default(manager, setting),
+    }
+    if service_sync is not None:
+        payload["service_sync"] = service_sync
     return _text(
         tool_call_id,
         "setting",
-        json.dumps(
-            {
-                "key": setting.key,
-                "value": value,
-                "is_default": settings_control.is_default(manager, setting),
-            },
-            ensure_ascii=False,
-        ),
+        json.dumps(payload, ensure_ascii=False),
         details={"key": setting.key},
     )
 

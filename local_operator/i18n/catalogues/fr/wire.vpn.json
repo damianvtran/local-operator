@@ -1,4 +1,8 @@
 {
+  "wire.vpn.alert.expiring.body": "Il reste environ {minutes} min avant l’expiration de la session sur le serveur.",
+  "wire.vpn.alert.expiring.title": "La session VPN va expirer : {profile}",
+  "wire.vpn.alert.needs_person.body": "Reconnexion automatique via SSO suspendue (MFA ou connexion requise). Reconnectez-vous une fois pour la relancer.",
+  "wire.vpn.alert.needs_person.title": "Connexion au VPN requise : {profile}",
   "wire.vpn.defer_while_active_s.help": "Attend que le clavier et la souris soient inactifs pendant ce nombre de secondes avant de déclencher une reconnexion SSO dans le navigateur, afin d’éviter le vol de focus (0 à 600).",
   "wire.vpn.defer_while_active_s.label": "Différer si vous tapez (s)",
   "wire.vpn.enabled.choice.false.description": "désactivé (VPN manuel uniquement)",

@@ -7,17 +7,89 @@ SECURITY INVARIANTS:
   and the user's real browser/IdP session.
 - Never automates IdP login forms, never clicks MFA prompts, never reads or
   caches browser cookies or SAML assertions.
+- REDACTION BOUNDARY (B1): raw vendor stdout/stderr is NEVER propagated out of
+  this module into ``breaker_reason``, ``ProbeReport.detail``, ``state.json``,
+  CLI JSON output, or daemon logs. Only allowlisted AWS error codes and
+  internal adapter error codes are mapped to static controlled messages.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Protocol
 
 AWS_CLI_BIN = Path("/usr/local/bin/aws-vpn-client")
+
+#: Allowlisted AWS VPN Client CLI error codes -> static controlled messages.
+#: Raw stdout/stderr is scanned ONLY for exact token matches against this map
+#: and then discarded immediately at the adapter boundary.
+AWS_ERROR_MESSAGES: dict[str, str] = {
+    "ProfileNotFound": "AWS VPN Client profile not found",
+    "ProfileAlreadyConnected": "AWS VPN Client profile is already connected",
+    "RouteConflict": "AWS VPN Client reported a route conflict",
+    "AuthFailed": "AWS VPN Client authentication failed",
+    "AuthTimeout": "AWS VPN Client authentication timed out",
+    "SamlCallbackPortUnavailable": "AWS VPN Client SAML callback port is unavailable",
+    "SamlAssertionTooLarge": "AWS VPN Client SAML assertion exceeded size limit",
+    "SamlInvalidChallenge": "AWS VPN Client SAML challenge was rejected",
+    "SamlInvalidUrl": "AWS VPN Client SAML URL was rejected",
+    "MaxConnectionsReached": "AWS VPN Client maximum active connections reached",
+    "ConnectionInProgress": "AWS VPN Client connection attempt already in progress",
+    "ConnectRetryMaxExceeded": "AWS VPN Client exceeded maximum connect retries",
+    "SessionTimeout": "AWS VPN Client session timed out",
+    "ValidationError": "AWS VPN Client rejected request validation",
+}
+
+INTERNAL_ERROR_MESSAGES: dict[str, str] = {
+    "cli_missing": "AWS VPN Client CLI is not installed",
+    "cli_timeout": "AWS VPN Client CLI timed out",
+    "invalid_json": "AWS VPN Client returned invalid JSON",
+    "cli_failed": "AWS VPN Client CLI returned an error",
+}
+
+_AWS_ERROR_TOKEN_RE = re.compile(
+    r"\b(" + "|".join(re.escape(code) for code in AWS_ERROR_MESSAGES) + r")\b"
+)
+_SAFE_STATUS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,47}$")
+
+
+def _sanitize_status(value: Any, *, default: str = "Unknown") -> str:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if _SAFE_STATUS_RE.match(stripped):
+            return stripped
+    return default
+
+
+def _classify_aws_error(stdout: str, stderr: str) -> tuple[str, str]:
+    """Map raw vendor stdout/stderr to ``(allowlisted_code, static_message)`` ONLY."""
+    for text in (stderr, stdout):
+        if not text:
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for field in ("error-code", "errorCode", "code", "error", "message"):
+                candidate = parsed.get(field)
+                if isinstance(candidate, str):
+                    stripped = candidate.strip()
+                    if stripped in AWS_ERROR_MESSAGES:
+                        return stripped, AWS_ERROR_MESSAGES[stripped]
+                    match = _AWS_ERROR_TOKEN_RE.search(stripped)
+                    if match:
+                        code = match.group(1)
+                        return code, AWS_ERROR_MESSAGES[code]
+        match = _AWS_ERROR_TOKEN_RE.search(text)
+        if match:
+            code = match.group(1)
+            return code, AWS_ERROR_MESSAGES[code]
+    return "cli_failed", INTERNAL_ERROR_MESSAGES["cli_failed"]
 
 
 class VpnProviderAdapter(Protocol):
@@ -55,29 +127,45 @@ class AwsVpnClientAdapter:
                 "ok": False,
                 "rc": -1,
                 "unavailable": True,
-                "error": f"AWS VPN Client CLI not found at {self.cli_bin}",
+                "error_code": "cli_missing",
+                "error": INTERNAL_ERROR_MESSAGES["cli_missing"],
             }
         except subprocess.TimeoutExpired:
             return {
                 "ok": False,
                 "rc": -1,
-                "error": f"aws-vpn-client {' '.join(args[:1])} timed out after {timeout_s:.0f}s",
+                "error_code": "cli_timeout",
+                "error": INTERNAL_ERROR_MESSAGES["cli_timeout"],
             }
-        except OSError as exc:
-            return {"ok": False, "rc": -1, "error": str(exc)}
+        except OSError:
+            return {
+                "ok": False,
+                "rc": -1,
+                "error_code": "cli_failed",
+                "error": INTERNAL_ERROR_MESSAGES["cli_failed"],
+            }
 
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()
         if proc.returncode != 0:
+            code, message = _classify_aws_error(out, err)
             return {
                 "ok": False,
                 "rc": proc.returncode,
-                "error": err or out or f"exit {proc.returncode}",
+                "error_code": code,
+                "error": message,
             }
+        if not out:
+            return {"ok": True, "rc": 0, "data": {}}
         try:
-            parsed = json.loads(out) if out else {}
+            parsed = json.loads(out)
         except json.JSONDecodeError:
-            parsed = {"raw": out}
+            return {
+                "ok": False,
+                "rc": 0,
+                "error_code": "invalid_json",
+                "error": INTERNAL_ERROR_MESSAGES["invalid_json"],
+            }
         return {"ok": True, "rc": 0, "data": parsed}
 
     def list_connections(self) -> list[dict[str, Any]]:
@@ -96,7 +184,12 @@ class AwsVpnClientAdapter:
         return []
 
     def discover_profiles(self) -> list[dict[str, Any]]:
-        """Discover installed AWS VPN Client profiles via ``list-profiles``."""
+        """Discover installed AWS VPN Client profiles via ``list-profiles``.
+
+        AWS VPN Client 6.3.3 ``list-profiles`` does not expose split-tunnel vs
+        full-tunnel metadata; every profile therefore carries
+        ``"tunnel_mode": "unknown"`` unless the vendor explicitly reports it.
+        """
         res = self._run_json(["list-profiles"], timeout_s=10.0)
         if not res["ok"]:
             return []
@@ -110,26 +203,13 @@ class AwsVpnClientAdapter:
                 if isinstance(val, list):
                     raw_items = val
                     break
-            else:
-                if "raw" in data and isinstance(data["raw"], str):
-                    raw_items = [line.strip() for line in data["raw"].splitlines() if line.strip()]
 
-        # Index live connection status from list-connections when available so
-        # discovery surfaces which profiles are already connected without extra calls.
         conn_status: dict[str, str] = {}
         for conn in self.list_connections():
-            cname = (
-                conn.get("profile-name")
-                or conn.get("profile_name")
-                or conn.get("name")
-            )
-            cstate = (
-                conn.get("connection-status")
-                or conn.get("status")
-                or conn.get("state")
-            )
-            if isinstance(cname, str) and cname.strip() and isinstance(cstate, str):
-                conn_status[cname.strip()] = cstate.strip()
+            cname = conn.get("profile-name") or conn.get("profile_name") or conn.get("name")
+            cstate = conn.get("connection-status") or conn.get("status") or conn.get("state")
+            if isinstance(cname, str) and cname.strip():
+                conn_status[cname.strip()] = _sanitize_status(cstate)
 
         discovered: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -144,6 +224,7 @@ class AwsVpnClientAdapter:
                         "name": pname,
                         "provider": self.provider_name,
                         "status": conn_status.get(pname, "Unknown"),
+                        "tunnel_mode": "unknown",
                     }
                 )
             elif isinstance(item, dict):
@@ -159,21 +240,23 @@ class AwsVpnClientAdapter:
                 if pname in seen:
                     continue
                 seen.add(pname)
-                status = (
-                    conn_status.get(pname)
-                    or item.get("connection-status")
-                    or item.get("status")
-                    or "NotConnected"
+                status = conn_status.get(pname) or _sanitize_status(
+                    item.get("connection-status") or item.get("status"),
+                    default="NotConnected",
                 )
+                tunnel_mode = "unknown"
+                if isinstance(item.get("split-tunnel"), bool):
+                    tunnel_mode = "split" if item["split-tunnel"] else "full"
                 entry: dict[str, Any] = {
                     "name": pname,
                     "provider": self.provider_name,
-                    "status": str(status),
+                    "status": status,
+                    "tunnel_mode": tunnel_mode,
                 }
-                if "split-tunnel" in item:
-                    entry["split_tunnel"] = bool(item["split-tunnel"])
-                if "auth-type" in item:
-                    entry["auth_type"] = str(item["auth-type"])
+                if isinstance(item.get("auth-type"), str) and _SAFE_STATUS_RE.match(
+                    item["auth-type"].strip()
+                ):
+                    entry["auth_type"] = item["auth-type"].strip()
                 discovered.append(entry)
         return discovered
 
@@ -185,18 +268,26 @@ class AwsVpnClientAdapter:
         )
         if not res["ok"]:
             status = "Unavailable" if res.get("unavailable") else "Error"
-            return {"status": status, "error": res.get("error", "cli error")}
+            return {
+                "status": status,
+                "error_code": res.get("error_code", "cli_failed"),
+                "error": res.get("error", INTERNAL_ERROR_MESSAGES["cli_failed"]),
+            }
         data = res.get("data")
         if not isinstance(data, dict):
-            return {"status": "Unknown", "details": {}}
+            return {
+                "status": "Error",
+                "error_code": "invalid_json",
+                "error": INTERNAL_ERROR_MESSAGES["invalid_json"],
+            }
         attempt = data.get("latest-connection-attempt")
         attempt_dict = attempt if isinstance(attempt, dict) else {}
-        details = attempt_dict.get("details")
+        updated_at = attempt_dict.get("updated-at")
+        initiated_by = attempt_dict.get("initiated-by")
         return {
-            "status": str(data.get("connection-status", "Unknown")),
-            "updated_at": attempt_dict.get("updated-at"),
-            "initiated_by": attempt_dict.get("initiated-by"),
-            "details": details if isinstance(details, dict) else {},
+            "status": _sanitize_status(data.get("connection-status")),
+            "updated_at": updated_at if isinstance(updated_at, str) else None,
+            "initiated_by": _sanitize_status(initiated_by, default="") or None,
         }
 
     def request_connect(self, profile_name: str) -> dict[str, Any]:
@@ -209,10 +300,14 @@ class AwsVpnClientAdapter:
             timeout_s=20.0,
         )
         if not res["ok"]:
-            return {"ok": False, "error": res.get("error", "connect failed")}
+            return {
+                "ok": False,
+                "error_code": res.get("error_code", "cli_failed"),
+                "error": res.get("error", INTERNAL_ERROR_MESSAGES["cli_failed"]),
+            }
         data = res.get("data")
-        status = data.get("status", "Unknown") if isinstance(data, dict) else "Unknown"
-        return {"ok": True, "status": str(status)}
+        status = _sanitize_status(data.get("status")) if isinstance(data, dict) else "Unknown"
+        return {"ok": True, "status": status}
 
 
 class TailscaleAdapter:
@@ -231,20 +326,35 @@ class TailscaleAdapter:
                 check=False,
             )
             if proc.returncode != 0:
-                return {"status": "NotConnected", "error": (proc.stderr or "").strip()}
+                return {
+                    "status": "NotConnected",
+                    "error_code": "cli_failed",
+                    "error": "Tailscale is not connected",
+                }
             data = json.loads(proc.stdout or "{}")
-            backend = str(data.get("BackendState", "Unknown"))
+            backend = (
+                _sanitize_status(data.get("BackendState")) if isinstance(data, dict) else "Unknown"
+            )
             mapped = "Connected" if backend == "Running" else backend
             return {"status": mapped, "backend_state": backend}
         except FileNotFoundError:
-            return {"status": "Unavailable", "error": "tailscale CLI not installed"}
-        except Exception as exc:  # noqa: BLE001 — observation never raises
-            return {"status": "Error", "error": str(exc)}
+            return {
+                "status": "Unavailable",
+                "error_code": "cli_missing",
+                "error": "tailscale CLI not installed",
+            }
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+            return {
+                "status": "Error",
+                "error_code": "cli_failed",
+                "error": "Tailscale status unavailable",
+            }
 
     def request_connect(self, profile_name: str) -> dict[str, Any]:
         del profile_name
         return {
             "ok": False,
+            "error_code": "observe_only",
             "error": "tailscale adapter is observe-only; enrollment/login is admin-managed",
         }
 
@@ -257,5 +367,6 @@ class TailscaleAdapter:
                 "name": "tailscale",
                 "provider": self.provider_name,
                 "status": str(obs.get("status", "Unknown")),
+                "observe_only": True,
             }
         ]

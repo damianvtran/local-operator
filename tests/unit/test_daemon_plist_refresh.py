@@ -215,6 +215,15 @@ def _modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Targe
     monkeypatch.setattr(browser_install, "_supervisor", lambda: "launchctl")
 
     store = tmp_path / "config-root"
+    store.mkdir(parents=True, exist_ok=True)
+    # VPN supervisor refresh checks desired state in ``config.yml`` (M3) so a
+    # disabled VPN store never repairs/reloads a stale plist; seed an enabled
+    # VPN config here so the shared refresh contract matrix exercises the
+    # active supervisor path.
+    (store / "config.yml").write_text(
+        "values:\n  vpn:\n    enabled: true\n    profiles: Corp Prod\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv(CONFIG_DIR_ENV, str(store))
 
     targets = {}

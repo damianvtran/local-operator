@@ -211,9 +211,7 @@ class ProfileMetadata:
     def from_dict(cls, raw: Mapping[str, Any]) -> "ProfileMetadata":
         provider = raw.get("provider")
         provider_str = (
-            provider.strip()
-            if isinstance(provider, str) and provider.strip()
-            else DEFAULT_PROVIDER
+            provider.strip() if isinstance(provider, str) and provider.strip() else DEFAULT_PROVIDER
         )
 
         raw_cidrs = raw.get("expected_cidrs")
@@ -260,11 +258,7 @@ class ProfileMetadata:
             session_timeout_hours = DEFAULT_SESSION_TIMEOUT_HOURS
 
         raw_warn = raw.get("warn_before_expiry_minutes", DEFAULT_WARN_BEFORE_EXPIRY_MINUTES)
-        if (
-            isinstance(raw_warn, (int, float))
-            and not isinstance(raw_warn, bool)
-            and raw_warn >= 0
-        ):
+        if isinstance(raw_warn, (int, float)) and not isinstance(raw_warn, bool) and raw_warn >= 0:
             warn_before_expiry_minutes = float(raw_warn)
         else:
             warn_before_expiry_minutes = DEFAULT_WARN_BEFORE_EXPIRY_MINUTES
@@ -357,11 +351,7 @@ def save_profile_metadata(
     """Atomically write ``<config_dir>/vpn/profiles.json`` with 0600 permissions."""
     path = profiles_metadata_path(config_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "profiles": {
-            name: entry.to_dict() for name, entry in sorted(metadata.items())
-        }
-    }
+    payload = {"profiles": {name: entry.to_dict() for name, entry in sorted(metadata.items())}}
     encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".profiles.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -406,9 +396,7 @@ def build_requirements(
     )
     metadata_map = load_profile_metadata(config_dir)
     return [
-        ProfileRequirement.from_profile_name(
-            name, lookup_profile_metadata(name, metadata_map)
-        )
+        ProfileRequirement.from_profile_name(name, lookup_profile_metadata(name, metadata_map))
         for name in resolved_settings.profile_list()
     ]
 

@@ -1,9 +1,15 @@
-"""Durable VPN coordinator state and single-flight host lock.
+"""Durable VPN coordinator state, serialized state mutations, and host-wide transaction lock.
 
-Persists per-profile circuit breakers (``breaker_open``, ``breaker_reason``,
-``notified_incident``), kill-switch pause state (``paused``), pre-expiry
-warning watermarks, and a bounded, secret-free audit event ring under
-``<config_dir>/vpn/state.json``.
+TWO SEPARATE LOCKS BY DESIGN (B2):
+1. **Per-user host-wide vendor transaction lock** (``default_transaction_lock_path()``:
+   ``<tmpdir>/local-operator-vpn-<uid>.lock``, overridable for isolated tests):
+   AWS VPN Client is a single per-user OS daemon, so two config roots on the
+   same host MUST contend on one shared transaction lock before triggering
+   ``connect`` or waiting on SAML.
+2. **Per-store state mutation lock** (``<config_dir>/vpn/state.lock`` plus an
+   in-process mutex): serializes load -> mutate -> atomic-save in
+   :meth:`StateStore.update` so concurrent ``set_paused`` / ``reset_breaker``
+   calls and an in-flight ``ensure()`` can NEVER clobber each other's updates.
 """
 
 from __future__ import annotations
@@ -13,8 +19,10 @@ import json
 import os
 import re
 import tempfile
+import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
 
 try:
     import fcntl
@@ -26,8 +34,15 @@ from local_operator.vpn.settings import vpn_dir
 MAX_EVENTS = 100
 MAX_DETAIL_CHARS = 300
 
-# Redaction patterns ensuring state.json NEVER records URLs with query strings,
-# SAML assertions, cookies, bearer tokens, or credentials.
+_T = TypeVar("_T")
+
+# In-process mutexes keyed by resolved state.lock path so concurrent threads in
+# the same process serialize cleanly alongside POSIX flock (which is per-OFD).
+_STATE_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_STATE_THREAD_LOCKS_GUARD = threading.Lock()
+
+# Defense-in-depth redaction patterns ensuring state.json NEVER records URLs
+# with query strings, SAML assertions, cookies, bearer tokens, or credentials.
 _URL_QUERY_RE = re.compile(r"https?://[^\s\"'<>]+\?[^\s\"'<>]+", re.IGNORECASE)
 _SAML_RE = re.compile(
     r"(?:SAMLResponse|SAMLRequest|RelayState|Cookie|Set-Cookie|Authorization)\s*[=:]\s*\S+",
@@ -38,6 +53,22 @@ _SECRET_KV_RE = re.compile(
     r"\b(?:password|passwd|secret|token|apikey|api_key)\s*[=:]\s*\S+",
     re.IGNORECASE,
 )
+
+
+def default_transaction_lock_path() -> Path:
+    """Per-user host-wide lock serializing AWS VPN Client transactions across config roots."""
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    return Path(tempfile.gettempdir()) / f"local-operator-vpn-{uid}.lock"
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _STATE_THREAD_LOCKS_GUARD:
+        lock = _STATE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STATE_THREAD_LOCKS[key] = lock
+        return lock
 
 
 def sanitize_detail(detail: str) -> str:
@@ -52,14 +83,40 @@ def sanitize_detail(detail: str) -> str:
     return cleaned
 
 
-class StateStore:
-    """Atomic JSON store and single-flight coordinator lock under ``<config_dir>/vpn``."""
+def _open_lock_file(path: Path) -> IO[str]:
+    """Open a lock file safely with 0600 mode and ``O_NOFOLLOW`` when supported."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        return os.fdopen(fd, "a+", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
 
-    def __init__(self, config_dir: Path | str) -> None:
+
+class StateStore:
+    """Atomic JSON store, serialized ``state.lock`` mutations, and host transaction lock."""
+
+    def __init__(
+        self,
+        config_dir: Path | str,
+        *,
+        transaction_lock_path: Path | str | None = None,
+    ) -> None:
         self.config_dir = Path(config_dir)
         self.state_dir = vpn_dir(self.config_dir)
         self.state_file = self.state_dir / "state.json"
-        self.lock_file = self.state_dir / "coordinator.lock"
+        self.state_lock_file = self.state_dir / "state.lock"
+        self.lock_file = (
+            Path(transaction_lock_path)
+            if transaction_lock_path is not None
+            else default_transaction_lock_path()
+        )
 
     def load(self) -> dict[str, Any]:
         """Read ``state.json`` without mutating disk when absent or unreadable."""
@@ -82,13 +139,13 @@ class StateStore:
         """Atomically persist ``state.json`` with 0600 permissions and bounded events."""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "profiles": data.get("profiles", {}) if isinstance(data.get("profiles"), dict) else {},
+            "profiles": (
+                data.get("profiles", {}) if isinstance(data.get("profiles"), dict) else {}
+            ),
             "events": list(data.get("events", []))[-MAX_EVENTS:],
         }
         encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".state.", suffix=".tmp", dir=str(self.state_dir)
-        )
+        fd, tmp_name = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=str(self.state_dir))
         tmp_path = Path(tmp_name)
         try:
             os.chmod(tmp_path, 0o600)
@@ -98,6 +155,25 @@ class StateStore:
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
+
+    def update(self, mutator: Callable[[dict[str, Any]], _T]) -> _T:
+        """Atomically load -> mutate -> save ``state.json`` under ``state.lock``.
+
+        Prevents lost updates when ``lop vpn pause`` / ``reset-breaker`` races
+        with a running ``ensure()`` or supervisor cycle.
+        """
+        thread_lock = _thread_lock_for(self.state_lock_file)
+        with thread_lock:
+            fh = _open_lock_file(self.state_lock_file)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                data = self.load()
+                result = mutator(data)
+                self.save(data)
+                return result
+            finally:
+                self.release_lock(fh)
 
     def record_event(self, data: dict[str, Any], kind: str, profile: str, detail: str) -> None:
         """Append a sanitized audit event to ``data['events']``."""
@@ -115,28 +191,23 @@ class StateStore:
         )
 
     def acquire_lock(self, *, non_blocking: bool = True) -> IO[str] | None:
-        """Acquire the host-wide single-flight coordinator lock.
+        """Acquire the per-user host-wide vendor transaction lock.
 
         Returns an open file handle to pass to :meth:`release_lock`, or ``None``
-        when another reconnect is already in flight and ``non_blocking=True``.
-        Uses ``fcntl.flock`` on POSIX and degrades gracefully on non-POSIX hosts.
+        when another reconnect (even from another config root) is in flight and
+        ``non_blocking=True``.
         """
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        fh = open(self.lock_file, "a+", encoding="utf-8")
         try:
-            os.chmod(self.lock_file, 0o600)
+            fh = _open_lock_file(self.lock_file)
         except OSError:
-            pass
+            return None
         if fcntl is None:  # pragma: no cover - non-POSIX fallback
             return fh
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
         try:
             fcntl.flock(fh.fileno(), flags)
             return fh
-        except BlockingIOError:
-            fh.close()
-            return None
-        except OSError:
+        except (BlockingIOError, OSError):
             fh.close()
             return None
 

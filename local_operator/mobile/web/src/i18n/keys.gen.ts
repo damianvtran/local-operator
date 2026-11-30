@@ -2651,6 +2651,10 @@ export type MessageParams = {
   "wire.voice_availability.radient_signed_out": undefined;
   "wire.voice_availability.route_available": undefined;
   "wire.voice_availability.route_unavailable": undefined;
+  "wire.vpn.alert.expiring.body": { "minutes": string };
+  "wire.vpn.alert.expiring.title": { "profile": string };
+  "wire.vpn.alert.needs_person.body": undefined;
+  "wire.vpn.alert.needs_person.title": { "profile": string };
   "wire.vpn.defer_while_active_s.help": undefined;
   "wire.vpn.defer_while_active_s.label": undefined;
   "wire.vpn.enabled.choice.false.description": undefined;

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.vpn",
-  "history_sha256": "39a8c7aacb1470554e6d70c6c3b5d5a4e12acd72c6c9e6b62601b80852711639",
+  "history_sha256": "5ef242ac93d638681f4ae9f2a7dc426398d0b3dcff6c5d71a38070cf3255b55b",
   "entries": [
     {
       "locale": "hi",
@@ -27,6 +27,27 @@
       },
       "status": "passed",
       "note": "Independent audit of all 15 wire.vpn keys (hi): 0 BLOCKER, 0 MAJOR, 0 MINOR. Tokens, widths <=29, safety facts, glossary (सत्र/निगरानी/डिवाइस), nukta and danda verified. No edits made by auditor."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.vpn",
+      "source_sha256": "22b82b8ae9f946a98882b8097446a6edee1183342d0d48a0e0d80313922c9959",
+      "target_sha256": "b78d2af9fb2c9c2a1b59d5766c2ceb466e0c89518b1543a755c2faa3a9c08481",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (4 alert keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "19/19 keys audited; placeholders {profile}/{minutes} and VPN/SSO/MFA/macOS/caffeinate/lop vpn discover/AWS VPN Client/0/600 intact; labels <=29 cells; safety boundaries preserved. Clean."
     }
   ]
 }

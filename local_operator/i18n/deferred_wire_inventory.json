@@ -662,16 +662,22 @@
       }
     },
     "wire.vpn": {
-      "reason": "VPN keep-alive settings section, row labels, help text and choice descriptions rendered in-process by settings_io._t as plain strings",
+      "reason": "VPN keep-alive settings section, row labels, help text, choice descriptions rendered in-process by settings_io._t, and VPN inbox alerts rendered in-process by vpn/coordinator.py as plain strings",
       "render_points": [
         {
           "path": "local_operator/settings_io.py",
           "symbol": "settings_io._t",
           "note": "VPN keep-alive section, row, placeholder and choice copy rendered as plain strings"
+        },
+        {
+          "path": "local_operator/vpn/coordinator.py",
+          "symbol": "coordinator._t",
+          "note": "NeedsPerson and pre-expiry inbox alert titles and bodies rendered in-process as plain strings"
         }
       ],
       "references": {
-        "settings_io.py": 17
+        "settings_io.py": 17,
+        "vpn/coordinator.py": 6
       }
     }
   }

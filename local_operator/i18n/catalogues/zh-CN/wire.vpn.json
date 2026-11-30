@@ -1,4 +1,8 @@
 {
+  "wire.vpn.alert.expiring.body": "服务器会话将在约{minutes}分钟后超时。",
+  "wire.vpn.alert.expiring.title": "VPN会话即将到期：{profile}",
+  "wire.vpn.alert.needs_person.body": "SSO自动重连已暂停（需要MFA验证或登录）。请手动重连一次，即可恢复自动重连。",
+  "wire.vpn.alert.needs_person.title": "VPN需要登录：{profile}",
   "wire.vpn.defer_while_active_s.help": "等待键盘和鼠标空闲达到此秒数后再触发浏览器SSO重连，以避免抢占焦点（0至600）。",
   "wire.vpn.defer_while_active_s.label": "输入时延后（秒）",
   "wire.vpn.enabled.choice.false.description": "关闭（仅手动连接VPN）",

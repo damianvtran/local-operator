@@ -9,6 +9,22 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def alert_expiring_body(*, minutes: str) -> Msg:
+    return Msg("wire.vpn.alert.expiring.body", {"minutes": minutes})
+
+
+def alert_expiring_title(*, profile: str) -> Msg:
+    return Msg("wire.vpn.alert.expiring.title", {"profile": profile})
+
+
+def alert_needs_person_body() -> Msg:
+    return Msg("wire.vpn.alert.needs_person.body", {})
+
+
+def alert_needs_person_title(*, profile: str) -> Msg:
+    return Msg("wire.vpn.alert.needs_person.title", {"profile": profile})
+
+
 def defer_while_active_s_help() -> Msg:
     return Msg("wire.vpn.defer_while_active_s.help", {})
 

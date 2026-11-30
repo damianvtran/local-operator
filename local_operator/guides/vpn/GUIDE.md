@@ -22,16 +22,24 @@ opt-in right in chat:
 
 1. **Discover installed profiles (read-only).** Run `lop vpn discover --json`
    to list installed AWS VPN Client profiles and their current status.
-   Prefer split-tunnel profiles; skip full-tunnel profiles when multiple
-   concurrent tunnels are needed unless the user specifically asks for them.
+   AWS VPN Client 6.3.3 `list-profiles` does not expose split-tunnel vs
+   full-tunnel configuration, so `lop vpn discover` reports
+   `tunnel_mode: "unknown"` for AWS profiles (observe-only providers like
+   Tailscale are reported separately under `observe_only_providers` and must
+   not be mixed into AWS enrollment choices). **Always ask the user to confirm
+   which discovered profiles are split-tunnel**, and avoid supervising a
+   full-tunnel profile concurrently with another VPN unless the user explicitly
+   wants that.
 2. **Present a clickable approval card via `ask`.** Call the **`ask`** tool
    naming the exact discovered profile(s) so the user gets a one-click card in
    chat:
-   - Question: e.g. *"Enable Local Operator VPN keep-alive for Corp Prod and Eng Staging?"*
-   - Explain in one plain sentence what it does: keeps those profiles connected
-     while this device is awake, waits until you pause typing before triggering
-     a browser SSO reconnect, and pauses + alerts you once if MFA/login is
-     required (never bypasses MFA).
+   - Question: e.g. *"Confirm these split-tunnel profiles and enable Local Operator VPN keep-alive for Corp Prod and Eng Staging?"*
+   - Explain in one plain sentence what it does: keeps those split-tunnel
+     profiles connected while this device is awake, waits until you pause
+     typing before triggering a browser SSO reconnect, and pauses + alerts you
+     once if MFA/login is required (never bypasses MFA). Mention that
+     full-tunnel profiles should not be supervised concurrently with another
+     VPN.
    - Clickable options:
      - `Yes — enable VPN keep-alive (Recommended)`
      - `Choose specific profiles`

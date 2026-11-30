@@ -1,21 +1,25 @@
 """VPN connection-readiness coordinator with circuit breaker and DNS/route verification.
 
 SAFETY INVARIANTS:
-- Single-flight host lock prevents concurrent reconnect storms across CLI/daemon.
+- Per-user host-wide vendor transaction lock prevents concurrent reconnect
+  storms across CLI/daemon and across distinct config roots.
+- Serialized ``state.lock`` mutations (``StateStore.update``) prevent
+  ``set_paused``/``reset_breaker`` and ``ensure`` from clobbering each other.
+- Re-checks fresh ``paused``, ``breaker_open``, and vendor status immediately
+  before ``request_connect`` AND after native ``Reconnecting`` settle.
 - Never tears down ``degraded`` or ``paused`` tunnels.
-- Waits out native vendor ``Reconnecting``/``Connecting`` settle window before
-  initiating a fresh SAML transaction.
 - Never spawns a second SAML transaction when ``WaitingForIdentity`` is already
   in flight.
 - Active-user focus deferral (``HIDIdleTime < defer_while_active_s``) prevents
   stealing browser focus while the operator is actively typing, unless forced.
 - Persistent ``NeedsPerson`` circuit breaker survives daemon restarts and
   auto-clears once a manual ``Connected`` state is observed.
-- Single-incident notifications (never spams on repeated polls).
-- Explicit macOS concurrent-VPN DNS shadowing warning when ``expected_dns_server``
-  is reachable over ``utun`` directly yet absent from ``scutil --dns`` primary
-  resolvers.
-- Pre-expiry warning at most once per ``(profile, connected_since)``.
+- Honest readiness: when zero route/DNS/canary probes are configured, reports
+  ``connected_unverified`` instead of claiming routes and DNS were verified.
+- Concurrent DNS shadowing is reported ONLY when direct VPC DNS probe succeeds
+  AND the expected DNS server is absent from both ``scutil --dns`` primary
+  resolvers and scoped ``/etc/resolver/*`` entries.
+- Alert copy is localized via ``wire.vpn`` in-process (deferred namespace).
 """
 
 from __future__ import annotations
@@ -27,8 +31,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from local_operator.i18n.keys import wire_vpn as _vpn_keys
+from local_operator.i18n.text import tr
 from local_operator.vpn.probes import (
     get_hid_idle_seconds,
+    get_scoped_etc_resolvers,
     get_scutil_primary_resolvers,
     get_utun_routes,
     is_screen_locked,
@@ -45,6 +52,10 @@ from local_operator.vpn.providers import (
 from local_operator.vpn.settings import ProfileRequirement, slugify_profile
 from local_operator.vpn.state import StateStore
 
+_t = tr("wire.vpn")
+
+CONNECTED_VERDICTS = frozenset({"ready", "connected_unverified"})
+
 
 @dataclasses.dataclass
 class ProbeReport:
@@ -53,8 +64,8 @@ class ProbeReport:
     requirement: str
     profile_name: str
     provider: str
-    # ready | degraded | recovering | waiting_for_identity | disconnected |
-    # needs_person | paused | error
+    # ready | connected_unverified | degraded | recovering | waiting_for_identity |
+    # disconnected | needs_person | paused | error
     verdict: str
     vendor_status: str
     connected_since: str | None = None
@@ -100,6 +111,7 @@ class VpnCoordinator:
         idle_fn: Callable[[], float | None] = get_hid_idle_seconds,
         lock_screen_fn: Callable[[], bool | None] = is_screen_locked,
         resolvers_fn: Callable[[], list[str]] = get_scutil_primary_resolvers,
+        scoped_resolvers_fn: Callable[[], list[str]] = get_scoped_etc_resolvers,
         routes_fn: Callable[[], list[tuple[str, str]]] = get_utun_routes,
         dns_probe_fn: Callable[[str, str], bool] = probe_dns_server,
         canary_fn: Callable[[str, int, str | None], tuple[bool, str]] = probe_tcp_tls_canary,
@@ -117,6 +129,7 @@ class VpnCoordinator:
         self.idle_fn = idle_fn
         self.lock_screen_fn = lock_screen_fn
         self.resolvers_fn = resolvers_fn
+        self.scoped_resolvers_fn = scoped_resolvers_fn
         self.routes_fn = routes_fn
         self.dns_probe_fn = dns_probe_fn
         self.canary_fn = canary_fn
@@ -125,7 +138,7 @@ class VpnCoordinator:
         self.monotonic_fn = monotonic_fn
 
     def probe(self, req: ProfileRequirement) -> ProbeReport:
-        """Inspect vendor state, routes, private DNS, shadowing, and canary read-only.
+        """Inspect vendor state, routes, private DNS, shadowing, and canary.
 
         Auto-clears an open ``NeedsPerson`` circuit breaker when the operator
         manually restored the tunnel to ``Connected``.
@@ -156,14 +169,20 @@ class VpnCoordinator:
 
         # Auto-clear circuit breaker when human manually restored the connection.
         if vstatus == "Connected" and breaker_open:
-            pstate["breaker_open"] = False
-            pstate["breaker_reason"] = None
-            pstate["notified_incident"] = False
-            state["profiles"][req.name] = pstate
-            self.store.record_event(
-                state, "breaker_cleared", req.name, "Observed Connected state"
-            )
-            self.store.save(state)
+
+            def _clear_breaker(data: dict[str, Any]) -> None:
+                entry = data["profiles"].setdefault(req.name, {})
+                if not isinstance(entry, dict):
+                    entry = {}
+                    data["profiles"][req.name] = entry
+                entry["breaker_open"] = False
+                entry["breaker_reason"] = None
+                entry["notified_incident"] = False
+                self.store.record_event(
+                    data, "breaker_cleared", req.name, "Observed Connected state"
+                )
+
+            self.store.update(_clear_breaker)
             breaker_open = False
             breaker_reason = None
 
@@ -207,6 +226,8 @@ class VpnCoordinator:
                 provider=req.provider,
                 verdict="recovering",
                 vendor_status=vstatus,
+                breaker_open=breaker_open,
+                breaker_reason=breaker_reason,
                 detail="Vendor native reconnect in progress",
             )
 
@@ -217,6 +238,8 @@ class VpnCoordinator:
                 provider=req.provider,
                 verdict="waiting_for_identity",
                 vendor_status=vstatus,
+                breaker_open=breaker_open,
+                breaker_reason=breaker_reason,
                 detail="SAML browser identity transaction in flight",
             )
 
@@ -245,7 +268,25 @@ class VpnCoordinator:
                 detail=str(breaker_reason or f"Vendor status is {vstatus}"),
             )
 
-        # Connected: verify route table, direct VPC DNS, macOS resolver shadowing, and canary.
+        # Connected: honestly distinguish verified tunnels from unprobed ones (M4).
+        has_probes = bool(
+            req.expected_cidrs or req.expected_dns_server or req.tcp_canary is not None
+        )
+        if not has_probes:
+            return ProbeReport(
+                requirement=req.name,
+                profile_name=req.profile_name,
+                provider=req.provider,
+                verdict="connected_unverified",
+                vendor_status=vstatus,
+                connected_since=updated_at if isinstance(updated_at, str) else None,
+                elapsed_s=elapsed_s,
+                remaining_s=remaining_s,
+                warnings=warnings,
+                detail="Vendor reports Connected; no route, DNS, or canary probes configured",
+            )
+
+        # Connected with probes: verify route table, direct VPC DNS, shadowing, and canary.
         routes = self.routes_fn()
         route_dests = {dest for dest, _iface in routes}
         missing_cidrs: list[str] = []
@@ -254,11 +295,16 @@ class VpnCoordinator:
                 missing_cidrs.append(cidr)
 
         sys_resolvers = self.resolvers_fn()
+        scoped_resolvers = self.scoped_resolvers_fn()
+        effective_resolvers = set(sys_resolvers) | set(scoped_resolvers)
         dns_direct_ok: bool | None = None
         dns_shadowed = False
         if req.expected_dns_server:
             dns_direct_ok = self.dns_probe_fn(req.expected_dns_server, req.dns_probe_host)
-            if req.expected_dns_server not in sys_resolvers:
+            # Only flag concurrent DNS shadowing when direct VPC DNS IS reachable
+            # over the tunnel yet absent from both primary and scoped /etc/resolver/*
+            # resolvers. Unreachable DNS is a degraded tunnel, not shadowing (M4).
+            if dns_direct_ok is True and req.expected_dns_server not in effective_resolvers:
                 dns_shadowed = True
                 warnings.append(
                     f"Concurrent DNS shadowing: macOS primary resolver is "
@@ -286,9 +332,7 @@ class VpnCoordinator:
 
         verdict = "degraded" if degraded_reasons else "ready"
         detail = (
-            "; ".join(degraded_reasons)
-            if degraded_reasons
-            else "Tunnel, routes, and DNS verified"
+            "; ".join(degraded_reasons) if degraded_reasons else "Tunnel, routes, and DNS verified"
         )
 
         return ProbeReport(
@@ -328,7 +372,7 @@ class VpnCoordinator:
 
         try:
             rep = self.probe(req)
-            if rep.verdict in ("ready", "paused", "degraded", "error"):
+            if rep.verdict in ("ready", "connected_unverified", "paused", "degraded", "error"):
                 # Never blindly tear down a degraded or paused tunnel.
                 return rep
 
@@ -348,11 +392,30 @@ class VpnCoordinator:
                 while self.monotonic_fn() < deadline:
                     self.sleep_fn(1.0)
                     rep = self.probe(req)
-                    if rep.verdict in ("ready", "degraded", "paused", "error"):
+                    if rep.verdict in (
+                        "ready",
+                        "connected_unverified",
+                        "degraded",
+                        "paused",
+                        "error",
+                    ):
+                        return rep
+                    if rep.verdict == "needs_person" and not force:
                         return rep
                     if rep.verdict == "disconnected":
                         break
-                if rep.verdict == "recovering":
+                # Re-check fresh control state and live vendor state after settle (B2).
+                rep = self.probe(req)
+                if rep.verdict in (
+                    "ready",
+                    "connected_unverified",
+                    "degraded",
+                    "paused",
+                    "error",
+                    "recovering",
+                ):
+                    return rep
+                if rep.verdict == "needs_person" and not force:
                     return rep
 
             # If a SAML transaction is already in flight, wait on it — NEVER spawn a second one.
@@ -372,21 +435,39 @@ class VpnCoordinator:
             if force:
                 self.reset_breaker(req.name)
 
+            # Re-read fresh paused, breaker_open, and live vendor state immediately
+            # before issuing request_connect (B2) so a concurrent pause/breaker win.
+            fresh = self.probe(req)
+            if fresh.verdict in (
+                "ready",
+                "connected_unverified",
+                "degraded",
+                "paused",
+                "error",
+                "recovering",
+            ):
+                return fresh
+            if fresh.verdict == "needs_person" and not force:
+                return fresh
+            if fresh.verdict == "waiting_for_identity":
+                return self._await_identity(req, auth_timeout_s)
+
             adapter = self.adapters[req.provider]
-            state = self.store.load()
-            self.store.record_event(
-                state,
-                "connect_requested",
-                req.name,
-                f"screen_locked={self.lock_screen_fn()} idle_s={self.idle_fn()}",
+            locked_now = self.lock_screen_fn()
+            idle_now = self.idle_fn()
+            self.store.update(
+                lambda data: self.store.record_event(
+                    data,
+                    "connect_requested",
+                    req.name,
+                    f"screen_locked={locked_now} idle_s={idle_now}",
+                )
             )
-            self.store.save(state)
 
             res = adapter.request_connect(req.profile_name)
             if not res.get("ok"):
-                return self._trip_breaker(
-                    req, f"Native CLI connect rejected: {res.get('error')}", notify=True
-                )
+                err_msg = str(res.get("error") or "Native CLI connect rejected")
+                return self._trip_breaker(req, err_msg, notify=True)
 
             return self._await_identity(req, auth_timeout_s)
         finally:
@@ -398,12 +479,15 @@ class VpnCoordinator:
         while True:
             rep = self.probe(req)
             last_status = rep.vendor_status
-            if rep.verdict in ("ready", "degraded"):
-                state = self.store.load()
-                self.store.record_event(
-                    state, "connect_succeeded", req.name, f"verdict={rep.verdict}"
+            if rep.verdict == "paused":
+                return rep
+            if rep.verdict in ("ready", "connected_unverified", "degraded"):
+                verdict = rep.verdict
+                self.store.update(
+                    lambda data: self.store.record_event(
+                        data, "connect_succeeded", req.name, f"verdict={verdict}"
+                    )
                 )
-                self.store.save(state)
                 return rep
             if rep.vendor_status in ("NotConnected", "Disconnected", "Error", "Unavailable"):
                 break
@@ -418,29 +502,30 @@ class VpnCoordinator:
         )
         return self._trip_breaker(req, reason, notify=True)
 
-    def _trip_breaker(
-        self, req: ProfileRequirement, reason: str, *, notify: bool
-    ) -> ProbeReport:
-        state = self.store.load()
-        pstate = state["profiles"].setdefault(req.name, {})
-        if not isinstance(pstate, dict):
-            pstate = {}
-            state["profiles"][req.name] = pstate
-        already_notified = bool(pstate.get("notified_incident", False))
-        pstate["breaker_open"] = True
-        pstate["breaker_reason"] = reason
-        pstate["tripped_at"] = self.now_fn().isoformat()
-        if notify and not already_notified:
+    def _trip_breaker(self, req: ProfileRequirement, reason: str, *, notify: bool) -> ProbeReport:
+        tripped_at = self.now_fn().isoformat()
+
+        def _mark_tripped(data: dict[str, Any]) -> bool:
+            pstate = data["profiles"].setdefault(req.name, {})
+            if not isinstance(pstate, dict):
+                pstate = {}
+                data["profiles"][req.name] = pstate
+            already_notified = bool(pstate.get("notified_incident", False))
+            pstate["breaker_open"] = True
+            pstate["breaker_reason"] = reason
+            pstate["tripped_at"] = tripped_at
+            should_notify = notify and not already_notified
+            if should_notify:
+                pstate["notified_incident"] = True
+            self.store.record_event(data, "breaker_tripped", req.name, reason)
+            return should_notify
+
+        should_notify = self.store.update(_mark_tripped)
+        if should_notify:
             key = f"vpn:needs-person:{slugify_profile(req.name) or 'profile'}"
-            self.notify_fn(
-                f"VPN sign-in needed: {req.profile_name}",
-                "Automatic SAML reconnect paused (MFA/login required). "
-                "Reconnect once in AWS VPN Client (or run `lop vpn reset-breaker`) to resume.",
-                key,
-            )
-            pstate["notified_incident"] = True
-        self.store.record_event(state, "breaker_tripped", req.name, reason)
-        self.store.save(state)
+            title = _t(_vpn_keys.alert_needs_person_title(profile=req.profile_name))
+            body = _t(_vpn_keys.alert_needs_person_body())
+            self.notify_fn(title, body, key)
 
         rep = self.probe(req)
         rep.verdict = "needs_person"
@@ -452,67 +537,76 @@ class VpnCoordinator:
     def check_pre_expiry_warning(self, req: ProfileRequirement, rep: ProbeReport) -> bool:
         """Send a proactive pre-expiry alert AT MOST ONCE per ``(profile, connected_since)``."""
         if (
-            rep.verdict != "ready"
+            rep.verdict not in CONNECTED_VERDICTS
             or rep.remaining_s is None
             or not rep.connected_since
             or rep.remaining_s > req.warn_before_expiry_minutes * 60.0
         ):
             return False
 
-        state = self.store.load()
-        pstate = state["profiles"].setdefault(req.name, {})
-        if not isinstance(pstate, dict):
-            pstate = {}
-            state["profiles"][req.name] = pstate
-        if pstate.get("warned_expiry_since") == rep.connected_since:
+        mins_left = max(0, int(rep.remaining_s // 60))
+        connected_since = rep.connected_since
+
+        def _claim_warning(data: dict[str, Any]) -> bool:
+            pstate = data["profiles"].setdefault(req.name, {})
+            if not isinstance(pstate, dict):
+                pstate = {}
+                data["profiles"][req.name] = pstate
+            if pstate.get("warned_expiry_since") == connected_since:
+                return False
+            pstate["warned_expiry_since"] = connected_since
+            self.store.record_event(
+                data,
+                "expiry_warned",
+                req.name,
+                f"connected_since={connected_since} remaining_m={mins_left}",
+            )
+            return True
+
+        if not self.store.update(_claim_warning):
             return False
 
-        mins_left = max(0, int(rep.remaining_s // 60))
         key = f"vpn:expiring:{slugify_profile(req.name) or 'profile'}"
-        self.notify_fn(
-            f"VPN expiring soon: {req.profile_name}",
-            f"~{mins_left}m left before server session cap (~{req.session_timeout_hours:.0f}h).",
-            key,
-        )
-        pstate["warned_expiry_since"] = rep.connected_since
-        self.store.record_event(
-            state,
-            "expiry_warned",
-            req.name,
-            f"connected_since={rep.connected_since} remaining_m={mins_left}",
-        )
-        self.store.save(state)
+        title = _t(_vpn_keys.alert_expiring_title(profile=req.profile_name))
+        body = _t(_vpn_keys.alert_expiring_body(minutes=str(mins_left)))
+        self.notify_fn(title, body, key)
         return True
 
     def set_paused(self, name: str, paused: bool) -> None:
-        state = self.store.load()
-        pstate = state["profiles"].setdefault(name, {})
-        if not isinstance(pstate, dict):
-            pstate = {}
-            state["profiles"][name] = pstate
-        pstate["paused"] = paused
-        self.store.record_event(
-            state, "paused" if paused else "resumed", name, f"paused={paused}"
-        )
-        self.store.save(state)
+        def _mutate(data: dict[str, Any]) -> None:
+            pstate = data["profiles"].setdefault(name, {})
+            if not isinstance(pstate, dict):
+                pstate = {}
+                data["profiles"][name] = pstate
+            pstate["paused"] = paused
+            self.store.record_event(
+                data, "paused" if paused else "resumed", name, f"paused={paused}"
+            )
+
+        self.store.update(_mutate)
 
     def reset_breaker(self, name: str) -> None:
-        state = self.store.load()
-        pstate = state["profiles"].setdefault(name, {})
-        if not isinstance(pstate, dict):
-            pstate = {}
-            state["profiles"][name] = pstate
-        pstate["breaker_open"] = False
-        pstate["breaker_reason"] = None
-        pstate["notified_incident"] = False
-        self.store.record_event(state, "breaker_reset", name, "operator reset")
-        self.store.save(state)
+        def _mutate(data: dict[str, Any]) -> None:
+            pstate = data["profiles"].setdefault(name, {})
+            if not isinstance(pstate, dict):
+                pstate = {}
+                data["profiles"][name] = pstate
+            pstate["breaker_open"] = False
+            pstate["breaker_reason"] = None
+            pstate["notified_incident"] = False
+            self.store.record_event(data, "breaker_reset", name, "operator reset")
+
+        self.store.update(_mutate)
 
 
-def build_coordinator(config_dir: Path | str) -> VpnCoordinator:
+def build_coordinator(
+    config_dir: Path | str,
+    *,
+    transaction_lock_path: Path | str | None = None,
+) -> VpnCoordinator:
     """Construct the standard :class:`VpnCoordinator` for ``config_dir``."""
     return VpnCoordinator(
-        store=StateStore(config_dir),
+        store=StateStore(config_dir, transaction_lock_path=transaction_lock_path),
         adapters={
             "aws-vpn-client": AwsVpnClientAdapter(),
             "tailscale": TailscaleAdapter(),

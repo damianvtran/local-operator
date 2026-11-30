@@ -3250,6 +3250,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             # the automatic one — the state `reset_setting` exists to avoid, and the
             # reason the flag is on the rows that carry it (review round 1, M4).
             settings_io.reset_setting(config_manager, setting)
+            if setting.key.startswith("vpn."):
+                from local_operator.vpn.install import sync_vpn_service
+
+                sync_vpn_service(config_manager.config_dir)
             print(_cct(_cc.cleared(key=args.key)))
             return 0
         # An ENUM's displayed LABEL is not always its stored VALUE (D11).

@@ -1,4 +1,33 @@
 {
+  "wire.vpn.alert.expiring.body": {
+    "role": "inbox notification body",
+    "tone": "plain, concise",
+    "placeholders": {
+      "minutes": "non-negative whole number of minutes remaining before server session cap"
+    },
+    "note": "Sent once per VPN session when approaching the configured timeout cap. Keep {minutes} verbatim."
+  },
+  "wire.vpn.alert.expiring.title": {
+    "role": "inbox notification title",
+    "tone": "terse",
+    "placeholders": {
+      "profile": "user-configured VPN profile name"
+    },
+    "note": "Keep VPN and {profile} verbatim."
+  },
+  "wire.vpn.alert.needs_person.body": {
+    "role": "inbox notification body",
+    "tone": "plain, reassuring",
+    "note": "Keep SSO and MFA verbatim. Explains that automatic reconnect paused until the user reconnects manually once."
+  },
+  "wire.vpn.alert.needs_person.title": {
+    "role": "inbox notification title",
+    "tone": "terse",
+    "placeholders": {
+      "profile": "user-configured VPN profile name"
+    },
+    "note": "Keep VPN and {profile} verbatim."
+  },
   "wire.vpn.defer_while_active_s.help": {
     "role": "setting help",
     "tone": "plain",

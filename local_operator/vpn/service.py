@@ -60,6 +60,10 @@ def _stop_caffeinate(proc: subprocess.Popen[bytes] | None) -> None:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
     except OSError:
         pass
 

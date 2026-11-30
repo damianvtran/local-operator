@@ -1,4 +1,8 @@
 {
+  "wire.vpn.alert.expiring.body": "Còn khoảng {minutes} phút nữa là phiên trên máy chủ hết hạn.",
+  "wire.vpn.alert.expiring.title": "Phiên VPN sắp hết hạn: {profile}",
+  "wire.vpn.alert.needs_person.body": "Tính năng tự động kết nối lại qua SSO đã tạm dừng vì cần MFA hoặc đăng nhập. Kết nối lại thủ công một lần để tiếp tục.",
+  "wire.vpn.alert.needs_person.title": "Cần đăng nhập VPN: {profile}",
   "wire.vpn.defer_while_active_s.help": "Chờ đến khi bàn phím và chuột không hoạt động đủ số giây này trước khi kích hoạt kết nối lại SSO qua trình duyệt, tránh chiếm tiêu điểm (0 đến 600).",
   "wire.vpn.defer_while_active_s.label": "Hoãn khi đang gõ (giây)",
   "wire.vpn.enabled.choice.false.description": "tắt (chỉ dùng VPN thủ công)",

@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 AWS_APP_VERSION_FILE = Path(
     "/Applications/AWS VPN Client/AWS VPN Client.app/Contents/Resources/app_version"
 )
+ETC_RESOLVER_DIR = Path("/etc/resolver")
 _MIN_RECOMMENDED_AWS_VERSION = (6, 3, 3)
 
 _LOCKED_RE = re.compile(
@@ -27,6 +28,7 @@ _LOCKED_RE = re.compile(
 )
 _HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 _NAMESERVER_RE = re.compile(r"nameserver\[\d+\]\s*:\s*(\S+)")
+_ETC_NAMESERVER_RE = re.compile(r"^\s*nameserver\s+(\S+)", re.IGNORECASE)
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 
 
@@ -118,6 +120,34 @@ def get_scutil_primary_resolvers() -> list[str]:
     return parse_scutil_primary_resolvers(out)
 
 
+def get_scoped_etc_resolvers(resolver_dir: Path = ETC_RESOLVER_DIR) -> list[str]:
+    """Return deduplicated ``nameserver`` IPs configured in macOS ``/etc/resolver/*``."""
+    if not resolver_dir.is_dir():
+        return []
+    seen: set[str] = set()
+    resolvers: list[str] = []
+    try:
+        entries = sorted(resolver_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_file():
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            clean = line.split("#", 1)[0]
+            match = _ETC_NAMESERVER_RE.match(clean)
+            if match:
+                ip = match.group(1).strip()
+                if ip and ip not in seen:
+                    seen.add(ip)
+                    resolvers.append(ip)
+    return resolvers
+
+
 def get_utun_routes() -> list[tuple[str, str]]:
     """Return ``(destination, interface)`` pairs for active tunnel IPv4 routes."""
     try:
@@ -192,8 +222,21 @@ def send_desktop_notification(
     message: str,
     subtitle: str = "lop vpn",
 ) -> bool:
-    """Fire a single best-effort macOS desktop notification via ``osascript``."""
+    """Fire a single best-effort macOS desktop notification via ``osascript``.
+
+    M6 isolation guard: NEVER invokes ``osascript`` when this process does not
+    own the real user's desktop session (for example under a redirected
+    ``HOME`` in tests or QA rigs).
+    """
     if sys.platform != "darwin":
+        return False
+
+    try:
+        from local_operator.tui.notify import desktop_belongs_to_this_process
+
+        if not desktop_belongs_to_this_process(report=False):
+            return False
+    except Exception:  # noqa: BLE001 — fail closed so sandboxes never toast the desktop
         return False
 
     def _esc(raw: str) -> str:

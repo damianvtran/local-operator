@@ -9,8 +9,12 @@ Mirrors ``local_operator/team_bridge/connector/install.py`` and
   ``Restart=on-failure``.
 - Single idempotent, never-raising entry point :func:`sync_vpn_service`:
   installs/reloads when ``vpn.enabled`` is ``True`` and ``vpn.profiles`` is
-  non-empty; cleanly retires/removes the unit when disabled — WITHOUT ever
-  dropping active human VPN connections.
+  non-empty (reviving a registered-but-stopped job via ``kickstart``); cleanly
+  retires/removes the unit when disabled — WITHOUT ever dropping active human
+  VPN connections.
+- ``refresh_plist_if_stale`` acquires the reconciliation lock and checks live
+  desired state from ``config.yml`` so an upgrade NEVER repairs or reloads a
+  disabled VPN unit (M3).
 - Ownership and addressability guards (``launchd.shared_label_refusal``,
   ``launchd.is_own_plist``, ``supervisors.systemd_unit_is_addressable``) ensure
   isolated or tmpdir test runs NEVER touch the real user's LaunchAgents or
@@ -22,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import threading
@@ -62,6 +67,11 @@ STATE_MISSING = "missing"
 _SYNC_LOCK = threading.Lock()
 _SYNC_LOCK_TIMEOUT_S = 30.0
 _SYNC_FILE_POLL_S = 0.05
+
+_PID_RE = re.compile(r"(?m)^\s*pid\s*=\s*(\d+)\s*$")
+_STATE_RUNNING_RE = re.compile(r"(?m)^\s*state\s*=\s*running\s*$", re.IGNORECASE)
+_WAKES_REFUSAL_TAIL = "wakes for a store other than the default fire only while a session is open"
+_VPN_REFUSAL_TAIL = "run `lop vpn serve` in the foreground for a non-default store"
 
 
 @dataclass(frozen=True)
@@ -159,7 +169,12 @@ def foreground_command(config_dir: Path) -> str:
 
 def _ownership_refusal(config_dir: Path) -> str | None:
     """Refuse isolated/non-default config roots so tests never hijack the shared unit."""
-    return launchd.shared_label_refusal(config_dir)
+    refusal = launchd.shared_label_refusal(config_dir)
+    if refusal is None:
+        return None
+    if _WAKES_REFUSAL_TAIL in refusal:
+        return refusal.replace(_WAKES_REFUSAL_TAIL, _VPN_REFUSAL_TAIL)
+    return refusal
 
 
 def _source_checkout_refusal() -> str | None:
@@ -173,11 +188,27 @@ def _source_checkout_refusal() -> str | None:
     return None
 
 
-def _registered(path: Path) -> bool | None:
+def _print_is_running(stdout: str) -> bool:
+    """Return True if ``launchctl print`` shows a running job (pid > 0 or state = running)."""
+    match = _PID_RE.search(stdout or "")
+    if match is not None and int(match.group(1)) > 0:
+        return True
+    return bool(_STATE_RUNNING_RE.search(stdout or ""))
+
+
+def _query_launchd_job(path: Path) -> tuple[bool | None, bool]:
+    """Return ``(registered, running)`` for ``LABEL``; ``(None, False)`` if not addressable."""
     if not launchd.is_own_plist(path, LABEL):
-        return None
+        return None, False
     result = _launchctl("print", f"{launchd.job_domain()}/{LABEL}")
-    return result.returncode == 0
+    if result.returncode != 0:
+        return False, False
+    return True, _print_is_running(result.stdout or "")
+
+
+def _registered(path: Path) -> bool | None:
+    registered, _running = _query_launchd_job(path)
+    return registered
 
 
 def _systemd_text(result: subprocess.CompletedProcess[str]) -> str:
@@ -235,7 +266,8 @@ def _install_launchd(config_dir: Path) -> ServiceOutcome:
     if current == wanted:
         if not addressable:
             return ServiceOutcome(CODE_NOT_ADDRESSABLE, "plist current; launchd not addressed")
-        if _registered(path):
+        registered, running = _query_launchd_job(path)
+        if registered and running:
             moved = launchd.restart_if_build_moved(
                 name="vpn supervisor",
                 label=LABEL,
@@ -246,6 +278,22 @@ def _install_launchd(config_dir: Path) -> ServiceOutcome:
             if moved.kind == "restarted":
                 return ServiceOutcome(CODE_REGISTERED, moved.summary())
             return ServiceOutcome(CODE_CURRENT)
+        if registered and not running:
+            # Registered-but-stopped (for example after self-retirement exit 0 under
+            # KeepAlive: {SuccessfulExit: False}): kickstart and verify running (M3).
+            kicked = _launchctl("kickstart", "-k", f"{launchd.job_domain()}/{LABEL}")
+            if kicked.returncode != 0:
+                detail = (kicked.stderr or kicked.stdout or "kickstart failed").strip()[:200]
+                return ServiceOutcome(
+                    CODE_FAILED, f"launchctl could not start the VPN supervisor: {detail}"
+                )
+            _reg_after, running_after = _query_launchd_job(path)
+            if not running_after:
+                return ServiceOutcome(
+                    CODE_FAILED,
+                    "launchctl kickstarted the VPN supervisor, but no running process appeared",
+                )
+            return ServiceOutcome(CODE_REGISTERED, "restarted stopped VPN supervisor")
         register_only = True
     else:
         refusal = _source_checkout_refusal()
@@ -413,7 +461,8 @@ def service_state(config_dir: Path | str) -> str:
         path = plist_path()
         if not path.exists():
             return STATE_MISSING
-        return STATE_LOADED if _registered(path) else STATE_INSTALLED
+        registered, running = _query_launchd_job(path)
+        return STATE_LOADED if (registered and running) else STATE_INSTALLED
     except Exception:  # noqa: BLE001 — read-only probe never raises
         return CODE_UNKNOWN
 
@@ -421,8 +470,11 @@ def service_state(config_dir: Path | str) -> str:
 def refresh_plist_if_stale() -> launchd.PlistRefresh:
     """Repair the VPN supervisor LaunchAgent on the ``lop update`` path, or restart if stale.
 
-    Cheap ``not-installed`` no-op when the plist does not exist (since VPN
-    keep-alive is off by default). Never raises.
+    Acquires the reconciliation lock and verifies desired state from
+    ``config.yml`` (M3): when ``vpn.enabled`` is ``False`` or ``vpn.profiles``
+    is empty, NEVER repairs or reloads a stale plist — removes it cleanly and
+    returns ``not-installed``. Cheap ``not-installed`` no-op when absent. Never
+    raises.
     """
     name = "vpn supervisor"
     try:
@@ -440,21 +492,34 @@ def refresh_plist_if_stale() -> launchd.PlistRefresh:
             base = Path(argument) if argument else default_config_dir()
         if _ownership_refusal(base) is not None:
             return launchd.PlistRefresh(name=name, kind="not-addressable")
-        log_path(base).parent.mkdir(parents=True, exist_ok=True)
-        outcome = launchd.rewrite_if_stale(name=name, path=path, rendered=render_plist(base))
-        if outcome.kind == "current":
-            return launchd.restart_if_build_moved(
-                name=name,
-                label=LABEL,
-                path=path,
-                recovery="lop vpn install",
-                run=_launchctl,
-            )
-        if outcome.kind != "repaired":
+
+        with _sync_exclusive(base):
+            if not path.exists():
+                return launchd.PlistRefresh(name=name, kind="not-installed")
+            if not VpnSettings.from_config_dir(base).is_active():
+                removed = _remove_launchd()
+                if removed.code == CODE_FAILED:
+                    return launchd.PlistRefresh(name=name, kind="failed", detail=removed.detail)
+                return launchd.PlistRefresh(
+                    name=name,
+                    kind="not-installed",
+                    detail="VPN keep-alive is disabled; stale LaunchAgent removed",
+                )
+            log_path(base).parent.mkdir(parents=True, exist_ok=True)
+            outcome = launchd.rewrite_if_stale(name=name, path=path, rendered=render_plist(base))
+            if outcome.kind == "current":
+                return launchd.restart_if_build_moved(
+                    name=name,
+                    label=LABEL,
+                    path=path,
+                    recovery="lop vpn install",
+                    run=_launchctl,
+                )
+            if outcome.kind != "repaired":
+                return outcome
+            reloaded = launchd.reload_job(label=LABEL, path=path, runner=_launchctl)
+            if not reloaded.ok:
+                return reloaded.as_refresh_failure(name=name, path=path, recovery="lop vpn install")
             return outcome
-        reloaded = launchd.reload_job(label=LABEL, path=path, runner=_launchctl)
-        if not reloaded.ok:
-            return reloaded.as_refresh_failure(name=name, path=path, recovery="lop vpn install")
-        return outcome
     except Exception as exc:  # noqa: BLE001 — a repair must never fail an upgrade
         return launchd.PlistRefresh(name=name, kind="failed", detail=str(exc))

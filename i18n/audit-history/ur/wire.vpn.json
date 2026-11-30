@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.vpn",
-  "history_sha256": "804e1a9825a0f75dc683256426ab71a6c456d38d2147c07ea94a63bf056c7534",
+  "history_sha256": "5ae8b37f8b64bf1f28c8abea9ca82bfedd7486aa04ba6b9b6534178ce1401c3b",
   "entries": [
     {
       "locale": "ur",
@@ -27,6 +27,27 @@
       },
       "status": "passed",
       "note": "Independent audit of all 15 wire.vpn keys (ur): 0 BLOCKER, 0 MAJOR, 0 MINOR. Tokens, widths <=29, safety facts, glossary, Urdu punctuation, RTL order, zero bidi control chars verified. No edits made by auditor."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.vpn",
+      "source_sha256": "22b82b8ae9f946a98882b8097446a6edee1183342d0d48a0e0d80313922c9959",
+      "target_sha256": "d3bf70b256e0b0bf09c92917daecc2eb9d816a18e4d90e10741e9a51de86fbbd",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (4 alert keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "19/19 keys audited; placeholders {profile}/{minutes} and VPN/SSO/MFA/macOS/caffeinate/lop vpn discover/AWS VPN Client/0/600 intact; labels <=29 cells; safety boundaries preserved. Nit: label 'خودکار سلیپ' loosely = idle sleep; RTL clean."
     }
   ]
 }

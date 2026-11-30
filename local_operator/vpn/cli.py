@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,7 +14,11 @@ from local_operator import settings_io
 from local_operator.config import ConfigManager
 from local_operator.paths import config_dir as default_config_dir
 from local_operator.vpn import install as vpn_install
-from local_operator.vpn.coordinator import VpnCoordinator, build_coordinator
+from local_operator.vpn.coordinator import (
+    CONNECTED_VERDICTS,
+    VpnCoordinator,
+    build_coordinator,
+)
 from local_operator.vpn.probes import (
     aws_client_upgrade_recommended,
     get_aws_client_version,
@@ -23,6 +29,8 @@ from local_operator.vpn.probes import (
 from local_operator.vpn.providers import AwsVpnClientAdapter, TailscaleAdapter
 from local_operator.vpn.service import run_service
 from local_operator.vpn.settings import (
+    MAX_VPN_DEFER_WHILE_ACTIVE_S,
+    MIN_VPN_DEFER_WHILE_ACTIVE_S,
     ProfileMetadata,
     ProfileRequirement,
     VpnSettings,
@@ -32,6 +40,8 @@ from local_operator.vpn.settings import (
     match_profile_name,
     save_profile_metadata,
 )
+
+MAX_SESSION_TIMEOUT_HOURS = 168.0
 
 
 def _format_duration(seconds: float | None) -> str:
@@ -77,10 +87,10 @@ def _resolve_targets(
     return selected, unknown
 
 
-def _resolve_single_name(root: Path, query: str) -> str:
+def _resolve_configured_profile(root: Path, query: str) -> str | None:
+    """Resolve a user-typed profile name/slug strictly against configured ``vpn.profiles``."""
     settings = VpnSettings.from_config_dir(root)
-    matched = match_profile_name(query, settings.profile_list())
-    return matched if matched is not None else query.strip()
+    return match_profile_name(query, settings.profile_list())
 
 
 def _emit(as_json: bool, payload: Any, lines: list[str]) -> None:
@@ -89,6 +99,104 @@ def _emit(as_json: bool, payload: Any, lines: list[str]) -> None:
     else:
         for line in lines:
             print(line)
+
+
+def _emit_error(as_json: bool, message: str, **extra: Any) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "error": message, **extra}, indent=2))
+    else:
+        print(message, file=sys.stderr)
+    return 2
+
+
+def _validate_enable_flags(
+    *,
+    defer_s: Any,
+    timeout_hours: Any,
+    dns_server: Any,
+    cidrs: list[str] | None,
+) -> tuple[int | None, float | None, str | None, tuple[str, ...] | None, str | None]:
+    """Validate all ``lop vpn enable`` flags BEFORE mutating config.yml or profiles.json (M1)."""
+    validated_defer: int | None = None
+    if defer_s is not None:
+        if (
+            isinstance(defer_s, bool)
+            or not isinstance(defer_s, int)
+            or not (MIN_VPN_DEFER_WHILE_ACTIVE_S <= defer_s <= MAX_VPN_DEFER_WHILE_ACTIVE_S)
+        ):
+            return (
+                None,
+                None,
+                None,
+                None,
+                f"Invalid --defer-while-active value {defer_s!r}: "
+                f"must be an integer between {MIN_VPN_DEFER_WHILE_ACTIVE_S} "
+                f"and {MAX_VPN_DEFER_WHILE_ACTIVE_S}.",
+            )
+        validated_defer = defer_s
+
+    validated_timeout: float | None = None
+    if timeout_hours is not None:
+        if (
+            isinstance(timeout_hours, bool)
+            or not isinstance(timeout_hours, (int, float))
+            or not math.isfinite(float(timeout_hours))
+            or not (0.0 < float(timeout_hours) <= MAX_SESSION_TIMEOUT_HOURS)
+        ):
+            return (
+                None,
+                None,
+                None,
+                None,
+                f"Invalid --timeout-hours value {timeout_hours!r}: "
+                f"must be a finite number > 0 and <= {int(MAX_SESSION_TIMEOUT_HOURS)}.",
+            )
+        validated_timeout = float(timeout_hours)
+
+    validated_dns: str | None = None
+    if dns_server is not None:
+        raw_dns = str(dns_server).strip()
+        try:
+            validated_dns = str(ipaddress.ip_address(raw_dns))
+        except ValueError:
+            return (
+                None,
+                None,
+                None,
+                None,
+                f"Invalid --dns IP address {dns_server!r}.",
+            )
+
+    validated_cidrs: tuple[str, ...] | None = None
+    if cidrs is not None:
+        parsed_cidrs: list[str] = []
+        for raw_cidr in cidrs:
+            token = str(raw_cidr).strip()
+            if not token or "/" not in token:
+                return (
+                    None,
+                    None,
+                    None,
+                    None,
+                    (
+                        f"Invalid --cidr network {raw_cidr!r}: "
+                        "expected CIDR notation like 10.64.0.0/16."
+                    ),
+                )
+            try:
+                net = ipaddress.ip_network(token, strict=False)
+            except ValueError:
+                return (
+                    None,
+                    None,
+                    None,
+                    None,
+                    f"Invalid --cidr network {raw_cidr!r}.",
+                )
+            parsed_cidrs.append(str(net))
+        validated_cidrs = tuple(parsed_cidrs)
+
+    return validated_defer, validated_timeout, validated_dns, validated_cidrs, None
 
 
 def _cmd_status_or_doctor(
@@ -115,9 +223,7 @@ def _cmd_status_or_doctor(
 
     aws_ver = host["aws_vpn_client_version"]
     upgrade_note = (
-        " (upgrade recommended -> >= 6.3.3)"
-        if host["aws_client_upgrade_recommended"]
-        else ""
+        " (upgrade recommended -> >= 6.3.3)" if host["aws_client_upgrade_recommended"] else ""
     )
     lines = [
         f"VPN keep-alive: {'enabled' if settings.enabled else 'disabled'} "
@@ -151,7 +257,7 @@ def _cmd_status_or_doctor(
     _emit(as_json, payload, lines)
     if not reports:
         return 0
-    return 0 if all(rep.verdict == "ready" for rep in reports) else 2
+    return 0 if all(rep.verdict in CONNECTED_VERDICTS for rep in reports) else 2
 
 
 def _cmd_discover(
@@ -166,18 +272,19 @@ def _cmd_discover(
     aws = aws_adapter if aws_adapter is not None else AwsVpnClientAdapter()
     ts = tailscale_adapter if tailscale_adapter is not None else TailscaleAdapter()
 
+    # Keep AWS enrollment choices separate from observe-only providers (M5).
     aws_profiles = aws.discover_profiles()
     ts_profiles = ts.discover_profiles()
     entries: list[dict[str, Any]] = []
-    for item in [*aws_profiles, *ts_profiles]:
+    for item in aws_profiles:
         pname = str(item.get("name", ""))
         is_configured = (
-            pname in configured
-            or match_profile_name(pname, settings.profile_list()) is not None
+            pname in configured or match_profile_name(pname, settings.profile_list()) is not None
         )
         entries.append(
             {
                 **item,
+                "tunnel_mode": item.get("tunnel_mode", "unknown"),
                 "configured": is_configured,
                 "enabled": settings.enabled and is_configured,
             }
@@ -189,10 +296,10 @@ def _cmd_discover(
         "aws_cli_installed": aws.is_installed(),
         "aws_vpn_client_version": get_aws_client_version(),
         "profiles": entries,
+        "observe_only_providers": ts_profiles,
     }
-    lines = [
-        f"Discovered VPN profiles (keep-alive {'enabled' if settings.enabled else 'disabled'}):"
-    ]
+    state_label = "enabled" if settings.enabled else "disabled"
+    lines = [f"Discovered AWS VPN Client profiles (keep-alive {state_label}):"]
     if not entries:
         lines.append("  (none found — verify AWS VPN Client >= 6.3.3 is installed)")
     for entry in entries:
@@ -203,15 +310,20 @@ def _cmd_discover(
             marks.append("watched")
         suffix = f" [{', '.join(marks)}]" if marks else ""
         lines.append(
-            f"  - {entry['name']} ({entry['provider']}, status={entry['status']}){suffix}"
+            f"  - {entry['name']} ({entry['provider']}, status={entry['status']}, "
+            f"tunnel_mode={entry['tunnel_mode']}){suffix}"
         )
+    if ts_profiles:
+        lines.append("Observe-only providers (not enrolled into AWS keep-alive):")
+        for obs in ts_profiles:
+            lines.append(f"  - {obs['name']} ({obs['provider']}, status={obs['status']})")
 
     _emit(as_json, payload, lines)
     return 0
 
 
 def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
-    manager = ConfigManager(root)
+    as_json = bool(getattr(args, "json", False))
     current = VpnSettings.from_config_dir(root)
     raw_profiles: list[str] = []
     for token in getattr(args, "profiles", []) or []:
@@ -222,48 +334,56 @@ def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
 
     profiles = raw_profiles if raw_profiles else list(current.profile_list())
     if not profiles:
-        message = (
+        return _emit_error(
+            as_json,
             "No VPN profiles specified and vpn.profiles is empty. "
-            "Run `lop vpn discover` and pass one or more profile names to `lop vpn enable`."
+            "Run `lop vpn discover` and pass one or more profile names to `lop vpn enable`.",
         )
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": message}, indent=2))
-        else:
-            print(message, file=sys.stderr)
-        return 2
 
+    validated_defer, validated_timeout, validated_dns, validated_cidrs, err = (
+        _validate_enable_flags(
+            defer_s=getattr(args, "defer_while_active", None),
+            timeout_hours=getattr(args, "timeout_hours", None),
+            dns_server=getattr(args, "dns_server", None),
+            cidrs=getattr(args, "cidr", None),
+        )
+    )
+    if err is not None:
+        return _emit_error(as_json, err)
+
+    manager = ConfigManager(root)
     profiles_str = ", ".join(profiles)
     settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], profiles_str)
     settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
 
-    defer_s = getattr(args, "defer_while_active", None)
-    if defer_s is not None:
-        settings_io.write_setting(manager, settings_io.BY_KEY["vpn.defer_while_active_s"], defer_s)
+    if validated_defer is not None:
+        settings_io.write_setting(
+            manager, settings_io.BY_KEY["vpn.defer_while_active_s"], validated_defer
+        )
 
     if getattr(args, "prevent_idle_sleep", False):
         settings_io.write_setting(manager, settings_io.BY_KEY["vpn.prevent_idle_sleep"], True)
 
-    timeout_hours = getattr(args, "timeout_hours", None)
-    dns_server = getattr(args, "dns_server", None)
-    cidrs = getattr(args, "cidr", None)
-    if timeout_hours is not None or dns_server is not None or cidrs is not None:
+    if validated_timeout is not None or validated_dns is not None or validated_cidrs is not None:
         metadata = load_profile_metadata(root)
         for pname in profiles:
             existing = lookup_profile_metadata(pname, metadata) or ProfileMetadata()
             metadata[pname] = ProfileMetadata(
                 provider=existing.provider,
-                expected_cidrs=tuple(c.strip() for c in cidrs if c.strip())
-                if cidrs is not None
-                else existing.expected_cidrs,
-                expected_dns_server=dns_server.strip()
-                if isinstance(dns_server, str) and dns_server.strip()
-                else existing.expected_dns_server,
+                expected_cidrs=(
+                    validated_cidrs if validated_cidrs is not None else existing.expected_cidrs
+                ),
+                expected_dns_server=(
+                    validated_dns if validated_dns is not None else existing.expected_dns_server
+                ),
                 dns_probe_host=existing.dns_probe_host,
                 tcp_canary=existing.tcp_canary,
                 tls_canary_sni=existing.tls_canary_sni,
-                session_timeout_hours=float(timeout_hours)
-                if timeout_hours is not None
-                else existing.session_timeout_hours,
+                session_timeout_hours=(
+                    validated_timeout
+                    if validated_timeout is not None
+                    else existing.session_timeout_hours
+                ),
                 warn_before_expiry_minutes=existing.warn_before_expiry_minutes,
                 allow_auto_reconnect=existing.allow_auto_reconnect,
             )
@@ -284,7 +404,7 @@ def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
         f"Enabled VPN keep-alive for: {profiles_str}",
         f"Supervisor service: {outcome.code}" + (f" ({outcome.detail})" if outcome.detail else ""),
     ]
-    _emit(bool(getattr(args, "json", False)), payload, lines)
+    _emit(as_json, payload, lines)
     return 0
 
 
@@ -318,21 +438,17 @@ def _cmd_ensure(
     as_json = bool(getattr(args, "json", False))
 
     if unknown:
-        message = f"Unknown VPN profile(s): {', '.join(unknown)}"
-        if as_json:
-            print(json.dumps({"ok": False, "error": message, "unknown": unknown}, indent=2))
-        else:
-            print(message, file=sys.stderr)
-        return 2
-    if not targets:
-        message = (
-            "No VPN profiles configured. Run `lop vpn discover` then `lop vpn enable <profile>`."
+        return _emit_error(
+            as_json,
+            f"Unknown VPN profile(s): {', '.join(unknown)}",
+            unknown=unknown,
         )
-        if as_json:
-            print(json.dumps({"ok": False, "error": message, "reports": []}, indent=2))
-        else:
-            print(message, file=sys.stderr)
-        return 2
+    if not targets:
+        return _emit_error(
+            as_json,
+            "No VPN profiles configured. Run `lop vpn discover` then `lop vpn enable <profile>`.",
+            reports=[],
+        )
 
     defer_override = getattr(args, "defer_while_active", None)
     defer_s = (
@@ -353,7 +469,7 @@ def _cmd_ensure(
     payload = [rep.to_dict() for rep in reports]
     lines = [f"[{rep.verdict.upper()}] {rep.requirement}: {rep.detail}" for rep in reports]
     _emit(as_json, payload, lines)
-    return 0 if all(rep.verdict == "ready" for rep in reports) else 2
+    return 0 if all(rep.verdict in CONNECTED_VERDICTS for rep in reports) else 2
 
 
 def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
@@ -379,7 +495,10 @@ def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
         return _cmd_ensure(root, args)
 
     if cmd == "pause":
-        target = _resolve_single_name(root, str(args.name))
+        raw_name = str(args.name)
+        target = _resolve_configured_profile(root, raw_name)
+        if target is None:
+            return _emit_error(as_json, f"Unknown VPN profile: {raw_name}", unknown=[raw_name])
         build_coordinator(root).set_paused(target, True)
         _emit(
             as_json,
@@ -389,7 +508,10 @@ def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
         return 0
 
     if cmd == "resume":
-        target = _resolve_single_name(root, str(args.name))
+        raw_name = str(args.name)
+        target = _resolve_configured_profile(root, raw_name)
+        if target is None:
+            return _emit_error(as_json, f"Unknown VPN profile: {raw_name}", unknown=[raw_name])
         coord = build_coordinator(root)
         coord.set_paused(target, False)
         coord.reset_breaker(target)
@@ -401,7 +523,10 @@ def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
         return 0
 
     if cmd == "reset-breaker":
-        target = _resolve_single_name(root, str(args.name))
+        raw_name = str(args.name)
+        target = _resolve_configured_profile(root, raw_name)
+        if target is None:
+            return _emit_error(as_json, f"Unknown VPN profile: {raw_name}", unknown=[raw_name])
         build_coordinator(root).reset_breaker(target)
         _emit(
             as_json,
@@ -450,5 +575,4 @@ def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
             iterations=int(getattr(args, "iterations", 0)),
         )
 
-    print(f"Unknown vpn subcommand: {cmd}", file=sys.stderr)
-    return 2
+    return _emit_error(as_json, f"Unknown vpn subcommand: {cmd}")
