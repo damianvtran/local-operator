@@ -37,7 +37,6 @@ import {
 	type SegmentSpan,
 	type TriggerKind,
 	type TurnCycle,
-	boundaryKindOf,
 	isQuietTurnCall,
 	isQuietTurnClose,
 	isTerminalMarker,
@@ -62,13 +61,13 @@ import type { FoldableAction, FoldCountSegment } from "./condense-fold";
 import { actionClass, bridgeOpOf, foldCountSegments, foldSummary, workedSeconds, workedSecondsOf } from "./condense-fold";
 export function staysVisibleWhileCollapsed(record: CondenseRecord): boolean {
 	/*
-	 * THE PIN LIST IS THE BOUNDARY VOCABULARY (`boundaryKindOf`): the same
-	 * predicate the classifier reads to decide a turn is over, so a marker that
-	 * ends a turn is always also a marker that stays on screen - the two rules
-	 * used to be copies, and the `closed`/`retired` receipts were the case that
-	 * could have drifted between them.
+	 * Terminal markers stay visible while collapsed; mid-turn context compaction
+	 * rolls cleanly inside its enclosing tool group instead of splitting
+	 * `[tool 1, compaction, tool 2]` into two bars. Standalone post-answer
+	 * compaction stays visible via `isStatementRow`, and expanded tool groups
+	 * still show the compaction row in flat chronological order.
 	 */
-	return boundaryKindOf(record) !== null;
+	return isTerminalMarker(record);
 }
 
 /**
@@ -274,6 +273,7 @@ function quietFamilyOf(trigger: TriggerKind): QuietGroupFamily | null {
  */
 function groupSplitterOf(record: CondenseRecord): boolean {
 	if (record.kind === "user") return true;
+	if (record.kind === "compaction") return true;
 	if (staysVisibleWhileCollapsed(record)) return true;
 	if (ownsDetachedMusicJob(record)) return true;
 	return record.kind === "assistant" && paintsSomething(record);

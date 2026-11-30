@@ -6,8 +6,8 @@
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
 		"revision": "0f487fd1f298f89932baf48956c3b6f939bc9663",
 		"revisionNote": "Synced to Desktop unified single-tier immediate condensing + failed-tool rollup (local-operator-ui fix/shimmer-contrast; refresh revision SHA to merged UI commit once that PR lands).",
-		"sha256": "31b35b77569ef7b34f68f466332b2cb56d86326a932a0c550b8738ababdd0a5d",
-		"sourceHash": "c21051be4241734cd66ef12b7b5b8cff8693a4ebf1cc001ec042b889d324b28b"
+		"sha256": "265e221efd1a6c70f71b03259f1866395ae2d57d503dd707e14eff3b86a21a24",
+		"sourceHash": "788ee67780e5389abdf3cfadddeaf642bfba1d50d56381dab66f5f4255c85973"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

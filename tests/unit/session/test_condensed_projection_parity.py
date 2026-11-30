@@ -1600,3 +1600,83 @@ def test_between_call_prose_splits_groups_while_empty_assistant_and_image_read_r
         seq=9,
     )
     assert vid_tool is not None and owns_material_artifact(vid_tool) is True
+
+
+def test_mid_turn_compaction_rolls_into_tool_group_without_splitting() -> None:
+    """Mid-turn context compaction rolls cleanly into its enclosing tool group
+    rather than splitting `[tool 1, compaction, tool 2]` into two bars, while
+    standalone post-answer compaction stays visible and quiet groups keep
+    compaction as a splitter.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "long audit"}]},
+        },
+        {
+            "id": "t1",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "read",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "cx1",
+            "ts": 102.0,
+            "type": "compaction",
+            "payload": {"summary": "compacted", "tokens_before": 90000},
+        },
+        {
+            "id": "t2",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        },
+        {
+            "id": "a1",
+            "ts": 104.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Audit done."}],
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "id": "cx_post",
+            "ts": 105.0,
+            "type": "compaction",
+            "payload": {"summary": "post-answer compaction", "tokens_before": 95000},
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # One single tool group spanning t1..t2 (containing cx1); post-answer cx_post stays visible!
+    assert len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    assert seg.action_count == 2
+    assert seg.span_start_id == "t1"
+    assert seg.span_end_id == "t2"
+    assert 5 in summary.visible_seqs_by_turn

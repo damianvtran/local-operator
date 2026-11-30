@@ -1109,7 +1109,11 @@ def visible_records(
 
 
 def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
-    return boundary_kind_of(record) is not None
+    # Mid-turn context compaction rolls cleanly into its enclosing tool group
+    # instead of splitting `[tool 1, compaction, tool 2]` into two groups.
+    # Standalone post-answer compaction stays visible via `is_statement_row`,
+    # and quiet groups explicitly keep compaction as a splitter below.
+    return is_terminal_marker(record)
 
 
 def is_failed_call(record: CondenseRecord) -> bool:
@@ -1692,6 +1696,8 @@ def _quiet_family_of(trigger: str) -> Literal["peer", "wake", "monitor", "job"] 
 
 def _group_splitter_of(record: CondenseRecord) -> bool:
     if record.kind in ("user", "unknown"):
+        return True
+    if record.kind == "compaction":
         return True
     if stays_visible_while_collapsed(record):
         return True

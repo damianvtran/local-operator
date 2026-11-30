@@ -764,4 +764,28 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		expect(plan.runs[0].segments[0].facts.actions).toBe(4);
 		expect(plan.runs[0].segments[0].facts.failed).toBe(1);
 	});
+
+	it("rolls mid-turn context compaction into one tool group while keeping post-answer compaction visible", () => {
+		const records = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "audit" }),
+			wireTool("read", { id: "t1" }),
+			wireEntry({ id: "cx1", kind: "compaction", text: "Compacted earlier context" }),
+			wireTool("bash", { id: "t2" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Done." }),
+			wireEntry({ id: "cx2", kind: "compaction", text: "Post-answer compaction" }),
+		]);
+		const plan = collapsePlan(buildRows(records, []), {
+			live: false,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(1);
+		expect(plan.runs[0].segments[0].rows.map((r) => r.record.id)).toEqual([
+			"call:t1",
+			"cx1",
+			"call:t2",
+		]);
+		expect(plan.runs[0].segments[0].facts.actions).toBe(2);
+	});
 });

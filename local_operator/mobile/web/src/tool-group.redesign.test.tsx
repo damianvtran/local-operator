@@ -470,6 +470,30 @@ describe("Transcript integration: 3-state tense transitions, failed-tool rollup,
 		expect(container.querySelector("[data-tool-images]")).not.toBeNull();
 		expect(screen.getByText("screenshot.png")).toBeTruthy();
 	});
+
+	it("rolls mid-turn context compaction into ONE tool group and shows it chronologically on expand", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Long task"),
+			tool("t1", "read", { summary: "a.ts", intent: "Reading a.ts" }),
+			row({ id: "cx1", kind: "compaction", text: "Compacted conversation context" }),
+			tool("t2", "bash", { summary: "pnpm test", intent: "Running tests" }),
+			answer("a1", "All done."),
+			row({ id: "cx_post", kind: "compaction", text: "Post-answer compaction" }),
+		];
+
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		// Mid-turn compaction does NOT split the tool group.
+		expect(container.querySelectorAll("[data-condensed-turn]")).toHaveLength(1);
+		expect(screen.queryByText("Compacted conversation context")).toBeNull();
+		// Standalone post-answer compaction remains visible.
+		expect(screen.getByText("Post-answer compaction")).toBeTruthy();
+
+		// Expanding the tool group reveals the mid-turn compaction notice inline.
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
+		expect(screen.getByText("Compacted conversation context")).toBeTruthy();
+		expect(screen.getByText("a.ts")).toBeTruthy();
+		expect(screen.getByText("pnpm test")).toBeTruthy();
+	});
 });
 
 describe("IntentShimmer timing, grace, cross-fade, and phase stability", () => {
