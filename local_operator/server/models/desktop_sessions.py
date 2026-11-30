@@ -933,6 +933,7 @@ class CollapsedSegment(BaseModel):
     cross_session_action_count: int = 0
     cross_session_worked_seconds: float | None = None
     action_buckets: list[CollapsedSegmentActionBucket] = Field(default_factory=list)
+    intents: list[str] = Field(default_factory=list)
     group: CollapsedSegmentQuietGroup | None = None
     internal: dict[str, Any] | None = None
     media: list[CollapsedSegmentMedia] = Field(default_factory=list)

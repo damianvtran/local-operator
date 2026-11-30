@@ -501,3 +501,206 @@ async def test_peer_condensed_fallback_restores_raw_limit_100_and_through_id_hon
             assert body["condensed"] is False
             assert body["condensed_state"] == "unsupported"
             assert route_limits == [100]
+
+
+@pytest.mark.asyncio
+async def test_condensed_history_emits_normalized_intents_streaming_indexed_and_hide_cross(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real HTTP GET /history?condensed=1 emits normalized intents on CollapsedSegment."""
+    sid = "c0de00000007"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    t = 1_700_020_000.0
+    lines = [
+        # Turn 0: tool calls with arguments["i"] (whitespace, trailing punct, case-insensitive dup)
+        _line("u-0", t, "message", {"role": "user", "content": [{"type": "text", "text": "Fix"}]}),
+        _line(
+            "ac-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-0a",
+                        "name": "send",
+                        "arguments": {"to": "peer-1", "text": "ping", "i": "Messaging peer..."},
+                    },
+                    {
+                        "id": "call-0b",
+                        "name": "bash",
+                        "arguments": {"cmd": "ls", "i": "  Checking   workspace files:  "},
+                    },
+                    {
+                        "id": "call-0c",
+                        "name": "bash",
+                        "arguments": {"cmd": "pwd", "i": "checking workspace files…"},
+                    },
+                    {
+                        "id": "call-0d",
+                        "name": "bash",
+                        "arguments": {"cmd": "pytest", "i": "Running test suite."},
+                    },
+                ],
+            },
+        ),
+        _line(
+            "tr-0a",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0a",
+                "tool_name": "send",
+                "content": [{"type": "text", "text": "sent"}],
+                "provider_payload": {"duration_s": 0.6},
+            },
+        ),
+        _line(
+            "tr-0b",
+            t + 3.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0b",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _line(
+            "tr-0c",
+            t + 4.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0c",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _line(
+            "tr-0d",
+            t + 5.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-0d",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 1.1},
+            },
+        ),
+        _line(
+            "ans-0",
+            t + 10.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Fixed."}],
+                "stop_reason": "stop",
+            },
+        ),
+        # Turn 1: legacy tool call with no intent -> intents == []
+        _line(
+            "u-1",
+            t + 20.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Old"}]},
+        ),
+        _line(
+            "ac-1",
+            t + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "call-1a", "name": "bash", "arguments": {"cmd": "echo hi"}}],
+            },
+        ),
+        _line(
+            "tr-1a",
+            t + 22.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-1a",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "hi"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        ),
+        _line(
+            "ans-1",
+            t + 25.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+
+    # Prevent the first cold-streaming request from building the index in the background
+    # before the second cold-streaming request runs.
+    refresh_calls: list[str] = []
+    monkeypatch.setattr(
+        ti, "start_refresh", lambda _root, s, **_kw: refresh_calls.append(s) or False
+    )
+
+    app, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Cold-streaming (before index exists).
+        stream_default = (
+            await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+        ).json()["result"]
+        stream_hidden = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    assert refresh_calls == [sid, sid]
+    assert stream_default["condensed_state"] == "streaming"
+    assert stream_hidden["condensed_state"] == "streaming"
+    assert [s["intents"] for s in stream_default["collapsed_segments"]] == [
+        ["Messaging peer", "Checking workspace files", "Running test suite"],
+        [],
+    ]
+    assert [s["intents"] for s in stream_hidden["collapsed_segments"]] == [
+        ["Checking workspace files", "Running test suite"],
+        [],
+    ]
+
+    # 2. Indexed SQLite companion path.
+    _index_session(tmp_path, sid)
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    app2, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app2), base_url="http://test") as client:
+        indexed_default = (
+            await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+        ).json()["result"]
+        indexed_hidden = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    assert indexed_default["condensed_state"] == "indexed"
+    assert indexed_hidden["condensed_state"] == "indexed"
+    assert [s["intents"] for s in indexed_default["collapsed_segments"]] == [
+        ["Messaging peer", "Checking workspace files", "Running test suite"],
+        [],
+    ]
+    assert [s["intents"] for s in indexed_hidden["collapsed_segments"]] == [
+        ["Checking workspace files", "Running test suite"],
+        [],
+    ]

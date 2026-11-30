@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
+from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.harness.rows import visible_transcript_rows
 from local_operator.session import compression, index_read_model
 from local_operator.session import transcript_index as ti
@@ -372,12 +373,19 @@ def _segment_to_wire(
     cross_actions = seg.cross_session_action_count
     cross_worked = seg.cross_session_worked_seconds
     buckets = list(seg.action_buckets)
+    intents = list(seg.intents)
     if hide_cross_session and cross_actions > 0:
         action_count = max(0, action_count - cross_actions)
         if worked_seconds is not None and cross_worked is not None:
             rem = round(max(0.0, worked_seconds - cross_worked), 6)
             worked_seconds = rem if (action_count > 0 and rem > 0) else None
         buckets = [b for b in buckets if b.name != "send"]
+        if seg.non_cross_session_intents is not None:
+            intents = list(seg.non_cross_session_intents)
+        elif intents:
+            # Legacy summaries without ``non_cross_session_intents`` cannot prove
+            # which intents belonged to hidden ``send`` calls; drop rather than leak.
+            intents = []
         # Zero cross-session deltas once already applied server-side so a client
         # applying local ``hideCrossSession`` subtraction never double-subtracts.
         cross_actions = 0
@@ -415,6 +423,7 @@ def _segment_to_wire(
         "cross_session_action_count": cross_actions,
         "cross_session_worked_seconds": cross_worked,
         "action_buckets": [b.to_dict() for b in buckets],
+        "intents": intents,
         "group": dict(seg.group) if seg.group is not None else None,
         "internal": dict(seg.internal) if seg.internal is not None else None,
         "media": media,
@@ -434,6 +443,7 @@ def _raw_run_rows_from_entries(
 ) -> list[RawRunRow]:
     """Build :class:`RawRunRow` list from chronological ``(seq, TranscriptEntry)`` pairs."""
     call_ops: dict[str, str] = {}
+    call_intents: dict[str, str] = {}
     raw_rows: list[RawRunRow] = []
     for seq, entry in entries_with_seq:
         wire = _wire_entry_dict(entry)
@@ -453,10 +463,14 @@ def _raw_run_rows_from_entries(
                                 op = args.get("op")
                                 if isinstance(op, str) and op.strip():
                                     call_ops[cid] = op.strip().lower()
+                                intent = sanitize_intent(args.get(INTENT_FIELD))
+                                if intent:
+                                    call_intents[cid] = intent
         rec = durable_record_from_entry(
             wire,
             seq=seq,
             call_ops=call_ops,
+            call_intents=call_intents,
             supplements=supplements,
             diff_bindings=diff_bindings,
         )

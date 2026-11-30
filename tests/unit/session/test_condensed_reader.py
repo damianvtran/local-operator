@@ -641,17 +641,17 @@ def test_cold_tail_facts_deferred_proof_exact_and_prefix_with_shrink(tmp_path: P
     assert record2.order[SESSION_SPEND_CUSTOM_TYPE] < record2.order[FRONTEND_CHECKPOINT_CUSTOM_TYPE]
 
 
-def test_v8_to_v9_index_upgrade_preserves_naming(tmp_path: Path) -> None:
-    """Discarding a v8 index cache preserves ``naming`` into the rebuilt v9 index."""
+def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
+    """Discarding a v8 index cache preserves ``naming`` into the rebuilt v10 index."""
     sid = "sess-v8-upgrade"
     _write_session_journal(tmp_path, sid, _build_turn_lines(0, num_tools=2))
-    # First build a real v9 index so we have the exact on-disk shape, then
-    # downgrade its version to 8 with custom naming items and strip v9 fields.
+    # First build a real v10 index so we have the exact on-disk shape, then
+    # downgrade its version to 8 with custom naming items and strip v9+ fields.
     idx = ti.refresh_index(tmp_path, sid)
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 9
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 10
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -667,15 +667,113 @@ def test_v8_to_v9_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     raw_doc.pop("tail_facts", None)
     idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
 
-    # Reset resident cache and rebuild — v8 is discarded, v9 is built with naming preserved!
+    # Reset resident cache and rebuild — v8 is discarded, v10 is built with naming preserved!
     ti._reset_for_tests()
     rebuilt = ti.refresh_index(tmp_path, sid)
     assert rebuilt is not None
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved Checkpoint Title"
     assert len(rebuilt.condensed_runs) == 1
     rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert rebuilt_doc["version"] == 9
+    assert rebuilt_doc["version"] == 10
     assert rebuilt_doc["naming"]["items"]["u-0"]["title"] == "Preserved Checkpoint Title"
+
+
+def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
+    tmp_path: Path,
+) -> None:
+    """A v9 cache degrades cleanly to streaming, then rebuilds to v10 preserving naming."""
+    sid = "sess-v9-upgrade"
+    lines = [
+        _entry_line(
+            "u-0",
+            1_700_000_000.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Check status"}]},
+        ),
+        _entry_line(
+            "ac-0",
+            1_700_000_001.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-v9",
+                        "name": "bash",
+                        "arguments": {"cmd": "git status", "i": "Checking git status..."},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-0",
+            1_700_000_002.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-v9",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "clean"}],
+                "provider_payload": {"duration_s": 1.2},
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            1_700_000_003.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "All clean."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+
+    # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
+    idx_file = ti.index_path(tmp_path, sid)
+    raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert raw_doc["version"] == 10
+    raw_doc["version"] = 9
+    raw_doc["naming"] = {
+        "prompt_version": ti.NAMING_PROMPT_VERSION,
+        "items": {
+            "u-0": {
+                "title": "Preserved V9 Title",
+                "state": "ready",
+                "fingerprint": "fp-v9",
+            }
+        },
+    }
+    for run_doc in raw_doc.get("condensed_runs", []):
+        for seg_doc in run_doc.get("segments_by_turn", []):
+            seg_doc.pop("intents", None)
+            seg_doc.pop("non_cross_session_intents", None)
+    idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    # Before rebuild: read_condensed_page sees version mismatch, falls back cleanly to streaming
+    # (emitting normalized intents immediately) and requests an index refresh.
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    degraded = condensed_reader.read_condensed_page(sdir, limit_turns=12)
+    assert degraded.condensed_state == "streaming"
+    assert degraded.needs_index_refresh is True
+    assert len(degraded.collapsed_segments) == 1
+    assert degraded.collapsed_segments[0]["intents"] == ["Checking git status"]
+
+    # After refresh + companion publish: v10 index preserves naming and serves indexed intents!
+    rebuilt = _build_index_and_companion(tmp_path, sid)
+    assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V9 Title"
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 10
+
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(sdir, limit_turns=12)
+    assert indexed.condensed_state == "indexed"
+    assert len(indexed.collapsed_segments) == 1
+    assert indexed.collapsed_segments[0]["intents"] == ["Checking git status"]
 
 
 def test_cold_tail_facts_35_model_switches_resolves_newest(tmp_path: Path) -> None:
@@ -1761,3 +1859,211 @@ def test_wire_collapsed_segments_emit_internal_origin_and_receipt_context_flags(
         assert seg_chained.internal is None
         assert seg_chained.has_internal_origin is True
         assert seg_chained.exits_receipt_context is True
+
+
+def test_condensed_segment_intents_indexed_streaming_and_hide_cross_session(tmp_path: Path) -> None:
+    """Indexed and cold-streaming emit identical normalized intents and filter send."""
+    from dataclasses import replace
+
+    from local_operator.server.models.desktop_sessions import CollapsedSegment
+
+    long_intent = ("z" * 135) + "..."
+    expected_long = "z" * 120
+    t = 1_700_010_000.0
+    lines: list[bytes] = []
+
+    # Turn 0: 10 tool calls exercising whitespace, trailing punct, case-insensitive dedupe,
+    # direct payload["intent"], 120-char cap, and 8-intent cap.
+    lines.append(
+        _entry_line(
+            "u-0",
+            t,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Analyze repo"}]},
+        )
+    )
+    turn0_calls: list[tuple[str, dict[str, Any], str | None]] = [
+        ("c0-0", {"cmd": "ls", "i": "  Listing   project\nfiles...  "}, None),
+        ("c0-1", {"cmd": "ls -la", "i": "listing project files:"}, None),  # case-insensitive dup
+        ("c0-2", {"cmd": "cat a"}, "Reading direct payload intent…"),  # tool row direct intent
+        ("c0-3", {"cmd": "echo 3", "i": long_intent}, None),
+        ("c0-4", {"cmd": "echo 4", "i": "Running unit tests."}, None),
+        ("c0-5", {"cmd": "echo 5", "i": "Inspecting index schema:"}, None),
+        ("c0-6", {"cmd": "echo 6", "i": "Checking SQLite companion"}, None),
+        ("c0-7", {"cmd": "echo 7", "i": "Verifying cold streaming"}, None),
+        ("c0-8", {"cmd": "echo 8", "i": "Comparing wire payloads"}, None),
+        ("c0-9", {"cmd": "echo 9", "i": "Ninth intent dropped by cap"}, None),
+    ]
+    for idx, (cid, args, direct_intent) in enumerate(turn0_calls):
+        lines.append(
+            _entry_line(
+                f"ac0-{idx}",
+                t + 1.0 + idx * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": args}],
+                },
+            )
+        )
+        tool_payload: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": cid,
+            "tool_name": "bash",
+            "content": [{"type": "text", "text": f"out {idx}"}],
+            "provider_payload": {"duration_s": 0.5},
+        }
+        if direct_intent is not None:
+            tool_payload["intent"] = direct_intent
+        lines.append(_entry_line(f"tr0-{idx}", t + 2.0 + idx * 2.0, "message", tool_payload))
+    lines.append(
+        _entry_line(
+            "ans-0",
+            t + 40.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done 0"}],
+                "stop_reason": "stop",
+            },
+        )
+    )
+
+    # Turn 1: mixed send + bash tools (tests hide_cross_session=True never leaks send intents).
+    t1 = t + 100.0
+    lines.append(
+        _entry_line(
+            "u-1",
+            t1,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Notify peer and verify"}]},
+        )
+    )
+    lines.append(
+        _entry_line(
+            "ac1-0",
+            t1 + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "c1-send",
+                        "name": "send",
+                        "arguments": {"to": "peer-a", "text": "hi", "i": "Notifying peer agent..."},
+                    },
+                    {
+                        "id": "c1-bash",
+                        "name": "bash",
+                        "arguments": {"cmd": "pytest", "i": "Running verification:"},
+                    },
+                ],
+            },
+        )
+    )
+    lines.append(
+        _entry_line(
+            "tr1-send",
+            t1 + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c1-send",
+                "tool_name": "send",
+                "content": [{"type": "text", "text": "sent"}],
+                "provider_payload": {"duration_s": 0.8},
+            },
+        )
+    )
+    lines.append(
+        _entry_line(
+            "tr1-bash",
+            t1 + 3.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c1-bash",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "passed"}],
+                "provider_payload": {"duration_s": 1.4},
+            },
+        )
+    )
+    lines.append(
+        _entry_line(
+            "ans-1",
+            t1 + 10.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done 1"}],
+                "stop_reason": "stop",
+            },
+        )
+    )
+
+    # Turn 2: legacy tool calls with NO intents -> intents == [].
+    lines.extend(_build_turn_lines(2, num_tools=2, base_ts=t))
+
+    sid = "sess-segment-intents"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    expected_turn0 = [
+        "Listing project files",
+        "Reading direct payload intent",
+        expected_long,
+        "Running unit tests",
+        "Inspecting index schema",
+        "Checking SQLite companion",
+        "Verifying cold streaming",
+        "Comparing wire payloads",
+    ]
+
+    # 1. Cold-streaming path (no index yet).
+    stream_default = condensed_reader.read_condensed_tail_streaming(sdir, limit_turns=12)
+    stream_hidden = condensed_reader.read_condensed_tail_streaming(
+        sdir, limit_turns=12, hide_cross_session=True
+    )
+
+    # 2. Indexed SQLite companion path.
+    idx = _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    indexed_default = condensed_reader.read_condensed_page(sdir, limit_turns=12)
+    indexed_hidden = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, hide_cross_session=True
+    )
+    assert indexed_default.condensed_state == "indexed"
+    assert indexed_hidden.condensed_state == "indexed"
+
+    for res in (stream_default, indexed_default):
+        segs = [CollapsedSegment.model_validate(s) for s in res.collapsed_segments]
+        assert len(segs) == 3
+        assert segs[0].intents == expected_turn0
+        assert segs[1].intents == ["Notifying peer agent", "Running verification"]
+        assert segs[2].intents == []
+
+    for res in (stream_hidden, indexed_hidden):
+        segs = [CollapsedSegment.model_validate(s) for s in res.collapsed_segments]
+        assert len(segs) == 3
+        assert segs[0].intents == expected_turn0
+        assert segs[1].intents == ["Running verification"]
+        assert segs[2].intents == []
+
+    # 3. Direct _segment_to_wire defense-in-depth with hide_cross_session=True (no re-projection).
+    mixed_seg = idx.condensed_runs[1].segments_by_turn[0]
+    assert mixed_seg.cross_session_action_count == 1
+    wire_split = condensed_reader._segment_to_wire(
+        mixed_seg, {}, hide_cross_session=True, include_seqs=True
+    )
+    assert wire_split is not None
+    assert wire_split["intents"] == ["Running verification"]
+
+    # Legacy summary lacking non_cross_session_intents must drop intents rather than leak send.
+    legacy_mixed = replace(mixed_seg, non_cross_session_intents=None)
+    wire_legacy = condensed_reader._segment_to_wire(
+        legacy_mixed, {}, hide_cross_session=True, include_seqs=True
+    )
+    assert wire_legacy is not None
+    assert wire_legacy["intents"] == []

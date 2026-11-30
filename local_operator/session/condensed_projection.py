@@ -112,7 +112,11 @@ TRUTHY_FLAG_SPELLINGS: frozenset[str] = frozenset({"true", "yes", "y", "t", "on"
 
 _MCP_PREFIX = "mcp__"
 _SENDER_FIELD_MAX_CHARS = 120
+# Bounded per-segment intent normalization matching Desktop's `normalizeIntent`.
+SEGMENT_INTENT_MAX_CHARS = 120
+SEGMENT_MAX_INTENTS = 8
 _WHITESPACE_RUN = re.compile(r"\s+")
+_TRAILING_INTENT_PUNCT = re.compile(r"[\s.\u2026:]+$")
 _TRAILING_SEPARATORS = re.compile(r"[\\/]+$")
 _PATH_SEPARATOR = re.compile(r"[\\/]")
 _CONTROL_SEQUENCES = re.compile(
@@ -298,6 +302,7 @@ class CondenseRecord:
     tool_name: str = ""
     tool_call_id: str = ""
     tool_op: str = ""
+    intent: str | None = None
     phase: str = "done"  # done | running | composing | queued
     is_error: bool = False
     stopped: bool = False
@@ -1932,6 +1937,61 @@ def action_buckets_of(rows: Sequence[Row]) -> list[ActionBucket]:
     return [ActionBucket(name=name, op=op, count=count) for (name, op), count in buckets.items()]
 
 
+def normalize_intent(value: Any) -> str | None:
+    """Normalize a tool intent matching Desktop's ``normalizeIntent``.
+
+    Sanitizes control sequences, collapses internal whitespace runs to single
+    spaces, trims, strips trailing ``.``, ``…``, and ``:``, and caps at
+    :data:`SEGMENT_INTENT_MAX_CHARS` (120) chars so persisted segment summaries
+    stay small and deterministic. Returns ``None`` for non-strings or strings
+    that become empty after normalization.
+    """
+    cleaned = _sanitize_intent_value(value)
+    if not cleaned:
+        return None
+    cleaned = _TRAILING_INTENT_PUNCT.sub("", cleaned)
+    if len(cleaned) > SEGMENT_INTENT_MAX_CHARS:
+        # Re-strip trailing whitespace/punctuation exposed by the character cap.
+        cleaned = _TRAILING_INTENT_PUNCT.sub("", cleaned[:SEGMENT_INTENT_MAX_CHARS])
+    return cleaned or None
+
+
+def _dedupe_normalized_intents(raw_items: Iterable[Any]) -> tuple[str, ...]:
+    """Normalize, case-insensitively deduplicate (keeping first order), and cap intents."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        norm = normalize_intent(item)
+        if norm is None:
+            continue
+        key = norm.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(norm)
+        if len(out) >= SEGMENT_MAX_INTENTS:
+            break
+    return tuple(out)
+
+
+def collect_segment_intents(
+    rows: Sequence[Row],
+    *,
+    exclude_cross_session: bool = False,
+) -> tuple[str, ...]:
+    """Collect bounded, deduplicated normalized intents from non-quiet tool rows."""
+    raw_intents: list[str] = []
+    for row in rows:
+        rec = row.record
+        if rec.kind != "tool" or is_quiet_turn_call(rec):
+            continue
+        if exclude_cross_session and is_cross_session_record(rec):
+            continue
+        if rec.intent:
+            raw_intents.append(rec.intent)
+    return _dedupe_normalized_intents(raw_intents)
+
+
 def worked_seconds_of(row: Row) -> float | None:
     return row.record.duration_s if row.record.kind == "tool" else None
 
@@ -2362,6 +2422,7 @@ def _is_ask_gate_divert_details(details: Any) -> bool:
 
 _HARNESS_ROWS_FUNCS: tuple[Any, Any, Any, Any] | None = None
 _HUB_RECEIPT_FUNC: Any = None
+_SANITIZE_INTENT_FUNC: Callable[[Any], str | None] | None = None
 
 
 def _harness_row_funcs() -> tuple[Any, Any, Any, Any]:
@@ -2404,6 +2465,15 @@ def _hub_receipt_marker_for(payload: Mapping[str, Any]) -> dict[str, Any] | None
     return _HUB_RECEIPT_FUNC(payload)
 
 
+def _sanitize_intent_value(value: Any) -> str | None:
+    global _SANITIZE_INTENT_FUNC
+    if _SANITIZE_INTENT_FUNC is None:
+        from local_operator.harness.intent import sanitize_intent
+
+        _SANITIZE_INTENT_FUNC = sanitize_intent
+    return _SANITIZE_INTENT_FUNC(value)
+
+
 def _delivery_state_of(details: Mapping[str, Any]) -> str | None:
     delivery = details.get("delivery")
     if isinstance(delivery, Mapping):
@@ -2418,6 +2488,7 @@ def durable_record_from_entry(
     *,
     seq: int | None = None,
     call_ops: Mapping[str, str] | None = None,
+    call_intents: Mapping[str, str] | None = None,
     inline_ui_ids: set[str] | frozenset[str] | None = None,
     supplements: bool = True,
     diff_bindings: bool = False,
@@ -2726,6 +2797,18 @@ def durable_record_from_entry(
             raw_args = details_map.get("args")
             if isinstance(raw_args, Mapping):
                 op = tool_op(raw_args)
+        # Intent comes from the assistant tool_calls[].arguments["i"] pass (via
+        # call_intents) or a direct payload["intent"] on the tool row. Never fall
+        # back to details_map["args"]["i"]: any "i" that survived execution belongs
+        # to a tool schema that genuinely owns an "i" parameter.
+        raw_intent: Any = (
+            call_intents[tool_call_id]
+            if (call_intents is not None and tool_call_id in call_intents)
+            else None
+        )
+        intent = _sanitize_intent_value(raw_intent) if raw_intent is not None else None
+        if intent is None:
+            intent = _sanitize_intent_value(payload.get("intent"))
         refs, has_inline = extract_media_refs(payload, rec_id)
         return CondenseRecord(
             kind="tool",
@@ -2736,6 +2819,7 @@ def durable_record_from_entry(
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             tool_op=op,
+            intent=intent,
             phase="done",
             is_error=False if interrupted else bool(payload.get("is_error")),
             stopped=interrupted,
@@ -2814,9 +2898,13 @@ class CondensedSegmentSummary:
     has_cross_session: bool = False
     has_internal_origin: bool = False
     exits_receipt_context: bool = False
+    intents: tuple[str, ...] = ()
+    # Non-cross-session intent list computed only when ``cross_session_action_count > 0``
+    # so ``_segment_to_wire(..., hide_cross_session=True)`` never leaks ``send`` intents.
+    non_cross_session_intents: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "run_key": self.run_key,
             "segment_key": self.segment_key,
@@ -2846,6 +2934,7 @@ class CondensedSegmentSummary:
             "cross_session_action_count": self.cross_session_action_count,
             "cross_session_worked_seconds": self.cross_session_worked_seconds,
             "action_buckets": [b.to_dict() for b in self.action_buckets],
+            "intents": list(self.intents),
             "group": self.group,
             "internal": self.internal,
             "media_seqs": list(self.media_seqs),
@@ -2856,12 +2945,17 @@ class CondensedSegmentSummary:
             "has_internal_origin": self.has_internal_origin,
             "exits_receipt_context": self.exits_receipt_context,
         }
+        if self.non_cross_session_intents is not None:
+            out["non_cross_session_intents"] = list(self.non_cross_session_intents)
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> CondensedSegmentSummary:
         lk = raw.get("label_kind")
         grp = raw.get("group")
         intr = raw.get("internal")
+        raw_intents = raw.get("intents")
+        raw_non_cross_intents = raw.get("non_cross_session_intents")
         return cls(
             id=str(raw["id"]),
             run_key=str(raw["run_key"]),
@@ -2913,6 +3007,14 @@ class CondensedSegmentSummary:
             has_cross_session=bool(raw.get("has_cross_session", False)),
             has_internal_origin=bool(raw.get("has_internal_origin", False)),
             exits_receipt_context=bool(raw.get("exits_receipt_context", False)),
+            intents=(
+                _dedupe_normalized_intents(raw_intents) if isinstance(raw_intents, list) else ()
+            ),
+            non_cross_session_intents=(
+                _dedupe_normalized_intents(raw_non_cross_intents)
+                if isinstance(raw_non_cross_intents, list)
+                else None
+            ),
         )
 
 
@@ -3199,6 +3301,13 @@ def _project_mode_segments(
             if rec.kind == "user":
                 exits_receipt_context = False
 
+        seg_intents = collect_segment_intents(seg.rows)
+        non_cross_intents = (
+            collect_segment_intents(seg.rows, exclude_cross_session=True)
+            if cross_actions > 0
+            else None
+        )
+
         segments_out.append(
             CondensedSegmentSummary(
                 id=f"seg-span:{span_start_id}",
@@ -3247,6 +3356,8 @@ def _project_mode_segments(
                 has_cross_session=has_cross,
                 has_internal_origin=has_internal_origin,
                 exits_receipt_context=exits_receipt_context,
+                intents=seg_intents,
+                non_cross_session_intents=non_cross_intents,
             )
         )
 
