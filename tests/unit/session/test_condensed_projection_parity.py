@@ -1,0 +1,621 @@
+"""Cross-surface parity tests for `local_operator.session.condensed_projection`.
+
+Replays 100% of:
+1. `local_operator/mobile/web/src/lib/condense.parity.json` (all cases × all 5
+   permutations, INCLUDING `Z`/`R` quiet `no_reply` cases, plus the latch
+   sequence) — 0 skips, 0 mismatches.
+2. `local_operator/mobile/web/src/lib/quiet-groups.parity.json` (all cases,
+   INCLUDING monitor-only and job-only `custom` rows, plus `clauseFacts`) —
+   0 skips, 0 mismatches.
+3. Positive-collapse fail-safe, legacy inline-base64 media pinning, leading
+   empty tool-call-only assistant span inclusion, `by-turn` vs `by-response`,
+   and `hide_cross_session` invariants.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator.session.condensed_projection import (
+    FOLD_MIN_ACTIONS,
+    CondenseRecord,
+    HubReceipt,
+    PeerSender,
+    RawRunRow,
+    SegmentSpan,
+    build_rows,
+    collapse_plan,
+    durable_record_from_entry,
+    fold_runs,
+    latch_folded_runs,
+    project_run,
+    quiet_group_clause_facts,
+    quiet_group_of_segment,
+    quiet_groups_of,
+    tool_op,
+    visible_records,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MOBILE_LIB = REPO_ROOT / "local_operator" / "mobile" / "web" / "src" / "lib"
+CONDENSE_FIXTURE = json.loads((MOBILE_LIB / "condense.parity.json").read_text(encoding="utf-8"))
+QUIET_GROUPS_FIXTURE = json.loads(
+    (MOBILE_LIB / "quiet-groups.parity.json").read_text(encoding="utf-8")
+)
+
+_TS = 1_000_000
+
+
+def _fold_tool(
+    rec_id: str,
+    idx: int,
+    tool_name: str,
+    *,
+    is_error: bool = False,
+    duration_s: float | None = None,
+    op: str = "",
+    phase: str = "done",
+) -> CondenseRecord:
+    return CondenseRecord(
+        kind="tool",
+        id=rec_id,
+        ts=float(_TS + idx),
+        tool_name=tool_name,
+        tool_op=op,
+        phase=phase,
+        is_error=is_error,
+        duration_s=duration_s,
+    )
+
+
+def _custom(rec_id: str, idx: int, custom_type: str, level: str = "info") -> CondenseRecord:
+    return CondenseRecord(
+        kind="custom",
+        id=rec_id,
+        ts=float(_TS + idx),
+        text="t",
+        custom_type=custom_type,
+        level=level,
+    )
+
+
+def _token_record(token: str, rec_id: str, idx: int) -> CondenseRecord:
+    """Exact Python mirror of desktop `scripts/fixtures/record-tokens.mjs`."""
+    ts = float(_TS + idx)
+    if token == "U":
+        return CondenseRecord(kind="user", id=rec_id, ts=ts, text="hi")
+    if token == "T":
+        return _fold_tool(rec_id, idx, "bash")
+    if token == "N":
+        return CondenseRecord(
+            kind="assistant", id=rec_id, ts=ts, text="text", streaming=False, calls_tools=True
+        )
+    if token == "F":
+        return CondenseRecord(kind="assistant", id=rec_id, ts=ts, text="text", streaming=False)
+    if token == "A":
+        return CondenseRecord(
+            kind="assistant", id=rec_id, ts=ts, text="text", streaming=False, stop_reason="stop"
+        )
+    if token == "L":
+        return CondenseRecord(
+            kind="assistant",
+            id=rec_id,
+            ts=ts,
+            text="text",
+            streaming=False,
+            stop_reason="toolUse",
+            calls_tools=True,
+        )
+    if token == "S":
+        return CondenseRecord(kind="assistant", id=rec_id, ts=ts, text="text", streaming=True)
+    if token == "E":
+        return CondenseRecord(
+            kind="assistant", id=rec_id, ts=ts, text="", streaming=False, calls_tools=True
+        )
+    if token == "W":
+        return CondenseRecord(kind="wake", id=rec_id, ts=ts, text="wake")
+    if token == "P":
+        return CondenseRecord(
+            kind="peer", id=rec_id, ts=ts, body="peer", sender=PeerSender()
+        )
+    if token == "J":
+        return _custom(rec_id, idx, "job_result")
+    if token == "H":
+        return _custom(rec_id, idx, "hub_message")
+    if token == "Bi":
+        return _custom(rec_id, idx, "team_bridge_message")
+    if token == "X":
+        return _custom(rec_id, idx, "monitor_prompt")
+    if token == "Q":
+        return _custom(rec_id, idx, "session_mcp_unavailable")
+    if token == "I":
+        return _custom(rec_id, idx, "session_incident", "error")
+    if token == "Z":
+        return _fold_tool(rec_id, idx, "no_reply", phase="done")
+    if token == "R":
+        return _fold_tool(rec_id, idx, "no_reply", phase="running")
+    if token == "M":
+        return CondenseRecord(
+            kind="notice",
+            id=rec_id,
+            ts=ts,
+            text="Stopped with an error",
+            level="error",
+            complete=True,
+        )
+    if token == "K":
+        return CondenseRecord(
+            kind="notice", id=rec_id, ts=ts, text="Completed", level="info", complete=True
+        )
+    if token == "O":
+        return CondenseRecord(
+            kind="notice", id=rec_id, ts=ts, text="n", level="info", complete=False
+        )
+    if token == "C":
+        return CondenseRecord(kind="compaction", id=rec_id, ts=ts, text="Context")
+    if token == "Rd":
+        return _fold_tool(rec_id, idx, "read")
+    if token == "Wr":
+        return _fold_tool(rec_id, idx, "write")
+    if token == "Sr":
+        return _fold_tool(rec_id, idx, "web_fetch")
+    if token == "Wb":
+        return _fold_tool(rec_id, idx, "web_search")
+    if token == "Mc":
+        return _fold_tool(rec_id, idx, "mcp__datadog_search_datadog_metrics")
+    if token == "Ag":
+        return _fold_tool(rec_id, idx, "task")
+    if token == "Py":
+        return _fold_tool(rec_id, idx, "eval")
+    if token == "Ak":
+        return _fold_tool(rec_id, idx, "agent")
+    if token == "Td":
+        return _fold_tool(rec_id, idx, "todo")
+    if token == "Fa":
+        return _fold_tool(rec_id, idx, "bash", is_error=True)
+    if token == "Du":
+        return _fold_tool(rec_id, idx, "bash", duration_s=7.0)
+    if token == "Bp":
+        return _fold_tool(
+            rec_id,
+            idx,
+            "bridge",
+            op=tool_op({"op": "channel_post", "channel_id": "bcv_1", "body": "b"}),
+        )
+    if token == "Ba":
+        return _fold_tool(
+            rec_id,
+            idx,
+            "bridge",
+            op=tool_op({"op": "channel_history", "channel_id": "bcv_1"}),
+        )
+    raise KeyError(f"Unknown parity token: {token!r}")
+
+
+def _seq(spec: str) -> list[CondenseRecord]:
+    tokens = spec.strip().split()
+    return [_token_record(tok, f"{tok}{idx}", idx) for idx, tok in enumerate(tokens)]
+
+
+def _parse_options(option_token: str) -> tuple[str, bool, bool]:
+    parts = option_token.split("|")
+    mode = parts[0]
+    flags = set(parts[1:])
+    return mode, ("live" in flags), ("older" in flags)
+
+
+def _label_token(label_kind: dict[str, str] | None) -> str | None:
+    if label_kind is None:
+        return None
+    if label_kind["kind"] == "group":
+        return f"group:{label_kind['family']}"
+    return label_kind["kind"]
+
+
+def _norm_duration(val: float | None) -> int | float | None:
+    if val is None:
+        return None
+    return int(val) if float(val).is_integer() else val
+
+
+def _decide(records: list[CondenseRecord], option_token: str) -> dict[str, Any]:
+    mode, live, older = _parse_options(option_token)
+    rows = build_rows(records)
+    groups = fold_runs(rows, live_turn=False, latched_fold_ids=set())
+    plan = collapse_plan(
+        rows,
+        live=live,
+        mode="by-response" if mode == "by-response" else "by-turn",
+        older_rows_exist=older,
+    )
+    hidden = {
+        row.record.id
+        for run in plan.runs
+        for seg in run.segments
+        if seg.collapsed
+        for row in seg.rows
+    }
+    return {
+        "visibleIds": [r.record.id for r in rows if r.record.id not in hidden],
+        "groups": [
+            {
+                "id": g.id,
+                "rowIds": [r.record.id for r in g.rows],
+                "countUnits": [{"key": u.key, "count": u.count} for u in g.count_units],
+                "failedCount": g.failed_count,
+                "live": g.live,
+            }
+            for g in groups
+            if g.kind == "run"
+        ],
+        "runs": [
+            {
+                "key": run.key,
+                "answerId": run.answer_id,
+                "collapses": run.collapses,
+                "recordIds": list(run.record_ids),
+                "facts": {
+                    "actions": run.facts.actions,
+                    "partial": run.facts.partial,
+                    "durationS": _norm_duration(run.facts.duration_s),
+                    "failed": run.facts.failed,
+                    "firstFailedId": run.facts.first_failed_id,
+                    "countUnits": [{"key": u.key, "count": u.count} for u in run.facts.count_units],
+                },
+                "segments": [
+                    {
+                        "key": seg.key,
+                        "rowIds": [r.record.id for r in seg.rows],
+                        "labelKind": _label_token(seg.label_kind),
+                        "collapsed": seg.collapsed,
+                        "completed": seg.completed,
+                        "afterAnswer": seg.after_answer,
+                        "group": seg.facts.group.family if seg.facts.group is not None else None,
+                        "groupCount": (
+                            seg.facts.group.count if seg.facts.group is not None else None
+                        ),
+                        "facts": {
+                            "actions": seg.facts.actions,
+                            "partial": seg.facts.partial,
+                            "durationS": _norm_duration(seg.facts.duration_s),
+                            "failed": seg.facts.failed,
+                            "countUnits": [
+                                {"key": u.key, "count": u.count} for u in seg.facts.count_units
+                            ],
+                        },
+                    }
+                    for seg in run.segments
+                ],
+            }
+            for run in plan.runs
+        ],
+    }
+
+
+def test_condense_parity_all_cases_zero_skips() -> None:
+    """Assert 0 mismatches across 100% of condense.parity.json (every case & permutation)."""
+    assert FOLD_MIN_ACTIONS == 3
+    cases = CONDENSE_FIXTURE["cases"]
+    assert len(cases) >= 600  # 120 property cases * 5 permutations + curated cases
+    mismatches: list[str] = []
+    for case in cases:
+        actual = _decide(_seq(case["tokens"]), case["options"])
+        if actual != case["expected"]:
+            mismatches.append(
+                f"{case['tokens']} [{case['options']}]:\n"
+                f"  actual:   {json.dumps(actual, sort_keys=True)}\n"
+                f"  expected: {json.dumps(case['expected'], sort_keys=True)}"
+            )
+            if len(mismatches) >= 5:
+                break
+    assert not mismatches, "Condense parity mismatches:\n" + "\n".join(mismatches)
+
+
+def test_condense_parity_latch_sequence() -> None:
+    """Assert exact match with the fixture's multi-pass live fold latch."""
+    latched: set[str] = set()
+    for step in CONDENSE_FIXTURE["latch"]["passes"]:
+        rows = build_rows(_seq(step["tokens"]))
+        groups = fold_runs(rows, live_turn=True, latched_fold_ids=latched)
+        folded_ids = [g.id for g in groups if g.kind == "run"]
+        assert folded_ids == step["foldedIds"]
+        held = {r.record.id for r in rows}
+        latched = latch_folded_runs(latched, held, groups)
+        assert sorted(latched) == sorted(step["latched"])
+
+
+def _quiet_group_record_from_fixture(row: dict[str, Any]) -> CondenseRecord:
+    kind = row["kind"]
+    rec_id = row["id"]
+    ts = float(row.get("ts", 0))
+    if kind == "peer":
+        raw_s = row.get("sender") or {}
+        sender = PeerSender(
+            pid=str(raw_s.get("pid", "")),
+            conversation_name=str(raw_s.get("conversationName", "")),
+            cwd=str(raw_s.get("cwd", "")),
+            session_id=str(raw_s.get("sessionId", "")),
+            model_label=str(raw_s.get("modelLabel", "")),
+        )
+        return CondenseRecord(
+            kind="peer", id=rec_id, ts=ts, body=row.get("body", ""), sender=sender
+        )
+    if kind == "wake":
+        return CondenseRecord(kind="wake", id=rec_id, ts=ts, text=row.get("text", "wake"))
+    if kind == "tool":
+        return CondenseRecord(
+            kind="tool",
+            id=rec_id,
+            ts=ts,
+            tool_name=row.get("toolName", ""),
+            phase=row.get("phase", "done"),
+            is_error=bool(row.get("isError", False)),
+            duration_s=row.get("durationS"),
+        )
+    if kind == "user":
+        return CondenseRecord(kind="user", id=rec_id, ts=ts, text=row.get("text", "hi"))
+    if kind == "assistant":
+        return CondenseRecord(kind="assistant", id=rec_id, ts=ts, text=row.get("text", ""))
+    if kind == "notice":
+        return CondenseRecord(
+            kind="notice",
+            id=rec_id,
+            ts=ts,
+            text=row.get("text", ""),
+            level=row.get("level", "info"),
+            complete=bool(row.get("complete", False)),
+        )
+    if kind == "compaction":
+        return CondenseRecord(kind="compaction", id=rec_id, ts=ts, text=row.get("text", "Context"))
+    if kind == "custom":
+        raw_rcpt = row.get("receipt")
+        receipt = None
+        if isinstance(raw_rcpt, dict):
+            receipt = HubReceipt(
+                direction=str(raw_rcpt.get("direction", "")),
+                expects_reply=raw_rcpt.get("expectsReply"),
+                steer=raw_rcpt.get("steer"),
+            )
+        return CondenseRecord(
+            kind="custom",
+            id=rec_id,
+            ts=ts,
+            text=row.get("text", ""),
+            custom_type=row.get("customType", ""),
+            level=row.get("level", "info"),
+            receipt=receipt,
+        )
+    raise KeyError(f"Unsupported quiet-groups fixture kind: {kind!r}")
+
+
+def _strip_clause_facts(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_strip_clause_facts(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _strip_clause_facts(v) for k, v in value.items() if k != "clauseFacts"}
+    return value
+
+
+@pytest.mark.parametrize(
+    "case",
+    QUIET_GROUPS_FIXTURE["cases"],
+    ids=[c["name"] for c in QUIET_GROUPS_FIXTURE["cases"]],
+)
+def test_quiet_groups_parity_all_cases_zero_skips(case: dict[str, Any]) -> None:
+    """Assert 0 mismatches across 100% of quiet-groups.parity.json (incl. monitor/job)."""
+    records = [_quiet_group_record_from_fixture(r) for r in case["rows"]]
+    if "span" in case:
+        span_from, span_to = case["span"]
+        actual = quiet_group_of_segment(
+            records,
+            SegmentSpan(span_from, span_to),
+            span_head_loaded=case.get("spanHeadLoaded", True),
+            open_tail=case.get("open"),
+        )
+        actual_json = actual.to_parity_dict() if actual is not None else None
+        actual_groups = [actual] if actual is not None else []
+        want_clauses = (
+            []
+            if case["expected"] is None
+            else [case["expected"]["clauseFacts"]]
+        )
+    else:
+        actual_groups = quiet_groups_of(records)
+        actual_json = [g.to_parity_dict() for g in actual_groups]
+        want_clauses = [g["clauseFacts"] for g in case["expected"]]
+
+    assert actual_json == _strip_clause_facts(case["expected"])
+    partial = case.get("spanHeadLoaded") is False
+    got_clauses = [quiet_group_clause_facts(g, partial=partial) for g in actual_groups]
+    assert got_clauses == want_clauses
+
+
+def test_project_run_positive_collapse_failsafe_and_empty_assistant_span() -> None:
+    """Verify:
+    1. Leading empty tool-call-only assistant row is included in `[span_start_id..span_end_id]`
+       while `first_id` remains the first painting row (`tool:c1`).
+    2. Unknown future entry types stay visible verbatim (never collapsed).
+    3. Legacy non-attachment inline base64 media rows stay visible verbatim.
+    4. Active/unsettled tail runs remain completely raw.
+    """
+    entries = [
+        {
+            "id": "u1",
+            "ts": 1000.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"text": "do work"}]},
+        },
+        {
+            "id": "a_call",
+            "ts": 1001.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"command": "ls"}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t1",
+            "ts": 1002.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 2.5},
+            },
+        },
+        {
+            "id": "unk1",
+            "ts": 1003.0,
+            "type": "future_widget_v99",
+            "payload": {"foo": "bar"},
+        },
+        {
+            "id": "t_inline",
+            "ts": 1004.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c2",
+                "tool_name": "read",
+                "content": [{"data": "iVBORw0KGgo=", "mime_type": "image/png"}],
+            },
+        },
+        {
+            "id": "a_final",
+            "ts": 1005.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "All done!"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+
+    raw_rows: list[RawRunRow] = []
+    for seq, entry in enumerate(entries):
+        rec = durable_record_from_entry(entry, seq=seq)
+        declared: tuple[str, ...] = ()
+        if entry["type"] == "message" and entry["payload"].get("role") == "assistant":
+            declared = tuple(
+                str(tc.get("id") or "")
+                for tc in (entry["payload"].get("tool_calls") or ())
+                if isinstance(tc, dict) and tc.get("id")
+            )
+        raw_rows.append(
+            RawRunRow(
+                seq=seq,
+                entry_id=entry["id"],
+                ts_s=entry["ts"],
+                record=rec,
+                declared_call_ids=declared,
+            )
+        )
+
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    # u1 (0), unk1 (3), t_inline (4), a_final (5) must all stay visible
+    assert set(summary.visible_seqs_by_turn) == {0, 3, 4, 5}
+    assert len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    # `first_id` is the painting tool row (`tool:c1`), while `span_start_id` includes `a_call`!
+    assert seg.first_id == "tool:c1"
+    assert seg.span_start_id == "a_call"
+    assert seg.span_end_id == "t1"
+    assert seg.first_seq == 1
+    assert seg.last_seq == 2
+    assert seg.row_count == 2
+    assert seg.paintable_count == 1
+    assert seg.action_count == 1
+    assert seg.worked_seconds == 2.5
+
+    # Active / unsettled tail run stays completely raw (zero collapsed segments)
+    unsettled = project_run(raw_rows, settled=False, is_tail_run=True)
+    assert unsettled is not None
+    assert unsettled.settled is False
+    assert unsettled.segments_by_turn == ()
+    assert set(unsettled.visible_seqs_by_turn) == {0, 1, 2, 3, 4, 5}
+
+
+def test_project_run_by_turn_vs_by_response_and_hide_cross_session() -> None:
+    """Verify narration split (`has_narration_rows`) and `all_cross_session` tracking."""
+    entries = [
+        {
+            "id": "u1",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"text": "check"}]},
+        },
+        {
+            "id": "a_narr",
+            "ts": 101.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Checking files..."}],
+                "tool_calls": [{"id": "c1", "name": "send", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        },
+        {
+            "id": "t_send",
+            "ts": 102.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool_name": "send",
+                "content": [{"text": "sent"}],
+                "provider_payload": {"duration_s": 1.25},
+            },
+        },
+        {
+            "id": "a_done",
+            "ts": 103.0,
+            "type": "message",
+            "payload": {
+                "role": "assistant",
+                "content": [{"text": "Done"}],
+                "stop_reason": "stop",
+            },
+        },
+    ]
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None
+    assert summary.has_narration_rows is True
+    assert summary.narration_seqs == (1,)
+    # In by-turn: a_narr + t_send collapse into 1 segment
+    assert len(summary.segments_by_turn) == 1
+    seg_turn = summary.segments_by_turn[0]
+    assert seg_turn.has_narration_rows is True
+    assert seg_turn.all_cross_session is False  # contains a_narr too
+    assert seg_turn.cross_session_action_count == 1
+    assert seg_turn.cross_session_worked_seconds == 1.25
+    # In by-response: a_narr is visible, so only t_send collapses and IS all_cross_session!
+    assert summary.segments_by_response is not None
+    assert len(summary.segments_by_response) == 1
+    seg_resp = summary.segments_by_response[0]
+    assert seg_resp.all_cross_session is True
+    assert seg_resp.cross_session_action_count == 1
+
+    # Cross-session filter helper drops peer + send
+    recs = [r.record for r in raw_rows if r.record is not None]
+    assert [r.id for r in visible_records(recs, True)] == ["u1", "a_narr", "a_done"]

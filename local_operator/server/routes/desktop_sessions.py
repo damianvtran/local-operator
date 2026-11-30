@@ -74,6 +74,7 @@ from local_operator.server.models.desktop_sessions import (
     DraftReceipt,
     HistoryPage,
     HistoryRowRange,
+    HistorySpanPage,
     InterruptReceipt,
     JobCancelReceipt,
     MessageAdmission,
@@ -91,6 +92,14 @@ from local_operator.server.models.desktop_sessions import (
     ToolCallDiffPage,
     WarmReceipt,
     WatchReceipt,
+)
+from local_operator.session.condensed_reader import (
+    CONDENSED_DEFAULT_LIMIT,
+    SPAN_DEFAULT_LIMIT,
+    SPAN_DEFAULT_MAX_BYTES,
+    SPAN_MAX_LIMIT,
+    SPAN_MAX_MAX_BYTES,
+    SPAN_MIN_MAX_BYTES,
 )
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.retire import RETIRING_STATE_ATTR, DaemonRetiring
@@ -3845,6 +3854,9 @@ async def snapshot(
     request: Request,
     entry_ts: int = Query(default=0, ge=0),
     open_frame: int = Query(default=0, ge=0),
+    condensed: Annotated[int, Query(ge=0, le=1)] = 0,
+    display_mode: Literal["by-turn", "by-response"] = "by-turn",
+    hide_cross_session: Annotated[int, Query(ge=0, le=1)] = 0,
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     order_ids: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
@@ -3900,30 +3912,46 @@ async def snapshot(
     # embedded page as from ``/history``, or the two frames would disagree about
     # the same rows. The flag is additive and defaults off, exactly as on
     # ``/history``.
-    async with (
-        errors(request),
-        host(request).session(session_id, read=True, allow_draft=True) as bridge,
-    ):
-        frame = await bridge.snapshot(
-            **inline_ui_opt_in(inline_ui),
-            entry_times=bool(entry_ts),
-            open_frame=bool(open_frame),
-            **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
-            peer_journal_source=bool(peer_journal_source),
-            **supplement_read_options(bool(supplements)),
-            **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-        )
-        # The temporary-chat object rides on the snapshot so an open chat shows
-        # its pill and countdown without a list read. ``null`` for every other
-        # conversation (a peer's id has no local mark, so it reads ``null`` too).
-        payload = frame.get("payload") if isinstance(frame, dict) else None
-        if isinstance(payload, dict):
+    pool = host(request)
+    release_paint_hold = (
+        transcript_index.hold_paint(pool.root, session_id)
+        if (open_frame == 1 or condensed == 1)
+        else None
+    )
+    try:
+        async with (
+            errors(request),
+            pool.session(session_id, read=True, allow_draft=True) as bridge,
+        ):
             from local_operator.session.temporary import RowProjector
 
-            payload["temporary"] = await asyncio.to_thread(
-                RowProjector(host(request).root).info, session_id
+            frame, temporary_info = await asyncio.gather(
+                bridge.snapshot(
+                    **inline_ui_opt_in(inline_ui),
+                    entry_times=bool(entry_ts),
+                    open_frame=bool(open_frame),
+                    condensed=bool(condensed),
+                    display_mode=display_mode,
+                    hide_cross_session=bool(hide_cross_session),
+                    **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
+                    peer_journal_source=bool(peer_journal_source),
+                    **supplement_read_options(bool(supplements)),
+                    **cast(
+                        "DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}
+                    ),
+                ),
+                asyncio.to_thread(RowProjector(pool.root).info, session_id),
             )
-        return reply(frame)
+            # The temporary-chat object rides on the snapshot so an open chat shows
+            # its pill and countdown without a list read. ``null`` for every other
+            # conversation (a peer's id has no local mark, so it reads ``null`` too).
+            payload = frame.get("payload") if isinstance(frame, dict) else None
+            if isinstance(payload, dict):
+                payload["temporary"] = temporary_info
+            return reply(frame)
+    finally:
+        if release_paint_hold is not None:
+            release_paint_hold()
 
 
 async def _remote_open_refusal(request: Request, session_id: str) -> None:
@@ -3972,9 +4000,12 @@ async def history(
     around_id: str | None = Query(default=None, max_length=128),
     before: int | None = Query(default=None, ge=0, le=500),
     after: int | None = Query(default=None, ge=0, le=500),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int | None = Query(default=None, ge=1, le=500),
     entry_ts: int = Query(default=0, ge=0),
     open_frame: int = Query(default=0, ge=0),
+    condensed: Annotated[int, Query(ge=0, le=1)] = 0,
+    display_mode: Literal["by-turn", "by-response"] = "by-turn",
+    hide_cross_session: Annotated[int, Query(ge=0, le=1)] = 0,
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     order_ids: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
@@ -4027,6 +4058,7 @@ async def history(
     # defaults to 0, and every row keeps today's serve-stamp and today's bytes
     # (plus the additive ``ts_source: served``, which an old reader ignores).
     # The matching feature key is ``entry_ts`` in ``GET /v1/capabilities``' ``features``.
+    eff_limit = (CONDENSED_DEFAULT_LIMIT if condensed else 100) if limit is None else limit
     async with (
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
@@ -4038,9 +4070,12 @@ async def history(
                 around_id=around_id,
                 before=before,
                 after=after,
-                limit=limit,
+                limit=eff_limit,
                 entry_times=bool(entry_ts),
                 open_frame=bool(open_frame),
+                condensed=bool(condensed),
+                display_mode=display_mode,
+                hide_cross_session=bool(hide_cross_session),
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=bool(peer_journal_source),
                 # Passed explicitly rather than unpacked: ``None`` IS "absent"
@@ -4051,6 +4086,53 @@ async def history(
                 expected_journal_generation=expected_journal_generation,
                 **supplement_read_options(bool(supplements)),
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
+            )
+        )
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/history/span",
+    response_model=CRUDResponse[HistorySpanPage],
+)
+async def history_span(
+    session_id: str,
+    request: Request,
+    from_id: str = Query(..., min_length=1, max_length=128),
+    to_id: str = Query(..., min_length=1, max_length=128),
+    after_id: str | None = Query(default=None, min_length=1, max_length=128),
+    limit: int = Query(default=SPAN_DEFAULT_LIMIT, ge=1, le=SPAN_MAX_LIMIT),
+    max_bytes: int = Query(
+        default=SPAN_DEFAULT_MAX_BYTES, ge=SPAN_MIN_MAX_BYTES, le=SPAN_MAX_MAX_BYTES
+    ),
+    entry_ts: int = Query(default=0, ge=0),
+    journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
+    supplements: int = Query(default=0, ge=0),
+    inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
+    diff_bindings: Annotated[int, Query(ge=0, le=1)] = 0,
+):
+    """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand.
+
+    Sits behind the exact same desktop admission door as ``/history`` and
+    ``/history/rows/{ref}``: bearer auth, session placement, read admission,
+    and draft tolerance. ``entry_ts`` is accepted for symmetry with ``/history``
+    (local journal rows always carry ``ts_source: "entry"``).
+    """
+    _ = entry_ts
+    async with (
+        errors(request),
+        host(request).session(session_id, read=True, allow_draft=True) as bridge,
+    ):
+        return reply(
+            await bridge.history_span(
+                from_id=from_id,
+                to_id=to_id,
+                after_id=after_id,
+                limit=limit,
+                max_bytes=max_bytes,
+                journal_order=bool(journal_order),
+                **supplement_read_options(bool(supplements)),
+                **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
+                **inline_ui_opt_in(inline_ui),
             )
         )
 
@@ -7264,6 +7346,9 @@ async def events(
     frontend_replace: int = Query(default=0, ge=0),
     entry_ts: int = Query(default=0, ge=0),
     open_frame: int = Query(default=0, ge=0),
+    condensed: Annotated[int, Query(ge=0, le=1)] = 0,
+    display_mode: Literal["by-turn", "by-response"] = "by-turn",
+    hide_cross_session: Annotated[int, Query(ge=0, le=1)] = 0,
     journal_order: Annotated[int, Query(ge=0, le=1)] = 0,
     order_ids: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
@@ -7279,7 +7364,7 @@ async def events(
     scope = getattr(request, "scope", None)
     ingress_trace = (
         scope.get(early_paint_hold.TRACE_SCOPE_KEY)
-        if open_trace.enabled() and scope is not None and open_frame == 1
+        if open_trace.enabled() and scope is not None and (open_frame == 1 or condensed == 1)
         else None
     )
     if ingress_trace is not None:
@@ -7425,6 +7510,9 @@ async def events(
                     after_seq=after_seq,
                     entry_times=bool(entry_ts),
                     open_frame=bool(open_frame),
+                    condensed=bool(condensed),
+                    display_mode=display_mode,
+                    hide_cross_session=bool(hide_cross_session),
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
                     peer_journal_source=bool(peer_journal_source),

@@ -122,6 +122,14 @@ from local_operator.session.delta_merge import (
     mergeable_delta_key,
     mergeable_snapshot_key,
 )
+from local_operator.session.condensed_reader import (
+    CONDENSED_DEFAULT_LIMIT,
+    CONDENSED_MAX_LIMIT,
+    SPAN_DEFAULT_LIMIT,
+    SPAN_DEFAULT_MAX_BYTES,
+    read_condensed_page,
+    read_history_span,
+)
 from local_operator.session.errors import MoveIndeterminate
 from local_operator.session.frontend_state import (
     FrontendSync,
@@ -4302,6 +4310,9 @@ class DesktopSessionBridge:
         *,
         entry_times: bool = False,
         open_frame: bool = False,
+        condensed: bool = False,
+        display_mode: Literal["by-turn", "by-response"] = "by-turn",
+        hide_cross_session: bool = False,
         journal_order: bool = False,
         order_ids: list[str] | None = None,
         peer_journal_source: bool = False,
@@ -4316,138 +4327,55 @@ class DesktopSessionBridge:
         ``on_capture`` is called with the frame's ``seq`` the instant the state
         and watermark are captured, BEFORE the off-loop build (see the capture
         comment below); ``events`` uses it to stop evicting a pre-open queue.
+
+        PARALLEL OFF-LOOP READS BEFORE ATOMIC CAPTURE. Attention refresh,
+        history page read, cold-ask index read, and stored title fallback are
+        independent read-only off-loop operations. Running them concurrently via
+        ``asyncio.gather`` eliminates their serial latency sum before the
+        synchronous, zero-await ``_capture_wire_state()`` + ``(sequence, epoch)``
+        + ``on_capture(seq)`` watermark step.
         """
-        # THE FRAME'S DEADLINE STARTS HERE, at the request, not at its own read:
-        # everything this method does before the page (the attention glance, the
-        # canonical state) is time the renderer pays for too, so it comes out of
-        # the same budget rather than being spent on top of it.
         started = time.monotonic()
-        # Local to this snapshot, even when its attention refresh or history
-        # read shares work with a concurrent open of the same bridge.
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
-        # Decorative, so a busy or damaged receipt sidecar cannot stop a
-        # conversation from OPENING. Before this field existed the snapshot
-        # never touched `attention.db`; letting it raise here turned routine
-        # write contention into a failure of the primary read path. The last
-        # known state is kept rather than blanked -- it is what the previous
-        # successful poll actually saw.
-        #
-        # AND IT IS NO LONGER WAITED ON PAST A GLANCE (B-F6). The store is the
-        # most contended file on the machine (~25 sessions publish into it with
-        # ``BEGIN IMMEDIATE``), and since the WAL adoption a writer no longer
-        # blocks its readers: a reader takes a snapshot and proceeds even while
-        # the write lock is held. Writer-against-writer serialization remains,
-        # which is what the store's own bounded retry budget (two 5 s windows,
-        # ~10.2 s worst case) is sized for -- and the wait below stays
-        # deliberately shorter than even that: an uncontended read answers in
-        # ~1 ms, so the ordinary open still carries fresh receipts; a contended
-        # one serves the last known state now and the refresh publishes the
-        # ``attention`` frame the renderer already consumes when it lands.
-        # Shielded so the refresh survives the snapshot giving up on it.
-        refresh = self._shared_attention_refresh()
-        try:
-            await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)
-        except TimeoutError:
-            self.attention_served_stale = True
-        except (sqlite3.Error, OSError):
-            pass
-        if open_trace.enabled():
-            open_trace.mark(
-                "a.snap.attention",
-                (time.monotonic() - started) * 1000,
-                session=self.session_id,
-                **trace_fields,
-            )
-        # THE GATE READS THE STORE'S OWN FIELD RATHER THAN A STATE CLONE, because
-        # the clone is now taken LAST (see the watermark note above the return).
-        # ``self.remote.frontend_state`` is the store object itself
-        # (``session/attached.py``) and ``history_cursor`` is a real field on it,
-        # so this is the same predicate the clone answered.
         remote = self.remote
-        # ``_canonical_state``, NOT ``remote.frontend_state``: on an
-        # ``AttachedSession`` that property is a deep clone of every job (the
-        # serve stall's second on-loop cost, measured ~1 s for a 2,000-job
-        # roster), paid here for one string.
         cursor = self._canonical_state().history_cursor if remote is not None else None
-        history: dict[str, Any] = {"entries": [], "has_more": False, "cursor_missing": False}
-        # The gate is about the STATE, not about bounding the page, and the empty
-        # page it produces is a signal a reader ACTS on: "no history cursor, so
-        # reconcile through /history". That promise lives in the other repository
-        # (``local-operator-ui`` reconciles on an empty page or ``cursor_missing``),
-        # which is why it is stated here and in ``docs/DESKTOP_API.md`` rather than
-        # left to be inferred -- and why this branch is the one place where the
-        # snapshot still serves something not derived from the journal.
-        #
-        # A COLD FACADE GETS THE PAGE TOO. Its state has no cursor by
-        # construction (nothing refreshed it from a live session), so the gate
-        # above skipped the page on every cold open and first paint became this
-        # frame PLUS a serial ``/history`` round trip for the very same tail.
-        # The page served here IS that tail (``history()``, the method the route
-        # calls), so the reader loses nothing by painting from it; a renderer
-        # that sees a non-empty page beside ``cold_reason`` knows this backend
-        # fills it and skips the duplicate fetch, and an older one reconciles
-        # on an empty page only, which a cold open with rows no longer is.
-        # A PEER'S PAGE IS SERVED WHATEVER THE CURSOR SAYS, and the difference is
-        # where the rows come from. The cursor gate above exists because this method
-        # must not bound the page it reads from the journal by a FRONTEND watermark
-        # -- so when a live owner has published no cursor yet, the honest answer is
-        # to serve nothing and let the reader reconcile. A conversation on another
-        # device has no journal here at all: its page is the WIRE's own window
-        # (``_remote_history``), which is the same rows the paired state was built
-        # from, so there is nothing that could be "inconsistent" with a cursor that
-        # does not exist yet -- and gating it means every first open of a peer's row
-        # pays a second round trip (``/history``) for the transcript the click had
-        # already asked for. Merging is by row id on both sides, which is the rule a
-        # live local owner's snapshot already relies on.
-        if (
+        want_history = bool(
             journal_order
             or cursor
             or (remote is not None and (remote.is_cold or self.remote_row is not None))
-        ):
-            # THE PAGE IS THE JOURNAL'S TAIL. Its upper bound is NOT the frontend
-            # cursor above, and that is the fix rather than a detail: this is a
-            # read of the TRANSCRIPT, while ``history_cursor`` is a FRONTEND
-            # refresh watermark -- ``transcript.entries()[-1].id`` as of the
-            # owning store's last ``refresh_from_session``
-            # (``frontend_state.py``), which a turn advances only at its message,
-            # tool and turn boundaries and which a checkpoint persists verbatim.
-            #
-            # Bounding one source's read by another source's watermark silently
-            # LOSES rows. Any row durable past the watermark is outside the page,
-            # and because the bound row itself is still on disk
-            # ``read_transcript_page`` reports no ``cursor_missing`` -- so a
-            # reader that reconciles only for an empty page or a missing cursor
-            # (the desktop client does exactly that) accepts the short page as
-            # complete and never learns the rows exist. Measured on the reported
-            # flow: a steer drained mid-turn pins the watermark at the steer row,
-            # every later row of that turn is then outside the page, and the user
-            # sees a transcript that stops at their own steer. A viewer that lost
-            # its owner (`_can_go_cold`) or a state restored from a checkpoint
-            # that predates the rows reaches the same short page with no error.
-            #
-            # The cursor keeps its real job, and one job only: it is the
-            # ``live_cursor`` DEDUPE watermark on the wire, telling a reader which
-            # rows the paired frontend state has already accounted for. It is not
-            # a pairing field for this read and never was one that needed the
-            # truncation -- ``/history`` serves this very same unbounded tail, so
-            # the page and the state were already paired on rows, not on the
-            # bound. Nothing is dropped from the contract by not cutting at it,
-            # and reads stay bounded by their OWN source's cut: see
-            # ``read_transcript_page`` for the inclusive-boundary rule it still
-            # applies when a caller asks for one.
-            history = await self.history(
+        )
+
+        async def _wait_attention() -> None:
+            refresh = self._shared_attention_refresh()
+            try:
+                await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)
+            except TimeoutError:
+                self.attention_served_stale = True
+            except (sqlite3.Error, OSError):
+                pass
+            if open_trace.enabled():
+                open_trace.mark(
+                    "a.snap.attention",
+                    (time.monotonic() - started) * 1000,
+                    session=self.session_id,
+                    **trace_fields,
+                )
+
+        async def _read_history() -> dict[str, Any]:
+            if not want_history:
+                return {"entries": [], "has_more": False, "cursor_missing": False}
+            page = await self.history(
+                limit=CONDENSED_DEFAULT_LIMIT if condensed else 100,
                 entry_times=entry_times,
                 open_frame=open_frame,
+                condensed=condensed,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                snapshot_budget=True,
                 **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                 peer_journal_source=peer_journal_source,
                 **supplement_read_options(supplements),
-                # Only when declared, like supplements: a forwarding path that
-                # predates the flag keeps its exact call shape.
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
-                # THE SNAPSHOT'S OWN BUDGET, measured from the request: the frame
-                # read may spend what REMAINS of it on facts and nothing more. See
-                # ``open_frame.OPEN_FRAME_SNAPSHOT_BUDGET_S`` for the figure and
-                # why the renderer's own paint time is the reason for it.
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
                 **inline_ui_opt_in(inline_ui),
             )
@@ -4458,55 +4386,16 @@ class DesktopSessionBridge:
                     session=self.session_id,
                     **trace_fields,
                 )
-        # THE WATERMARK IS READ WITH THE STATE IT DESCRIBES, AND NOTHING AWAITS
-        # BETWEEN THEM. Both reads used to sit ABOVE the ``history()`` await, so
-        # this frame's ``seq`` was a watermark older than the last suspension in
-        # its own construction -- and a subscriber that dropped everything at or
-        # below it would have dropped frames the snapshot does not contain.
-        #
-        # THE CAPTURE IS ATOMIC; THE BUILD IS NOT ON THE LOOP (serve stall,
-        # 2026-11-15). The state is captured BY REFERENCE (``_capture_wire_state``,
-        # O(1)) in the same synchronous step as ``self.sequence`` -- so every
-        # frame published before the capture is ``<= seq`` and inside the
-        # captured state, exactly as before. The clone and ``sync_wire_payload``
-        # (seconds on a large session, which held the loop until ``/health``
-        # timed out) then run on the snapshot pool, and the loop keeps
-        # publishing meanwhile. Those frames are ``> seq`` -- NOT in this
-        # snapshot -- and must reach the subscriber after it: ``on_capture``
-        # lets ``events`` drain the superseded frames at the capture instant
-        # and switch the queue's overflow policy from eviction to backpressure
-        # (``DesktopSubscription.captured``), and its post-snapshot drain keeps
-        # every frame above the watermark. The captured object never changes
-        # (the store installs new objects; see
-        # ``FrontendStateStore.state_reference``), so the worker serializes the
-        # state AS OF the watermark however long it takes.
-        # ``tests/unit/server/test_desktop_sessions.py`` pins the capture order;
-        # ``tests/unit/server/test_desktop_snapshot_off_loop.py`` pins the
-        # off-loop build and the frames published during it.
-        # COLD ASK ROWS COME FROM THE DURABLE INDEX (#1363 QA Q-1, SA-D8).
-        #
-        # A COLD FACADE'S ASK FOLD IS NOT DERIVABLE AND NOT TRUSTWORTHY. Two
-        # shapes reach here and both were the bug: a retained viewer that went
-        # cold keeps the LAST canonical state it was handed (``_go_cold`` keeps
-        # the conversation on screen), so its ``asks`` still say ``open`` long
-        # after the ask settled; and a fresh cold facade carries no asks at all,
-        # so a settled receipt never reaches the card. Neither can be repaired
-        # from the runtime — there is none — while the DURABLE answer is already
-        # on this disk: ``<config_dir>/asks/<sid>.json`` is what the cold door
-        # writes and what ``GET /v1/desktop/asks`` reads, and this method's own
-        # ``cold`` verdict is exactly "no verified owner to ask".
-        #
-        # READ BEFORE THE CAPTURE, and that ordering is the contract above rather
-        # than tidiness: no await may sit between the state capture and the
-        # watermark read, or a subscriber's queued frame could be dropped as
-        # superseded on a watermark that never contained it. ``_cold_ask_rows`` is
-        # the one await, so it happens first. An index with no entry for this
-        # session leaves the facade's own values alone: absence of the file is
-        # "this conversation has no queued-ask entry", not a claim that its queue
-        # is empty, and a runtime that never ran the engine must keep reading as a
-        # host that cannot answer (``asks_open`` absent).
-        cold_asks = await self._cold_ask_rows()
-        stored_title = await self._stored_title_fallback()
+            return page
+
+        _, history, cold_asks, stored_title = await asyncio.gather(
+            _wait_attention(),
+            _read_history(),
+            self._cold_ask_rows(),
+            self._stored_title_fallback(),
+        )
+        # ATOMIC WATERMARK CAPTURE: zero awaits between state capture, cold
+        # verdict, (sequence, epoch) read, and ``on_capture(seq)``.
         capture = self._capture_wire_state()
         # THE VERDICT IS ASKED AGAIN HERE, not carried over (review round 1, m1).
         # The read above yields the loop twice, and a facade can finish a resync
@@ -4631,6 +4520,141 @@ class DesktopSessionBridge:
         record = getattr(self.remote, "_runtime_record", None)
         return record is None or negotiated(record.capabilities, True)
 
+    def _is_tail_live(self) -> bool:
+        """Whether this session currently has an active/unsettled tail run.
+
+        When True, condensed reads leave the newest run raw (uncondensed) so
+        streaming, waiting, or parked ask/approval rows never collapse.
+        """
+        remote = self.remote
+        if remote is None or getattr(remote, "is_cold", False):
+            return False
+        try:
+            st = self._canonical_state()
+        except Exception:  # noqa: BLE001
+            return False
+        if bool(getattr(st, "streaming", False)):
+            return True
+        if getattr(st, "pending_gate", None) is not None:
+            return True
+        asks = getattr(st, "asks", None)
+        if isinstance(asks, list) and any(
+            getattr(a, "status", None) in ("open", "pending") for a in asks
+        ):
+            return True
+        return False
+
+    async def _condensed_history(
+        self,
+        *,
+        before_id: str | None,
+        around_id: str | None,
+        limit: int,
+        open_frame: bool,
+        display_mode: Literal["by-turn", "by-response"],
+        hide_cross_session: bool,
+        journal_order: bool,
+        order_ids: list[str] | None,
+        supplements: bool,
+        diff_bindings: bool,
+        inline_ui: bool,
+        snapshot_budget: bool,
+    ) -> dict[str, Any]:
+        """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
+
+        Schedules background v9 index refresh whenever the read took the cold
+        streaming fallback or an append-prefix hybrid; ``transcript_index``
+        automatically defers that refresh past any active ``hold_paint``.
+        """
+        result = await asyncio.to_thread(
+            read_condensed_page,
+            self.root / "sessions" / self.session_id,
+            before_id=before_id,
+            around_id=around_id,
+            limit_turns=min(limit, CONDENSED_MAX_LIMIT),
+            display_mode=display_mode,
+            hide_cross_session=hide_cross_session,
+            live=self._is_tail_live(),
+            session_id=self.session_id,
+            journal_order=journal_order,
+            order_ids=order_ids,
+            supplements=self._can_paint_supplements(supplements),
+            diff_bindings=diff_bindings,
+            inline_ui=inline_ui,
+            snapshot_budget=snapshot_budget,
+        )
+        if result.needs_index_refresh:
+            transcript_index.start_refresh(self.root, self.session_id)
+        answer: dict[str, Any] = {
+            "entries": result.entries,
+            "has_more": result.has_more,
+            "cursor_missing": result.cursor_missing,
+            "has_newer": result.has_newer,
+            "condensed": True,
+            "condensed_state": result.condensed_state,
+            "collapsed_segments": result.collapsed_segments,
+            "next_before_id": result.next_before_id,
+        }
+        if open_frame:
+            answer["runs"] = []
+            answer["runs_state"] = "ready" if result.condensed_state == "indexed" else "building"
+            answer["head_cut"] = False
+        if journal_order:
+            answer["journal_order_state"] = result.journal_order_state or "building"
+            if result.journal_generation is not None:
+                answer["journal_generation"] = result.journal_generation
+            if result.journal_ordinals is not None:
+                answer["journal_ordinals"] = result.journal_ordinals
+            if result.journal_missing_ids is not None:
+                answer["journal_missing_ids"] = result.journal_missing_ids
+        if result.inline_ui is not None:
+            answer["inline_ui"] = result.inline_ui
+        return answer
+
+    async def history_span(
+        self,
+        *,
+        from_id: str,
+        to_id: str,
+        after_id: str | None = None,
+        limit: int = SPAN_DEFAULT_LIMIT,
+        max_bytes: int = SPAN_DEFAULT_MAX_BYTES,
+        journal_order: bool = False,
+        supplements: bool = False,
+        diff_bindings: bool = False,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand."""
+        if self.remote_row is not None:
+            raise ValueError("history spans are served for local sessions only")
+        result = await asyncio.to_thread(
+            read_history_span,
+            self.root / "sessions" / self.session_id,
+            from_id=from_id,
+            to_id=to_id,
+            after_id=after_id,
+            limit=limit,
+            max_bytes=max_bytes,
+            session_id=self.session_id,
+            journal_order=journal_order,
+            supplements=self._can_paint_supplements(supplements),
+            diff_bindings=diff_bindings,
+            inline_ui=inline_ui,
+        )
+        answer: dict[str, Any] = {
+            "entries": result.entries,
+            "has_more_in_span": result.has_more_in_span,
+            "next_after_id": result.next_after_id,
+            "remaining_rows": result.remaining_rows,
+        }
+        if journal_order and result.journal_order_state is not None:
+            answer["journal_order_state"] = result.journal_order_state
+            if result.journal_generation is not None:
+                answer["journal_generation"] = result.journal_generation
+        if result.inline_ui is not None:
+            answer["inline_ui"] = result.inline_ui
+        return answer
+
     async def history(
         self,
         *,
@@ -4642,6 +4666,10 @@ class DesktopSessionBridge:
         limit: int = 100,
         entry_times: bool = False,
         open_frame: bool = False,
+        condensed: bool = False,
+        display_mode: Literal["by-turn", "by-response"] = "by-turn",
+        hide_cross_session: bool = False,
+        snapshot_budget: bool = False,
         journal_order: bool = False,
         order_ids: list[str] | None = None,
         peer_journal_source: bool = False,
@@ -4743,6 +4771,43 @@ class DesktopSessionBridge:
                 source_read=source_read,
                 order_ids=order_ids or [],
                 expected_generation=expected_journal_generation,
+            )
+        if condensed:
+            if self.remote_row is not None:
+                # Peer sessions do not serve condensed spans in Phase 1: fall
+                # back seamlessly to the existing peer page and signal
+                # ``condensed_state="unsupported"``.
+                peer_page = await self.history(
+                    before_id=before_id,
+                    through_id=through_id,
+                    around_id=around_id,
+                    before=before,
+                    after=after,
+                    limit=limit,
+                    entry_times=entry_times,
+                    open_frame=open_frame,
+                    journal_order=journal_order,
+                    order_ids=order_ids,
+                    peer_journal_source=peer_journal_source,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    deadline=deadline,
+                    inline_ui=inline_ui,
+                )
+                return {**peer_page, "condensed": False, "condensed_state": "unsupported"}
+            return await self._condensed_history(
+                before_id=before_id,
+                around_id=around_id,
+                limit=limit,
+                open_frame=open_frame,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                journal_order=journal_order,
+                order_ids=order_ids,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                snapshot_budget=snapshot_budget,
             )
         if open_frame:
             # A PEER'S FRAME IS BUILT BY ITS OWNER, AND THE FLAG NOW TRAVELS WITH
@@ -5225,7 +5290,7 @@ class DesktopSessionBridge:
                 break
             if (
                 len(paintable_rows) >= OPEN_FRAME_MAX_ROWS
-                or served_bytes(paintable_rows) >= OPEN_FRAME_MAX_BYTES
+                or served_bytes(paintable_rows, memo=strip_memo) >= OPEN_FRAME_MAX_BYTES
             ):
                 break
             if not page.has_more:
@@ -7636,6 +7701,9 @@ class DesktopSessionBridge:
         after_seq: int,
         entry_times: bool = False,
         open_frame: bool = False,
+        condensed: bool = False,
+        display_mode: Literal["by-turn", "by-response"] = "by-turn",
+        hide_cross_session: bool = False,
         journal_order: bool = False,
         order_ids: list[str] | None = None,
         peer_journal_source: bool = False,
@@ -7733,6 +7801,9 @@ class DesktopSessionBridge:
                 return await self.snapshot(
                     entry_times=entry_times,
                     open_frame=open_frame,
+                    condensed=condensed,
+                    display_mode=display_mode,
+                    hide_cross_session=hide_cross_session,
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     peer_journal_source=peer_journal_source,
                     **supplement_read_options(sub.supplements),

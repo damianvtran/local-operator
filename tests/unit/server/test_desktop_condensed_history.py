@@ -1,0 +1,452 @@
+"""HTTP + SSE integration tests for condensed transcript loading and /history/span."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import MutableMapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from local_operator.config import ConfigManager
+from local_operator.server.features import DESKTOP_ONLY_FEATURES, feature_flags
+from local_operator.server.routes import capabilities, desktop_sessions
+from local_operator.server.utils.desktop_sessions import DesktopSessions
+from local_operator.session import (
+    index_read_model,
+    page_cache,
+    replay_cache,
+    transcript_index as ti,
+)
+from local_operator.session.transcript import TRANSCRIPT_FILENAME, TranscriptEntry
+
+TOKEN = "synthetic-condensed-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    page_cache.reset_page_cache()
+    replay_cache.replay_cache().clear()
+    yield
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    page_cache.reset_page_cache()
+    replay_cache.replay_cache().clear()
+
+
+def _line(entry_id: str, ts: float, etype: str, payload: dict[str, Any]) -> bytes:
+    return (
+        TranscriptEntry(id=entry_id, ts=ts, type=etype, payload=payload).to_json().encode("utf-8")
+        + b"\n"
+    )
+
+
+def _make_dense_journal(
+    root: Path,
+    sid: str,
+    *,
+    turns: int = 4,
+    tools_per_turn: int = 3,
+    with_narration: bool = False,
+    with_cross_session: bool = False,
+    unsettled_tail: bool = False,
+) -> Path:
+    sdir = root / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    lines: list[bytes] = []
+    for i in range(turns):
+        t = 1_700_000_000.0 + i * 100.0
+        lines.append(
+            _line(
+                f"u-{i}",
+                t,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": f"Prompt {i}"}]},
+            )
+        )
+        lines.append(
+            _line(
+                f"att-s-{i}",
+                t + 0.1,
+                "custom",
+                {"custom_type": "attention_started", "details": {"turn": i}},
+            )
+        )
+        for k in range(tools_per_turn):
+            cid = f"c-{i}-{k}"
+            tname = "send" if (with_cross_session and k == 0) else "bash"
+            args = (
+                {"to": "peer-x", "text": "hi"}
+                if tname == "send"
+                else {"op": "run", "cmd": f"cmd {k}"}
+            )
+            # Mid-turn narration on a tool-calling assistant row collapses in
+            # ``by-turn`` mode and stays visible in ``by-response`` mode.
+            narr_content: list[dict[str, Any]] = (
+                [{"type": "text", "text": f"Thinking {i}"}]
+                if (with_narration and k == 1)
+                else []
+            )
+            ac_id = f"narr-{i}" if (with_narration and k == 1) else f"ac-{i}-{k}"
+            lines.append(
+                _line(
+                    ac_id,
+                    t + 1.0 + k * 2.0,
+                    "message",
+                    {
+                        "role": "assistant",
+                        "content": narr_content,
+                        "tool_calls": [{"id": cid, "name": tname, "arguments": args}],
+                    },
+                )
+            )
+            lines.append(
+                _line(
+                    f"tr-{i}-{k}",
+                    t + 2.0 + k * 2.0,
+                    "message",
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "tool_name": tname,
+                        "content": [{"type": "text", "text": f"result {i}-{k}"}],
+                        "is_error": False,
+                        "provider_payload": {"duration_s": 1.5},
+                    },
+                )
+            )
+        is_tail = i == turns - 1
+        if not (unsettled_tail and is_tail):
+            lines.append(
+                _line(
+                    f"ans-{i}",
+                    t + 60.0,
+                    "message",
+                    {"role": "assistant", "content": [{"type": "text", "text": f"Answer {i}"}]},
+                )
+            )
+            lines.append(
+                _line(
+                    f"att-e-{i}",
+                    t + 60.5,
+                    "custom",
+                    {
+                        "custom_type": "completion_attention",
+                        "details": {"anchor": f"ans-{i}", "kind": "closed"},
+                    },
+                )
+            )
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+    return sdir
+
+
+def _build_app(root: Path) -> tuple[FastAPI, DesktopSessions]:
+    app = FastAPI()
+    app.include_router(capabilities.router)
+    app.include_router(desktop_sessions.router)
+    pool = DesktopSessions(root)
+    app.state.desktop_sessions = pool
+    app.state.config_manager = ConfigManager(config_dir=root)
+    return app, pool
+
+
+def _index_session(root: Path, sid: str) -> None:
+    idx = ti.refresh_index(root, sid)
+    assert idx is not None
+    assert index_read_model.publish(root, sid, idx)
+    ti._reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_capabilities_advertises_condensed_history_desktop_only(tmp_path: Path) -> None:
+    """GET /v1/capabilities advertises condensed_history: 1 and marks it desktop-only."""
+    app, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/v1/capabilities")
+    assert resp.status_code == 200
+    features = resp.json()["result"]["features"]
+    assert features["condensed_history"] == 1
+    assert feature_flags()["condensed_history"] == 1
+    assert "condensed_history" in DESKTOP_ONLY_FEATURES
+
+
+@pytest.mark.asyncio
+async def test_legacy_condensed_zero_omits_all_condensed_keys(tmp_path: Path) -> None:
+    """Negative control: condensed=0 (and omitted) returns zero condensed keys on the wire."""
+    sid = "c0de00000001"
+    _make_dense_journal(tmp_path, sid, turns=2, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    app, _ = _build_app(tmp_path)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        omitted = await client.get(f"/v1/desktop/sessions/{sid}/history", headers=AUTH)
+        explicit_zero = await client.get(
+            f"/v1/desktop/sessions/{sid}/history?condensed=0", headers=AUTH
+        )
+        snap = await client.get(f"/v1/desktop/sessions/{sid}", headers=AUTH)
+
+    assert omitted.status_code == 200
+    assert explicit_zero.status_code == 200
+    assert snap.status_code == 200
+    res_omitted = omitted.json()["result"]
+    res_zero = explicit_zero.json()["result"]
+    snap_hist = snap.json()["result"]["payload"]["history"]
+    assert res_omitted == res_zero
+    for key in ("condensed", "condensed_state", "collapsed_segments", "next_before_id"):
+        assert key not in res_omitted
+        assert key not in res_zero
+        assert key not in snap_hist
+
+
+@pytest.mark.asyncio
+async def test_http_snapshot_history_and_span_round_trip(tmp_path: Path) -> None:
+    """GET snapshot, /history, and /history/span work end-to-end with exact condensed contract."""
+    sid = "c0de00000002"
+    _make_dense_journal(tmp_path, sid, turns=5, tools_per_turn=3)
+    _index_session(tmp_path, sid)
+    app, _ = _build_app(tmp_path)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        snap_resp = await client.get(
+            f"/v1/desktop/sessions/{sid}?condensed=1&journal_order=1", headers=AUTH
+        )
+        assert snap_resp.status_code == 200
+        hist = snap_resp.json()["result"]["payload"]["history"]
+        assert hist["condensed"] is True
+        assert hist["condensed_state"] == "indexed"
+        assert hist["journal_order_state"] == "ready"
+        assert len(hist["collapsed_segments"]) == 5
+        assert [e["id"] for e in hist["entries"]] == [
+            item for i in range(5) for item in (f"u-{i}", f"ans-{i}", f"att-e-{i}")
+        ]
+
+        # Lazy expand the middle collapsed segment via GET .../history/span!
+        seg2 = [s for s in hist["collapsed_segments"] if s["run_key"] == "ans-2"][0]
+        assert seg2["span_start_id"] == "ac-2-0"
+        assert seg2["span_end_id"] == "tr-2-2"
+        span_resp = await client.get(
+            f"/v1/desktop/sessions/{sid}/history/span",
+            params={
+                "from_id": seg2["span_start_id"],
+                "to_id": seg2["span_end_id"],
+                "journal_order": 1,
+            },
+            headers=AUTH,
+        )
+        assert span_resp.status_code == 200
+        span = span_resp.json()["result"]
+        assert span["has_more_in_span"] is False
+        assert span["remaining_rows"] == 0
+        assert span["journal_order_state"] == "ready"
+        assert [e["id"] for e in span["entries"]] == [
+            "ac-2-0",
+            "tr-2-0",
+            "ac-2-1",
+            "tr-2-1",
+            "ac-2-2",
+            "tr-2-2",
+        ]
+
+        # Backward condensed paging via /history?condensed=1&limit=2
+        p1 = await client.get(
+            f"/v1/desktop/sessions/{sid}/history?condensed=1&limit=2&journal_order=1",
+            headers=AUTH,
+        )
+        assert p1.status_code == 200
+        r1 = p1.json()["result"]
+        assert r1["has_more"] is True
+        assert r1["next_before_id"] == "u-3"
+        p2 = await client.get(
+            f"/v1/desktop/sessions/{sid}/history",
+            params={
+                "condensed": 1,
+                "limit": 2,
+                "before_id": r1["next_before_id"],
+                "journal_order": 1,
+            },
+            headers=AUTH,
+        )
+        assert p2.status_code == 200
+        r2 = p2.json()["result"]
+        assert [e["id"] for e in r2["entries"]] == [
+            "u-1",
+            "ans-1",
+            "att-e-1",
+            "u-2",
+            "ans-2",
+            "att-e-2",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_display_mode_by_turn_vs_by_response_and_hide_cross_session(tmp_path: Path) -> None:
+    """display_mode toggles narration; hide_cross_session adjusts cross-session counts."""
+    sid = "c0de00000003"
+    _make_dense_journal(
+        tmp_path, sid, turns=2, tools_per_turn=3, with_narration=True, with_cross_session=True
+    )
+    _index_session(tmp_path, sid)
+    app, _ = _build_app(tmp_path)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        by_turn = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&display_mode=by-turn",
+                headers=AUTH,
+            )
+        ).json()["result"]
+        by_resp = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&display_mode=by-response",
+                headers=AUTH,
+            )
+        ).json()["result"]
+        hidden = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    turn_ids = {e["id"] for e in by_turn["entries"]}
+    resp_ids = {e["id"] for e in by_resp["entries"]}
+    assert "narr-0" not in turn_ids and "narr-1" not in turn_ids
+    assert "narr-0" in resp_ids and "narr-1" in resp_ids
+    assert any(s["has_narration_rows"] for s in by_turn["collapsed_segments"])
+
+    # With hide_cross_session=0: 3 actions (1 send + 2 bash) and cross_session_action_count=1.
+    seg_default = [s for s in by_turn["collapsed_segments"] if s["run_key"] == "ans-1"][0]
+    assert seg_default["action_count"] == 3
+    assert seg_default["cross_session_action_count"] == 1
+
+    # With hide_cross_session=1: action_count drops to 2 and delta zeros to avoid double-subtract.
+    seg_hidden = [s for s in hidden["collapsed_segments"] if s["run_key"] == "ans-1"][0]
+    assert seg_hidden["action_count"] == 2
+    assert seg_hidden["cross_session_action_count"] == 0
+    assert all(b["name"] != "send" for b in seg_hidden["action_buckets"])
+
+
+@pytest.mark.asyncio
+async def test_unsettled_tail_stays_raw_while_older_turns_stay_collapsed(tmp_path: Path) -> None:
+    """An unsettled tail run is never collapsed; settled runs above it stay collapsed."""
+    sid = "c0de00000004"
+    _make_dense_journal(tmp_path, sid, turns=3, tools_per_turn=3, unsettled_tail=True)
+    _index_session(tmp_path, sid)
+    app, _ = _build_app(tmp_path)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&journal_order=1", headers=AUTH
+            )
+        ).json()["result"]
+
+    entry_ids = [e["id"] for e in res["entries"]]
+    # Tail run (turn 2) is unsettled -> all tool rows arrive verbatim in entries!
+    assert "u-2" in entry_ids
+    for k in range(3):
+        assert f"ac-2-{k}" in entry_ids
+        assert f"tr-2-{k}" in entry_ids
+    # Settled runs 0 and 1 stay collapsed!
+    seg_keys = {s["run_key"] for s in res["collapsed_segments"]}
+    assert seg_keys == {"ans-0", "ans-1"}
+    assert "tr-0-0" not in entry_ids
+    assert "tr-1-0" not in entry_ids
+
+
+@pytest.mark.asyncio
+async def test_sse_events_condensed_snapshot_and_parallel_watermark_atomicity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SSE /events delivers condensed snapshot and preserves atomic watermark capture."""
+    sid = "c0de00000005"
+    _make_dense_journal(tmp_path, sid, turns=3, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+
+    # 1. Verify SSE route delivers open + condensed snapshot over real ASGI transport.
+    app, _ = _build_app(tmp_path)
+    frames: list[dict[str, Any]] = []
+    disconnected = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message["type"] == "http.response.body":
+            chunk = message.get("body", b"").decode("utf-8", errors="replace")
+            for line in chunk.splitlines():
+                if line.startswith("data: "):
+                    frames.append(json.loads(line[6:]))
+            if len(frames) >= 2:
+                disconnected.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/v1/desktop/sessions/{sid}/events",
+        "raw_path": f"/v1/desktop/sessions/{sid}/events".encode("ascii"),
+        "query_string": b"condensed=1&journal_order=1",
+        "headers": [(b"authorization", f"Bearer {TOKEN}".encode("ascii"))],
+        "client": ("127.0.0.1", 0),
+        "server": ("test", 80),
+    }
+    sse_task = asyncio.create_task(app(scope, _receive, _send))
+    await asyncio.wait_for(disconnected.wait(), timeout=10.0)
+    try:
+        await asyncio.wait_for(sse_task, timeout=2.0)
+    except (TimeoutError, asyncio.CancelledError):
+        sse_task.cancel()
+        try:
+            await sse_task
+        except asyncio.CancelledError:
+            pass
+    assert frames[0]["type"] == "open"
+    assert frames[1]["type"] == "snapshot"
+    snap_hist = frames[1]["payload"]["history"]
+    assert snap_hist["condensed"] is True
+    assert snap_hist["condensed_state"] == "indexed"
+    assert len(snap_hist["collapsed_segments"]) == 3
+
+    # 2. Verify parallelized snapshot() preserves strict watermark atomicity:
+    # frames published during parallel awaits (history / cold_asks / title) are
+    # <= snapshot["seq"], and frames published after capture are strictly > seq.
+    pool = DesktopSessions(tmp_path)
+    async with pool.session(sid, read=True) as bridge:
+        orig_history = bridge.history
+        published_during: list[int] = []
+
+        async def _slow_history(**kwargs: Any) -> dict[str, Any]:
+            await asyncio.sleep(0.01)
+            bridge.publish("event", {"during": "parallel_gather"})
+            published_during.append(bridge.sequence)
+            return await orig_history(**kwargs)
+
+        monkeypatch.setattr(bridge, "history", _slow_history)
+        sub = bridge.subscribe()
+        stream = bridge.events(
+            sub, epoch=bridge.epoch, after_seq=bridge.sequence, condensed=True, journal_order=True
+        )
+        opened = await anext(stream)
+        snap = await anext(stream)
+        assert opened["type"] == "open"
+        assert snap["type"] == "snapshot"
+        assert published_during and snap["seq"] >= published_during[-1]
+        bridge.publish("event", {"after": "capture"})
+        after_frame = await anext(stream)
+        assert after_frame["seq"] > snap["seq"]
+        assert after_frame["payload"] == {"after": "capture"}
+        await stream.aclose()

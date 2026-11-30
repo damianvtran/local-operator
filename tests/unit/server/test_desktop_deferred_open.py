@@ -28,7 +28,6 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Iterator
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -587,11 +586,11 @@ async def test_recovered_checkpoint_preserves_first_records_on_both_routes(
     directory = await _seed(root, turns=0)
     writer = Transcript(directory)
     # A real writer can store a nested byte lookalike newer than the checkpoint.
-    # Keep it below the row bound so both the candidate and order phases run.
+    # Keep it below the row bound (1024) so both the candidate and order phases run.
     await writer.append_custom(
         "unrelated.synthetic", {"custom_type": FRONTEND_CHECKPOINT_CUSTOM_TYPE}
     )
-    for i in range(270):
+    for i in range(1040):
         await writer.append_message(
             Message(id=f"u{i}", role="user", content=[TextContent(text=f"question {i}")])
         )
@@ -643,7 +642,12 @@ async def test_recovered_checkpoint_preserves_first_records_on_both_routes(
                         return_value=None,
                     )
                     if arm == "eager"
-                    else nullcontext()
+                    # Exercise the unindexed continuation-recovery path even when
+                    # ``_settle_index`` published a companion for open-frame parity.
+                    else patch(
+                        "local_operator.session.replay_cache._cold_metadata_from_index",
+                        return_value=None,
+                    )
                 )
                 with control:
                     page = await client.get(
