@@ -613,3 +613,41 @@ async def test_fetched_row_serializes_body_excerpt_without_raw_body(desktop):
     summary = rows[0]["summary"]
     assert summary["body_excerpt"] == "Summary Adds inline hover previews for PR pills."
     assert "body" not in summary
+
+
+@pytest.mark.asyncio
+async def test_fetched_row_without_body_serializes_null_body_excerpt(desktop):
+    """R1-4: a cached summary lacking ``body`` serializes ``summary.body_excerpt`` as null."""
+    client, root = desktop
+    _seed_urls_session(root, ["https://github.com/o/r/pull/43"])
+    await _settled_rows(client, root)
+    ref = parse_any("https://github.com/o/r/pull/43")
+    assert ref is not None
+    assert code_requests_cache.write_entry(
+        root,
+        {
+            "pieces": {"summary": {"raw_state": "open", "title": "No body", "head_sha": "c" * 12}},
+            "summary": {
+                "state": "open",
+                "draft": False,
+                "title": "No body",
+                "head_sha": "c" * 12,
+                "head_ref": "feat/no-body",
+                "base_ref": "main",
+                "author": "damianvtran",
+                "created_at": 1759366800.0,
+                "updated_at": 1759366900.0,
+            },
+            "stale": False,
+            "checked_at": time.time(),
+            "fetched_at": time.time(),
+        },
+        ref=ref,
+    )
+    response = await client.get(f"/v1/desktop/sessions/{SESSION}/code-requests")
+    assert response.status_code == 200
+    rows = response.json()["result"]["rows"]
+    assert len(rows) == 1
+    summary = rows[0]["summary"]
+    assert summary["body_excerpt"] is None
+    assert "body" not in summary

@@ -298,19 +298,205 @@ def cooling_copy(until: float) -> str:
 #: inline PR/MR hover preview cards instead of shipping unbounded markdown bodies.
 BODY_EXCERPT_MAX_CHARS = 320
 
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_FENCED_CODE_RE = re.compile(r"(`{3,}|~{3,}).*?\1", re.DOTALL)
-_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_HTML_TAG_RE = re.compile(r"<(?:/?[A-Za-z]|![A-Za-z])[^>]*>")
-_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+# Every regex below is strictly linear-time O(N) on adversarial untrusted PR/MR
+# bodies: tag matching forbids nested ``<`` inside the tag body so failed opens
+# cannot rescan overlapping suffixes, and block-level patterns are line-anchored.
+_PAREN_OR_NL_RE = re.compile(r"[()\n]")
+_HTML_TAG_RE = re.compile(r"<(?:/?[A-Za-z]|![A-Za-z])[^<>]*>")
 _BLOCKQUOTE_RE = re.compile(r"(?m)^[ \t]*(?:>[ \t]*)+")
 _HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}(?:[ \t]+|$)")
 _LIST_MARKER_RE = re.compile(
     r"(?m)^[ \t]*(?:[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)|[-*+][ \t]+|\d+\.[ \t]+)"
 )
 _INLINE_DELIM_RE = re.compile(r"`|\*\*|__|~~")
-_WHITESPACE_RE = re.compile(r"\s+")
 _TRAILING_PUNCT = " \t\r\n,.;:!?-\u2013\u2014/\\|([{"
+
+
+def _strip_html_comments(text: str) -> str:
+    """Strip ``<!-- ... -->`` HTML comments in linear time.
+
+    Uses ``str.find`` instead of a regex so repeated unclosed ``<!--`` openers
+    cannot trigger quadratic backtracking. An unclosed ``<!--`` discards the
+    remainder of the text so half-written templates do not leak raw markup.
+    """
+    if "<!--" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        if start > pos:
+            out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end == -1:
+            # Unclosed comment: discard through EOF so raw template markup never leaks.
+            break
+        out.append(" ")
+        pos = end + 3
+    return "".join(out)
+
+
+def _parse_fence_open(line: str) -> tuple[str, int] | None:
+    """Return ``(fence_char, fence_len)`` if ``line`` opens a CommonMark fence."""
+    stripped = line.lstrip(" \t")
+    if len(stripped) < 3:
+        return None
+    char = stripped[0]
+    if char not in ("`", "~"):
+        return None
+    info = stripped.lstrip(char)
+    fence_len = len(stripped) - len(info)
+    if fence_len < 3:
+        return None
+    # CommonMark §4.5: backtick fence info strings cannot contain backticks,
+    # which also keeps inline ```` ```foo``` ```` spans at line start intact.
+    if char == "`" and "`" in info:
+        return None
+    return char, fence_len
+
+
+def _is_fence_close(line: str, fence_char: str, min_len: int) -> bool:
+    """Return True if ``line`` closes an open fence of ``(fence_char, min_len)``."""
+    stripped = line.lstrip(" \t")
+    if not stripped or stripped[0] != fence_char:
+        return False
+    rest = stripped.lstrip(fence_char)
+    return (len(stripped) - len(rest)) >= min_len and not rest.strip(" \t")
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Strip CommonMark fenced code blocks line-by-line in linear time.
+
+    Tracks the active fence character (`` ` `` or ``~``) and length so literal
+    triple backticks inside a code block cannot close the fence early and
+    swallow prose between two blocks, inline ```` ```code``` ```` spans survive,
+    and unclosed fences discard cleanly through EOF.
+    """
+    if "```" not in text and "~~~" not in text:
+        return text
+    kept: list[str] = []
+    open_char: str | None = None
+    open_len = 0
+    for line in text.splitlines():
+        if open_char is None:
+            opened = _parse_fence_open(line)
+            if opened is not None:
+                open_char, open_len = opened
+                continue
+            kept.append(line)
+        elif _is_fence_close(line, open_char, open_len):
+            open_char = None
+            open_len = 0
+    return "\n".join(kept)
+
+
+def _build_paren_map(text: str) -> dict[int, int]:
+    """Map each ``(`` index to its matching ``)`` on the same line in O(N)."""
+    stack: list[int] = []
+    matches: dict[int, int] = {}
+    for match in _PAREN_OR_NL_RE.finditer(text):
+        ch = match.group(0)
+        if ch == "(":
+            stack.append(match.start())
+        elif ch == ")":
+            if stack:
+                matches[stack.pop()] = match.start()
+        else:
+            # Markdown link destinations do not span line breaks; clearing per
+            # line prevents an unclosed ``(`` on an earlier line from affecting
+            # later links.
+            stack.clear()
+    return matches
+
+
+def _replace_markdown_links(text: str, *, images_only: bool) -> str:
+    """Strip markdown images or unwrap markdown links in strictly linear O(N) time.
+
+    - ``images_only=True`` replaces ``![alt](url)`` with ``" "``.
+    - ``images_only=False`` replaces ``[label](url)`` with ``label``.
+
+    Each ``](`` candidate searches backward only up to ``search_floor``, which
+    advances past every visited ``](`` so backward scans cover pairwise disjoint
+    slices of ``text`` (total work bounded by O(N)). Balanced parentheses inside
+    URLs (e.g. ``https://en.wikipedia.org/wiki/Foo_(bar)``) are matched via the
+    precomputed single-pass parenthesis map.
+    """
+    if "](" not in text or ")" not in text:
+        return text
+    if images_only and "![" not in text:
+        return text
+
+    paren_map = _build_paren_map(text)
+    if not paren_map:
+        return text
+
+    out: list[str] = []
+    pos = 0
+    search_floor = 0
+    next_mid = text.find("](", 0)
+    while next_mid != -1:
+        close_paren = paren_map.get(next_mid + 1)
+        if close_paren is None:
+            search_floor = next_mid + 1
+            next_mid = text.find("](", next_mid + 2)
+            continue
+
+        last_close = text.rfind("]", search_floor, next_mid)
+        bracket_floor = max(search_floor, last_close + 1)
+        open_bracket = text.rfind("[", bracket_floor, next_mid)
+        if open_bracket == -1:
+            search_floor = next_mid + 1
+            next_mid = text.find("](", next_mid + 2)
+            continue
+
+        if images_only:
+            if open_bracket <= pos or text[open_bracket - 1] != "!":
+                search_floor = next_mid + 1
+                next_mid = text.find("](", next_mid + 2)
+                continue
+            start = open_bracket - 1
+            replacement = " "
+        else:
+            start = open_bracket
+            replacement = text[open_bracket + 1 : next_mid]
+
+        if start > pos:
+            out.append(text[pos:start])
+        out.append(replacement)
+        pos = close_paren + 1
+        search_floor = pos
+        next_mid = text.find("](", pos)
+
+    if pos == 0:
+        return text
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _is_thematic_break(line: str) -> bool:
+    """Return True if ``line`` is a standalone markdown thematic break (``---``/``***``/``___``)."""
+    stripped = line.strip(" \t")
+    if len(stripped) < 3:
+        return False
+    char = stripped[0]
+    if char not in ("-", "*", "_"):
+        return False
+    # Strip horizontal spaces/tabs and check that >= 3 copies of ``char`` make
+    # up the entire line; runs in C time with zero regex backtracking.
+    compact = stripped.replace(" ", "").replace("\t", "")
+    return len(compact) >= 3 and not compact.lstrip(char)
+
+
+def _strip_thematic_breaks(text: str) -> str:
+    """Remove standalone markdown horizontal-rule lines in linear time."""
+    if "-" not in text and "*" not in text and "_" not in text:
+        return text
+    return "\n".join(line for line in text.splitlines() if not _is_thematic_break(line))
 
 
 def _body_excerpt(raw: Any, max_chars: int = BODY_EXCERPT_MAX_CHARS) -> str | None:
@@ -325,21 +511,28 @@ def _body_excerpt(raw: Any, max_chars: int = BODY_EXCERPT_MAX_CHARS) -> str | No
     if not raw.strip():
         return None
 
-    text = _HTML_COMMENT_RE.sub(" ", raw)
-    text = _FENCED_CODE_RE.sub(" ", text)
+    text = _strip_html_comments(raw)
+    text = _strip_fenced_code_blocks(text)
     # Strip images before links so ``![alt](url)`` does not leave a stray ``!``
     # and linked badges ``[![alt](img)](href)`` collapse cleanly to empty text.
-    text = _MD_IMAGE_RE.sub(" ", text)
-    text = _HTML_TAG_RE.sub(" ", text)
-    text = _MD_LINK_RE.sub(r"\1", text)
-    # Strip blockquotes before headings/lists so quoted headings and task items
-    # (``> ### Title``, ``> - [x] item``) clean in one pass.
-    text = _BLOCKQUOTE_RE.sub("", text)
-    text = _HEADING_RE.sub("", text)
+    text = _replace_markdown_links(text, images_only=True)
+    if "<" in text and ">" in text:
+        text = _HTML_TAG_RE.sub(" ", text)
+    text = _replace_markdown_links(text, images_only=False)
+    # Strip blockquotes before thematic breaks, headings, and lists so quoted
+    # rules/headings/task items (``> ---``, ``> ### Title``, ``> - [x] item``)
+    # clean in one pass; strip thematic breaks before list markers so ``* * *``
+    # does not leave stray asterisks behind.
+    if ">" in text:
+        text = _BLOCKQUOTE_RE.sub("", text)
+    text = _strip_thematic_breaks(text)
+    if "#" in text:
+        text = _HEADING_RE.sub("", text)
     text = _LIST_MARKER_RE.sub("", text)
-    text = _INLINE_DELIM_RE.sub("", text)
+    if "`" in text or "**" in text or "__" in text or "~~" in text:
+        text = _INLINE_DELIM_RE.sub("", text)
 
-    cleaned = _WHITESPACE_RE.sub(" ", text).strip()
+    cleaned = " ".join(text.split())
     if not cleaned:
         return None
     if len(cleaned) <= max_chars:
