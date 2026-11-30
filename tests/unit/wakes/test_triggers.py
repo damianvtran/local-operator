@@ -704,3 +704,159 @@ def test_next_attempt_is_defensive() -> None:
     assert triggers.next_attempt_at_ms({"next_attempt_ms": "soon"}) == 0
     assert triggers.next_attempt_at_ms({"next_attempt_ms": True}) == 0
     assert triggers.next_attempt_at_ms({"next_attempt_ms": 123}) == 123
+
+
+# -- bounded re-check backoff, legacy unfreeze, refresh reset, overflow fix ------
+
+
+def test_unchanged_fingerprint_backs_off_exponentially_to_24h_cap(tmp_path: Path) -> None:
+    """Unchanged stale conditions re-check at 4 h -> 8 h -> 16 h -> 24 h cap."""
+    root = _root(tmp_path)
+    _aida(root)
+    settings = root / "wakes" / "triggers"
+    settings.mkdir(parents=True)
+    (settings / "settings.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "values": {
+                    "projects.stale_after_hours": 4,
+                    "wakes.triggers.max_per_day": 10,
+                    "wakes.triggers.min_gap_minutes": 10,
+                },
+            }
+        )
+    )
+    inst = _instance(fingerprint=("atlas", "active", 1))
+    triggers.register(_FakeSource("project_staleness", instances=[inst]))
+
+    t = NOW_MS
+    assert triggers.sweep(root, now_ms=t) == ["aida00000001"]
+    triggers.settle(root, "aida00000001", [("project_staleness", "atlas")])
+    state = json.loads(triggers.state_path(root).read_text())
+    assert state["instances"]["project_staleness::atlas"] == ["atlas", "active", 1]
+    assert state["notified"]["project_staleness::atlas"] == {"at_ms": t, "count": 1}
+
+    hour = 3600 * 1000
+    for expected_wait_h, expected_count in ((4, 2), (8, 3), (16, 4), (24, 5)):
+        # Just before the wait expires: still quiet.
+        assert triggers.sweep(root, now_ms=t + expected_wait_h * hour - 60_000) == []
+        # At the boundary: re-triggers and advances count.
+        t += expected_wait_h * hour
+        assert triggers.sweep(root, now_ms=t) == ["aida00000001"]
+        triggers.settle(root, "aida00000001", [("project_staleness", "atlas")])
+        state = json.loads(triggers.state_path(root).read_text())
+        assert state["notified"]["project_staleness::atlas"] == {
+            "at_ms": t,
+            "count": expected_count,
+        }
+
+
+def test_legacy_bare_list_state_entry_unfreezes_once_then_enters_backoff(
+    tmp_path: Path,
+) -> None:
+    """Legacy state.json rows without ``notified`` unfreeze once, then back off."""
+    root = _root(tmp_path)
+    _aida(root)
+    state_file = triggers.state_path(root)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "instances": {"project_staleness::atlas": ["atlas", "active", 1]},
+                "targets": {},
+            }
+        )
+    )
+    triggers.register(
+        _FakeSource("project_staleness", instances=[_instance(fingerprint=("atlas", "active", 1))])
+    )
+
+    assert triggers.sweep(root, now_ms=NOW_MS) == ["aida00000001"]
+    triggers.settle(root, "aida00000001", [("project_staleness", "atlas")])
+    state = json.loads(state_file.read_text())
+    assert state["notified"]["project_staleness::atlas"] == {"at_ms": NOW_MS, "count": 1}
+
+    # Enters the normal 4 h backoff after unfreezing.
+    assert triggers.sweep(root, now_ms=NOW_MS + 2 * 3600 * 1000) == []
+    assert triggers.sweep(root, now_ms=NOW_MS + 4 * 3600 * 1000) == ["aida00000001"]
+
+
+def test_post_refresh_resets_backoff_as_fresh_episode(tmp_path: Path) -> None:
+    """An honest op='refresh' newer than ``at_ms`` resets backoff to count=1."""
+    root = _root(tmp_path)
+    _aida(root)
+    inst = _instance(fingerprint=("atlas", "active", 1))
+    triggers.register(_FakeSource("project_staleness", instances=[inst]))
+    assert triggers.sweep(root, now_ms=NOW_MS) == ["aida00000001"]
+    triggers.settle(root, "aida00000001", [("project_staleness", "atlas")])
+    t2 = NOW_MS + 4 * 3600 * 1000
+    assert triggers.sweep(root, now_ms=t2) == ["aida00000001"]
+    triggers.settle(root, "aida00000001", [("project_staleness", "atlas")])
+    # count is now 2 -> normally waits 8 h. A refresh after t2 resets backoff.
+    refreshed_s = (t2 + 30 * 60 * 1000) / 1000.0
+    refreshed_inst = triggers.TriggerInstance(
+        source="project_staleness",
+        key="atlas",
+        fingerprint=("atlas", "active", 1),
+        payload={"display_name": "Atlas", "refreshed_at_s": refreshed_s},
+        age_s=21600.0,
+    )
+    triggers._reset_registry()
+    triggers.register(_FakeSource("project_staleness", instances=[refreshed_inst]))
+    t3 = t2 + 5 * 3600 * 1000  # 5 h < 8 h backoff, yet eligible because refreshed_at_s > t2
+    assert triggers.sweep(root, now_ms=t3) == ["aida00000001"]
+    state = json.loads(triggers.state_path(root).read_text())
+    assert state["notified"]["project_staleness::atlas"] == {"at_ms": t3, "count": 1}
+
+
+def test_already_pending_instance_is_skipped_without_churn(tmp_path: Path) -> None:
+    """An instance already waiting in the pending file is not re-notified or churned."""
+    root = _root(tmp_path)
+    _aida(root)
+    inst = _instance(fingerprint=("atlas", "active", 1))
+    triggers.register(_FakeSource("project_staleness", instances=[inst]))
+    assert triggers.sweep(root, now_ms=NOW_MS) == ["aida00000001"]
+    before = triggers.read_pending_record(root, "aida00000001")
+    assert before is not None
+
+    # Even 5 h later, because the pending record was never settled, sweep skips it.
+    assert triggers.sweep(root, now_ms=NOW_MS + 5 * 3600 * 1000) == []
+    after = triggers.read_pending_record(root, "aida00000001")
+    assert after == before
+    state = json.loads(triggers.state_path(root).read_text())
+    assert state["notified"]["project_staleness::atlas"]["count"] == 1
+
+
+def test_overflow_marks_only_kept_instances_so_next_batch_surfaces(tmp_path: Path) -> None:
+    """Overflow past INSTANCE_CAP stays unmarked and batches into the next wake."""
+    root = _root(tmp_path)
+    _aida(root)
+    instances = [
+        _instance(key=f"p{i:02d}", fingerprint=(f"p{i:02d}", "active", i), age_s=float(1000 - i))
+        for i in range(25)
+    ]
+    triggers.register(_FakeSource("project_staleness", instances=instances))
+
+    assert triggers.sweep(root, now_ms=NOW_MS) == ["aida00000001"]
+    batch1 = triggers.read_pending_record(root, "aida00000001")
+    assert batch1 is not None
+    kept_ids = [entry["key"] for entry in batch1["instances"]]
+    assert kept_ids == [f"p{i:02d}" for i in range(20)]
+    assert batch1["overflow"] == 5
+
+    state = json.loads(triggers.state_path(root).read_text())
+    assert len(state["instances"]) == 20
+    assert len(state["notified"]) == 20
+    for i in range(20, 25):
+        assert f"project_staleness::p{i:02d}" not in state["instances"]
+        assert f"project_staleness::p{i:02d}" not in state["notified"]
+
+    # Settle batch 1 and advance past min_gap_minutes (60 min): the remaining 5 surface.
+    triggers.settle(root, "aida00000001", [("project_staleness", k) for k in kept_ids])
+    assert triggers.sweep(root, now_ms=NOW_MS + 61 * 60 * 1000) == ["aida00000001"]
+    batch2 = triggers.read_pending_record(root, "aida00000001")
+    assert batch2 is not None
+    assert [entry["key"] for entry in batch2["instances"]] == [f"p{i:02d}" for i in range(20, 25)]
+    assert batch2["overflow"] == 0

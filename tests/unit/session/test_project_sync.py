@@ -1,0 +1,675 @@
+"""Warm-prefix forked silent project-sync check (Pillar 3).
+
+Covers both the pure module (``local_operator.session.project_sync``) and
+end-to-end ``Session`` integration:
+- verdict parser (exact, reasoning deliberation last-wins, markdown decoration,
+  empty / unparseable / update-without-actions fail-open);
+- operator wrap-up & assistant closure cue detectors (positive & negative);
+- work-signal tool classification;
+- ``Session.complete_project_sync`` warm-prefix wire shape, zero transcript/
+  context/event leakage, and bare-tool-call retry;
+- real ``Session`` turns: ``todo op='done'`` unsynced -> fork -> ephemeral
+  reminder -> model syncs -> reminder expires on render; ``VERDICT: ok``;
+  ``write`` artifact + bare milestone; ``M N/N`` complete; 0-tool-call operator
+  wrap-up anti-scope-creep close-out; timeout/exception fail-open;
+  ``CancelledError`` propagation; ``LOP_PROJECT_SYNC_CHECK=0`` kill switch;
+  per-turn 1-fork cap; open todos deferring Tier 2 until todos settle.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator.harness.message_types import PROJECT_REMINDER_MESSAGE_TYPE
+from local_operator.harness.types import (
+    AbortSignal,
+    ChatRequest,
+    CustomMessage,
+    Message,
+    ModelSpec,
+    StreamEndEvent,
+    StreamEvent,
+    StreamTextDelta,
+    StreamToolCallDelta,
+    TextContent,
+    ToolContext,
+)
+from local_operator.projects import (
+    Project,
+    ProjectEdit,
+    ProjectMilestone,
+    ProjectRegistry,
+)
+from local_operator.session import project_sync
+from local_operator.session.errors import AsideUnanswered
+from local_operator.session.session import Session
+from local_operator.session.transcript import Transcript
+from local_operator.tools import builtin
+from local_operator.tools.registry import create_tools
+
+MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
+SESSION = "abcdef012345"
+
+
+@pytest.fixture(autouse=True)
+def clean_todo_store() -> Any:
+    builtin.TODO_STORE.clear()
+    yield
+    builtin.TODO_STORE.clear()
+
+
+class PurposeStream:
+    """Scripted provider dispatching separately for turn vs ``project_sync`` calls."""
+
+    def __init__(
+        self,
+        turns: list[list[StreamEvent]],
+        sync_replies: list[list[StreamEvent] | Exception] | None = None,
+    ) -> None:
+        self.turns = list(turns)
+        self.sync_replies = list(sync_replies or [])
+        self.turn_requests: list[ChatRequest] = []
+        self.sync_requests: list[ChatRequest] = []
+        self.all_requests: list[ChatRequest] = []
+
+    def __call__(self, request: ChatRequest, signal: AbortSignal | None):
+        self.all_requests.append(request)
+        if request.purpose == "project_sync":
+            idx = len(self.sync_requests)
+            self.sync_requests.append(request)
+            item = self.sync_replies[idx] if idx < len(self.sync_replies) else []
+        else:
+            idx = len(self.turn_requests)
+            self.turn_requests.append(request)
+            item = self.turns[idx] if idx < len(self.turns) else []
+
+        async def gen():
+            if isinstance(item, BaseException):
+                raise item
+            for event in item:
+                yield event
+            if not item:
+                yield StreamEndEvent(stop_reason="stop")
+
+        return gen()
+
+    def turn_reminders(self, index: int) -> list[str]:
+        return [
+            block.text
+            for message in self.turn_requests[index].messages
+            for block in message.content
+            if isinstance(block, TextContent) and "<system-reminder>" in block.text
+        ]
+
+
+def tool_call(call_id: str, name: str, payload: dict[str, Any]) -> list[StreamEvent]:
+    return [
+        StreamToolCallDelta(index=0, id=call_id, name=name),
+        StreamToolCallDelta(index=0, argument_delta=json.dumps(payload)),
+    ]
+
+
+def prose(text: str) -> list[StreamEvent]:
+    return [StreamTextDelta(delta=text), StreamEndEvent(stop_reason="stop")]
+
+
+def fresh_store(
+    tmp_path: Path,
+    name: str = "alpha",
+    *,
+    milestones: list[ProjectMilestone] | None = None,
+    status: str = "active",
+) -> tuple[ProjectRegistry, str]:
+    store = ProjectRegistry(tmp_path / "config")
+    project = store.create_project(
+        ProjectEdit(
+            name=name,
+            status=status,  # type: ignore[arg-type]
+            milestones=milestones or [],
+        ),
+        sessions=[SESSION],
+    )
+    store.update_project(
+        project.id,
+        ProjectEdit(progress="2026-11-30: started implementation"),
+        reporter=SESSION,
+    )
+    return ProjectRegistry(tmp_path / "config"), project.id
+
+
+def make_session(
+    tmp_path: Path,
+    stream: Any,
+    *,
+    store: ProjectRegistry,
+    tool_names: list[str] | None = None,
+) -> Session:
+    context = ToolContext(cwd=str(tmp_path), session_id=SESSION, project_registry=store)
+    tools = create_tools(context, tool_names or ["project", "todo", "write"])
+    return Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=tools,
+        transcript=Transcript(tmp_path / "sess"),
+        session_id=SESSION,
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable-system-block"],
+        project_registry=store,
+    )
+
+
+# -- Pure unit tests ----------------------------------------------------------
+
+
+def test_parse_sync_verdict_handles_exact_reasoning_decoration_and_fail_open() -> None:
+    assert project_sync.parse_sync_verdict("VERDICT: ok") == project_sync.SyncVerdict("ok", ())
+
+    update = project_sync.parse_sync_verdict(
+        "Thinking... maybe VERDICT: ok? Wait, milestone 1 finished.\n"
+        "**VERDICT:** `update`\n"
+        "**ACTIONS:**\n"
+        "- Mark milestone 'm1' complete on alpha with progress and attach=[/tmp/a.png]\n"
+        "- Close alpha as status='done'\n"
+    )
+    assert update is not None
+    assert update.verdict == "update"
+    assert len(update.actions) == 2
+    assert "Mark milestone 'm1'" in update.actions[0]
+    assert "Close alpha" in update.actions[1]
+
+    # Bullets directly under VERDICT: update without ACTIONS header still parse.
+    no_header = project_sync.parse_sync_verdict("VERDICT: update\n- Sync milestone 'm2'")
+    assert no_header == project_sync.SyncVerdict("update", ("Sync milestone 'm2'",))
+
+    # Action clipping and cap at MAX_ACTIONS.
+    many = "VERDICT: update\nACTIONS:\n" + "\n".join(
+        f"- action {i} " + ("z" * 400) for i in range(8)
+    )
+    parsed_many = project_sync.parse_sync_verdict(many)
+    assert parsed_many is not None
+    assert len(parsed_many.actions) == project_sync.MAX_ACTIONS
+    assert all(len(a) <= project_sync.ACTION_MAX_CHARS for a in parsed_many.actions)
+
+    # Fail-open cases -> None.
+    assert project_sync.parse_sync_verdict(None) is None
+    assert project_sync.parse_sync_verdict("") is None
+    assert project_sync.parse_sync_verdict("No structured verdict here.") is None
+    assert project_sync.parse_sync_verdict("VERDICT: update\nACTIONS:\n") is None
+    assert project_sync.parse_sync_verdict("VERDICT: update") is None
+
+
+def test_wrapup_and_closure_cue_detectors_distinguish_signal_from_chat() -> None:
+    # Operator wrap-up positives.
+    for text in (
+        "looks good, we're done, skip phase 2",
+        "LGTM, ship it",
+        "Stop here, that's enough — don't build the extra dashboard",
+        "Close the project and leave the rest out of scope",
+        "Pause this for now, put it on hold",
+        "It's merged and deployed!",
+    ):
+        assert project_sync.matches_operator_wrapup_cue(text) is True, text
+
+    # Operator wrap-up negatives.
+    for text in (
+        "",
+        "just chatting",
+        "check the project",
+        "carry on",
+        "how does the cache key work?",
+        "please investigate the flaky test",
+    ):
+        assert project_sync.matches_operator_wrapup_cue(text) is False, text
+
+    # Assistant closure positives & deliberate negatives.
+    for text in (
+        "Everything is wrapped up for this slice.",
+        "Closing out the release now.",
+        "The project is done and verified.",
+        "Stopping here per your scope cut.",
+    ):
+        assert project_sync.matches_assistant_closure_cue(text) is True, text
+
+    for text in ("", "Done.", "All good.", "Really all good.", "Checked the logs."):
+        assert project_sync.matches_assistant_closure_cue(text) is False, text
+
+
+def test_is_work_signal_tool_separates_reads_from_mutations() -> None:
+    # Pure reads -> False.
+    for name, args in (
+        ("read", {"path": "a.py"}),
+        ("glob", {"pattern": "*.py"}),
+        ("grep", {"pattern": "foo"}),
+        ("list_variables", {}),
+        ("read_variable", {"name": "x"}),
+        ("no_reply", {}),
+        ("web_search", {"query": "x"}),
+        ("web_fetch", {"url": "https://example.com"}),
+        ("web_read", {"url": "https://example.com"}),
+        ("ask", {"questions": []}),
+        ("project", {"op": "list"}),
+        ("project", {"op": "show", "name": "alpha"}),
+        ("todo", {"op": "view"}),
+        ("sessions", {"op": "list"}),
+        ("sessions", {"op": "peek", "session_id": "abc"}),
+        ("agent", {"op": "search", "query": "coder"}),
+        ("team", {"op": "list"}),
+        ("jobs", {"op": "status"}),
+    ):
+        assert project_sync.is_work_signal_tool(name, args) is False, (name, args)
+
+    # Real mutating/work calls -> True.
+    for name, args in (
+        ("write", {"path": "a.py", "content": "x"}),
+        ("edit", {"path": "a.py"}),
+        ("bash", {"command": "pytest"}),
+        ("eval", {"code": "1+1"}),
+        ("task", {"prompt": "check"}),
+        ("browser", {"op": "screenshot"}),
+        ("generate_image", {"prompt": "diagram"}),
+        ("sessions", {"op": "spawn"}),
+        ("mcp__github__create_pr", {}),
+    ):
+        assert project_sync.is_work_signal_tool(name, args) is True, (name, args)
+
+
+def test_build_sync_prompt_and_reminder_include_evidence_and_anti_scope_creep() -> None:
+    proj = Project(
+        id="a" * 32,
+        name="alpha",
+        title="Alpha launch",
+        status="active",
+        milestones=[
+            ProjectMilestone(name="m1", completed_at="2026-11-30"),
+            ProjectMilestone(name="m2"),
+        ],
+    )
+    prompt = project_sync.build_sync_prompt(
+        [proj],
+        completed_todos=["finish m2"],
+        artifact_paths=["/tmp/chart.png"],
+        zero_tool_wrapup=False,
+    )
+    assert "alpha (Alpha launch)" in prompt
+    assert "M 1/2" in prompt
+    assert "'m2'" in prompt
+    assert "finish m2" in prompt
+    assert "/tmp/chart.png" in prompt
+    assert "attach=[...]" in prompt
+    assert "expanding scope" in prompt
+
+    reminder = project_sync.build_sync_reminder(["Mark m2 done and attach /tmp/chart.png"])
+    assert "<system-reminder>" in reminder
+    assert "Mark m2 done and attach /tmp/chart.png" in reminder
+    assert "op='milestone'" in reminder
+    assert "Do NOT expand scope" in reminder
+
+
+# -- Session.complete_project_sync contract -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_complete_project_sync_preserves_warm_prefix_writes_nothing_and_retries_tool_call(
+    tmp_path: Path,
+) -> None:
+    store, _ = fresh_store(tmp_path)
+    # First sync call attempts a bare tool call; retry returns VERDICT: ok.
+    stream = PurposeStream(
+        turns=[prose("Hello.")],
+        sync_replies=[
+            tool_call("bad-call", "project", {"op": "list"}),
+            prose("VERDICT: ok"),
+        ],
+    )
+    session = make_session(tmp_path, stream, store=store)
+    await session.prompt("hi")
+    events: list[object] = []
+    session.subscribe(events.append)
+    ctx_before = len(session._context.messages)
+    transcript_before = (tmp_path / "sess" / "transcript.jsonl").read_text()
+
+    answer = await session.complete_project_sync([Message.user("check sync")])
+    assert answer == "VERDICT: ok"
+    assert len(stream.sync_requests) == 2
+
+    first = stream.sync_requests[0]
+    assert first.purpose == "project_sync"
+    assert first.isolated is False
+    assert first.tool_choice == "none"
+    assert first.replayable is True
+    assert first.tools == session._side_channel_tools()
+    assert first.system_blocks == stream.turn_requests[0].system_blocks
+
+    retry = stream.sync_requests[1]
+    assert retry.tools == []
+    assert any(
+        isinstance(block, TextContent) and project_sync.PROJECT_SYNC_TOOL_CALL_REFUSAL in block.text
+        for msg in retry.messages
+        for block in msg.content
+    )
+
+    # Zero side effects on live context, transcript, or events.
+    assert len(session._context.messages) == ctx_before
+    assert (tmp_path / "sess" / "transcript.jsonl").read_text() == transcript_before
+    assert events == []
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_complete_project_sync_raises_when_retry_also_has_no_text(tmp_path: Path) -> None:
+    store, _ = fresh_store(tmp_path)
+    stream = PurposeStream(
+        turns=[prose("Hello.")],
+        sync_replies=[tool_call("bad-1", "project", {"op": "list"}), []],
+    )
+    session = make_session(tmp_path, stream, store=store)
+    await session.prompt("hi")
+    with pytest.raises(AsideUnanswered):
+        await session.complete_project_sync([Message.user("check")])
+    await session.dispose()
+
+
+# -- End-to-end Session integration -------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_todo_done_unsynced_triggers_warm_fork_injects_ephemeral_reminder_and_expires(
+    tmp_path: Path,
+) -> None:
+    store, _ = fresh_store(tmp_path, milestones=[ProjectMilestone(name="m1")])
+    builtin.TODO_STORE[SESSION] = [{"text": "finish m1", "status": "pending"}]
+    stream = PurposeStream(
+        turns=[
+            tool_call("c1", "todo", {"op": "done", "items": ["finish m1"]}),
+            prose("All finished!"),
+            tool_call(
+                "c2",
+                "project",
+                {
+                    "op": "milestone",
+                    "name": "alpha",
+                    "milestone": "m1",
+                    "milestone_completed": True,
+                    "progress": "2026-11-30: m1 verified",
+                },
+            ),
+            prose("Synced alpha."),
+        ],
+        sync_replies=[
+            prose("VERDICT: update\nACTIONS:\n- Mark milestone 'm1' complete on alpha"),
+        ],
+    )
+    session = make_session(tmp_path, stream, store=store)
+    events: list[object] = []
+    session.subscribe(events.append)
+
+    await session.prompt("finish the task")
+
+    # Fork ran ONCE with warm prefix and saw the completed todo.
+    assert len(stream.sync_requests) == 1
+    sync_req = stream.sync_requests[0]
+    assert sync_req.purpose == "project_sync"
+    assert sync_req.isolated is False
+    assert sync_req.tools == session._side_channel_tools()
+    assert sync_req.tool_choice == "none"
+    sync_prompt_text = sync_req.messages[-1].text
+    assert "finish m1" in sync_prompt_text
+
+    # Continuation injected the ephemeral reminder on turn request #2, then retired on #3
+    # once the model updated the project.
+    assert len(stream.turn_requests) == 4
+    assert len(stream.turn_reminders(2)) == 1
+    assert "Mark milestone 'm1' complete on alpha" in stream.turn_reminders(2)[0]
+    assert stream.turn_reminders(3) == []
+
+    # Zero leakage to transcript or event stream.
+    raw = (tmp_path / "sess" / "transcript.jsonl").read_text()
+    assert "<system-reminder>" not in raw
+    assert "<project-sync-check>" not in raw
+    assert PROJECT_REMINDER_MESSAGE_TYPE not in raw
+    assert not any("<system-reminder>" in repr(ev) for ev in events)
+    assert not any("<project-sync-check>" in repr(ev) for ev in events)
+
+    # Project really got updated.
+    reloaded = ProjectRegistry(tmp_path / "config").get_project_by_name("alpha")
+    assert reloaded is not None and reloaded.milestones[0].completed_at is not None
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sync_verdict_ok_causes_zero_reentry(tmp_path: Path) -> None:
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "minor note", "status": "pending"}]
+    stream = PurposeStream(
+        turns=[
+            tool_call("c1", "todo", {"op": "done", "items": ["minor note"]}),
+            prose("Done."),
+        ],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("wrap up minor note")
+
+    assert len(stream.sync_requests) == 1
+    assert len(stream.turn_requests) == 2
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_zero_tool_operator_wrapup_triggers_anti_scope_creep_closeout(
+    tmp_path: Path,
+) -> None:
+    store, _ = fresh_store(tmp_path)
+    stream = PurposeStream(
+        turns=[
+            prose("Sounds good, stopping here."),
+            tool_call(
+                "c-close",
+                "project",
+                {
+                    "op": "update",
+                    "name": "alpha",
+                    "status": "done",
+                    "progress": "2026-11-30: phase 1 complete; phase 2 skipped per operator",
+                },
+            ),
+            prose("Closed alpha cleanly."),
+        ],
+        sync_replies=[
+            prose(
+                "VERDICT: update\nACTIONS:\n"
+                "- Set alpha status='done' and record that phase 2 is out of scope"
+            )
+        ],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("looks good, we're done, skip phase 2")
+
+    assert len(stream.sync_requests) == 1
+    assert "0-tool-call operator wrap-up" in stream.sync_requests[0].messages[-1].text
+    assert len(stream.turn_reminders(1)) == 1
+    assert "Do NOT expand scope" in stream.turn_reminders(1)[0]
+    reloaded = ProjectRegistry(tmp_path / "config").get_project_by_name("alpha")
+    assert reloaded is not None and reloaded.status == "done"
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_all_milestones_complete_and_bare_milestone_with_artifact_trigger_fork(
+    tmp_path: Path,
+) -> None:
+    store, _ = fresh_store(tmp_path, milestones=[ProjectMilestone(name="m1")])
+    artifact = tmp_path / "chart.png"
+    stream = PurposeStream(
+        turns=[
+            tool_call("c-write", "write", {"path": str(artifact), "content": "chart-data"}),
+            tool_call(
+                "c-ms",
+                "project",
+                {
+                    "op": "milestone",
+                    "name": "alpha",
+                    "milestone": "m1",
+                    "milestone_completed": True,
+                },
+            ),
+            prose("Finished m1."),
+        ],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("produce chart and complete m1")
+
+    assert len(stream.sync_requests) == 1
+    prompt_text = stream.sync_requests[0].messages[-1].text
+    assert "ALL MILESTONES COMPLETE" in prompt_text
+    assert str(artifact) in prompt_text
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sync_fork_fails_open_on_exception_and_timeout_and_propagates_cancel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+
+    # 1. RuntimeError -> fail open, turn finishes cleanly.
+    stream_err = PurposeStream(
+        turns=[tool_call("c1", "todo", {"op": "done", "items": ["item"]}), prose("Done.")],
+        sync_replies=[RuntimeError("provider hiccup")],
+    )
+    session_err = make_session(tmp_path, stream_err, store=store)
+    await session_err.prompt("work")
+    assert len(stream_err.sync_requests) == 1
+    assert len(stream_err.turn_requests) == 2
+    await session_err.dispose()
+
+    # 2. Timeout -> fail open.
+    monkeypatch.setattr(project_sync, "PROJECT_SYNC_TIMEOUT_S", 0.02)
+    builtin.TODO_STORE[SESSION] = [{"text": "item2", "status": "pending"}]
+
+    class _SlowSyncStream(PurposeStream):
+        def __call__(self, request: ChatRequest, signal: AbortSignal | None):
+            if request.purpose == "project_sync":
+                self.sync_requests.append(request)
+
+                async def slow():
+                    await asyncio.sleep(1.0)
+                    yield StreamEndEvent(stop_reason="stop")
+
+                return slow()
+            return super().__call__(request, signal)
+
+    stream_to = _SlowSyncStream(
+        turns=[tool_call("c2", "todo", {"op": "done", "items": ["item2"]}), prose("Done.")],
+    )
+    session_to = make_session(tmp_path / "to", stream_to, store=store)
+    await session_to.prompt("work 2")
+    assert len(stream_to.sync_requests) == 1
+    assert len(stream_to.turn_requests) == 2
+    await session_to.dispose()
+
+    # 3. CancelledError propagates out of _project_continuation (never swallowed).
+    monkeypatch.setattr(project_sync, "PROJECT_SYNC_TIMEOUT_S", 20.0)
+    stream_cancel = PurposeStream(turns=[], sync_replies=[])
+    session_cancel = make_session(tmp_path / "cancel", stream_cancel, store=store)
+    session_cancel._turn_work_signals = 1
+    session_cancel._turn_tool_calls = 1
+
+    async def _cancel_fork(turns: Any) -> str:
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(session_cancel, "complete_project_sync", _cancel_fork)
+    with pytest.raises(asyncio.CancelledError):
+        await session_cancel._project_continuation()
+    await session_cancel.dispose()
+
+
+@pytest.mark.asyncio
+async def test_env_kill_switch_disables_sync_fork(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOP_PROJECT_SYNC_CHECK", "0")
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+    stream = PurposeStream(
+        turns=[tool_call("c1", "todo", {"op": "done", "items": ["item"]}), prose("Done.")],
+        sync_replies=[prose("VERDICT: update\nACTIONS:\n- Should never run")],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("finish item")
+
+    assert len(stream.sync_requests) == 0
+    assert len(stream.turn_requests) == 2
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sync_fork_runs_at_most_once_per_turn_and_expires_next_turn(
+    tmp_path: Path,
+) -> None:
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+    stream = PurposeStream(
+        turns=[
+            tool_call("c1", "todo", {"op": "done", "items": ["item"]}),
+            prose("Yield 1."),
+            prose("Yield 2 without updating."),
+            prose("Next turn reply."),
+        ],
+        sync_replies=[
+            prose("VERDICT: update\nACTIONS:\n- Update alpha progress"),
+            prose("VERDICT: update\nACTIONS:\n- Should not be called a second time in turn 1"),
+        ],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("finish item")
+    assert len(stream.sync_requests) == 1
+    assert len(stream.turn_requests) == 3
+    assert len(stream.turn_reminders(2)) == 1
+
+    # Next user turn advances sync_turn_seq, expiring the unanswered reminder on render.
+    await session.prompt("just chatting")
+    assert len(stream.sync_requests) == 1
+    assert stream.turn_reminders(3) == []
+    assert any(
+        isinstance(m, CustomMessage) and m.custom_type == PROJECT_REMINDER_MESSAGE_TYPE
+        for m in session._context.messages
+    )
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_open_todos_defer_tier2_sync_fork_until_todos_settle(tmp_path: Path) -> None:
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [
+        {"text": "step 1", "status": "pending"},
+        {"text": "step 2", "status": "pending"},
+    ]
+    stream = PurposeStream(
+        turns=[
+            tool_call("c1", "todo", {"op": "done", "items": ["step 1"]}),
+            prose("Finished step 1."),
+            tool_call("c2", "todo", {"op": "done", "items": ["step 2"]}),
+            prose("Finished step 2."),
+        ],
+        sync_replies=[prose("VERDICT: ok")],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("complete both steps")
+
+    # Tier 2 waited while 'step 2' was still pending, then ran ONCE after todos settled.
+    assert len(stream.sync_requests) == 1
+    sync_text = stream.sync_requests[0].messages[-1].text
+    assert "step 1" in sync_text and "step 2" in sync_text
+    await session.dispose()

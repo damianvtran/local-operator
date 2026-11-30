@@ -16124,6 +16124,52 @@ def _todo_miss_error(
     return _error(tool_call_id, "todo", "\n".join(lines))
 
 
+def _todo_linked_projects_hint(context: ToolContext | None) -> str:
+    """Compact linked-project sync hint appended to ``todo op='done'`` receipts.
+
+    Returns ``""`` whenever no project registry is attached or this session has
+    no work-linked in-flight projects so unlinked sessions keep byte-identical
+    receipts and pay zero token overhead.
+    """
+    if context is None:
+        return ""
+    registry = getattr(context, "project_registry", None)
+    if registry is None:
+        return ""
+    # Function-local import keeps tools/builtin.py's module-level import graph
+    # unchanged.
+    from local_operator.projects import (
+        _SESSION_ID_RE,
+        ProjectRegistry,
+        active_projects_for_session,
+    )
+
+    if not isinstance(registry, ProjectRegistry):
+        return ""
+    session_id = str(getattr(context, "session_id", "") or "")
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        return ""
+    try:
+        in_flight = active_projects_for_session(registry, session_id)
+    except Exception:  # noqa: BLE001 — a project store glitch must never break todo
+        return ""
+    if not in_flight:
+        return ""
+    parts: list[str] = []
+    for project in in_flight[:3]:
+        label = identifier_text(context, project.name)
+        if project.milestones:
+            done_m = sum(1 for milestone in project.milestones if milestone.completed_at)
+            parts.append(f"{label} [{project.status}, M {done_m}/{len(project.milestones)}]")
+        else:
+            parts.append(f"{label} [{project.status}]")
+    extra = f" (+{len(in_flight) - 3} more)" if len(in_flight) > 3 else ""
+    return (
+        f"\nLinked project(s): {', '.join(parts)}{extra} — sync milestone/progress "
+        "(with evidence) or set status='done' if agreed scope is complete."
+    )
+
+
 @_guard("todo")
 async def execute_todo(
     tool_call_id: str,
@@ -16337,7 +16383,13 @@ async def execute_todo(
             if target == "blocked":
                 text += f" — reason: {reason}"
             changed()
-            return _text(tool_call_id, "todo", f"{text} ({_todo_progress(current)} resolved).")
+            receipt = f"{text} ({_todo_progress(current)} resolved)."
+            details: dict[str, Any] | None = None
+            if params.op in ("done", "drop"):
+                details = {"op": params.op, "resolved": [item["text"] for item in matched]}
+            if params.op == "done":
+                receipt += _todo_linked_projects_hint(context)
+            return _text(tool_call_id, "todo", receipt, details=details)
 
         # Text form: search across ALL phases (the flat ``current`` view), so a
         # model echoing a text need not know which phase holds it.
@@ -16355,7 +16407,13 @@ async def execute_todo(
         text = f"{verb} {_todo_receipt_names([item['text'] for item in matched])}"
         if target == "blocked":
             text += f" — reason: {reason}"
-        return _text(tool_call_id, "todo", f"{text} ({_todo_progress(current)} resolved).")
+        receipt = f"{text} ({_todo_progress(current)} resolved)."
+        details = None
+        if matched and params.op in ("done", "drop"):
+            details = {"op": params.op, "resolved": [item["text"] for item in matched]}
+        if matched and params.op == "done":
+            receipt += _todo_linked_projects_hint(context)
+        return _text(tool_call_id, "todo", receipt, details=details)
 
     # op == "view"
     if not current:
