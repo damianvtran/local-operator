@@ -441,25 +441,48 @@ def local_seconds(on_ci: bool) -> float | None:
     return fallback
 
 
+#: Cached parsed ``durations`` mapping from :data:`MANIFEST_PATH`, keyed by
+#: ``(path_str, st_ino, st_mtime_ns, st_size)``. Caching avoids re-reading and
+#: JSON-parsing the ~293 KB manifest on every single test start while still
+#: invalidating immediately if ``scripts/gen_test_durations.py`` regenerates
+#: the file mid-suite or a test monkeypatches ``MANIFEST_PATH``.
+_MANIFEST_CACHE_KEY: tuple[str, int, int, int] | None = None
+_MANIFEST_CACHE_DURATIONS: dict[str, object] | None = None
+
+
 def _manifest_seconds(nodeid: str) -> float | None:
     """The measured seconds of ``nodeid``'s FILE, or ``None`` when unknown.
 
-    Read through a fresh read rather than a cached import-time load: this runs
-    once per test start in a worker, the file is ~30 KB, and a run that someone
-    regenerates mid-suite (``scripts/gen_test_durations.py``) should be believed
-    rather than shadowed by a snapshot taken at process start. Any failure -- a
+    Stat-validated cache over :data:`MANIFEST_PATH`: runs once per test start in
+    a worker, so caching avoids re-parsing the ~293 KB JSON manifest thousands
+    of times per shard, while checking ``(path, st_ino, st_mtime_ns, st_size)``
+    ensures a mid-suite regeneration (``scripts/gen_test_durations.py``) or a
+    test monkeypatching ``MANIFEST_PATH`` is seen immediately. Any failure -- a
     missing manifest, a malformed one, a file pytest is running but the manifest
     does not mention -- is ``None``, i.e. "use the floor", never an exception
     from inside a pytest hook.
     """
+    global _MANIFEST_CACHE_KEY, _MANIFEST_CACHE_DURATIONS
     path = nodeid.split("::", 1)[0]
+    manifest = MANIFEST_PATH
     try:
-        raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        st = manifest.stat()
+    except OSError:
         return None
-    durations = raw.get("durations") if isinstance(raw, dict) else None
-    if not isinstance(durations, dict):
-        return None
+    cache_key = (str(manifest), st.st_ino, st.st_mtime_ns, st.st_size)
+    if _MANIFEST_CACHE_KEY == cache_key and _MANIFEST_CACHE_DURATIONS is not None:
+        durations = _MANIFEST_CACHE_DURATIONS
+    else:
+        try:
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        loaded = raw.get("durations") if isinstance(raw, dict) else None
+        if not isinstance(loaded, dict):
+            return None
+        _MANIFEST_CACHE_KEY = cache_key
+        _MANIFEST_CACHE_DURATIONS = loaded
+        durations = loaded
     value = durations.get(path)
     return float(value) if isinstance(value, (int, float)) else None
 

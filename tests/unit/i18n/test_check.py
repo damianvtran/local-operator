@@ -9,10 +9,35 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from local_operator.i18n import catalogues
+
+#: Module-level caches for the two whole-repository checks in this file.
+#: ``test_the_real_tree_passes_the_ratchet`` runs ``i18n_check.main(...)``
+#: (which invokes both ``scan_tree(REPO)`` and ``check_catalogues()``), while
+#: ``test_the_enforced_scope_itself_is_finding_free`` and
+#: ``test_the_shipped_catalogues_pass`` assert on those exact same immutable
+#: repo scans. Caching each once per module eliminates a duplicate 1,683-file
+#: AST walk and a duplicate full-catalogue validation with zero lost coverage.
+_REAL_TREE_SCAN_CACHE: dict[str, list[Any]] | None = None
+_REAL_CATALOGUES_CACHE: list[str] | None = None
+
+
+def _cached_real_tree_scan(i18n_check: Any) -> dict[str, list[Any]]:
+    global _REAL_TREE_SCAN_CACHE
+    if _REAL_TREE_SCAN_CACHE is None:
+        _REAL_TREE_SCAN_CACHE = dict(i18n_check.scan_tree(i18n_check.REPO))
+    return _REAL_TREE_SCAN_CACHE
+
+
+def _cached_shipped_catalogue_problems(i18n_check: Any) -> list[str]:
+    global _REAL_CATALOGUES_CACHE
+    if _REAL_CATALOGUES_CACHE is None:
+        _REAL_CATALOGUES_CACHE = list(i18n_check.check_catalogues())
+    return list(_REAL_CATALOGUES_CACHE)
 
 
 def _write(root: Path, files: dict[str, str]) -> None:
@@ -295,7 +320,9 @@ class TestRatchet:
         assert i18n_check.in_enforced_scope("i18n/x.py", ["i18n/x.py"])
         assert not i18n_check.in_enforced_scope("i18n/xy.py", ["i18n/x.py"])
 
-    def test_the_real_tree_passes_the_ratchet(self, i18n_check) -> None:
+    def test_the_real_tree_passes_the_ratchet(
+        self, i18n_check, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # The committed baseline matches the committed tree — the unit-test
         # half of RFC §2.7's "run as a unit test and as a CI job". Findings
         # OUTSIDE the enforced scope never fail (round-3 C1), so this also
@@ -308,6 +335,19 @@ class TestRatchet:
         # catalogue parity, and let test_audit_history's real Git bases plus
         # the dedicated i18n job (which runs this script unchanged) own the
         # delta proofs.
+        real_scan = _cached_real_tree_scan(i18n_check)
+        real_catalogues = _cached_shipped_catalogue_problems(i18n_check)
+        orig_scan_tree = i18n_check.scan_tree
+        monkeypatch.setattr(
+            i18n_check,
+            "scan_tree",
+            lambda root: (
+                real_scan
+                if Path(root).resolve() == i18n_check.REPO.resolve()
+                else orig_scan_tree(root)
+            ),
+        )
+        monkeypatch.setattr(i18n_check, "check_catalogues", lambda: list(real_catalogues))
         assert i18n_check.main(["--audit-base", "HEAD", "--allowance-base", "HEAD"]) == 0
 
     def test_the_enforced_scope_itself_is_finding_free(self, i18n_check) -> None:
@@ -317,7 +357,7 @@ class TestRatchet:
         # are legitimate ceilings; what fails is growth, and this pins none.
         baseline = i18n_check.load_baseline(i18n_check.BASELINE)
         entries = i18n_check.load_allowlist(i18n_check.ALLOWLIST)
-        scanned = i18n_check.scan_tree(i18n_check.REPO)
+        scanned = _cached_real_tree_scan(i18n_check)
         counts = i18n_check._counts(scanned, entries)
         scoped = [
             finding.path
@@ -624,7 +664,7 @@ class TestCatalogueParity:
         assert not any("sentinel-value" in p for p in problems)
 
     def test_the_shipped_catalogues_pass(self, i18n_check) -> None:
-        assert i18n_check.check_catalogues() == []
+        assert _cached_shipped_catalogue_problems(i18n_check) == []
 
     def test_cross_file_duplicate_key_is_refused(self, tmp_path, monkeypatch, i18n_check) -> None:
         # NIT-1 (#2166): a key defined in both a namespace and its child

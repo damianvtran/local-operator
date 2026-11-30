@@ -84,10 +84,16 @@ COMMENT_BODY_MAX = 4 * 1024
 ENTRY_SERIALIZED_MAX = 256 * 1024
 
 #: TTLs (seconds), design §D.3. GitHub's own Cache-Control is max-age=60 and
-#: is where the 60 comes from; GitLab's 90 s is the design's answer to its
-#: 304s costing quota.
+#: is where the 60 comes from; GitLab's and Gitea/Forgejo's 90 s answer their
+#: non-free conditional checks and community-hosted limits.
 TTL_OPEN_PENDING_GITHUB_S = 60.0
 TTL_OPEN_PENDING_GITLAB_S = 90.0
+TTL_OPEN_PENDING_GITEA_S = 90.0
+_TTL_OPEN_PENDING_BY_FORGE: dict[str, float] = {
+    "github": TTL_OPEN_PENDING_GITHUB_S,
+    "gitlab": TTL_OPEN_PENDING_GITLAB_S,
+    "gitea": TTL_OPEN_PENDING_GITEA_S,
+}
 TTL_OPEN_SETTLED_S = 5 * 60.0
 TTL_SETTLED_S = 24 * 3600.0
 
@@ -319,7 +325,7 @@ def ttl_seconds(entry: Mapping[str, Any] | None, *, forge: str) -> float | None:
     ci = entry.get("ci")
     ci_status = str(ci.get("status") or "") if isinstance(ci, Mapping) else ""
     if ci_status == "pending":
-        return TTL_OPEN_PENDING_GITLAB_S if forge == "gitlab" else TTL_OPEN_PENDING_GITHUB_S
+        return _TTL_OPEN_PENDING_BY_FORGE.get(forge, TTL_OPEN_PENDING_GITHUB_S)
     return TTL_OPEN_SETTLED_S
 
 

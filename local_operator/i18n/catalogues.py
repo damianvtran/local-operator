@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -332,11 +334,12 @@ def _file(locale: str, namespace: str, suffix: str = ".json") -> Path:
     safe_locale = _component(locale, "locale")
     safe_namespace = _component(namespace, "namespace")
     root = catalogue_root()
-    path = (root / safe_locale / f"{safe_namespace}{suffix}").resolve()
+    resolved_root = root.resolve()
+    path = (resolved_root / safe_locale / f"{safe_namespace}{suffix}").resolve()
     # Belt and braces after the grammar check: a symlinked locale directory
     # must not be able to escape the root.
     try:
-        path.relative_to(root.resolve())
+        path.relative_to(resolved_root)
     except ValueError:
         raise CatalogueNotFound(f"{locale}/{namespace} escapes the catalogue root") from None
     return path
@@ -381,21 +384,85 @@ def catalogue_bytes(locale: str, namespace: str) -> bytes:
     return path.read_bytes()
 
 
+#: Reference to the unpatched loader so :func:`load_catalogue` can bypass the
+#: on-disk stat cache if a test monkeypatches ``catalogue_bytes`` directly.
+_DEFAULT_CATALOGUE_BYTES = catalogue_bytes
+
+#: Stat identity tuple for a regular non-symlink catalogue file inside a regular
+#: non-symlink locale directory under ``catalogue_root()``:
+#: ``(root_dev, root_ino, dir_dev, dir_ino, file_dev, file_ino, mtime_ns, size)``.
+_CatalogueStamp = tuple[int, int, int, int, int, int, int, int]
+
+#: Parsed catalogue cache keyed by ``(str(catalogue_root()), locale, namespace)``.
+#: Each entry stores ``(stamp, data)``.
+#:
+#: Why stat-validate the logical path instead of a pure ``lru_cache``:
+#: 1. ``messages.render_record`` / ``build_cli_parser`` call ``load_catalogue``
+#:    thousands of times per process; re-resolving ``Path.resolve()`` and
+#:    re-parsing JSON on every call burned ~35k ``lstat`` syscalls and ~4s per
+#:    CLI boot.
+#: 2. Tests routinely monkeypatch ``catalogues._CATALOGUES`` / ``catalogue_root``,
+#:    swap a symlinked root, or rewrite/unlink/repoint fixture files inside
+#:    ``tmp_path``. Validating the logical ``root`` (via ``os.stat``),
+#:    ``root/<locale>`` (via ``os.lstat`` + ``S_ISDIR``), and
+#:    ``root/<locale>/<namespace>.json`` (via ``os.lstat`` + ``S_ISREG``)
+#:    guarantees immediate invalidation on root switches, symlinked-root swaps,
+#:    in-place edits, deletions, or symlink replacements without requiring
+#:    callers to flush a global cache. Symlinked locale dirs or catalogue files
+#:    bypass cache storage completely and always go through :func:`_path` for
+#:    fresh resolution and root-containment checks.
+#: 3. Capped at ``_CATALOGUE_CACHE_MAX`` so long-lived test workers cycling
+#:    through hundreds of temporary catalogue roots cannot grow unbounded.
+_CATALOGUE_CACHE_MAX = 2048
+_CATALOGUE_CACHE: dict[tuple[str, str, str], tuple[_CatalogueStamp, dict[str, str]]] = {}
+
+
+def _direct_catalogue_stamp(root: Path, locale_dir: Path, raw_path: Path) -> _CatalogueStamp | None:
+    """Return a stat stamp if ``raw_path`` is a direct regular file under ``root``.
+
+    ``os.stat(root)`` tracks the resolved target directory of ``root`` (so
+    swapping a symlinked root such as ``current -> rel1`` to ``rel2`` or
+    changing cwd for a relative root changes ``(st_dev, st_ino)``).
+    ``os.lstat(locale_dir)`` and ``os.lstat(raw_path)`` refuse symlinks inside
+    ``root``: any symlinked locale directory or catalogue file returns ``None``
+    so :func:`load_catalogue` bypasses the cache and runs :func:`_path`'s full
+    resolution and containment check every time.
+    """
+    try:
+        root_st = os.stat(root)
+        dir_st = os.lstat(locale_dir)
+        file_st = os.lstat(raw_path)
+    except OSError:
+        return None
+    if (
+        not stat.S_ISDIR(root_st.st_mode)
+        or not stat.S_ISDIR(dir_st.st_mode)
+        or not stat.S_ISREG(file_st.st_mode)
+    ):
+        return None
+    return (
+        root_st.st_dev,
+        root_st.st_ino,
+        dir_st.st_dev,
+        dir_st.st_ino,
+        file_st.st_dev,
+        file_st.st_ino,
+        file_st.st_mtime_ns,
+        file_st.st_size,
+    )
+
+
+def clear_catalogue_cache() -> None:
+    """Drop all cached parsed catalogues (useful for tests or explicit reloads)."""
+    _CATALOGUE_CACHE.clear()
+
+
 def catalogue_sha256(locale: str, namespace: str) -> str:
     """``sha256`` hex digest of the file bytes — the ``content_sha256`` contract."""
     return hashlib.sha256(catalogue_bytes(locale, namespace)).hexdigest()
 
 
-def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
-    """Parse one catalogue into a message map, validating its shape.
-
-    A catalogue must be valid UTF-8 JSON forming an object whose values are
-    all strings; anything else — a truncated or garbled file included — raises
-    :class:`CatalogueInvalid` rather than handing a half-typed map to a
-    renderer. The checker validates the same shape at build time, so this
-    is the runtime twin of that guarantee, not the only line of defence.
-    """
-    raw = catalogue_bytes(locale, namespace)
+def _parse_catalogue(locale: str, namespace: str, raw: bytes) -> dict[str, str]:
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -412,6 +479,51 @@ def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
                 f"{locale}/{namespace}: message {key!r} must map a string id to a string"
             )
     return data
+
+
+def load_catalogue(locale: str, namespace: str) -> dict[str, str]:
+    """Parse one catalogue into a message map, validating its shape.
+
+    A catalogue must be valid UTF-8 JSON forming an object whose values are
+    all strings; anything else — a truncated or garbled file included — raises
+    :class:`CatalogueInvalid` rather than handing a half-typed map to a
+    renderer. The checker validates the same shape at build time, so this
+    is the runtime twin of that guarantee, not the only line of defence.
+
+    Results are cached per ``(catalogue_root, locale, namespace)`` for regular
+    non-symlink catalogue files in regular non-symlink locale directories,
+    validated against the logical path's ``(root, locale_dir, file)`` stat
+    stamp so repeated lookups skip redundant ``Path.resolve()`` walks and JSON
+    decoding while staying coherent across test monkeypatches, in-place edits,
+    deletions, and symlink swaps. Symlinked entries bypass caching and run
+    :func:`_path` fresh. A shallow copy is returned so callers cannot mutate
+    the cached map.
+    """
+    if catalogue_bytes is not _DEFAULT_CATALOGUE_BYTES:
+        return _parse_catalogue(locale, namespace, catalogue_bytes(locale, namespace))
+
+    safe_locale = _component(locale, "locale")
+    safe_namespace = _component(namespace, "namespace")
+    root = catalogue_root()
+    locale_dir = root / safe_locale
+    raw_path = locale_dir / f"{safe_namespace}.json"
+    cache_key = (str(root), safe_locale, safe_namespace)
+    stamp = _direct_catalogue_stamp(root, locale_dir, raw_path)
+    if stamp is not None:
+        cached = _CATALOGUE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1].copy()
+    _CATALOGUE_CACHE.pop(cache_key, None)
+
+    path = _path(safe_locale, safe_namespace)
+    if not path.is_file():
+        raise CatalogueNotFound(f"no catalogue for {locale}/{namespace}")
+    data = _parse_catalogue(locale, namespace, path.read_bytes())
+    if stamp is not None and _direct_catalogue_stamp(root, locale_dir, raw_path) == stamp:
+        if len(_CATALOGUE_CACHE) >= _CATALOGUE_CACHE_MAX:
+            _CATALOGUE_CACHE.clear()
+        _CATALOGUE_CACHE[cache_key] = (stamp, data)
+    return data.copy()
 
 
 def wire_namespaces(locale: str) -> tuple[str, ...]:

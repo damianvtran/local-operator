@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-operator"
-version = "0.113.28"
+version = "0.113.29"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
@@ -848,6 +848,10 @@ markers = [
 # Branch coverage stays off to match the historical line-only 80% gate.
 [tool.coverage.run]
 source = ["local_operator"]
+# Use PEP 669 sys.monitoring (Python 3.12+) instead of legacy CTracer.
+# Branch coverage stays off, which is sys.monitoring's low-overhead path
+# (~1.1-1.3x vs ~2.8-3.4x under CTracer on pure-Python unit modules).
+core = "sysmon"
 
 [tool.coverage.report]
 # The gate the `test` job enforces; kept here so a local `pytest --cov` fails

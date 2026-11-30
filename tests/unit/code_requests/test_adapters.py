@@ -13,9 +13,15 @@ from typing import Any
 import httpx
 import pytest
 
-from local_operator.code_requests.adapters import adapter_for, base, github, gitlab
+from local_operator.code_requests.adapters import (
+    adapter_for,
+    base,
+    gitea,
+    github,
+    gitlab,
+)
 from local_operator.code_requests.adapters.base import ForgeHTTPError
-from local_operator.code_requests.refs import Ref, parse_any
+from local_operator.code_requests.refs import HostContext, Ref, parse_any
 
 
 def _ref(url: str) -> Ref:
@@ -632,4 +638,400 @@ async def test_probe_pull_reads_the_verdict() -> None:
     async with _client(make(429)) as client:
         with pytest.raises(base.ForgeHTTPError) as caught:
             await github.ADAPTER.probe_pull(GH, "tok", client=client)
+    assert caught.value.kind == "rate_limited"
+
+
+# ---------------------------------------------------------------------------
+# Gitea / Forgejo / Codeberg adapter
+# ---------------------------------------------------------------------------
+
+GT = _ref("https://codeberg.org/forgejo/forgejo/pulls/42")
+
+
+def _gt_summary_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "number": 42,
+        "state": "open",
+        "draft": False,
+        "title": "feat: forgejo adapter",
+        "body": "adds read-only support",
+        "merged": False,
+        "user": {"login": "alice", "username": "alice"},
+        "created_at": "2026-10-01T00:00:00Z",
+        "updated_at": "2026-10-02T00:00:00Z",
+        "head": {"ref": "feat/gitea", "sha": "b4eed1c29a0f12345678"},
+        "base": {"ref": "main"},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _gt_handler(calls: list[httpx.Request]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        path = request.url.path
+        if path.endswith("/pulls/42"):
+            return httpx.Response(
+                200,
+                json=_gt_summary_payload(state="closed", merged=True),
+                headers={"ETag": 'W/"gt-sum-1"'},
+            )
+        if path.endswith("/issues/42/comments"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 101,
+                        "body": (
+                            "### Agent review — round 1\n**Reviewer:** r\n"
+                            "**Scope:** `main..b4eed1c`\n**Verdict:** clean."
+                        ),
+                        "created_at": "2026-10-02T01:00:00Z",
+                        "html_url": (
+                            "https://codeberg.org/forgejo/forgejo/pulls/42#issuecomment-101"
+                        ),
+                    },
+                    {
+                        "id": 102,
+                        "body": "looks good",
+                        "created_at": "2026-10-02T03:00:00Z",
+                        "html_url": (
+                            "https://codeberg.org/forgejo/forgejo/pulls/42#issuecomment-102"
+                        ),
+                    },
+                ],
+                headers={"ETag": 'W/"gt-cmt-1"'},
+            )
+        if path.endswith("/pulls/42/reviews"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 201,
+                        "body": "   ",
+                        "submitted_at": "2026-10-02T01:30:00Z",
+                        "html_url": "https://codeberg.org/forgejo/forgejo/pulls/42#review-201",
+                    },
+                    {
+                        "id": 202,
+                        "body": "Review body between comments",
+                        "submitted_at": "2026-10-02T02:00:00Z",
+                        "html_url": "https://codeberg.org/forgejo/forgejo/pulls/42#review-202",
+                    },
+                ],
+                headers={"ETag": 'W/"gt-rev-1"'},
+            )
+        if path.endswith("/commits/b4eed1c29a0f12345678/status"):
+            return httpx.Response(
+                200,
+                json={
+                    "state": "failure",
+                    "total_count": 2,
+                    "statuses": [
+                        {"context": "ci/test", "status": "success"},
+                        {"context": "ci/lint", "status": "failure"},
+                    ],
+                },
+                headers={"ETag": 'W/"gt-ci-1"'},
+            )
+        raise AssertionError(f"unexpected Gitea request {path}")
+
+    return handler
+
+
+def test_gitea_api_base_handles_public_and_self_hosted() -> None:
+    assert gitea.api_base("gitea.com") == "https://gitea.com/api/v1"
+    assert gitea.api_base("codeberg.org") == "https://codeberg.org/api/v1"
+    assert gitea.api_base("git.corp.example:8443") == "https://git.corp.example:8443/api/v1"
+
+
+@pytest.mark.asyncio
+async def test_gitea_fetch_maps_summary_comments_reviews_and_ci() -> None:
+    calls: list[httpx.Request] = []
+    adapter = adapter_for(GT)
+    assert adapter is not None
+    assert adapter is gitea.ADAPTER
+    async with _client(_gt_handler(calls)) as client:
+        outcome = await adapter.fetch(GT, {}, "tea-tok", client=client)
+
+    assert all(req.headers.get("authorization") == "token tea-tok" for req in calls)
+    assert all(req.url.host == "codeberg.org" for req in calls)
+    pieces = outcome.pieces
+    assert pieces["summary"]["raw_state"] == "closed"
+    assert pieces["summary"]["merged"] is True
+    assert pieces["summary"]["head_sha"] == "b4eed1c29a0f12345678"
+    assert pieces["summary"]["author"] == "alice"
+    assert adapter.state(pieces) == "merged"
+
+    # Empty-body review 201 is skipped; merged comments are oldest-first.
+    assert [item["id"] for item in pieces["comments"]] == ["comment:101", "comment:102"]
+    assert [item["id"] for item in pieces["reviews"]] == ["review:202"]
+    merged = adapter.comments(pieces)
+    assert [item["id"] for item in merged] == ["comment:101", "review:202", "comment:102"]
+
+    ci = adapter.ci(pieces)
+    assert ci["status"] == "failure"
+    assert ci["passed"] == 1 and ci["failed"] == 1 and ci["skipped"] == 0
+    assert ci["neutral"] == 0 and ci["pending"] == 0 and ci["total"] == 2
+    assert ci["url"] == "https://codeberg.org/forgejo/forgejo/pulls/42"
+    assert sorted(outcome.validators) == ["ci", "comments", "reviews", "summary"]
+    assert outcome.validators["summary"]["etag"] == 'W/"gt-sum-1"'
+
+
+def test_gitea_state_covers_open_draft_closed_and_merged() -> None:
+    assert (
+        gitea.ADAPTER.state({"summary": {"raw_state": "open", "merged": False, "draft": False}})
+        == "open"
+    )
+    assert (
+        gitea.ADAPTER.state({"summary": {"raw_state": "open", "merged": False, "draft": True}})
+        == "draft"
+    )
+    assert (
+        gitea.ADAPTER.state({"summary": {"raw_state": "closed", "merged": False, "draft": False}})
+        == "closed"
+    )
+    assert (
+        gitea.ADAPTER.state({"summary": {"raw_state": "closed", "merged": True, "draft": False}})
+        == "merged"
+    )
+
+
+def test_gitea_ci_normalises_all_status_shapes() -> None:
+    def _gt_ci(statuses: list[dict[str, str]], *, state: str = "", total: int | None = None):
+        return {
+            "ci": {
+                "fetched": True,
+                "state": state,
+                "statuses": statuses,
+                "total": total if total is not None else len(statuses),
+                "url": "https://codeberg.org/o/r/pulls/1",
+            }
+        }
+
+    green = gitea.ADAPTER.ci(
+        _gt_ci([{"status": "success"}, {"status": "success"}], state="success")
+    )
+    assert green["status"] == "success" and green["passed"] == 2 and green["total"] == 2
+
+    errored = gitea.ADAPTER.ci(_gt_ci([{"status": "success"}, {"status": "error"}], state="error"))
+    assert errored["status"] == "failure" and errored["failed"] == 1 and errored["passed"] == 1
+
+    pending = gitea.ADAPTER.ci(
+        _gt_ci([{"status": "success"}, {"status": "pending"}], state="pending")
+    )
+    assert pending["status"] == "pending" and pending["pending"] == 1 and pending["passed"] == 1
+
+    warned = gitea.ADAPTER.ci(
+        _gt_ci([{"status": "success"}, {"status": "warning"}], state="warning")
+    )
+    assert warned["status"] == "neutral"
+    assert warned["passed"] == 1 and warned["neutral"] == 1 and warned["skipped"] == 0
+
+    empty = gitea.ADAPTER.ci(_gt_ci([], state="", total=0))
+    assert empty["status"] == "none" and empty["total"] == 0 and empty["passed"] == 0
+
+    partial = gitea.ADAPTER.ci(_gt_ci([{"status": "success"}], state="success", total=3))
+    assert partial["status"] == "unknown" and partial["total"] == 3
+
+    inconsistent = gitea.ADAPTER.ci(_gt_ci([], state="success", total=2))
+    assert inconsistent["status"] == "unknown" and inconsistent["total"] == 2
+    assert inconsistent["passed"] is None
+
+    not_fetched = gitea.ADAPTER.ci(
+        {"ci": {"fetched": False, "state": "", "statuses": [], "total": None, "url": None}}
+    )
+    assert not_fetched["status"] == "unknown" and not_fetched["passed"] is None
+
+
+@pytest.mark.asyncio
+async def test_gitea_304_revalidates_all_four_pieces_with_stored_head_sha() -> None:
+    seen: list[str] = []
+    validators = {
+        "summary": {"etag": 'W/"gt-sum-1"'},
+        "comments": {"etag": 'W/"gt-cmt-1"'},
+        "reviews": {"etag": 'W/"gt-rev-1"'},
+        "ci": {"etag": 'W/"gt-ci-1"'},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        header = request.headers.get("if-none-match", "")
+        seen.append(header)
+        assert header, "stored validator must send If-None-Match"
+        return httpx.Response(304)
+
+    async with _client(handler) as client:
+        outcome = await gitea.ADAPTER.fetch(
+            GT,
+            validators,
+            "tok",
+            stored={"summary": {"head_sha": "b4eed1c29a0f12345678"}},
+            client=client,
+        )
+    assert set(outcome.not_modified) == {"summary", "comments", "reviews", "ci"}
+    assert outcome.pieces == {}
+    assert outcome.validators == {}
+    assert len(seen) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ci_status", [404, 403])
+async def test_gitea_ci_degrades_softly_on_404_and_non_rate_limit_403(ci_status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls/42"):
+            return httpx.Response(200, json=_gt_summary_payload())
+        if path.endswith("/status"):
+            return httpx.Response(ci_status, json={"message": "disabled"})
+        return httpx.Response(200, json=[])
+
+    async with _client(handler) as client:
+        outcome = await gitea.ADAPTER.fetch(GT, {"ci": {"etag": 'W/"stale"'}}, "tok", client=client)
+    assert outcome.pieces["ci"]["fetched"] is False
+    assert outcome.validators["ci"] == {}
+    assert gitea.ADAPTER.ci(outcome.pieces)["status"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status_code,headers,body,expected_kind",
+    [
+        (401, {}, {"message": "unauthorized"}, "unauthorized"),
+        (403, {}, {"message": "forbidden"}, "forbidden"),
+        (
+            403,
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "2000000123"},
+            {"message": "API rate limit exceeded"},
+            "rate_limited",
+        ),
+        (429, {"Retry-After": "45"}, {"message": "too many requests"}, "rate_limited"),
+        (404, {}, {"message": "not found"}, "not_found"),
+        (502, {}, {"message": "bad gateway"}, "server"),
+    ],
+)
+async def test_gitea_maps_http_error_statuses(
+    status_code: int,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    expected_kind: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json=body, headers=headers)
+
+    async with _client(handler) as client:
+        with pytest.raises(ForgeHTTPError) as caught:
+            await gitea.ADAPTER.fetch(GT, {}, "tok", client=client)
+    assert caught.value.kind == expected_kind
+    if status_code == 403 and expected_kind == "rate_limited":
+        assert caught.value.reset_at == 2000000123.0
+    if status_code == 429:
+        assert caught.value.retry_after == 45.0
+
+
+@pytest.mark.asyncio
+async def test_gitea_cross_origin_next_link_is_rejected_and_same_origin_paginates() -> None:
+    def make_handler(calls: list[httpx.Request], next_url: str):
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            path = request.url.path
+            if path.endswith("/pulls/42"):
+                return httpx.Response(200, json=_gt_summary_payload())
+            if path.endswith("/issues/42/comments"):
+                page = request.url.params.get("page")
+                if page == "2":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "id": 51,
+                                "body": "page2",
+                                "created_at": "2026-10-02T02:00:00Z",
+                                "html_url": "u2",
+                            }
+                        ],
+                    )
+                # 50 items mirrors stock Gitea MAX_RESPONSE_ITEMS.
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": i,
+                            "body": f"c{i}",
+                            "created_at": "2026-10-02T01:00:00Z",
+                            "html_url": "u",
+                        }
+                        for i in range(50)
+                    ],
+                    headers={"Link": f'<{next_url}>; rel="next"'},
+                )
+            if path.endswith("/pulls/42/reviews"):
+                return httpx.Response(200, json=[])
+            if path.endswith("/status"):
+                return httpx.Response(200, json={"state": "", "statuses": []})
+            raise AssertionError(f"unexpected path {path}")
+
+        return handler
+
+    evil_calls: list[httpx.Request] = []
+    async with _client(
+        make_handler(evil_calls, "https://evil.example.invalid/api/v1/repos/x/y/issues/42/comments")
+    ) as client:
+        outcome = await gitea.ADAPTER.fetch(GT, {}, "tok", client=client)
+    assert all(req.url.host == "codeberg.org" for req in evil_calls)
+    assert len(outcome.pieces["comments"]) == 50
+
+    good_calls: list[httpx.Request] = []
+    async with _client(
+        make_handler(
+            good_calls,
+            "https://codeberg.org/api/v1/repos/forgejo/forgejo/issues/42/comments?limit=100&page=2",
+        )
+    ) as client:
+        outcome = await gitea.ADAPTER.fetch(GT, {}, "tok", client=client)
+    assert any(req.url.params.get("page") == "2" for req in good_calls)
+    assert len(outcome.pieces["comments"]) == 51
+
+
+@pytest.mark.asyncio
+async def test_gitea_self_hosted_host_uses_its_own_api_v1_origin() -> None:
+    ctx = HostContext(gitea_hosts=frozenset({"git.corp.example:8443"}))
+    ref = parse_any("https://git.corp.example:8443/acme/api/pulls/9", ctx)
+    assert ref is not None and ref.full is True
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/pulls/9"):
+            return httpx.Response(
+                200,
+                json=_gt_summary_payload(number=9, user={"username": "bob"}),
+            )
+        if request.url.path.endswith("/status"):
+            return httpx.Response(200, json={"state": "", "statuses": None})
+        return httpx.Response(200, json=[])
+
+    async with _client(handler) as client:
+        outcome = await gitea.ADAPTER.fetch(ref, {}, "self-tok", client=client)
+    assert all(req.url.host == "git.corp.example" and req.url.port == 8443 for req in seen)
+    assert any(req.url.path == "/api/v1/repos/acme/api/pulls/9" for req in seen)
+    assert outcome.pieces["summary"]["author"] == "bob"
+    assert gitea.ADAPTER.ci(outcome.pieces)["status"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_gitea_probe_pull_reads_the_verdict() -> None:
+    def make(status: int):
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path.endswith("/pulls/42")
+            return httpx.Response(status, json={} if status == 200 else {"message": "x"})
+
+        return handler
+
+    async with _client(make(200)) as client:
+        assert await gitea.ADAPTER.probe_pull(GT, "tok", client=client) == "pull"
+    async with _client(make(404)) as client:
+        assert await gitea.ADAPTER.probe_pull(GT, "tok", client=client) == "issue"
+    async with _client(make(429)) as client:
+        with pytest.raises(base.ForgeHTTPError) as caught:
+            await gitea.ADAPTER.probe_pull(GT, "tok", client=client)
     assert caught.value.kind == "rate_limited"

@@ -47,30 +47,27 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
       - name: Install dependencies
-        run: python -m pip install -e ".[dev]"
+        shell: pwsh
+        run: uv pip install --system --python (Get-Command python).Source -e ".[dev]"
       - name: Verify the anchor DACL and path on native Windows
         shell: pwsh
         run: |
-          # Same sandbox shape as ci.yml's filesystem-boundaries-windows job: a
-          # scratch HOME so nothing reads or writes the runner profile.
+          # Same sandbox shape as ci.yml's xplat-probe-windows job: a scratch
+          # HOME so nothing reads or writes the runner profile.
           $env:HOME = Join-Path $env:RUNNER_TEMP "lop-anchor-home"
           $env:USERPROFILE = $env:HOME
           $env:LOCAL_OPERATOR_CONFIG_DIR = Join-Path $env:HOME ".local-operator"
           New-Item -ItemType Directory -Force $env:HOME | Out-Null
-          # `-rA -s`: the per-test reason lines are the evidence a reviewer reads.
-          # `--basetemp` under RUNNER_TEMP keeps the test files on an NTFS path
-          # the runner account created, so their default ACL is the user-writable
-          # one the first test must refuse.
-          python -m pytest tests/unit/operator/test_anchor_windows_native.py -n0 -rA -s -p no:cacheprovider --basetemp (Join-Path $env:RUNNER_TEMP "anchor-pytest")
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # A collection that SKIPS every test would also exit 0 — refuse that.
-          # The count is matched EXACTLY on the summary line (an unanchored "4 passed"
-          # also matched "14 passed"), and the exit code is checked as well.
-          $out = python -m pytest tests/unit/operator/test_anchor_windows_native.py -n0 -q -p no:cacheprovider --basetemp (Join-Path $env:RUNNER_TEMP "anchor-pytest-2")
+          # Single pass (eliminating the former duplicate back-to-back pytest
+          # run): `-rA -s` preserves full per-test reason lines while `Tee-Object`
+          # captures output to verify the exact `13 passed in ` summary line.
+          python -m pytest tests/unit/operator/test_anchor_windows_native.py -n0 -rA -s -p no:cacheprovider --basetemp (Join-Path $env:RUNNER_TEMP "anchor-pytest") | Tee-Object -Variable out
           $rc = $LASTEXITCODE
-          $out
           if ($rc -ne 0) { exit $rc }
-          if (-not ($out | Where-Object { $_ -match '^13 passed in ' })) { Write-Error "expected exactly 13 native tests to pass"; exit 1 }
+          if (-not ($out | Where-Object { $_ -match '(^|\s)13 passed in ' })) { Write-Error "expected exactly 13 native tests to pass"; exit 1 }
