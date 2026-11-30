@@ -439,8 +439,9 @@ def test_compose_trigger_message_renders_enriched_fields_and_legacy_fallback() -
 async def test_tick_aida_triggers_drains_live_idle_and_latches_declined_file(
     isolated_root: Path,
 ) -> None:
-    """Live-idle heartbeat pickup drains once, skips non-Aida/busy, and latches unchanged files."""
+    """Real ``is_busy`` + ``_background_tasks``: no self-deadlock, idle drains, paused latches."""
     import asyncio
+    from collections import deque
 
     from local_operator.session.runtime.serving import ServingSessionHandle
 
@@ -448,50 +449,101 @@ async def test_tick_aida_triggers_drains_live_idle_and_latches_declined_file(
     loop = asyncio.get_running_loop()
 
     class _FakeSession:
-        def __init__(self, *, aida_duty: bool, settle_on_reconcile: bool) -> None:
+        def __init__(
+            self,
+            *,
+            aida_duty: bool,
+            settle_on_reconcile: bool,
+            streaming: bool = False,
+            reconcile_returns: list[bool] | None = None,
+        ) -> None:
             self._aida_duty = aida_duty
             self._config_dir = root
             self.session_id = SESSION_ID
             self._settle = settle_on_reconcile
+            self.is_streaming = streaming
+            self._compacting = False
+            self._holding_job_results = 0
+            self._turn_lock = asyncio.Lock()
+            self._parked_wakes: list[Any] = []
+            self.jobs = None
+            self._returns = list(reconcile_returns or [])
             self.calls = 0
 
-        async def _aida_reconcile_now(self) -> None:
+        def running_subagents(self) -> int:
+            return 0
+
+        async def _aida_reconcile_now(self) -> bool:
             self.calls += 1
+            if self._returns:
+                ok = self._returns.pop(0)
+                if not ok:
+                    return False
             if self._settle:
                 triggers.pending_path(root, SESSION_ID).unlink(missing_ok=True)
+            return True
 
-    def _make_handle(session: _FakeSession, *, busy: bool = False) -> ServingSessionHandle:
+    def _make_real_handle(
+        session: _FakeSession, *, disposing: bool = False
+    ) -> ServingSessionHandle:
         handle = object.__new__(ServingSessionHandle)
         handle._session = cast("Any", session)
         handle._loop = loop
         handle._config_dir = root
+        handle._disposing = disposing
+        handle._goal_loop = None
+        handle._mcp_grant_tasks = set()
+        handle._mcp_reload_tasks = set()
+        handle._prompt_queue = deque()
+        handle._prompt_drain_task = None
+        handle._pending_futures = {}
+        handle._background_tasks = set()
         handle._aida_trigger_drain_queued = False
         handle._aida_trigger_seen_stat = None
-        handle._background_tasks = set()
-        handle.is_busy = lambda: busy  # type: ignore[method-assign]
         return handle
 
     # 1. Non-Aida session: zero I/O, never calls reconcile.
     _record(root, [_instance_entry()])
     non_aida = _FakeSession(aida_duty=False, settle_on_reconcile=True)
-    _make_handle(non_aida).tick_aida_triggers()
+    _make_real_handle(non_aida).tick_aida_triggers()
     await asyncio.sleep(0.05)
     assert non_aida.calls == 0
 
-    # 2. Busy Aida session: skips while busy.
-    busy_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True)
-    _make_handle(busy_aida, busy=True).tick_aida_triggers()
+    # 2. Busy Aida session (real is_busy via streaming OR another background task): skips.
+    busy_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True, streaming=True)
+    _make_real_handle(busy_aida).tick_aida_triggers()
     await asyncio.sleep(0.05)
     assert busy_aida.calls == 0
 
-    # 3. Live-idle Aida session with declined/cap-full file (stays on disk):
-    # drains once and latches stat_key so repeated beats do not spam.
+    bg_blocker = asyncio.Event()
+    other_task = asyncio.create_task(bg_blocker.wait())
+    try:
+        bg_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True)
+        bg_handle = _make_real_handle(bg_aida)
+        bg_handle._background_tasks.add(other_task)
+        bg_handle.tick_aida_triggers()
+        await asyncio.sleep(0.05)
+        assert bg_aida.calls == 0
+    finally:
+        bg_blocker.set()
+        await other_task
+
+    # 3. Disposing Aida handle: skips without running reconcile.
+    disposing_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True)
+    _make_real_handle(disposing_aida, disposing=True).tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert disposing_aida.calls == 0
+
+    # 4. Live-idle Aida session with paused/declined file (stays on disk):
+    # uses REAL is_busy + _background_tasks without self-deadlock, drains ONCE,
+    # and latches stat_key so repeated beats do not loop.
     declined_aida = _FakeSession(aida_duty=True, settle_on_reconcile=False)
-    declined_handle = _make_handle(declined_aida)
+    declined_handle = _make_real_handle(declined_aida)
     declined_handle.tick_aida_triggers()
     await asyncio.sleep(0.05)
     assert declined_aida.calls == 1
     assert declined_handle._aida_trigger_seen_stat is not None
+    assert declined_handle._aida_trigger_drain_queued is False
 
     declined_handle.tick_aida_triggers()
     await asyncio.sleep(0.05)
@@ -503,11 +555,56 @@ async def test_tick_aida_triggers_drains_live_idle_and_latches_declined_file(
     await asyncio.sleep(0.05)
     assert declined_aida.calls == 2
 
-    # 4. Live-idle Aida session that settles the pending file clears seen_stat.
-    settling_aida = _FakeSession(aida_duty=True, settle_on_reconcile=True)
-    settling_handle = _make_handle(settling_aida)
-    settling_handle.tick_aida_triggers()
+    # 5. Transient reconcile failure (returns False) leaves stat unlatched for retry.
+    flaky_aida = _FakeSession(
+        aida_duty=True, settle_on_reconcile=True, reconcile_returns=[False, True]
+    )
+    flaky_handle = _make_real_handle(flaky_aida)
+    flaky_handle.tick_aida_triggers()
     await asyncio.sleep(0.05)
-    assert settling_aida.calls == 1
-    assert settling_handle._aida_trigger_seen_stat is None
+    assert flaky_aida.calls == 1
+    assert flaky_handle._aida_trigger_seen_stat is None
+    assert triggers.pending_path(root, SESSION_ID).exists()
+
+    # Next heartbeat retries and settles the record cleanly.
+    flaky_handle.tick_aida_triggers()
+    await asyncio.sleep(0.05)
+    assert flaky_aida.calls == 2
+    assert flaky_handle._aida_trigger_seen_stat is None
     assert not triggers.pending_path(root, SESSION_ID).exists()
+
+
+@pytest.mark.asyncio
+async def test_aida_reconcile_now_returns_false_on_persist_failure_and_true_on_success(
+    isolated_root: Path,
+) -> None:
+    """``Session._aida_reconcile_now`` reports False on persist failure so heartbeat retries."""
+    from local_operator.session.session import Session
+
+    class _WakeStub:
+        def __init__(self) -> None:
+            self.schedules: list[WakeSchedule] = []
+
+    class _SessionStub:
+        def __init__(self, *, fail_persist: bool) -> None:
+            self._aida_duty = False
+            self._wake = _WakeStub()
+            self._fail_persist = fail_persist
+            self._settled = False
+
+        async def _aida_reconcile_rows(self, schedules: list[WakeSchedule]) -> list[WakeSchedule]:
+            return [WakeSchedule(id="aida-trigger-1", message="m", next_due_at=1, created_at=1)]
+
+        async def set_wake_schedules(self, schedules: list[WakeSchedule]) -> None:
+            if self._fail_persist:
+                raise OSError("disk full")
+            self._wake.schedules = list(schedules)
+
+        async def _aida_settle_triggers_after_persist(self) -> None:
+            self._settled = True
+
+    failing = _SessionStub(fail_persist=True)
+    assert await Session._aida_reconcile_now(cast("Any", failing)) is False
+
+    succeeding = _SessionStub(fail_persist=False)
+    assert await Session._aida_reconcile_now(cast("Any", succeeding)) is True

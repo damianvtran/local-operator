@@ -23,6 +23,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from local_operator.projects import Project, reported_age
@@ -45,6 +46,39 @@ ACTION_MAX_CHARS = 300
 MAX_ARTIFACTS_IN_PROMPT = 8
 MAX_COMPLETED_TODOS_IN_PROMPT = 6
 MAX_OPEN_MILESTONES_IN_PROMPT = 8
+
+#: Tools whose outputs are explicit visual/delivered evidence artifacts.
+_PRIORITY_ARTIFACT_TOOLS = frozenset({"browser", "generate_image", "bash"})
+
+#: Visual, media, data, and log suffixes treated as priority evidence artifacts.
+_EVIDENCE_SUFFIXES = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".svg",
+        ".pdf",
+        ".mp4",
+        ".mov",
+        ".webm",
+        ".csv",
+        ".tsv",
+        ".html",
+        ".json",
+        ".log",
+    }
+)
+
+#: Sensitive/secret filename patterns never collected for ``project attach=[...]``.
+_SENSITIVE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"})
+_SENSITIVE_EXACT_NAMES = frozenset(
+    {".env", ".netrc", ".npmrc", ".pypirc", "credentials", "secret", "secrets"}
+)
+_SENSITIVE_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa")
+_SENSITIVE_SUBSTRINGS = ("credentials", "secret")
+_SENSITIVE_DIR_PARTS = frozenset({".ssh", ".aws", ".gnupg"})
 
 #: Pure read-only / non-work tools that never signal project state movement.
 _READ_ONLY_TOOLS = frozenset(
@@ -160,6 +194,74 @@ def is_work_signal_tool(tool_name: str, args: Mapping[str, Any]) -> bool:
         if op in readonly_ops:
             return False
     return True
+
+
+def is_sensitive_artifact_path(path: str | Path) -> bool:
+    """Return True when ``path`` looks like a secret/credential file."""
+    candidate = Path(path)
+    name = candidate.name.lower()
+    suffix = candidate.suffix.lower()
+    if not name:
+        return True
+    if name in _SENSITIVE_EXACT_NAMES or name.endswith(".env"):
+        return True
+    if name.startswith(_SENSITIVE_PREFIXES):
+        return True
+    if suffix in _SENSITIVE_SUFFIXES:
+        return True
+    if any(token in name for token in _SENSITIVE_SUBSTRINGS):
+        return True
+    parent_parts = {part.lower() for part in candidate.parts[:-1]}
+    return bool(parent_parts & _SENSITIVE_DIR_PARTS)
+
+
+def classify_artifact_path(
+    path: str | Path, tool_name: str
+) -> Literal["priority", "secondary"] | None:
+    """Classify a candidate file path for project-sync attachment hints.
+
+    Returns ``None`` for in-place source edits (``edit``) and sensitive/secret
+    files so neither pollutes the sync prompt or risks secret attachment.
+    Visual/media/data/log outputs and explicit browser/image/bash deliverables
+    rank ``"priority"`` ahead of generic ``write`` outputs (``"secondary"``).
+    """
+    tool = (tool_name or "").strip().lower()
+    if tool == "edit":
+        return None
+    if is_sensitive_artifact_path(path):
+        return None
+    if tool in _PRIORITY_ARTIFACT_TOOLS or Path(path).suffix.lower() in _EVIDENCE_SUFFIXES:
+        return "priority"
+    return "secondary"
+
+
+def is_evidence_artifact_path(path: str | Path, tool_name: str) -> bool:
+    """Return True when ``path`` from ``tool_name`` is eligible as a project artifact."""
+    return classify_artifact_path(path, tool_name) is not None
+
+
+def prioritize_artifact_paths(
+    priority_paths: Sequence[str],
+    secondary_paths: Sequence[str],
+    *,
+    limit: int = MAX_ARTIFACTS_IN_PROMPT,
+) -> list[str]:
+    """Return up to ``limit`` deduplicated paths with evidence artifacts first."""
+    if limit <= 0:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    # Keep newest entries when either bucket exceeds the prompt cap so late
+    # screenshots/deliverables are never evicted by earlier writes.
+    for path in list(priority_paths)[-limit:]:
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+    remaining = limit - len(out)
+    if remaining > 0:
+        tail_secondary = [p for p in secondary_paths if p not in seen][-remaining:]
+        out.extend(tail_secondary)
+    return out
 
 
 def matches_operator_wrapup_cue(user_text: str) -> bool:

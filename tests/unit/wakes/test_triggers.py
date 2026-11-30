@@ -860,3 +860,28 @@ def test_overflow_marks_only_kept_instances_so_next_batch_surfaces(tmp_path: Pat
     assert batch2 is not None
     assert [entry["key"] for entry in batch2["instances"]] == [f"p{i:02d}" for i in range(20, 25)]
     assert batch2["overflow"] == 0
+
+
+@pytest.mark.parametrize("bad_refresh", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_refreshed_at_s_does_not_crash_commit(
+    tmp_path: Path, bad_refresh: float
+) -> None:
+    """Non-finite refreshed_at_s values are ignored cleanly without ValueError/OverflowError."""
+    root = _root(tmp_path)
+    _aida(root)
+    inst = _instance(fingerprint=("atlas", "active", 1))
+    triggers.register(_FakeSource("project_staleness", instances=[inst]))
+    assert triggers.sweep(root, now_ms=NOW_MS) == ["aida00000001"]
+    triggers.settle(root, "aida00000001", [("project_staleness", "atlas")])
+
+    bad_inst = triggers.TriggerInstance(
+        source="project_staleness",
+        key="atlas",
+        fingerprint=("atlas", "active", 1),
+        payload={"display_name": "Atlas", "refreshed_at_s": bad_refresh},
+        age_s=21600.0,
+    )
+    triggers._reset_registry()
+    triggers.register(_FakeSource("project_staleness", instances=[bad_inst]))
+    # Inside 4 h backoff: malformed non-finite refreshed_at_s must neither crash nor reset.
+    assert triggers.sweep(root, now_ms=NOW_MS + 2 * 3600 * 1000) == []

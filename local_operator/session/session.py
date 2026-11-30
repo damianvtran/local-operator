@@ -6109,6 +6109,7 @@ class Session:
         self._turn_project_written_since_work: bool = False
         self._turn_milestone_completed_bare: bool = False
         self._turn_artifact_paths: list[str] = []
+        self._turn_secondary_artifact_paths: list[str] = []
 
         # ``_disposed`` is the ADMISSION latch and liveness marker every gate
         # reads -- never a completion receipt. Completion is the canonical
@@ -23868,6 +23869,7 @@ class Session:
         self._turn_project_written_since_work = False
         self._turn_milestone_completed_bare = False
         self._turn_artifact_paths.clear()
+        self._turn_secondary_artifact_paths.clear()
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -30856,13 +30858,18 @@ class Session:
         self._todo_projections = {message.id: (pending, due)}
         return [message]
 
-    def _record_turn_artifact_path(self, raw: Any) -> None:
-        """Record an existing attachable file path produced in this turn (capped at 16)."""
-        if not isinstance(raw, str) or not raw.strip() or len(self._turn_artifact_paths) >= 16:
+    def _record_turn_artifact_path(self, raw: Any, *, tool_name: str) -> None:
+        """Record an existing non-sensitive attachable file path from this turn."""
+        if not isinstance(raw, str) or not raw.strip():
             return
+        from local_operator.session import project_sync
+
         candidate = Path(raw.strip()).expanduser()
         if not candidate.is_absolute():
             candidate = Path(self._cwd) / candidate
+        bucket = project_sync.classify_artifact_path(candidate, tool_name)
+        if bucket is None:
+            return
         try:
             st = candidate.stat()
             if not candidate.is_file() or st.st_size > ATTACHMENT_MAX_BYTES:
@@ -30870,8 +30877,16 @@ class Session:
         except OSError:
             return
         resolved = str(candidate)
-        if resolved not in self._turn_artifact_paths:
-            self._turn_artifact_paths.append(resolved)
+        target = (
+            self._turn_artifact_paths
+            if bucket == "priority"
+            else self._turn_secondary_artifact_paths
+        )
+        if resolved in target:
+            target.remove(resolved)
+        target.append(resolved)
+        if len(target) > 16:
+            del target[:-16]
 
     def _record_project_sync_tool_end(
         self,
@@ -30896,7 +30911,8 @@ class Session:
                     break
                 if name not in self._turn_todos_completed:
                     self._turn_todos_completed.append(name)
-            self._turn_project_written_since_work = False
+            if names:
+                self._turn_project_written_since_work = False
         elif tool_name == "project" and args.get("op") in (
             "update",
             "milestone",
@@ -30918,18 +30934,19 @@ class Session:
             self._turn_work_signals += 1
             self._turn_project_written_since_work = False
 
-        # Candidate attachable artifacts produced by this tool call.
+        # Candidate attachable artifacts produced by this tool call (edit calls
+        # and sensitive/secret paths are filtered by project_sync.classify_artifact_path).
         for candidate in file_provenance.native_result_candidates(tool_name, details):
-            self._record_turn_artifact_path(candidate.reference)
+            self._record_turn_artifact_path(candidate.reference, tool_name=tool_name)
         if tool_name == "bash":
             deliver = args.get("deliver")
             if isinstance(deliver, str):
-                self._record_turn_artifact_path(deliver)
+                self._record_turn_artifact_path(deliver, tool_name=tool_name)
             elif isinstance(deliver, list):
                 for item in deliver:
-                    self._record_turn_artifact_path(item)
+                    self._record_turn_artifact_path(item, tool_name=tool_name)
         elif tool_name == "generate_image":
-            self._record_turn_artifact_path(details.get("path"))
+            self._record_turn_artifact_path(details.get("path"), tool_name=tool_name)
 
     def _last_turn_assistant_text(self) -> str:
         """Latest assistant text produced in the current user turn, or ``""``."""
@@ -31002,7 +31019,10 @@ class Session:
         work_unsynced = self._turn_work_signals > 0 and not self._turn_project_written_since_work
         milestone_gap = self._turn_tool_calls > 0 and (
             all_milestones_done
-            or (self._turn_milestone_completed_bare and bool(self._turn_artifact_paths))
+            or (
+                self._turn_milestone_completed_bare
+                and bool(self._turn_artifact_paths or self._turn_secondary_artifact_paths)
+            )
         )
         zero_tool_wrapup = (
             self._turn_tool_calls == 0
@@ -31019,19 +31039,29 @@ class Session:
         # Latch BEFORE calling the fork so at most one sync check ever runs per
         # user turn even on errors, timeouts, or follow-up yields.
         self._project_sync_checked_turn = True
+        prioritized_artifacts = project_sync.prioritize_artifact_paths(
+            self._turn_artifact_paths,
+            self._turn_secondary_artifact_paths,
+        )
         prompt = project_sync.build_sync_prompt(
             in_flight,
             completed_todos=self._turn_todos_completed,
-            artifact_paths=self._turn_artifact_paths,
+            artifact_paths=prioritized_artifacts,
             zero_tool_wrapup=zero_tool_wrapup,
         )
         try:
             async with asyncio.timeout(project_sync.PROJECT_SYNC_TIMEOUT_S):
-                raw = await self.complete_project_sync([Message.user(prompt)])
+                raw = await self.complete_project_sync(
+                    [Message.user(prompt)],
+                    signal=self._signal,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — fail open so a fork error never blocks a turn
             logger.debug("project sync fork failed; failing open", exc_info=True)
+            return []
+
+        if self._todo_retry_forbidden() or (self._signal is not None and self._signal.aborted):
             return []
 
         verdict = project_sync.parse_sync_verdict(raw)
@@ -36310,6 +36340,7 @@ class Session:
         *,
         purpose: str,
         tool_call_refusal: str,
+        signal: AbortSignal | None = None,
     ) -> str:
         """One off-the-record read-only fork on the live turn's warm cache prefix.
 
@@ -36353,7 +36384,7 @@ class Session:
         parts: list[str] = []
         called_tool = False
         calls: dict[int, dict[str, Any]] = {}
-        async for event in self._stream_fn(request, None):
+        async for event in self._stream_fn(request, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
             elif isinstance(event, StreamToolCallDelta):
@@ -36361,6 +36392,8 @@ class Session:
                 _collect_tool_call_delta(calls, event)
         if parts or not called_tool:
             return "".join(parts)
+        if signal is not None and signal.aborted:
+            return ""
         logger.debug("%s warm fork answered with a bare tool call; retrying without tools", purpose)
         rejected = _assemble_aside_tool_calls(calls)
         correction: list[AgentMessage] = [
@@ -36378,7 +36411,7 @@ class Session:
         retry = request.model_copy(
             update={"tools": [], "messages": [*request.messages, *correction]}
         )
-        async for event in self._stream_fn(retry, None):
+        async for event in self._stream_fn(retry, signal):
             if isinstance(event, StreamTextDelta):
                 parts.append(event.delta)
         if parts:
@@ -36401,7 +36434,12 @@ class Session:
             tool_call_refusal=clearance.CLEARANCE_TOOL_CALL_REFUSAL,
         )
 
-    async def complete_project_sync(self, turns: Sequence[AgentMessage]) -> str:
+    async def complete_project_sync(
+        self,
+        turns: Sequence[AgentMessage],
+        *,
+        signal: AbortSignal | None = None,
+    ) -> str:
         """One off-the-record warm-prefix project-sync check that writes nothing.
 
         Delegates to :meth:`_complete_warm_fork` with ``purpose="project_sync"``
@@ -36413,6 +36451,7 @@ class Session:
             turns,
             purpose="project_sync",
             tool_call_refusal=project_sync.PROJECT_SYNC_TOOL_CALL_REFUSAL,
+            signal=signal,
         )
 
     async def advise_compaction(self, turns: Sequence[AgentMessage]) -> str:
@@ -37690,8 +37729,14 @@ class Session:
             logger.warning("aida: reconcile failed; leaving the list as given", exc_info=True)
             return schedules
 
-    async def _aida_reconcile_now(self) -> None:
-        """Reconcile the LIVE list and persist only when something moved."""
+    async def _aida_reconcile_now(self) -> bool:
+        """Reconcile the LIVE list and persist only when something moved.
+
+        Returns ``True`` when the reconcile completed cleanly (whether or not
+        schedules changed) and ``False`` when persisting failed so callers
+        (such as ``ServingSessionHandle.tick_aida_triggers``) leave the pending
+        trigger file unlatched for retry on the next heartbeat.
+        """
         outcome = "unchanged"
         try:
             current = list(self._wake.schedules)
@@ -37719,7 +37764,7 @@ class Session:
         # which is what keeps :meth:`_sync_aida_display_name` (which a rename
         # rings) from ringing the watcher straight back.
         if not getattr(self, "_aida_duty", False):
-            return
+            return outcome != "failed"
         try:
             from local_operator.aida import naming as aida_naming
             from local_operator.paths import config_dir
@@ -37729,6 +37774,7 @@ class Session:
                 self.set_conversation_name(wanted, user_set=True)
         except Exception:  # noqa: BLE001 — an instrument never fails a turn
             logger.warning("aida: could not apply the configured name", exc_info=True)
+        return outcome != "failed"
 
     async def _aida_settle_triggers_after_persist(self) -> None:
         """Receipt + compare-and-delete for a consumed trigger record.

@@ -2552,6 +2552,10 @@ class ServingSessionHandle(SessionHandle):
         Reads private session state (``_turn_lock``, ``_compacting``) the way
         the session's own prompt guard does; the alternative — exposing each
         flag — would widen the session's public surface for one caller."""
+        return self._is_busy_excluding(None)
+
+    def _is_busy_excluding(self, exclude_task: asyncio.Task[Any] | None) -> bool:
+        """Shared work-in-flight probe, optionally excluding one self-tracked task."""
         if self._disposing:
             # Disposal has explicitly rejected the admission queue and owns
             # teardown now; stale provider streaming flags must not wedge exit.
@@ -2600,7 +2604,7 @@ class ServingSessionHandle(SessionHandle):
         # reminder the operator is still due.
         if getattr(session, "_parked_wakes", None):
             return True
-        if any(not task.done() for task in self._background_tasks):
+        if any(not task.done() and task is not exclude_task for task in self._background_tasks):
             return True
         return False
 
@@ -5320,7 +5324,7 @@ class ServingSessionHandle(SessionHandle):
         # Annotated explicitly: ``getattr`` with a default reads as ``Any``, and
         # a bare ``await reconcile()`` on it is a pyright error ("object is not
         # awaitable") even though the guard above proves callability.
-        reconcile: Callable[[], Awaitable[None]] | None = getattr(
+        reconcile: Callable[[], Awaitable[Any]] | None = getattr(
             session, "_aida_reconcile_now", None
         )
         if not callable(reconcile):
@@ -5340,14 +5344,21 @@ class ServingSessionHandle(SessionHandle):
         Anti-spam guard: if a clean reconcile leaves the exact same pending file
         revision ``(st_mtime_ns, st_size, st_ino)`` on disk (declined by pause/
         disable, or blocked at the 16-schedule cap), latch that revision so
-        subsequent heartbeats do not re-run reconcile every 15 s. A newer merge
-        replaces the file with a fresh stat key, and config/schedule changes
-        reconcile through their own seams.
+        subsequent heartbeats do not re-run reconcile every 15 s. A transient
+        reconcile failure (``False`` return or raised exception) stays unlatched
+        so the next heartbeat retries. A newer merge replaces the file with a
+        fresh stat key, and config/schedule changes reconcile through their own
+        seams.
         """
         session = self._session
         if not getattr(session, "_aida_duty", False):
             return
-        if self._aida_trigger_drain_queued or self._loop.is_closed() or self.is_busy():
+        if (
+            self._disposing
+            or self._aida_trigger_drain_queued
+            or self._loop.is_closed()
+            or self.is_busy()
+        ):
             return
         root = self._config_dir or getattr(session, "_config_dir", None)
         session_id = str(
@@ -5366,7 +5377,7 @@ class ServingSessionHandle(SessionHandle):
         stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
         if stat_key == self._aida_trigger_seen_stat:
             return
-        reconcile: Callable[[], Awaitable[None]] | None = getattr(
+        reconcile: Callable[[], Awaitable[Any]] | None = getattr(
             session, "_aida_reconcile_now", None
         )
         if not callable(reconcile):
@@ -5375,9 +5386,16 @@ class ServingSessionHandle(SessionHandle):
 
         async def _run() -> None:
             try:
-                if self.is_busy():
+                # Exclude this task itself from the busy check: ``_enqueue``
+                # registers it in ``_background_tasks`` so teardown awaits it,
+                # and calling ``self.is_busy()`` directly would always see our
+                # own running task and self-deadlock before reconcile ran.
+                current = asyncio.current_task()
+                if self._disposing or self._is_busy_excluding(current):
                     return
-                await reconcile()
+                result = await reconcile()
+                if result is False:
+                    return
                 try:
                     post = path.stat()
                 except OSError:
@@ -5391,7 +5409,7 @@ class ServingSessionHandle(SessionHandle):
                 self._aida_trigger_drain_queued = False
 
         def _enqueue() -> None:
-            if self.is_busy():
+            if self._disposing or self.is_busy():
                 self._aida_trigger_drain_queued = False
                 return
             try:

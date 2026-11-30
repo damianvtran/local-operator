@@ -196,6 +196,12 @@ _AMBIENT_VARS = (
     # (``test_ask_queue_e2e.py``'s autouse pin, ``test_ask_gate_e2e.py``'s
     # kill-switch cell), which is where that reason is written down.
     "LOP_ASK_GATE",
+    # The warm-prefix project-sync check kill switch (``session/project_sync.py``,
+    # read from ``LOP_PROJECT_SYNC_CHECK``). Same ESCAPE-HATCH class as
+    # ``LOP_ASK_GATE`` beside it: the check is ON by default, so an inherited
+    # kill value from the developer's shell must not silently skip it in unit
+    # tests; kill-switch tests set it explicitly through ``monkeypatch``.
+    "LOP_PROJECT_SYNC_CHECK",
     # The quiet turn's kill switch (``tools/builtin.no_reply_enabled``, read
     # once at import from ``LOP_NO_REPLY``). Same ESCAPE-HATCH class as the two
     # above: silence is the shipped default, and an operator or a QA rig that

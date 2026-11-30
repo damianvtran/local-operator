@@ -86,6 +86,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import tempfile
 import time
@@ -1088,6 +1089,7 @@ def commit(
         if (
             not isinstance(refreshed_at_s, bool)
             and isinstance(refreshed_at_s, (int, float))
+            and math.isfinite(float(refreshed_at_s))
             and int(float(refreshed_at_s) * 1000) > at_ms
         ):
             # An honest op='refresh' landed after our last fire and the source

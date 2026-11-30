@@ -585,7 +585,7 @@ async def test_sync_fork_fails_open_on_exception_and_timeout_and_propagates_canc
     session_cancel._turn_work_signals = 1
     session_cancel._turn_tool_calls = 1
 
-    async def _cancel_fork(turns: Any) -> str:
+    async def _cancel_fork(turns: Any, *, signal: Any = None) -> str:
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(session_cancel, "complete_project_sync", _cancel_fork)
@@ -672,4 +672,163 @@ async def test_open_todos_defer_tier2_sync_fork_until_todos_settle(tmp_path: Pat
     assert len(stream.sync_requests) == 1
     sync_text = stream.sync_requests[0].messages[-1].text
     assert "step 1" in sync_text and "step 2" in sync_text
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_artifact_filter_excludes_edits_and_secrets_and_prioritizes_evidence(
+    tmp_path: Path,
+) -> None:
+    """Edits and sensitive files are excluded; evidence artifacts beat generic writes."""
+    # Pure helper assertions.
+    assert project_sync.is_evidence_artifact_path("/tmp/app.py", "edit") is False
+    assert project_sync.is_evidence_artifact_path("/tmp/ui_after.png", "write") is True
+    assert project_sync.classify_artifact_path("/tmp/ui_after.png", "write") == "priority"
+    assert project_sync.classify_artifact_path("/tmp/notes.txt", "write") == "secondary"
+    for secret_name in (
+        ".env",
+        ".env.local",
+        "server.pem",
+        "priv.key",
+        "id_rsa",
+        "id_ed25519.pub",
+        ".netrc",
+        "api_credentials.json",
+        "my_secret.log",
+    ):
+        assert project_sync.is_evidence_artifact_path(tmp_path / secret_name, "write") is False
+        assert project_sync.is_evidence_artifact_path(tmp_path / secret_name, "browser") is False
+
+    # Session-level test: 9 edits + 9 generic writes + secrets + ui_after.png.
+    store, _ = fresh_store(tmp_path)
+    turn_events: list[list[StreamEvent]] = []
+
+    for i in range(9):
+        src = tmp_path / f"src_{i}.py"
+        src.write_text(f"val = {i}\n")
+        turn_events.append(
+            tool_call(
+                f"e-{i}",
+                "edit",
+                {"path": str(src), "old_text": f"val = {i}", "new_text": f"val = {i + 10}"},
+            )
+        )
+    for i in range(9):
+        note = tmp_path / f"note_{i}.txt"
+        turn_events.append(
+            tool_call(f"w-{i}", "write", {"path": str(note), "content": f"note {i}"})
+        )
+    for idx, secret_name in enumerate((".env", ".env.local", "server.pem", "priv.key", "id_rsa")):
+        turn_events.append(
+            tool_call(
+                f"s-{idx}",
+                "write",
+                {"path": str(tmp_path / secret_name), "content": "SECRET=1"},
+            )
+        )
+    shot = tmp_path / "ui_after.png"
+    turn_events.append(tool_call("w-shot", "write", {"path": str(shot), "content": "png-bytes"}))
+    turn_events.append(prose("All work complete."))
+
+    stream = PurposeStream(turns=turn_events, sync_replies=[prose("VERDICT: ok")])
+    session = make_session(
+        tmp_path, stream, store=store, tool_names=["project", "todo", "write", "edit"]
+    )
+
+    await session.prompt("implement and capture screenshot")
+
+    assert len(stream.sync_requests) == 1
+    sync_text = stream.sync_requests[0].messages[-1].text
+    assert str(shot) in sync_text
+    for i in range(9):
+        assert f"src_{i}.py" not in sync_text
+    for secret_name in (".env", ".env.local", "server.pem", "priv.key", "id_rsa"):
+        assert secret_name not in sync_text
+        assert not any(secret_name in p for p in session._turn_artifact_paths)
+        assert not any(secret_name in p for p in session._turn_secondary_artifact_paths)
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sync_fork_forwards_abort_signal_and_suppresses_reminder_on_abort(
+    tmp_path: Path,
+) -> None:
+    """``session.abort()`` mid-fork propagates signal and suppresses any reminder."""
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [{"text": "item", "status": "pending"}]
+    fork_entered = asyncio.Event()
+    observed_signals: list[AbortSignal | None] = []
+    turn_calls = 0
+
+    def stream(request: ChatRequest, signal: AbortSignal | None):
+        nonlocal turn_calls
+        if request.purpose == "project_sync":
+            observed_signals.append(signal)
+
+            async def abortable_sync():
+                fork_entered.set()
+                assert signal is not None
+                await signal.wait()
+                # Even if a provider yields text right as abort fires, the
+                # post-fork guard must suppress injecting any reminder.
+                yield StreamTextDelta(delta="VERDICT: update\nACTIONS:\n- Should be suppressed")
+                yield StreamEndEvent(stop_reason="aborted")
+
+            return abortable_sync()
+
+        turn_calls += 1
+        events = (
+            tool_call("c1", "todo", {"op": "done", "items": ["item"]})
+            if turn_calls == 1
+            else prose("Done.")
+        )
+
+        async def normal():
+            for ev in events:
+                yield ev
+
+        return normal()
+
+    session = make_session(tmp_path, stream, store=store)
+    task = asyncio.create_task(session.prompt("finish item"))
+    await asyncio.wait_for(fork_entered.wait(), timeout=5.0)
+    session.abort("operator cancelled")
+    await asyncio.wait_for(task, timeout=5.0)
+
+    assert len(observed_signals) == 1
+    assert observed_signals[0] is not None and observed_signals[0].aborted is True
+    assert turn_calls == 2, "aborted sync fork must not trigger a continuation turn"
+    assert not any(
+        isinstance(m, CustomMessage) and m.custom_type == PROJECT_REMINDER_MESSAGE_TYPE
+        for m in session._context.messages
+    )
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_empty_todo_done_does_not_clear_project_written_flag(tmp_path: Path) -> None:
+    """An empty/no-op ``todo op='done'`` after a project write must not trigger Tier 2."""
+    store, _ = fresh_store(tmp_path)
+    builtin.TODO_STORE[SESSION] = [
+        {"name": "done-phase", "items": [{"text": "already done", "status": "done"}]}
+    ]
+    stream = PurposeStream(
+        turns=[
+            tool_call(
+                "c-proj",
+                "project",
+                {"op": "update", "name": "alpha", "progress": "2026-11-30: synced already"},
+            ),
+            tool_call("c-noop", "todo", {"op": "done", "phase": "done-phase"}),
+            prose("All synced."),
+        ],
+        sync_replies=[prose("VERDICT: update\nACTIONS:\n- Should not run")],
+    )
+    session = make_session(tmp_path, stream, store=store)
+
+    await session.prompt("check done phase")
+
+    assert session._turn_project_written_since_work is True
+    assert session._turn_todos_completed == []
+    assert len(stream.sync_requests) == 0
     await session.dispose()
