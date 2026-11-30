@@ -6123,6 +6123,7 @@ class SessionStreamFn:
                         oauth_creds=a.raw,
                     ),
                     usage_memo,
+                    credential_id=access.credential_id,
                 )
             except Exception:
                 saw_unknown = True
@@ -6310,6 +6311,8 @@ class SessionStreamFn:
         account_identity: str,
         fetch: "Callable[[], Awaitable[UsageReport | None]]",
         usage_memo: "dict[str, UsageReport | None] | None" = None,
+        *,
+        credential_id: int | None = None,
     ) -> "UsageReport | None":
         """Route one preflight usage probe through the shared cross-process cache.
 
@@ -6348,9 +6351,17 @@ class SessionStreamFn:
         a re-probe of an endpoint that failed milliseconds ago is precisely the burst
         that earns a 429. Freshness is unaffected: the memo lives only for this
         boundary walk and is discarded with it.
+
+        ``credential_id`` names the OAuth row being probed. When given, the cached
+        report is tagged with ``account_identity`` (the same email / account id /
+        ``cred:<id>`` label the panel enumerates accounts by) and the row's
+        ``credential_ref``, so the desktop panel can place this reading on that
+        account's card. The API-key route passes none: its identity is a secret
+        digest, not a label any card shows.
         """
         from local_operator.providers.usage_cache import (
             account_preflight_key,
+            credential_ref_for_row,
             leased_account_usage,
         )
 
@@ -6362,7 +6373,19 @@ class SessionStreamFn:
         # included: ``openai-device`` and ``openai`` are one pool).
         if usage_memo is not None and key in usage_memo:
             return usage_memo[key]
-        report = await leased_account_usage(store, key, storage, fetch)
+        identity: str | None = None
+        credential_ref: str | None = None
+        if credential_id:
+            identity = account_identity
+            try:
+                row = self._auth_store.get_credential(credential_id)
+            except Exception:  # noqa: BLE001 -- a tag is a label; the probe still runs
+                row = None
+            if row is not None:
+                credential_ref = credential_ref_for_row(row)
+        report = await leased_account_usage(
+            store, key, storage, fetch, identity=identity, credential_ref=credential_ref
+        )
         if usage_memo is not None:
             usage_memo[key] = report
         return report
@@ -6647,6 +6670,7 @@ class SessionStreamFn:
                     account_id=a.account_id,
                 ),
                 usage_memo,
+                credential_id=access.credential_id,
             )
             if report is None:
                 return
@@ -7430,6 +7454,7 @@ class SessionStreamFn:
                         account_id=c.get("account_id"),
                     ),
                     usage_memo,
+                    credential_id=row.id,
                 )
             except Exception:
                 # The serial form let an exception here propagate to
