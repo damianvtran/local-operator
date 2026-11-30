@@ -12545,6 +12545,156 @@ class AttachedSession:
             )
         await client.register_secret_redaction(value)
 
+    # -- operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.4 item 5) ---
+    #
+    # The SAME five names as the owner's ``Session`` so the TUI calls
+    # ``self._session.child_input(...)`` whether it owns the session or follows
+    # it. Every one awaits the owner's answer: the composer has to paint
+    # ``outcome`` (injected|queued|resumed) and re-key on a resumed id, which an
+    # optimistic fire-and-forget could not report.
+
+    async def _child_client(self) -> AttachClient:
+        await self._await_owner_ready()
+        client = self._client
+        if client is None or not client.connected:
+            raise ConnectionError("not attached")
+        return client
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an operator composer row to ONE subagent through the owner.
+
+        ``message`` is the row the TUI built exactly as it builds a parent
+        steer (``Message.user(text, images, audio, documents, id=…)``); it is
+        serialised to the wire here — images inline, audio inline, documents
+        as digest refs the owner resolves with ``document_blocks``.
+        """
+        from local_operator.harness.types import AudioContent, DocumentContent
+
+        images = [_image_to_wire(b) for b in message.content if isinstance(b, ImageContent)]
+        audio = [
+            {"data_b64": b.data, "mime_type": b.mime_type}
+            for b in message.content
+            if isinstance(b, AudioContent)
+        ]
+        files = [
+            {
+                "digest": b.digest,
+                "name": b.filename,
+                "mime_type": b.mime_type,
+                **({"path": b.path} if b.path else {}),
+            }
+            for b in message.content
+            if isinstance(b, DocumentContent) and b.digest
+        ]
+        return await self.admit_child_input(
+            job_id,
+            message.text,
+            command_id=str(message.id),
+            images=images,
+            audio=audio or None,
+            files=files or None,
+            input_mode=str(getattr(message, "input_mode", "") or "") or None,
+            input_path=str(getattr(message, "input_path", "") or "") or None,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            inline_ui=True,
+        )
+
+    async def admit_child_input(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        command_id: str,
+        images: list[dict[str, str]],
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """The WIRE-shaped twin of :meth:`child_input` — ``admit_prompt``'s shape.
+
+        The desktop route hands over its ``Prompt`` body's dicts verbatim (images
+        inline, ``files`` as ``FileRef`` digests the OWNER resolves, audio
+        inline); the TUI's :meth:`child_input` serialises its ``Message`` into
+        the same call. The peer-owner document refusal and the busy-delivery
+        capability check are ``admit_prompt``'s, applied identically: a child
+        row is a user row and must not be downgraded any more than a parent one.
+        """
+        if files and self.runtime_locality == "another-machine":
+            from local_operator.session.errors import RemoteDocumentUnsupported
+
+            raise RemoteDocumentUnsupported()
+        client = await self._child_client()
+        if (
+            delivery
+            and delivery != "steer"
+            and not getattr(client, "_busy_delivery_supported", False)
+        ):
+            from local_operator.session.runtime.types import BUSY_DELIVERY_UNSUPPORTED
+
+            raise ValueError(BUSY_DELIVERY_UNSUPPORTED)
+        return await client.child_input(
+            job_id,
+            text,
+            command_id=command_id,
+            images=images,
+            audio=audio or None,
+            files=files or None,
+            input_mode=input_mode or "",
+            input_path=input_path or "",
+            delivery=delivery or "",
+            resume=resume,
+            model=model,
+            inline_ui=inline_ui,
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        client = await self._child_client()
+        return await client.child_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        """True when the owner removed the queued row; False when it was gone."""
+        client = await self._child_client()
+        try:
+            await client.child_recall(job_id, command_id)
+        except RuntimeError as error:
+            if "no longer queued" in str(error):
+                return False
+            raise
+        return True
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        client = await self._child_client()
+        return await client.child_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        client = await self._child_client()
+        payload = await client.child_status(job_id)
+        return dict(payload) if isinstance(payload, dict) else {}
+
     def cancel_subagents(self, reason: str = "interrupted") -> int:
         """Optimistic cancel: returns the running count the offer promised.
 
