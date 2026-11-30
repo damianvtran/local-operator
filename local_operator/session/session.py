@@ -30882,11 +30882,7 @@ class Session:
             if bucket == "priority"
             else self._turn_secondary_artifact_paths
         )
-        if resolved in target:
-            target.remove(resolved)
-        target.append(resolved)
-        if len(target) > 16:
-            del target[:-16]
+        target[:] = [item for item in target if item != resolved][-15:] + [resolved]
 
     def _record_project_sync_tool_end(
         self,
