@@ -225,27 +225,32 @@ def _session(tmp: Path | None = None) -> Session:
 # --- the corpus, over every surface -----------------------------------------
 
 
-def _make_surface_runner(surface: str, tmp_path: Path) -> Callable[[str], str]:
-    """Return a per-surface callable reusing one ``Session`` for ``session-hook``.
+@contextmanager
+def _surface_runner(surface: str, tmp_path: Path) -> Iterator[Callable[[str], str]]:
+    """Yield a per-surface callable reusing one ``Session`` for ``session-hook``.
 
     For ``session-hook``, ``Session``/``Transcript`` is built once under
     ``tmp_path`` and given a FRESH ``VariableStore`` (and cleared incident
     dedupe state) on every case so cases remain strictly isolated while
     avoiding hundreds of redundant temp dirs and ``Transcript`` creations.
+    Closing ``session.transcript`` on exit avoids leaving open transcript FDs
+    across parametrized runs.
     """
     if surface != "session-hook":
-        return SURFACES[surface]
+        yield SURFACES[surface]
+        return
     session = _session(tmp_path / "hook-session")
 
     def run_hook(text: str) -> str:
         session._variables = VariableStore(cwd=str(tmp_path))
-        for attr in ("_shape_incidents_seen", "_pending_shape_incidents"):
-            state = getattr(session, attr, None)
-            if state is not None and hasattr(state, "clear"):
-                state.clear()
+        session._reported_shape_incidents.clear()
+        session._pending_shape_incidents.clear()
         return session._redact_tool_result_text(text)
 
-    return run_hook
+    try:
+        yield run_hook
+    finally:
+        session.transcript.close()
 
 
 @pytest.mark.parametrize("surface", sorted(SURFACES))
@@ -260,14 +265,14 @@ def test_a_credential_shape_is_masked_on_every_surface(
     """
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    runner = _make_surface_runner(surface, tmp_path)
     failures: list[str] = []
-    for case in POSITIVE_CASES:
-        scrubbed = runner(case.text)
-        if REDACTION_MARKER not in scrubbed:
-            failures.append(f"{surface} left {case.reason} readable")
-        elif scrubbed == case.text:
-            failures.append(f"{surface} did not rewrite {case.reason}")
+    with _surface_runner(surface, tmp_path) as runner:
+        for case in POSITIVE_CASES:
+            scrubbed = runner(case.text)
+            if REDACTION_MARKER not in scrubbed:
+                failures.append(f"{surface} left {case.reason} readable")
+            elif scrubbed == case.text:
+                failures.append(f"{surface} did not rewrite {case.reason}")
     assert not failures, f"{len(failures)} positive shape failure(s) on {surface}:\n" + "\n".join(
         failures
     )
@@ -280,11 +285,11 @@ def test_ordinary_text_is_left_byte_identical_on_every_surface(
     """Over-masking is a defect: every negative corpus case survives untouched everywhere."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    runner = _make_surface_runner(surface, tmp_path)
     failures: list[str] = []
-    for case in NEGATIVE_CASES:
-        if runner(case.text) != case.text:
-            failures.append(f"{surface} rewrote {case.reason}")
+    with _surface_runner(surface, tmp_path) as runner:
+        for case in NEGATIVE_CASES:
+            if runner(case.text) != case.text:
+                failures.append(f"{surface} rewrote {case.reason}")
     assert not failures, f"{len(failures)} negative shape failure(s) on {surface}:\n" + "\n".join(
         failures
     )

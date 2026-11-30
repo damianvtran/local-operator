@@ -519,3 +519,99 @@ def test_load_catalogue_invalidates_on_root_override_and_file_edit(
     file_b.unlink()
     with pytest.raises(catalogues.CatalogueNotFound):
         catalogues.load_catalogue("en", "demo")
+
+
+def test_load_catalogue_never_serves_stale_data_across_symlink_swaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlink retargets, deletions, root escapes, and root-symlink swaps stay coherent."""
+    import os
+
+    if not hasattr(os, "symlink"):
+        pytest.skip("platform lacks os.symlink")
+
+    # (a) Symlinked catalogue file: retarget, unlink, and root escape.
+    root = tmp_path / "sym-file-root"
+    en_dir = root / "en"
+    en_dir.mkdir(parents=True)
+    v1 = en_dir / "v1.json"
+    v2 = en_dir / "v2.json"
+    outside = tmp_path / "outside.json"
+    v1.write_text(json.dumps({"demo.k": "from-v1"}), encoding="utf-8")
+    v2.write_text(json.dumps({"demo.k": "from-v2"}), encoding="utf-8")
+    outside.write_text(json.dumps({"demo.k": "escaped"}), encoding="utf-8")
+
+    demo = en_dir / "demo.json"
+    demo.symlink_to(v1)
+    monkeypatch.setattr(catalogues, "_CATALOGUES", root)
+    catalogues.clear_catalogue_cache()
+
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-v1"}
+    # Retarget demo.json -> v2.json must immediately reflect v2.
+    demo.unlink()
+    demo.symlink_to(v2)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-v2"}
+
+    # Unlinking demo.json must immediately raise CatalogueNotFound.
+    demo.unlink()
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # Repointing demo.json outside root must be refused (containment check runs fresh).
+    demo.symlink_to(outside)
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # (b) Cached regular file later replaced by symlink (in-root and out-of-root).
+    demo.unlink()
+    demo.write_text(json.dumps({"demo.k": "regular"}), encoding="utf-8")
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "regular"}
+    demo.unlink()
+    demo.symlink_to(v2)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "from-v2"}
+    demo.unlink()
+    demo.symlink_to(outside)
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # (c) Symlinked locale directory swapped and redirected outside root.
+    locale_root = tmp_path / "sym-locale-root"
+    (locale_root / "en_v1").mkdir(parents=True)
+    (locale_root / "en_v2").mkdir(parents=True)
+    outside_locale = tmp_path / "outside_en"
+    outside_locale.mkdir()
+    (locale_root / "en_v1" / "demo.json").write_text(
+        json.dumps({"demo.k": "loc-v1"}), encoding="utf-8"
+    )
+    (locale_root / "en_v2" / "demo.json").write_text(
+        json.dumps({"demo.k": "loc-v2"}), encoding="utf-8"
+    )
+    (outside_locale / "demo.json").write_text(
+        json.dumps({"demo.k": "loc-escaped"}), encoding="utf-8"
+    )
+    en_link = locale_root / "en"
+    en_link.symlink_to(locale_root / "en_v1")
+    monkeypatch.setattr(catalogues, "_CATALOGUES", locale_root)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "loc-v1"}
+    en_link.unlink()
+    en_link.symlink_to(locale_root / "en_v2")
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "loc-v2"}
+    en_link.unlink()
+    en_link.symlink_to(outside_locale)
+    with pytest.raises(catalogues.CatalogueNotFound):
+        catalogues.load_catalogue("en", "demo")
+
+    # (d) Symlinked root current -> rel1 swapped to current -> rel2.
+    rel1 = tmp_path / "rel1"
+    rel2 = tmp_path / "rel2"
+    (rel1 / "en").mkdir(parents=True)
+    (rel2 / "en").mkdir(parents=True)
+    (rel1 / "en" / "demo.json").write_text(json.dumps({"demo.k": "rel1"}), encoding="utf-8")
+    (rel2 / "en" / "demo.json").write_text(json.dumps({"demo.k": "rel2"}), encoding="utf-8")
+    current = tmp_path / "current"
+    current.symlink_to(rel1)
+    monkeypatch.setattr(catalogues, "_CATALOGUES", current)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "rel1"}
+    current.unlink()
+    current.symlink_to(rel2)
+    assert catalogues.load_catalogue("en", "demo") == {"demo.k": "rel2"}

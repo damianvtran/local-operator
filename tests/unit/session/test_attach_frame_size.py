@@ -1746,6 +1746,14 @@ def test_the_attach_frame_fits_for_a_session_that_ran_all_year(
         usage_components = [
             entry.model_copy(update=usage_update) for entry in base_usage_components
         ]
+    # Prove the reused ``base_usage_components`` shortcut stays wire-identical
+    # to running the patched ``_receipt(0).model_dump(mode="json")`` through
+    # ``FrontendUsage.model_validate`` for every parametrised variant.
+    sample_usage = FrontendUsage.model_validate(_receipt(0).model_dump(mode="json"))
+    assert sample_usage.model_dump(mode="json") == usage_components[0].model_dump(mode="json"), (
+        "reused usage_components drifted from patched _receipt(0).model_dump(mode='json'); "
+        "rebuild usage_components through _receipt for this variant"
+    )
     state = base_state.model_copy(
         update={
             "jobs": jobs,

@@ -24,6 +24,7 @@ one that has to opt in.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import shutil
@@ -1604,12 +1605,75 @@ def neutralise_runtime_path_prime(monkeypatch):
     monkeypatch.setattr(launch, "_prime_login_path", lambda: None)
 
 
-#: Set to ``True`` by :class:`_GuardedPopen` whenever the current test spawns
-#: any real child process via ``subprocess.Popen``. Read by
+#: Set to ``True`` by :class:`_GuardedPopen` and the non-Popen child-spawn
+#: wrappers whenever the current test spawns any real child process (via
+#: ``subprocess.Popen``, ``os.fork``, ``os.forkpty`` / ``pty.fork``,
+#: ``os.posix_spawn`` / ``os.posix_spawnp``, ``os.spawnv*``, ``os.system``, or
+#: ``_posixsubprocess.fork_exec`` / ``multiprocessing``). Read by
 #: :func:`_test_may_have_broker` to avoid walking ``tmp_path`` twice on every
 #: pure-Python unit test that neither opts into ``allow_secret_broker`` nor
 #: spawns a child process that could start ``brokerd`` out of process.
 _SUBPROCESS_SPAWNED_IN_TEST = False
+
+#: Baseline snapshot of ``local_operator.macos_disclaim._SPAWN_COUNT`` taken at
+#: test start so disclaimed ``ctypes`` ``posix_spawn`` calls (which bypass
+#: ``subprocess.Popen`` once the spawn-chain probe is cached) also arm the
+#: per-test broker sweep without eagerly importing ``macos_disclaim``.
+_MACOS_DISCLAIM_SPAWN_BASELINE = 0
+
+
+def _macos_disclaim_spawn_count() -> int:
+    mod = sys.modules.get("local_operator.macos_disclaim")
+    if mod is None:
+        return 0
+    count = getattr(mod, "_SPAWN_COUNT", 0)
+    return count if isinstance(count, int) else 0
+
+
+def _wrap_child_spawn_hook(target: Any, attr: str) -> None:
+    """Wrap one OS/stdlib child-spawning callable once to arm the broker sweep."""
+    orig = getattr(target, attr, None)
+    if orig is None or getattr(orig, "_lop_spawn_tracked", False):
+        return
+
+    @functools.wraps(orig)
+    def _tracked_spawn(*args: Any, **kwargs: Any) -> Any:
+        global _SUBPROCESS_SPAWNED_IN_TEST
+        _SUBPROCESS_SPAWNED_IN_TEST = True
+        return orig(*args, **kwargs)
+
+    setattr(_tracked_spawn, "_lop_spawn_tracked", True)
+    setattr(target, attr, _tracked_spawn)
+
+
+def _install_non_popen_spawn_hooks() -> None:
+    """Track non-``Popen`` child-spawn paths once per worker process.
+
+    ``pty.fork`` delegates to ``os.forkpty`` / ``os.fork``; ``multiprocessing``
+    ``spawn`` and ``forkserver`` contexts delegate to
+    ``_posixsubprocess.fork_exec`` (and ``fork`` delegates to ``os.fork``).
+    Wrapping these once at conftest load time adds zero per-test fixture
+    overhead while ensuring no real child process can slip past
+    :func:`_test_may_have_broker`.
+    """
+    for name in (
+        "fork",
+        "forkpty",
+        "posix_spawn",
+        "posix_spawnp",
+        "spawnv",
+        "spawnve",
+        "system",
+    ):
+        _wrap_child_spawn_hook(os, name)
+    try:
+        import _posixsubprocess
+    except ImportError:  # pragma: no cover - Windows
+        return
+    _wrap_child_spawn_hook(_posixsubprocess, "fork_exec")
+
+
+_install_non_popen_spawn_hooks()
 
 
 # Defined ONCE at module scope (rather than inside ``refuse_real_notifier_spawn``
@@ -2049,15 +2113,18 @@ def _test_may_have_broker(item: pytest.Item) -> bool:
     process on every test lacking ``@pytest.mark.allow_secret_broker``, so a
     test can only start a real ``brokerd`` daemon if (a) it opted in via
     ``@pytest.mark.allow_secret_broker``, or (b) it spawned a child process via
-    ``subprocess.Popen`` (tracked by :class:`_GuardedPopen` in
-    ``_SUBPROCESS_SPAWNED_IN_TEST``), or (c) call-phase hooks already stashed
-    ``_SWEEP_ROOT_KEY``. Skipping the recursive ``tmp_path.rglob("*")`` +
-    socket probes when none of those occurred avoids ~120k redundant directory
-    walks per full CI run while preserving 100% reaping for every broker-capable
-    test (plus the session-end net in :func:`pytest_sessionfinish` remains as
-    belt and braces).
+    ``subprocess.Popen``, ``macos_disclaim.spawn_disclaimed``, ``pty.fork`` /
+    ``os.fork`` / ``os.forkpty``, ``os.posix_spawn*``, ``os.spawnv*``,
+    ``os.system``, or ``multiprocessing`` / ``_posixsubprocess.fork_exec``, or
+    (c) call-phase hooks already stashed ``_SWEEP_ROOT_KEY``. Skipping the
+    recursive ``tmp_path.rglob("*")`` + socket probes when none of those
+    occurred avoids ~120k redundant directory walks per full CI run while
+    preserving 100% reaping for every broker-capable test (plus the session-end
+    net in :func:`pytest_sessionfinish` remains as belt and braces).
     """
     if _SUBPROCESS_SPAWNED_IN_TEST:
+        return True
+    if _macos_disclaim_spawn_count() != _MACOS_DISCLAIM_SPAWN_BASELINE:
         return True
     get_marker = getattr(item, "get_closest_marker", None)
     if callable(get_marker) and get_marker("allow_secret_broker") is not None:
@@ -2546,8 +2613,9 @@ def stop_secret_brokers_started_by_this_test(request, isolate_environment) -> It
     phase (`pytest_runtest_call` below), because pytest reclaims `tmp_path`
     before this fixture is finalised — see `_temp_roots` for the measurement.
     """
-    global _SUBPROCESS_SPAWNED_IN_TEST
+    global _SUBPROCESS_SPAWNED_IN_TEST, _MACOS_DISCLAIM_SPAWN_BASELINE
     _SUBPROCESS_SPAWNED_IN_TEST = False
+    _MACOS_DISCLAIM_SPAWN_BASELINE = _macos_disclaim_spawn_count()
     try:
         yield
     finally:
@@ -2561,6 +2629,7 @@ def stop_secret_brokers_started_by_this_test(request, isolate_environment) -> It
                     _stop_brokers_in(candidates)
         finally:
             _SUBPROCESS_SPAWNED_IN_TEST = False
+            _MACOS_DISCLAIM_SPAWN_BASELINE = _macos_disclaim_spawn_count()
 
 
 def _stop_brokers_in(candidates: list[Path]) -> set[Path]:

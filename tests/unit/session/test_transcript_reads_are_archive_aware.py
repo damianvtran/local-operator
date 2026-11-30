@@ -302,12 +302,13 @@ def _scan_scope(
 
 
 def scan_source(source: str, path: str) -> list[_Flag]:
-    # Sound substring prefilter: every flagged probe requires either the
-    # ``"transcript.jsonl"`` literal or one of ``_FIXED_NAMES`` in the module
-    # source (module-level alias chains in ``_literal_names`` only grow from
-    # those exact roots). Skipping ``ast.parse`` on the ~97% of files that
-    # contain none of them yields identical results ~5x faster.
-    if _PLAIN_LITERAL not in source and not any(name in source for name in _FIXED_NAMES):
+    # Substring prefilter: skip ``ast.parse`` on modules that mention neither
+    # ``"transcript"`` nor any of ``_FIXED_NAMES``. Prefiltering on
+    # ``"transcript"`` (rather than ``"transcript.jsonl"``) ensures implicit
+    # literal concatenation such as ``"transcript" ".jsonl"`` still parses;
+    # the only unparsed shape would be an adversarial mid-word split like
+    # ``"trans" "cript"``.
+    if "transcript" not in source and not any(name in source for name in _FIXED_NAMES):
         return []
     tree = ast.parse(source)
     names = _literal_names(tree)
@@ -540,3 +541,14 @@ def test_the_guard_follows_an_alias_of_the_constant() -> None:
 def test_the_guard_flags_a_glob_on_the_plain_name() -> None:
     flags = scan_source(_GLOB_FIXTURE, "fixture/glob.py")
     assert [flag.function for flag in flags] == ["globs_the_plain_name"], flags
+
+
+def test_the_guard_flags_implicitly_concatenated_transcript_literal() -> None:
+    source = (
+        "from pathlib import Path\n"
+        'PLAIN = "transcript" ".jsonl"\n'
+        "def probes_concat(directory: Path) -> bool:\n"
+        "    return (directory / PLAIN).is_file()\n"
+    )
+    flags = scan_source(source, "fixture/concat.py")
+    assert [flag.function for flag in flags] == ["probes_concat"], flags
