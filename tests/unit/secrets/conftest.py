@@ -38,8 +38,17 @@ _TEST_SCRYPT_N = 2**10
 def fast_scrypt_for_secrets_unit_tests(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Lower ``keys.SCRYPT_N`` in-process for unit tests unless opted out."""
+    """Lower ``keys.SCRYPT_N`` in-process for unit tests unless opted out.
+
+    Tests carrying ``@pytest.mark.allow_secret_broker`` spawn real ``brokerd``
+    subprocesses that import unpatched production ``SCRYPT_N = 2**15``. Because
+    ``SCRYPT_N`` is a module constant (not encoded in the wrapped-key header),
+    wrapping a key in-process at ``2**10`` writes a blob the real daemon cannot
+    unwrap; those tests must keep the shipped production work factor.
+    """
     if getattr(request.function, "_use_shipped_scrypt", False):
+        return
+    if request.node.get_closest_marker("allow_secret_broker") is not None:
         return
     monkeypatch.setattr(_secret_keys, "SCRYPT_N", _TEST_SCRYPT_N)
 
