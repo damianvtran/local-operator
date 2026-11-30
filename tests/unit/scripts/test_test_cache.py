@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
@@ -895,17 +896,19 @@ def test_env_key_cross_interpreter_parity_and_cli_passthrough_and_edge_cases(
         k_subproc = tc.compute_env_key(repo, python_exe=real_exe)
     assert k_inproc == k_subproc
 
-    # A separate bare interpreter symlink (no pyvenv.cfg) sharing the same base
-    # CPython binary must NOT collide with the caller's populated venv.
-    bare_py = tmp_path / "bare_python"
-    try:
-        bare_py.symlink_to(os.path.realpath(real_exe))
-    except OSError:
-        bare_py = None
-    if bare_py is not None and bare_py.exists():
-        assert tc._installed_distributions_fingerprint(
-            str(bare_py)
-        ) != tc._installed_distributions_fingerprint(real_exe)
+    # An isolated empty venv sharing the same base CPython binary (identical
+    # os.path.realpath on POSIX, distinct os.path.abspath) must NOT collide
+    # with the caller's populated interpreter (whether caller is a venv or
+    # CI's `--system` Python).
+    empty_venv = tmp_path / "empty_venv"
+    venv.EnvBuilder(system_site_packages=False, symlinks=(os.name != "nt"), with_pip=False).create(
+        empty_venv
+    )
+    empty_py = empty_venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert empty_py.exists()
+    assert tc._installed_distributions_fingerprint(
+        str(empty_py)
+    ) != tc._installed_distributions_fingerprint(real_exe)
 
     # M4: local_operator/mobile/*.py (depth 3) attaches local_operator/mobile pkg data.
     mob = repo / "local_operator" / "mobile"
