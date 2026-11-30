@@ -224,6 +224,7 @@ export function TurnBar({
 					text={header.text}
 					active={segment.active}
 					thinkingGap={header.kind === "thinking-gap"}
+					detectContentDir={header.kind === "intent"}
 					className="min-w-0"
 				/>
 				{showElapsed ? (

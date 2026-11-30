@@ -788,4 +788,36 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		]);
 		expect(plan.runs[0].segments[0].facts.actions).toBe(2);
 	});
+
+	it("scopes turnActive to the open cycle so post-answer peer work does not revert settled pre-answer bars to present tense", () => {
+		const records = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "Deploy service" }),
+			wireTool("read", { id: "t1", intent: "Reading deploy config", elapsed_s: 5 }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Deployed cleanly." }),
+			wireEntry({
+				id: "p1",
+				kind: "peer_message",
+				text: "Check metrics",
+				details: { sender: { conversation_name: "Monitor" } },
+			}),
+			wireTool("bash", {
+				id: "t2",
+				tool_state: "running",
+				intent: "Checking cluster metrics",
+			}),
+		]);
+		const plan = collapsePlan(buildRows(records, []), {
+			live: true,
+			activeTurn: true,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(2);
+		const [preAnswer, postAnswer] = plan.runs[0].segments;
+		expect(preAnswer.active).toBe(false);
+		expect(preAnswer.turnActive).toBe(false);
+		expect(postAnswer.active).toBe(true);
+		expect(postAnswer.turnActive).toBe(true);
+	});
 });

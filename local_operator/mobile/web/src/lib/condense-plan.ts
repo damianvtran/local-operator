@@ -2370,7 +2370,7 @@ function planRun(
 						),
 				collapsed: collapsedHere,
 				active: activeHere,
-				turnActive: runTurnActive,
+				turnActive: runTurnActive && span.to >= liveFrom,
 				...(focusHeldHere ? { focusHeld: true } : {}),
 				stampTs: activeHere
 					? null

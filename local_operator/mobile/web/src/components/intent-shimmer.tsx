@@ -53,15 +53,30 @@ export function IntentShimmer({
 	text,
 	active,
 	thinkingGap = false,
+	detectContentDir = false,
+	dir,
 	className,
 }: {
 	text: string;
 	active: boolean;
 	thinkingGap?: boolean;
+	/**
+	 * When true (untranslated model intents), auto-detect `dir` from text
+	 * content via `contentDir`. Leave false for localized catalogue strings
+	 * (such as Urdu `"14s تک کام کیا"` or `"Alice کی طرف سے پیغام"`) so the
+	 * active UI locale's `dir="rtl"` governs instead of flipping to LTR on a
+	 * leading Latin digit or name.
+	 */
+	detectContentDir?: boolean;
+	/** Optional explicit direction override; takes precedence over detection. */
+	dir?: "ltr" | "rtl";
 	className?: string;
 }) {
 	const [phaseDelay] = useState<string>(computeMonotonicPhaseDelay);
-	const [displayedText, setDisplayedText] = useState<string>(text);
+	const [displayed, setDisplayed] = useState<{
+		text: string;
+		useContentDir: boolean;
+	}>(() => ({ text, useContentDir: detectContentDir }));
 	const [running, setRunning] = useState<boolean>(active);
 	const displayedAtRef = useRef<number>(
 		typeof performance !== "undefined" ? performance.now() : 0,
@@ -70,8 +85,11 @@ export function IntentShimmer({
 
 	// On settle (`active: true -> false`), flush the settled label immediately
 	// without waiting for dwell or thinking-gap timers.
-	if (!active && displayedText !== text) {
-		setDisplayedText(text);
+	if (
+		!active &&
+		(displayed.text !== text || displayed.useContentDir !== detectContentDir)
+	) {
+		setDisplayed({ text, useContentDir: detectContentDir });
 	}
 
 	// Keep the wave layer mounted through the 200ms opacity cross-fade on settle,
@@ -98,40 +116,49 @@ export function IntentShimmer({
 		}
 		if (!wasActive) {
 			displayedAtRef.current = now;
-			if (text !== displayedText) {
-				setDisplayedText(text);
+			if (
+				text !== displayed.text ||
+				detectContentDir !== displayed.useContentDir
+			) {
+				setDisplayed({ text, useContentDir: detectContentDir });
 			}
 			return;
 		}
-		if (text === displayedText) return;
+		if (text === displayed.text) {
+			if (detectContentDir !== displayed.useContentDir) {
+				setDisplayed({ text, useContentDir: detectContentDir });
+			}
+			return;
+		}
 		const delay =
-			thinkingGap && displayedText.length > 0
+			thinkingGap && displayed.text.length > 0
 				? THINKING_GAP_GRACE_MS
 				: Math.max(
 						0,
 						PROCESS_TITLE_MINIMUM_MS - (now - displayedAtRef.current),
 					);
 		if (delay === 0) {
-			setDisplayedText(text);
+			setDisplayed({ text, useContentDir: detectContentDir });
 			displayedAtRef.current = now;
 			return;
 		}
 		const timer = window.setTimeout(() => {
-			setDisplayedText(text);
+			setDisplayed({ text, useContentDir: detectContentDir });
 			displayedAtRef.current =
 				typeof performance !== "undefined" ? performance.now() : 0;
 		}, delay);
 		return () => window.clearTimeout(timer);
-	}, [text, active, thinkingGap, displayedText]);
+	}, [text, active, thinkingGap, detectContentDir, displayed]);
 
 	const style = {
 		"--lo-shimmer-phase": phaseDelay,
 	} as CSSProperties;
-	const dir = contentDir(displayedText);
+	const resolvedDir =
+		dir ?? (displayed.useContentDir ? contentDir(displayed.text) : undefined);
 
 	return (
 		<span
-			dir={dir}
+			dir={resolvedDir}
 			className={cn("lo-intent-shimmer", className)}
 			data-active={active ? "true" : undefined}
 			style={style}
@@ -142,13 +169,13 @@ export function IntentShimmer({
 					active ? "text-ink" : "text-ink-dim",
 				)}
 			>
-				{displayedText}
+				{displayed.text}
 			</span>
 			<span
 				aria-hidden={true}
 				className="lo-intent-shimmer-wave"
 				data-run={running ? "true" : undefined}
-				data-shimmer-text={running ? displayedText : undefined}
+				data-shimmer-text={running ? displayed.text : undefined}
 			/>
 		</span>
 	);

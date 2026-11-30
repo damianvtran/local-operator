@@ -552,6 +552,52 @@ describe("IntentShimmer timing, grace, cross-fade, and phase stability", () => {
 		expect(container.querySelector(".lo-intent-shimmer")).toBe(root);
 		expect(container.querySelector(".lo-intent-shimmer-wave")?.getAttribute("data-run")).toBeNull();
 	});
+
+	it("inherits UI locale dir for localized summary/receipt text starting with Latin chars while applying contentDir to model intents", () => {
+		// Localized Urdu summary & receipt strings starting with Latin digits/names
+		// must NOT be stamped `dir="ltr"`, so the active RTL document direction governs.
+		const { container: summaryBox } = render(
+			<IntentShimmer text="14s تک کام کیا" active={false} detectContentDir={false} />,
+		);
+		expect(summaryBox.querySelector(".lo-intent-shimmer")?.getAttribute("dir")).toBeNull();
+
+		const { container: receiptBox } = render(
+			<IntentShimmer text="Alice کی طرف سے پیغام" active={false} detectContentDir={false} />,
+		);
+		expect(receiptBox.querySelector(".lo-intent-shimmer")?.getAttribute("dir")).toBeNull();
+
+		// Untranslated model intents (`header.kind === "intent"`) keep `contentDir` detection.
+		const { container: intentBox } = render(
+			<IntentShimmer text="Reading deploy config" active detectContentDir />,
+		);
+		expect(intentBox.querySelector(".lo-intent-shimmer")?.getAttribute("dir")).toBe("ltr");
+
+		// End-to-end through Transcript: settled past-tense summary omits `dir`,
+		// while active model intent carries `dir="ltr"`.
+		cleanup();
+		const { container: transcriptBox } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Ship"),
+					tool("t1", "read", { intent: "Reading config", elapsed_s: 14 }),
+					answer("a1", "Shipped."),
+					peer("p1", "Check health", "Alice"),
+					tool("t2", "bash", { tool_state: "running", intent: "Checking health" }),
+				]}
+				streaming
+				activeTurn
+			/>,
+		);
+		const shimmers = [...transcriptBox.querySelectorAll<HTMLElement>(".lo-intent-shimmer")];
+		expect(shimmers).toHaveLength(2);
+		// Pre-answer bar settled before post-answer peer work -> past tense summary, no forced `dir`!
+		expect(shimmers[0].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Worked for 14s");
+		expect(shimmers[0].getAttribute("dir")).toBeNull();
+		// Post-answer active bar -> live model intent, carries `dir="ltr"`!
+		expect(shimmers[1].querySelector(".lo-intent-shimmer-base")?.textContent).toBe("Checking health");
+		expect(shimmers[1].getAttribute("dir")).toBe("ltr");
+	});
 });
 
 describe("live elapsed working time after 10s", () => {
