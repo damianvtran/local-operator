@@ -392,6 +392,25 @@ def _install_tui_harness_speedups() -> Iterator[None]:
         # without injecting ~100 synthetic Callback messages per pause.
         await textual_pilot_mod.wait_for_idle(0)
         await _drain_app(self.app)
+        if (
+            getattr(self.app, "_exception", None) is None
+            and not self.app._animator._complete_event.is_set()
+        ):
+            await self.app._animator.wait_until_complete()
+            await _drain_app(self.app)
+        # When any background worker (boot, shell command, `/stop` thread,
+        # `@` file scan, etc.) is actively running, yield a brief 10 ms slice
+        # before re-draining so `for _ in range(N): await pilot.pause()`
+        # polling loops give OS threads/subprocesses real wall time to make
+        # progress (0 ms cost when no worker is running).
+        workers = getattr(self.app, "workers", None)
+        if (
+            getattr(self.app, "_exception", None) is None
+            and workers is not None
+            and any(getattr(w, "is_running", False) for w in workers)
+        ):
+            await asyncio.sleep(0.01)
+            await _drain_app(self.app)
 
     async def fast_warm_session_imports() -> None:
         # `_prepay_session_import_warmup` already imported `_WARM_IMPORTS` once
