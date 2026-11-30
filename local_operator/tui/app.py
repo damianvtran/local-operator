@@ -5285,7 +5285,34 @@ class OperatorApp(App[None]):
         warm_session_imports: bool = True,
         start_temporary: bool = False,
     ) -> None:
+        # Dark is the product's island night and the fallback: `theme_name`
+        # arrives from config.yml, and a saved name a build no longer ships
+        # (downgrade, hand-edited config) must not keep the app from booting.
+        # `set_theme` deliberately raises for CODE handing it a bad name; a
+        # CONFIG value is user data, and user data degrades gracefully.
+        #
+        # Set BEFORE `super().__init__()` because Textual's `App.__init__`
+        # immediately constructs `Stylesheet(variables=self.get_css_variables())`.
+        # Setting the theme afterwards previously relied on `on_mount()` assigning
+        # `self.ansi_theme_dark`, which triggered `watch_ansi_theme_dark` ->
+        # `call_next(refresh_css)` and re-parsed the full `local_operator.tcss`
+        # plus restyled the entire DOM a second time on every startup.
+        try:
+            theme_mod.set_theme(theme_name)
+        except KeyError:
+            theme_mod.set_theme(theme_mod.DEFAULT_THEME)
         super().__init__()
+        # Seed the brand ANSI palette without firing `watch_ansi_theme_dark`:
+        # `App.__init__` builds `ANSIToTruecolor` from Textual's default
+        # `MONOKAI` reactive before subclasses run, and assigning the reactive
+        # normally schedules a full `refresh_css()` / `Stylesheet.reparse()` on
+        # the first tick. Updating the reactive silently and refreshing the
+        # truecolor filter applies the identical ANSI mapping with zero second
+        # stylesheet parse.
+        brand_ansi = _brand_terminal_theme()
+        self.set_reactive(OperatorApp.ansi_theme_dark, brand_ansi)
+        if self.current_theme.dark:
+            self._refresh_truecolor_filter(brand_ansi)
         # TEMPORARY CHATS (``tui/temporary_chat.py``). ``_temporary_pending``
         # holds the first prompt for the NEXT session bound (``lop --temporary``
         # and ``/new temporary [prompt]``): the mark needs the session's id,
@@ -5298,15 +5325,6 @@ class OperatorApp(App[None]):
         self._interaction = SessionInteraction(None)
         self._interactions: dict[int, SessionInteraction] = {}
         self._event_sources: dict[EventController, SessionInteraction] = {}
-        # Dark is the product's island night and the fallback: `theme_name`
-        # arrives from config.yml, and a saved name a build no longer ships
-        # (downgrade, hand-edited config) must not keep the app from booting.
-        # `set_theme` deliberately raises for CODE handing it a bad name; a
-        # CONFIG value is user data, and user data degrades gracefully.
-        try:
-            theme_mod.set_theme(theme_name)
-        except KeyError:
-            theme_mod.set_theme(theme_mod.DEFAULT_THEME)
         self._session_factory = session_factory
         # CLI factories only construct a remote facade. Warming the owner stack
         # here duplicates the child process's work and delays eager engagement.
@@ -12957,7 +12975,9 @@ class OperatorApp(App[None]):
             self._markdown_theme_pushed = True
         except Exception:
             pass  # headless consoles without a pushable theme keep defaults
-        self.ansi_theme_dark = _brand_terminal_theme()
+        # `ansi_theme_dark` and the ANSI-to-truecolor filter were already seeded
+        # in `__init__` so mount avoids a redundant `watch_ansi_theme_dark` ->
+        # `refresh_css()` full stylesheet reparse.
         self._sync_row_density_class()
 
         transcript = self._transcript_view()
@@ -33099,13 +33119,35 @@ class OperatorApp(App[None]):
             self._welcome = self._ensure_welcome_view()
         if self._welcome is not None:
             self._welcome.set_visible(visible)
-        self._sync_boot_layout_class()
+        # Batch `boot` and `boot-card` class transitions into a single
+        # `screen.update_node_styles()` cascade instead of paying two full-DOM
+        # `Stylesheet.apply()` sweeps (one when adding/removing `boot`, a second
+        # when `_sync_boot_layout` -> `_sync_boot_card` adds/removes
+        # `boot-card`). Flush the batched style update BEFORE
+        # `_sync_boot_column_width` and `_sync_boot_layout` so their reads of
+        # `transcript.styles.gutter` and dock child gutters/margins see the
+        # resolved styles of the new class state.
+        screen = self.screen
+        classes_before = frozenset(screen.classes)
+        self._sync_boot_layout_class(update=False)
         if not visible:
             # The card is gone for good once the conversation starts, so every
             # boot notice sheds the column back to the spine NOW rather than on
             # the next resize — `_sync_boot_card`, the other reconciliation
             # point, does not run on this transition.
-            self.screen.remove_class(BOOT_CARD_CLASS)
+            screen.remove_class(BOOT_CARD_CLASS, update=False)
+        else:
+            box = self._boot_lane_width(self.size.width)
+            card = boot_card_width(box)
+            card_up = (
+                screen.has_class(BOOT_LAYOUT_CLASS)
+                and not self._prompt_is_live()
+                and box - card >= BOOT_CARD_MIN_INSET
+            )
+            screen.set_class(card_up, BOOT_CARD_CLASS, update=False)
+        if frozenset(screen.classes) != classes_before:
+            screen.update_node_styles()
+        if not visible:
             self._sync_boot_column_width(self.size.width)
         self._sync_boot_layout()
 
@@ -33190,7 +33232,7 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — density is cosmetic; never fail a boot for it
             logger.debug("settings: row density class not applied", exc_info=True)
 
-    def _sync_boot_layout_class(self) -> None:
+    def _sync_boot_layout_class(self, *, update: bool = True) -> None:
         """Put ``Screen.boot`` on only while no full-page MODE is up.
 
         ``Screen.boot`` is not a decoration on the conversation layout, it is a
@@ -33255,7 +33297,7 @@ class OperatorApp(App[None]):
             and self._library_view is None
             and self._notifications_view is None
         )
-        self.screen.set_class(boot, BOOT_LAYOUT_CLASS)
+        self.screen.set_class(boot, BOOT_LAYOUT_CLASS, update=update)
 
     def _start_terminal_title(self) -> None:
         """Take over the window/tab title and hand it to the status band.
@@ -49382,7 +49424,14 @@ class OperatorApp(App[None]):
             self._markdown_theme_pushed = True
         except Exception:
             pass  # headless consoles without a pushable theme keep defaults
-        self.ansi_theme_dark = _brand_terminal_theme()
+        # Update the ANSI palette without firing `watch_ansi_theme_dark`: the
+        # explicit `refresh_css(animate=False)` immediately below already
+        # reparses and restyles synchronously, so assigning the reactive
+        # normally would queue a redundant second `call_next(refresh_css)`.
+        brand_ansi = _brand_terminal_theme()
+        self.set_reactive(OperatorApp.ansi_theme_dark, brand_ansi)
+        if self.current_theme.dark:
+            self._refresh_truecolor_filter(brand_ansi)
         self.refresh_css(animate=False)
         self._repaint_themed_widgets(visible_only=preview)
 
