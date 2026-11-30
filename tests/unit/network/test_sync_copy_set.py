@@ -1158,6 +1158,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "and the tool name whose rows the desktop hides when display.hide_cross_session is "
         "on, a comparison word rather than a path",
     ),
+    "local_operator/session/condensed_projection.py": (
+        2,
+        "``CROSS_SESSION_TOOL_NAME`` ('send') and ``_MCP_PREFIX`` ('mcp__'): tool-name "
+        "comparison constants for desktop projection, never paths or session-directory entries",
+    ),
     "local_operator/session/retention.py": (
         1,
         "``sessions`` itself: the directory the entries live IN",

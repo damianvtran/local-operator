@@ -1765,8 +1765,61 @@ def _locate_row_in_bytes(handle: BinaryIO, end_of_file: int, raw: bytes) -> int 
     return None
 
 
+#: Maximum line length the cursor-offset hint verifier will read before
+#: declining to the full byte-search locator. Matches `_CUSTOM_NEEDLE_LOOKBACK_BYTES`.
+_MAX_CURSOR_HINT_LINE_BYTES = 4 << 20
+
+
+def _verify_cursor_offset_hint(
+    handle: BinaryIO,
+    end_of_file: int,
+    cursor_id: str,
+    offset_hint: int | None,
+) -> int | None:
+    """Verify a caller-supplied ``byte_start`` hint for ``cursor_id`` in O(1).
+
+    Returns the row's END byte offset (just past its terminating newline,
+    matching :func:`_locate_cursor_row`) iff ``offset_hint`` sits on a line
+    boundary and the row at that offset parses to ``entry.id == cursor_id``.
+    Any mismatch, stale offset, or oversized line returns ``None`` so the
+    caller silently falls back to :func:`_locate_cursor_row`.
+    """
+    if (
+        offset_hint is None
+        or type(offset_hint) is not int
+        or offset_hint < 0
+        or offset_hint >= end_of_file
+    ):
+        return None
+    try:
+        if offset_hint > 0:
+            handle.seek(offset_hint - 1)
+            if handle.read(1) != b"\n":
+                return None
+        else:
+            handle.seek(0)
+        raw = handle.readline(_MAX_CURSOR_HINT_LINE_BYTES + 1)
+        if not raw or len(raw) > _MAX_CURSOR_HINT_LINE_BYTES or not raw.endswith(b"\n"):
+            return None
+        line_end = offset_hint + len(raw)
+        if line_end > end_of_file:
+            return None
+        entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+        if entry is None or entry.id != cursor_id:
+            return None
+        return line_end
+    except OSError:
+        return None
+
+
 def _read_around_page(
-    path: Path, around_id: str, *, before: int | None, after: int | None, limit: int
+    path: Path,
+    around_id: str,
+    *,
+    before: int | None,
+    after: int | None,
+    limit: int,
+    cursor_offset_hint: int | None = None,
 ) -> TranscriptPage:
     """The anchored page behind ``read_transcript_page(around_id=...)``.
 
@@ -1807,7 +1860,9 @@ def _read_around_page(
         source = _page_source_signature(os.fstat(handle.fileno()))
         handle.seek(0, os.SEEK_END)
         end_of_file = handle.tell()
-        located_end = _locate_cursor_row(handle, end_of_file, around_id)
+        located_end = _verify_cursor_offset_hint(handle, end_of_file, around_id, cursor_offset_hint)
+        if located_end is None:
+            located_end = _locate_cursor_row(handle, end_of_file, around_id)
         anchor: TranscriptEntry | None = None
         anchor_bytes: bytes | None = None
         older: list[TranscriptEntry] = []
@@ -1893,6 +1948,7 @@ def read_transcript_page(
     before: int | None = None,
     after: int | None = None,
     limit: int = 100,
+    cursor_offset_hint: int | None = None,
 ) -> TranscriptPage:
     """Read a tail page, or the page immediately before ``before_id``.
 
@@ -2000,7 +2056,14 @@ def read_transcript_page(
         # compressed journal is NOT absent.
         raise FileNotFoundError(Path(directory) / TRANSCRIPT_FILENAME)
     if around_id is not None:
-        return _read_around_page(path, around_id, before=before, after=after, limit=limit)
+        return _read_around_page(
+            path,
+            around_id,
+            before=before,
+            after=after,
+            limit=limit,
+            cursor_offset_hint=cursor_offset_hint,
+        )
     # Newest-first, holding at most ``limit + 1`` rows: the extra row is the
     # forward reader's lookahead, kept here only so ``has_more`` can be answered
     # without reading further back, and dropped when the page is assembled.
@@ -2017,12 +2080,11 @@ def read_transcript_page(
         end_of_file = handle.tell()
         cursor_id = through_id if through_id is not None else before_id
         if cursor_id is not None:
-            # THE CURSOR FIRST, in bytes, so the walk below starts next to it
-            # instead of next to EOF. A ``None`` here is not "not found": it
-            # means neither byte search could vouch for a row, and the walk then
-            # runs from EOF exactly as it always did — the only path that can
-            # answer whether the cursor exists at all.
-            located = _locate_cursor_row(handle, end_of_file, cursor_id)
+            # Verify any index-supplied byte_start hint in O(1) first; on ANY
+            # mismatch silently fall back to the stateless byte-search locator.
+            located = _verify_cursor_offset_hint(handle, end_of_file, cursor_id, cursor_offset_hint)
+            if located is None:
+                located = _locate_cursor_row(handle, end_of_file, cursor_id)
             if located is not None:
                 end_of_file = located
         for _chunk_start, lines in _iter_complete_lines_backward(handle, end_of_file):
@@ -2556,6 +2618,14 @@ class ReplaySuffix:
     absence_needles: tuple[bytes, ...] = ()
     #: Recovery is a met checkpoint, not a certificate of its absence.
     recovered_checkpoint: bool = False
+    #: :func:`read_cold_tail` only: chronological ``custom`` payloads sufficient
+    #: to run ``model_selection.selection_from_payloads`` without a second scan
+    #: of the journal when ``tail-anchor.v1.json`` is absent. Populated ONLY
+    #: when the backward tail walk either settled on a valid ``version == 2``
+    #: ``selected_model`` row (in which case no older row can alter the answer)
+    #: OR reached BOF (``low == 0``). ``None`` means selection was not proven
+    #: by the tail walk and the caller must fall back to ``read_selection_reading``.
+    selection_payloads: tuple[dict[str, Any], ...] | None = None
 
 
 #: Ceiling on the bytes BELOW the bounded tail that :func:`read_cold_tail` will
@@ -2825,7 +2895,7 @@ def read_cold_tail(
     *,
     checkpoint_types: tuple[str, ...],
     max_bytes: int = 4 * 1024 * 1024,
-    max_rows: int = 256,
+    max_rows: int = 1024,
     max_scan_bytes: int = ABSENCE_SCAN_MAX_BYTES,
     known_absent: tuple[int, frozenset[bytes]] | None = None,
     desktop_source: tuple[int, int, int, int] | None = None,
@@ -2945,6 +3015,11 @@ def read_cold_tail(
     from local_operator.session.compression import transcript_source
 
     # Lazy: usage_seed -> model_selection -> this module.
+    from local_operator.session.model_selection import (
+        SELECTED_MODEL_CUSTOM_TYPE,
+        SELECTION_VERSION,
+        _selection,
+    )
     from local_operator.session.usage_seed import parse_usage
 
     # Only fixed reasons, never row content or exception strings, go to the
@@ -2964,6 +3039,12 @@ def read_cold_tail(
     # A receipt that VALIDATES. Only that one may stop the walk at a shrink,
     # because only a parseable reading is guaranteed to be eager's seed.
     have_seed = False
+    # Piggyback model-selection evidence onto the SAME single backward pass so
+    # ``build_cold_tail_metadata`` avoids a second scan of the journal when
+    # ``tail-anchor.v1.json`` is absent. Only trusted when a valid v2
+    # ``selected_model`` row was met OR the walk reached BOF (``low == 0``).
+    selection_seen_rev: list[dict[str, Any]] = []
+    selection_settled = False
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -3015,6 +3096,27 @@ def read_cold_tail(
                         if name in checkpoint_types and name not in checkpoints:
                             checkpoints[name] = dict(entry.payload.get("details", {}))
                             order[name] = len(parsed)
+                        if not selection_settled and name in (
+                            SELECTED_MODEL_CUSTOM_TYPE,
+                            "frontend_state_checkpoint_v1",
+                        ):
+                            selection_seen_rev.append(entry.payload)
+                            if name == SELECTED_MODEL_CUSTOM_TYPE:
+                                details = entry.payload.get("details")
+                                if (
+                                    isinstance(details, dict)
+                                    and details.get("version") == SELECTION_VERSION
+                                    and _selection(
+                                        details.get("selector"),
+                                        details.get("effort"),
+                                        authoritative=True,
+                                        boot=details.get("boot"),
+                                        fast=details.get("fast"),
+                                        auth_route_default=details.get("auth_route_default"),
+                                    )
+                                    is not None
+                                ):
+                                    selection_settled = True
                     if entry.type == ENTRY_MESSAGE and isinstance(entry.payload.get("usage"), dict):
                         have_usage = True
                         if not have_seed and parse_usage(entry.payload["usage"]) is not None:
@@ -3038,6 +3140,11 @@ def read_cold_tail(
                             checkpoint_order=order,
                             bytes_read=end - start,
                             rows_read=len(parsed),
+                            selection_payloads=(
+                                tuple(reversed(selection_seen_rev))
+                                if (selection_settled or low == 0)
+                                else None
+                            ),
                         )
                 first = False
                 if stopped:
@@ -3139,6 +3246,11 @@ def read_cold_tail(
                 absence_covered_end=low if needles else 0,
                 absence_needles=tuple(needles),
                 recovered_checkpoint=recovery is not None,
+                selection_payloads=(
+                    tuple(reversed(selection_seen_rev))
+                    if (selection_settled or (low == 0 and not stopped))
+                    else None
+                ),
             )
     except (OSError, UnicodeError, TypeError, ValueError):
         return decline("read_error")
