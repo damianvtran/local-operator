@@ -547,10 +547,7 @@ def _install_tui_harness_speedups() -> Iterator[None]:
             target is not None
             and getattr(target, "is_attached", False)
             and target.region != before_region
-            and (
-                not hit
-                or (click_xy is not None and not target.region.contains_point(click_xy))
-            )
+            and (not hit or (click_xy is not None and not target.region.contains_point(click_xy)))
         ):
             await self.pause()
             hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
