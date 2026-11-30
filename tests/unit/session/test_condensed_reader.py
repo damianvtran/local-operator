@@ -1527,3 +1527,87 @@ def test_history_span_clips_to_max_bytes_and_unterminated_cursor_hint_returns_no
     unterminated.write_bytes(raw_row)  # NO trailing newline!
     with unterminated.open("rb") as fh:
         assert transcript_module._verify_cursor_offset_hint(fh, len(raw_row), "only-row", 0) is None
+
+
+def test_around_id_pre_expands_tool_after_hidden_send_under_hide_cross_session(
+    tmp_path: Path,
+) -> None:
+    """R2-1: ``around_id`` after a hidden ``send`` pre-expands cleanly on indexed and streaming."""
+    lines: list[bytes] = [
+        _entry_line("u-0", 100.0, "message", {"role": "user", "content": [{"text": "run"}]}),
+        _entry_line(
+            "ac-s1",
+            101.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-s1", "name": "send", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "tr-s1",
+            102.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-s1",
+                "tool_name": "send",
+                "content": [{"text": "sent"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _entry_line(
+            "ac-b1",
+            103.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-b1", "name": "bash", "arguments": {}}],
+                "stop_reason": "toolUse",
+            },
+        ),
+        _entry_line(
+            "tr-b1",
+            104.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-b1",
+                "tool_name": "bash",
+                "content": [{"text": "bash output"}],
+                "provider_payload": {"duration_s": 1.4},
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            105.0,
+            "message",
+            {"role": "assistant", "content": [{"text": "all done"}], "stop_reason": "stop"},
+        ),
+    ]
+    sid = "sess-r2-1-around-hide-cross"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    # 1. Cold streaming path (no index/companion)
+    stream_res = condensed_reader.read_condensed_tail_streaming(
+        sdir, around_id="tr-b1", limit_turns=4, hide_cross_session=True
+    )
+    assert stream_res.condensed_state == "streaming"
+
+    # 2. Indexed SQLite companion path (resident cache cleared so companion is exercised)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    indexed_res = condensed_reader.read_condensed_page(
+        sdir, around_id="tr-b1", limit_turns=4, hide_cross_session=True
+    )
+    assert indexed_res.condensed_state == "indexed"
+
+    for res in (stream_res, indexed_res):
+        entry_ids = [e["id"] for e in res.entries]
+        assert "tr-b1" in entry_ids, "around_id target must arrive pre-expanded in entries"
+        assert "ac-b1" in entry_ids, "owning assistant tool_calls row must arrive with target"
+        assert "tr-s1" not in entry_ids, "hidden send tool row must stay excluded"
+        assert res.collapsed_segments == [], "pre-expanded segment must not remain collapsed"

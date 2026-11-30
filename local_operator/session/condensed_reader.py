@@ -1329,9 +1329,18 @@ def _assemble_indexed_page(
             else active_run.segments_by_turn
         )
         for seg in segs:
-            if seg.id in pre_expand_ids and seg.first_seq is not None and seg.last_seq is not None:
+            if (
+                seg.first_seq is not None
+                and seg.last_seq is not None
+                and (
+                    seg.id in pre_expand_ids
+                    or (target_seq is not None and seg.first_seq <= target_seq <= seg.last_seq)
+                )
+            ):
                 # Pre-expand the segment containing ``around_id`` so the jump target
-                # arrives directly in ``entries``.
+                # arrives directly in ``entries`` (matching by ``target_seq`` too when
+                # ``_reproject_run_hide_cross`` changed ``seg.id`` by stripping leading
+                # cross-session rows — R2-1).
                 for s in range(seg.first_seq, seg.last_seq + 1):
                     entry_s = raw_by_seq.get(s)
                     if entry_s is None:
