@@ -22,6 +22,9 @@ import pytest
 
 from local_operator.session.condensed_projection import (
     FOLD_MIN_ACTIONS,
+    SEGMENT_INTENT_MAX_CHARS,
+    SEGMENT_MAX_INTENTS,
+    CondensedSegmentSummary,
     CondenseRecord,
     HubReceipt,
     PeerSender,
@@ -32,6 +35,7 @@ from local_operator.session.condensed_projection import (
     durable_record_from_entry,
     fold_runs,
     latch_folded_runs,
+    normalize_intent,
     project_run,
     quiet_group_clause_facts,
     quiet_group_of_segment,
@@ -1016,3 +1020,226 @@ def test_segment_internal_origin_and_receipt_context_flags_when_internal_is_none
     assert seg_chain.internal is None
     assert seg_chain.has_internal_origin is True
     assert seg_chain.exits_receipt_context is True
+
+
+def test_normalize_intent_and_segment_intent_extraction_bounds_and_compat() -> None:
+    """Intent normalization, dedupe, bounds, cross-session split, and legacy dict compat."""
+    # 1. Pure normalization matching Desktop's normalizeIntent.
+    assert normalize_intent("  Checking\tbuild\nstatus...  ") == "Checking build status"
+    assert normalize_intent("Inspecting routes : … . ") == "Inspecting routes"
+    assert normalize_intent("Checking foo.bar:8080.") == "Checking foo.bar:8080"
+    assert normalize_intent("\x1b[32mReading logs\x1b[0m…") == "Reading logs"
+    assert normalize_intent("   ... : …  ") is None
+    assert normalize_intent("") is None
+    assert normalize_intent(None) is None
+    assert normalize_intent(42) is None
+    assert normalize_intent({"i": "nested"}) is None
+
+    # Max 120 chars, stripping any trailing whitespace/punctuation exposed by truncation.
+    long_text = "x" * 150
+    assert normalize_intent(long_text) == "x" * SEGMENT_INTENT_MAX_CHARS
+    boundary_space = ("a" * 119) + " extra words"
+    assert normalize_intent(boundary_space) == "a" * 119
+    boundary_punct = ("b" * 119) + ".extra"
+    assert normalize_intent(boundary_punct) == "b" * 119
+
+    # 2. durable_record_from_entry: call_intents wins over direct payload["intent"],
+    # and details.args["i"] is NEVER mistaken for an injected intent.
+    tool_with_direct = {
+        "id": "t_direct",
+        "ts": 10.0,
+        "type": "message",
+        "payload": {
+            "role": "tool",
+            "tool_call_id": "c_direct",
+            "tool_name": "bash",
+            "intent": "Direct tool intent:",
+            "content": [{"text": "ok"}],
+            "provider_payload": {"duration_s": 0.4, "details": {"args": {"i": "foreign_arg"}}},
+        },
+    }
+    rec_override = durable_record_from_entry(
+        tool_with_direct, seq=1, call_intents={"c_direct": "Assistant intent..."}
+    )
+    assert rec_override is not None and rec_override.intent == "Assistant intent..."
+
+    rec_direct = durable_record_from_entry(tool_with_direct, seq=1)
+    assert rec_direct is not None and rec_direct.intent == "Direct tool intent:"
+
+    tool_with_foreign_i_only = {
+        "id": "t_foreign",
+        "ts": 11.0,
+        "type": "message",
+        "payload": {
+            "role": "tool",
+            "tool_call_id": "c_foreign",
+            "tool_name": "custom_math",
+            "content": [{"text": "ok"}],
+            "provider_payload": {"duration_s": 0.2, "details": {"args": {"i": "not-an-intent"}}},
+        },
+    }
+    rec_foreign = durable_record_from_entry(tool_with_foreign_i_only, seq=2)
+    assert rec_foreign is not None and rec_foreign.intent is None
+
+    # 3. project_run collects case-insensitively deduplicated intents in chronological order,
+    # capped at 8, skipping quiet no_reply tools, and splits non_cross_session_intents.
+    raw_intents_in = [
+        ("send", "Messaging peer session..."),
+        ("bash", "  Reading   config.py:  "),
+        ("read", "reading config.py"),  # case-insensitive duplicate
+        ("bash", "Step 2…"),
+        ("bash", "Step 3"),
+        ("bash", "Step 4"),
+        ("bash", "Step 5"),
+        ("bash", "Step 6"),
+        ("bash", "Step 7"),
+        ("bash", "Step 8"),
+        ("bash", "Step 9"),  # exceeds SEGMENT_MAX_INTENTS=8 in both full and non-cross lists
+        ("no_reply", "Should never appear"),
+    ]
+    entries: list[dict[str, Any]] = [
+        {
+            "id": "u0",
+            "ts": 100.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+        }
+    ]
+    call_intents: dict[str, str] = {}
+    for idx, (tname, intent_val) in enumerate(raw_intents_in):
+        cid = f"c-{idx}"
+        call_intents[cid] = intent_val
+        entries.append(
+            {
+                "id": f"ac-{idx}",
+                "ts": 101.0 + idx * 2,
+                "type": "message",
+                "payload": {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": cid, "name": tname, "arguments": {"i": intent_val}}],
+                },
+            }
+        )
+        entries.append(
+            {
+                "id": f"tr-{idx}",
+                "ts": 102.0 + idx * 2,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": tname,
+                    "content": [{"text": "ok"}],
+                    "provider_payload": {"duration_s": 0.5},
+                },
+            }
+        )
+    entries.append(
+        {
+            "id": "ans0",
+            "ts": 200.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        }
+    )
+
+    raw_rows = [
+        RawRunRow(
+            seq=i,
+            entry_id=e["id"],
+            ts_s=e["ts"],
+            record=durable_record_from_entry(e, seq=i, call_intents=call_intents),
+            declared_call_ids=(
+                tuple(tc["id"] for tc in e["payload"].get("tool_calls", []))
+                if e["payload"].get("role") == "assistant"
+                else ()
+            ),
+        )
+        for i, e in enumerate(entries)
+    ]
+    summary = project_run(raw_rows, settled=True)
+    assert summary is not None and len(summary.segments_by_turn) == 1
+    seg = summary.segments_by_turn[0]
+    assert len(seg.intents) == SEGMENT_MAX_INTENTS == 8
+    assert seg.intents == (
+        "Messaging peer session",
+        "Reading config.py",
+        "Step 2",
+        "Step 3",
+        "Step 4",
+        "Step 5",
+        "Step 6",
+        "Step 7",
+    )
+    assert seg.non_cross_session_intents == (
+        "Reading config.py",
+        "Step 2",
+        "Step 3",
+        "Step 4",
+        "Step 5",
+        "Step 6",
+        "Step 7",
+        "Step 8",
+    )
+
+    # Round-trip serialization + backwards-compatible deserialization without "intents".
+    serialized = seg.to_dict()
+    assert serialized["intents"] == list(seg.intents)
+    assert seg.non_cross_session_intents is not None
+    assert serialized["non_cross_session_intents"] == list(seg.non_cross_session_intents)
+    restored = CondensedSegmentSummary.from_dict(serialized)
+    assert restored.intents == seg.intents
+    assert restored.non_cross_session_intents == seg.non_cross_session_intents
+
+    legacy_dict = dict(serialized)
+    legacy_dict.pop("intents")
+    legacy_dict.pop("non_cross_session_intents")
+    restored_legacy = CondensedSegmentSummary.from_dict(legacy_dict)
+    assert restored_legacy.intents == ()
+    assert restored_legacy.non_cross_session_intents is None
+
+    # 4. Legacy / no-intent tool calls produce empty intents and omit non_cross_session_intents.
+    legacy_entries = [
+        {
+            "id": "u-leg",
+            "ts": 300.0,
+            "type": "message",
+            "payload": {"role": "user", "content": [{"type": "text", "text": "legacy"}]},
+        },
+        {
+            "id": "t-leg",
+            "ts": 301.0,
+            "type": "message",
+            "payload": {
+                "role": "tool",
+                "tool_call_id": "c-leg",
+                "tool_name": "bash",
+                "content": [{"text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        },
+        {
+            "id": "a-leg",
+            "ts": 302.0,
+            "type": "message",
+            "payload": {"role": "assistant", "content": [{"text": "done"}], "stop_reason": "stop"},
+        },
+    ]
+    legacy_summary = project_run(
+        [
+            RawRunRow(
+                seq=i,
+                entry_id=e["id"],
+                ts_s=e["ts"],
+                record=durable_record_from_entry(e, seq=i),
+            )
+            for i, e in enumerate(legacy_entries)
+        ],
+        settled=True,
+    )
+    assert legacy_summary is not None and len(legacy_summary.segments_by_turn) == 1
+    leg_seg = legacy_summary.segments_by_turn[0]
+    assert leg_seg.intents == ()
+    assert leg_seg.non_cross_session_intents is None
+    assert "non_cross_session_intents" not in leg_seg.to_dict()
