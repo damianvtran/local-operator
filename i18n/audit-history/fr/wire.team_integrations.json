@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.team_integrations",
-  "history_sha256": "8d28c4a75c1df119a77953ce5d17e6c59d1e32b2090bde856461c3ac55856b1a",
+  "history_sha256": "6420a4b9e5c26ce54c269c7dcc4c3d594d2cf44d1856f392c7cdf1d25b01a14c",
   "entries": [
     {
       "locale": "fr",
@@ -59,6 +59,52 @@
       },
       "status": "passed",
       "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected. C2 MINOR follow-up: French uses jeton in three token strings despite fr style guide keeping token English; separate translator should replace jeton with token (no self-edit by auditor). Provenance correction: grep verified exactly three jeton-bearing keys, not four as the preceding receipt note stated. The prior receipt is retained unchanged; no target/source bytes or audit verdict changed."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "fd61cd6d64e71ad6911c83a4d24d74ba249d5af85c2bf61d40f92c79ec42dbda",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (French): ONE new key, wire.team_integrations.scope.chat_history, added to the 22-key namespace at English head fe5f8329a605 (en source sha256 0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3); the 22 previously audited values are byte-identical to the last passed receipt's target and were not retranslated. The new English value changed the namespace source hash, so the prior passed row is stale and fr must not be treated as carrying an audited wire.team_integrations until an independent i18n-auditor appends a passed receipt against this source hash. Plain-words scope explanation for the read-only chat:history permission (read recent messages in its channels; read-only; cannot post). Glossary i18n/glossary.md and i18n/style-guides/fr.md; 'channel' and 'message' terms match the namespace's existing ask.details.channels / scope.chat_write values. No placeholders, no plural/select branches, no manual bidi controls. Consent-surface copy: the 'cannot post' meaning needs independent semantic audit. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "fd61cd6d64e71ad6911c83a4d24d74ba249d5af85c2bf61d40f92c79ec42dbda",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "reviewer (acting i18n auditor; roster has no i18n-auditor)",
+        "session": "0d861b73abe5",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "Independent audit of new key scope.chat_history: meaning, read-only/cannot-post consent preserved; register matches siblings. NIT (pre-existing, namespace-wide): ASCII space before ';' where fr guide wants U+202F; accepted, not changed."
     }
   ]
 }
