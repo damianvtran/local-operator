@@ -522,36 +522,81 @@ def _install_tui_harness_speedups() -> Iterator[None]:
         events: Any,
         widget: Any = None,
         offset: tuple[int, int] = (0, 0),
-        *args: Any,
-        **kwargs: Any,
+        button: int = 0,
+        shift: bool = False,
+        meta: bool = False,
+        control: bool = False,
+        times: int = 1,
     ) -> bool:
         # Stock `Pilot._post_mouse_events` snapshots `target_widget.region`
-        # BEFORE its internal `await self.pause()`. Draining first (0 ms when
-        # idle) settles pending layout updates, and if the target widget still
-        # relocates during Textual's internal pause (e.g. `WelcomeView`
-        # resizing as boot settles, shifting `Editor`), retry once at the
-        # settled region while leaving genuinely obscured widgets untouched.
-        if not _FAST_PILOT_ACTIVE:
-            return await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
+        # once before `MouseDown` and reuses those coordinates for `MouseUp`
+        # and `Click`. If focus/boot relayout shifts `target_widget` off that
+        # point between `MouseDown` and `Click` (e.g. `Editor` moving from
+        # y=22 to y=25 while `AskPickerScreen` slides into y=22), sending
+        # `Click` to the stale coordinate hits the wrong widget and steals
+        # focus back. Re-anchoring to `target_widget.region` only when the
+        # widget moved completely off `click_offset` prevents stray clicks on
+        # neighboring widgets without double-clicking toggles that resize on
+        # `Click`.
+        if not _FAST_PILOT_ACTIVE or widget is None:
+            return await orig_post_mouse_events(
+                self,
+                events,
+                widget=widget,
+                offset=offset,
+                button=button,
+                shift=shift,
+                meta=meta,
+                control=control,
+                times=times,
+            )
         await self.pause()
-        target: Any = None
-        before_region: Any = None
-        click_xy: tuple[int, int] | None = None
-        if widget is not None:
-            screen = self.app.screen
-            target = widget if isinstance(widget, Widget) else screen.query_one(widget)
-            before_region = target.region
-            click_xy = (before_region.x + offset[0], before_region.y + offset[1])
-        hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
-        if (
-            target is not None
-            and getattr(target, "is_attached", False)
-            and target.region != before_region
-            and (not hit or (click_xy is not None and not target.region.contains_point(click_xy)))
-        ):
-            await self.pause()
-            hit = await orig_post_mouse_events(self, events, widget, offset, *args, **kwargs)
-        return hit
+        app = self.app
+        screen = app.screen
+        target_widget = widget if isinstance(widget, Widget) else screen.query_one(widget)
+        get_args = textual_pilot_mod._get_mouse_message_arguments
+        message_arguments = get_args(
+            target_widget,
+            offset,
+            button=button,
+            shift=shift,
+            meta=meta,
+            control=control,
+        )
+        click_offset = textual_pilot_mod.Offset(message_arguments["x"], message_arguments["y"])
+        if click_offset not in screen.size.region:
+            raise textual_pilot_mod.OutOfBounds(
+                "Target offset is outside of currently-visible screen region."
+            )
+        widget_at = None
+        for chain in range(1, times + 1):
+            for mouse_event_cls in events:
+                await self.pause()
+                if target_widget.is_attached and not target_widget.region.contains_point(
+                    click_offset
+                ):
+                    refreshed = get_args(
+                        target_widget,
+                        offset,
+                        button=button,
+                        shift=shift,
+                        meta=meta,
+                        control=control,
+                    )
+                    refreshed_offset = textual_pilot_mod.Offset(refreshed["x"], refreshed["y"])
+                    if refreshed_offset in screen.size.region:
+                        message_arguments = refreshed
+                        click_offset = refreshed_offset
+                kwargs = message_arguments
+                if mouse_event_cls is textual_pilot_mod.Click:
+                    kwargs = {**kwargs, "chain": chain}
+                if widget_at is None:
+                    widget_at, _ = app.get_widget_at(*click_offset)
+                event = mouse_event_cls(**kwargs)
+                app.mouse_position = click_offset
+                screen._forward_event(event)
+        await self.pause()
+        return widget_at is target_widget
 
     async def fast_warm_session_imports() -> None:
         # `_prepay_session_import_warmup` already imported `_WARM_IMPORTS` once
