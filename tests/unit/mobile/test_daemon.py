@@ -2758,6 +2758,197 @@ def test_a_job_cancel_command_forwards_the_job_id_and_carries_the_receipt(
     assert len(written) == frames_before
 
 
+def _courier(daemon: MobileDaemon, record: SessionRecord) -> tuple[list, list]:
+    """Wire a fake owner writer that answers queued replies (the job_cancel shape)."""
+    entry = SessionEntry(record)
+    daemon.table.entries[record.pid] = entry
+    written: list[dict[str, Any]] = []
+    replies: list[dict[str, Any]] = []
+
+    class Writer:
+        def write(self, payload: bytes) -> None:
+            frame = json.loads(payload.decode())
+            written.append(frame)
+            daemon._pending_reqs[(record.pid, frame["req"])].set_result(
+                replies.pop(0) | {"req": frame["req"]}
+            )
+
+        async def drain(self) -> None:
+            return None
+
+    entry.writer = Writer()  # type: ignore[assignment]
+    return written, replies
+
+
+def test_child_ops_ride_the_command_route_as_their_own_ops(tmp_path, monkeypatch) -> None:
+    """docs/SUBAGENT_COMPOSER.md §3.7: the operator→subagent family on the relay.
+
+    The ops are forwarded VERBATIM with ``job_id`` in the body — never as a
+    ``job_id`` on ``prompt|steer`` — so the prompt-specific branches (cold wake,
+    busy reconciliation) are never entered for a child, and an old runtime's
+    ``unknown op`` fails closed. The ack's additive fields (``job_id`` canonical
+    after the call, ``outcome``, ``resumed_from``) ride the JSON reply; a
+    ``child_not_live`` refusal is a 409 carrying ``resumable``; ``unknown_job``
+    is a 404; ``child_status``'s payload rides ``status``.
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password="pw123")
+    record = SessionRecord(
+        pid=4346,
+        kind="tui",
+        session_id="child-ops",
+        conversation_name="x",
+        cwd="/tmp",
+        model_label="m",
+        control_port=1,
+        control_key="k",
+    )
+    written, replies = _courier(daemon, record)
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    client.post("/login", data={"password": "pw123"})
+    url = "/api/sessions/child-ops/command"
+    cmd = "12345678-1234-4678-9234-567812345678"
+
+    replies.append({"op": "ack", "detail": "steer injected", "job_id": "j1", "outcome": "injected"})
+    reply = client.post(
+        url,
+        json={
+            "op": "child_input",
+            "job_id": "j1",
+            "command_id": cmd,
+            "text": "hi",
+            "delivery": "queue",
+        },
+    )
+    assert reply.status_code == 200, reply.text
+    assert reply.json() == {
+        "ok": True,
+        "detail": "steer injected",
+        "job_id": "j1",
+        "outcome": "injected",
+    }
+    frame = written[-1]
+    assert frame["op"] == "child_input" and frame["job_id"] == "j1" and frame["delivery"] == "queue"
+    assert "wait_for_turn" not in frame  # the prompt branch was never entered
+
+    replies.append(
+        {
+            "op": "ack",
+            "detail": "resumed",
+            "job_id": "j9",
+            "outcome": "resumed",
+            "resumed_from": "j1",
+        }
+    )
+    reply = client.post(
+        url,
+        json={"op": "child_input", "job_id": "j1", "command_id": cmd, "text": "go", "resume": True},
+    )
+    assert reply.json()["job_id"] == "j9" and reply.json()["resumed_from"] == "j1"
+
+    replies.append(
+        # The runtime's real frame shape: ``error_code`` names the family (the
+        # generic decoder's key) and ``code`` the contract token.
+        {
+            "op": "error",
+            "message": "not running",
+            "error_code": "child_input_refused",
+            "code": "child_not_live",
+            "resumable": True,
+        }
+    )
+    reply = client.post(
+        url, json={"op": "child_input", "job_id": "j1", "command_id": cmd, "text": "x"}
+    )
+    assert reply.status_code == 409, reply.text
+    assert reply.json()["code"] == "child_not_live" and reply.json()["resumable"] is True
+
+    replies.append(
+        {
+            "op": "error",
+            "message": "no subagent",
+            "error_code": "child_input_refused",
+            "code": "unknown_job",
+        }
+    )
+    reply = client.post(url, json={"op": "child_pause", "job_id": "zz"})
+    assert reply.status_code == 404 and reply.json()["code"] == "unknown_job"
+
+    replies.append(
+        {"op": "result", "data": {"job_id": "j1", "live": True, "effort_choices": ["low"]}}
+    )
+    reply = client.post(url, json={"op": "child_status", "job_id": "j1"})
+    assert reply.status_code == 200 and reply.json()["status"]["effort_choices"] == ["low"]
+
+    replies.append({"op": "ack", "detail": "steering recalled"})
+    reply = client.post(url, json={"op": "child_recall", "job_id": "j1", "command_id": cmd})
+    assert reply.status_code == 200 and reply.json()["detail"] == "steering recalled"
+
+    # Malformed shapes never leave the relay.
+    frames_before = len(written)
+    for body in (
+        {"op": "child_input", "job_id": "j1", "command_id": cmd, "text": ""},
+        {"op": "child_set_model", "job_id": "j1", "provider": "anthropic"},
+        {"op": "child_recall", "job_id": "j1"},
+        {"op": "child_input", "command_id": cmd, "text": "x"},
+    ):
+        refused = client.post(url, json=body)
+        assert refused.status_code == 422, (body, refused.text)
+    assert len(written) == frames_before
+
+
+def test_a_child_of_another_session_is_refused_before_any_frame_leaves(
+    tmp_path, monkeypatch
+) -> None:
+    """§3.7 lineage: a job the relay can already place under ANOTHER session's
+    roster never reaches this session's runtime; one the relay cannot place is
+    forwarded and the runtime (``foreign_job``/``unknown_job``) decides."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    daemon = MobileDaemon(port=0, password="pw123")
+    mine = SessionRecord(
+        pid=4347,
+        kind="tui",
+        session_id="mine",
+        conversation_name="a",
+        cwd="/tmp",
+        model_label="m",
+        control_port=1,
+        control_key="k",
+    )
+    theirs = SessionRecord(
+        pid=4348,
+        kind="tui",
+        session_id="theirs",
+        conversation_name="b",
+        cwd="/tmp",
+        model_label="m",
+        control_port=1,
+        control_key="k",
+    )
+    written, replies = _courier(daemon, mine)
+    other = SessionEntry(theirs)
+    other.projection = SessionProjection(
+        pid=theirs.pid,
+        session_id="theirs",
+        subagents=[SubagentRow(job_id="their-job", label="w")],
+    )
+    daemon.table.entries[theirs.pid] = other
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    client.post("/login", data={"password": "pw123"})
+
+    refused = client.post(
+        "/api/sessions/mine/command", json={"op": "child_pause", "job_id": "their-job"}
+    )
+    assert refused.status_code == 404 and refused.json()["code"] == "foreign_job"
+    assert written == []
+
+    replies.append({"op": "ack", "detail": "paused", "job_id": "unplaced", "outcome": "paused"})
+    forwarded = client.post(
+        "/api/sessions/mine/command", json={"op": "child_pause", "job_id": "unplaced"}
+    )
+    assert forwarded.status_code == 200 and written[-1]["job_id"] == "unplaced"
+
+
 def test_a_supplement_command_forwards_the_pair_and_carries_the_receipt(
     tmp_path, monkeypatch
 ) -> None:

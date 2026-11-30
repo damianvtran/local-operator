@@ -13101,7 +13101,8 @@ class ServingSessionHandle(SessionHandle):
                 )
                 if getattr(receipt, "outcome", "") == "cancelled":
                     return f"cancelled job {job_id} ({job.label})"
-                return f"job {job_id} was not cancelled ({getattr(receipt, 'detail', '')})"
+                why = getattr(receipt, "error", "") or receipt.outcome
+                return f"job {job_id} was not cancelled ({why})"
         cancelled = await self._session.jobs.cancel(job_id)
         if not cancelled:
             return f"job {job_id} was not cancelled (status: {job.status})"

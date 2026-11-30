@@ -3383,10 +3383,13 @@ class SubagentComms:
             except Exception:  # noqa: BLE001 — an unreadable ledger reads as unknown
                 known = False
             return None, ("foreign" if known else "unknown")
-        if record.child is not None and not record.settled:
-            return record, "live"
+        # ``paused`` BEFORE ``live``: a pause cancels the job and the child is
+        # being torn down, so a steer admitted in that window would be lost
+        # with it. The record's flag is set the instant the pause is asked for.
         if record.paused:
             return record, "paused"
+        if record.child is not None and not record.settled:
+            return record, "live"
         if not record.settled and self._is_running(record):
             return record, "pending"
         return record, "settled"
@@ -3695,7 +3698,7 @@ class SubagentComms:
             )
         spec = f"{provider}/{model_id}" if provider and model_id else None
         deliveries = await self.set_model(
-            record.job_id, model=spec, effort=effort, by=OPERATOR_ACTOR
+            [record.job_id], model=spec, effort=effort, by=OPERATOR_ACTOR
         )
         receipt = deliveries[0] if deliveries else None
         # ``set_model`` answers ``switched`` (live, in force at the next call)
@@ -3705,11 +3708,13 @@ class SubagentComms:
             raise ChildInputRefused(
                 "model_refused",
                 job_id=record.job_id,
-                detail=str(getattr(receipt, "detail", "") or ""),
+                detail=str(getattr(receipt, "error", "") or ""),
             )
         status = self.child_status(record.job_id)
         return {
-            "detail": receipt.detail or "model updated",
+            # ``Delivery.error`` doubles as the receipt's note on success (the
+            # tier word, a kept pin) — the hub prints it the same way.
+            "detail": receipt.error or f"model {receipt.outcome}",
             "model_label": status["model"]["label"],
             "effort": status["effort"],
             "effort_choices": status["effort_choices"],

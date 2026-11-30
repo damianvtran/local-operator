@@ -3324,7 +3324,8 @@ class JobState(BaseModel):
     #: whether the child is mid-provider-call, how many operator/parent steers
     #: sit on its queue, whether a send lands WITHOUT ``resume`` (live or
     #: pending), and whether it is paused (resumable). Three booleans and one
-    #: int per row — a 50-row frame measured +2.6 kB against the 1 MiB line.
+    #: int per row — measured +3,850 B for 50 rows (77 B/row; the whole 50-row
+    #: roster is 41.5 kB, 3.96% of the 1 MiB socket line).
     #: Stamped by ``_with_lineage`` from comms; a runtime that predates them
     #: leaves the defaults, which read as "not accepting input".
     streaming: bool = False
