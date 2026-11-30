@@ -49,11 +49,12 @@ _ABSENT_TEAM: dict[str, str] = {"id": "", "digest": "", "structure": ""}
 
 @dataclass(frozen=True)
 class PendingLocalInstructions:
-    """The exact local binding compared before its receipt became visible."""
+    """The exact local binding compared before compatible definitions were visible."""
 
     team: str
     binding: dict[str, Any]
-    generation: tuple[int, int, int, int] | None
+    generation: tuple[int, ...] | None
+    roster: bool = False
 
 
 class TeamIdentityRefused(ValueError):
@@ -910,6 +911,253 @@ def _local_instruction_continuation(root: Path, directory: Path, expected: Any) 
         return False  # Unreadable placement or local journal proves nothing.
 
 
+def _local_roster_subset(expected: dict[str, Any], current: Team) -> Team | None:
+    """Authenticate a flat roster's historical slots, then take a subset.
+
+    Old bindings have no roster preimage. In a flat roster the serialized role
+    keys preserve first-appearance order, and the tier journal covers each slot.
+    Try that single preimage with defaults for removed slots; only the original
+    structure digest can prove it. Duplicates, nested teams, and unrecorded
+    overrides are not accepted by inference alone.
+    """
+    from local_operator.teams import TeamMember
+
+    graph = expected.get("delegation")
+    key = current.name.casefold()
+    if not isinstance(graph, dict):
+        return None
+    roles, teams = graph.get("roles"), graph.get("teams")
+    if not isinstance(roles, dict) or not isinstance(teams, dict) or teams.keys() != {key}:
+        return None
+    prior = teams[key]
+    if not isinstance(prior, dict) or prior.get("id") != current.id:
+        return None
+    current_slots = {slot.role: slot for slot in current.members}
+    if (
+        len(current_slots) != len(current.members)
+        or not current_slots.keys() <= roles.keys()
+        or (
+            expected.get(_LOCAL_ROSTER_CONTINUED) is not True
+            and current_slots.keys() == roles.keys()
+        )
+        or any(slot.kind != "agent" for slot in current.members)
+    ):
+        return None
+    journal = expected.get(MEMBER_TIERS_KEY)
+    pairs = journal.get(key) if isinstance(journal, dict) else None
+    if not isinstance(pairs, list) or len(pairs) != len(roles):
+        return None
+    original = []
+    for role, pair in zip(roles, pairs, strict=True):
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(value is not None and not isinstance(value, str) for value in pair)
+        ):
+            return None
+        if not isinstance(role, str) or not role or role == "task":
+            return None
+        slot = current_slots.get(role) or TeamMember(role=role)
+        original.append(slot.model_copy(update={"tier": pair[0], "effort": pair[1]}))
+    old_image = current.model_copy(update={"members": original})
+    if _digest(old_image, structure_only=True) != prior.get("structure"):
+        return None
+    retained = {slot.role: slot for slot in original}
+    return current.model_copy(update={"members": [retained[slot.role] for slot in current.members]})
+
+
+#: Local journal marker for a roster continuation whose effective pins differ
+#: from the registry. It is never transported as move authority.
+_LOCAL_ROSTER_CONTINUED = "local_roster_continued"
+
+
+def _ceiling_role(
+    team: str,
+    old: Any,
+    entry: tuple[dict[str, Any], AgentProfile | None, str],
+) -> tuple[dict[str, Any], AgentProfile | None, str]:
+    meta, profile, prompt = entry
+    if not isinstance(old, dict) or old.get("id") != meta["id"]:
+        raise TeamIdentityRefused(team)
+    old_pins = old.get("pins")
+    if (
+        profile is not None
+        and isinstance(old_pins, list)
+        and all(isinstance(pin, str) for pin in old_pins)
+        and old.get("unrestricted_tools") is False
+        and not meta["unrestricted_tools"]
+    ):
+        pins = sorted(set(meta["pins"]).intersection(old_pins))
+        if pins != meta["pins"]:
+            if not pins:
+                # A child with an empty profile tool list gets ALL tools, not none.
+                raise TeamIdentityRefused(team)
+            meta = {**meta, "pins": pins}
+            profile = replace(profile, tools=tuple(pins))
+    return meta, profile, prompt
+
+
+def _local_roster_continuation(
+    root: Path,
+    directory: Path,
+    expected: dict[str, Any],
+    snapshot: TeamAuthority,
+) -> TeamAuthority | None:
+    """Follow local account revisions under a proved roster and old grants."""
+    from local_operator.agents import AgentRegistry
+    from local_operator.definition_transaction import (
+        DefinitionTransactionConflict,
+        definition_lock,
+    )
+    from local_operator.network.definitions import definition_lock as mirror_lock
+    from local_operator.network.definitions import index_path
+    from local_operator.profile_scope import scope_session_registries
+    from local_operator.teams import TeamRegistry
+    from local_operator.types import TeamRegistryLockTimeout, TeamRegistryRecoveryError
+
+    name = snapshot.team.name
+    if expected.get("name") != name or expected.get("id") != snapshot.team.id:
+        return None
+    contracted = _local_roster_subset(expected, snapshot.team)
+    if contracted is None:
+        return None
+
+    # Account rows, unlike a shadow or a definitions mirror, are the local
+    # operator's live definitions. Re-resolve the exact read at the authority
+    # boundary; a caller's stale/incomplete/scoped objects cannot stand in for it.
+    # Mesh apply acquires its lock before entering either registry writer.
+    # Match its order, and catch an unavailable local writer lock as a refusal.
+    try:
+        with mirror_lock(root), definition_lock(root):
+            agents, teams = scope_session_registries(
+                AgentRegistry(root, initialize=False, migrate=False), TeamRegistry(root), directory
+            )
+            agents.require_complete_metadata()
+            current = _resolve(teams, name)
+            if current is None or teams.scope_of(current) != "global":
+                return None
+            old_root = _local_binding(directory)
+            stored = _attachment(directory, old_root)
+            if (
+                old_root != expected
+                or stored is None
+                or stored.team != name
+                or not _local_instruction_continuation(root, directory, expected)
+            ):
+                return None
+            fresh = _snapshot(
+                current,
+                teams,
+                agents,
+                max_depth=snapshot.max_depth,
+                readonly_shell=snapshot.manager[0]["readonly_shell"],
+            )
+            fresh = _with_recorded_efforts(_with_recorded_tiers(fresh, expected), expected)
+            if fresh != snapshot:
+                return None
+            path = index_path(root)
+            try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    return None
+                index = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                index = {"teams": {}, "agents": {}}
+            if not isinstance(index, dict):
+                return None
+            team_mirrors, role_mirrors = index.get("teams"), index.get("agents")
+            if not isinstance(team_mirrors, dict) or not isinstance(role_mirrors, dict):
+                return None
+            if any(
+                key.casefold() == name.casefold() or row.get("id") == current.id
+                for key, row in team_mirrors.items()
+            ):
+                return None
+
+            def role(
+                old: Any, entry: tuple[dict[str, Any], AgentProfile | None, str]
+            ) -> tuple[dict[str, Any], AgentProfile | None, str]:
+                meta, profile, _ = entry
+                if meta["id"]:
+                    row = agents.get_agent(meta["id"])
+                    if (
+                        row.name.casefold() != meta["name"].casefold()
+                        or agents.scope_of(row) != "global"
+                        or any(
+                            key.casefold() == row.name.casefold() or mirror.get("id") == row.id
+                            for key, mirror in role_mirrors.items()
+                        )
+                    ):
+                        raise TeamIdentityRefused(name)
+                return _ceiling_role(name, old, entry)
+
+            previous_roles = expected["delegation"]["roles"]
+            roles = {key: role(previous_roles[key], entry) for key, entry in snapshot.roles.items()}
+            manager = role(expected.get("manager"), snapshot.manager)
+            effective = replace(
+                snapshot,
+                team=contracted,
+                teams={name.casefold(): contracted},
+                roles=roles,
+                manager=manager,
+            )
+            actual = effective.record()
+            # Roster structure proves only that the slot was already eligible.
+            # It says nothing about who wrote its prompt. Authenticate each
+            # changed digest independently before checking every surviving grant.
+            comparison = _compare_with_approved_instructions(
+                root, directory, expected, effective, actual
+            )
+            _ceiling(name, expected.get("manager"), comparison["manager"])
+            for key, candidate in comparison["delegation"]["roles"].items():
+                _ceiling(name, previous_roles[key], candidate)
+            return effective
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        DefinitionTransactionConflict,
+        TeamRegistryLockTimeout,
+        TeamRegistryRecoveryError,
+    ):
+        return None  # A missing or unreadable witness cannot continue a binding.
+
+
+def local_roster_generation(root: Path, binding: dict[str, Any]) -> tuple[int, ...]:
+    """Cheap invalidation for a refused owner, not authorization to rebind.
+
+    Both the YAML and the instructions can be individually replaced without a
+    registry refresh signal. Key the watch to precisely the rows the old owner
+    was authorized to run, not to activity in unrelated definitions.
+    """
+    from local_operator.network import store
+    from local_operator.network.definitions import index_path
+    from local_operator.network.types import MeshRefusal
+
+    def file_generation(path: Path) -> tuple[int, int, int, int]:
+        try:
+            info = path.lstat()
+        except OSError:
+            return (0, 0, 0, 0)
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+    from local_operator.profile_proposals import proposals_dir
+
+    paths = [index_path(root), proposals_dir(root), root / "profile-transactions"]
+    try:
+        team = root / "teams" / store.safe_component(binding["id"])
+        paths.extend((team / "team.yml", team / "instructions.md", team / "project.md"))
+        roles = binding["delegation"]["roles"]
+        ids = {entry["id"] for entry in (*roles.values(), binding["manager"]) if entry["id"]}
+        for role_id in sorted(ids):
+            agent = root / "agents" / store.safe_component(role_id)
+            paths.extend((agent / "agent.yml", agent / "system_prompt.md"))
+    except (KeyError, TypeError, ValueError, MeshRefusal):
+        return ()
+    return tuple(number for path in paths for number in file_generation(path))
+
+
 def _compare_local_restore(
     root: Path | None,
     directory: Path,
@@ -919,7 +1167,7 @@ def _compare_local_restore(
     actual: dict[str, Any],
     *,
     pending: PendingLocalInstructions | None = None,
-) -> None:
+) -> tuple[TeamAuthority, bool]:
     from local_operator.profile_scope import scope_dir_for
 
     def eligible() -> bool:
@@ -939,8 +1187,14 @@ def _compare_local_restore(
             or pending.team != actual["name"]
             or pending.binding != expected
             or not eligible()
-            or not _same_instruction_ceiling(expected, actual)
         ):
+            raise TeamIdentityRefused(pending.team)
+        if pending.roster:
+            contraction = _local_roster_continuation(root, directory, expected, snapshot)
+            if contraction is None:
+                raise TeamIdentityRefused(pending.team)
+            return contraction, True
+        if not _same_instruction_ceiling(expected, actual):
             raise TeamIdentityRefused(pending.team)
         comparison = _compare_with_approved_instructions(
             root, directory, expected, snapshot, actual
@@ -956,17 +1210,29 @@ def _compare_local_restore(
         stored = _attachment(directory, latest)
         if stored is None or stored.team != pending.team:
             raise TeamIdentityRefused(pending.team)
-        return
+        return snapshot, False
 
+    continued = isinstance(expected, dict) and expected.get(_LOCAL_ROSTER_CONTINUED) is True
     try:
         _compare(expected, actual, local=True)
-        return
+        # A byte-compatible inherited binding needs no founder exception.
+        return snapshot, False
     except _DefinitionNotLoaded:
         raise  # Preserve the existing move/definition wait semantics.
     except TeamIdentityRefused as refusal:
         from local_operator.profile_proposals import instruction_receipt_generation
 
-        if root is None or not eligible() or not _same_instruction_ceiling(expected, actual):
+        if root is None or not eligible():
+            raise
+        if isinstance(expected, dict) and _local_roster_subset(expected, snapshot.team) is not None:
+            generation = local_roster_generation(root, expected)
+            contraction = _local_roster_continuation(root, directory, expected, snapshot)
+            if contraction is not None:
+                return contraction, True
+            refusal.pending_local_instructions = PendingLocalInstructions(
+                actual["name"], expected, generation, roster=True
+            )
+        if not _same_instruction_ceiling(expected, actual):
             raise
         # Sample BEFORE inspecting proof. An accepted row published during
         # this failed comparison must still look new to the same owner later.
@@ -985,6 +1251,7 @@ def _compare_local_restore(
                 actual["name"], expected, generation
             )
             raise
+        return snapshot, continued
 
 
 def _same_instruction_ceiling(expected: Any, actual: dict[str, Any]) -> bool:
@@ -1051,8 +1318,12 @@ def _compare_with_approved_instructions(
         resolve_profile_or_specialist_identity,
     )
     from local_operator.agents import AgentRegistry
+    from local_operator.definition_transaction import agent_image
     from local_operator.profile_approval import read_agent_image
-    from local_operator.profile_proposals import approved_instruction_preimages
+    from local_operator.profile_proposals import (
+        approved_instruction_preimages,
+        desktop_instruction_preimages,
+    )
     from local_operator.profile_scope import scope_agent_registry
 
     prior_roles = expected["delegation"]["roles"]
@@ -1103,7 +1374,10 @@ def _compare_with_approved_instructions(
                     ):
                         preimages[key] = (
                             live,
-                            tuple(approved_instruction_preimages(root, current)),
+                            (
+                                *approved_instruction_preimages(root, current),
+                                *desktop_instruction_preimages(root, agent_image(registry, name)),
+                            ),
                         )
             except (OSError, ValueError, KeyError):
                 return meta  # Missing or unreadable proof leaves the original comparison.
@@ -1112,7 +1386,9 @@ def _compare_with_approved_instructions(
             live, old_instructions = evidence
             # Recorded effort is already on the resolved snapshot; hosting and
             # all other authority fields still come from the fresh live role.
-            if replace(live, effort=profile.effort) == profile and any(
+            # Pins do not participate in the revision digest. A local roster
+            # continuation can cap them before this proof, never re-arm them.
+            if replace(live, effort=profile.effort, tools=profile.tools) == profile and any(
                 _role_digest(replace(profile, instructions=text[:MAX_INSTRUCTIONS_CHARS]), prompt)
                 == old.get("digest")
                 for text in old_instructions
@@ -1445,6 +1721,7 @@ def bind_runtime_authority(
         raise TeamIdentityRefused(team.name)
     if pending_local_instructions is not None and (not restoring or pending_move is not None):
         raise TeamIdentityRefused(team.name)
+    continued = False
     try:
         snapshot = _snapshot(
             team, teams, agents, max_depth=depth, readonly_shell=readonly_shell or confined
@@ -1460,7 +1737,7 @@ def bind_runtime_authority(
             if pending_move is not None:
                 _compare(expected, record, local=True, exact_revision=True)
             else:
-                _compare_local_restore(
+                snapshot, continued = _compare_local_restore(
                     root,
                     directory,
                     agents,
@@ -1469,6 +1746,7 @@ def bind_runtime_authority(
                     record,
                     pending=pending_local_instructions,
                 )
+                record = snapshot.record()
     except _DefinitionNotLoaded as missing:
         missing.binding = expected
         raise
@@ -1497,6 +1775,19 @@ def bind_runtime_authority(
         # An empty ceiling survives the next restore/fork until local reattach.
         suggestions = _attached_role_suggestions(snapshot, agents)
     snapshot = replace(snapshot, explicit_local=explicit_local, role_suggestions=suggestions)
+    if continued:
+        # Recheck the exact binding and attachment after validating canonical rows
+        # and before publishing their effective (not live) ceiling.
+        assert root is not None and directory is not None
+        latest = _local_binding(directory)
+        stored = _attachment(directory, latest)
+        if (
+            latest != expected
+            or stored is None
+            or stored.team != snapshot.team.name
+            or not _local_instruction_continuation(root, directory, latest)
+        ):
+            raise TeamIdentityRefused(team.name)
     if directory is not None:
         # Tightening must survive reopen and the next hop. In particular, an
         # intermediate owner's reopened brief is not pinned to an old digest.
@@ -1507,6 +1798,16 @@ def bind_runtime_authority(
                 "explicit_local": explicit_local,
                 MEMBER_TIERS_KEY: _member_tiers(snapshot),
                 ROLE_EFFORTS_KEY: _role_efforts(snapshot),
+                **(
+                    {_LOCAL_ROSTER_CONTINUED: True}
+                    if continued
+                    or (
+                        restoring
+                        and isinstance(expected, dict)
+                        and expected.get(_LOCAL_ROSTER_CONTINUED) is True
+                    )
+                    else {}
+                ),
                 **({ROLE_SUGGESTIONS_KEY: suggestions} if suggestions else {}),
             },
         )

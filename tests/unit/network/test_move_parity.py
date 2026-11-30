@@ -766,6 +766,7 @@ def _session_with_stored_attachment(
     agent: str = "",
     session_id: str = SID,
     scoped_profiles: bool = False,
+    goal: str = "",
 ) -> tuple[Any, Any]:
     """Open a session whose stored attachment names a not-yet-loaded definition."""
     from local_operator.agents import AgentRegistry
@@ -788,7 +789,7 @@ def _session_with_stored_attachment(
     # shape) into the directory before the runtime opens, exactly as a promote
     # writes it before the session is opened here.
     session_dir.mkdir(parents=True, exist_ok=True)
-    write_session_attachment(session_dir, team=team, agent=agent, goal="")
+    write_session_attachment(session_dir, team=team, agent=agent, goal=goal)
     goal_state = GoalState()
 
     def provider() -> list[str]:
@@ -825,6 +826,210 @@ async def _answered_session(dest: Path, *, team: str = "", agent: str = "") -> t
     session, stream = _session_with_stored_attachment(dest, team=team, agent=agent)
     await session.prompt("answered before the definitions landed")
     return session, stream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "contracted",
+        "approved",
+        "warm-approved",
+        "unapproved",
+        "autonomous",
+        "pending",
+        "forged-receipt",
+        "new-slot",
+        "changed-count",
+        "disjoint-pins",
+        "unrestricted-tools",
+        "new-delegation",
+        "provider-override",
+        "same-uuid-shadow",
+        "mirrored-role",
+        "move-marker",
+        "forged-roster",
+    ],
+)
+async def test_local_founder_cold_restore_after_team_contraction(tmp_path: Path, case: str) -> None:
+    from local_operator import profile_approval, profile_proposals
+    from local_operator.agents import AgentEditFields, AgentRegistry
+    from local_operator.fork import FORK_BOUNDARY_NAME
+    from local_operator.network import move_team
+    from local_operator.network.definitions import write_index
+    from local_operator.profile_scope import scope_agent_registry
+    from local_operator.session.placement import MESH_STAMP_NAME
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+
+    root = tmp_path
+    agents, teams = AgentRegistry(root), TeamRegistry(root)
+    names = ("test-lead", "test-checker", "test-retired", "test-helper")
+    for name in names:
+        _role(agents, name, f"Original {name} brief.")
+    lead, checker = [agents.get_agent_by_name(name) for name in names[:2]]
+    assert lead is not None and checker is not None
+    agents.update_agent(checker.id, AgentEditFields(tags=["role", "tools:read"]))
+    original = teams.create_team(
+        TeamEditFields(
+            name="continuation-fixture",
+            manager=lead.name,
+            members=[TeamMember(role=name) for name in names],
+        )
+    )
+    session, _ = _session_with_stored_attachment(root, scoped_profiles=True, goal="Keep this goal")
+    session.attach_team(original)
+    await session.prompt("an earlier turn")
+    await session.dispose()
+    directory = root / "sessions" / SID
+    binding = directory / move_team.LOCAL_BINDING_NAME
+
+    new_members = [TeamMember(role=name) for name in (lead.name, checker.name, names[-1])]
+    if case == "new-slot":
+        new_members.append(TeamMember(role="task"))
+    elif case == "changed-count":
+        new_members[1] = TeamMember(role=checker.name, count=2)
+    teams.update_team(original.id, TeamEditFields(members=new_members))
+    updated_lead = "Updated account lead briefing."
+    if case in {"unapproved", "warm-approved"}:
+        agents.set_agent_system_prompt(lead.id, updated_lead)
+
+    def update_brief(text: str, *, decision: str) -> None:
+        before = profile_approval.snapshot(root, "agent", lead.id)
+        assert before is not None
+        proposal = profile_proposals.file(
+            root,
+            profile_kind="agent",
+            operation="update",
+            target_id=lead.id,
+            name=lead.name,
+            before=before,
+            after={**before, "instructions": text},
+            session_id=SID,
+        )
+        if decision == "pending":
+            agents.set_agent_system_prompt(lead.id, text)
+        else:
+            profile_proposals.apply(
+                root,
+                proposal["id"],
+                actor=f"agent:{SID}" if decision == "autonomous" else "desktop",
+            )
+            if decision == "forged-receipt":
+                (journal,) = (root / "profile-transactions").glob(f"{proposal['id']}-*.json")
+                record = json.loads(journal.read_bytes())
+                record["binding"]["actor"] = f"agent:{SID}"
+                journal.write_text(json.dumps(record))
+
+    if case in {"approved", "autonomous", "pending", "forged-receipt"}:
+        update_brief(updated_lead, decision=case)
+    tags = {
+        "disjoint-pins": ["role", "tools:browser"],
+        "unrestricted-tools": ["role"],
+        "new-delegation": ["role", "tools:read,browser", "delegate:yes"],
+    }.get(case, ["role", "tools:read,browser"])
+    agents.update_agent(checker.id, AgentEditFields(tags=tags))
+    if case == "provider-override":
+        agents.update_agent(checker.id, AgentEditFields(hosting="openai"))
+    elif case == "same-uuid-shadow":
+        scoped = scope_agent_registry(agents, directory)
+        scoped.session_registry.save_agent(agents.get_agent(checker.id))
+        scoped.session_registry.set_agent_system_prompt(checker.id, "Shadowed briefing.")
+    elif case == "mirrored-role":
+        write_index(root, {"teams": {}, "agents": {checker.name: {"id": checker.id}}})
+    elif case == "move-marker":
+        (directory / MESH_STAMP_NAME).write_text("{}")
+    elif case == "forged-roster":
+        raw = json.loads(binding.read_bytes())
+        row = raw[move_team.KEY]
+        row[move_team.MEMBER_TIERS_KEY][original.name][0] = ["hi", None]
+        binding.write_text(json.dumps(raw))
+    before = binding.read_bytes()
+    if case == "warm-approved":
+        import asyncio
+
+        from local_operator.session.errors import AttachmentUnavailable
+
+        owner, stream = _session_with_stored_attachment(
+            root, team=original.name, scoped_profiles=True, goal="Keep this goal"
+        )
+        handle = ServingSessionHandle(owner, asyncio.get_running_loop(), cwd=str(tmp_path))
+        command_id = "00000000-0000-4000-8000-000000004668"
+        try:
+            assert owner.active_team is None
+            with pytest.raises(AttachmentUnavailable):
+                await handle.prompt("held owner send", command_id=command_id)
+            assert not handle.has_admitted_command(command_id) and not stream.requests
+            assert binding.read_bytes() == before
+            agents.set_agent_system_prompt(lead.id, f"Original {lead.name} brief.")
+            update_brief(updated_lead, decision="approved")
+            assert await handle.prompt("held owner send", command_id=command_id, wait_complete=True)
+            assert handle.has_admitted_command(command_id)
+            assert owner.active_team_name == original.name and not owner.attachment_restore_notice
+            assert any(updated_lead in request.model_dump_json() for request in stream.requests)
+            assert (
+                "browser"
+                not in json.loads(binding.read_bytes())[move_team.KEY]["delegation"]["roles"][
+                    checker.name
+                ]["pins"]
+            )
+        finally:
+            await owner.dispose()
+        return
+    if case not in {"contracted", "approved"}:
+        reopened, stream = _session_with_stored_attachment(
+            root, team=original.name, scoped_profiles=True, goal="Keep this goal"
+        )
+        assert reopened.active_team is None and reopened.attachment_restore_notice
+        assert reopened._unresolved_team == original.name
+        assert not stream.requests and binding.read_bytes() == before
+        await reopened.dispose()
+        return
+    with pytest.raises(move_team.TeamIdentityRefused):
+        move_team.source_offer(root, directory, supported=True)
+
+    # Reopen twice: even after persisting the new revision the added tool pin
+    # must not appear or make the session unusable on the following resume.
+    for attempt in range(2):
+        if case == "approved" and attempt:
+            updated_lead = "Second approved briefing, same roster."
+            update_brief(updated_lead, decision="approved")
+        reopened, stream = _session_with_stored_attachment(
+            root, team=original.name, scoped_profiles=True, goal="Keep this goal"
+        )
+        assert reopened.active_team_name == original.name, reopened.attachment_restore_notice
+        await reopened.prompt("continued first send")
+        assert len(stream.requests) == 1
+        expected_brief = updated_lead if case == "approved" else f"Original {lead.name} brief."
+        assert expected_brief in stream.requests[0].model_dump_json()
+        assert reopened._goal_state.text == "Keep this goal"
+        assert reopened._team_manager_name() == lead.name
+        snapshot = reopened._team_authority
+        assert snapshot is not None
+        assert list(snapshot.roles) == [lead.name, checker.name, names[-1]]
+        check_profile = snapshot.roles[checker.name][1]
+        assert check_profile is not None and check_profile.tools == ("read",)
+        record = json.loads(binding.read_bytes())[move_team.KEY]
+        assert record["delegation"]["roles"][checker.name]["pins"] == ["read"]
+        assert names[2] not in record["delegation"]["roles"]
+        await reopened.dispose()
+
+    if case == "contracted":
+        # Once the registry matches the persisted ceiling exactly, an inherited
+        # fork needs no founder exception merely to load unchanged authority.
+        agents.update_agent(checker.id, AgentEditFields(tags=["role", "tools:read"]))
+        fork_id = "00000000f466"
+        fork_dir = root / "sessions" / fork_id
+        fork_dir.mkdir()
+        (fork_dir / FORK_BOUNDARY_NAME).write_text("{}")
+        move_team.inherit_fork_binding(directory, fork_dir)
+        fork, _ = _session_with_stored_attachment(
+            root, session_id=fork_id, team=original.name, scoped_profiles=True
+        )
+        try:
+            assert fork.active_team_name == original.name, fork.attachment_restore_notice
+        finally:
+            await fork.dispose()
 
 
 @pytest.mark.asyncio

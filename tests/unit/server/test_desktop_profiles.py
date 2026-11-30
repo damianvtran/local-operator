@@ -1,5 +1,6 @@
 """Canonical catalogue and authoring parity without a runtime or legacy chat row."""
 
+import json
 import os
 import uuid
 from pathlib import Path
@@ -420,6 +421,61 @@ async def test_install_edit_preserves_policy_and_provenance(api):
     assert again.json()["result"]["instructions"] == "Review carefully."
     kind, profile, _, _ = resolve_profile_or_specialist("reviewer", registry=AgentRegistry(root))
     assert kind == "role" and profile is not None and profile.instructions == "Review carefully."
+
+
+async def test_desktop_prompt_edit_proves_a_cold_team_continuation(api):
+    from local_operator.definition_transaction import agent_image
+    from local_operator.profile_proposals import desktop_instruction_preimages
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    client, root = api
+    created = await client.post(
+        "/v1/desktop/profiles",
+        json=mutation(name="receipt-lead", description="Leads.", instructions="Original briefing."),
+    )
+    assert created.status_code == 200, created.text
+    team = TeamRegistry(root).create_team(
+        TeamEditFields(
+            name="receipt-team", manager="receipt-lead", members=[TeamMember(role="receipt-lead")]
+        )
+    )
+    owner, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    owner.attach_team(team)
+    await owner.dispose()
+    path = "/v1/desktop/profiles/receipt-lead"
+    rejected = await client.patch(
+        path,
+        json=mutation(instructions="Unauthorized text."),
+        headers={"Authorization": "Bearer wrong"},
+    )
+    assert rejected.status_code == 401
+    saved = await client.patch(path, json=mutation(instructions="Approved editor briefing."))
+    assert saved.status_code == 200, saved.text
+    agents = AgentRegistry(root)
+    current = agent_image(agents, "receipt-lead")
+    assert current is not None
+    assert list(desktop_instruction_preimages(root, current)) == ["Original briefing."]
+    (journal,) = (root / "profile-transactions").glob("desktop-instructions-*.json")
+    complete = journal.read_bytes()
+    incomplete = json.loads(complete)
+    incomplete["state"] = "prepared"
+    journal.write_text(json.dumps(incomplete))
+    assert not list(desktop_instruction_preimages(root, current))
+    journal.write_bytes(complete)
+    resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
+    try:
+        assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+        await resumed.prompt("Continue existing team")
+        assert "Approved editor briefing." in stream.requests[0].model_dump_json()
+    finally:
+        await resumed.dispose()
+    broader = await client.patch(
+        path,
+        json=mutation(instructions="Broader edit.", description="Also changed authority metadata."),
+    )
+    assert broader.status_code == 200, broader.text
+    current = agent_image(agents, "receipt-lead")
+    assert current is not None and not list(desktop_instruction_preimages(root, current))
 
 
 async def test_specialist_metadata_and_independent_extension(api):

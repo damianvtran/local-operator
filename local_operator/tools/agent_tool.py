@@ -1681,6 +1681,7 @@ def write_profile(
     consent_checked: bool = False,
     before_write: Callable[[], None] | None = None,
     after_write: Callable[[], None] | None = None,
+    desktop_instruction_edit: bool = False,
 ) -> tuple[str, str, str]:
     """Keep CAS, metadata, instructions and backup within one authored edit.
 
@@ -1738,13 +1739,23 @@ def write_profile(
             if authorized_by
             else None
         )
+        transaction_id = "save-" + save_identity if save_identity else None
+        completed_binding = None
+        if desktop_instruction_edit and target == "global" and existing is not None:
+            from uuid import uuid4
+
+            from local_operator.profile_proposals import desktop_instruction_binding
+
+            transaction_id = "desktop-instructions-" + uuid4().hex
+            completed_binding = desktop_instruction_binding
         with atomic_edit(
             Path(store.config_dir),
             owner=store,
             read=lambda: agent_image(store, name),
             restore=lambda image: restore_agent_image(store, name, image),
             backup=(lambda image: before_write()) if before_write is not None else None,
-            transaction_id="save-" + save_identity if save_identity else None,
+            transaction_id=transaction_id,
+            completed_binding=completed_binding,
         ):
             result = _write_profile_locked(
                 registry,
