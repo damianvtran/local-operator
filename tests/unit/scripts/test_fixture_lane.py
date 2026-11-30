@@ -240,11 +240,13 @@ def test_workflow_runs_only_shard_zero_of_an_affected_lane_and_skips_coverage() 
         "needs.changes.outputs.shards_json || '[0, 1, 2, 3, 4, 5]') }}"
     )
     assert "LEG_IDLE" not in (test.get("env") or {})
-    # PR merge gates and 6-hourly rolling batches run Python 3.13 only; nightly,
-    # non-skipped main pushes, and workflow_dispatch keep both ["3.12", "3.13"].
+    # PR merge gates, 6-hourly rolling batches, and push-main release-bump
+    # batches run Python 3.13 only; nightly, non-skipped main pushes, and
+    # workflow_dispatch keep both ["3.12", "3.13"].
     assert test["strategy"]["matrix"]["python-version"] == (
         "${{ fromJSON((github.event_name == 'pull_request' || "
-        "(github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *')) "
+        "(github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *') || "
+        "needs.precondition.outputs.release_bump_batch == 'true') "
         '&& \'["3.13"]\' || \'["3.12", "3.13"]\') }}'
     )
     assert wf["coverage-report"]["if"] == (
