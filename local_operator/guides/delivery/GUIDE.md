@@ -51,7 +51,7 @@ Before native/browser/hardware dispatch, plan changed surfaces, commands,
 dependencies, compiled source identity, isolation, expected outputs, success/
 failure detection and a negative control; source-only checks are not native
 proof. Failed setup stops dispatch: report the prerequisite and bounded repair.
-Harness browser only; AGENTS.md owns HOME/config isolation, CMUX stripping and
+Harness browser only; AGENTS.md owns HOME/config isolation and
 exact-process-group teardown.
 
 **Budget costly evidence.** A native, simulator, device or hosted E2E lane gets
