@@ -3736,14 +3736,31 @@ class SubagentComms:
         receipt = await self.pause(record.job_id, by=by or OPERATOR_ACTOR, reason=reason)
         return {"detail": "paused", "job_id": record.job_id, "outcome": receipt.outcome}
 
-    def composer_facts(self, job_id: str) -> dict[str, Any]:
+    def composer_facts(self, job_id: str, *, job: Any = None) -> dict[str, Any]:
         """The four composer booleans/counts a roster row carries (§3.5).
 
-        Cheap by design — read off the live child, no transcript, no disk — so
-        ``frontend_state._with_lineage`` can stamp them on every tick.
+        Cheap by design — read off the record and the live child, no transcript,
+        no disk, and NO JOB-TABLE LOOKUP when the caller hands over the row it
+        already resolved (``job``): both stampers (``frontend_state._with_lineage``
+        and the mobile projection fold) run per row per tick, and the fold's
+        cost is pinned at three ``jobs.get`` per record
+        (``test_roster_job_snapshot_and_graph_counts_are_deterministic``).
+        ``job`` only decides "pending" (a record whose child has not attached
+        and whose job is still running); a caller without it pays one lookup.
         """
-        record, state = self.classify_target(job_id)
-        child = record.child if record is not None else None
+        record = self._record(job_id)
+        if record is None:
+            return {"streaming": False, "queued_steers": 0, "input_ready": False, "paused": False}
+        child = record.child
+        if record.paused:
+            state = "paused"
+        elif child is not None and not record.settled:
+            state = "live"
+        elif record.settled:
+            state = "settled"
+        else:
+            row = job if job is not None else self.job(record.job_id)
+            state = "pending" if getattr(row, "status", "") == "running" else "settled"
         streaming = False
         queued = 0
         if child is not None and state == "live":

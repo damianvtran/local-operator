@@ -4285,7 +4285,7 @@ class ProjectionFold:
             facts_of = getattr(comms, "composer_facts", None)
             if callable(facts_of):
                 try:
-                    facts = facts_of(node.job_id)
+                    facts = facts_of(node.job_id, job=job)
                 except Exception:  # noqa: BLE001 — a dead probe keeps the defaults
                     facts = {}
                 row.streaming = bool(facts.get("streaming", False))

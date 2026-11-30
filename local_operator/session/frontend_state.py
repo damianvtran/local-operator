@@ -10397,7 +10397,9 @@ def _with_lineage(job: JobState, comms: Any) -> JobState:
     facts: dict[str, Any] = {}
     if callable(facts_of):
         try:
-            facts = dict(facts_of(job.id) or {})
+            # The roster row IS the resolved job (``status`` is all the
+            # pending test reads), so no second ledger lookup per tick.
+            facts = dict(facts_of(job.id, job=job) or {})
         except Exception:  # noqa: BLE001 — a dead probe keeps the row's defaults
             facts = {}
     return job.model_copy(
