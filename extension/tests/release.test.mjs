@@ -1387,7 +1387,7 @@ test("the status workflow is structurally read-only", async () => {
   // No dispatcher-controlled input can reach the token-bearing step.
   assert.ok(!/^\s+inputs:/m.test(code), "status workflow must take no inputs");
   assert.ok(!/\$\{\{\s*(inputs|github\.event)\./.test(code), "status workflow must not read dispatch/event payloads");
-  assert.match(code, /^\s+schedule:\n\s+- cron: '\d+ \* \* \* \*'/m, "hourly schedule");
+  assert.match(code, /^\s+schedule:\n\s+- cron: '\d+ \d+ \* \* \*'/m, "daily schedule");
   assert.match(code, /^\s+workflow_dispatch:\s*$/m);
   // The token is minted read-only, and only for the readonly scope.
   const scopes = [...code.matchAll(/access_token_scopes:\s*(\S+)/g)].map((m) => m[1]);

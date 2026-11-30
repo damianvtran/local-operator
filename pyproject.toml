@@ -848,6 +848,10 @@ markers = [
 # Branch coverage stays off to match the historical line-only 80% gate.
 [tool.coverage.run]
 source = ["local_operator"]
+# Use PEP 669 sys.monitoring (Python 3.12+) instead of legacy CTracer.
+# Branch coverage stays off, which is sys.monitoring's low-overhead path
+# (~1.1-1.3x vs ~2.8-3.4x under CTracer on pure-Python unit modules).
+core = "sysmon"
 
 [tool.coverage.report]
 # The gate the `test` job enforces; kept here so a local `pytest --cov` fails

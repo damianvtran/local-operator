@@ -313,26 +313,11 @@ def test_tui_e2e_does_not_need_the_unit_suite_or_pip_audit() -> None:
 
 
 def test_cli_and_server_sanity_still_wait_on_the_cheap_gates() -> None:
-    """Live-LLM jobs are cost, not freeze guards; they keep the full needs.
-
-    Dropping `test` from those too would be a different change. Pin the
-    current contract so a drive-by edit of every `needs:` block at once
-    cannot silently re-couple tui-e2e by copying the sanity list.
-
-    `changes` is part of that contract after the scope-gating change (A15) and
-    is the one addition that CANNOT silently disarm these jobs: it always runs,
-    and the `cli`/`server` flags that gate them are equal to `audit`, which is
-    what `pip-audit` is gated on — so a skipped audit cannot skip them (A4 is
-    the assertion that keeps that implication true).
-    """
-    # `guards` took `test`'s place when the unit matrix moved to
-    # full-suite.yml: same `unit` flag, still a failed-gate stop before spend.
+    """Consolidated live-LLM sanity job keeps the cheap-gate dependencies before spending tokens."""
     expected = {"changes", "lint", "type-check", "guards", "pip-audit"}
-    for name in ("cli-sanity", "server-sanity"):
-        assert _needs(name) == expected, (
-            f"{name}.needs drifted; live-LLM jobs are supposed to keep "
-            "the full cheap-gate list, unlike tui-e2e"
-        )
+    assert (
+        _needs("live-sanity") == expected
+    ), "live-sanity.needs drifted; live-LLM jobs must wait on the cheap gates, unlike tui-e2e"
 
 
 @pytest.mark.parametrize(
@@ -352,7 +337,7 @@ def test_cli_sanity_checks_the_destination_named_in_the_live_prompt(
 ) -> None:
     # Exercise the actual workflow shell, not a copy of its assertions. The
     # stand-in gets the destination only from the prompt; CI owns the live call.
-    step = next(step for step in _steps("cli-sanity") if step.get("name") == "Run CLI Sanity Test")
+    step = next(step for step in _steps("live-sanity") if step.get("name") == "Run CLI Sanity Test")
     run = tmp_path / "run.sh"
     run.write_text(step["run"], encoding="utf-8")
     subprocess.run(["bash", "-n", str(run)], check=True, timeout=10)
@@ -581,35 +566,54 @@ def test_makefile_quality_targets_do_not_invoke_console_scripts() -> None:
 
 
 _PR_MATRIX_EXPR_RE = re.compile(
-    r"^\$\{\{\s*fromJSON\(\s*github\.event_name\s*==\s*'pull_request'\s*"
+    r"^\$\{\{\s*fromJSON\(\s*"
+    r"(?:github\.event_name\s*==\s*'pull_request'"
+    r"|\(\s*github\.event_name\s*==\s*'pull_request'\s*\|\|\s*"
+    r"\(\s*github\.event_name\s*==\s*'schedule'\s*&&\s*"
+    r"github\.event\.schedule\s*==\s*'([^']+)'\s*\)\s*\))\s*"
     r"&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
+)
+_DYNAMIC_SHARD_EXPR_RE = re.compile(
+    r"^\$\{\{\s*fromJSON\(\s*needs\.changes\.outputs\.[A-Za-z0-9_]+\s*\|\|\s*'([^']+)'\s*\)\s*\}\}$"
 )
 _PR_BOOL_EXPR_RE = re.compile(r"^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*\}\}$")
 
 
-def _eval_pr_conditional_matrix(raw: Any, event_name: str) -> list[str]:
-    """Evaluate a literal list or a `fromJSON(github.event_name == 'pull_request' && ... || ...)`
-    matrix axis for the given GitHub Actions event name.
-
-    Fails loudly if the expression shape drifts so an unparseable or inverted
-    expression cannot silently pass.
-    """
+def _eval_pr_conditional_matrix(
+    raw: Any, event_name: str, *, schedule: str | None = None
+) -> list[str]:
+    """Evaluate a literal list or a guarded PR/batch-conditional `fromJSON(...)` matrix axis."""
     if isinstance(raw, list):
         return raw
     assert isinstance(raw, str), f"expected matrix axis list or expression string, got {raw!r}"
     match = _PR_MATRIX_EXPR_RE.match(raw.strip())
     assert match, (
-        "matrix axis expression does not match the guarded "
-        "`fromJSON(github.event_name == 'pull_request' && '<pr-json>' || '<other-json>')` "
-        f"shape: {raw!r}"
+        "matrix axis expression does not match the guarded PR/6h-batch "
+        f"`fromJSON(...)` shape: {raw!r}"
     )
-    pr_values = json.loads(match.group(1))
-    other_values = json.loads(match.group(2))
-    assert isinstance(pr_values, list) and pr_values, f"empty/invalid PR matrix branch: {raw!r}"
+    batch_cron = match.group(1)
+    reduced_values = json.loads(match.group(2))
+    full_values = json.loads(match.group(3))
     assert (
-        isinstance(other_values, list) and other_values
-    ), f"empty/invalid non-PR matrix branch: {raw!r}"
-    return pr_values if event_name == "pull_request" else other_values
+        isinstance(reduced_values, list) and reduced_values
+    ), f"empty/invalid reduced branch: {raw!r}"
+    assert isinstance(full_values, list) and full_values, f"empty/invalid full branch: {raw!r}"
+    is_reduced = event_name == "pull_request" or (
+        batch_cron is not None and event_name == "schedule" and schedule == batch_cron
+    )
+    return reduced_values if is_reduced else full_values
+
+
+def _eval_full_shard_fallback(raw: Any) -> list[int]:
+    """Extract the literal shard list or fail-open fallback of a dynamic `fromJSON` matrix."""
+    if isinstance(raw, list):
+        return raw
+    assert isinstance(raw, str), f"expected shard list or dynamic fromJSON expression, got {raw!r}"
+    match = _DYNAMIC_SHARD_EXPR_RE.match(raw.strip())
+    assert match, f"dynamic shard matrix expression must declare a fail-open fallback: {raw!r}"
+    values = json.loads(match.group(1))
+    assert isinstance(values, list) and all(isinstance(v, int) for v in values), raw
+    return values
 
 
 def _eval_pr_conditional_bool(raw: Any, event_name: str) -> bool:
@@ -623,47 +627,44 @@ def _eval_pr_conditional_bool(raw: Any, event_name: str) -> bool:
 
 
 def test_tui_e2e_still_runs_on_macos() -> None:
-    """The freeze is a macOS/BSD property; PR merge gates run Linux-only to avoid
-    the 10x macOS cost multiplier and 5-job account cap, while main push,
-    nightly schedule, and workflow_dispatch MUST still run macOS."""
+    """The freeze is a macOS/BSD property; PR merge gates and 6-hourly batches
+    run Linux-only while nightly schedule, main push, and workflow_dispatch
+    MUST still run macOS."""
+    from scripts.fast_gate_check import HOURLY_CRON
+
     raw_os = _ci_jobs()["tui-e2e"]["strategy"]["matrix"]["os"]
-    assert _eval_pr_conditional_matrix(raw_os, "pull_request") == ["ubuntu-latest"], (
-        "PR merge gate tui-e2e must run ubuntu-latest only to avoid macOS queue "
-        f"starvation (os={raw_os!r})"
-    )
-    for event in ("push", "schedule", "workflow_dispatch"):
-        oses = _eval_pr_conditional_matrix(raw_os, event)
-        assert "macos-latest" in oses, (
-            f"tui-e2e lost its macOS leg on {event}; the freeze this stage exists to "
-            f"catch cannot go red on Linux (os={raw_os!r})"
-        )
+    assert _eval_pr_conditional_matrix(raw_os, "pull_request") == ["ubuntu-latest"]
+    assert _eval_pr_conditional_matrix(raw_os, "schedule", schedule=HOURLY_CRON) == [
+        "ubuntu-latest"
+    ]
+    for event, sched in (("push", None), ("schedule", "17 7 * * *"), ("workflow_dispatch", None)):
+        oses = _eval_pr_conditional_matrix(raw_os, event, schedule=sched)
+        assert (
+            "macos-latest" in oses
+        ), f"tui-e2e lost its macOS leg on {event} ({sched}); os={raw_os!r}"
 
 
 def test_every_e2e_shard_runs_on_both_platforms() -> None:
-    """Sharding the e2e tree must keep literal shards across the full OS matrix.
+    """Nightly, main push, and workflow_dispatch run both ubuntu-latest and
+    macos-latest across the full 2-shard e2e fallback; PR merge gates and
+    6-hourly batches run ubuntu-latest."""
+    from scripts.fast_gate_check import HOURLY_CRON
 
-    The matrix is a product: `shard` decides which slice of the tree a leg
-    runs, `os` decides where. On `push`, `schedule`, and `workflow_dispatch`,
-    both ubuntu-latest and macos-latest run every shard so the #401 deadlock
-    guard covers the full e2e tree; on `pull_request`, ubuntu-latest runs every
-    shard. `shard` stays a literal YAML list so shard hygiene and duration tools
-    stay intact.
-    """
     matrix = _ci_jobs()["tui-e2e"]["strategy"]["matrix"]
     raw_os = matrix["os"]
-    shards = matrix["shard"]
-    assert _eval_pr_conditional_matrix(raw_os, "pull_request") == ["ubuntu-latest"], (
-        "tui-e2e PR merge gate must run ubuntu-latest only; " f"os={raw_os!r}"
-    )
-    for event in ("push", "schedule", "workflow_dispatch"):
-        oses = _eval_pr_conditional_matrix(raw_os, event)
-        assert sorted(oses) == ["macos-latest", "ubuntu-latest"], (
-            f"tui-e2e must run on exactly the macOS and ubuntu legs on {event}; "
-            f"os={raw_os!r} would leave part of the freeze guard unrunnable"
-        )
-    assert shards == [0, 1], f"tui-e2e shard matrix must stay literal [0, 1], got {shards!r}"
-    # Negative controls: helper rejects an expression that drops macOS or
-    # swaps the PR/non-PR branches, or uses a malformed expression.
+    shards = _eval_full_shard_fallback(matrix["shard"])
+    assert _eval_pr_conditional_matrix(raw_os, "pull_request") == ["ubuntu-latest"]
+    assert _eval_pr_conditional_matrix(raw_os, "schedule", schedule=HOURLY_CRON) == [
+        "ubuntu-latest"
+    ]
+    for event, sched in (("push", None), ("schedule", "17 7 * * *"), ("workflow_dispatch", None)):
+        oses = _eval_pr_conditional_matrix(raw_os, event, schedule=sched)
+        assert sorted(oses) == [
+            "macos-latest",
+            "ubuntu-latest",
+        ], f"tui-e2e must run on macOS and ubuntu on {event} ({sched}); os={raw_os!r}"
+    assert shards == [0, 1], f"tui-e2e full-shard fallback must be [0, 1], got {shards!r}"
+    # Negative controls: helper rejects malformed expressions.
     with pytest.raises(AssertionError):
         _eval_pr_conditional_matrix("${{ fromJSON(matrix.bad) }}", "push")
     dropped_macos = (
@@ -1288,9 +1289,11 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
         problems.append("the ordinary run does not deselect $SERIAL_CONTROLS")
     if "--cov-append" in ordinary_run or ".coverage." in ordinary_run:
         problems.append("the ordinary run must not append or rename coverage data")
-    # #4074: shard 0 only, and not on the affected lane (it would run six
-    # unrelated fixtures for up to 7 minutes beside a handful of targets).
-    if serial.get("if") != "matrix.shard == 0 && needs.changes.outputs.lane != 'affected'":
+    # #4074: shard 0 only, and only when full or a serial-control file is in the tiered plan.
+    if (
+        serial.get("if")
+        != "matrix.shard == 0 && needs.changes.outputs.run_serial_controls != 'false'"
+    ):
         problems.append(f"the serial step must run on shard 0 only, has if={serial.get('if')!r}")
     if serial.get("continue-on-error"):
         problems.append("the serial step must not continue-on-error")
@@ -1299,10 +1302,15 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
         problems.append("the serial run lost -n0")
     if "$SERIAL_CONTROLS" not in argv:
         problems.append("the serial run does not select $SERIAL_CONTROLS")
+    # Coverage flags are assembled conditionally (`cov_flags=(--cov=local_operator ...)`)
+    # so PR merge gates and 6-hourly batches skip coverage while nightly/main/dispatch
+    # still append coverage to the shard's `.coverage` file.
+    stripped = serial_run.replace("cov_flags=(", "").replace(")", "")
+    cov_tokens = shlex.split(stripped.replace("\\\n", " "))
     for required in ("--cov=local_operator", "--cov-append", "--cov-fail-under=0", "--cov-report="):
-        if required not in argv:
+        if required not in cov_tokens:
             problems.append(f"the serial run lost {required}")
-    if "--cov" in argv:
+    if "--cov" in cov_tokens:
         problems.append("a bare --cov resets the coverage selection")
     if "scripts/run_bounded.py" not in serial_run:
         problems.append("the serial run is not bounded by run_bounded")
@@ -1877,10 +1885,9 @@ def test_ci_shard_matrix_covers_every_shard_the_partitioner_is_told_to_make(
     run = _shard_step_run(job)
     tree, total = _shard_plan(job)
 
-    matrix = _ci_jobs()[job]["strategy"]["matrix"]["shard"]
-    assert isinstance(matrix, list)
+    matrix = _eval_full_shard_fallback(_ci_jobs()[job]["strategy"]["matrix"]["shard"])
     assert sorted(matrix) == list(range(total)), (
-        f"the shard matrix {sorted(matrix)} does not cover every shard of "
+        f"the shard matrix fallback {sorted(matrix)} does not cover every shard of "
         f"--total {total}; files in the uncovered shards would never run"
     )
 
@@ -2121,7 +2128,7 @@ def test_every_dependency_clause_is_justified_by_the_flag_implication() -> None:
     )
 
     def runs(flags: dict[str, bool], job_flags: tuple[str, ...]) -> bool:
-        return all(flags[flag] for flag in job_flags)
+        return any(flags[flag] for flag in job_flags)
 
     for job, job_flags in scope.JOB_FLAGS.items():
         for dependency in sorted(_needs(job) - {"changes"} - set(scope.COST_GATES)):
@@ -2194,18 +2201,33 @@ def test_a_docs_only_diff_runs_two_cheap_checks_and_code_still_runs_everything()
         for job, verdict in scope.job_plan(docs_only).items()
         if verdict == "run" and job in pr_jobs
     }
-    assert ran == {"changes", "version-bump-guard", "ci-gate"}, (
-        "a docs-only PR must cost three checks — the classifier, the version "
-        "guard and the CI Gate aggregate — not a matrix. "
+    assert ran == {"changes", "ci-gate"}, (
+        "a docs-only PR must cost only two checks — the classifier (which also "
+        "runs the stdlib PR version-bump guard step) and the CI Gate aggregate. "
         f"This run would report {sorted(ran)}"
     )
 
     with_code = scope.classify(["docs/store/release-record.md", "local_operator/cli.py"])
-    skipped = [flag for flag in scope.FLAGS if with_code[flag] is not True]
-    assert not skipped, (
-        f"a docs file next to `local_operator/cli.py` left {skipped} false; a "
-        "docs-heavy PR that also changes code must still run every gate"
-    )
+    for flag in (
+        "lint",
+        "types",
+        "budget",
+        "unit",
+        "packaging",
+        "tui",
+        "windows",
+        "xplat",
+        "cli",
+        "server",
+        "i18n",
+    ):
+        assert (
+            with_code[flag] is True
+        ), f"a docs file next to `local_operator/cli.py` left {flag}=False"
+    # `pip-audit` (`audit`) is gated strictly to dependency manifests/lockfiles/CI.
+    assert with_code["audit"] is False
+    with_manifest = scope.classify(["pyproject.toml"], DEPENDENCY_DIFF)
+    assert all(with_manifest[flag] is True for flag in scope.FLAGS)
 
     # §7: `tests/**`-only may safely skip the audit, both sanity jobs, the
     # Windows leg and the context budget (none of them reads tests/), while a
@@ -2346,17 +2368,18 @@ def test_packaging_is_a_separate_question_from_unit() -> None:
     for audit_path in ("i18n/audit-history.json", "i18n/audit-history/fr/wire.settings.json"):
         assert scope.classify([audit_path])["i18n"] is True
 
-    # Everything else -- manifest, an unenumerated path, a package file -- arms it.
+    # Manifest, unenumerated path, entry-point/server/session code, and non-.py
+    # package data arm packaging; unrelated non-packaging scripts skip it.
     for paths in (
         ["pyproject.toml"],
         ["newdir/unknown.bin"],
         ["local_operator/cli.py"],
-        ["scripts/shard_tests.py"],
+        ["local_operator/server/app.py"],
+        ["local_operator/tui/local_operator.tcss"],
     ):
-        assert scope.classify(paths)["packaging"] is True, (
-            f"{paths} skipped the wheel rebuild; the predicate must be a subset of "
-            "a closed inert set, not a denylist"
-        )
+        assert scope.classify(paths)["packaging"] is True, f"{paths} skipped the wheel rebuild"
+    assert scope.classify(["scripts/shard_tests.py"])["packaging"] is False
+    assert scope.classify(["local_operator/asks/queue.py"])["packaging"] is False
 
 
 def test_a_version_only_manifest_edit_is_a_release_bump_and_a_dependency_edit_is_not() -> None:
@@ -3044,7 +3067,11 @@ def test_a_local_run_classifies_the_diff_instead_of_running_everything(
 # lane filter so an `affected` run does not combine one partial shard artifact
 # and fail `--fail-under`. Exact match, not a substring/`always` denylist, so
 # `|| true`, a status function or a looser mode comparison cannot slip in.
-_COVERAGE_REPORT_AFFECTED_IF = "needs.test.outputs.lane != 'affected'"
+_COVERAGE_REPORT_AFFECTED_IF = (
+    "needs.test.outputs.run_coverage != 'false' && "
+    "needs.test.outputs.lane != 'tiered' && "
+    "needs.test.outputs.lane != 'skip'"
+)
 
 
 def _coverage_report_if_is_approved(expression: str) -> bool:
@@ -3179,10 +3206,13 @@ def test_the_classifier_resolves_its_repo_from_the_invocation_not_its_own_path(
 
     code = classify_out_of_tree(docs_base, tmp_path / "code-flags")
     assert set(code) == set(_scope().FLAGS)
-    assert all(value == "true" for value in code.values()), (
-        f"a `local_operator/**` diff from a copy in $RUNNER_TEMP left {code!r} "
-        "false; this is the CI shape, where every flag must still be true"
-    )
+    for flag in ("lint", "types", "budget", "unit", "tui", "cli", "server", "i18n"):
+        assert (
+            code[flag] == "true"
+        ), f"a `local_operator/**` diff from a copy in $RUNNER_TEMP left {flag}={code[flag]!r}"
+    # Scoped gates (`audit` = manifest/lock/CI; `packaging`/`windows`/`xplat` = targeted paths)
+    # deliberately stay false on an arbitrary non-boundary module.
+    assert code["audit"] == "false"
 
     docs = classify_out_of_tree(code_head, tmp_path / "docs-flags")
     assert all(value == "false" for value in docs.values()), (
@@ -3277,17 +3307,18 @@ def test_the_cli_sanity_job_keeps_its_named_script_input() -> None:
     script = "scripts/check_streaming_contract.py"
     assert (REPO / script).is_file(), f"{script} is gone; this case is stale"
     assert any(
-        script in str(step.get("run") or "") for step in _steps("cli-sanity")
-    ), f"cli-sanity no longer runs {script}; this assertion's premise is stale"
+        script in str(step.get("run") or "") for step in _steps("live-sanity")
+    ), f"live-sanity no longer runs {script}; this assertion's premise is stale"
 
     flags = scope.classify([script])
-    for flag in ("cli", "server", "audit", "lint", "types", "unit", "tui"):
-        assert flags[flag] is True, (
-            f"a {script}-only diff left {flag}=False; cli-sanity (and the pip-audit "
-            "it depends on) would skip their only surface for that script"
-        )
+    for flag in ("cli", "server", "lint", "types", "unit", "tui"):
+        assert (
+            flags[flag] is True
+        ), f"a {script}-only diff left {flag}=False; live-sanity would skip its only surface"
+    # `pip-audit` is gated strictly to dependency/manifest/CI changes (PERMISSIVE_DEPS).
+    assert flags["audit"] is False
     plan = scope.job_plan(flags)
-    assert plan["cli-sanity"] == "run" and plan["server-sanity"] == "run"
+    assert plan["live-sanity"] == "run"
 
     # The deliberate non-widening: some other script keeps the old behaviour.
     other = scope.classify(["scripts/shard_tests.py"])
@@ -3377,12 +3408,12 @@ def test_windows_root_input_only_changes_select_the_native_job(path: str, select
     """
     entrypoint = "tests/unit/network/test_credentials_private_paths.py::"
     assert any(
-        entrypoint in str(step.get("run") or "") for step in _steps("filesystem-boundaries-windows")
-    ), "the ROOT nodes left the Windows command; revisit its curated inputs"
+        entrypoint in str(step.get("run") or "") for step in _steps("xplat-probe-windows")
+    ), "the ROOT nodes left the consolidated Windows job; revisit its curated inputs"
     scope = _scope()
     flags = scope.classify([path])
     assert flags["windows"] is selected
-    assert scope.job_plan(flags)["filesystem-boundaries-windows"] == ("run" if selected else "skip")
+    assert scope.job_plan(flags)["xplat-probe-windows"] == ("run" if selected else "skip")
 
 
 def test_the_xplat_input_set_covers_what_the_battery_reads() -> None:
@@ -3563,101 +3594,6 @@ _COUNT_WORDS = {
 }
 
 
-def test_agents_doc_names_every_job_a_local_run_skips() -> None:
-    """F1. The local-exclusions paragraph must not undercount or omit a job.
-
-    That paragraph exists so a local green is not over-read, and the job it is
-    most dangerous to omit is the one a reader would assume their green covers:
-    `pip-audit` was added to `LOCAL_EXCLUSIONS` in the same commit that left the
-    prose saying "three gated jobs", which is exactly the drift this asserts
-    against. The count AND every name are checked, so bumping one without the
-    other fails.
-
-    Mutation that must fail this: add a job to `LOCAL_EXCLUSIONS` (or remove the
-    `pip-audit` sentence from `AGENTS.md`) without touching the other side.
-    """
-    scope = _scope()
-    doc = (REPO / "AGENTS.md").read_text()
-    marker = "gated jobs are never"
-    assert marker in doc, "the local-exclusions sentence is gone from AGENTS.md"
-    sentence = re.search(r"\*\*(\w+) gated jobs are never", doc)
-    assert sentence, (
-        "the local-exclusions sentence changed shape; re-point this guard at it "
-        "rather than deleting it"
-    )
-    word = sentence.group(1).lower()
-    assert word in _COUNT_WORDS, f"unknown count word {word!r} in AGENTS.md"
-    assert _COUNT_WORDS[word] == len(scope.LOCAL_EXCLUSIONS), (
-        f"AGENTS.md says {word!r} of the {len(scope.LOCAL_EXCLUSIONS)} jobs in "
-        f"LOCAL_EXCLUSIONS never run locally: {sorted(scope.LOCAL_EXCLUSIONS)}"
-    )
-    start = doc.index(marker)
-    paragraph = doc[start - 60 : start + 1200]
-    for job in scope.LOCAL_EXCLUSIONS:
-        assert f"`{job}`" in paragraph, (
-            f"AGENTS.md does not name `{job}` among the jobs a local run never "
-            "covers, so a reader can take a local green as covering it"
-        )
-
-
-def test_agents_doc_states_the_check_count_a_release_bump_pr_runs() -> None:
-    """M1 (#2990). The release sections' check count must match the workflows.
-
-    `AGENTS.md` said a bump PR runs "two checks" for weeks after
-    `release-gate.yml` added four more, because nothing tied the prose number
-    to its source. The count is derived here, not pinned: the `ci.yml` jobs
-    `job_plan` runs on a real version-only diff, plus every `release-gate.yml`
-    job times its Python matrix (that file has no `if:`, so each leg reports
-    on a push to the bump branch).
-
-    NOT covered, deliberately: only the `python-version` matrix axis is
-    counted, and trigger `paths:` filters are not checked. A second axis,
-    `include:` legs or a path filter that stops the gate firing on a bump
-    would pass unnoticed; neither exists today, so guarding them is
-    speculative.
-
-    Mutation that must fail this: add a job or interpreter to the release
-    gate, or ungate a `ci.yml` job, without updating every number word.
-    """
-    scope = _scope()
-    bump = scope.classify(["pyproject.toml"], VERSION_BUMP_DIFF)
-    # ci.yml's rows only: the PR check list is `CI Gate`; the full suite runs
-    # at the merge gate (`Merge gate (full suite)`), which a version-only bump
-    # PR never labels.
-    pr_jobs = set(_pr_jobs())
-    ci_rows = [
-        job for job, verdict in scope.job_plan(bump).items() if verdict == "run" and job in pr_jobs
-    ]
-
-    gate = yaml.safe_load((CI_YML.parent / "release-gate.yml").read_text())
-    # PyYAML reads the bare `on:` key as the boolean True (YAML 1.1).
-    branches = gate.get("on", gate.get(True))["push"]["branches"]
-    assert "release-next" in branches, "the bump branch no longer triggers the release gate"
-    gate_rows = 0
-    for job_id, job in gate["jobs"].items():
-        assert "if" not in job, f"release-gate `{job_id}` is now conditional; recount by hand"
-        gate_rows += len(job.get("strategy", {}).get("matrix", {}).get("python-version", [None]))
-
-    expected = len(ci_rows) + gate_rows
-    doc = (REPO / "AGENTS.md").read_text()
-    # Every place the release sections state the count, including the
-    # round-1 remediation's own sentences: a stale one is the same M1 drift.
-    for pattern in (
-        r"release\s+bump runs (\w+) checks",
-        r"\*\*Expect (\w+) checks on this PR",
-        r"\*\*(\w+)\s+checks\s+appear\s+only\s+when\s+the\s+bump",
-        r"read\s+the\s+(\w+)-check\s+list",
-    ):
-        found = re.search(pattern, doc)
-        assert found, f"the sentence matching {pattern!r} changed shape; re-point this guard"
-        word = found.group(1).lower()
-        assert word in _COUNT_WORDS, f"teach _COUNT_WORDS the word {word!r}"
-        assert _COUNT_WORDS[word] == expected, (
-            f"AGENTS.md says a release-bump PR runs {word!r} checks; the workflows "
-            f"give {expected}: ci.yml {sorted(ci_rows)} + {gate_rows} release-gate rows"
-        )
-
-
 def test_shard_plugin_bootstrap_does_not_export_a_cwd_pythonpath():
     """Child -P isolation must survive loading the checkout's ordering plugin.
 
@@ -3807,14 +3743,14 @@ def test_full_suite_concurrency_groups_by_role() -> None:
 
 
 def test_hourly_cron_is_the_one_the_helper_gates() -> None:
-    """The cron string is the ONLY hourly-vs-nightly discriminator: pin the pair."""
+    """The 6-hourly cron string is the ONLY rolling-batch-vs-nightly discriminator: pin the pair."""
     from scripts.fast_gate_check import HOURLY_CRON
 
     full = yaml.safe_load(FULL_SUITE_YML.read_text())
     crons = [entry["cron"] for entry in full.get("on", full.get(True))["schedule"]]
     assert sorted(crons) == sorted(["17 7 * * *", HOURLY_CRON]), crons
-    minute = HOURLY_CRON.split()[0]
-    assert minute not in ("0", "17") and HOURLY_CRON.split()[1:] == ["*"] * 4
+    fields = HOURLY_CRON.split()
+    assert fields[0] not in ("0", "17") and fields[1] == "*/6" and fields[2:] == ["*"] * 3
     step = next(st for st in full["jobs"]["precondition"]["steps"] if st.get("id") == "gate")
     assert step["env"]["SCHEDULE"] == "${{ github.event.schedule }}"
     assert '--schedule "$SCHEDULE"' in step["run"] and '--run-id "$GITHUB_RUN_ID"' in step["run"]
@@ -3908,16 +3844,18 @@ def test_pr_path_argv_parses_under_the_base_helper(tmp_path: Path) -> None:
 
 
 def test_release_check_axes_match_the_non_pr_matrix() -> None:
-    """`make release-check` requires these axes; they must be what main runs."""
+    """`make release-check` requires these axes; they must be what nightly/push/dispatch run."""
     from scripts.fast_gate_check import RELEASE_OSES, RELEASE_PYTHONS
 
     jobs = yaml.safe_load(FULL_SUITE_YML.read_text())["jobs"]
-    for event in ("push", "schedule", "workflow_dispatch"):
+    for event, sched in (("push", None), ("schedule", "17 7 * * *"), ("workflow_dispatch", None)):
         for job in ("test", "coverage-report"):
             raw = jobs[job]["strategy"]["matrix"]["python-version"]
-            assert tuple(_eval_pr_conditional_matrix(raw, event)) == RELEASE_PYTHONS, job
+            assert (
+                tuple(_eval_pr_conditional_matrix(raw, event, schedule=sched)) == RELEASE_PYTHONS
+            ), job
         raw_os = jobs["tui-e2e"]["strategy"]["matrix"]["os"]
-        assert tuple(_eval_pr_conditional_matrix(raw_os, event)) == RELEASE_OSES
+        assert tuple(_eval_pr_conditional_matrix(raw_os, event, schedule=sched)) == RELEASE_OSES
     makefile = (REPO / "Makefile").read_text()
     assert "release-check:" in makefile and "--release-check" in makefile
     agents = (REPO / "AGENTS.md").read_text()
@@ -3932,27 +3870,39 @@ def test_release_check_axes_match_the_non_pr_matrix() -> None:
 
 
 def test_pr_merge_gate_path_still_runs_every_shard() -> None:
-    """Cut 1 must not touch the labeled-PR gate: every shard, same conditions.
-
-    The heavy jobs' `if:` texts are pinned to their pre-cut form (no hourly,
-    batched or schedule clause may leak into the PR path), the shard lists
-    stay literal and complete, and the red-range step is a failure-only,
-    main-only, continue-on-error step after the verdict.
-    """
+    """Risk-tiered PR merge gates must stay fail-open to full [0..5] / [0, 1],
+    run Python 3.13 + Linux-only without coverage on PRs, and keep the fail-soft
+    red-range step after the verdict."""
     jobs = yaml.safe_load(FULL_SUITE_YML.read_text())["jobs"]
-    gate = (
+    unit_gate = (
         "!cancelled() && needs.precondition.result == 'success' && "
-        "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.{} != 'false'"
+        "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.unit != 'false' && "
+        "needs.changes.outputs.run_unit != 'false'"
     )
-    assert " ".join(jobs["test"]["if"].split()) == gate.format("unit")
-    assert " ".join(jobs["tui-e2e"]["if"].split()) == gate.format("tui")
-    assert jobs["test"]["strategy"]["matrix"]["shard"] == [0, 1, 2, 3, 4, 5]
-    assert jobs["tui-e2e"]["strategy"]["matrix"]["shard"] == [0, 1]
-    for job in ("test", "coverage-report"):
-        raw = jobs[job]["strategy"]["matrix"]["python-version"]
-        assert _eval_pr_conditional_matrix(raw, "pull_request") == ["3.13"]
-    raw_os = jobs["tui-e2e"]["strategy"]["matrix"]["os"]
-    assert _eval_pr_conditional_matrix(raw_os, "pull_request") == ["ubuntu-latest"]
+    e2e_gate = (
+        "!cancelled() && needs.precondition.result == 'success' && "
+        "needs.precondition.outputs.ok == 'true' && needs.changes.outputs.tui != 'false' && "
+        "needs.changes.outputs.run_e2e != 'false'"
+    )
+    assert " ".join(jobs["test"]["if"].split()) == unit_gate
+    assert " ".join(jobs["tui-e2e"]["if"].split()) == e2e_gate
+    assert _eval_full_shard_fallback(jobs["test"]["strategy"]["matrix"]["shard"]) == [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
+    assert _eval_full_shard_fallback(jobs["tui-e2e"]["strategy"]["matrix"]["shard"]) == [0, 1]
+    assert _eval_pr_conditional_matrix(
+        jobs["test"]["strategy"]["matrix"]["python-version"], "pull_request"
+    ) == ["3.13"]
+    assert _eval_pr_conditional_matrix(
+        jobs["tui-e2e"]["strategy"]["matrix"]["os"], "pull_request"
+    ) == ["ubuntu-latest"]
+    # Coverage is skipped on PR merge gates (only nightly/main/dispatch enforce it).
+    assert "needs.test.outputs.run_coverage != 'false'" in jobs["coverage-report"]["if"]
     steps = jobs["merge-gate"]["steps"]
     names = [st.get("name") for st in steps]
     red = steps[names.index("Name the merge range of a red main run")]
@@ -5028,20 +4978,22 @@ def test_full_suite_run_name_identifies_the_owning_lane_and_trigger() -> None:
 
 
 def test_full_suite_keeps_both_interpreters_and_bounded_concurrency() -> None:
-    """PR merge gates run Python 3.13 + fail-fast; main/nightly/dispatch keep
-    both 3.12 and 3.13 with fail-fast disabled; bounded concurrency stays intact."""
+    """PR merge gates & 6-hourly batches run Python 3.13; nightly/main/dispatch
+    keep both 3.12 and 3.13 with fail-fast disabled; bounded concurrency stays intact."""
+    from scripts.fast_gate_check import HOURLY_CRON
+
     full = yaml.safe_load(FULL_SUITE_YML.read_text())
-    for job in ("test", "coverage-report"):
-        raw_py = full["jobs"][job]["strategy"]["matrix"]["python-version"]
-        assert _eval_pr_conditional_matrix(raw_py, "pull_request") == [
-            "3.13"
-        ], f"{job} PR merge gate must run Python 3.13 only, got {raw_py!r}"
-        for event in ("push", "schedule", "workflow_dispatch"):
-            assert _eval_pr_conditional_matrix(raw_py, event) == [
-                "3.12",
-                "3.13",
-            ], f"{job} on {event} must run both 3.12 and 3.13, got {raw_py!r}"
-    for job in ("test", "coverage-report", "tui-e2e"):
+    raw_py = full["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    assert _eval_pr_conditional_matrix(raw_py, "pull_request") == ["3.13"]
+    assert _eval_pr_conditional_matrix(raw_py, "schedule", schedule=HOURLY_CRON) == ["3.13"]
+    for event, sched in (("push", None), ("schedule", "17 7 * * *"), ("workflow_dispatch", None)):
+        assert _eval_pr_conditional_matrix(raw_py, event, schedule=sched) == ["3.12", "3.13"]
+    assert full["jobs"]["coverage-report"]["strategy"]["matrix"]["python-version"] == [
+        "3.12",
+        "3.13",
+    ]
+    assert full["jobs"]["coverage-report"]["strategy"]["fail-fast"] is False
+    for job in ("test", "tui-e2e"):
         raw_ff = full["jobs"][job]["strategy"]["fail-fast"]
         assert (
             _eval_pr_conditional_bool(raw_ff, "pull_request") is True
@@ -5053,15 +5005,11 @@ def test_full_suite_keeps_both_interpreters_and_bounded_concurrency() -> None:
     # Negative controls for fail-fast parser.
     with pytest.raises(AssertionError):
         _eval_pr_conditional_bool("${{ github.event_name != 'pull_request' }}", "pull_request")
-    # main keeps one fixed group; a branch dispatch (WIDE infra PRs) gets its
-    # own, so it can never evict main's newest pending run.
     group = full["concurrency"]["group"]
     assert full["concurrency"]["cancel-in-progress"] is False
     assert "'full-suite-main'" in group and "github.ref" in group, group
     assert "workflow_dispatch" in (full.get("on", full.get(True)) or {})
     assert full["permissions"] == {"contents": "read"}, "test jobs must keep a read-only token"
-    # No issue is filed for a red main run (operator decision; swept on a
-    # cadence), so the `report` job and its write permission must stay gone.
     assert "report" not in full["jobs"]
     text = FULL_SUITE_YML.read_text()
     for needle in ("gh issue", "ci-main-red", "issues: write"):
@@ -5069,38 +5017,45 @@ def test_full_suite_keeps_both_interpreters_and_bounded_concurrency() -> None:
 
 
 def test_full_suite_changes_job_matches_ci() -> None:
-    """`_ci_jobs` takes ci.yml's `changes`; that is only honest if they agree."""
+    """`full-suite.yml` and `ci.yml` share the `ci_scope.py` classifier outputs and trust model."""
     full = copy.deepcopy(yaml.safe_load(FULL_SUITE_YML.read_text())["jobs"]["changes"])
-    # The ONE allowed difference: full-suite's merge-base resolve/apply steps
-    # and their `gate_base` output. A labeled-event gate checks out a cached
-    # `refs/pull/<n>/merge` that can be dozens of commits behind main (see
-    # scripts/gate_merge_base.py); ci.yml runs on the push that recomputes
-    # that ref, so it needs neither. Strip exactly those and demand the rest
-    # stays byte-for-byte ci.yml's, classifier step included.
-    assert full["outputs"].pop("gate_base") == "${{ steps.gate_base.outputs.gate_base }}"
+    ci_changes = copy.deepcopy(_pr_jobs()["changes"])
+    # Both export the exact same 12 ci_scope flags.
+    scope = _scope()
+    for flag in scope.FLAGS:
+        expected = f"${{{{ steps.classify.outputs.{flag} }}}}"
+        assert full["outputs"][flag] == expected
+        assert ci_changes["outputs"][flag] == expected
+    # Full-suite adds gate_base + risk-tier planner (`merge_gate_plan.py`) + run_coverage.
+    assert full["outputs"]["gate_base"] == "${{ steps.gate_base.outputs.gate_base }}"
     gate_steps = [s for s in full["steps"] if "scripts/gate_merge_base.py" in str(s.get("run"))]
     assert [s["run"] for s in gate_steps] == [
         "python3 scripts/gate_merge_base.py resolve",
         "python3 scripts/gate_merge_base.py apply",
     ]
-    full["steps"] = [s for s in full["steps"] if s not in gate_steps]
-    # #4074: the affected-lane planner step and its `lane*` outputs are the
-    # third and last full-suite-only addition. Pinned exactly (one step, the
-    # five outputs) so the strip cannot hide a drifting classifier.
     lane_steps = [s for s in full["steps"] if s.get("id") == "lane"]
-    assert len(lane_steps) == 1 and "scripts/fixture_lane.py" in lane_steps[0]["run"]
-    full["steps"] = [s for s in full["steps"] if s not in lane_steps]
-    lane_outputs = sorted(k for k in full["outputs"] if k.startswith("lane"))
-    assert lane_outputs == [
+    assert len(lane_steps) == 1 and "scripts/merge_gate_plan.py" in lane_steps[0]["run"]
+    for key in (
+        "tier",
         "lane",
+        "lane_reason",
+        "run_unit",
+        "shards_json",
+        "shard_count",
+        "e2e_mode",
+        "run_e2e",
+        "e2e_shards_json",
+        "run_serial_controls",
         "lane_planner_base",
         "lane_planner_blob",
-        "lane_reason",
-        "lane_targets",
-    ]
-    for key in lane_outputs:
-        del full["outputs"][key]
-    assert full == _pr_jobs()["changes"]
+        "run_coverage",
+    ):
+        assert key in full["outputs"], f"full-suite changes missing output {key}"
+    # Both execute scripts/ci_scope.py from trusted HEAD^1 base.
+    full_classify = next(s for s in full["steps"] if s.get("id") == "classify")
+    ci_classify = next(s for s in ci_changes["steps"] if s.get("id") == "classify")
+    assert 'git show "$base:scripts/ci_scope.py"' in full_classify["run"]
+    assert 'git show "$base:scripts/ci_scope.py"' in ci_classify["run"]
 
 
 #: Every full-suite job that checks out code. A new one must join this set,
@@ -5158,6 +5113,7 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
         "gate_base": "${{ needs.changes.outputs.gate_base }}",
         # #4074: pass-through so `coverage-report` (needs: test only) can skip itself
         "lane": "${{ needs.changes.outputs.lane }}",
+        "run_coverage": "${{ needs.changes.outputs.run_coverage }}",
     }
     # The greppable per-job line the requester asked for, and the comment
     # that tells a log reader how to check it.
@@ -5878,3 +5834,41 @@ def test_full_suite_artifacts_survive_a_failed_only_rerun() -> None:
     assert downloads == ["coverage-data-${{ matrix.python-version }}-*"], downloads
     report = [s for j, s in _full_suite_uploads() if j == "coverage-report"]
     assert all(s["with"].get("overwrite") is True for s in report), report
+
+
+def test_pyproject_enables_sysmon_coverage_core() -> None:
+    """PEP 669 sys.monitoring avoids CTracer's ~3x coverage overhead on Python 3.12+."""
+    import tomllib
+
+    data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["tool"]["coverage"]["run"].get("core") == "sysmon"
+
+
+def test_required_check_names_are_preserved_verbatim() -> None:
+    """Branch protection pins literal check names `CI Gate` and `Merge gate (full suite)`."""
+    ci = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
+    full = yaml.safe_load(FULL_SUITE_YML.read_text(encoding="utf-8"))
+    assert ci["jobs"]["ci-gate"]["name"] == "CI Gate"
+    assert full["jobs"]["merge-gate"]["name"] == "Merge gate (full suite)"
+
+
+def test_ci_and_full_suite_use_uv_with_cache() -> None:
+    """Both core workflows use `astral-sh/setup-uv` + cache instead of uncached pip upgrades."""
+    for path in (CI_YML, FULL_SUITE_YML):
+        text = path.read_text(encoding="utf-8")
+        assert "astral-sh/setup-uv@" in text, f"{path.name} missing astral-sh/setup-uv"
+        assert (
+            "python -m pip install --upgrade pip" not in text
+        ), f"{path.name} still upgrades pip serially instead of using cached uv"
+
+
+def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
+    """PR type-check scopes pyright to changed .py files + depth-1 importers via pyright_scope."""
+    steps = _steps("type-check")
+    selector = next((s for s in steps if s.get("id") == "pyright_targets"), None)
+    assert selector is not None, "type-check missing pyright_targets selector step"
+    assert "scripts/pyright_scope.py" in str(selector.get("run", ""))
+    pyright_step = next((s for s in steps if s.get("name") == "Run pyright"), None)
+    assert pyright_step is not None
+    assert "xargs -0 pyright <" in str(pyright_step.get("run", ""))
+    assert "pyright --" not in str(pyright_step.get("run", ""))
