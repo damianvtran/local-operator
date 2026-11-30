@@ -1417,6 +1417,47 @@ def test_journal_history_distinguishes_reset_refusal_and_unavailable(
         assert disappeared.status_code == 404 and "journal_v1" not in disappeared.json()
 
 
+@pytest.mark.parametrize("undecodable", [False, True])
+def test_journal_history_distinguishes_quiet_and_undecodable_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undecodable: bool
+) -> None:
+    from local_operator.harness.types import CustomMessage
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / SESSION_ID
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            await transcript.append_message(Message.user("visible", id="visible"))
+            await transcript.append_message(CustomMessage(custom_type="session_state", id="quiet"))
+            await transcript.append_custom("todo_snapshot", {"todo": []})
+        finally:
+            transcript.close()
+
+    asyncio.run(write())
+    if undecodable:
+        # A complete envelope can still carry an unreadable message payload.
+        complete = TranscriptEntry(
+            id="unreadable", ts=1.0, type=ENTRY_MESSAGE, payload={"role": "unknown"}
+        )
+        with (directory / "transcript.jsonl").open("a", encoding="utf-8") as journal:
+            journal.write(complete.to_json() + "\n")
+
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        legacy = client.get(_HISTORY_URL).json()
+        assert [row["id"] for row in legacy["entries"]] == ["visible"]
+        strict = client.get(_HISTORY_URL, params={"journal": "1"})
+        assert strict.status_code == 200
+        body = strict.json()
+        if undecodable:
+            assert body == {"entries": [], "has_more": False, "unavailable": "journal_unavailable"}
+        else:
+            assert body["journal_v1"] is True and body["has_more"] is False
+            assert [row["id"] for row in body["entries"]] == ["visible"]
+
+
 def test_journal_history_refuses_a_page_from_a_different_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1614,6 +1655,101 @@ def test_journal_history_keeps_persisted_wrapped_send(
             damaged = client.get(url, params=params).json()
             assert damaged["unavailable"] == "archive_unreadable"
             assert "journal_v1" not in damaged and not compression.plain_path(directory).exists()
+
+
+def test_journal_tail_defers_independent_older_disclosure_proofs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness import peer_cycle_display
+    from local_operator.harness.types import CustomMessage
+    from local_operator.session.transcript_index import read_source_index
+    from tests.unit.session.test_peer_cycle_display_archive import make_cycle
+
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: tmp_path)
+    directory = tmp_path / "sessions" / "sess"
+    cycles = [make_cycle(i, wrapped_send=True)[1:] for i in range(5)]
+
+    async def write() -> None:
+        transcript = Transcript(directory)
+        try:
+            for messages, record in cycles:
+                peer = messages[0]
+                assert isinstance(peer, CustomMessage)
+                # Cost in the retained source, not in the disclosed bodies.
+                peer.details["fixture_padding"] = "x" * 110_000
+                await transcript.append_messages(messages[:-1])
+                assert await peer_cycle_display.persist_record(transcript, record)
+                await transcript.append_message(messages[-1])
+            await transcript.append_message(Message.assistant("newest", id="new"))
+        finally:
+            transcript.close()
+
+    asyncio.run(write())
+    path = directory / "transcript.jsonl"
+    index, _ = read_source_index(path, path.stat())
+    validate = peer_cycle_display.validate_indexed_record
+    costs = {}
+    for _, record in cycles:
+        proved, used = validate(directory, record, "sess", index=index, resolved_path=path)
+        assert proved == record
+        costs[record["id"]] = used
+    assert 0 < min(costs.values()) <= max(costs.values()) < 512 * 1024 < sum(costs.values())
+
+    calls = []
+
+    def count_validation(*args, **kwargs):
+        proved, used = validate(*args, **kwargs)
+        calls.append((args[1]["id"], used))
+        return proved, used
+
+    monkeypatch.setattr(peer_cycle_display, "validate_indexed_record", count_validation)
+    url = "/api/sessions/sess/history"
+    with _history_client() as client:
+        assert client.post("/login", data={"password": _PASSWORD}).status_code == 303
+        params = {"journal": "1", "limit": "1"}
+        response = client.get(url, params=params)
+        tail = response.json()
+        print(f"first page: {tail.get('unavailable', 'verified')}; proof bytes {calls}")
+        assert response.status_code == 200 and tail.get("journal_v1") is True
+        assert [row["id"] for row in tail["entries"]] == ["new"] and tail["has_more"] is True
+        nearest = cycles[-1][1]["id"]
+        assert calls == [(nearest, costs[nearest])]
+
+        # Synthetic members can satisfy the limit before the provisional raw
+        # count would. Recompute the floor before proving a third disclosure.
+        calls.clear()
+        needed = len(cycles[-1][1]["member_ids"]) + 1
+        body = client.get(url, params={**params, "limit": needed}).json()
+        assert body["journal_v1"] is True and body["has_more"] is True
+        assert len(body["entries"]) == needed and body["entries"][-1]["id"] == "new"
+        previous = cycles[-2][1]["id"]
+        assert calls == [(nearest, costs[nearest]), (previous, costs[previous])]
+
+        seen = ["new"]
+        for i in reversed(range(len(cycles))):
+            messages, record = cycles[i]
+            calls.clear()
+            response = client.get(url, params={**params, "before": seen[-1]})
+            body = response.json()
+            assert response.status_code == 200 and body.get("journal_v1") is True
+            rows = body["entries"]
+            ids = [row["id"] for row in rows]
+            assert (
+                ids[0] == messages[0].id and ids == rows[0]["details"]["peer_cycle"]["member_ids"]
+            )
+            assert [row["tool_call_id"] for row in rows[1:]] == [
+                member.split(":", 1)[1].removesuffix(":0") for member in record["member_ids"][1:]
+            ]
+            assert body["has_more"] is (i > 0)
+            allowed = [cycle[1]["id"] for cycle in cycles[max(0, i - 1) : i + 2]]
+            assert set(key for key, _ in calls) == set(allowed)
+            seen.append(ids[0])
+        print(f"canonical backwards page starts: {seen}; individual validation bytes {costs}")
+        assert seen == ["new", *(messages[0].id for messages, _ in reversed(cycles))]
+
+        # A page that actually requires all these proofs still fails closed.
+        refused = client.get(url, params={"journal": "1", "limit": 200}).json()
+        assert refused == {"entries": [], "has_more": False, "unavailable": "journal_unavailable"}
 
 
 def test_journal_tail_read_bytes_and_prune_generation(

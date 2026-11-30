@@ -1020,6 +1020,8 @@ def _page_messages(
     entries: Sequence[TranscriptEntry],
     prunes: Mapping[str, _JournalPrune],
     directory: Path | None = None,
+    *,
+    verify: bool = False,
 ) -> list[AgentMessage]:
     """Rehydrate one journal range into the messages the fold walks.
 
@@ -1041,6 +1043,10 @@ def _page_messages(
             continue
         message = _entry_to_message(entry, _attachments(directory))
         if message is None:
+            # A decoded message can be intentionally invisible in the fold;
+            # an unreadable message tells us nothing about what it would paint.
+            if verify:
+                raise OSError("journal message could not be rehydrated")
             continue
         notice = prunes.get(entry.id)
         if notice is not None and isinstance(message, Message):
@@ -1362,42 +1368,51 @@ class _VerifiedJournal:
         self.paired.update((row.id, row) for row in rows)
         return [self.paired[key] for key in sorted(outside, key=index.journal_rows.__getitem__)]
 
-    def _records(self, messages: Sequence[AgentMessage]) -> list[tuple[dict[str, Any], int, int]]:
+    def _record_candidates(self, messages: Sequence[AgentMessage]) -> dict[str, int]:
         from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
-        from local_operator.harness.peer_cycle_display import (
-            CUSTOM_TYPE,
-            MAX_SOURCE_IDS,
-            candidate_record_ids,
-            validate_indexed_record,
-        )
+        from local_operator.harness.peer_cycle_display import candidate_record_ids
 
-        candidates = candidate_record_ids(self.directory.name, messages)
-        if not candidates and not any(
+        direct = {
+            message.id: keys
+            for message in messages
+            if (keys := candidate_record_ids(self.directory.name, (message,)))
+        }
+        if not direct and not any(
             getattr(message, "custom_type", None) == PEER_MESSAGE_MESSAGE_TYPE
+            or message.id in self.display
             for message in messages
         ):
-            return []
+            return {}
         index = self._source_index()
         if index.source_views.global_unknown_seqs or index.source_views.opaque_causal_seqs:
             raise OSError("journal disclosure source is incomplete")
-        # A record's key names the quiet carrier, which may be outside this
-        # window. Discover it from ALL its root and peer seats, not just that
-        # carrier. The inverse locates records; only the validator licenses them.
-        existing = dict.fromkeys(key for key in candidates if key in index.journal_rows)
+        # A carrier can sit outside this window. The newest in-range seat tells
+        # us when that record is needed; the inverse is a hint, not evidence.
+        existing: dict[str, int] = {}
         for message in messages:
-            existing.update(dict.fromkeys(self.display.get(message.id, ())))
-        if len(existing) > MAX_SOURCE_IDS:
-            raise OSError("journal disclosure exceeds its reference bound")
-        unseen = [key for key in existing if key not in self.proofs]
-        rows, used = self._indexed_rows(unseen, self.proof_bytes)
-        self.proof_bytes -= used
-        for entry in rows:
+            for key in (*direct.get(message.id, ()), *self.display.get(message.id, ())):
+                if key in index.journal_rows:
+                    existing[key] = index.journal_rows[message.id]
+        return existing
+
+    def _prove_record(self, key: str) -> tuple[dict[str, Any], int, int] | None:
+        from local_operator.harness.peer_cycle_display import (
+            CUSTOM_TYPE,
+            MAX_SOURCE_IDS,
+            validate_indexed_record,
+        )
+
+        if key not in self.proofs:
+            if len(self.proofs) >= MAX_SOURCE_IDS:
+                raise OSError("journal disclosure exceeds its reference bound")
+            (entry,), used = self._indexed_rows([key], self.proof_bytes)
+            self.proof_bytes -= used
             data = entry.payload.get("details")
             if (
                 entry.type != ENTRY_CUSTOM
                 or entry.payload.get("custom_type") != CUSTOM_TYPE
                 or not isinstance(data, dict)
-                or data.get("id") != entry.id
+                or data.get("id") != key
             ):
                 raise OSError("journal disclosure identity collision")
             if self.proof_bytes <= 0:
@@ -1407,7 +1422,7 @@ class _VerifiedJournal:
                 self.directory,
                 data,
                 self.directory.name,
-                index=index,
+                index=self._source_index(),
                 max_bytes=self.proof_bytes,
                 resolved_path=self.path,
                 strict=True,
@@ -1415,8 +1430,8 @@ class _VerifiedJournal:
             )
             self.proof_bytes -= used
             # Invalid/pruned source never licenses the original disclosure.
-            self.proofs[entry.id] = (record, *interval[0]) if record is not None else None
-        return [item for key in existing if (item := self.proofs[key]) is not None]
+            self.proofs[key] = (record, *interval[0]) if record is not None else None
+        return self.proofs[key]
 
     def _window(
         self, anchor: str | None
@@ -1458,43 +1473,78 @@ class _VerifiedJournal:
         more: bool,
         *,
         verify_cursor: bool = False,
+        limit: int | None = None,
+        siblings: Sequence[Any] = (),
     ) -> tuple[list[Any], bool]:
         from local_operator.mobile.projection import fold_messages_to_entries
 
-        messages = _page_messages(entries, self.prunes, self.directory)
-        records = self._records(messages)
-        if records:
+        messages = _page_messages(entries, self.prunes, self.directory, verify=True)
+        settlements = self._settlement(entries)
+        candidates = self._record_candidates(messages)
+        if settlements:
             index = self._source_index()
-            low = index.journal_rows[entries[0].id]
-            high = index.journal_rows[ceiling.id] if ceiling is not None else index.scan.rows
-            # A known, valid persisted span can't be represented by carriers
-            # alone. Pull its older seats before allowing any cut; don't import
-            # newer DISPLAY rows across the caller's exclusive cursor.
-            if verify_cursor and any(start < low for _, start, _ in records):
-                raise OSError("cursor splits a retained disclosure")
-            if any(start < low for _, start, _ in records):
+            messages.extend(_page_messages(settlements, self.prunes, self.directory, verify=True))
+            messages.sort(key=lambda message: index.journal_rows[message.id])
+
+        selected: dict[str, dict[str, Any]] = {}
+
+        def fold() -> list[Any]:
+            return fold_messages_to_entries(
+                messages,
+                session_id=self.directory.name,
+                validated_peer_cycle_records=[
+                    selected[key] for key in candidates if key in selected
+                ],
+            )
+
+        rows = fold()
+        if not candidates:
+            return rows, False
+        index = self._source_index()
+        low = index.journal_rows[entries[0].id]
+        high = index.journal_rows[ceiling.id] if ceiling is not None else index.scan.rows
+        backed = {entry.id for entry in entries}
+        if ceiling is not None:
+            backed.add(ceiling.id)
+
+        def proof_floor() -> int:
+            if limit is None:
+                return low
+            # Keep one real, backed group below the cut to witness has_more.
+            # Proof can change cuts (e.g. by adding synthetic children), so
+            # recalculate after each overlay, never charge every raw candidate.
+            with_siblings = rows + list(siblings)
+            cuts, position = _backed_page_cut(with_siblings, backed, limit)
+            if not position:
+                return low
+            older = str(with_siblings[cuts[position - 1]].id)
+            group = older if older in backed else _row_group(older, backed)
+            return index.journal_rows[group]
+
+        floor = proof_floor()
+        for key in sorted(candidates, key=candidates.__getitem__, reverse=True):
+            if candidates[key] < floor:
+                break
+            proof = self._prove_record(key)
+            if proof is None:
+                continue
+            record, start, _ = proof
+            # Pull a required group's older seats before allowing any cut, but
+            # never import newer display rows across the exclusive cursor.
+            if start < low:
+                if verify_cursor:
+                    raise OSError("cursor splits a retained disclosure")
                 if more:
                     return [], True
                 raise OSError("journal disclosure has no backed start")
-            if any(
-                any(index.journal_rows[root["parent_id"]] >= high for root in record["roots"])
-                for record, start, _ in records
-                if start < high
+            if start < high and any(
+                index.journal_rows[root["parent_id"]] >= high for root in record["roots"]
             ):
                 raise OSError("cursor splits a retained disclosure")
-            selected = [] if verify_cursor else [record for record, _, _ in records]
-        else:
-            selected = []
-        settlements = self._settlement(entries)
-        if settlements:
-            index = self._source_index()
-            messages.extend(_page_messages(settlements, self.prunes, self.directory))
-            messages.sort(key=lambda message: index.journal_rows[message.id])
-        rows = fold_messages_to_entries(
-            messages,
-            session_id=self.directory.name,
-            validated_peer_cycle_records=selected,
-        )
+            if not verify_cursor:
+                selected[key] = record
+                rows = fold()
+                floor = proof_floor()
         return rows, False
 
     def page(self, before_id: str | None, limit: int) -> tuple[list[Any], bool] | None:
@@ -1543,14 +1593,16 @@ class _VerifiedJournal:
         chunk, _, more = window
         entries = list(chunk)
         while True:
-            rows, needs_older = self._fold_window(entries, anchor, more)
+            rows, needs_older = self._fold_window(
+                entries, anchor, more, limit=limit, siblings=siblings
+            )
             if not needs_older:
                 rows += siblings
                 backed = {entry.id for entry in entries}
                 if anchor is not None:
                     backed.add(anchor.id)
-                cuts = _backed_page_cuts(rows, backed)
-                cut = next((i for i in reversed(cuts) if i <= len(rows) - limit), 0)
+                cuts, position = _backed_page_cut(rows, backed, limit)
+                cut = cuts[position] if cuts else 0
                 if cut or not more:
                     kept_cuts = [i - cut for i in cuts if i >= cut]
                     return _JournalPageRows(rows[cut:], kept_cuts), bool(cut)
@@ -1660,6 +1712,12 @@ def _legacy_page_cut(rows: list[Any], entry_ids: set[str], limit: int) -> int:
     while cut > 0 and _row_group(str(rows[cut - 1].id), known) == key:
         cut -= 1
     return cut
+
+
+def _backed_page_cut(rows: list[Any], entry_ids: set[str], limit: int) -> tuple[list[int], int]:
+    cuts = _backed_page_cuts(rows, entry_ids)
+    position = next((i for i in reversed(range(len(cuts))) if cuts[i] <= len(rows) - limit), 0)
+    return cuts, position
 
 
 def _backed_page_cuts(rows: list[Any], entry_ids: set[str]) -> list[int]:
