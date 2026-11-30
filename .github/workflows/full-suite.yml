@@ -178,6 +178,9 @@ jobs:
       # Coverage runs ONLY on nightly, non-skipped main pushes, and manual
       # dispatches (never on PR merge gates or 6-hourly rolling batches).
       run_coverage: ${{ (github.event_name != 'pull_request' && !(github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *')) && 'true' || 'false' }}
+      # Record cross-branch test-cache fragments ONLY on refs/heads/main so the
+      # merged cache lives in default-branch scope readable by all PRs/branches.
+      record_test_cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -312,6 +315,7 @@ jobs:
       gate_base: ${{ needs.changes.outputs.gate_base }}
       lane: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
       run_coverage: ${{ needs.precondition.outputs.release_bump_batch == 'true' && 'false' || needs.changes.outputs.run_coverage }}
+      record_test_cache: ${{ needs.precondition.outputs.release_bump_batch != 'true' && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
@@ -447,12 +451,140 @@ jobs:
               --shard ${{ matrix.shard }} --total 6 --out shard_tests.txt
           fi
 
+      - name: Prepare cross-branch test cache
+        id: test_cache_prep
+        if: matrix.python-version == '3.13'
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          LANE: ${{ needs.precondition.outputs.lane || needs.changes.outputs.lane }}
+          RECORD_TEST_CACHE: ${{ needs.precondition.outputs.release_bump_batch != 'true' && needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}
+        run: |
+          set -uo pipefail
+          lookup=false
+          record=false
+          # Lookup ONLY on tiered PR merge gates and 6-hourly main rolling batches.
+          # Nightly (`17 7 * * *`), workflow_dispatch, push:main, and Tier 3B
+          # (`lane == 'full'`) ALWAYS run 100% uncached as the backstop.
+          if [ "$EVENT" = "pull_request" ] && [ "$LANE" = "tiered" ]; then
+            lookup=true
+          elif [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "41 */6 * * *" ]; then
+            lookup=true
+          fi
+          if [ "$RECORD_TEST_CACHE" = "true" ]; then
+            record=true
+          fi
+          if [ "$lookup" != "true" ] && [ "$record" != "true" ]; then
+            {
+              echo "lookup=false"
+              echo "record=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT" = "pull_request" ]; then
+            # Trust boundary: on pull_request, extract the cache filter helper
+            # AND its imports from the trusted base (HEAD^1) so a PR cannot
+            # forge cache hits against itself.
+            base="$(git rev-parse HEAD^1 2>/dev/null || true)"
+            if [ -z "$base" ] \
+              || ! git cat-file -e "$base:scripts/test_cache.py" 2>/dev/null \
+              || ! git cat-file -e "$base:scripts/affected_tests.py" 2>/dev/null \
+              || ! git cat-file -e "$base:scripts/ci_scope.py" 2>/dev/null; then
+              echo "test-cache: trusted base ($base) lacks cache scripts; failing open (uncached)"
+              {
+                echo "lookup=false"
+                echo "record=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cache_dir="$RUNNER_TEMP/trusted-test-cache"
+            mkdir -p "$cache_dir"
+            for f in test_cache affected_tests ci_scope; do
+              git show "$base:scripts/$f.py" > "$cache_dir/$f.py"
+            done
+            cache_script="$cache_dir/test_cache.py"
+          else
+            if [ ! -f scripts/test_cache.py ]; then
+              {
+                echo "lookup=false"
+                echo "record=false"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cache_script="scripts/test_cache.py"
+          fi
+
+          env_key="$(python "$cache_script" env-key --root "$GITHUB_WORKSPACE" 2>/dev/null || true)"
+          if ! printf '%s' "$env_key" | grep -Eq '^[0-9a-f]{32}$'; then
+            echo "test-cache: env-key unavailable at trusted base; failing open (uncached)"
+            {
+              echo "lookup=false"
+              echo "record=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "lookup=$lookup"
+            echo "record=$record"
+            echo "env_key=$env_key"
+            echo "key_prefix=${env_key:0:16}"
+            echo "script=$cache_script"
+            echo "cache_path=$RUNNER_TEMP/test-cache-3.13.json.gz"
+          } >> "$GITHUB_OUTPUT"
+          echo "test-cache prep: lookup=$lookup record=$record env=${env_key:0:16}"
+
+      - name: Restore shared main test cache (read-only)
+        if: steps.test_cache_prep.outputs.lookup == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.test_cache_prep.outputs.cache_path }}
+          key: test-cache-v1-linux-py3.13-${{ steps.test_cache_prep.outputs.key_prefix }}-lookup
+          restore-keys: |
+            test-cache-v1-linux-py3.13-${{ steps.test_cache_prep.outputs.key_prefix }}-
+
+      - name: Filter shard tests against shared main cache
+        if: steps.test_cache_prep.outputs.lookup == 'true'
+        env:
+          CACHE_SCRIPT: ${{ steps.test_cache_prep.outputs.script }}
+          CACHE_PATH: ${{ steps.test_cache_prep.outputs.cache_path }}
+        run: |
+          set -uo pipefail
+          if [ ! -f "$CACHE_PATH" ]; then
+            echo "test-cache: no shared main cache restored; running all shard targets uncached"
+            exit 0
+          fi
+          filtered="$RUNNER_TEMP/shard_tests.filtered.txt"
+          if ! python "$CACHE_SCRIPT" filter \
+            --cache "$CACHE_PATH" \
+            --in shard_tests.txt \
+            --out "$filtered" \
+            --root "$GITHUB_WORKSPACE" \
+            --summary "$GITHUB_STEP_SUMMARY"; then
+            echo "::warning title=Test cache filter::filter failed; failing open to full shard_tests.txt"
+            exit 0
+          fi
+          if [ -s "$filtered" ]; then
+            mv "$filtered" shard_tests.txt
+          else
+            # 100% cache hit: keep 1 smoke file so the test runner writes valid
+            # JUnit XML and `check_serial_controls.py absent` verifies cleanly.
+            head -n 1 shard_tests.txt > "$RUNNER_TEMP/shard_tests.smoke.txt"
+            mv "$RUNNER_TEMP/shard_tests.smoke.txt" shard_tests.txt
+            echo "test-cache: 100% shard cache hit; running 1 smoke file ($(cat shard_tests.txt)) for JUnit/serial-control verification"
+          fi
+
       - name: Run test shard
         id: shard_pytest
         env:
           LOCAL_OPERATOR_SHARD_STALL_INVOCATION: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python-version }}-${{ matrix.shard }}
           LOCAL_OPERATOR_SHARD_MEMORY_DIR: ${{ runner.temp }}/lo-shard-memory/${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           RUN_COVERAGE: ${{ needs.precondition.outputs.release_bump_batch == 'true' && 'false' || needs.changes.outputs.run_coverage }}
+          TEST_CACHE_RECORD: ${{ steps.test_cache_prep.outputs.record }}
+          TEST_CACHE_ENV_KEY: ${{ steps.test_cache_prep.outputs.env_key }}
+          TEST_CACHE_FRAG_DIR: ${{ runner.temp }}/test-cache-frags
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
           registry=$(mktemp -d "$RUNNER_TEMP/lo-stall-owners.XXXXXX")
           echo "stall_registry=$registry" >> "$GITHUB_OUTPUT"
@@ -461,7 +593,15 @@ jobs:
           if [ "$RUN_COVERAGE" = "true" ]; then
             cov_flags=(--cov --cov-fail-under=0 --cov-report=)
           fi
-          python -m pytest -p tests.ci_order_owned_first \
+          cache_plugin_flags=()
+          if [ "$TEST_CACHE_RECORD" = "true" ]; then
+            mkdir -p "$TEST_CACHE_FRAG_DIR"
+            printf '%s\n' "$TEST_CACHE_ENV_KEY" > "$TEST_CACHE_FRAG_DIR/env_key-${SHARD_INDEX}.txt"
+            export LOP_TEST_CACHE_RECORD_DIR="$TEST_CACHE_FRAG_DIR"
+            export LOP_TEST_CACHE_REPO_ROOT="$GITHUB_WORKSPACE"
+            cache_plugin_flags=(-p tests.ci_test_cache)
+          fi
+          python -m pytest -p tests.ci_order_owned_first "${cache_plugin_flags[@]}" \
             $(cat shard_tests.txt | tr '\n' ' ') $(printf -- '--deselect %s ' $SERIAL_CONTROLS) \
             "${cov_flags[@]}" \
             --junit-xml=junit-${{ matrix.python-version }}-${{ matrix.shard }}.xml
@@ -568,6 +708,17 @@ jobs:
           include-hidden-files: true
           overwrite: true
 
+      - name: Upload shard test-cache fragments
+        if: steps.test_cache_prep.outputs.record == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-cache-frags-${{ matrix.python-version }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-cache-frags
+          retention-days: 1
+          if-no-files-found: ignore
+          overwrite: true
+
   # Runs ONLY when `test` actually collected full-suite coverage (nightly,
   # non-skipped main push, workflow_dispatch). No `always()`: a skipped `test`
   # job still skips this job so we never combine zero shard artifacts.
@@ -626,6 +777,146 @@ jobs:
           path: htmlcov
           retention-days: 7
           overwrite: true
+
+  # Merges shard test-cache fragments recorded on `main` (Python 3.13) into one
+  # compact gzipped store in default-branch Actions cache scope so all PRs and
+  # 6-hourly batches inherit warm results read-only, then immediately prunes
+  # older generations to keep storage bounded (~400 KiB total).
+  # Uses `!= 'false'` (fail-open) + `needs: [test]` (no `always()`) to match
+  # `coverage-report` and satisfy scope-gate invariants; every cache step is
+  # `continue-on-error: true` and gated on `github.ref == 'refs/heads/main'` so
+  # a transient cache API blip never fails a green `main` merge-gate.
+  update-test-cache:
+    if: needs.test.outputs.record_test_cache != 'false' && needs.test.outputs.lane != 'skip'
+    runs-on: ubuntu-latest
+    needs: [test]
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rebuild the PR merge on the run's main tip
+        env:
+          GATE_BASE: ${{ needs.test.outputs.gate_base }}
+          GATE_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/gate_merge_base.py apply
+
+      - name: Download shard test-cache fragments
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-cache-frags-3.13-*
+          path: ${{ runner.temp }}/test-cache-frags
+          merge-multiple: true
+
+      - name: Resolve verified shard env key
+        id: env_key
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          FRAG_DIR: ${{ runner.temp }}/test-cache-frags
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          frag_dir = pathlib.Path(os.environ["FRAG_DIR"])
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          key_files = sorted(frag_dir.glob("env_key-*.txt")) if frag_dir.is_dir() else []
+          frag_files = sorted(frag_dir.rglob("fragment-*.json")) if frag_dir.is_dir() else []
+          keys = set()
+          for kf in key_files:
+              val = kf.read_text(encoding="utf-8").strip()
+              if val:
+                  keys.add(val)
+          if len(keys) != 1 or not frag_files:
+              print(f"test-cache merge skipped: key_files={len(key_files)} distinct_keys={len(keys)} fragments={len(frag_files)}")
+              with out_path.open("a", encoding="utf-8") as fh:
+                  fh.write("valid=false\n")
+              raise SystemExit(0)
+          env_key = next(iter(keys))
+          if not re.fullmatch(r"[0-9a-f]{32}", env_key):
+              print(f"test-cache merge skipped: malformed env_key {env_key!r}")
+              with out_path.open("a", encoding="utf-8") as fh:
+                  fh.write("valid=false\n")
+              raise SystemExit(0)
+          cache_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "test-cache-3.13.json.gz"
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write("valid=true\n")
+              fh.write(f"env_key={env_key}\n")
+              fh.write(f"key_prefix={env_key[:16]}\n")
+              fh.write(f"cache_path={cache_path}\n")
+          print(f"test-cache merge: verified env={env_key[:16]} across {len(key_files)} shard(s), {len(frag_files)} fragment(s)")
+          PY
+
+      - name: Restore existing shared main test cache
+        if: github.ref == 'refs/heads/main' && steps.env_key.outputs.valid == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.env_key.outputs.cache_path }}
+          key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-merge-base
+          restore-keys: |
+            test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-
+
+      - name: Merge fragments into gzipped test cache
+        id: merge
+        if: github.ref == 'refs/heads/main' && steps.env_key.outputs.valid == 'true'
+        continue-on-error: true
+        env:
+          CACHE_PATH: ${{ steps.env_key.outputs.cache_path }}
+          ENV_KEY: ${{ steps.env_key.outputs.env_key }}
+          FRAG_DIR: ${{ runner.temp }}/test-cache-frags
+        run: |
+          set -euo pipefail
+          before_sha=""
+          if [ -f "$CACHE_PATH" ]; then
+            before_sha="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
+          fi
+          python3 scripts/test_cache.py merge \
+            --cache "$CACHE_PATH" \
+            --fragments-dir "$FRAG_DIR" \
+            --root "$GITHUB_WORKSPACE" \
+            --env-key "$ENV_KEY" \
+            --prune-days 14 \
+            --max-entries-per-file 4 \
+            --max-env-keys 2
+          after_sha=""
+          if [ -s "$CACHE_PATH" ]; then
+            after_sha="$(sha256sum "$CACHE_PATH" | awk '{print $1}')"
+          fi
+          if [ -n "$after_sha" ] && [ "$after_sha" != "$before_sha" ]; then
+            size_bytes="$(stat -c%s "$CACHE_PATH" 2>/dev/null || wc -c < "$CACHE_PATH")"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "test-cache updated: ${size_bytes} bytes gzipped (sha256=${after_sha:0:12})"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "test-cache unchanged; skipping save"
+          fi
+
+      - name: Save updated shared main test cache
+        id: save
+        if: github.ref == 'refs/heads/main' && steps.merge.outputs.changed == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.env_key.outputs.cache_path }}
+          key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prune older test-cache generations
+        if: github.ref == 'refs/heads/main' && steps.save.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f scripts/prune_actions_caches.py ]; then
+            python3 scripts/prune_actions_caches.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --prune-prefix-only "test-cache-v1-linux-py3.13-" \
+              --keep-main-per-family 2 \
+              --apply
+          fi
 
   tui-e2e:
     needs: [changes, precondition]
@@ -781,6 +1072,7 @@ jobs:
       - changes
       - test
       - coverage-report
+      - update-test-cache
       - tui-e2e
     runs-on: ubuntu-latest
     timeout-minutes: 5

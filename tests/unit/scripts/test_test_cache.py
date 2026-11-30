@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import subprocess
@@ -10,6 +11,7 @@ import venv
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts import affected_tests
 from scripts import test_cache as tc
@@ -999,3 +1001,285 @@ def test_env_key_cross_interpreter_parity_and_cli_passthrough_and_edge_cases(
     assert code == 0
     assert "-k" in seen_cmd and "test_p" in seen_cmd
     assert "tests/unit/test_pref.py" in seen_cmd
+
+
+def test_gzip_store_roundtrip_corrupt_fail_open_and_retention_caps(tmp_path: Path) -> None:
+    """Part B: `.json.gz` round-trip, corrupt gzip fail-open, `env-key` CLI, and retention caps."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "local_operator" / "val.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "tests" / "unit" / "test_gz.py").write_text(
+        "from local_operator import val\ndef test_v():\n    assert val.X > 0\n",
+        encoding="utf-8",
+    )
+    gz_cache = tmp_path / "ci-cache.json.gz"
+    target = "tests/unit/test_gz.py"
+
+    # CLI `env-key` prints the exact 32-hex digest matching compute_env_key().
+    env_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "test_cache.py"),
+            "env-key",
+            "--root",
+            str(repo),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cli_env_key = env_proc.stdout.strip()
+    assert cli_env_key == tc.compute_env_key(repo)
+    assert len(cli_env_key) == 32
+
+    # Record 3 distinct states with max_entries_per_file=2 -> only 2 survive on disk.
+    for n in (1, 2, 3):
+        (repo / "local_operator" / "val.py").write_text(f"X = {n}\n", encoding="utf-8")
+        frag_dir = tmp_path / f"frags_{n}"
+        frag_dir.mkdir()
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(repo)
+        env[tc.RECORD_DIR_ENV] = str(frag_dir)
+        env[tc.REPO_ROOT_ENV] = str(repo)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-o",
+                "addopts=",
+                "-p",
+                "tests.ci_test_cache",
+                "-n",
+                "0",
+                "-q",
+                target,
+            ],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        stats = tc.merge_fragments(
+            repo,
+            gz_cache,
+            frag_dir,
+            env_key=cli_env_key,
+            max_entries_per_file=2,
+            max_env_keys=2,
+        )
+        assert stats.cached == 1
+
+    raw = gz_cache.read_bytes()
+    assert raw.startswith(b"\x1f\x8b"), "`.json.gz` cache must be gzip-compressed on disk"
+    decoded = json.loads(gzip.decompress(raw).decode("utf-8"))
+    entries = decoded["envs"][cli_env_key]["files"][target]
+    assert len(entries) == 2
+
+    # States 3 and 2 hit; evicted oldest state 1 misses.
+    assert tc.filter_targets(repo, gz_cache, [target]).hits == (target,)
+    (repo / "local_operator" / "val.py").write_text("X = 2\n", encoding="utf-8")
+    assert tc.filter_targets(repo, gz_cache, [target]).hits == (target,)
+    (repo / "local_operator" / "val.py").write_text("X = 1\n", encoding="utf-8")
+    assert tc.filter_targets(repo, gz_cache, [target]).misses == (target,)
+
+    # Reject malformed explicit env_key fail-closed.
+    with pytest.raises(ValueError, match="invalid env_key"):
+        tc.merge_fragments(repo, gz_cache, tmp_path / "frags_1", env_key="not-hex")
+
+    # Corrupt `.json.gz` fails open to empty store without raising.
+    bad_gz = tmp_path / "corrupt.json.gz"
+    bad_gz.write_bytes(b"\x1f\x8b\x08corrupt-garbage")
+    assert tc.load_store(bad_gz)["envs"] == {}
+
+
+def test_ci_test_cache_coexists_with_pytest_cov_sysmon_without_tainting(tmp_path: Path) -> None:
+    """Nightly `--cov` (`core = sysmon`) + `ci_order_owned_first` + `ci_test_cache` stay clean."""
+    repo = _make_mini_repo(tmp_path)
+    (repo / "tests" / "ci_order_owned_first.py").write_text(
+        (REPO_ROOT / "tests" / "ci_order_owned_first.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (repo / "local_operator" / "math_mod.py").write_text(
+        "def double(n: int) -> int:\n    return n * 2\n", encoding="utf-8"
+    )
+    (repo / "tests" / "unit" / "test_math.py").write_text(
+        "from local_operator.math_mod import double\n"
+        "def test_double():\n    assert double(3) == 6\n",
+        encoding="utf-8",
+    )
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "mini-repo"\nversion = "0.1.0"\ndependencies = []\n'
+        '[tool.coverage.run]\nsource = ["local_operator"]\ncore = "sysmon"\n',
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "cov_cache.json.gz"
+    rc, stats = _run_pytest_record(
+        repo,
+        ["tests/unit/test_math.py"],
+        cache_path,
+        workers="1",
+        extra_args=[
+            "-p",
+            "tests.ci_order_owned_first",
+            "--cov",
+            "--cov-fail-under=0",
+            "--cov-report=",
+        ],
+    )
+    assert rc == 0
+    assert stats.cached == 1
+    assert stats.skipped_tainted == 0
+    assert tc.filter_targets(repo, cache_path, ["tests/unit/test_math.py"]).hits == (
+        "tests/unit/test_math.py",
+    )
+
+
+def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_path: Path) -> None:
+    """Static + live execution pins for Part B cross-branch test-cache wiring in full-suite.yml."""
+    wf = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "full-suite.yml").read_text())
+    jobs = wf["jobs"]
+    test_steps = jobs["test"]["steps"]
+    step_by_name = {s.get("name"): s for s in test_steps}
+
+    # 1. Prep extracts trusted HEAD^1 scripts (all 3 modules) on pull_request,
+    #    and only enables lookup on tiered PRs or 6-hourly main rolling batches.
+    prep = step_by_name["Prepare cross-branch test cache"]
+    assert prep["if"] == "matrix.python-version == '3.13'"
+    prep_run = str(prep["run"])
+    for token in (
+        'if [ "$EVENT" = "pull_request" ] && [ "$LANE" = "tiered" ]',
+        'elif [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "41 */6 * * *" ]',
+        "for f in test_cache affected_tests ci_scope",
+        'git show "$base:scripts/$f.py"',
+        "$RUNNER_TEMP/trusted-test-cache",
+    ):
+        assert token in prep_run, token
+
+    # 2. Read-only restore in `test` (NEVER actions/cache@v4 or cache/save in test).
+    restore = step_by_name["Restore shared main test cache (read-only)"]
+    assert restore["uses"] == "actions/cache/restore@v4"
+    assert restore.get("continue-on-error") is True
+    for s in test_steps:
+        uses = str(s.get("uses", ""))
+        assert not uses.startswith("actions/cache@"), f"test job must never write cache: {s}"
+        assert not uses.startswith("actions/cache/save@"), f"test job must never save cache: {s}"
+
+    # 3. Run test shard loads `-p tests.ci_test_cache` after `-p tests.ci_order_owned_first`.
+    run_shard = str(step_by_name["Run test shard"]["run"])
+    assert '-p tests.ci_order_owned_first "${cache_plugin_flags[@]}"' in run_shard
+    assert "cache_plugin_flags=(-p tests.ci_test_cache)" in run_shard
+
+    # 4. Live test of the real Filter step: 100% cache hit keeps `head -n 1 shard_tests.txt`,
+    #    and a failing filter fails open keeping original `shard_tests.txt`.
+    filter_run = str(step_by_name["Filter shard tests against shared main cache"]["run"])
+    work = tmp_path / "filter_work"
+    work.mkdir()
+    rtemp = tmp_path / "rtemp"
+    rtemp.mkdir()
+    fake_cache = rtemp / "cache.json.gz"
+    fake_cache.write_bytes(b"placeholder")
+    stub_hit = tmp_path / "stub_all_hit.py"
+    stub_hit.write_text(
+        "import pathlib, sys\n"
+        "out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "pathlib.Path(out).write_text('', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (work / "shard_tests.txt").write_text(
+        "tests/unit/test_first.py\ntests/unit/test_second.py\n", encoding="utf-8"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(rtemp),
+        "GITHUB_WORKSPACE": str(work),
+        "GITHUB_STEP_SUMMARY": str(rtemp / "summary.md"),
+        "CACHE_SCRIPT": str(stub_hit),
+        "CACHE_PATH": str(fake_cache),
+    }
+    proc_hit = subprocess.run(
+        ["bash", "-e", "-c", filter_run], cwd=work, env=base_env, capture_output=True, text=True
+    )
+    assert proc_hit.returncode == 0, proc_hit.stderr
+    assert (work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
+        "tests/unit/test_first.py"
+    ]
+
+    # Failing filter must fail open with original shard_tests.txt intact.
+    stub_fail = tmp_path / "stub_fail.py"
+    stub_fail.write_text("raise SystemExit(2)\n", encoding="utf-8")
+    (work / "shard_tests.txt").write_text(
+        "tests/unit/test_first.py\ntests/unit/test_second.py\n", encoding="utf-8"
+    )
+    proc_fail = subprocess.run(
+        ["bash", "-e", "-c", filter_run],
+        cwd=work,
+        env={**base_env, "CACHE_SCRIPT": str(stub_fail)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc_fail.returncode == 0, proc_fail.stderr
+    assert (work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
+        "tests/unit/test_first.py",
+        "tests/unit/test_second.py",
+    ]
+
+    # 5. `update-test-cache` job invariants & live env-key agreement check.
+    upd = jobs["update-test-cache"]
+    assert upd["needs"] == ["test"]
+    assert upd["permissions"] == {"contents": "read", "actions": "write"}
+    assert "github." not in str(upd["if"])
+    upd_steps = {s.get("name"): s for s in upd["steps"]}
+    save_step = upd_steps["Save updated shared main test cache"]
+    assert save_step["uses"] == "actions/cache/save@v4"
+    assert "github.ref == 'refs/heads/main'" in str(save_step["if"])
+    assert "steps.merge.outputs.changed == 'true'" in str(save_step["if"])
+    prune_step = upd_steps["Prune older test-cache generations"]
+    assert "steps.save.outcome == 'success'" in str(prune_step["if"])
+    assert '--prune-prefix-only "test-cache-v1-linux-py3.13-"' in str(prune_step["run"])
+    assert "--keep-main-per-family 2" in str(prune_step["run"])
+
+    # Live execution of `Resolve verified shard env key` step:
+    resolve_run = str(upd_steps["Resolve verified shard env key"]["run"])
+    frags_ok = tmp_path / "frags_ok"
+    frags_ok.mkdir()
+    good_key = "a" * 32
+    (frags_ok / "env_key-0.txt").write_text(good_key + "\n", encoding="utf-8")
+    (frags_ok / "env_key-1.txt").write_text(good_key + "\n", encoding="utf-8")
+    (frags_ok / "fragment-gw0-1.json").write_text("{}", encoding="utf-8")
+    gh_out_ok = tmp_path / "gh_out_ok.txt"
+    gh_out_ok.write_text("", encoding="utf-8")
+    res_ok = subprocess.run(
+        ["bash", "-e", "-c", resolve_run],
+        env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "FRAG_DIR": str(frags_ok),
+            "GITHUB_OUTPUT": str(gh_out_ok),
+            "RUNNER_TEMP": str(rtemp),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert f"valid=true\nenv_key={good_key}\nkey_prefix={good_key[:16]}\n" in gh_out_ok.read_text()
+
+    # Mismatched shard env keys fail closed (`valid=false`).
+    (frags_ok / "env_key-1.txt").write_text("b" * 32 + "\n", encoding="utf-8")
+    gh_out_bad = tmp_path / "gh_out_bad.txt"
+    gh_out_bad.write_text("", encoding="utf-8")
+    res_bad = subprocess.run(
+        ["bash", "-e", "-c", resolve_run],
+        env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "FRAG_DIR": str(frags_ok),
+            "GITHUB_OUTPUT": str(gh_out_bad),
+            "RUNNER_TEMP": str(rtemp),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad.returncode == 0, res_bad.stderr
+    assert "valid=false" in gh_out_bad.read_text()

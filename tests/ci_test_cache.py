@@ -179,7 +179,12 @@ def _normalize_repo_rel(
     parts = rel.split("/")
     if any(part in _IGNORED_DIR_PARTS for part in parts):
         return None
-    if rel.endswith(".pyc") or ".pyc." in parts[-1] or rel.startswith("junit-"):
+    if (
+        rel.endswith(".pyc")
+        or ".pyc." in parts[-1]
+        or rel.startswith("junit-")
+        or rel.startswith(".coverage.")
+    ):
         return None
     return rel
 
