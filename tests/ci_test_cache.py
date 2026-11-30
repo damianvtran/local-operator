@@ -12,23 +12,29 @@ Instead, this plugin observes what each test file ACTUALLY executes and reads at
 runtime using Python 3.12+'s PEP 669 ``sys.monitoring`` (near-zero overhead via
 ``PY_START`` + ``DISABLE`` + one ``restart_events()`` per test file),
 ``builtins.__import__`` / ``importlib.import_module`` (catching cached
-``sys.modules`` imports), and ``sys.addaudithook`` (catching repo file ``open``
-calls, repo directory scans via ``os.scandir``/``os.listdir``, repo-tree writes,
-and any subprocess/fork/exec escape).
+``sys.modules`` imports, ancestor packages, PEP 562 lazy attributes, and
+cold-import side effects), ``pytest_fixture_setup`` (capturing shared
+``session``/``package`` fixture dependencies), and ``sys.addaudithook``
+(catching repo file ``open`` calls, repo directory scans via
+``os.scandir``/``os.listdir``, repo-tree mutations, and any subprocess/fork/exec
+escape).
 
 FAIL-CLOSED CONTRACT
 --------------------
 * Completely INERT unless ``LOP_TEST_CACHE_RECORD_DIR`` is set to a directory.
 * Any file that spawns a subprocess (``subprocess.Popen``, ``os.system``,
-  ``os.posix_spawn``, ``os.exec``, ``os.fork``), writes inside the repository
-  tree (such as ``test-artifacts/**``), has deselected items (``--deselect``,
-  ``-k``, custom ``-m``), was invoked with a node selector (``path.py::test``),
-  or fails/errors in any phase is marked ``tainted`` and NEVER cached.
+  ``os.posix_spawn``, ``os.exec``, ``os.fork``), mutates files/dirs inside the
+  repository tree (write ``open``, ``os.mkdir``, ``os.remove``, ``os.rmdir``,
+  ``os.rename``, ``shutil.rmtree``, ``os.chmod``, ``os.symlink``, ``os.link``,
+  ``os.truncate``), has deselected items (``--deselect``, ``-k``, custom
+  ``-m``), was invoked with a node selector (``path.py::test``), or fails/errors
+  in collection or any test phase is marked ``tainted`` / failed and NEVER
+  cached (failures actively evict stale entries).
 * Compatible with ``pytest-xdist`` (including ``--dist worksteal``, where items
-  from one file can run across multiple workers): each process writes an atomic
-  fragment JSON, and ``scripts/test_cache.py`` merges fragments across workers
-  and only accepts a file when ``executed == collected``, ``failed == 0``,
-  ``passed >= 1``, and ``tainted`` is false in EVERY worker.
+  from one file can run across multiple workers): the controller process emits
+  ONLY a failures/metadata fragment (``is_controller=True``) — NEVER
+  ``passed_nodes`` or ``duration_s`` — so a crashed worker can never produce a
+  false green and durations are never double-counted.
 * Compatible with ``coverage.py`` ``core = "sysmon"`` (``COVERAGE_ID == 1``):
   picks a free ``sys.monitoring`` tool slot from ``(4, 3, 2)``.
 """
@@ -43,7 +49,12 @@ import os
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Generator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 import pytest
 
@@ -60,6 +71,17 @@ _SPAWN_AUDIT_EVENTS = frozenset(
     }
 )
 _DIR_AUDIT_EVENTS = frozenset({"os.scandir", "os.listdir"})
+# Single-path mutation events mapped to the index of their optional `dir_fd`
+# argument in Python's `sys.audit` tuple (None when the event has no dir_fd).
+_SINGLE_PATH_MUTATION_DIR_FD_INDEX: dict[str, int | None] = {
+    "os.remove": 1,
+    "os.rmdir": 1,
+    "shutil.rmtree": 1,
+    "os.mkdir": 2,
+    "os.chmod": 2,
+    "os.truncate": None,
+}
+_DUAL_PATH_MUTATION_EVENTS = frozenset({"os.rename", "os.link"})
 _IGNORED_PREFIXES = (
     ".git/",
     ".venv/",
@@ -71,6 +93,7 @@ _IGNORED_PREFIXES = (
     "dist/",
     "htmlcov/",
 )
+_IGNORED_DIR_PARTS = frozenset({".git", ".venv", ".pytest_cache", ".mypy_cache", "__pycache__"})
 _IGNORED_NAMES = frozenset({".coverage", "shard_tests.txt", "e2e_tests.txt"})
 _WRITE_FLAGS = (
     getattr(os, "O_WRONLY", 1)
@@ -93,12 +116,58 @@ def _global_audit_hook(event: str, args: tuple[Any, ...]) -> None:
         rec.on_audit(event, args)
 
 
-def _normalize_repo_rel(raw: str, raw_prefix: str, real_prefix: str) -> str | None:
-    """Return POSIX relative path inside repo, or None if outside or ignored."""
-    if raw.startswith(real_prefix):
-        rel = raw[len(real_prefix) :]
-    elif raw.startswith(raw_prefix):
-        rel = raw[len(raw_prefix) :]
+def _decode_audit_path(raw: Any) -> str | None:
+    if isinstance(raw, os.PathLike):
+        try:
+            raw = os.fspath(raw)
+        except Exception:
+            return None
+    if isinstance(raw, bytes):
+        try:
+            raw = os.fsdecode(raw)
+        except Exception:
+            return None
+    if isinstance(raw, str):
+        return raw
+    return None
+
+
+def _resolve_fd_path(fd: int) -> str | None:
+    """Resolve an open file/directory descriptor to an absolute path, or None."""
+    if fd < 0:
+        return None
+    if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+        try:
+            # Python's fcntl.fcntl enforces a 1024-byte buffer cap (= MAXPATHLEN on macOS).
+            buf = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\x00" * 1024)
+            raw = buf.split(b"\x00", 1)[0]
+            if raw:
+                return os.fsdecode(raw)
+        except (OSError, ValueError):
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
+    return None
+
+
+def _normalize_repo_rel(
+    raw: str,
+    raw_root: str,
+    real_root: str,
+    raw_prefix: str,
+    real_prefix: str,
+) -> str | None:
+    """Return POSIX relative path inside repo (`.` for repo root), or None."""
+    norm = os.path.normpath(raw)
+    if norm == real_root or norm == raw_root:
+        return "."
+    if norm.startswith(real_prefix):
+        rel = norm[len(real_prefix) :]
+    elif norm.startswith(raw_prefix):
+        rel = norm[len(raw_prefix) :]
     else:
         return None
     rel = rel.replace("\\", "/").lstrip("/")
@@ -106,7 +175,10 @@ def _normalize_repo_rel(raw: str, raw_prefix: str, real_prefix: str) -> str | No
         return "."
     if rel in _IGNORED_NAMES or rel.startswith(_IGNORED_PREFIXES):
         return None
-    if "/__pycache__/" in rel or rel.endswith(".pyc") or rel.startswith("junit-"):
+    parts = rel.split("/")
+    if any(part in _IGNORED_DIR_PARTS for part in parts):
+        return None
+    if rel.endswith(".pyc") or ".pyc." in parts[-1] or rel.startswith("junit-"):
         return None
     return rel
 
@@ -117,13 +189,6 @@ def _is_write_open(mode: Any, flags: Any) -> bool:
     if isinstance(flags, int) and flags != 0 and (flags & _WRITE_FLAGS) != 0:
         return True
     return False
-
-
-def _resolve_module_file(mod: Any, raw_prefix: str, real_prefix: str) -> str | None:
-    path = getattr(mod, "__file__", None)
-    if not isinstance(path, str) or not path:
-        return None
-    return _normalize_repo_rel(path, raw_prefix, real_prefix)
 
 
 def _candidate_tool_id() -> int | None:
@@ -169,17 +234,43 @@ class _FileRecord:
         self.taint_reasons.add(reason)
 
 
+class _ImportFrame:
+    __slots__ = ("data_files", "dir_deps")
+
+    def __init__(self) -> None:
+        self.data_files: set[str] = set()
+        self.dir_deps: set[str] = set()
+
+
+class _SharedFixtureDeps:
+    __slots__ = ("py_files", "data_files", "dir_deps", "taint_reasons")
+
+    def __init__(self) -> None:
+        self.py_files: set[str] = set()
+        self.data_files: set[str] = set()
+        self.dir_deps: set[str] = set()
+        self.taint_reasons: set[str] = set()
+
+
 class _DependencyRecorder:
     """Per-session recorder installed when ``LOP_TEST_CACHE_RECORD_DIR`` is set."""
 
-    def __init__(self, repo_root: Path, record_dir: Path, worker_id: str) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        record_dir: Path,
+        worker_id: str,
+        *,
+        is_controller: bool = False,
+    ) -> None:
         self.repo_root = repo_root
-        self.raw_root = os.path.abspath(str(repo_root))
-        self.real_root = os.path.realpath(self.raw_root)
+        self.raw_root = os.path.normpath(os.path.abspath(str(repo_root)))
+        self.real_root = os.path.normpath(os.path.realpath(self.raw_root))
         self.raw_prefix = self.raw_root.rstrip(os.sep) + os.sep
         self.real_prefix = self.real_root.rstrip(os.sep) + os.sep
         self.record_dir = record_dir
         self.worker_id = worker_id
+        self.is_controller = is_controller
 
         self.records: dict[str, _FileRecord] = {}
         self.collected_counts: dict[str, int] = defaultdict(int)
@@ -193,7 +284,14 @@ class _DependencyRecorder:
         # module from `sys.modules` still inherit its import-time data deps.
         self._module_import_data: dict[str, set[str]] = defaultdict(set)
         self._module_import_dirs: dict[str, set[str]] = defaultdict(set)
-        self._import_stack: list[str] = []
+        # PEP 562 / lazy attribute imports: maps `(mod_rel, attr)` to repo `.py`
+        # files resolved when `from mod import attr` first ran.
+        self._module_attr_deps: dict[tuple[str, str], set[str]] = defaultdict(set)
+        self._import_stack: list[_ImportFrame] = []
+
+        # Shared session/package-scoped repo fixture dependency tracking.
+        self._shared_fixture_deps: dict[tuple[str, str, str], _SharedFixtureDeps] = {}
+        self._fixture_stack: list[_SharedFixtureDeps] = []
 
         self._current_file: str | None = None
         self._last_monitored_file: str | None = None
@@ -212,15 +310,69 @@ class _DependencyRecorder:
             self.records[rel] = rec
         return rec
 
-    def rel_path(self, path: str | os.PathLike[str]) -> str | None:
+    def _normalize(self, abs_or_norm: str) -> str | None:
+        return _normalize_repo_rel(
+            abs_or_norm,
+            self.raw_root,
+            self.real_root,
+            self.raw_prefix,
+            self.real_prefix,
+        )
+
+    def repo_rel_path(self, path: str | os.PathLike[str]) -> str | None:
+        """Resolve a pytest/repo-root-relative path (immune to ``monkeypatch.chdir``)."""
+        raw = os.fspath(path)
+        if not os.path.isabs(raw):
+            raw = os.path.join(self.raw_root, raw)
+        return self._normalize(raw)
+
+    def cwd_rel_path(self, path: str | os.PathLike[str]) -> str | None:
+        """Resolve an OS/audit path relative to current working directory."""
         raw = os.fspath(path)
         if not os.path.isabs(raw):
             raw = os.path.abspath(raw)
-        return _normalize_repo_rel(raw, self.raw_prefix, self.real_prefix)
+        return self._normalize(raw)
+
+    def _resolve_module_file(self, mod: Any) -> str | None:
+        path = getattr(mod, "__file__", None)
+        if not isinstance(path, str) or not path:
+            return None
+        return self._normalize(path)
+
+    def _record_py_dep(self, cur: str, rel: str) -> None:
+        self._rec(cur).py_files.add(rel)
+        for frame in self._fixture_stack:
+            frame.py_files.add(rel)
+
+    def _record_data_dep(self, cur: str, rel: str) -> None:
+        self._rec(cur).data_files.add(rel)
+        if self._import_stack:
+            self._import_stack[-1].data_files.add(rel)
+        for frame in self._fixture_stack:
+            frame.data_files.add(rel)
+
+    def _record_dir_dep(self, cur: str, rel: str) -> None:
+        self._rec(cur).dir_deps.add(rel)
+        if self._import_stack:
+            self._import_stack[-1].dir_deps.add(rel)
+        for frame in self._fixture_stack:
+            frame.dir_deps.add(rel)
+
+    def _record_taint(self, cur: str, reason: str) -> None:
+        self._rec(cur).taint(reason)
+        for frame in self._fixture_stack:
+            frame.taint_reasons.add(reason)
+
+    def _restart_monitoring(self) -> None:
+        if self._tool_id is not None:
+            try:
+                sys.monitoring.restart_events()
+            except Exception:
+                pass
 
     def install(self) -> None:
         global _ACTIVE_RECORDER, _AUDIT_HOOK_INSTALLED
-        if self._installed:
+        if self._installed or self.is_controller:
             return
         self._tool_id = _candidate_tool_id()
         if self._tool_id is None:
@@ -269,43 +421,96 @@ class _DependencyRecorder:
         self._current_file = rel
         if rel is not None and rel != self._last_monitored_file:
             self._last_monitored_file = rel
-            if self._tool_id is not None:
-                try:
-                    sys.monitoring.restart_events()
-                except Exception:
-                    pass
+            self._restart_monitoring()
 
     def _on_py_start(self, code: Any, _offset: int) -> Any:
         cur = self._current_file
-        if cur is not None:
-            fn = code.co_filename
-            if isinstance(fn, str) and fn.endswith(".py"):
-                rel = _normalize_repo_rel(fn, self.raw_prefix, self.real_prefix)
-                if rel is not None:
-                    self._rec(cur).py_files.add(rel)
+        if cur is None:
+            # Never DISABLE while no test file is active: returning None keeps
+            # PY_START armed so functions executed during inter-test hooks are
+            # still observed by the next test in the same file.
+            return None
+        fn = code.co_filename
+        if isinstance(fn, str) and fn.endswith(".py"):
+            rel = self._normalize(fn)
+            if rel is not None:
+                self._record_py_dep(cur, rel)
         return sys.monitoring.DISABLE
+
+    def _record_module_and_ancestors(self, mod: Any, cur: str) -> str | None:
+        rel = self._resolve_module_file(mod)
+        if rel is not None and rel.endswith(".py"):
+            self._record_py_dep(cur, rel)
+        mod_name = getattr(mod, "__name__", None)
+        if isinstance(mod_name, str) and "." in mod_name:
+            parts = mod_name.split(".")
+            for k in range(1, len(parts)):
+                parent = sys.modules.get(".".join(parts[:k]))
+                if parent is not None:
+                    prel = self._resolve_module_file(parent)
+                    if prel is not None and prel.endswith(".py"):
+                        self._record_py_dep(cur, prel)
+        return rel
 
     def _record_loaded_module(
         self,
         mod: Any,
         fromlist: Any,
         cur: str | None,
+        new_py_files: set[str],
     ) -> None:
         if cur is None or mod is None:
             return
-        rec = self._rec(cur)
-        rel = _resolve_module_file(mod, self.raw_prefix, self.real_prefix)
-        if rel is not None and rel.endswith(".py"):
-            rec.py_files.add(rel)
-        # `import a.b` returns top-level `a`; when `fromlist` is non-empty it
-        # returns `a.b` and any imported submodules live as attributes on `mod`.
+        mod_rel = self._record_module_and_ancestors(mod, cur)
         if fromlist:
             for attr in fromlist:
-                if isinstance(attr, str) and attr != "*":
-                    sub = getattr(mod, attr, None)
-                    sub_rel = _resolve_module_file(sub, self.raw_prefix, self.real_prefix)
-                    if sub_rel is not None and sub_rel.endswith(".py"):
-                        rec.py_files.add(sub_rel)
+                if not isinstance(attr, str) or attr == "*":
+                    continue
+                if mod_rel is not None and new_py_files:
+                    self._module_attr_deps[(mod_rel, attr)] |= new_py_files
+                sub = getattr(mod, attr, None)
+                sub_rel = self._record_module_and_ancestors(sub, cur)
+                if sub_rel is not None and sub_rel.endswith(".py") and mod_rel is not None:
+                    self._module_attr_deps[(mod_rel, attr)].add(sub_rel)
+                # Catch imported classes/functions/objects whose defining module
+                # lives in the repo (e.g., PEP 562 re-exports or re-exported helpers).
+                def_mod_name = getattr(sub, "__module__", None)
+                if isinstance(def_mod_name, str) and def_mod_name in sys.modules:
+                    def_rel = self._record_module_and_ancestors(sys.modules[def_mod_name], cur)
+                    if def_rel is not None and def_rel.endswith(".py") and mod_rel is not None:
+                        self._module_attr_deps[(mod_rel, attr)].add(def_rel)
+                if mod_rel is not None:
+                    for extra in self._module_attr_deps.get((mod_rel, attr), ()):
+                        self._record_py_dep(cur, extra)
+
+    def _finalize_import_frame(
+        self,
+        frame: _ImportFrame,
+        before_mods: set[str],
+        cur: str | None,
+    ) -> set[str]:
+        new_py_files: set[str] = set()
+        for mod_name in set(sys.modules) - before_mods:
+            loaded = sys.modules.get(mod_name)
+            if loaded is None:
+                continue
+            mrel = self._resolve_module_file(loaded)
+            if mrel is not None and mrel.endswith(".py"):
+                new_py_files.add(mrel)
+                if cur is not None:
+                    self._record_py_dep(cur, mrel)
+        if new_py_files and (frame.data_files or frame.dir_deps):
+            for mrel in new_py_files:
+                if frame.data_files:
+                    self._module_import_data[mrel] |= frame.data_files
+                if frame.dir_deps:
+                    self._module_import_dirs[mrel] |= frame.dir_deps
+        elif self._import_stack and (frame.data_files or frame.dir_deps):
+            # Bubble reads up to an enclosing import frame if no repo module was
+            # newly added in this innermost call.
+            self._import_stack[-1].data_files |= frame.data_files
+            self._import_stack[-1].dir_deps |= frame.dir_deps
+        return new_py_files
 
     def _wrap_builtin_import(self, orig: Any) -> Any:
         @functools.wraps(orig)
@@ -318,38 +523,22 @@ class _DependencyRecorder:
         ) -> Any:
             if self._in_import_hook or self._current_file is None:
                 return orig(name, globals, locals, fromlist, level)
-            # Track whether this exact dotted name was cold so we can attribute
-            # any import-time `open()`/`scandir()` calls to the imported module.
-            was_loaded = level == 0 and name in sys.modules
-            pushed_key: str | None = None
-            if not was_loaded and (name or level > 0):
-                pushed_key = name if level == 0 else f"<rel:{self._current_file}:{level}:{name}>"
-                self._import_stack.append(pushed_key)
+            before_mods = set(sys.modules)
+            frame = _ImportFrame()
+            self._import_stack.append(frame)
             try:
                 mod = orig(name, globals, locals, fromlist, level)
             finally:
-                if pushed_key is not None and self._import_stack:
+                if self._import_stack and self._import_stack[-1] is frame:
                     self._import_stack.pop()
             self._in_import_hook = True
             try:
                 cur = self._current_file
-                self._record_loaded_module(mod, fromlist, cur)
+                new_py_files = self._finalize_import_frame(frame, before_mods, cur)
+                self._record_loaded_module(mod, fromlist, cur, new_py_files)
                 target = sys.modules.get(name) if (level == 0 and name in sys.modules) else mod
-                if target is not None:
-                    self._record_loaded_module(target, fromlist, cur)
-                    if pushed_key is not None:
-                        mod_rel = _resolve_module_file(target, self.raw_prefix, self.real_prefix)
-                        if mod_rel is not None and pushed_key in self._module_import_data:
-                            self._module_import_data[mod_rel] |= self._module_import_data.pop(
-                                pushed_key
-                            )
-                        if mod_rel is not None and pushed_key in self._module_import_dirs:
-                            self._module_import_dirs[mod_rel] |= self._module_import_dirs.pop(
-                                pushed_key
-                            )
-                        # Discard unmapped temporary key if target wasn't a repo module.
-                        self._module_import_data.pop(pushed_key, None)
-                        self._module_import_dirs.pop(pushed_key, None)
+                if target is not None and target is not mod:
+                    self._record_loaded_module(target, fromlist, cur, new_py_files)
             except Exception:
                 pass
             finally:
@@ -361,16 +550,55 @@ class _DependencyRecorder:
     def _wrap_import_module(self, orig: Any) -> Any:
         @functools.wraps(orig)
         def _tracked_import_module(name: str, package: str | None = None) -> Any:
-            mod = orig(name, package=package)
-            cur = self._current_file
-            if cur is not None:
-                try:
-                    self._record_loaded_module(mod, (), cur)
-                except Exception:
-                    pass
+            if self._in_import_hook or self._current_file is None:
+                return orig(name, package=package)
+            before_mods = set(sys.modules)
+            frame = _ImportFrame()
+            self._import_stack.append(frame)
+            try:
+                mod = orig(name, package=package)
+            finally:
+                if self._import_stack and self._import_stack[-1] is frame:
+                    self._import_stack.pop()
+            self._in_import_hook = True
+            try:
+                cur = self._current_file
+                new_py_files = self._finalize_import_frame(frame, before_mods, cur)
+                self._record_loaded_module(mod, (), cur, new_py_files)
+            except Exception:
+                pass
+            finally:
+                self._in_import_hook = False
             return mod
 
         return _tracked_import_module
+
+    def _resolve_audit_target(self, raw_arg: Any, dir_fd: Any = None) -> tuple[str | None, bool]:
+        """Resolve an audit path (supporting `int` fds and `dir_fd`) to repo-rel.
+
+        Returns ``(repo_rel, unresolved_fd)``. When ``unresolved_fd`` is True,
+        callers MUST fail closed because the target's location relative to the
+        repo could not be proven.
+        """
+        if isinstance(raw_arg, int) and not isinstance(raw_arg, bool):
+            fd_path = _resolve_fd_path(raw_arg)
+            if fd_path is None:
+                return (None, True)
+            return (self.cwd_rel_path(fd_path), False)
+        raw_path = _decode_audit_path(raw_arg)
+        if raw_path is None:
+            return (None, False)
+        if (
+            isinstance(dir_fd, int)
+            and not isinstance(dir_fd, bool)
+            and dir_fd >= 0
+            and not os.path.isabs(raw_path)
+        ):
+            base = _resolve_fd_path(dir_fd)
+            if base is None:
+                return (None, True)
+            return (self.cwd_rel_path(os.path.join(base, raw_path)), False)
+        return (self.cwd_rel_path(raw_path), False)
 
     def on_audit(self, event: str, args: tuple[Any, ...]) -> None:
         cur = self._current_file
@@ -379,48 +607,61 @@ class _DependencyRecorder:
         self._in_audit = True
         try:
             if event in _SPAWN_AUDIT_EVENTS:
-                self._rec(cur).taint(f"audit:{event}")
+                self._record_taint(cur, f"audit:{event}")
                 return
             if event == "open" and len(args) >= 3:
-                raw_path, mode, flags = args[0], args[1], args[2]
-                if isinstance(raw_path, bytes):
-                    try:
-                        raw_path = os.fsdecode(raw_path)
-                    except Exception:
-                        return
-                if not isinstance(raw_path, str):
+                raw_path = _decode_audit_path(args[0])
+                if raw_path is None:
                     return
-                if not os.path.isabs(raw_path):
-                    raw_path = os.path.abspath(raw_path)
-                rel = _normalize_repo_rel(raw_path, self.raw_prefix, self.real_prefix)
+                rel = self.cwd_rel_path(raw_path)
                 if rel is None:
                     return
-                if _is_write_open(mode, flags):
-                    self._rec(cur).taint(f"repo_write:{rel}")
+                if _is_write_open(args[1], args[2]):
+                    self._record_taint(cur, f"repo_write:open:{rel}")
                     return
                 if rel.endswith(".py"):
-                    self._rec(cur).py_files.add(rel)
+                    self._record_py_dep(cur, rel)
                 else:
-                    self._rec(cur).data_files.add(rel)
-                    if self._import_stack:
-                        self._module_import_data[self._import_stack[-1]].add(rel)
-            elif event in _DIR_AUDIT_EVENTS and args:
-                raw_dir = args[0]
-                if isinstance(raw_dir, bytes):
-                    try:
-                        raw_dir = os.fsdecode(raw_dir)
-                    except Exception:
-                        return
-                if not isinstance(raw_dir, str):
+                    self._record_data_dep(cur, rel)
+            elif event in _DIR_AUDIT_EVENTS:
+                raw_arg = args[0] if args else None
+                if raw_arg is None:
+                    rel = self.cwd_rel_path(os.getcwd())
+                    unresolved = False
+                else:
+                    rel, unresolved = self._resolve_audit_target(raw_arg)
+                if unresolved:
+                    self._record_taint(cur, f"audit_unresolved_fd:{event}")
                     return
-                if not os.path.isabs(raw_dir):
-                    raw_dir = os.path.abspath(raw_dir)
-                rel = _normalize_repo_rel(raw_dir, self.raw_prefix, self.real_prefix)
                 if rel is None:
                     return
-                self._rec(cur).dir_deps.add(rel)
-                if self._import_stack:
-                    self._module_import_dirs[self._import_stack[-1]].add(rel)
+                self._record_dir_dep(cur, rel)
+            elif event in _SINGLE_PATH_MUTATION_DIR_FD_INDEX and args:
+                fd_idx = _SINGLE_PATH_MUTATION_DIR_FD_INDEX[event]
+                dir_fd = args[fd_idx] if (fd_idx is not None and len(args) > fd_idx) else None
+                rel, unresolved = self._resolve_audit_target(args[0], dir_fd)
+                if unresolved:
+                    self._record_taint(cur, f"repo_write_unresolved_fd:{event}")
+                elif rel is not None:
+                    self._record_taint(cur, f"repo_write:{event}:{rel}")
+            elif event in _DUAL_PATH_MUTATION_EVENTS and len(args) >= 2:
+                src_fd = args[2] if len(args) >= 3 else None
+                dst_fd = args[3] if len(args) >= 4 else None
+                for candidate, c_fd in ((args[0], src_fd), (args[1], dst_fd)):
+                    rel, unresolved = self._resolve_audit_target(candidate, c_fd)
+                    if unresolved:
+                        self._record_taint(cur, f"repo_write_unresolved_fd:{event}")
+                        break
+                    if rel is not None:
+                        self._record_taint(cur, f"repo_write:{event}:{rel}")
+                        break
+            elif event == "os.symlink" and len(args) >= 2:
+                dir_fd = args[2] if len(args) >= 3 else None
+                rel, unresolved = self._resolve_audit_target(args[1], dir_fd)
+                if unresolved:
+                    self._record_taint(cur, "repo_write_unresolved_fd:os.symlink")
+                elif rel is not None:
+                    self._record_taint(cur, f"repo_write:os.symlink:{rel}")
         except Exception:
             pass
         finally:
@@ -432,6 +673,24 @@ class _DependencyRecorder:
         self.record_dir.mkdir(parents=True, exist_ok=True)
         files_payload: dict[str, dict[str, Any]] = {}
         for rel, rec in sorted(self.records.items()):
+            if self.is_controller:
+                # Controller fragment ONLY contributes failures (for eviction) —
+                # never passed_nodes, py_files, or duration_s — so a crashed
+                # xdist worker cannot produce a false green or 2x duration.
+                if not rec.failed_nodes:
+                    continue
+                files_payload[rel] = {
+                    "py_files": [],
+                    "data_files": [],
+                    "dir_deps": [],
+                    "tainted": False,
+                    "taint_reasons": [],
+                    "passed_nodes": [],
+                    "skipped_nodes": [],
+                    "failed_nodes": sorted(rec.failed_nodes),
+                    "duration_s": 0.0,
+                }
+                continue
             # Inherit cold-import data/dir reads for every repo module touched.
             data_files = set(rec.data_files)
             dir_deps = set(rec.dir_deps)
@@ -463,6 +722,7 @@ class _DependencyRecorder:
             "schema": 1,
             "pid": os.getpid(),
             "worker_id": self.worker_id,
+            "is_controller": self.is_controller,
             "exitstatus": int(exitstatus),
             "global_taint_reason": self.global_taint_reason,
             "collected_counts": dict(sorted(self.collected_counts.items())),
@@ -470,8 +730,9 @@ class _DependencyRecorder:
             "partial_files": sorted(self.partial_files),
             "files": files_payload,
         }
-        out = self.record_dir / f"fragment-{self.worker_id}-{os.getpid()}.json"
-        tmp = self.record_dir / f".fragment-{self.worker_id}-{os.getpid()}.tmp"
+        prefix = "controller" if self.is_controller else self.worker_id
+        out = self.record_dir / f"fragment-{prefix}-{os.getpid()}.json"
+        tmp = self.record_dir / f".fragment-{prefix}-{os.getpid()}.tmp"
         tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         os.replace(tmp, out)
 
@@ -479,6 +740,7 @@ class _DependencyRecorder:
 class _TestCachePlugin:
     def __init__(self, recorder: _DependencyRecorder) -> None:
         self.recorder = recorder
+        self._collecting_file: str | None = None
 
     def start(self, config: pytest.Config) -> None:
         # Never cache partial file runs caused by `-k`, custom `-m`, or `path::node`.
@@ -491,7 +753,7 @@ class _TestCachePlugin:
         for arg in getattr(config, "args", ()) or ():
             if isinstance(arg, str) and "::" in arg:
                 file_part = arg.split("::", 1)[0]
-                rel = self.recorder.rel_path(file_part)
+                rel = self.recorder.repo_rel_path(file_part)
                 if rel is not None:
                     self.recorder.partial_files.add(rel)
         self.recorder.install()
@@ -499,21 +761,49 @@ class _TestCachePlugin:
     def pytest_unconfigure(self, config: pytest.Config) -> None:  # noqa: ARG002
         self.recorder.uninstall()
 
+    def _fixture_key(self, fixturedef: Any) -> tuple[str, str, str] | None:
+        if getattr(fixturedef, "scope", None) not in ("session", "package"):
+            return None
+        func = getattr(fixturedef, "func", None)
+        code = getattr(func, "__code__", None)
+        fn = getattr(code, "co_filename", None)
+        if not isinstance(fn, str) or not fn.endswith(".py"):
+            return None
+        fix_rel = self.recorder._normalize(fn)
+        if fix_rel is None:
+            return None
+        return (
+            fix_rel,
+            str(getattr(fixturedef, "argname", "")),
+            str(getattr(fixturedef, "baseid", "")),
+        )
+
     @pytest.hookimpl(tryfirst=True)
     def pytest_collectstart(self, collector: pytest.Collector) -> None:
+        if self.recorder.is_controller:
+            return
         if isinstance(collector, pytest.Module):
-            rel = self.recorder.rel_path(collector.path)
+            rel = self.recorder.repo_rel_path(collector.path)
             if rel is not None:
+                self._collecting_file = rel
                 self.recorder.set_current_file(rel)
 
     @pytest.hookimpl(trylast=True)
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
-        if isinstance(getattr(report, "collector", None), pytest.Module):
-            self.recorder.set_current_file(None)
+        fspath = (
+            getattr(report, "fspath", None) or str(getattr(report, "nodeid", "")).split("::", 1)[0]
+        )
+        rel = self.recorder.repo_rel_path(fspath) if fspath else None
+        if report.failed and rel is not None and rel.endswith(".py"):
+            self.recorder._rec(rel).failed_nodes.add(f"{rel}::<collect>")
+        if not self.recorder.is_controller and self._collecting_file is not None:
+            if rel is None or rel == self._collecting_file:
+                self._collecting_file = None
+                self.recorder.set_current_file(None)
 
     def pytest_deselected(self, items: list[pytest.Item]) -> None:
         for item in items:
-            rel = self.recorder.rel_path(item.path)
+            rel = self.recorder.repo_rel_path(item.path)
             if rel is not None:
                 self.recorder.deselected_files.add(rel)
 
@@ -523,24 +813,80 @@ class _TestCachePlugin:
         items: list[pytest.Item],
     ) -> None:
         for item in items:
-            rel = self.recorder.rel_path(item.path)
+            rel = self.recorder.repo_rel_path(item.path)
             if rel is not None:
                 self.recorder.collected_counts[rel] += 1
 
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_fixture_setup(
+        self, fixturedef: Any, request: Any  # noqa: ARG002
+    ) -> Generator[None, None, None]:
+        if self.recorder.is_controller:
+            yield
+            return
+        key = self._fixture_key(fixturedef)
+        if key is None:
+            yield
+            return
+        deps = self.recorder._shared_fixture_deps.setdefault(key, _SharedFixtureDeps())
+        deps.py_files.add(key[0])
+        self.recorder._fixture_stack.append(deps)
+        # Re-arm PY_START so modules already executed by an earlier fixture or
+        # test in the same worker are still attributed to this shared fixture.
+        self.recorder._restart_monitoring()
+        try:
+            yield
+        finally:
+            if self.recorder._fixture_stack and self.recorder._fixture_stack[-1] is deps:
+                self.recorder._fixture_stack.pop()
+
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: pytest.Item) -> None:
-        rel = self.recorder.rel_path(item.path)
+        if self.recorder.is_controller:
+            return
+        rel = self.recorder.repo_rel_path(item.path)
         self.recorder.set_current_file(rel)
+        if rel is None:
+            return
+        # Inherit dependencies of any already-constructed session/package repo
+        # fixture requested by this test (since pytest reuses `cached_result`
+        # without re-running `pytest_fixture_setup` on subsequent test files).
+        fixtureinfo = getattr(item, "_fixtureinfo", None)
+        name2defs = getattr(fixtureinfo, "name2fixturedefs", None)
+        if not isinstance(name2defs, dict):
+            return
+        rec = self.recorder._rec(rel)
+        fixture_names = getattr(fixtureinfo, "names_closure", None) or getattr(
+            item, "fixturenames", ()
+        )
+        for argname in fixture_names:
+            for fdef in name2defs.get(argname, ()):
+                key = self._fixture_key(fdef)
+                if key is None:
+                    continue
+                shared = self.recorder._shared_fixture_deps.get(key)
+                if shared is not None:
+                    rec.py_files |= shared.py_files
+                    rec.data_files |= shared.data_files
+                    rec.dir_deps |= shared.dir_deps
+                    for reason in shared.taint_reasons:
+                        rec.taint(reason)
+                elif getattr(fdef, "cached_result", None) is not None:
+                    rec.taint(f"unobserved_shared_fixture:{argname}")
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_call(self, item: pytest.Item) -> None:
-        rel = self.recorder.rel_path(item.path)
+        if self.recorder.is_controller:
+            return
+        rel = self.recorder.repo_rel_path(item.path)
         if self.recorder._current_file != rel:
             self.recorder.set_current_file(rel)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_teardown(self, item: pytest.Item) -> None:
-        rel = self.recorder.rel_path(item.path)
+        if self.recorder.is_controller:
+            return
+        rel = self.recorder.repo_rel_path(item.path)
         if self.recorder._current_file != rel:
             self.recorder.set_current_file(rel)
 
@@ -548,12 +894,16 @@ class _TestCachePlugin:
         fspath = getattr(report, "fspath", None)
         if not fspath:
             return
-        rel = self.recorder.rel_path(fspath)
+        rel = self.recorder.repo_rel_path(fspath)
         if rel is None:
             return
         rec = self.recorder._rec(rel)
-        rec.duration_s += float(getattr(report, "duration", 0.0) or 0.0)
         nodeid = str(getattr(report, "nodeid", ""))
+        if self.recorder.is_controller:
+            if report.failed:
+                rec.failed_nodes.add(nodeid)
+            return
+        rec.duration_s += float(getattr(report, "duration", 0.0) or 0.0)
         if report.failed:
             rec.failed_nodes.add(nodeid)
             rec.passed_nodes.discard(nodeid)
@@ -581,11 +931,18 @@ def pytest_configure(config: pytest.Config) -> None:
     repo_root_env = os.environ.get(REPO_ROOT_ENV, "").strip()
     repo_root = Path(repo_root_env) if repo_root_env else Path(str(config.rootpath))
     workerinput = getattr(config, "workerinput", None)
-    worker_id = (
-        str(workerinput.get("workerid", "main")) if isinstance(workerinput, dict) else "main"
+    is_worker = isinstance(workerinput, dict)
+    numprocesses = getattr(config.option, "numprocesses", None)
+    is_controller = (not is_worker) and (
+        config.pluginmanager.hasplugin("dsession")
+        or (numprocesses is not None and str(numprocesses).strip() not in ("", "0"))
     )
+    worker_id = str(workerinput.get("workerid", "main")) if is_worker else "main"
     recorder = _DependencyRecorder(
-        repo_root=repo_root, record_dir=Path(record_dir), worker_id=worker_id
+        repo_root=repo_root,
+        record_dir=Path(record_dir),
+        worker_id=worker_id,
+        is_controller=is_controller,
     )
     plugin = _TestCachePlugin(recorder)
     config.pluginmanager.register(plugin, name="lop_test_cache_recorder")

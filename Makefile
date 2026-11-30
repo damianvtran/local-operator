@@ -154,13 +154,18 @@ test-affected: ## Run the tests this branch's diff affects; print PR evidence
 # files whose exact runtime + top-level-import + data + directory + env inputs are
 # unchanged skip instantly; GUARD_TESTS, subprocess/walk tests, tests/e2e/, and
 # any edited/impacted test always run. Pass TESTS="tests/unit/..." to target a
-# directory or file; default runs the branch's affected selection.
+# directory or file, NO_CACHE=1 to bypass lookup, and PYTEST_ARGS="-k ..." for
+# extra pytest flags; default runs the branch's affected selection.
 test-cached: ## Run unit tests with cross-branch content-addressed caching
-	@if [ -n "$(TESTS)" ]; then \
-		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python $(TESTS); \
+	@extra_flags=""; \
+	if [ -n "$(NO_CACHE)" ] && [ "$(NO_CACHE)" != "0" ]; then extra_flags="--no-cache"; fi; \
+	pytest_tail=""; \
+	if [ -n "$(PYTEST_ARGS)" ]; then pytest_tail="-- $(PYTEST_ARGS)"; fi; \
+	if [ -n "$(TESTS)" ]; then \
+		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python $$extra_flags $(TESTS) $$pytest_tail; \
 	else \
 		base="$$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse origin/main)"; \
-		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python --affected --since "$$base"; \
+		.venv/bin/python scripts/test_cache.py run --python .venv/bin/python $$extra_flags --affected --since "$$base" $$pytest_tail; \
 	fi
 
 # RE-ARM THE MERGE GATE on PR=<number>.

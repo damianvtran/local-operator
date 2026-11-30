@@ -5145,8 +5145,9 @@ unit tests with the shared cross-worktree cache
   test mentioning or triggering a subprocess/fork/exec (`sys.addaudithook`),
   repo-walk/manifest/snapshot/version-metadata tests, repo-tree writers
   (`test-artifacts/**`), partial runs (`-k`, `-m`, `--deselect`, `path::node`),
-  and failing tests (which actively evict stale entries). Pass `--no-cache` to
-  bypass lookup explicitly.
+  and failing tests (which actively evict stale entries). Bypass lookup
+  explicitly with `NO_CACHE=1 make test-cached` (or
+  `python scripts/test_cache.py run --no-cache ...`).
 
 ### Test authoring rules
 

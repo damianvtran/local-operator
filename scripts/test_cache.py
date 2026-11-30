@@ -114,12 +114,15 @@ REPO_ROOT_ENV = "LOP_TEST_CACHE_REPO_ROOT"
 GLOBAL_INFRA_FILES: tuple[str, ...] = (
     "conftest.py",
     "tests/conftest.py",
+    "tests/unit/conftest.py",
+    "tests/ci_order_owned_first.py",
     "tests/ci_test_cache.py",
     "scripts/test_cache.py",
     "tests/shard_memory_dump.py",
     "tests/shard_stall_watchdog.py",
     "tests/tree_identity.py",
 )
+_GLOBAL_CONFTEST_FILES = frozenset({"conftest.py", "tests/conftest.py", "tests/unit/conftest.py"})
 
 #: Static source patterns that immediately classify a unit test file as
 #: uncacheable (fail-closed) before consulting or writing the cache.
@@ -209,14 +212,17 @@ def _normalized_pyproject_bytes(path: Path) -> bytes:
 
 def _installed_distributions_fingerprint(python_exe: str | None = None) -> str:
     """Hash installed third-party dist versions (excluding `local-operator`)."""
-    if python_exe and os.path.realpath(python_exe) != os.path.realpath(sys.executable):
+    # Compare abspath (NOT realpath): distinct venvs often symlink to the same
+    # base CPython binary, so realpath would collapse two venvs with different
+    # site-packages onto the caller's distributions.
+    if python_exe and os.path.abspath(python_exe) != os.path.abspath(sys.executable):
         probe = (
-            "import importlib.metadata, json; "
-            "rows = sorted(((d.metadata.get('Name') or '').lower(), d.version) "
+            "import importlib.metadata, json, sys; "
+            "rows = sorted(((d.metadata.get('Name') or '').lower(), str(d.version)) "
             "for d in importlib.metadata.distributions() "
             "if (d.metadata.get('Name') or '').lower() "
             "not in ('', 'local-operator', 'local_operator')); "
-            "print(json.dumps(rows))"
+            "sys.stdout.write(json.dumps(rows, separators=(',', ':')))"
         )
         res = subprocess.run(
             [python_exe, "-c", probe],
@@ -237,7 +243,7 @@ def _installed_distributions_fingerprint(python_exe: str | None = None) -> str:
 
 
 def _python_major_minor(python_exe: str | None = None) -> tuple[int, int]:
-    if python_exe and os.path.realpath(python_exe) != os.path.realpath(sys.executable):
+    if python_exe and os.path.abspath(python_exe) != os.path.abspath(sys.executable):
         res = subprocess.run(
             [python_exe, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
             capture_output=True,
@@ -379,10 +385,19 @@ class _RepoHasher:
         dep_files: Sequence[str],
         dep_dirs: Sequence[str],
         pkg_data_trees: Sequence[str],
+        *,
+        test_rel: str = "",
     ) -> str | None:
         """Compute exact entry digest, or None if ANY dependency is missing."""
         h = hashlib.sha256()
         h.update(f"env={env_key}\n".encode("ascii"))
+        if test_rel:
+            # Bind presence/content of every ancestor conftest.py / __init__.py
+            # slot (even currently absent ones) so creating a new ancestor
+            # conftest.py immediately invalidates cached leaf tests below it.
+            for slot in _ancestor_test_slots(test_rel):
+                sh = self.file_hash(slot)
+                h.update(f"a:{slot}={sh if sh is not None else '<missing>'}\n".encode("utf-8"))
         for rel in dep_files:
             fh = self.file_hash(rel)
             if fh is None:
@@ -474,7 +489,14 @@ class _TopLevelImportResolver:
             return True
         return False
 
-    def _collect_stmts(self, stmts: Sequence[ast.stmt], src_rel: str, out: set[str]) -> None:
+    def _collect_stmts(
+        self,
+        stmts: Sequence[ast.stmt],
+        src_rel: str,
+        out: set[str],
+        *,
+        include_type_checking: bool = False,
+    ) -> None:
         for node in stmts:
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -487,17 +509,96 @@ class _TopLevelImportResolver:
                     [alias.name for alias in node.names],
                 )
             elif isinstance(node, ast.If):
-                if not self._is_type_checking_guard(node.test):
-                    self._collect_stmts(node.body, src_rel, out)
-                self._collect_stmts(node.orelse, src_rel, out)
+                if include_type_checking or not self._is_type_checking_guard(node.test):
+                    self._collect_stmts(
+                        node.body,
+                        src_rel,
+                        out,
+                        include_type_checking=include_type_checking,
+                    )
+                self._collect_stmts(
+                    node.orelse,
+                    src_rel,
+                    out,
+                    include_type_checking=include_type_checking,
+                )
             elif isinstance(node, ast.Try):
-                self._collect_stmts(node.body, src_rel, out)
+                self._collect_stmts(
+                    node.body, src_rel, out, include_type_checking=include_type_checking
+                )
                 for handler in node.handlers:
-                    self._collect_stmts(handler.body, src_rel, out)
-                self._collect_stmts(node.orelse, src_rel, out)
-                self._collect_stmts(node.finalbody, src_rel, out)
+                    self._collect_stmts(
+                        handler.body, src_rel, out, include_type_checking=include_type_checking
+                    )
+                self._collect_stmts(
+                    node.orelse, src_rel, out, include_type_checking=include_type_checking
+                )
+                self._collect_stmts(
+                    node.finalbody, src_rel, out, include_type_checking=include_type_checking
+                )
             elif isinstance(node, (ast.With, ast.For)):
-                self._collect_stmts(node.body, src_rel, out)
+                self._collect_stmts(
+                    node.body, src_rel, out, include_type_checking=include_type_checking
+                )
+
+    def _collect_pep562_targets(self, tree: ast.Module, src_rel: str, out: set[str]) -> None:
+        """Resolve lazy re-export targets for PEP 562 ``def __getattr__`` modules."""
+        getattr_fn = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "__getattr__"
+            ),
+            None,
+        )
+        if getattr_fn is None:
+            return
+        # Collect imports in `if TYPE_CHECKING:` blocks and inside `__getattr__`,
+        # plus dotted/relative module string constants used by `_EXPORTS` maps
+        # or `importlib.import_module(".submod", __name__)`.
+        self._collect_stmts(tree.body, src_rel, out, include_type_checking=True)
+        for subnode in ast.walk(getattr_fn):
+            if isinstance(subnode, ast.Import):
+                for alias in subnode.names:
+                    out |= self._resolve(src_rel, alias.name, 0, ())
+            elif isinstance(subnode, ast.ImportFrom):
+                out |= self._resolve(
+                    src_rel,
+                    subnode.module or "",
+                    subnode.level,
+                    [alias.name for alias in subnode.names],
+                )
+        for subnode in ast.walk(tree):
+            if not (isinstance(subnode, ast.Constant) and isinstance(subnode.value, str)):
+                continue
+            val = subnode.value.strip()
+            if not val or " " in val or "\n" in val:
+                continue
+            if val.startswith("."):
+                dots = len(val) - len(val.lstrip("."))
+                mod_tail = val[dots:]
+                if mod_tail:
+                    out |= self._resolve(src_rel, mod_tail, dots, ())
+            elif val in self._mod_to_file:
+                out |= self._resolve(src_rel, val, 0, ())
+            elif "." not in val and src_rel.endswith("/__init__.py"):
+                # Handle `_EXPORTS = {"NAME": ("registry", "NAME")}` sibling refs.
+                pkg_mod = self._file_to_mod.get(src_rel, "")
+                if pkg_mod:
+                    cand = f"{pkg_mod}.{val}"
+                    if cand in self._mod_to_file:
+                        out.add(self._mod_to_file[cand])
+
+    def _ancestor_pkg_inits(self, rel: str) -> set[str]:
+        """Return existing ancestor package ``__init__.py`` files for ``rel``."""
+        out: set[str] = set()
+        cur = Path(rel).parent
+        while str(cur) not in ("", "."):
+            init_rel = (cur / "__init__.py").as_posix()
+            if init_rel != rel and init_rel in self._file_to_mod:
+                out.add(init_rel)
+            cur = cur.parent
+        return out
 
     def direct_top_level_imports(self, rel: str) -> frozenset[str]:
         cached = self._direct_cache.get(rel)
@@ -514,20 +615,29 @@ class _TopLevelImportResolver:
             return frozenset()
         deps: set[str] = set()
         self._collect_stmts(tree.body, rel, deps)
+        self._collect_pep562_targets(tree, rel, deps)
+        deps |= self._ancestor_pkg_inits(rel)
         deps.discard(rel)
-        # Never expand `tests/conftest.py` (it is in `env_key` globally and its
-        # fixture helpers are captured on demand by runtime tracing).
-        deps.discard("tests/conftest.py")
-        deps.discard("conftest.py")
+        # Never expand global conftests (they are in `env_key` globally and
+        # their fixture helpers are captured on demand by runtime tracing).
+        deps -= _GLOBAL_CONFTEST_FILES
         res = frozenset(deps)
         self._direct_cache[rel] = res
         return res
 
     def expand_closure(self, seed_py_files: Sequence[str]) -> set[str]:
-        seen: set[str] = set(seed_py_files)
-        stack: list[str] = [
-            f for f in seed_py_files if f not in ("conftest.py", "tests/conftest.py")
-        ]
+        seen: set[str] = set()
+        stack: list[str] = []
+        for f in seed_py_files:
+            if f not in seen:
+                seen.add(f)
+                if f not in _GLOBAL_CONFTEST_FILES:
+                    stack.append(f)
+            for init_rel in self._ancestor_pkg_inits(f):
+                if init_rel not in seen:
+                    seen.add(init_rel)
+                    if init_rel not in _GLOBAL_CONFTEST_FILES:
+                        stack.append(init_rel)
         while stack:
             cur = stack.pop()
             for dep in self.direct_top_level_imports(cur):
@@ -537,17 +647,22 @@ class _TopLevelImportResolver:
         return seen
 
 
-def _ancestor_test_files(repo: Path, test_rel: str) -> set[str]:
-    """Return subdir `conftest.py` and `__init__.py` ancestors of ``test_rel``."""
-    out: set[str] = set()
+def _ancestor_test_slots(test_rel: str) -> tuple[str, ...]:
+    """Return every ancestor subdir ``conftest.py`` and ``__init__.py`` slot for ``test_rel``."""
+    slots: list[str] = []
     cur = Path(test_rel).parent
     while str(cur) not in ("", "."):
         for special in ("conftest.py", "__init__.py"):
             cand = (cur / special).as_posix()
-            if cand not in ("conftest.py", "tests/conftest.py") and (repo / cand).is_file():
-                out.add(cand)
+            if cand not in _GLOBAL_CONFTEST_FILES:
+                slots.append(cand)
         cur = cur.parent
-    return out
+    return tuple(sorted(set(slots)))
+
+
+def _ancestor_test_files(repo: Path, test_rel: str) -> set[str]:
+    """Return existing subdir `conftest.py` and `__init__.py` ancestors of ``test_rel``."""
+    return {slot for slot in _ancestor_test_slots(test_rel) if (repo / slot).is_file()}
 
 
 def _touched_pkg_data_trees(repo: Path, dep_py_files: Sequence[str]) -> list[str]:
@@ -557,10 +672,8 @@ def _touched_pkg_data_trees(repo: Path, dep_py_files: Sequence[str]) -> list[str
         if not rel.startswith("local_operator/"):
             continue
         parts = rel.split("/")
-        if len(parts) >= 3:
-            subpkg = f"local_operator/{parts[1]}"
-            if subpkg != "local_operator/mobile" or (len(parts) >= 4 and parts[2] != "web"):
-                subpkgs.add(subpkg)
+        if len(parts) >= 3 and not rel.startswith("local_operator/mobile/web/"):
+            subpkgs.add(f"local_operator/{parts[1]}")
     out: list[str] = []
     for tree in sorted(subpkgs):
         root = repo / tree
@@ -636,6 +749,19 @@ def load_store(cache_path: Path) -> dict[str, Any]:
     return data
 
 
+def _safe_float(value: Any, default: float | None = None) -> float | None:
+    """Parse finite numeric values fail-open; reject booleans and corrupt strings."""
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if num != num or num in (float("inf"), float("-inf")):
+        return default
+    return num
+
+
 def _compact_and_save_store(
     cache_path: Path,
     store: dict[str, Any],
@@ -645,14 +771,15 @@ def _compact_and_save_store(
     """Prune stale entries, re-intern path indices, and write atomically."""
     now = time.time()
     cutoff = now - max(prune_days, 1) * 86400
-    old_paths: list[str] = store.get("paths", [])
+    old_paths_raw = store.get("paths", [])
+    old_paths: list[str] = [p for p in old_paths_raw if isinstance(p, str)]
 
-    # Prune old entries & drop empty files/envs.
+    # Prune old/corrupt entries & drop empty files/envs.
     envs_raw: dict[str, Any] = store.get("envs", {})
     env_latest_ts: list[tuple[float, str]] = []
     cleaned_envs: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for env_key, env_obj in envs_raw.items():
-        if not isinstance(env_obj, dict):
+        if not isinstance(env_key, str) or not isinstance(env_obj, dict):
             continue
         files_map = env_obj.get("files", {})
         if not isinstance(files_map, dict):
@@ -660,20 +787,21 @@ def _compact_and_save_store(
         new_files: dict[str, list[dict[str, Any]]] = {}
         latest = 0.0
         for test_rel, entries in files_map.items():
-            if not isinstance(entries, list):
+            if not isinstance(test_rel, str) or not isinstance(entries, list):
                 continue
-            kept = [
-                e
-                for e in entries
-                if isinstance(e, dict)
-                and float(e.get("recorded_at", 0.0)) >= cutoff
-                and isinstance(e.get("digest"), str)
-            ]
-            kept.sort(key=lambda e: float(e.get("recorded_at", 0.0)), reverse=True)
-            kept = kept[:MAX_ENTRIES_PER_FILE]
-            if kept:
-                new_files[test_rel] = kept
-                latest = max(latest, float(kept[0].get("recorded_at", 0.0)))
+            kept_pairs: list[tuple[float, dict[str, Any]]] = []
+            for e in entries:
+                if not isinstance(e, dict) or not isinstance(e.get("digest"), str):
+                    continue
+                rec_ts = _safe_float(e.get("recorded_at"))
+                if rec_ts is None or rec_ts < cutoff:
+                    continue
+                kept_pairs.append((rec_ts, e))
+            kept_pairs.sort(key=lambda pair: pair[0], reverse=True)
+            kept_pairs = kept_pairs[:MAX_ENTRIES_PER_FILE]
+            if kept_pairs:
+                new_files[test_rel] = [pair[1] for pair in kept_pairs]
+                latest = max(latest, kept_pairs[0][0])
         if new_files:
             cleaned_envs[env_key] = new_files
             env_latest_ts.append((latest, env_key))
@@ -698,7 +826,7 @@ def _compact_and_save_store(
             return []
         res: list[str] = []
         for item in raw_list:
-            if isinstance(item, int) and 0 <= item < len(old_paths):
+            if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < len(old_paths):
                 res.append(old_paths[item])
             elif isinstance(item, str):
                 res.append(item)
@@ -710,14 +838,16 @@ def _compact_and_save_store(
         for test_rel, entries in sorted(cleaned_envs[env_key].items()):
             re_entries: list[dict[str, Any]] = []
             for e in entries:
+                dur = _safe_float(e.get("duration_s", 0.0), default=0.0)
+                rec_ts = _safe_float(e.get("recorded_at", now), default=now)
                 re_entries.append(
                     {
                         "digest": e["digest"],
                         "f": [intern(p) for p in decode_list(e.get("f", []))],
                         "d": [intern(p) for p in decode_list(e.get("d", []))],
                         "p": [intern(p) for p in decode_list(e.get("p", []))],
-                        "duration_s": round(float(e.get("duration_s", 0.0)), 4),
-                        "recorded_at": round(float(e.get("recorded_at", now)), 2),
+                        "duration_s": round(dur if dur is not None else 0.0, 4),
+                        "recorded_at": round(rec_ts if rec_ts is not None else now, 2),
                     }
                 )
             re_files[test_rel] = re_entries
@@ -731,7 +861,18 @@ def _compact_and_save_store(
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(final, separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp, cache_path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, cache_path)
+            return
+        except (PermissionError, OSError):
+            if attempt < 4:
+                time.sleep(0.02 * (attempt + 1))
+    # Fail open if a concurrent Windows writer still holds the target file.
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 @dataclass(frozen=True)
@@ -788,9 +929,12 @@ def filter_targets(
                 pkg_trees = [paths_table[i] for i in entry.get("p", ())]
             except (IndexError, TypeError):
                 continue
-            current_digest = hasher.entry_digest(env_key, dep_files, dep_dirs, pkg_trees)
+            current_digest = hasher.entry_digest(
+                env_key, dep_files, dep_dirs, pkg_trees, test_rel=target
+            )
             if current_digest is not None and current_digest == expected_digest:
-                matched_duration = float(entry.get("duration_s", 0.0) or 0.0)
+                dur = _safe_float(entry.get("duration_s", 0.0), default=0.0)
+                matched_duration = dur if dur is not None else 0.0
                 break
         if matched_duration is not None:
             hits.append(target)
@@ -866,8 +1010,17 @@ def merge_fragments(
             if isinstance(rel, str):
                 partial_all.add(rel)
         global_taint = bool(frag.get("global_taint_reason"))
+        is_controller = bool(frag.get("is_controller"))
         for rel, info in (frag.get("files") or {}).items():
             if not isinstance(rel, str) or not isinstance(info, dict):
+                continue
+            agg_failed.setdefault(rel, set()).update(info.get("failed_nodes") or ())
+            if is_controller:
+                # Controller fragments only carry failures/metadata; never trust
+                # them for passed_nodes, py_files, or duration_s (a crashed
+                # worker's missing fragment must fail closed).
+                if global_taint or bool(info.get("tainted")):
+                    agg_tainted[rel] = True
                 continue
             agg_py.setdefault(rel, set()).update(info.get("py_files") or ())
             agg_data.setdefault(rel, set()).update(info.get("data_files") or ())
@@ -877,10 +1030,8 @@ def merge_fragments(
             )
             agg_passed.setdefault(rel, set()).update(info.get("passed_nodes") or ())
             agg_skipped.setdefault(rel, set()).update(info.get("skipped_nodes") or ())
-            agg_failed.setdefault(rel, set()).update(info.get("failed_nodes") or ())
-            agg_duration[rel] = agg_duration.get(rel, 0.0) + float(
-                info.get("duration_s", 0.0) or 0.0
-            )
+            dur = _safe_float(info.get("duration_s", 0.0), default=0.0)
+            agg_duration[rel] = agg_duration.get(rel, 0.0) + (dur if dur is not None else 0.0)
 
     if read_ok == 0:
         return MergeStats(0, 0, 0, 0, 0, 0, env_key)
@@ -918,17 +1069,19 @@ def merge_fragments(
             skipped_incomplete += 1
             continue
 
-        seed_py = sorted((runtime_py | {rel}) - {"conftest.py", "tests/conftest.py"})
-        expanded_py = resolver.expand_closure(seed_py)
         ancestors = _ancestor_test_files(repo, rel)
+        seed_py = sorted((runtime_py | ancestors | {rel}) - _GLOBAL_CONFTEST_FILES)
+        expanded_py = resolver.expand_closure(seed_py)
         dep_files = sorted(
             f
             for f in (expanded_py | ancestors | agg_data.get(rel, set()))
-            if f not in ("conftest.py", "tests/conftest.py") and (repo / f).is_file()
+            if f not in _GLOBAL_CONFTEST_FILES and (repo / f).is_file()
         )
-        dep_dirs = sorted(d for d in agg_dirs.get(rel, set()) if (repo / d).is_dir())
+        dep_dirs = sorted(
+            d for d in agg_dirs.get(rel, set()) if (repo if d in ("", ".") else (repo / d)).is_dir()
+        )
         pkg_trees = _touched_pkg_data_trees(repo, list(expanded_py))
-        digest = hasher.entry_digest(env_key, dep_files, dep_dirs, pkg_trees)
+        digest = hasher.entry_digest(env_key, dep_files, dep_dirs, pkg_trees, test_rel=rel)
         if digest is None:
             skipped_incomplete += 1
             continue
@@ -1009,9 +1162,13 @@ def _expand_local_targets(repo: Path, raw_targets: Sequence[str]) -> list[str]:
         p = Path(raw)
         abs_p = p if p.is_absolute() else (repo / p)
         if abs_p.is_dir():
-            for f in sorted(abs_p.rglob("test_*.py")):
+            candidates = sorted({*abs_p.rglob("test_*.py"), *abs_p.rglob("*_test.py")})
+            for f in candidates:
                 if f.is_file():
-                    rel = f.relative_to(repo).as_posix()
+                    try:
+                        rel = f.relative_to(repo).as_posix()
+                    except ValueError:
+                        continue
                     if not rel.startswith("tests/e2e/"):
                         add(rel)
         elif abs_p.is_file():
@@ -1071,8 +1228,10 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 
 def _cmd_stats(args: argparse.Namespace) -> int:
     repo = Path(args.root).resolve()
-    cache_path = Path(args.cache) if args.cache else default_cache_path()
-    env_key = compute_env_key(repo, python_exe=args.python)
+    python_exe = args.python or None
+    py_ver = _python_major_minor(python_exe)
+    cache_path = Path(args.cache) if args.cache else default_cache_path(python_version=py_ver)
+    env_key = compute_env_key(repo, python_exe=python_exe)
     if not cache_path.is_file():
         print(f"test-cache stats: no cache file at {cache_path} (env={env_key[:12]})")
         return 0
@@ -1090,7 +1249,9 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_clear(args: argparse.Namespace) -> int:
-    cache_path = Path(args.cache) if args.cache else default_cache_path()
+    python_exe = getattr(args, "python", None) or None
+    py_ver = _python_major_minor(python_exe)
+    cache_path = Path(args.cache) if args.cache else default_cache_path(python_version=py_ver)
     if cache_path.exists():
         cache_path.unlink()
         print(f"test-cache clear: removed {cache_path}")
@@ -1197,7 +1358,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 RECORD_DIR_ENV: str(frag_dir),
                 REPO_ROOT_ENV: str(repo),
             }
-            if "TMPDIR" in os.environ:
+            if sys.platform == "win32":
+                iso_tmp = Path(tmp_root) / "tmp"
+                iso_tmp.mkdir(parents=True, exist_ok=True)
+                for key in (
+                    "SYSTEMROOT",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "WINDIR",
+                    "OS",
+                    "PROCESSOR_ARCHITECTURE",
+                    "NUMBER_OF_PROCESSORS",
+                    "SYSTEMDRIVE",
+                ):
+                    if key in os.environ:
+                        env[key] = os.environ[key]
+                env["USERPROFILE"] = str(iso_home)
+                env["APPDATA"] = str(iso_home / "AppData" / "Roaming")
+                env["LOCALAPPDATA"] = str(iso_home / "AppData" / "Local")
+                env["TEMP"] = str(iso_tmp)
+                env["TMP"] = str(iso_tmp)
+            elif "TMPDIR" in os.environ:
                 env["TMPDIR"] = os.environ["TMPDIR"]
         else:
             env = dict(os.environ)
@@ -1255,6 +1436,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pc = sub.add_parser("clear", help="Delete the local cache file.")
     pc.add_argument("--cache", default="", help="Optional explicit cache JSON path.")
+    pc.add_argument("--python", default=None, help="Target Python interpreter.")
     pc.set_defaults(func=_cmd_clear)
 
     pr = sub.add_parser("run", help="Run unit tests with cross-branch local caching.")
@@ -1271,16 +1453,24 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--isolate", action=argparse.BooleanOptionalAction, default=True)
     pr.add_argument("--root", default=".", help="Repository root.")
     pr.add_argument("--prune-days", type=int, default=DEFAULT_PRUNE_DAYS)
-    pr.add_argument(
-        "pytest_args", nargs=argparse.REMAINDER, help="Extra args after `--` for pytest."
-    )
     pr.set_defaults(func=_cmd_run)
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # Split on `--` BEFORE argparse so `run <target> -- -k <expr>` never lets
+    # `targets` (`nargs="*"`) swallow post-`--` pytest flags.
+    if "--" in raw:
+        idx = raw.index("--")
+        pre_dash = raw[:idx]
+        post_dash = raw[idx + 1 :]
+    else:
+        pre_dash = raw
+        post_dash = []
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(pre_dash)
+    args.pytest_args = post_dash
     return int(args.func(args))
 
 
