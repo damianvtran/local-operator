@@ -121,7 +121,10 @@ THE CHANNEL OPS work the conversation domain AS THIS SESSION'S AGENT:
   ``channel_thread``. A root with replies carries the hub's ``reply_count`` and
   ``last_reply_at``, and the model copy carries a one-line thread note (after
   the head, before the page) naming those roots, so a gap in the timeline is
-  not mistaken for a lost message.
+  not mistaken for a lost message. In history and thread, a row's ``file_read``
+  reports this read's file availability, separately from its body. When
+  ``file_read.content`` is ``trailing_file_blocks``, read the untrusted file
+  blocks after the JSON; the descriptors in the JSON are not the file text.
 
 - **react** — set an emoji on an admitted conversation message (or remove it
   with ``remove=true``). ``emoji`` is a Unicode emoji or a Slack/GitHub
@@ -336,7 +339,13 @@ CONVERSATION_READ_DEFAULT_LIMIT = 20
 #: is the hub's per-recipient delivery rollup for the sender's UI. Nothing reads
 #: either from the model text: the transcript renderers (``harness/rows.py``
 #: ``_bridge_json_tail``) parse ``details["content"]``, which keeps the raw page.
-_MODEL_PAGE_DROPPED_ROW_KEYS = frozenset({"body_hash", "sender_delivery_summary"})
+_MODEL_PAGE_DROPPED_ROW_KEYS = frozenset(
+    {"body_hash", "sender_delivery_summary", "file_read", "files", "files_hash"}
+)
+
+# Per-row outcomes keyed by object identity, not by the untrusted page's IDs:
+# a duplicate row ID must not inherit a different row's context-read outcome.
+_FileReadStates = dict[int, dict[str, str]]
 
 
 def _conversation_read_limit(params: Any) -> int:
@@ -347,19 +356,35 @@ def _conversation_read_limit(params: Any) -> int:
     return CONVERSATION_READ_DEFAULT_LIMIT
 
 
-def _model_page_json(result: Any) -> str:
-    """Serialise a channel read's page for the MODEL, compactly and without
-    per-row fields it cannot use.
+def _model_page_json(result: Any, file_states: _FileReadStates) -> str:
+    """Serialise the MODEL page and attach locally derived file-read outcomes.
 
-    Never mutates ``result`` (``details`` keeps the raw page). Compact
+    Never mutates ``result`` (``details`` keeps the original page). Compact
     separators drop ~2 bytes per key and item; ``json.loads`` reads the same
     structure, so any parser of the text is unaffected.
     """
 
+    from .agent_file_reads import parse_file_descriptors
+
     def _row(row: Any) -> Any:
-        if isinstance(row, dict) and _MODEL_PAGE_DROPPED_ROW_KEYS.intersection(row):
-            return {k: v for k, v in row.items() if k not in _MODEL_PAGE_DROPPED_ROW_KEYS}
-        return row
+        if not isinstance(row, dict):
+            return row
+        projected = {k: v for k, v in row.items() if k not in _MODEL_PAGE_DROPPED_ROW_KEYS}
+        descriptors = parse_file_descriptors(row.get("files"))
+        if descriptors:
+            projected["files"] = [
+                {
+                    "id": d.id,
+                    "class": d.file_class,
+                    "size": d.size,
+                    "state": d.state,
+                    "mime": d.mime,
+                }
+                for d in descriptors
+            ]
+        if (state := file_states.get(id(row))) is not None:
+            projected["file_read"] = state
+        return projected
 
     page = result
     if isinstance(result, dict):
@@ -4576,9 +4601,10 @@ async def execute_bridge(
         images = await _history_images(runtime, channel_id, result, endpoint_id, restored)
         # Generic files ride the SAME read: the descriptors come from the page the hub
         # just returned, and the bytes are fetched here (see _history_files). They join
-        # the tool result as their own untrusted blocks rather than inside the page, so
-        # the JSON page a model parses stays byte-identical to what the hub served.
-        files = await _history_files(runtime, channel_id, result, endpoint_id)
+        # the tool result as their own untrusted blocks. JSON-only readers get
+        # the outcome and a pointer to the trailing blocks, not the bytes.
+        file_states: _FileReadStates = {}
+        files = await _history_files(runtime, channel_id, result, endpoint_id, file_states)
         resolved_keys: dict[str, Any] = (
             resolution.result_keys(resolved_from_name) if resolution is not None else {}
         )
@@ -4596,12 +4622,11 @@ async def execute_bridge(
                 # The thread note is one line between the head and the blank
                 # line, MODEL copy only: every reader of these strings (the row
                 # renderers on ``content``, tests on this copy) splits on the
-                # first blank line and parses the rest as the page, so the note
-                # must sit before it, and the page stays byte-identical. The note
-                # is addressed to the model (see _thread_replies_note).
+                # first blank line to locate the page, so the note sits before
+                # it. It is addressed to the model (see _thread_replies_note).
                 f"{BRIDGE_BODY_READ_HEAD}"
                 + (f"\n{note}" if (note := _thread_replies_note(result, channel_id)) else "")
-                + f"\n\n{_model_page_json(result)}",
+                + f"\n\n{_model_page_json(result, file_states)}",
                 files,
             ),
             _IMAGES_KEY: images,
@@ -4651,7 +4676,10 @@ async def execute_bridge(
         images = await _history_images(
             runtime, channel_id, {"messages": thread_rows}, endpoint_id, restored
         )
-        files = await _history_files(runtime, channel_id, {"messages": thread_rows}, endpoint_id)
+        file_states = {}
+        files = await _history_files(
+            runtime, channel_id, {"messages": thread_rows}, endpoint_id, file_states
+        )
         return {
             "ok": True,
             "state": "ok",
@@ -4661,7 +4689,7 @@ async def execute_bridge(
             # "bytes never ride details" is the rule the raw page has to keep.
             "content": f"{BRIDGE_BODY_READ_HEAD}\n\n{json.dumps(result, ensure_ascii=False)}",
             _INLINE_DATA_KEY: _with_files(
-                f"{BRIDGE_BODY_READ_HEAD}\n\n{_model_page_json(result)}",
+                f"{BRIDGE_BODY_READ_HEAD}\n\n{_model_page_json(result, file_states)}",
                 files,
             ),
             _IMAGES_KEY: images,
@@ -5125,8 +5153,12 @@ async def _history_files(
     channel_id: str,
     page: Any,
     endpoint_id: str,
+    file_states: _FileReadStates | None = None,
 ) -> list[str]:
     """Per message carrying GENERIC FILES: one untrusted caption, then the text.
+
+    The optional states are for the model's JSON view only. They describe the
+    read that actually ran, not a grant guessed from a count or descriptor.
 
     WHY A FRESH CONTEXT FETCH. The hub lists file descriptors to an agent only after an
     ``allow`` bound to the message's ``files_hash``, and serves ``purpose=context`` bytes
@@ -5156,20 +5188,23 @@ async def _history_files(
     """
 
     from .agent_file_reads import (
+        FILE_PROJECTION_BLOCKED,
         FILE_READ_MAX_BYTES_PER_FILE,
         FILE_READ_MAX_BYTES_TOTAL,
         FILE_READ_MAX_FILES,
         FileRejected,
         context_caption,
-        digest_file,
         fetch_plan,
         files_admission_hash,
+        model_file_text,
         parse_file_descriptors,
+        withheld_marker,
     )
 
     if not isinstance(page, dict) or not isinstance(page.get("messages"), list):
         return []
     _strip_display_names(page)
+    states = file_states if file_states is not None else {}
     blocks: list[str] = []
     budget = FILE_READ_MAX_BYTES_TOTAL
     remaining = FILE_READ_MAX_FILES
@@ -5183,6 +5218,7 @@ async def _history_files(
             # A malformed descriptor set (or an id the transport would refuse): the
             # message still reads, the files are stated as unreadable. Never a raise —
             # a bad FILE must not cost the agent the MESSAGE.
+            states[id(message)] = {"state": "unverified"}
             blocks.append(
                 _file_provenance(
                     channel_id,
@@ -5203,6 +5239,16 @@ async def _history_files(
                 # State availability, never invent a screening verdict or infer
                 # BODY admission (reported separately by body_state). A count
                 # grants no authority to fetch; keep this branch metadata-only.
+                body_state = message.get("body_state")
+                if isinstance(message.get("body"), str):
+                    state = "body_readable_files_unavailable"
+                elif isinstance(body_state, dict) and body_state.get("state") == "rejected":
+                    state = "body_rejected"
+                elif isinstance(body_state, dict) and body_state.get("delay") == "transient":
+                    state = "pending"
+                else:
+                    state = "unknown"
+                states[id(message)] = {"state": state}
                 blocks.append(
                     _file_provenance(
                         channel_id,
@@ -5221,6 +5267,7 @@ async def _history_files(
             if recomputed != served:
                 # Only possible on a projection that serves the hash; when it does, a
                 # disagreement is final and nothing is fetched.
+                states[id(message)] = {"state": "unverified"}
                 blocks.append(
                     _file_provenance(
                         channel_id,
@@ -5248,6 +5295,7 @@ async def _history_files(
             else:
                 # Readable, live, and simply past this read's file budget.
                 unread.append((descriptor, "budget_files"))
+        blocked = False
         for descriptor in wanted:
             if min(descriptor.size, FILE_READ_MAX_BYTES_PER_FILE) > budget:
                 # Bound every buffer BEFORE the request: the read's total is a hard
@@ -5266,8 +5314,11 @@ async def _history_files(
                 unread.append((descriptor, "refused"))
                 continue
             try:
-                item = digest_file(descriptor, data)
-            except FileRejected:
+                item = model_file_text(descriptor, data)
+            except FileRejected as failure:
+                if failure.code == FILE_PROJECTION_BLOCKED:
+                    blocked = True
+                    break
                 # Bytes that do not hash to the descriptor are a tamper signal, not a
                 # size limit; saying "over the budget" here would be a false cause.
                 unread.append((descriptor, "unverified"))
@@ -5275,12 +5326,41 @@ async def _history_files(
             budget -= item.shown_bytes
             remaining -= 1
             texts.append(item)
+        if blocked:
+            # The grant covers the set: if a preview is blocked, do not emit
+            # any sibling's bytes, even ones already verified for this read.
+            states[id(message)] = {"state": "withheld_by_local_policy"}
+            blocks.append(
+                _file_provenance(
+                    channel_id, message, [withheld_marker(len(descriptors), "file_policy")], []
+                )
+            )
+            continue
         caption = context_caption(
             texts,
             unread,
             source=f"files for message {message.get('id')} in {channel_id}:",
         )
-        blocks.append(_file_provenance(channel_id, message, caption.splitlines(), texts))
+        block = _file_provenance(channel_id, message, caption.splitlines(), texts)
+        if texts:
+            # The inline-data bound can leave just a notice (or a partial
+            # preview) for this file block. Never call that a complete read.
+            partial = (
+                bool(unread)
+                or any(item.truncated for item in texts)
+                or bound_inline_data_uris(block) is not block
+            )
+            states[id(message)] = {
+                "state": "partial" if partial else "readable",
+                "content": "trailing_file_blocks",
+            }
+        elif any(reason == "unverified" for _descriptor, reason in unread):
+            states[id(message)] = {"state": "unverified"}
+        elif all(reason == "class" for _descriptor, reason in unread):
+            states[id(message)] = {"state": "unsupported"}
+        else:
+            states[id(message)] = {"state": "unavailable"}
+        blocks.append(block)
     return blocks
 
 

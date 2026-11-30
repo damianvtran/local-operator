@@ -63,6 +63,7 @@ __all__ = [
     "digest_file",
     "fetch_plan",
     "files_admission_hash",
+    "model_file_text",
     "parse_file_descriptors",
     "screen_listing",
     "withheld_marker",
@@ -353,6 +354,29 @@ def digest_file(descriptor: FileDescriptor, data: bytes) -> FileText:
     )
 
 
+# Shared by the pre-admission and context paths: even an old grant or an
+# owner bypass does not authorize sending blocked file text to a model.
+FILE_PROJECTION_BLOCKED = "file_projection_blocked"
+
+
+def model_file_text(descriptor: FileDescriptor, data: bytes) -> FileText:
+    """Verify, then apply existing local guards to the exact bounded preview."""
+
+    from .screening import opaque_payload
+    from .secret_guard import credential_classes
+
+    item = digest_file(descriptor, data)
+    try:
+        blocked = bool(credential_classes(item.text) or opaque_payload(item.text))
+    except Exception:
+        # A guard that cannot answer is not permission to send the bytes. Do
+        # not retain scanner errors that could name or quote the matched data.
+        raise FileRejected(FILE_PROJECTION_BLOCKED) from None
+    if blocked:
+        raise FileRejected(FILE_PROJECTION_BLOCKED)
+    return item
+
+
 def fetch_plan(
     descriptors: Sequence[FileDescriptor], *, max_files: int = FILE_READ_MAX_FILES
 ) -> tuple[tuple[FileDescriptor, ...], tuple[FileDescriptor, ...]]:
@@ -479,6 +503,7 @@ _WITHHELD_REASONS = {
     "unadmitted": "not admitted by screening",
     "too_large": "too large to screen in one read",
     "unavailable": "not available to this agent",
+    "file_policy": "not available under local file safety checks",
 }
 
 

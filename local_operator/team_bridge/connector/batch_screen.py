@@ -17,7 +17,7 @@ handler (``handle_conversation_available``) still claims, hash-checks, admits
 with that message's OWN ``body_hash`` and hands off the card, exactly as
 before; it reads this pass's result for its message instead of making a model
 call of its own, and reuses the body read so the hub sees one GET per
-message, not two. A message this pass could not cover (an image message, a
+message, not two. A message this pass could not cover (images or files, a
 fetch failure, a busy account turn, a stale body hash) falls through to the
 handler's unchanged single-message path, whose holds are the fail-closed
 answer. Who is woken is untouched: only screening ORDER and the budget UNIT
@@ -236,12 +236,10 @@ async def prescreen_conversation_refs(
         if fetched is None:
             continue
         state.fetched[(ref.conversation_id, ref.message_id)] = fetched
-        if fetched.attachments is None or fetched.attachments:
-            # Images are never batched: an image verdict must come from the
-            # v3 render that showed the pixels (screening module note). Nor
-            # are descriptors this build cannot parse (``None``): the handler
-            # holds those ``attachments_malformed`` before any screen, so a
-            # batch unit spent on them would buy a receipt nothing admits.
+        if not fetched.body_only:
+            # The batch renderer sees only bodies and can commit a write-once
+            # receipt before the handler sees the attachment sets. Keep the
+            # fetched classification for the handler, but let it decide alone.
             continue
         allocation = allocation_for(ref, fetched.display)
         try:
