@@ -225,27 +225,74 @@ def _session(tmp: Path | None = None) -> Session:
 # --- the corpus, over every surface -----------------------------------------
 
 
+@contextmanager
+def _surface_runner(surface: str, tmp_path: Path) -> Iterator[Callable[[str], str]]:
+    """Yield a per-surface callable reusing one ``Session`` for ``session-hook``.
+
+    For ``session-hook``, ``Session``/``Transcript`` is built once under
+    ``tmp_path`` and given a FRESH ``VariableStore`` (and cleared incident
+    dedupe state) on every case so cases remain strictly isolated while
+    avoiding hundreds of redundant temp dirs and ``Transcript`` creations.
+    Closing ``session.transcript`` on exit avoids leaving open transcript FDs
+    across parametrized runs.
+    """
+    if surface != "session-hook":
+        yield SURFACES[surface]
+        return
+    session = _session(tmp_path / "hook-session")
+
+    def run_hook(text: str) -> str:
+        session._variables = VariableStore(cwd=str(tmp_path))
+        session._reported_shape_incidents.clear()
+        session._pending_shape_incidents.clear()
+        return session._redact_tool_result_text(text)
+
+    try:
+        yield run_hook
+    finally:
+        session.transcript.close()
+
+
 @pytest.mark.parametrize("surface", sorted(SURFACES))
-@pytest.mark.parametrize("case", POSITIVE_CASES, ids=lambda c: c.reason[:44])
 def test_a_credential_shape_is_masked_on_every_surface(
-    surface: str, case: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    surface: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Every positive corpus case is masked on every surface.
+
+    Parametrized by ``surface`` (7 items) looping over ``POSITIVE_CASES`` and
+    collecting ALL failures rather than expanding into ~2,200 separate pytest
+    items whose runtime was 72% autouse conftest setup/teardown.
+    """
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    scrubbed = SURFACES[surface](case.text)
-    assert REDACTION_MARKER in scrubbed, f"{surface} left {case.reason} readable"
-    assert scrubbed != case.text, f"{surface} did not rewrite {case.reason}"
+    failures: list[str] = []
+    with _surface_runner(surface, tmp_path) as runner:
+        for case in POSITIVE_CASES:
+            scrubbed = runner(case.text)
+            if REDACTION_MARKER not in scrubbed:
+                failures.append(f"{surface} left {case.reason} readable")
+            elif scrubbed == case.text:
+                failures.append(f"{surface} did not rewrite {case.reason}")
+    assert not failures, f"{len(failures)} positive shape failure(s) on {surface}:\n" + "\n".join(
+        failures
+    )
 
 
 @pytest.mark.parametrize("surface", sorted(SURFACES))
-@pytest.mark.parametrize("case", NEGATIVE_CASES, ids=lambda c: c.reason[:44])
 def test_ordinary_text_is_left_byte_identical_on_every_surface(
-    surface: str, case: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    surface: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Over-masking is a defect: these must survive untouched, everywhere."""
+    """Over-masking is a defect: every negative corpus case survives untouched everywhere."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
-    assert SURFACES[surface](case.text) == case.text, f"{surface} rewrote {case.reason}"
+    failures: list[str] = []
+    with _surface_runner(surface, tmp_path) as runner:
+        for case in NEGATIVE_CASES:
+            if runner(case.text) != case.text:
+                failures.append(f"{surface} rewrote {case.reason}")
+    assert not failures, f"{len(failures)} negative shape failure(s) on {surface}:\n" + "\n".join(
+        failures
+    )
 
 
 #: The corpus rows that make the MASK MARKER their own subject, named by REASON so
@@ -4630,8 +4677,7 @@ def _partial_masks(text: str) -> list[tuple[str, str, str]]:
     return found
 
 
-@pytest.mark.parametrize("case", POSITIVE_CASES, ids=lambda c: c.reason[:48])
-def test_a_quote_inside_a_credential_never_leaves_a_readable_fragment(case: Case) -> None:
+def test_a_quote_inside_a_credential_never_leaves_a_readable_fragment() -> None:
     """THE INVARIANT: a mask covers the whole credential or none of it.
 
     Measured by inserting ``'`` and ``"`` at every position inside every credential
@@ -4643,14 +4689,19 @@ def test_a_quote_inside_a_credential_never_leaves_a_readable_fragment(case: Case
     the assertion on it is what stops the class recurring silently — a rule that
     regresses, or a new one that joins the set, reds this test.
     """
-    offenders = _partial_masks(case.text)
-    labels = {label for label, _, _ in offenders}
-    unexpected = labels - set(_PARTIAL_MASK_RESIDUAL)
-    assert not unexpected, (
-        f"{sorted(unexpected)} published a readable fragment of a credential whose "
-        f"mask stopped at a quote; first: {offenders[0][1][:80]!r} -> "
-        f"{offenders[0][2][:80]!r}"
-    )
+    residual = set(_PARTIAL_MASK_RESIDUAL)
+    failures: list[str] = []
+    for case in POSITIVE_CASES:
+        offenders = _partial_masks(case.text)
+        labels = {label for label, _, _ in offenders}
+        unexpected = labels - residual
+        if unexpected:
+            failures.append(
+                f"[{case.reason}] {sorted(unexpected)} published a readable fragment of a "
+                f"credential whose mask stopped at a quote; first: {offenders[0][1][:80]!r} -> "
+                f"{offenders[0][2][:80]!r}"
+            )
+    assert not failures, "\n".join(failures)
 
 
 def test_the_partial_mask_ratchet_only_ever_tightens() -> None:

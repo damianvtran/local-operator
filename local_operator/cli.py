@@ -2915,75 +2915,108 @@ def _propagate_global_flags(
         from local_operator.i18n.cli_help import help_locale as resolve_help_locale
 
         help_locale = resolve_help_locale()
-    for action in parser._actions:
-        if not isinstance(action, argparse._SubParsersAction):
-            continue
-        seen: set[int] = set()
-        for subparser in action.choices.values():
-            if id(subparser) in seen:
+
+    # Resolve the six propagated flag help strings ONCE per top-level
+    # ``_propagate_global_flags`` call rather than re-rendering them for every
+    # one of the ~300 subparsers in the CLI tree. Resolved lazily on the first
+    # subparser (and conditional ``--yolo`` only when a subparser actually sets
+    # ``yolo_needs_grant``) so parsers without subcommands do no extra work and
+    # standalone callers keep fresh locale resolution on every call.
+    yolo_help: str | None = None
+    yolo_conditional_help: str | None = None
+    resume_help: str | None = None
+    hosting_help: str | None = None
+    model_help: str | None = None
+    run_in_help: str | None = None
+
+    def _walk(current: argparse.ArgumentParser) -> None:
+        nonlocal yolo_help, yolo_conditional_help, resume_help
+        nonlocal hosting_help, model_help, run_in_help
+        for action in current._actions:
+            if not isinstance(action, argparse._SubParsersAction):
                 continue
-            seen.add(id(subparser))
-            _add_global_flag(
-                subparser,
-                "--yolo",
-                action="store_true",
-                default=argparse.SUPPRESS,
-                help=(
-                    # A VERB WITH A CONDITIONAL ``--yolo`` SAYS SO instead of
-                    # advertising the unconditional global promise: a peer create
-                    # runs unattended only when the target device grants this one
-                    # ``unattended`` (design §2 OQ4 — the target decides), so the
-                    # global sentence would promise the flag something the product
-                    # makes conditional. The verb marks itself; see ``network.cli``.
-                    _gh.yolo_conditional().envelope(locale=help_locale)["text"]
-                    if getattr(subparser, "yolo_needs_grant", False)
-                    else _gh.yolo().envelope(locale=help_locale)["text"]
-                ),
-            )
-            _add_global_flag(
-                subparser,
-                "--resume",
-                nargs="?",
-                const=RESUME_LATEST,
-                default=argparse.SUPPRESS,
-                metavar="SESSION_ID",
-                dest="resume",
-                help=_gh.propagated_resume().envelope(locale=help_locale)["text"],
-            )
-            # The run-shaping trio, for the same reason and by the same
-            # mechanism. An external supervisor driving `lop exec` composes its
-            # argv programmatically and naturally writes the flags AFTER the
-            # subcommand — `lop exec - --json --model X` — which failed with
-            # "unrecognized arguments" and an exit 2 that reads like a bad
-            # install rather than a word-order rule. They select which model
-            # answers and where it runs, so silently ignoring them would be
-            # worse than the parse error: the run would proceed against the
-            # wrong model, in the wrong directory.
-            _add_global_flag(
-                subparser,
-                "--hosting",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="hosting",
-                help=_gh.propagated_hosting().envelope(locale=help_locale)["text"],
-            )
-            _add_global_flag(
-                subparser,
-                "--model",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="model",
-                help=_gh.propagated_model().envelope(locale=help_locale)["text"],
-            )
-            _add_global_flag(
-                subparser,
-                "--run-in",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="run_in",
-                help=_gh.propagated_run_in().envelope(locale=help_locale)["text"],
-            )
-            _propagate_global_flags(subparser, help_locale=help_locale)
+            seen: set[int] = set()
+            for subparser in action.choices.values():
+                if id(subparser) in seen:
+                    continue
+                seen.add(id(subparser))
+                if getattr(subparser, "yolo_needs_grant", False):
+                    if yolo_conditional_help is None:
+                        # A VERB WITH A CONDITIONAL ``--yolo`` SAYS SO instead of
+                        # advertising the unconditional global promise: a peer create
+                        # runs unattended only when the target device grants this one
+                        # ``unattended`` (design §2 OQ4 — the target decides), so the
+                        # global sentence would promise the flag something the product
+                        # makes conditional. The verb marks itself; see ``network.cli``.
+                        yolo_conditional_help = _gh.yolo_conditional().envelope(locale=help_locale)[
+                            "text"
+                        ]
+                    selected_yolo_help = yolo_conditional_help
+                else:
+                    if yolo_help is None:
+                        yolo_help = _gh.yolo().envelope(locale=help_locale)["text"]
+                    selected_yolo_help = yolo_help
+                if resume_help is None:
+                    resume_help = _gh.propagated_resume().envelope(locale=help_locale)["text"]
+                if hosting_help is None:
+                    hosting_help = _gh.propagated_hosting().envelope(locale=help_locale)["text"]
+                if model_help is None:
+                    model_help = _gh.propagated_model().envelope(locale=help_locale)["text"]
+                if run_in_help is None:
+                    run_in_help = _gh.propagated_run_in().envelope(locale=help_locale)["text"]
+                _add_global_flag(
+                    subparser,
+                    "--yolo",
+                    action="store_true",
+                    default=argparse.SUPPRESS,
+                    help=selected_yolo_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--resume",
+                    nargs="?",
+                    const=RESUME_LATEST,
+                    default=argparse.SUPPRESS,
+                    metavar="SESSION_ID",
+                    dest="resume",
+                    help=resume_help,
+                )
+                # The run-shaping trio, for the same reason and by the same
+                # mechanism. An external supervisor driving `lop exec` composes its
+                # argv programmatically and naturally writes the flags AFTER the
+                # subcommand — `lop exec - --json --model X` — which failed with
+                # "unrecognized arguments" and an exit 2 that reads like a bad
+                # install rather than a word-order rule. They select which model
+                # answers and where it runs, so silently ignoring them would be
+                # worse than the parse error: the run would proceed against the
+                # wrong model, in the wrong directory.
+                _add_global_flag(
+                    subparser,
+                    "--hosting",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="hosting",
+                    help=hosting_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--model",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="model",
+                    help=model_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--run-in",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="run_in",
+                    help=run_in_help,
+                )
+                _walk(subparser)
+
+    _walk(parser)
 
 
 def _credential_git_helper_command(args: argparse.Namespace) -> int:
