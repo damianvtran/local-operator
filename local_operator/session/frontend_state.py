@@ -3320,6 +3320,17 @@ class JobState(BaseModel):
     # Child plans are detail payloads, not roster metadata. None is unavailable;
     # an empty list is an authoritative clear and must never restore a stale plan.
     todos: list[dict[str, Any]] | None = None
+    #: The subagent composer's live facts (docs/SUBAGENT_COMPOSER.md §3.5):
+    #: whether the child is mid-provider-call, how many operator/parent steers
+    #: sit on its queue, whether a send lands WITHOUT ``resume`` (live or
+    #: pending), and whether it is paused (resumable). Three booleans and one
+    #: int per row — a 50-row frame measured +2.6 kB against the 1 MiB line.
+    #: Stamped by ``_with_lineage`` from comms; a runtime that predates them
+    #: leaves the defaults, which read as "not accepting input".
+    streaming: bool = False
+    queued_steers: int = 0
+    input_ready: bool = False
+    paused: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -10379,11 +10390,24 @@ def _with_lineage(job: JobState, comms: Any) -> JobState:
     # ``SnapshotSubagentComms`` turns it back into a ``Path``; the runtime-side
     # view never reads this field, it asks the live registry directly.
     session_dir = getattr(node, "session_dir", None)
+    # The composer facts ride the same stamp (§3.5): comms is the only reader
+    # of the live child's streaming flag and steering queue.
+    facts_of = getattr(comms, "composer_facts", None)
+    facts: dict[str, Any] = {}
+    if callable(facts_of):
+        try:
+            facts = dict(facts_of(job.id) or {})
+        except Exception:  # noqa: BLE001 — a dead probe keeps the row's defaults
+            facts = {}
     return job.model_copy(
         update={
             "parent_job_id": getattr(node, "parent_job_id", None),
             "session_id": getattr(node, "session_id", None),
             "session_dir": str(session_dir) if session_dir is not None else None,
+            "streaming": bool(facts.get("streaming", False)),
+            "queued_steers": int(facts.get("queued_steers", 0) or 0),
+            "input_ready": bool(facts.get("input_ready", False)),
+            "paused": bool(facts.get("paused", False)),
             # Launch-row reconciliation identity. From the NODE, not the job
             # row: a live job knows only its own attempt, while the node
             # carries every attempt #314 collapsed into this record. The job's

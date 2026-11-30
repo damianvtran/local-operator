@@ -640,6 +640,20 @@ def session_may_announce(session: Any) -> bool:
 _session_may_announce = session_may_announce
 
 
+def _operator_surface(input_surface: str | None, owner_typed: bool) -> str:
+    """The ``hub_receipt.surface`` word for an operator row (§3.2 closed set).
+
+    From the connection's ADR 0009 origin when it is one of the four words;
+    a remote-but-unlabelled connection reads ``remote`` and an in-process
+    owner with no origin reads ``tui``.
+    """
+    from local_operator.harness.comms import OPERATOR_SURFACES
+
+    if input_surface in OPERATOR_SURFACES:
+        return str(input_surface)
+    return "tui" if owner_typed else "remote"
+
+
 def _already_bounded(images: Any) -> bool:
     """Whether ``images``/``audio`` are decoded blocks rather than wire dicts.
 
@@ -13032,7 +13046,7 @@ class ServingSessionHandle(SessionHandle):
         }
 
     @_on_session_loop
-    async def job_cancel(self, job_id: str) -> str:
+    async def job_cancel(self, job_id: str, by: str = "") -> str:
         """``job_cancel``: cancel ONE background job by id — the rail's only mechanism.
 
         Lands on :meth:`AsyncJobManager.cancel`, the engine call the ``jobs``
@@ -13066,12 +13080,153 @@ class ServingSessionHandle(SessionHandle):
         """
         self._check_loop_thread()
         job = self._session.jobs.get(job_id)
+        comms = getattr(self._session, "_subagent_comms", None)
+        if job is None and comms is not None:
+            # A resumed child's pre-resume id is an alias, not a ledger key.
+            lookup = getattr(comms, "job", None)
+            job = lookup(job_id) if callable(lookup) else None
         if job is None:
             raise ValueError(f"unknown job {job_id}")
+        # THE CONDITION THE DOCSTRING SET has arrived (docs/SUBAGENT_COMPOSER.md
+        # §3.3): a task row's stop now rides this op from a composer, so it goes
+        # through ``comms.cancel`` — the shared helper that stamps ``ended_by``/
+        # ``cancel_reason`` and stages the durable stop receipt — with the
+        # connection's surface as the actor. Non-task rows keep the bare engine
+        # call exactly as before.
+        if getattr(job, "type", "") == "task" and comms is not None:
+            cancel = getattr(comms, "cancel", None)
+            if callable(cancel):
+                receipt = await cancel(
+                    job_id, by=by or "operator", reason="stopped from a composer"
+                )
+                if getattr(receipt, "outcome", "") == "cancelled":
+                    return f"cancelled job {job_id} ({job.label})"
+                return f"job {job_id} was not cancelled ({getattr(receipt, 'detail', '')})"
         cancelled = await self._session.jobs.cancel(job_id)
         if not cancelled:
             return f"job {job_id} was not cancelled (status: {job.status})"
         return f"cancelled job {job_id} ({job.label})"
+
+    # -- operator -> child composer ops (docs/SUBAGENT_COMPOSER.md §3.3) ---------
+
+    def _comms_for_child_ops(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self._session, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            # No registry at all (a session that never delegated) — every id is
+            # unknown rather than an AttributeError mid-op.
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    @_on_session_loop
+    async def child_input(
+        self,
+        job_id: str,
+        text: str,
+        command_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        input_surface: str | None = None,
+        owner_typed: bool = True,
+        mesh_origin: Mapping[str, Any] | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """``child_input``: an operator's composer message to ONE subagent.
+
+        Decodes attachments through :mod:`harness.child_input` (the parent's
+        own helpers) and hands the row to ``SubagentComms.operator_input``,
+        which owns the envelope, the marker, the journal and the parent notice.
+        ``input_surface``/``owner_typed``/``mesh_origin`` are the connection's
+        facts, probed in by ``_dispatch`` exactly as for ``prompt``; the bridge
+        taint stamped on the row comes from THIS connection's authority (§8),
+        never from the parent session's latch.
+        """
+        from local_operator.harness.child_input import build_child_message, child_model_of
+
+        self._check_loop_thread()
+        comms = self._comms_for_child_ops()
+        command_id = command_id or str(uuid.uuid4())
+        message = await build_child_message(
+            text=text,
+            command_id=command_id,
+            images=images,
+            audio=audio,
+            files=files,
+            input_mode=input_mode,
+            input_path=input_path,
+            model=child_model_of(comms, job_id),
+        )
+        if mesh_origin:
+            # The receiver-minted stamp rides the row's payload exactly as a
+            # remote ``prompt``'s does (``session._stamp_mesh_origin``).
+            from local_operator.network.origin import MESH_ORIGIN_PAYLOAD_KEY
+
+            payload = dict(message.provider_payload or {})
+            payload[MESH_ORIGIN_PAYLOAD_KEY] = dict(mesh_origin)
+            message.provider_payload = payload
+        return await comms.operator_input(
+            job_id,
+            message,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            surface=_operator_surface(input_surface, owner_typed),
+            # BRIDGE TAINT COMES FROM THE SENDING CONNECTION, NOT THE PARENT
+            # (§8). No connection authority carries Team Bridge content — a
+            # composer is a human typing on a desk, phone or mesh peer — so the
+            # row is clean even when the PARENT session is latched. The hub's
+            # ``_to_child_message`` keeps stamping from the parent because
+            # there the writer IS the (possibly latched) parent model.
+            bridge_tainted=False,
+        )
+
+    @_on_session_loop
+    async def child_set_model(
+        self,
+        job_id: str,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``child_set_model``: ``/model`` or ``/effort`` on a child, as the operator.
+
+        Bypasses ``subagents.model_choice`` (that gate is the delegating
+        MODEL's, §3.4) and refuses with ``model_refused`` when the resolver
+        does. A settled child answers ``child_not_live``: pick the model on the
+        resume instead (``child_input.model``).
+        """
+        self._check_loop_thread()
+        return await self._comms_for_child_ops().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    @_on_session_loop
+    async def child_recall(self, job_id: str, command_id: str) -> str:
+        """``child_recall``: Esc on a queued operator steer to a child."""
+        self._check_loop_thread()
+        comms = self._comms_for_child_ops()
+        if not comms.recall_steer(job_id, command_id):
+            raise ValueError("that steering message is no longer queued")
+        return "steering recalled"
+
+    @_on_session_loop
+    async def child_pause(self, job_id: str, reason: str = "", by: str = "") -> dict[str, Any]:
+        """``child_pause``: the composer's Stop on a live child — resumable."""
+        self._check_loop_thread()
+        return await self._comms_for_child_ops().operator_pause(job_id, reason=reason, by=by)
+
+    @_on_session_loop
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        """``child_status``: the composer's on-demand model/effort/liveness snapshot."""
+        self._check_loop_thread()
+        return self._comms_for_child_ops().child_status(job_id)
 
     @_on_session_loop
     async def refresh(self) -> None:

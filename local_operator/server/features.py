@@ -645,6 +645,16 @@ def static_feature_flags() -> dict[str, Any]:
         # `job_trajectory_appends`/`job_trajectory_replacements` field
         # pair those ops turn on for that job.
         "subagent_trajectory": 1,
+        # The child reader's COMPOSER (docs/SUBAGENT_COMPOSER.md §3.4 item
+        # 6): the `child_input`/`child_set_model`/`child_recall`/
+        # `child_pause`/`child_status` control ops and their desktop routes
+        # (`POST …/children/{job}/{messages,model,recall,pause}`,
+        # `GET …/children/{job}/status`). A NEW KEY for the reason the two
+        # above are: absent ⇒ the reader stays read-only and shows its
+        # "unsupported" footer; present ⇒ it mounts the parent's composer
+        # against the child. The mobile relay republishes this map through
+        # `_feature_flags()`, so the phone keys on the same fact.
+        "subagent_messaging": 1,
         # Moving a live session's working directory
         # (POST /v1/desktop/sessions/{id}/working-directory).
         #

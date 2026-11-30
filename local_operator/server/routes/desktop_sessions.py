@@ -2560,6 +2560,7 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
             AttachmentMissing,
             AttachmentUnavailable,
             AudioInputUnsupported,
+            ChildInputRefused,
             DocumentCarriageUnsupported,
             ForkRefused,
             ProfileRegistryUnavailable,
@@ -2619,6 +2620,22 @@ async def errors(request: Request, copy: StoreRefusalCopy | None = None) -> Asyn
                 409,
                 _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
                 | {"reason": error.reason},
+            ) from None
+        if isinstance(error, ChildInputRefused):
+            # THE SUBAGENT COMPOSER'S REFUSALS (docs/SUBAGENT_COMPOSER.md §3.3),
+            # one arm for the family: ``unknown_job``/``foreign_job`` are 404s
+            # (the id names nothing of this conversation's), ``child_not_live``
+            # is a 409 carrying ``resumable`` so the reader can offer "send to
+            # resume", ``model_refused`` a 409 the owner decided. Above the
+            # ``RuntimeError`` arm by construction (a ``ValueError``), for the
+            # reason ``ForkRefused`` states: a 503 would say something false
+            # about the transport. ``code`` is the contract token the renderer
+            # keys on; ``message`` the sentence rebuilt on this side.
+            status = 404 if error.code in ("unknown_job", "foreign_job") else 409
+            raise HTTPException(
+                status,
+                _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+                | {"resumable": error.resumable},
             ) from None
         if isinstance(error, AsideAdoptRefused):
             # The aside adopt's typed refusal (decision D3), in ``ForkRefused``'s
@@ -4420,6 +4437,228 @@ async def child_trajectory_release(session_id: str, child_id: str, request: Requ
     """
     async with errors(request):
         return reply(await host(request).unload_child_trajectory(session_id, child_id))
+
+
+# -- the subagent composer (docs/SUBAGENT_COMPOSER.md §3.6) -------------------------
+#
+# Five routes that make the child reader's composer the parent's composer: the
+# body is ``Prompt`` verbatim (plus ``resume``/``model``) so ``MessageInput``
+# needs no second serialiser, and each route is one control op on the PARENT
+# runtime (``child_input``/``child_set_model``/``child_recall``/``child_pause``/
+# ``child_status``), reached through the same bridge every other control route
+# takes. Containment is the OWNER's: ``SubagentComms`` answers ``unknown_job``
+# or ``foreign_job`` for an id outside this conversation's subtree, and the
+# ladder maps those to 404 (``errors()``'s ``ChildInputRefused`` arm).
+
+
+class ChildMessage(Prompt):
+    """``Prompt`` plus the two child-only fields.
+
+    ``mode`` is accepted and ignored: a live child is ALWAYS mid-turn, so every
+    send is a steer and ``delivery`` is the whole of the send/steer/queue
+    vocabulary (§3.1). ``resume`` is EXPLICIT — the client sends it when its
+    snapshot shows the child settled; without it a settled target answers 409
+    ``child_not_live`` with ``resumable: true`` rather than spending a relaunch
+    the user did not see coming. ``model`` is read on a resume only.
+    """
+
+    resume: Annotated[bool, Field(strict=True)] = False
+    model: str | None = Field(default=None, max_length=200)
+
+
+class ChildMessageReceipt(BaseModel):
+    status: Literal["admitted"] = "admitted"
+    command_id: str
+    #: Canonical AFTER the call: a resume answers the NEW job id.
+    job_id: str
+    outcome: Literal["injected", "queued", "resumed"]
+    resumed_from: str | None = None
+    detail: str = ""
+
+
+class ChildModelRequest(Input):
+    request_id: RequestID
+    provider: str | None = Field(default=None, max_length=100)
+    model_id: str | None = Field(default=None, max_length=200)
+    effort: str | None = Field(default=None, max_length=32)
+
+    @model_validator(mode="after")
+    def _pair_or_effort(self) -> "ChildModelRequest":
+        pair = bool(self.provider and self.model_id)
+        if (self.provider is None) != (self.model_id is None):
+            raise ValueError("provider and model_id must be given together")
+        if not pair and not self.effort:
+            raise ValueError("provide provider+model_id or effort")
+        return self
+
+
+class ChildModelReceipt(BaseModel):
+    detail: str = ""
+    model_label: str = ""
+    effort: str = ""
+    effort_choices: list[str] = Field(default_factory=list)
+
+
+class ChildRecallRequest(Input):
+    request_id: RequestID
+    command_id: str = Field(min_length=1, max_length=128)
+
+
+class ChildRecallReceipt(BaseModel):
+    recalled: bool
+
+
+class ChildPauseRequest(Input):
+    request_id: RequestID
+    reason: str = Field(default="", max_length=500)
+
+
+class ChildPauseReceipt(BaseModel):
+    detail: str = "paused"
+    job_id: str
+    outcome: str = ""
+
+
+class ChildStatus(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    job_id: str
+    status: str
+    live: bool
+    paused: bool
+    resumable: bool
+    streaming: bool
+    queued_steers: int
+    input_ready: bool
+    model: dict[str, Any]
+    effort: str
+    effort_choices: list[str]
+    audio_capable: bool
+    session_id: str | None = None
+    label: str = ""
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/messages",
+    response_model=CRUDResponse[ChildMessageReceipt],
+)
+async def child_message(session_id: str, child_id: str, body: ChildMessage, request: Request):
+    """Message ONE subagent from the child reader's composer (op ``child_input``).
+
+    The row the child reads is a real user row with the ``<operator-message>``
+    envelope and the ``hub_receipt{actor: operator}`` marker — never a parent
+    aside — and the parent is told once, as an aside, that the operator spoke to
+    its child. Attachments ride exactly as the parent's ``/prompt``: images
+    inline, ``files`` as digests the owner resolves (``attachment_missing`` 409
+    when one is gone), one recording. The receipt journal is the prompt route's,
+    keyed by ``request_id``, so a retry under the same id is answered from the
+    first admission rather than steering the child twice.
+    """
+    async with errors(request):
+        pool = host(request)
+        session_cm = (
+            pool.session(session_id, join_warm=True)
+            if isinstance(pool, DesktopSessions)
+            else pool.session(session_id)
+        )
+        async with session_cm as bridge:
+
+            async def admit(inline_ui: bool) -> dict[str, Any]:
+                assert bridge.remote is not None
+                images = await bridge.prepare_peer_images(
+                    [image.model_dump() for image in body.images]
+                )
+                outcome = await bridge.remote.admit_child_input(
+                    child_id,
+                    body.text,
+                    command_id=body.request_id,
+                    images=images,
+                    files=[reference.model_dump() for reference in body.files],
+                    audio=[block.model_dump() for block in body.audio],
+                    input_mode=body.input_mode,
+                    input_path=body.input_path,
+                    delivery=body.delivery,
+                    resume=body.resume,
+                    model=body.model,
+                    **inline_ui_opt_in(inline_ui),
+                )
+                await bridge.refresh_watch()
+                return {
+                    "status": "admitted",
+                    "command_id": body.request_id,
+                    "job_id": str(outcome.get("job_id") or child_id),
+                    "outcome": str(outcome.get("outcome") or "injected"),
+                    "resumed_from": outcome.get("resumed_from"),
+                    "detail": str(outcome.get("detail") or ""),
+                }
+
+            return reply(
+                await receipts(request).run_prompt(
+                    session_id + ":child:" + body.request_id, body.model_dump(), admit
+                )
+            )
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/model",
+    response_model=CRUDResponse[ChildModelReceipt],
+)
+async def child_model(session_id: str, child_id: str, body: ChildModelRequest, request: Request):
+    """``/model`` or ``/effort`` on ONE subagent, as the operator (op ``child_set_model``).
+
+    Bypasses ``subagents.model_choice`` — that gate governs the delegating
+    MODEL, not the human (§3.4). A settled child answers 409 ``child_not_live``:
+    pick the model on the resume (``messages`` body ``model``) instead.
+    """
+    async with errors(request), host(request).session(session_id) as bridge:
+        assert bridge.remote is not None
+        return reply(
+            await bridge.remote.child_set_model(
+                child_id, provider=body.provider, model_id=body.model_id, effort=body.effort
+            )
+        )
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/recall",
+    response_model=CRUDResponse[ChildRecallReceipt],
+)
+async def child_recall(session_id: str, child_id: str, body: ChildRecallRequest, request: Request):
+    """Unsend a queued operator steer to a child by its ``command_id`` (op ``child_recall``).
+
+    ``recalled: false`` is an answer, not an error: the row was already drained
+    at a boundary, and the composer keeps nothing to put back.
+    """
+    async with errors(request), host(request).session(session_id) as bridge:
+        assert bridge.remote is not None
+        return reply({"recalled": await bridge.remote.child_recall(child_id, body.command_id)})
+
+
+@router.post(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/pause",
+    response_model=CRUDResponse[ChildPauseReceipt],
+)
+async def child_pause(session_id: str, child_id: str, body: ChildPauseRequest, request: Request):
+    """The composer's Stop on a child: pause, resumable (op ``child_pause``).
+
+    Decided in the contract (§9): Stop on a child is a pause, never a cancel,
+    so "stop, then continue with a correction" is one composer gesture.
+    """
+    async with errors(request), host(request).session(session_id) as bridge:
+        assert bridge.remote is not None
+        return reply(await bridge.remote.child_pause(child_id, reason=body.reason))
+
+
+@router.get(
+    "/v1/desktop/sessions/{session_id}/children/{child_id}/status",
+    response_model=CRUDResponse[ChildStatus],
+)
+async def child_status(session_id: str, child_id: str, request: Request):
+    """The composer's on-demand snapshot (op ``child_status``): liveness, model,
+    effort and its rungs, audio capability. Per-model rungs live here rather
+    than on every roster row (§3.5)."""
+    async with errors(request), host(request).session(session_id, read=True) as bridge:
+        assert bridge.remote is not None
+        return reply(await bridge.remote.child_status(child_id))
 
 
 def _peer_file_response(result: PeerAttachmentFile, request: Request) -> Response:
