@@ -44242,7 +44242,14 @@ class OperatorApp(App[None]):
         editor.placeholder = self._composer_placeholder_for(editor)
         if job_id is not None:
             self._fetch_child_composer_status(job_id)
-            editor.focus()
+            # Focus moves to the composer only on a FIRST open (the page's
+            # mount hook, `focus_composer_for_page`). A RETARGET keeps the
+            # focus where the reader put it: a reader stepping siblings with
+            # `[`/`]` from the body must not have the second press land in the
+            # composer as a typed bracket, and a reader typing in the composer
+            # keeps the caret the same way.
+            if previous is None and self.focused is not editor:
+                editor.focus()
 
     def focus_composer_for_page(self, view: SubagentView) -> bool:
         """``SubagentView.on_mount``'s focus hook: the caret goes to the composer.
@@ -46551,6 +46558,20 @@ class OperatorApp(App[None]):
         # refusal always meant: would this write reach the runtime's machine?
         if command == "/model" and arg.strip().lower().split(" ")[0] == "default":
             remote_capability = None
+        # ``/model <p>/<id>`` and ``/effort`` WHILE THE COMPOSER ADDRESSES A
+        # CHILD (docs/SUBAGENT_COMPOSER.md §4) are pulled back to the local
+        # handlers, which route them to the CHILD through ``child_set_model``
+        # (over the socket on a follower). Routed as the owner's own slash
+        # they would switch the PARENT's model — measured on an attached
+        # viewer: `/effort low` on a child's page answered with the parent
+        # model's ladder refusal in the main transcript.
+        if (
+            command in {"/model", "/effort"}
+            and self._composer_target is not None
+            and self._subagent_view is not None
+            and arg.strip().lower().split(" ")[0] not in {"default", "saved", "--all"}
+        ):
+            remote_capability = None
         # ``/team chart`` is the same shape: the org chart is a VIEW this
         # terminal paints, so charting is pulled back to the local handler
         # while every other ``/team`` form routes to the owner that holds the
@@ -46737,6 +46758,14 @@ class OperatorApp(App[None]):
             # ...and for the ``/model default`` pullback, which is a local
             # config write rather than an unadvertised command.
             and not (command == "/model" and arg.strip().lower().split(" ")[0] == "default")
+            # ...and for the child-page pullback of `/model <p>/<id>` and
+            # `/effort`: those reach the owner through `child_set_model` on
+            # the control socket, not as the owner's own slash.
+            and not (
+                command in {"/model", "/effort"}
+                and self._composer_target is not None
+                and self._subagent_view is not None
+            )
         ):
             # A command the registry classifies as shared (not follower-local)
             # that the owner's capability list does NOT advertise would fall

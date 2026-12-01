@@ -68,6 +68,7 @@ from local_operator.ansi import strip_control_sequences
 from local_operator.cross_session import SEND_TOOL_NAME, cross_session_hidden
 from local_operator.harness.comms import (
     HUB_COMMUNICATION_CUSTOM_TYPE,
+    RECALLED_KIND,
     extract_operator_message,
     extract_parent_message,
 )
@@ -728,6 +729,12 @@ def fold_transcript_entries(
     # on opposite sides of a page boundary.
     entry_ids = {entry.id for entry in entries}
     to_child_facts: list[tuple[str, str]] = []
+    # A steer the operator RECALLED (Esc on the child's page, `comms.recall_steer`)
+    # never reached the child's model, and the journal says so with a
+    # `kind: recalled` fact under the same `communication_id`. Both facts leave
+    # the page: a "Steered" row for words the child never saw is the one
+    # thing the recall promised would not stand (docs/SUBAGENT_COMPOSER.md §4).
+    recalled_ids: set[str] = set()
     for entry in entries:
         if (
             entry.type == ENTRY_CUSTOM
@@ -735,6 +742,17 @@ def fold_transcript_entries(
         ):
             details = entry.payload.get("details") or {}
             communication_id = str(details.get("communication_id") or "")
+            if details.get("kind") == RECALLED_KIND and communication_id:
+                recalled_ids.add(communication_id)
+    for entry in entries:
+        if (
+            entry.type == ENTRY_CUSTOM
+            and entry.payload.get("custom_type") == HUB_COMMUNICATION_CUSTOM_TYPE
+        ):
+            details = entry.payload.get("details") or {}
+            communication_id = str(details.get("communication_id") or "")
+            if communication_id in recalled_ids:
+                continue
             if communication_id:
                 communication_ids.add(communication_id)
             if details.get("direction") == "to_child":
@@ -756,6 +774,8 @@ def fold_transcript_entries(
             if payload.get("custom_type") != HUB_COMMUNICATION_CUSTOM_TYPE:
                 continue
             details = payload.get("details") or {}
+            if str(details.get("communication_id") or "") in recalled_ids:
+                continue
             direction = details.get("direction")
             body = strip_control_sequences(str(details.get("body") or "")).strip()
             if not body:
@@ -2380,10 +2400,15 @@ class SubagentView(Vertical):
         for key, value in (launch_prompts or {}).items():
             identity = str(key or "").strip()
             concise = strip_control_sequences(str(value or "")).strip()
+            # A predecessor launch the operator resumed carries the envelope;
+            # the collapsed row shows the words, never the model-facing XML.
+            concise = extract_operator_message(concise) or concise
             if identity and concise:
                 resolved_prompts[identity] = concise
         if self._launch_message_id and self._instruction:
-            resolved_prompts[self._launch_message_id] = self._instruction
+            resolved_prompts[self._launch_message_id] = (
+                extract_operator_message(self._instruction) or self._instruction
+            )
         self._launch_prompts = resolved_prompts
         if self._instruction and _PROMPT_KEY not in self._known:
             # HEAD position, and it is safe only because `AsyncJob.prompt` is
@@ -2398,9 +2423,31 @@ class SubagentView(Vertical):
             else:
                 self._order.insert(0, _PROMPT_KEY)
         if self._instruction:
-            self._known[_PROMPT_KEY] = SubagentEntry(
-                key=_PROMPT_KEY, kind="prompt", text=self._instruction
-            )
+            # A child the OPERATOR resumed from the composer was relaunched
+            # with the `<operator-message>` envelope as its prompt
+            # (`comms._operator_resume`), so its "brief" is the operator's
+            # own words. Rendered as the same "You" receipt row every other
+            # operator message gets — never the raw XML a model reads, and
+            # never as a delegation brief, which would attribute the words to
+            # the parent (docs/SUBAGENT_COMPOSER.md §3.2).
+            operator_body = extract_operator_message(self._instruction)
+            if operator_body is not None:
+                self._known[_PROMPT_KEY] = SubagentEntry(
+                    key=_PROMPT_KEY,
+                    kind="parent_message",
+                    text=operator_body,
+                    details={
+                        "direction": "to_child",
+                        "body": operator_body,
+                        "actor": "operator",
+                        "steer": True,
+                        "expects_reply": False,
+                    },
+                )
+            else:
+                self._known[_PROMPT_KEY] = SubagentEntry(
+                    key=_PROMPT_KEY, kind="prompt", text=self._instruction
+                )
         head: SubagentEntry | None = None
         for entry in fold_trajectory(events, settled=not self._running and not queued):
             if entry.head:
@@ -3144,12 +3191,21 @@ class SubagentView(Vertical):
         # prior attempt's launch but not the current one still needs the head.
         current_matched = False
         for index, candidate in enumerate(history):
-            if candidate.kind != "user":
-                continue
             concise = self._launch_prompts.get(candidate.key)
             if concise is None:
                 continue
-            history[index] = SubagentEntry(candidate.key, "prompt", text=concise)
+            if candidate.kind == "user":
+                history[index] = SubagentEntry(candidate.key, "prompt", text=concise)
+            elif not (
+                candidate.kind == "parent_message"
+                and (candidate.details or {}).get("actor") == "operator"
+            ):
+                # Only a plain user row becomes the brief. An OPERATOR-resumed
+                # launch already folded as the "You" receipt it is (the
+                # `<operator-message>` arm), and that row is kept as-is — but
+                # it still SATISFIES the current-launch match below, or the
+                # synthetic head would paint the same words twice.
+                continue
             if candidate.key == self._launch_message_id:
                 current_matched = True
         entries = [

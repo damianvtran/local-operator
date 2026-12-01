@@ -156,6 +156,14 @@ OPERATOR_SURFACES: frozenset[str] = frozenset({"tui", "desktop", "mobile", "remo
 #: model's policy gate to the operator.
 OPERATOR_ACTOR = "operator"
 
+#: Journal ``kind`` of the fact :meth:`SubagentComms.recall_steer` appends when a
+#: queued operator steer is taken back before the child's model saw it. The
+#: steer's own ``to_child`` fact was journalled at injection (so a reader on
+#: another surface saw it immediately); the journal is append-only, so the
+#: retraction is a SECOND fact under the same ``communication_id`` and readers
+#: (the TUI child page, the mobile projection) drop the pair.
+RECALLED_KIND = "recalled"
+
 #: Parent-notice coalescing key prefix (§3.2): ONE aside per child however many
 #: operator messages land while the parent is mid-turn.
 OPERATOR_NOTICE_KEY = "operator-child-input"
@@ -3666,7 +3674,23 @@ class SubagentComms:
             return False
         for item in queued():
             if str(getattr(item, "id", "") or "") == command_id:
-                return bool(recall(item))
+                if not recall(item):
+                    return False
+                # Retract the fact `_inject_operator_message` journalled, so a
+                # reader opening this page later does not see a "Steered" row
+                # for words the child never received (measured on the owner
+                # TUI after a follower's Esc: the row stood).
+                marker = (getattr(item, "provider_payload", None) or {}).get("hub_receipt", {})
+                self._journal_communication(
+                    record,
+                    direction="to_child",
+                    body=str(marker.get("body") or user_text_of(item) or ""),
+                    communication_id=command_id,
+                    kind=RECALLED_KIND,
+                    actor=str(marker.get("actor") or OPERATOR_ACTOR),
+                    surface=str(marker.get("surface") or ""),
+                )
+                return True
         return False
 
     async def operator_set_model(
