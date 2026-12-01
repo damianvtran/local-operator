@@ -4685,12 +4685,17 @@ class Session:
         #: provenance: the pre-filter's touched-directory sweep only lists files modified
         #: at or after it.
         self._run_started_at: float = 0.0
-        #: Opaque id of the current agent run, minted at every pipeline head
-        #: beside ``_run_started_at`` and handed to the loop as
-        #: ``LoopConfig.run_id``. Equality is its whole contract: the browser
-        #: host compares it across commands to tell "the same run is still
-        #: acting" from "the agent was started again" (ui-browser-tab §11.10).
-        self._run_id: str = ""
+        #: The INPUT EPOCH: an opaque token replaced each time a PERSON-authored
+        #: message enters the conversation, and at no other time (see
+        #: ``_advance_input_epoch`` for the exact set). NOT per run and not reset
+        #: at the pipeline head: a wake, a peer message or an auto-continuation
+        #: opens a run without anybody having asked for anything. The loop reads
+        #: it through ``LoopConfig.input_epoch`` and ``browser`` sends it as
+        #: ``params.turn``; the desktop host lifts a person's take-over of a tab
+        #: when it changes (ui-browser-tab §11.10). Minted here rather than left
+        #: empty so a session whose first run a wake opens still sends ONE stable
+        #: value, which the host can tell from the value after a person speaks.
+        self._input_epoch: str = uuid.uuid4().hex
         #: ADR 0009 origin: the surface of the most recent HUMAN input admitted
         #: into the current run (a stamped prompt/steer row, an ask answer, a live
         #: approval or picker answer), or ``None`` for a run with none so far.
@@ -21055,6 +21060,29 @@ class Session:
         self.refresh_frontend_state()
         return state
 
+    def _advance_input_epoch(self) -> None:
+        """Replace the input epoch: a PERSON-authored message just entered.
+
+        Called from exactly the two branches of ``_note_run_input`` that set
+        ``_run_typed_user`` -- a person's answer to an ask, and a typed user
+        row the harness did not mint -- so "a person spoke" has one definition
+        in this class, and it holds wherever the message came in: at the
+        pipeline head (a send) or through ``_drain_steering`` (a steer folded
+        into a live run).
+
+        Everything else keeps the epoch, deliberately: a wake or monitor
+        delivery, a peer message, a job result, a goal/judge continuation,
+        spooled owner chrome. The browser host lifts a person's take-over of a
+        tab when this value changes, so moving it for anything a person did
+        not write would hand the tab back to the agent with nobody having
+        asked (agent review round 1, M1). A peer message is not a person here
+        on purpose: failing towards "still paused" costs one press of Resume,
+        failing the other way acts on a tab its user is holding. A live
+        approval click is not one either: approving one action is not asking
+        the agent to carry on in the tab.
+        """
+        self._input_epoch = uuid.uuid4().hex
+
     def _note_run_input(self, message: AgentMessage) -> None:
         """Record one of the run's inputs for §14.2's trigger set.
 
@@ -21143,6 +21171,7 @@ class Session:
                 self._run_user_text = ask_answer_text(
                     self._last_typed_user_text, getattr(message, "details", None)
                 )
+                self._advance_input_epoch()
         else:
             self._run_triggers.add("user")
             # Turn supplements (§2.2 rules 1-2): a user-role row is "typed" only if the
@@ -21155,6 +21184,7 @@ class Session:
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = str(getattr(message, "text", "") or "")[:USER_TEXT_MAX_CHARS]
                 self._last_typed_user_text = self._run_user_text
+                self._advance_input_epoch()
                 # THE OWNER-PROMPT WITNESS for account profile saves. Only this
                 # branch writes it: a typed, non-injected user row with no
                 # custom type. An ask answer also sets ``_run_typed_user`` above
@@ -24158,11 +24188,6 @@ class Session:
         self._run_last_trigger = None
         self._run_user_text = ""
         self._run_started_at = time.time()
-        # A fresh id per pipeline, so every loop run inside this one (the turn,
-        # its auto-continuations, a post-compaction continuation) shares it and
-        # the next arrival does not. Steering folded into a live run keeps the
-        # id on purpose: the run never went idle, so it is not a new run.
-        self._run_id = uuid.uuid4().hex
         # ADR 0009: origin is per run, so the previous run's human input never
         # labels this one (a wake after a phone prompt inherits it instead).
         self._run_input_surface = None
@@ -25661,8 +25686,9 @@ class Session:
                 redact_tool_arguments=(
                     self._redact_tool_arguments_text if self._variables is not None else None
                 ),
-                # The pipeline's run id, constant across every loop run it makes.
-                run_id=self._run_id,
+                # A reader, not the value: a person's steer folded into THIS
+                # loop run replaces the epoch, and the next tool call must see it.
+                input_epoch=lambda: self._input_epoch,
                 # Tool-call outcomes into the shared ledger, so /session can
                 # report this model's tool-call validity. Supplied as a closure
                 # for the same reason redact_tool_result is: the harness has no

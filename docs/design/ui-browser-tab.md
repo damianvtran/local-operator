@@ -2254,8 +2254,8 @@ the coder should honour now:
 
 A person watching an agent-driven tab should see **where** the agent is acting
 and **what it says it is doing**, and should be able to use the same tab without
-the two fighting. The harness half (this repository) carries the intent and a
-run id to the host and renders what the host reports back; the host half
+the two fighting. The harness half (this repository) carries the intent and an
+input epoch to the host and renders what the host reports back; the host half
 (`local-operator-ui`) draws the cursor and arbitrates. Either half ships alone.
 
 **Decisions**
@@ -2265,7 +2265,7 @@ run id to the host and renders what the host reports back; the host half
 | D1 | The cursor and intent label render **in the page**: one host element with a closed shadow root, created from the host's isolated world. Status and the take-over control live in the app's chrome band. | The only option that is smooth, zoom- and scroll-correct, visible in recordings, and identical on every OS (§11.3 rules out a view above the tab). |
 | D2 | **No input shield.** A person's input is never dropped. | `click` is node-targeted and synthetic and `type` reads back, so a stray pointer cannot misdirect either; a half-dropped gesture would be a new bug class; §6.4 forbids a claim on the user's input. |
 | D3 | **The agent yields, not the person.** An actuating command is held until the person is quiet (bounded), then refused `busy` + `data.reason: "human_active"`. | The agent resumes by itself on its next try. |
-| D4 | **Take over** is a host-local pause on one tab. It never touches owner, session, nonce or the ownership ledger. Cleared by Resume, by a command from a new agent run, or by an ownership change. | Revoke (§11.8) remains the only way to remove an agent's authority; this pauses actuation only. |
+| D4 | **Take over** is a host-local pause on one tab. It never touches owner, session, nonce or the ownership ledger. Cleared by Resume, by a command sent after a person has written to the agent again (`params.turn` differs from the value at take-over), or by an ownership change. | Revoke (§11.8) remains the only way to remove an agent's authority; this pauses actuation only. |
 | D5 | The "thinking" indicator is host-only inference from command timing. | No run state crosses the wire; `turn` is not a liveness signal. |
 | D6 | The wire grows by params `intent` and `turn`, result keys `human_activity` and `control`, two `busy` reasons, and one capability token. **No new method and no new error code.** | A released session drops a code it does not know. |
 | D7 | The host waits for the cursor's glide only while the overlay is actually being shown (tab presented, or being recorded). | Background agent work is not slowed. |
@@ -2292,7 +2292,7 @@ Take over is pressed finishes and returns its real result.
 | Addition | Shape | New harness → old host | Old harness → new host |
 |---|---|---|---|
 | `params.intent` | string ≤ 200, the model's `i` for the call: sanitised, passed through the session's redaction sink, withheld when it repeats the text being typed | ignored (params are read by name) | absent → the host derives a label from the method |
-| `params.turn` | opaque string ≤ 64, equal for every tool call of one agent run and different for the next | ignored | absent → a take-over clears only by Resume or an ownership change |
+| `params.turn` | opaque string ≤ 64, the session's *input epoch*: replaced when a person-authored message enters the conversation, unchanged otherwise | ignored | absent → a take-over clears only by Resume or an ownership change |
 | `result.human_activity` | `{clicks:int, keys:int, scrolled:bool, during:bool}`, counts and booleans only | n/a | ignored |
 | `result.control` | `"user"`, only under take-over, on reads | n/a | ignored |
 | `busy` + `data.reason` | `"human_active"` \| `"user_takeover"` | n/a | the generic busy sentence: one wasted retry, no hang |
@@ -2300,20 +2300,39 @@ Take over is pressed finishes and returns its real result.
 
 **The harness half**
 
-- A *run* is one `Session._run_turn_pipeline`: one arrival (a send, a peer
-  message, a wake) plus its auto-continuations, until idle. The session mints
-  the id there; the loop publishes it, with the call's intent, around
-  `tool.execute`. Steering folded into a live run does not change it, so a
-  take-over is not lifted by a steer; Resume, or the next send, lifts it.
+- `turn` is the session's *input epoch*, not a run id. The session replaces it
+  when a **person-authored** message enters the conversation: a typed send, a
+  typed steer folded into a live run, a person's answer to an ask. Nothing else
+  moves it: a wake, a monitor delivery, a peer message, a job result, an
+  auto-continuation and every harness-injected row keep the value, and so does
+  a live approval click (approving one action is not asking the agent to carry
+  on). So a take-over is lifted by Resume, by the person writing to the agent
+  ("I have signed in, continue", as a new message or as a steer), or by an
+  ownership change, and never by the agent waking by itself. The loop reads the
+  value at each `tool.execute`, so a steer reaches the very next command. A
+  session sends one stable value from its first command, before anybody has
+  written. The value is per process: a restarted session starts a new one.
 - `intent` is display copy. It rides beside the trusted identity params, never
-  inside them, and a host must not branch on it.
+  inside them, and a host must not branch on it. It is redacted whole and only
+  then cut to 200 characters, and it is computed when `browser` reads it, not
+  for every tool call.
 - `format_error` words the two reasons differently on purpose: `human_active`
   says retry once; `user_takeover` says stop and wait to be told.
-- The result keys become trailing `Note:` lines, as does `auth_pending`, which
-  the host already sent and nothing read. Notes are appended on the generic
-  action path and `copy`; a host should attach the keys only to results of those
-  methods, and keep its counters otherwise, so no note is drained unseen.
-  Malformed or absent keys render nothing.
+- The result keys become `Note:` lines, as does `auth_pending`, which the host
+  already sent and nothing read. **A host may attach the keys to the result of
+  any method**: they are collected where a wire result is received
+  (`_bridge_call`) and attached where the tool returns (`execute_browser`), so
+  `open`, `download`, `upload`, `network_*`, `record_*` and the access verbs
+  render them like `click` does, and a host can drain its counters on whichever
+  command comes next. When one tool call makes several wire calls the facts are
+  combined and said once. The exceptions are the frames no tool call returns a
+  result for: the `owner_*` lifecycle verbs and the session's own `retitle`. A
+  host must not spend a counter on those.
+- The notes are the result's **own, final text block**, never appended to text
+  the action returned: `read` / `snapshot` / `query` / `logs` return
+  page-controlled text, and a page must not be able to print a line that reads
+  as a host note. The click count is capped (`9999+`); the key count is never
+  printed. Malformed or absent keys render nothing.
 
 ---
 

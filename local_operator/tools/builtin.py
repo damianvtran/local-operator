@@ -65,6 +65,7 @@ import unicodedata
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple, cast, get_args, get_origin
@@ -92,7 +93,12 @@ from local_operator.harness.approval import (
     ApprovalUnavailableError,
     ask_approval,
 )
-from local_operator.harness.intent import CURRENT_RUN_ID, CURRENT_TOOL_INTENT
+from local_operator.harness.intent import (
+    CURRENT_INPUT_EPOCH,
+    current_wire_intent,
+    current_wire_intent_uncut,
+    sanitize_uncut,
+)
 from local_operator.harness.redaction import report_shape_hits
 from local_operator.harness.secret_sinks import refusal_text as _secret_sink_refusal
 from local_operator.harness.secret_sinks import scan_command as _scan_secret_sinks
@@ -27239,16 +27245,19 @@ def _browser_identity_params(context: ToolContext | None, tool_call_id: str) -> 
     resource = getattr(getattr(context, "browser", None), "resource", None)
     if resource is not None and resource.generation:
         identity.update(resource.params())
-    # The agent run this command belongs to (harness-minted, so it belongs with
-    # the trusted identity rather than with the model-authored intent below).
-    # The desktop host compares it across commands: a person's take-over of a
-    # tab lifts by itself when a command arrives from a NEW run, which is how
-    # "I finished signing in, carry on" works without a button press
-    # (docs/design/ui-browser-tab.md §11.10). Absent outside a tool call (the
-    # session's own retitle) and for a loop with no session; a host treats
-    # absence as "cannot tell", never as a new run. A host that predates the
-    # key reads params by name and ignores it, like ``session_label`` before it.
-    turn = CURRENT_RUN_ID.get()
+    # The session's INPUT EPOCH (harness-minted, so it belongs with the trusted
+    # identity rather than with the model-authored intent below): a token that
+    # changes only when a PERSON-authored message enters the conversation. The
+    # desktop host compares it across commands, and a person's take-over of a
+    # tab lifts by itself when it differs from the value at take-over -- which
+    # is how "I finished signing in, carry on" works without a button press,
+    # typed as a new message or as a steer into the run still going
+    # (docs/design/ui-browser-tab.md §11.10). The WIRE key stays ``turn``.
+    # Absent outside a tool call (the session's own retitle) and for a loop
+    # with no session; a host treats absence as "cannot tell", never as a
+    # change. A host that predates the key reads params by name and ignores
+    # it, like ``session_label`` before it.
+    turn = CURRENT_INPUT_EPOCH.get()
     if turn:
         identity["turn"] = turn
     return identity
@@ -27263,20 +27272,61 @@ def _browser_presence_params() -> dict[str, Any]:
     renders it as inert text over the tab the agent is driving and never
     branches on it.
 
-    The value arrives already sanitised and already through the session's
-    redaction sink (``harness.intent.wire_intent``, set by the loop around
-    ``tool.execute``). It is the ``i`` field verbatim: never derived from any
-    argument, so ``text`` and a resolved ``secret_ref`` cannot reach it by
-    construction -- and a model that copies the typed text INTO its intent is
-    caught where the text is known (``_withhold_echoed_intent``).
+    Redacted and sanitised HERE, on first read (``harness.intent.
+    ToolNarration``): the loop publishes the narration for every tool and this
+    is the only reader, so the session's redaction pass is paid by browser
+    calls alone. It is the ``i`` field: never derived from any argument, so
+    ``text`` and a resolved ``secret_ref`` cannot reach it by construction --
+    and a model that copies the typed text INTO its intent is caught where the
+    text is known (``_withhold_echoed_intent``).
 
     Absent when the model sent none, so the host falls back to a label it
     derives from the method. Sent to every non-cmux host: both read params by
     name (the daemon's envelope is ``params: dict``), so an older app and the
     extension ignore it; cmux is argv-only and never sees this dictionary.
     """
-    intent = CURRENT_TOOL_INTENT.get()
+    intent = current_wire_intent()
     return {"intent": intent} if intent else {}
+
+
+#: The visible escapes the intent sanitiser writes for format characters
+#: (``\u200b``, ``\U000e0001``, ``\xad``). See ``_echo_keys``.
+_VISIBLE_ESCAPE_RE = re.compile(r"\\(?:u[0-9a-f]{4}|U[0-9a-f]{8}|x[0-9a-f]{2})")
+
+
+def _echo_key(value: str) -> str:
+    """Fold a string down to what a reader would call "the same text".
+
+    Compatibility-normalised (NFKC: full-width and other presentation forms
+    become their plain letters), case-folded, and stripped of every whitespace,
+    control and format character. Whitespace goes entirely, not to one space:
+    the narration has had its whitespace runs collapsed and the typed text has
+    not, and a value is no less disclosed for being re-spaced.
+    """
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", value).casefold())
+    return "".join(
+        ch for ch in folded if not ch.isspace() and unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+
+
+def _echo_keys(value: str) -> set[str]:
+    """Every folded spelling ``value`` can have on either side of the compare.
+
+    The two sides do not arrive in the same form. The narration went through
+    the intent sanitiser, which strips control sequences and rewrites a
+    format character as a visible escape; the typed text is raw. So each side
+    is folded as it stands, as the sanitiser would print it, and with those
+    escapes taken out again -- otherwise a zero-width character on ONE side
+    (either one) would be enough to make equal text compare unequal.
+    """
+    printed = sanitize_uncut(value)
+    keys = {
+        _echo_key(value),
+        _echo_key(printed),
+        _echo_key(_VISIBLE_ESCAPE_RE.sub("", printed)),
+    }
+    keys.discard("")
+    return keys
 
 
 def _withhold_echoed_intent(wire: dict[str, Any]) -> None:
@@ -27287,23 +27337,39 @@ def _withhold_echoed_intent(wire: dict[str, Any]) -> None:
     The page masks a password field; the host's intent label would not, and a
     recording of the tab would keep it. The harness cannot tell the two kinds
     of value apart, so it does not try: an intent that contains the outgoing
-    text, in any letter case, is withheld whole and the host shows its own
-    "Typing" label instead. Withheld, not masked -- a partly masked sentence
-    still tells a reader where the value sat and how long it was.
+    text is withheld whole and the host shows its own "Typing" label instead.
+    Withheld, not masked -- a partly masked sentence still tells a reader
+    where the value sat and how long it was.
+
+    "Contains" is judged on folded text (``_echo_keys``): letter case,
+    spacing, line breaks, full-width forms and invisible characters do not
+    make a repeated value a different one. And it is judged against the WHOLE
+    narration, before its length cut, so a value longer than the cap is still
+    recognised from the part of it that fits.
+
+    This is the net for a value the session does NOT know. One it does know --
+    a stored secret, a registered redaction -- was already masked by the
+    redaction pass before this runs, so that intent is sent, masked, and this
+    check has nothing left to match.
 
     No minimum length on purpose: a one-character value withholds most
     intents, and the cost of that is only the generic label.
     """
     intent = wire.get("intent")
     text = wire.get("text")
-    if not isinstance(intent, str) or not isinstance(text, str) or not text.strip():
+    if not isinstance(intent, str) or not isinstance(text, str):
         return
-    if text.strip().casefold() in intent.casefold():
+    typed = _echo_keys(text)
+    if not typed:
+        return
+    # The frame's own copy as well as the context's: a direct caller may have
+    # built the frame without the loop, and then the frame is all there is.
+    narrated = _echo_keys(intent) | _echo_keys(current_wire_intent_uncut() or "")
+    if any(key in spoken for key in typed for spoken in narrated):
         del wire["intent"]
 
 
-#: The note lines a host's ADDITIVE result keys render as, appended to whatever
-#: the action itself reported. See ``_host_notes``.
+#: The note lines a host's ADDITIVE result keys render as. See ``_HostNotes``.
 _HOST_NOTE_CONTROL = (
     "Note: the user currently has control of this tab; reads work, actions are "
     "refused until they resume."
@@ -27313,9 +27379,28 @@ _HOST_NOTE_AUTH_PENDING = (
     "try to dismiss it."
 )
 
+#: The largest click count a note prints; anything above reads ``9999+``. The
+#: number is a hint about how stale the page may be, not data, and it comes
+#: from another program: unbounded, a host (or a bug in one) could put a
+#: thousand digits into the model's context through this one integer.
+_HOST_NOTE_COUNT_CEILING = 9999
 
-def _host_notes(result: Mapping[str, Any] | None) -> str:
-    """What the host observed around this command that the agent must know.
+
+def _host_count(value: Any) -> int:
+    """A host-reported count as a usable number: ``0`` unless a positive int.
+
+    ``bool`` is an ``int`` in Python; a host that sent ``true`` for a count has
+    not told us a number, so it is not read as 1. Clamped one past the ceiling
+    so "more than the ceiling" survives summing without the sum growing.
+    """
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        return 0
+    return min(value, _HOST_NOTE_COUNT_CEILING + 1)
+
+
+@dataclass
+class _HostNotes:
+    """What the host observed around one browser command that the agent must know.
 
     The desktop host shares a tab between a person and the agent and never
     drops the person's input, so the agent's picture of the page can go stale
@@ -27331,69 +27416,136 @@ def _host_notes(result: Mapping[str, Any] | None) -> str:
       host has sent this for a while and nothing read it, so the agent used to
       click on past a prompt only the person can answer.
 
-    Rendered from COUNTS AND BOOLEANS ONLY. Nothing a page or a person typed is
-    echoed: the keystroke count is reduced to the word "typing" (a count is a
-    password's length), and ``auth_pending``'s payload is only tested for
-    presence.
+    An ACCUMULATOR, because one tool call can be several wire calls (``open``
+    asks for access and then opens; a reopened handoff opens and then replays
+    a read) and a host is free to attach the keys to any of their results: the
+    facts are OR'd and the clicks summed, then said once.
+
+    Held as COUNTS AND BOOLEANS ONLY. Nothing a page or a person typed is ever
+    stored, so nothing can be echoed: the keystroke count is reduced to "typing"
+    on the way in (a count is a password's length), and ``auth_pending``'s
+    payload is only tested for presence.
 
     Every key is optional and every malformed shape is silence: these are
     additive keys from another program on its own release train, an older host
     sends none of them, and a note is never worth failing the action it rides
-    on. Returns ``""`` or text that begins with a newline, ready to append.
+    on.
     """
-    if not isinstance(result, Mapping):
-        return ""
-    notes: list[str] = []
-    activity = result.get("human_activity")
-    if isinstance(activity, Mapping):
-        clicks = activity.get("clicks")
-        keys = activity.get("keys")
+
+    clicks: int = 0
+    typed: bool = False
+    scrolled: bool = False
+    during: bool = False
+    user_control: bool = False
+    auth_pending: bool = False
+
+    def absorb(self, result: Any) -> None:
+        """Fold one wire result's keys in. Never raises, whatever it is given."""
+        if not isinstance(result, Mapping):
+            return
+        activity = result.get("human_activity")
+        if isinstance(activity, Mapping):
+            self.clicks = _host_count(self.clicks + _host_count(activity.get("clicks")))
+            self.typed = self.typed or _host_count(activity.get("keys")) > 0
+            self.scrolled = self.scrolled or activity.get("scrolled") is True
+            self.during = self.during or activity.get("during") is True
+        if result.get("control") == "user":
+            self.user_control = True
+        pending = result.get("auth_pending")
+        if pending is True or (isinstance(pending, (list, tuple, Mapping)) and len(pending) > 0):
+            self.auth_pending = True
+
+    def text(self) -> str:
+        """The note lines, each on its own line and in a fixed order, or ``""``.
+
+        Begins with a newline when not empty: a reader that joins a result's
+        text blocks end to end still gets the notes on lines of their own.
+        """
+        notes: list[str] = []
         parts: list[str] = []
-        # ``bool`` is an ``int`` in Python; a host that sent ``true`` for a count
-        # has not told us a number, so it is not rendered as "1 click".
-        if isinstance(clicks, int) and not isinstance(clicks, bool) and clicks > 0:
-            parts.append(f"{clicks} click{'s' if clicks != 1 else ''}")
-        if isinstance(keys, int) and not isinstance(keys, bool) and keys > 0:
+        if self.clicks > _HOST_NOTE_COUNT_CEILING:
+            parts.append(f"{_HOST_NOTE_COUNT_CEILING}+ clicks")
+        elif self.clicks:
+            parts.append(f"{self.clicks} click{'s' if self.clicks != 1 else ''}")
+        if self.typed:
             parts.append("typing")
-        if activity.get("scrolled") is True:
+        if self.scrolled:
             parts.append("scrolling")
-        during = activity.get("during") is True
-        if parts or during:
+        if parts or self.during:
             note = "Note: the user interacted with this tab since your last action"
             if parts:
                 note += f" ({', '.join(parts)})"
-            if during:
+            if self.during:
                 note += ", including while this action ran"
-            note += (
-                ". Earlier refs and page state may be stale — snapshot before " "relying on them."
-            )
+            note += ". Earlier refs and page state may be stale — snapshot before relying on them."
             notes.append(note)
-    if result.get("control") == "user":
-        notes.append(_HOST_NOTE_CONTROL)
-    pending = result.get("auth_pending")
-    if pending is True or (isinstance(pending, (list, tuple, Mapping)) and len(pending) > 0):
-        notes.append(_HOST_NOTE_AUTH_PENDING)
-    return "".join(f"\n{note}" for note in notes)
+        if self.user_control:
+            notes.append(_HOST_NOTE_CONTROL)
+        if self.auth_pending:
+            notes.append(_HOST_NOTE_AUTH_PENDING)
+        return "".join(f"\n{note}" for note in notes)
 
+    def attach(self, rendered: ToolResult) -> ToolResult:
+        """``rendered`` with the notes as its OWN, final text block.
 
-def _with_host_notes(rendered: ToolResult, result: Mapping[str, Any] | None) -> ToolResult:
-    """Append ``_host_notes`` to a rendered result's text, success or error.
+        Never appended to a block the action wrote. ``read`` / ``snapshot`` /
+        ``query`` / ``logs`` return page-controlled text, and every other verb
+        names the page's title: joined to that text, a note is
+        indistinguishable from a sentence the page printed, and a page could
+        print one (agent review round 1, m5). In a block of its own the note
+        is delimited by the result's structure, which a page cannot write.
+        Last, so a result that leads with an image keeps its order.
 
-    An error keeps its notes too: "the field did not take the text" reads very
-    differently next to "the user was typing while this action ran". Appended
-    to the LAST text block so a result that leads with an image keeps its
-    order; a result with no text block gets one. ``details`` is left alone --
-    the notes are prose for the model, not structure a caller branches on.
-    """
-    notes = _host_notes(result)
-    if not notes:
-        return rendered
-    for block in reversed(rendered.content):
-        if isinstance(block, TextContent):
-            block.text += notes
+        An error keeps its notes too: "the field did not take the text" reads
+        very differently next to "the user was typing while this action ran".
+        ``details`` is left alone -- the notes are prose for the model, not
+        structure a caller branches on. A result with nothing to add is
+        returned as it came, so an older host's output is unchanged.
+        """
+        notes = self.text()
+        if not notes:
             return rendered
-    rendered.content.append(TextContent(text=notes.lstrip("\n")))
-    return rendered
+        if not any(isinstance(block, TextContent) for block in rendered.content):
+            notes = notes.lstrip("\n")
+        return rendered.model_copy(update={"content": [*rendered.content, TextContent(text=notes)]})
+
+
+def _host_notes(result: Mapping[str, Any] | None) -> str:
+    """The note lines ONE wire result renders as (see ``_HostNotes``)."""
+    notes = _HostNotes()
+    notes.absorb(result)
+    return notes.text()
+
+
+#: The accumulator of the browser command executing in this context, or
+#: ``None`` outside one. ``_bridge_call`` -- the single place a wire result is
+#: received for the tool -- folds each result in, and ``execute_browser``
+#: attaches what was collected to whatever the verb returned. A ContextVar for
+#: the same reason as the intent: parallel browser calls each run in their own
+#: task, and a nested or replayed command must not write into a neighbour's.
+_CURRENT_HOST_NOTES: ContextVar[_HostNotes | None] = ContextVar(
+    "lop_browser_host_notes", default=None
+)
+
+
+async def _noting_host(command: Awaitable[ToolResult]) -> ToolResult:
+    """Await one browser command and attach what its host calls reported.
+
+    THE ONE FUNNEL for the host's cooperation notes (agent review round 1,
+    m3). Rendering them per verb left every verb with its own flow -- ``open``,
+    ``download``, ``upload``, ``network_*``, ``record_*`` -- silent, while the
+    host drains its counters on whichever command comes next; a note attached
+    to one of those was spent unseen. Collecting where results are RECEIVED and
+    attaching where the tool RETURNS covers every verb that exists and every
+    one added later, with no verb knowing the notes exist.
+    """
+    notes = _HostNotes()
+    token = _CURRENT_HOST_NOTES.set(notes)
+    try:
+        rendered = await command
+    finally:
+        _CURRENT_HOST_NOTES.reset(token)
+    return notes.attach(rendered)
 
 
 #: The non-cmux hosts' surface-handle grammar, as ONE alternation.
@@ -27959,7 +28111,7 @@ async def _bridge_call(
         if problem is not None:
             return None, problem
     try:
-        return await selected.call(action, params), None
+        result = await selected.call(action, params)
     except BridgeError as exc:
         message = format_error(exc, action=action, surface=surface, host=host)
         attach_refused = is_extension_attach_refusal(exc, host=host)
@@ -28048,6 +28200,13 @@ async def _bridge_call(
         return None, problem
     except BridgeUnreachable as exc:
         return None, _error(tool_call_id, "browser", str(exc))
+    # Every successful wire result of the tool passes this line, whichever verb
+    # asked: the host may attach its cooperation keys to any of them (§11.10),
+    # so they are collected here and said once by ``_noting_host``.
+    notes = _CURRENT_HOST_NOTES.get()
+    if notes is not None:
+        notes.absorb(result)
+    return result, None
 
 
 async def _bridge_open(
@@ -31649,37 +31808,6 @@ async def _bridge_action(
             state.surface_id = ""
         return problem
     assert result is not None
-    # THE ONE FUNNEL for the host's cooperation notes. Every verb below renders
-    # its own sentence and returns from its own branch, so the notes are
-    # appended here, around the whole rendering, rather than at each of those
-    # returns -- a new verb gets them without knowing they exist, and `copy`
-    # (which returns a receipt and nothing else) is covered by the same line.
-    return _with_host_notes(
-        _render_bridge_result(
-            tool_call_id, state, action, params, context, surface, result, host=host
-        ),
-        result,
-    )
-
-
-def _render_bridge_result(
-    tool_call_id: str,
-    state: BrowserSurfaceProtocol,
-    action: str,
-    params: BrowserParams,
-    context: ToolContext | None,
-    surface: str,
-    result: dict[str, Any],
-    *,
-    host: str,
-) -> ToolResult:
-    """Render one successful wire result in the verb's own words.
-
-    The second half of ``_bridge_action``, split out only so its many returns
-    pass through one caller (see the funnel comment there). Synchronous: the
-    wire call is over, and everything here is formatting plus the screenshot's
-    local file write.
-    """
     if action == "copy":
         # Before `details` is filled with url/title: a copy reports a receipt and
         # nothing else, and the receipt builder is the only reader of the host's
@@ -32178,6 +32306,25 @@ async def _browser_close(tool_call_id: str, state: BrowserSurfaceProtocol) -> To
 
 @_guard("browser")
 async def execute_browser(
+    tool_call_id: str,
+    args: dict[str, Any],
+    signal: AbortSignal | None = None,
+    on_update: Callable[[AgentToolUpdate], None] | None = None,
+    context: ToolContext | None = None,
+) -> ToolResult:
+    """The browser tool. Everything a command does runs inside one note funnel.
+
+    The work is ``_execute_browser_command``; this wrapper exists so that every
+    verb's result -- including a handed-tab close, a reopened handoff and its
+    replayed read -- leaves through ``_noting_host``, with the host's
+    cooperation notes as the final block of whatever was returned.
+    """
+    return await _noting_host(
+        _execute_browser_command(tool_call_id, args, signal, on_update, context)
+    )
+
+
+async def _execute_browser_command(
     tool_call_id: str,
     args: dict[str, Any],
     signal: AbortSignal | None = None,

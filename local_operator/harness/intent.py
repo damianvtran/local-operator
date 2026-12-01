@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any
@@ -272,6 +273,111 @@ def sanitize_intent(value: Any) -> str | None:
     return sanitize_prompt_line(value, limit=INTENT_MAX_CHARS) or None
 
 
+def sanitize_uncut(value: str) -> str:
+    """The intent sanitiser with no length cut; the cap is a later step.
+
+    Public because ``browser`` compares the text it is typing against the
+    narration, and has to print that text the way this module printed the
+    narration for the comparison to mean anything.
+    """
+    return sanitize_prompt_line(value, limit=sys.maxsize)
+
+
+def wire_intent_uncut(intent: Any, redact: Callable[[str], str] | None) -> str | None:
+    """The intent redacted and sanitised but NOT yet cut to length, or ``None``.
+
+    The order is the security property (agent review round 1, m1): redaction
+    is an exact-value match, so it cannot recognise half a value. Cutting to
+    ``INTENT_MAX_CHARS`` first left the readable head of any secret that
+    straddled the cut. So nothing is cut until every pass has seen the whole
+    text:
+
+    1. redact the text as the model wrote it -- a secret that itself contains
+       a newline or a run of spaces only matches before whitespace collapses;
+    2. sanitise without a cut -- control sequences are STRIPPED here, which
+       can join two halves of a value the first pass saw apart
+       (``sec<ESC>[0mret``), hence
+    3. redact again, on the text exactly as it will be read.
+
+    The caller cuts afterwards; a cut marker is harmless, a cut secret is not.
+
+    FAILS CLOSED: a redactor that raises costs the narration (rule 2: a
+    malformed intent must cost nothing), never the call and never an
+    unscrubbed string.
+
+    Not bounded by an input cap on purpose. A cap ahead of redaction would be
+    the same straddle one step earlier, and the cost is paid only by a reader
+    that is about to send the text out (see ``ToolNarration``), on a string
+    the model itself had to emit.
+    """
+    if not isinstance(intent, str):
+        return None
+    try:
+        text = intent if redact is None else redact(intent)
+        text = sanitize_uncut(text)
+        if redact is not None:
+            # Re-sanitised because a marker is foreign text: whatever a
+            # redactor writes, the line stays one safe line.
+            text = sanitize_uncut(redact(text))
+    except Exception:  # noqa: BLE001 - narration is optional; never fail the call
+        return None
+    return text or None
+
+
+def wire_intent(intent: Any, redact: Callable[[str], str] | None) -> str | None:
+    """The intent as it may leave the process, or ``None`` when it may not.
+
+    The transcript's copy of an intent is redacted only while a one-turn
+    secret lease is active (``_public_tool_start_event``), which is right for
+    an event the session itself owns. This copy goes further: it crosses to
+    another process and is painted over a web page, where a recording can
+    capture it. So the session's argument-redaction sink runs on it whenever
+    one is wired, over the WHOLE text, and only then is it cut to
+    ``INTENT_MAX_CHARS`` (see ``wire_intent_uncut`` for why the order matters).
+    """
+    return sanitize_intent(wire_intent_uncut(intent, redact))
+
+
+class ToolNarration:
+    """One executing call's intent, made safe to leave the process ON DEMAND.
+
+    The loop publishes one of these around every ``tool.execute`` of every
+    tool, and exactly one tool reads it. Redacting eagerly put the session's
+    whole redaction pass on the event loop for each ``read`` and ``grep``
+    (measured in review at 4.4 ms per call with 200 registered values), so the
+    work happens at the first read instead and is memoised: ``browser`` may
+    build several wire frames for one call.
+
+    Holds the model's text as written, which is why the only ways out are the
+    two redacting accessors: nothing can read the unscrubbed string by
+    accident.
+    """
+
+    __slots__ = ("_source", "_redact", "_resolved", "_uncut")
+
+    def __init__(self, source: Any, redact: Callable[[str], str] | None) -> None:
+        self._source = source
+        self._redact = redact
+        self._resolved = False
+        self._uncut: str | None = None
+
+    def uncut(self) -> str | None:
+        """Redacted and sanitised, not cut. For COMPARISON only, never to send:
+        ``browser`` checks the whole narration for an echo of the text it is
+        typing, which a cut copy would hide past the cap."""
+        if not self._resolved:
+            self._uncut = wire_intent_uncut(self._source, self._redact)
+            self._resolved = True
+            # The unscrubbed text and the sink are not needed again.
+            self._source = None
+            self._redact = None
+        return self._uncut
+
+    def wire(self) -> str | None:
+        """The copy that may be sent: ``uncut()`` cut to ``INTENT_MAX_CHARS``."""
+        return sanitize_intent(self.uncut())
+
+
 #: The intent of the tool call that is EXECUTING in this context, or ``None``.
 #:
 #: Rule 1 above stands: the intent is never an argument, so a tool cannot read
@@ -284,53 +390,53 @@ def sanitize_intent(value: Any) -> str | None:
 #: context copy, so two concurrent calls cannot read each other's narration.
 #:
 #: The loop sets it around ``tool.execute`` and resets it in the same
-#: ``finally``. The value is already sanitised AND already passed through the
-#: session's argument-redaction sink (see ``wire_intent``), because a reader of
-#: this variable is by definition about to send it somewhere outside the
-#: transcript.
-CURRENT_TOOL_INTENT: ContextVar[str | None] = ContextVar("lop_current_tool_intent", default=None)
+#: ``finally``. Read it through ``current_wire_intent`` /
+#: ``current_wire_intent_uncut``: a reader of this variable is by definition
+#: about to send the text somewhere outside the transcript, and those are the
+#: accessors that redact it first.
+CURRENT_TOOL_INTENT: ContextVar[ToolNarration | None] = ContextVar(
+    "lop_current_tool_intent", default=None
+)
 
-#: Opaque id of the agent RUN the executing tool call belongs to; ``""`` when
-#: the loop is driven without a session (no run boundary exists to name).
+
+def current_wire_intent() -> str | None:
+    """The executing call's intent, safe to send; ``None`` when there is none."""
+    narration = CURRENT_TOOL_INTENT.get()
+    return narration.wire() if narration is not None else None
+
+
+def current_wire_intent_uncut() -> str | None:
+    """The same text before the length cut. Compare against it; never send it."""
+    narration = CURRENT_TOOL_INTENT.get()
+    return narration.uncut() if narration is not None else None
+
+
+#: The session's INPUT EPOCH as of the executing tool call; ``""`` when the
+#: loop is driven without a session (nobody to have spoken).
 #:
-#: A run is one ``Session._run_turn_pipeline``: the span from one arrival (a
-#: person's send, a peer message, a wake) through its auto-continuations until
-#: the session is idle again. The session mints the id there and hands it to
-#: the loop on ``LoopConfig.run_id``; the loop publishes it here around
-#: ``tool.execute``, at the same site as the intent. It deliberately does not
-#: ride an inherited context from the pipeline task: a call dispatched from the
-#: eval bridge may be scheduled from another thread's context, and reading the
-#: id off the config at the execute site is right on every route.
+#: An opaque token the session replaces each time a PERSON-authored message
+#: enters the conversation -- a typed send, a typed steer folded into a live
+#: run, a person's answer to an ask -- and at no other time. A wake, a monitor
+#: delivery, a peer message, a job result, an auto-continuation and every
+#: harness-injected row leave it alone (``Session._note_run_input``). It is
+#: deliberately NOT an agent-run id: runs start for many reasons, and only one
+#: of them is a person asking for something.
 #:
-#: The only promise is equality: constant for every tool call of one run,
-#: different for the next. The browser host uses that to notice "the agent was
-#: started again" and lift a person's take-over of a tab; it is not an
-#: identity, carries no authority and must never be treated as one.
-CURRENT_RUN_ID: ContextVar[str] = ContextVar("lop_current_run_id", default="")
-
-
-def wire_intent(intent: Any, redact: Callable[[str], str] | None) -> str | None:
-    """The intent as it may leave the process, or ``None`` when it may not.
-
-    The transcript's copy of an intent is redacted only while a one-turn
-    secret lease is active (``_public_tool_start_event``), which is right for
-    an event the session itself owns. This copy goes further: it crosses to
-    another process and is painted over a web page, where a recording can
-    capture it. So the session's argument-redaction sink runs on it whenever
-    one is wired, and it FAILS CLOSED: a redactor that raises costs the
-    narration (rule 2: a malformed intent must cost nothing), never the call
-    and never an unscrubbed string.
-
-    Re-sanitised after redaction because a marker may lengthen the text past
-    the bound the first pass enforced.
-    """
-    cleaned = sanitize_intent(intent)
-    if cleaned is None or redact is None:
-        return cleaned
-    try:
-        return sanitize_intent(redact(cleaned))
-    except Exception:  # noqa: BLE001 - narration is optional; never fail the call
-        return None
+#: ``browser`` sends it as ``params.turn``. The desktop host compares it across
+#: commands to answer one question: "has a person spoken to the agent since I
+#: last looked?" That is what lifts a person's take-over of a tab without a
+#: button press, and why nothing but a person's message may move it.
+#:
+#: The loop reads it from ``LoopConfig.input_epoch`` at the execute site, on
+#: every call, because it can change BETWEEN two tool calls of one loop run (a
+#: steer is folded in at a tool boundary). It deliberately does not ride an
+#: inherited context from the session task: a call dispatched from the eval
+#: bridge may be scheduled from another thread's context, and reading the
+#: config at the execute site is right on every route.
+#:
+#: The only promise is equality. It is not an identity, carries no authority
+#: and must never be treated as one.
+CURRENT_INPUT_EPOCH: ContextVar[str] = ContextVar("lop_current_input_epoch", default="")
 
 
 def scan_streaming_intent(prefix: str) -> str | None:

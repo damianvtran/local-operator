@@ -62,15 +62,15 @@ from local_operator.harness.guard_area import (
     resolves_to_exempt_source,
 )
 from local_operator.harness.intent import (
-    CURRENT_RUN_ID,
+    CURRENT_INPUT_EPOCH,
     CURRENT_TOOL_INTENT,
     INTENT_FIELD,
     INTENT_SCAN_LIMIT,
+    ToolNarration,
     intent_is_injected,
     sanitize_intent,
     scan_streaming_intent,
     synthesize_wait_intent,
-    wire_intent,
 )
 from local_operator.harness.provider_empty import is_provider_empty
 from local_operator.harness.redaction import PUBLIC_COPY_TOOLS, tool_source
@@ -1440,6 +1440,11 @@ class _PlannedCall:
     args: dict[str, Any] = field(default_factory=dict)
     failure: ToolResult | None = None  # resolution/validation/approval failure
     intent: str | None = None
+    # The model's ``i`` exactly as it arrived, before ``intent``'s length cut.
+    # Kept ONLY for the copy that leaves the process (``ToolNarration``): that
+    # copy must be redacted whole before it is cut, or a secret straddling the
+    # cut keeps a readable head. Never rendered and never journaled.
+    intent_source: str | None = None
     quiet_root_id: str = ""
     quiet_final_root: bool = False
     # None means the tool has not declared independently lockable resources.
@@ -6109,8 +6114,11 @@ class AgentLoop:
             )
         args = dict(call.arguments)
         intent: str | None = None
+        intent_source: str | None = None
         if INTENT_FIELD in args and intent_is_injected(tool.parameters):
-            intent = sanitize_intent(args.pop(INTENT_FIELD))
+            lifted = args.pop(INTENT_FIELD)
+            intent = sanitize_intent(lifted)
+            intent_source = lifted if isinstance(lifted, str) else None
 
         errors = validate_tool_arguments(tool, args, call.raw_arguments)
         if errors:
@@ -6200,7 +6208,14 @@ class AgentLoop:
                     "" if context.one_turn_secret_leases else " (details attached)",
                     exc_info=not context.one_turn_secret_leases,
                 )
-        return _PlannedCall(call=call, tool=tool, args=args, intent=intent, resources=resources)
+        return _PlannedCall(
+            call=call,
+            tool=tool,
+            args=args,
+            intent=intent,
+            intent_source=intent_source,
+            resources=resources,
+        )
 
     @classmethod
     def _with_deferred_hint(cls, text: str, name: str, config: LoopConfig) -> str:
@@ -6886,21 +6901,31 @@ class AgentLoop:
             # tab sees what the agent says it is doing. ALWAYS set, ``None``
             # included: this site also serves a call nested under ``eval``, and
             # a nested call with no intent of its own must not inherit the
-            # outer ``eval``'s. Redacted unconditionally (not only under a
-            # one-turn lease, as the start event is) because this copy leaves
-            # the process. The run id rides beside it for the same reader; see
-            # ``CURRENT_RUN_ID`` for why it is set here rather than inherited.
+            # outer ``eval``'s. Published UNRESOLVED: redaction runs when a
+            # tool reads it, not here for every call of every tool, and it runs
+            # unconditionally then (not only under a one-turn lease, as the
+            # start event is) because that copy leaves the process.
+            narration_source = item.intent_source if item.intent_source is not None else item.intent
             intent_token = CURRENT_TOOL_INTENT.set(
-                wire_intent(item.intent, config.redact_tool_arguments or config.redact_tool_result)
+                ToolNarration(
+                    narration_source, config.redact_tool_arguments or config.redact_tool_result
+                )
+                if narration_source is not None
+                else None
             )
-            run_token = CURRENT_RUN_ID.set(config.run_id)
+            # Read NOW, per call, not once per loop run: a person's steer folded
+            # in at the previous tool boundary has already replaced it, and the
+            # next browser command is how the host learns of that.
+            epoch_token = CURRENT_INPUT_EPOCH.set(
+                config.input_epoch() if config.input_epoch is not None else ""
+            )
             try:
                 result = await tool.execute(
                     call.id, item.args, signal, on_update, execution_context
                 )
             finally:
                 native_source["executing"] = False
-                CURRENT_RUN_ID.reset(run_token)
+                CURRENT_INPUT_EPOCH.reset(epoch_token)
                 CURRENT_TOOL_INTENT.reset(intent_token)
                 if execution_token is not None:
                     EXECUTION_SOURCE.reset(execution_token)
