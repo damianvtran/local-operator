@@ -5130,7 +5130,7 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
         ),
         "record_test_cache": (
             "${{ (needs.precondition.outputs.release_bump_batch != 'true' "
-            "|| needs.precondition.outputs.lane == 'full') "
+            "|| (needs.precondition.outputs.lane || needs.changes.outputs.lane) == 'full') "
             "&& needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}"
         ),
     }
