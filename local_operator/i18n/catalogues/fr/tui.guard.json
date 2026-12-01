@@ -60,7 +60,7 @@
   "tui.guard.report_body": "Seul le type de signalement est envoyé. Rien de votre travail n’y est joint. Les administrateurs de {org} ne voient que le nombre envoyé pour chaque type.",
   "tui.guard.button_send_report": "Envoyer le signalement",
   "tui.guard.button_discard": "Abandonner",
-  "tui.guard.report_confirmed": "{kind} : signalement enregistré sur cet ordinateur, non envoyé. L’envoi des signalements n’est pas encore disponible. Quand il le sera, Guard vous demandera une dernière fois avant de l’envoyer à {org}.",
+  "tui.guard.report_confirmed": "{kind} : signalement enregistré sur cet ordinateur, non envoyé. Ouvrez /guard work pour envoyer volontairement un signalement ponctuel — Guard vous demandera confirmation une fois de plus avant de l’envoyer à {org}.",
   "tui.guard.report_discarded": "Signalement abandonné : {kind}. Rien n’a été envoyé.",
   "tui.guard.card_title": "Radient Guard fait partie de Radient Team",
   "tui.guard.card_body": "Radient Team s’adresse aux usines logicielles, aux équipes de conseil et au travail intellectuel mené en équipe. Les agents partagent le contexte et font circuler le travail entre les personnes, et Guard fournit aux administrateurs des statistiques de garde-fous issues des membres qui l’acceptent.",

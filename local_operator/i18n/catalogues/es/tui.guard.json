@@ -60,7 +60,7 @@
   "tui.guard.report_body": "Solo se envía el tipo de informe. No se adjunta nada de tu trabajo. Los administradores de {org} solo ven cuántos se enviaron de cada tipo.",
   "tui.guard.button_send_report": "Enviar informe",
   "tui.guard.button_discard": "Descartar",
-  "tui.guard.report_confirmed": "{kind}: informe guardado en esta máquina, sin enviar. El envío de informes aún no está disponible. Cuando lo esté, Guard te preguntará una vez más antes de enviarlo a {org}.",
+  "tui.guard.report_confirmed": "{kind}: informe guardado en esta máquina, sin enviar. Abre /guard work para enviar expresamente un informe puntual — Guard te preguntará una vez más antes de enviarlo a {org}.",
   "tui.guard.report_discarded": "Informe descartado: {kind}. No se envió nada.",
   "tui.guard.card_title": "Radient Guard forma parte de Radient Team",
   "tui.guard.card_body": "Radient Team es para fábricas de software, equipos de consultoría y trabajo intelectual en equipo. Los agentes comparten contexto y se pasan el trabajo entre personas, y Guard da a los administradores estadísticas de protecciones de los miembros que lo aceptan.",

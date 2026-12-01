@@ -949,6 +949,10 @@ def test_the_registry_states_which_commands_offer_values() -> None:
         # with the current sound, on/off and volume, and the space opens the
         # verb vocabulary (`SOUND_SUBCOMMANDS`), then ids for use/preview.
         "sound": ArgumentMode.OPTIONAL,
+        # OPTIONAL: bare `/guard` opens the Guard consent/status screen, and the
+        # space begins `/guard work ...` work-session subcommands (work, finish,
+        # private, start, pause, resume, toggle, report).
+        "guard": ArgumentMode.OPTIONAL,
         # NEWLY OPTIONAL, and that is the whole change: the space after `/new`
         # used to offer nothing. It now offers `remote` and every peer this
         # device knows, which is the one path to a session on another device —

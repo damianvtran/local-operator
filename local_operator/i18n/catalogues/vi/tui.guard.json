@@ -60,7 +60,7 @@
   "tui.guard.report_body": "Chỉ loại báo cáo được gửi. Không có gì từ công việc của bạn được đính kèm. Quản trị viên {org} chỉ thấy số lượng đã gửi của mỗi loại.",
   "tui.guard.button_send_report": "Gửi báo cáo",
   "tui.guard.button_discard": "Bỏ",
-  "tui.guard.report_confirmed": "{kind}: đã lưu trên máy tính này, chưa gửi. Tính năng gửi báo cáo chưa hoạt động. Khi có, Guard sẽ hỏi bạn thêm một lần trước khi gửi cho {org}.",
+  "tui.guard.report_confirmed": "{kind}: đã lưu trên máy tính này, chưa gửi. Mở /guard work để chủ động gửi báo cáo một lần — Guard sẽ hỏi bạn thêm một lần nữa trước khi gửi cho {org}.",
   "tui.guard.report_discarded": "Đã bỏ báo cáo: {kind}. Không có gì được gửi.",
   "tui.guard.card_title": "Radient Guard là một phần của Radient Team",
   "tui.guard.card_body": "Radient Team dành cho các xưởng phần mềm, nhóm tư vấn và công việc tri thức làm theo nhóm. Tác nhân chia sẻ ngữ cảnh và chuyển giao công việc giữa mọi người, còn Guard cung cấp cho quản trị viên số liệu bảo vệ từ các thành viên chọn tham gia.",

@@ -991,17 +991,13 @@ class GuardWorkScreen(ModalScreen[str]):
 
     def _footer_button_count(self) -> int:
         if self._report_step:
-            return 2
+            return 2 if self._capable else 1
         count = 1  # Close
-        if len(self._orgs) > 1:
-            count += 1
         if self._scope is not None and self._scope.get("available"):
             if self._scope.get("paused"):
                 if self._capable:
                     count += 1
             else:
-                count += 1
-            if self._capable:
                 count += 1
         return count
 
@@ -1065,6 +1061,17 @@ class GuardWorkScreen(ModalScreen[str]):
                         classes="guard-line",
                         markup=False,
                     )
+                    if len(self._orgs) > 1 and self._tenant is not None:
+                        org_idx = next(
+                            (i for i, o in enumerate(self._orgs) if o.tenant == self._tenant),
+                            0,
+                        )
+                        yield Button(
+                            Content(f"Switch org ({org_idx + 1}/{len(self._orgs)})"),
+                            id="guard-work-next-org",
+                            classes="guard-work-team",
+                            disabled=busy,
+                        )
                     if not available:
                         reason = str(self._scope.get("unavailable_reason") or "not_sharing")
                         reason_copy = {
@@ -1125,6 +1132,19 @@ class GuardWorkScreen(ModalScreen[str]):
                                 yield Static(
                                     Content(f"  {label}"), classes="guard-line", markup=False
                                 )
+                    if available and self._capable:
+                        yield Static(Content(""), classes="guard-line", markup=False)
+                        yield Static(
+                            Content("One-shot report (sends category only; no session content):"),
+                            classes="guard-line",
+                            markup=False,
+                        )
+                        yield Button(
+                            Content("Send a report…"),
+                            id="guard-work-report-open",
+                            classes="guard-work-team",
+                            disabled=busy,
+                        )
             with Horizontal(id="guard-buttons", classes="gap-above"):
                 if self._report_step:
                     yield Button(
@@ -1144,16 +1164,6 @@ class GuardWorkScreen(ModalScreen[str]):
                         id="guard-work-close",
                         disabled=busy,
                     )
-                    if len(self._orgs) > 1 and self._tenant is not None:
-                        org_idx = next(
-                            (i for i, o in enumerate(self._orgs) if o.tenant == self._tenant),
-                            0,
-                        )
-                        yield Button(
-                            Content(f"Switch org ({org_idx + 1}/{len(self._orgs)})"),
-                            id="guard-work-next-org",
-                            disabled=busy,
-                        )
                     if self._scope is not None and self._scope.get("available"):
                         if self._scope.get("paused"):
                             if self._capable:
@@ -1169,21 +1179,16 @@ class GuardWorkScreen(ModalScreen[str]):
                                 classes="guard-danger",
                                 disabled=busy,
                             )
-                        if self._capable:
-                            yield Button(
-                                Content("Send a report…"),
-                                id="guard-work-report-open",
-                                disabled=busy,
-                            )
 
     def _fit(self, size: Size) -> None:
-        """Fit ``#guard-body`` and stack footer buttons on narrow terminals (T-1)."""
+        """Fit ``#guard-body`` so footer buttons stay completely unclipped at 60x20 and 80x24."""
 
         gutter = self.styles.gutter
         width = max(1, size.width - gutter.width)
         height = max(1, size.height - gutter.height)
         inner = max(10, min(_CARD_WIDTH, int(width * 0.95)) - _CARD_PAD_X)
-        narrow = inner < 66
+        # Footer carries at most 2 buttons (<= 38 cells), fitting horizontally at 60x20 & 80x24.
+        narrow = inner < 40
         buttons = self.query("#guard-buttons")
         if buttons:
             buttons.first().set_class(narrow, "guard-buttons-narrow")

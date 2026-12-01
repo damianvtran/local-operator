@@ -2391,8 +2391,10 @@ def test_wave1_tui_guard_work_screen_narrow_markup_focus_multiorg_and_report_mod
             await pilot.pause()
             scr = app.screen
             assert isinstance(scr, GuardWorkScreen)
-            # T-1: Narrow layout stacks #guard-buttons vertically at 60x20.
-            assert scr.query_one("#guard-buttons").has_class("guard-buttons-narrow")
+            # T-1: Footer holds at most 2 buttons (Switch org & Send a report… live in #guard-body).
+            assert len(list(scr.query("#guard-buttons Button"))) <= 2
+            assert scr.query_one("#guard-body #guard-work-next-org", Button)
+            assert scr.query_one("#guard-body #guard-work-report-open", Button)
             # T-2: Team button label preserves [ ] and [alpha] literally without MarkupError.
             team_btn = scr.query_one("#guard-work-team-0", Button)
             assert "[ ] [alpha]" in str(team_btn.label)
@@ -2436,3 +2438,94 @@ def test_wave1_tui_guard_work_screen_narrow_markup_focus_multiorg_and_report_mod
             assert guard_server.report_actions[-1]["payload"]["tenant"] == ORG_B
 
     asyncio.run(_drive())
+
+
+@pytest.mark.parametrize("size", [(60, 20), (80, 24)])
+@pytest.mark.parametrize("org_count", [1, 2])
+def test_wave2_t1_guard_work_screen_styled_geometry_no_clipping(
+    tmp_path: Path,
+    guard_server: _GuardV2Server,
+    size: tuple[int, int],
+    org_count: int,
+) -> None:
+    """T-1: Real ``local_operator.tcss`` + lop palette at 60x20 and 80x24 with 1 and 2 orgs —
+    every footer button in ``#guard-buttons`` stays strictly inside ``.guard-card`` & viewport."""
+
+    from textual.app import App
+    from textual.widgets import Button
+
+    from local_operator.tui.widgets import guard_view
+
+    orgs = [(ORG_A, "Org Alpha", "member")]
+    if org_count == 2:
+        orgs.append((ORG_B, "Org Beta", "member"))
+    _write_org_hub_record(tmp_path, orgs)
+    key_store = MemoryKeyStore()
+    for tid, name, _role in orgs:
+        _grant_org(tmp_path, guard_server, key_store, tid, name, ["decisions", "reports"])
+    _create_team(tmp_path, "platform-eng")
+    _create_team(tmp_path, "security-ops")
+
+    clock_val = [100.0]
+
+    class _Styled(App[None]):
+        CSS_PATH = str(Path(guard_view.__file__).parents[1] / "local_operator.tcss")
+
+        def get_css_variables(self) -> dict[str, str]:
+            from local_operator.tui.theme import tcss_variable_map
+
+            return {**super().get_css_variables(), **tcss_variable_map()}
+
+        def on_mount(self) -> None:
+            self.push_screen(GuardWorkScreen(tmp_path, can_answer=True, clock=lambda: clock_val[0]))
+
+    async def _check() -> None:
+        vp_w, vp_h = size
+        app = _Styled()
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            scr = app.screen
+            assert isinstance(scr, GuardWorkScreen)
+            card = scr.query_one(".guard-card")
+            footer_btns = list(scr.query("#guard-buttons Button"))
+            assert 1 <= len(footer_btns) <= 2
+            for btn in footer_btns:
+                reg = btn.region
+                assert reg.width > 0 and reg.height > 0, (btn.id, reg)
+                assert reg.x >= card.region.x and reg.right <= card.region.right, (
+                    btn.id,
+                    reg,
+                    card.region,
+                )
+                assert reg.y >= card.region.y and reg.bottom <= card.region.bottom, (
+                    btn.id,
+                    reg,
+                    card.region,
+                )
+                assert reg.right <= vp_w and reg.bottom <= vp_h, (btn.id, reg, size)
+
+            # Also verify the report-confirmation sub-view footer fits with zero clipping.
+            clock_val[0] += 1.0
+            scr.query_one("#guard-body #guard-work-report-open", Button).press()
+            for _ in range(5):
+                await pilot.pause()
+            card = scr.query_one(".guard-card")
+            report_footer_btns = list(scr.query("#guard-buttons Button"))
+            assert len(report_footer_btns) == 2
+            for btn in report_footer_btns:
+                reg = btn.region
+                assert reg.width > 0 and reg.height > 0, (btn.id, reg)
+                assert reg.x >= card.region.x and reg.right <= card.region.right, (
+                    btn.id,
+                    reg,
+                    card.region,
+                )
+                assert reg.y >= card.region.y and reg.bottom <= card.region.bottom, (
+                    btn.id,
+                    reg,
+                    card.region,
+                )
+                assert reg.right <= vp_w and reg.bottom <= vp_h, (btn.id, reg, size)
+
+    asyncio.run(_check())
