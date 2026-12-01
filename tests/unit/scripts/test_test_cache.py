@@ -1342,3 +1342,130 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     )
     assert res_bad.returncode == 0, res_bad.stderr
     assert "valid=false" in gh_out_bad.read_text()
+
+
+def test_warm_import_fast_path_scales_and_invalidates_across_files_and_swaps(
+    tmp_path: Path,
+) -> None:
+    """Tight-loop function-local imports stay fast and keep exact dependency attribution."""
+    repo = _make_mini_repo(tmp_path)
+    pkg = repo / "local_operator" / "hot"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+    (pkg / "alt.py").write_text("VAL = 2\n", encoding="utf-8")
+    (pkg / "sub.py").write_text("SUB_VAL = 3\n", encoding="utf-8")
+    (pkg / "caller.py").write_text(
+        "def read_rel() -> int:\n"
+        "    from .leaf import VAL\n"
+        "    return VAL\n"
+        "def read_abs() -> int:\n"
+        "    from local_operator.hot.leaf import VAL\n"
+        "    return VAL\n",
+        encoding="utf-8",
+    )
+    # M2 setup: top-level package whose __init__.py reads a data file on cold import.
+    toppkg = repo / "toppkg"
+    toppkg.mkdir(parents=True)
+    fx = repo / "fixtures"
+    fx.mkdir()
+    (fx / "top.txt").write_text("v1\n", encoding="utf-8")
+    (toppkg / "__init__.py").write_text(
+        "from pathlib import Path\n"
+        "TOP = (\n"
+        "    Path(__file__).resolve().parents[1] / 'fixtures' / 'top.txt'\n"
+        ").read_text().strip()\n",
+        encoding="utf-8",
+    )
+    (toppkg / "child.py").write_text("CHILD = 1\n", encoding="utf-8")
+
+    # Non-tautological sys.modules swap: synthesize a ModuleType pointing __file__
+    # at alt.py WITHOUT importing alt.py, so ONLY the `is warm_mod` identity check
+    # on the memoized fast path can attribute alt.py to test_hot_one.py!
+    (repo / "tests" / "unit" / "test_hot_one.py").write_text(
+        "import sys, types\n"
+        "from pathlib import Path\n"
+        "from local_operator.hot import caller\n"
+        "def test_tight_loop():\n"
+        "    total = 0\n"
+        "    for _ in range(5000):\n"
+        "        total += caller.read_rel() + caller.read_abs()\n"
+        "    assert total == 10000\n"
+        "def test_sys_modules_swap_without_importing_alt(monkeypatch):\n"
+        "    alt_path = str(\n"
+        "        Path(__file__).resolve().parents[2] / 'local_operator' / 'hot' / 'alt.py'\n"
+        "    )\n"
+        "    fake = types.ModuleType('local_operator.hot.leaf')\n"
+        "    fake.__file__ = alt_path\n"
+        "    fake.VAL = 2\n"
+        "    monkeypatch.setitem(sys.modules, 'local_operator.hot.leaf', fake)\n"
+        "    from local_operator.hot.leaf import VAL\n"
+        "    assert VAL == 2\n"
+        "def test_exotic_fromlist_bool_and_single_use_iterator():\n"
+        "    mod_bool = __import__('local_operator.hot.leaf', fromlist=True)\n"
+        "    assert mod_bool.VAL == 1\n"
+        "    mod_iter = __import__('local_operator.hot', fromlist=iter(['sub']))\n"
+        "    assert mod_iter.sub.SUB_VAL == 3\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_hot_two.py").write_text(
+        "from local_operator.hot import caller\n"
+        "def test_second_file_warm_import():\n"
+        "    assert caller.read_rel() == 1 and caller.read_abs() == 1\n",
+        encoding="utf-8",
+    )
+    # M2 regression: child already in sys.modules while top-level `toppkg` is absent;
+    # test_m2_first cold-imports toppkg via `import toppkg.child` (CPython loads
+    # `toppkg/__init__.py` because fromlist is empty), then test_m2_second imports
+    # toppkg warm. Editing fixtures/top.txt must miss BOTH.
+    (repo / "tests" / "unit" / "test_m2_first.py").write_text(
+        "import sys, types\n"
+        "def test_warm_child_missing_parent():\n"
+        "    stub = types.ModuleType('toppkg.child')\n"
+        "    stub.CHILD = 1\n"
+        "    sys.modules['toppkg.child'] = stub\n"
+        "    sys.modules.pop('toppkg', None)\n"
+        "    import toppkg.child\n"
+        "    assert toppkg.TOP == 'v1'\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_m2_second.py").write_text(
+        "def test_reads_warm_toppkg():\n" "    import toppkg as tp\n" "    assert tp.TOP == 'v1'\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "hot.json.gz"
+    targets = [
+        "tests/unit/test_hot_one.py",
+        "tests/unit/test_hot_two.py",
+        "tests/unit/test_m2_first.py",
+        "tests/unit/test_m2_second.py",
+    ]
+
+    import time
+
+    t0 = time.monotonic()
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    elapsed = time.monotonic() - t0
+    assert rc == 0
+    assert stats.cached == 4
+    assert elapsed < 15.0, f"5,000 tight-loop warm imports took {elapsed:.2f}s"
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Editing leaf.py must invalidate BOTH test_hot_one and test_hot_two.
+    (pkg / "leaf.py").write_text("VAL = 99\n", encoding="utf-8")
+    fres_leaf = tc.filter_targets(repo, cache_path, targets[:2])
+    assert set(fres_leaf.misses) == set(targets[:2])
+
+    # Restore leaf.py; editing alt.py (ONLY seen via synthetic sys.modules swap)
+    # must invalidate test_hot_one while keeping test_hot_two warm!
+    (pkg / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets[:2]).hits) == set(targets[:2])
+    (pkg / "alt.py").write_text("VAL = 42\n", encoding="utf-8")
+    fres_alt = tc.filter_targets(repo, cache_path, targets[:2])
+    assert fres_alt.misses == ("tests/unit/test_hot_one.py",)
+    assert fres_alt.hits == ("tests/unit/test_hot_two.py",)
+
+    # M2: editing fixtures/top.txt must invalidate BOTH test_m2_first and test_m2_second!
+    (fx / "top.txt").write_text("v2\n", encoding="utf-8")
+    fres_m2 = tc.filter_targets(repo, cache_path, targets[2:])
+    assert set(fres_m2.misses) == set(targets[2:])
