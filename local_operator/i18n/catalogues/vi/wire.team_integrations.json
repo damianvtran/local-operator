@@ -19,6 +19,7 @@
   "wire.team_integrations.option.cancel.description": "Không thay đổi gì; không tạo thông tin xác thực nào.",
   "wire.team_integrations.option.cancel_draft.description": "Giữ bản nháp ở trạng thái chưa kích hoạt; không tạo thông tin xác thực nào.",
   "wire.team_integrations.scope.alerts_ingest": "đăng thẻ cảnh báo có thể đánh thức tác nhân phản hồi",
+  "wire.team_integrations.scope.chat_history": "đọc các tin nhắn gần đây trong kênh của nó (chỉ đọc; không thể đăng)",
   "wire.team_integrations.scope.chat_write": "đăng tin nhắn",
   "wire.team_integrations.scope.chat_write_thread": "trả lời trong chuỗi của chính nó"
 }

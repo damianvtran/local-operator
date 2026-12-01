@@ -186,6 +186,8 @@ INFRA_PATHS: frozenset[str] = frozenset(
         "scripts/ci_scope.py",
         # Root-conftest-loaded and `-p`-loaded pytest plugins.
         "tests/ci_order_owned_first.py",
+        "tests/ci_test_cache.py",
+        "scripts/test_cache.py",
         "tests/shard_memory_dump.py",
         "tests/shard_stall_watchdog.py",
         "tests/tree_identity.py",

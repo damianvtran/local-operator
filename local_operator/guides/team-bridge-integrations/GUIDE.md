@@ -48,9 +48,15 @@ A free trial caps how much can be created (`trial_limit_reached`: 3 apps,
   `chat:write`; add `chat:write.thread` to reply under the app's own posts.
   Request `alerts:ingest` only when the job's posts must be Alert Cards that can
   wake responders — it is never the default.
+- **A cloud job that must look before it posts → add `chat:history`.** It is
+  read-only: the token can fetch the last 50 admitted messages of a channel the
+  app is added to via `GET /v1/integrations/conversations/<bcv_id>/messages`
+  (no query string; newest first), which is what a job needs to check a
+  coordination channel for an open START/HOLD before posting its own. It never
+  implies `chat:write`, wakes nobody and posts nothing.
 
-Scopes are a closed set: `alerts:ingest`, `chat:write`, `chat:write.thread`. A
-scope only reaches channels the app has been **added to**.
+Scopes are a closed set: `alerts:ingest`, `chat:write`, `chat:write.thread`,
+`chat:history`. A scope only reaches channels the app has been **added to**.
 
 ## 3. The workflow, step by step
 
