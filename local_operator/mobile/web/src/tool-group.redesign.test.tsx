@@ -1223,8 +1223,164 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		);
 		const button = container.querySelector("button")!;
 		const labelSpan = button.querySelector("span")!;
+		const chevronWrap = button.querySelector("[data-tool-group-chevron]")!;
 		expect(button.getAttribute("dir")).toBeNull();
 		expect(labelSpan.getAttribute("dir")).toBeNull();
 		expect(labelSpan.textContent).toBe("Alice کی طرف سے پیغام");
+		expect(button.className).toContain("hover:text-ink");
+		expect(button.className).toContain("focus-visible:text-ink");
+		expect(chevronWrap.className).toContain("group-hover:text-ink-muted");
+		expect(chevronWrap.className).toContain("group-focus-visible:text-ink-muted");
+	});
+
+	it("wraps expanded standalone peer/hub/job prose and identity nodes in <bdi dir='auto'>, guards empty bodies, rejects non-positive PIDs, excludes warning job_result notices, handles CRLF job labels, and localizes unnamed hub receipts", () => {
+		// 1. Standalone peer_message: <bdi dir="auto"> on metadata + prose, no dir="auto" on collapsed label
+		const { container: peerView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-bidi",
+						kind: "peer_message",
+						text: "مرحبا from peer",
+						details: { sender: { conversation_name: "Scout", pid: 4210 } },
+					}),
+				]}
+			/>,
+		);
+		const peerBtn = peerView.querySelector<HTMLButtonElement>('[data-calm-receipt="peer"] > button')!;
+		expect(peerBtn.querySelector("span")?.getAttribute("dir")).toBeNull();
+		fireEvent.click(peerBtn);
+		const peerBdis = [...peerView.querySelectorAll('[data-calm-receipt-body] bdi[dir="auto"]')];
+		expect(peerBdis.map((el) => el.textContent)).toEqual([
+			"Scout · pid 4210",
+			"مرحبا from peer",
+		]);
+
+		// 2. Empty body in standalone peer_message & isHubReceipt renders no empty <p>
+		cleanup();
+		const { container: emptyPeerView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-empty",
+						kind: "peer_message",
+						text: "   ",
+						details: { sender: { conversation_name: "Scout" } },
+					}),
+				]}
+			/>,
+		);
+		fireEvent.click(emptyPeerView.querySelector<HTMLButtonElement>('[data-calm-receipt="peer"] > button')!);
+		expect(emptyPeerView.querySelectorAll("[data-calm-receipt-body] p")).toHaveLength(0);
+		expect(emptyPeerView.querySelector('[data-calm-receipt-body] bdi[dir="auto"]')?.textContent).toBe("Scout");
+
+		cleanup();
+		const { container: emptyHubView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "h-empty",
+						kind: "subagent_message",
+						text: "",
+						details: { direction: "to_parent", label: "Worker", body: "   " },
+					}),
+				]}
+			/>,
+		);
+		fireEvent.click(emptyHubView.querySelector<HTMLButtonElement>('[data-calm-receipt="hub"] > button')!);
+		const hubBodyPs = [...emptyHubView.querySelectorAll("[data-calm-receipt-body] p")];
+		expect(hubBodyPs).toHaveLength(1);
+		expect(hubBodyPs[0].querySelector('bdi[dir="auto"]')?.textContent).toBe("Worker · to_parent");
+
+		// 3. Non-positive PIDs (0, -1) are rejected on standalone peer_message
+		for (const badPid of [0, -1]) {
+			cleanup();
+			const { container: badPidView } = render(
+				<Transcript
+					pid="s1"
+					entries={[
+						row({
+							id: `p-bad-${badPid}`,
+							kind: "peer_message",
+							text: "Bad pid ping",
+							details: { sender: { pid: badPid } },
+						}),
+					]}
+				/>,
+			);
+			const btn = badPidView.querySelector<HTMLButtonElement>('[data-calm-receipt="peer"] > button')!;
+			expect(btn.textContent).toBe("Peer message");
+			fireEvent.click(btn);
+			expect(badPidView.querySelector("[data-calm-receipt-body]")?.textContent).not.toContain(`pid ${badPid}`);
+		}
+
+		// 4. Unnamed subagent_message / parent_message hub receipts fall back to localized "Peer message" (never hardcoded English "Subagent"/"Parent")
+		for (const kind of ["subagent_message", "parent_message"] as const) {
+			cleanup();
+			const { container: unnamedHubView } = render(
+				<Transcript
+					pid="s1"
+					entries={[
+						row({
+							id: `hub-unnamed-${kind}`,
+							kind,
+							text: "Status update",
+							details: {
+								direction: kind === "parent_message" ? "to_child" : "to_parent",
+								body: "Status update",
+							},
+						}),
+					]}
+				/>,
+			);
+			const btn = unnamedHubView.querySelector<HTMLButtonElement>('[data-calm-receipt="hub"] > button')!;
+			expect(btn.textContent).toBe("Peer message");
+			expect(btn.textContent).not.toContain("Subagent");
+			expect(btn.textContent).not.toContain("Parent");
+		}
+
+		// 5. Warning job_result stays inline (excluded from calm collapse)
+		cleanup();
+		const { container: warnJobView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "job-warn",
+						kind: "notice",
+						custom_type: "job_result",
+						text: "background job 'linter' finished with warnings",
+						details: { severity: "warning" },
+					}),
+				]}
+			/>,
+		);
+		expect(warnJobView.querySelector('[data-calm-receipt="job"]')).toBeNull();
+		expect(screen.getByText("background job 'linter' finished with warnings")).toBeTruthy();
+
+		// 6. CRLF job_result label extraction & <bdi dir="auto"> on expanded prose
+		cleanup();
+		const { container: crlfJobView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "job-crlf",
+						kind: "notice",
+						custom_type: "job_result",
+						text: "background job 'damian's build' completed:\r\nAll green.\r\n",
+					}),
+				]}
+			/>,
+		);
+		const crlfBtn = crlfJobView.querySelector<HTMLButtonElement>('[data-calm-receipt="job"] > button')!;
+		expect(crlfBtn.textContent).toBe("Message from damian's build");
+		expect(crlfBtn.textContent).not.toContain("\r");
+		fireEvent.click(crlfBtn);
+		const jobBdi = crlfJobView.querySelector('[data-calm-receipt-body] p > bdi[dir="auto"]')!;
+		expect(jobBdi.textContent).toContain("All green.");
 	});
 });

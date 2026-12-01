@@ -68,6 +68,7 @@ export type CondenseReceipt = {
 	steer?: boolean;
 	label?: string;
 	jobId?: string;
+	actor?: string;
 	sender?: Partial<CondenseSender>;
 };
 
@@ -320,6 +321,9 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 				...(typeof entry.details?.job_id === "string" && entry.details.job_id.trim()
 					? { jobId: entry.details.job_id.trim() }
 					: {}),
+				...(typeof entry.details?.actor === "string" && entry.details.actor.trim()
+					? { actor: entry.details.actor.trim() }
+					: {}),
 				...(entry.details?.sender ? { sender: senderOf(entry.details.sender) } : {}),
 			};
 			if (direction)
@@ -371,6 +375,20 @@ export function cleanReceiptSender(value: unknown): string {
 		.replace(RECEIPT_LABEL_SPACE, " ")
 		.trim()
 		.slice(0, 120);
+}
+
+/** Format a positive integer PID as `"pid N"`, rejecting zero, negative, or non-numeric values. */
+export function positivePidLabel(pid: unknown): string {
+	if (typeof pid === "number") {
+		return Number.isInteger(pid) && pid > 0 ? `pid ${pid}` : "";
+	}
+	if (typeof pid === "string") {
+		const clean = cleanReceiptSender(pid);
+		if (!/^\d+$/.test(clean)) return "";
+		const parsed = Number(clean);
+		return Number.isSafeInteger(parsed) && parsed > 0 ? `pid ${parsed}` : "";
+	}
+	return "";
 }
 
 /** Extract the sender display name from a `team_bridge_message` details payload. */

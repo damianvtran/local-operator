@@ -239,6 +239,7 @@ class HubReceipt:
     sender: PeerSender = field(default_factory=PeerSender)
     expects_reply: bool | None = None
     steer: bool | None = None
+    actor: str = ""
 
 
 @dataclass(frozen=True)
@@ -699,6 +700,9 @@ def hub_fields(details: Mapping[str, Any]) -> HubReceipt:
     else:
         steer = None
 
+    raw_actor = details.get("actor")
+    actor = raw_actor.strip() if isinstance(raw_actor, str) else ""
+
     return HubReceipt(
         body=body,
         envelope=envelope,
@@ -708,6 +712,7 @@ def hub_fields(details: Mapping[str, Any]) -> HubReceipt:
         sender=sender,
         expects_reply=expects_reply,
         steer=steer,
+        actor=actor,
     )
 
 
@@ -2125,6 +2130,15 @@ def _segment_gap(
     return first.gap
 
 
+def _positive_pid_label(pid: str) -> str:
+    """Return ``"pid <N>"`` only for a positive integer PID, else ``""``."""
+    raw = sender_field(pid)
+    if not raw or not raw.isdigit():
+        return ""
+    value = int(raw)
+    return f"pid {value}" if value > 0 else ""
+
+
 def _single_receipt_sender_of(records: Sequence[CondenseRecord]) -> str | None:
     """Return the clean sender name for a single named peer/hub/bridge receipt.
 
@@ -2144,10 +2158,12 @@ def _single_receipt_sender_of(records: Sequence[CondenseRecord]) -> str | None:
             if not name:
                 if sender.model_label:
                     name = sender.model_label
-                elif sender.pid:
-                    name = f"pid {sender.pid}"
+                else:
+                    name = _positive_pid_label(sender.pid)
             found = sender_field(name) or None
         elif rec.kind == "custom" and rec.custom_type == "hub_message":
+            if rec.receipt is not None and rec.receipt.actor == "operator":
+                return None
             receipt_count += 1
             if receipt_count > 1:
                 return None

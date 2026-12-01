@@ -217,7 +217,8 @@ describe("a hub steer never leaks its envelope", () => {
 
 		expect(screen.queryByText("focus on the parser")).toBeNull();
 		expect(screen.queryByText(/Hub · From/)).toBeNull();
-		fireEvent.click(screen.getByText("Message from Parent").closest("button")!);
+		// Unnamed hub receipts fall back to localized "Peer message", never hardcoded English "Parent".
+		fireEvent.click(screen.getByText("Peer message").closest("button")!);
 		expect(screen.getByText("focus on the parser")).toBeTruthy();
 		expect(screen.getByText(/Steered/)).toBeTruthy();
 		expect(document.body.textContent).not.toContain("<parent-message>");

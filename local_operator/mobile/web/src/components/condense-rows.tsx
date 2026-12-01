@@ -91,12 +91,21 @@ function CollapsedThumbTile({
 	);
 }
 
-export function InlineChevron({ open }: { open: boolean }) {
+export function InlineChevron({
+	open,
+	className = "text-ink-dim",
+}: {
+	open: boolean;
+	className?: string;
+}) {
 	return (
 		<span
 			aria-hidden
 			data-tool-group-chevron=""
-			className="lo-directional inline-flex shrink-0 items-center justify-center text-ink-dim"
+			className={cn(
+				"lo-directional inline-flex shrink-0 items-center justify-center",
+				className,
+			)}
 		>
 			<svg
 				viewBox="0 0 16 16"
@@ -119,8 +128,9 @@ export function InlineChevron({ open }: { open: boolean }) {
 /**
  * Calm standalone disclosure bar for ungrouped inbound peer/hub/bridge/job
  * receipts, matching `<TurnBar>`'s quiet trigger geometry (full-width 44px
- * touch target, dimmed sans copy, inline trailing chevron, zero card box or
- * leading glyphs, one-click expand into an indented left-railed body).
+ * touch target, dimmed sans copy stepping to `text-ink` on hover/focus,
+ * inline trailing chevron stepping to `text-ink-muted` on hover/focus, zero
+ * card box or leading glyphs, one-click expand into an indented left-railed body).
  */
 export function CalmReceiptBar({
 	label,
@@ -131,25 +141,40 @@ export function CalmReceiptBar({
 	label: string;
 	title?: string;
 	dataKind?: string;
-	children: ReactNode;
+	children?: ReactNode;
 }) {
 	const [open, setOpen] = useState(false);
 	const bodyId = useId();
+	const tooltip = title ?? label;
+	if (children == null) {
+		return (
+			<div
+				data-calm-receipt={dataKind ?? ""}
+				title={tooltip}
+				className="flex min-h-11 w-full items-center rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim"
+			>
+				<span className="min-w-0 truncate">{label}</span>
+			</div>
+		);
+	}
 	return (
 		<div data-calm-receipt={dataKind ?? ""}>
 			<button
 				type="button"
 				aria-expanded={open}
 				aria-controls={bodyId}
-				title={title ?? label}
+				title={tooltip}
 				onClick={() => setOpen((was) => !was)}
-				className="lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
+				className="group lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim transition-colors select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
 			>
 				{/* Deliberately omit `dir="auto"`: localized strings like Urdu
 				    `"{name} کی طرف سے پیغام"` must inherit the active UI locale
 				    direction so a leading Latin sender name does not invert them. */}
 				<span className="min-w-0 truncate">{label}</span>
-				<InlineChevron open={open} />
+				<InlineChevron
+					open={open}
+					className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"
+				/>
 			</button>
 			{open ? (
 				<div

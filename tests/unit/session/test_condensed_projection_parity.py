@@ -1840,7 +1840,32 @@ def test_single_receipt_sender_projection_and_round_trip() -> None:
         )
         == "pid 4210"
     )
+    for bad_pid in ("0", "-1", "-42", "abc", "12.5", ""):
+        assert (
+            _single_receipt_sender_of(
+                [CondenseRecord(kind="peer", id="p-bad", sender=PeerSender(pid=bad_pid))]
+            )
+            is None
+        )
     assert _single_receipt_sender_of([CondenseRecord(kind="peer", id="p4")]) is None
+
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h-op",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_child",
+                        label="Parent",
+                        actor="operator",
+                    ),
+                )
+            ]
+        )
+        is None
+    )
 
     assert (
         _single_receipt_sender_of(

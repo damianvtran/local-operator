@@ -1063,5 +1063,34 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 			wireEntry({ id: "a2", kind: "assistant", text: "awake" }),
 		]);
 		expect(wakeOnly.runs[0].segments[0].facts.receiptSender).toBeNull();
+
+		// 7. Non-positive PIDs and operator-origin hub_message return null
+		for (const badPid of [0, -1, -42]) {
+			const badPidPlan = planFor([
+				wireEntry({ id: "u1", kind: "user", text: "hi" }),
+				wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+				wireEntry({
+					id: `p-bad-${badPid}`,
+					kind: "peer_message",
+					text: "ping",
+					details: { sender: { pid: badPid } },
+				}),
+				wireEntry({ id: "a2", kind: "assistant", text: "pong" }),
+			]);
+			expect(badPidPlan.runs[0].segments[0].facts.receiptSender).toBeNull();
+		}
+
+		const operatorHub = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "h-op",
+				kind: "parent_message",
+				text: "operator steer",
+				details: { direction: "to_child", actor: "operator", label: "Parent", steer: true },
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "ack" }),
+		]);
+		expect(operatorHub.runs[0].segments[0].facts.receiptSender).toBeNull();
 	});
 });

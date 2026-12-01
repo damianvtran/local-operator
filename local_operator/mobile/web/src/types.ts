@@ -92,6 +92,7 @@ export interface TranscriptEntryDetails {
 	direction?: string;
 	label?: string;
 	job_id?: string;
+	actor?: string;
 	expects_reply?: boolean;
 	steer?: boolean;
 	/* Severity ink for a `notice` row, mirroring the TUI's NoticeBlock kind.

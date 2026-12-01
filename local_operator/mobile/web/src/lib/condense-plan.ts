@@ -31,6 +31,7 @@
 import {
 	bridgeReceiptSenderOf,
 	cleanReceiptSender,
+	positivePidLabel,
 	type CondenseRecord,
 } from "./condense-records";
 import type { TranscriptDisplayMode } from "./condense-segments";
@@ -1545,9 +1546,12 @@ function singleReceiptSenderOf(rows: readonly Row[]): string | null {
 			found =
 				cleanReceiptSender(name) ||
 				cleanReceiptSender(fullSender.modelLabel) ||
-				(fullSender.pid ? `pid ${cleanReceiptSender(fullSender.pid)}` : "") ||
+				positivePidLabel(fullSender.pid) ||
 				null;
 		} else if (rec.kind === "custom" && rec.customType === "hub_message") {
+			// Operator-authored child instructions ride the hub_message wire shape
+			// with `actor: "operator"` and are never peer receipts.
+			if (rec.receipt?.actor === "operator") return null;
 			receiptCount += 1;
 			if (receiptCount > 1) return null;
 			const label = cleanReceiptSender(rec.receipt?.label);

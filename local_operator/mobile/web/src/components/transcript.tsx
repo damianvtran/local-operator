@@ -39,7 +39,12 @@ import {
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
 import type { TranscriptEntry } from "../types";
-import { bridgeReceiptSenderOf, cleanReceiptSender, rowKey } from "../lib/condense-records";
+import {
+	bridgeReceiptSenderOf,
+	cleanReceiptSender,
+	positivePidLabel,
+	rowKey,
+} from "../lib/condense-records";
 import { firstHistoryCursor, projectionHeadPinned } from "../lib/history-cursor";
 import { UserText } from "./user-text";
 import {
@@ -125,25 +130,52 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 	);
 }
 
-const JOB_RESULT_LABEL_RE = /^background job ['"]([^'"\n]+)['"](?:\s|$)/i;
+const JOB_RESULT_LINE_BREAK = /\r?\n/;
+const JOB_RESULT_LABEL_RE =
+	/^(?:background job|subagent)\s+(['"])([^\n]+?)\1(?:\s+(?:completed|failed|cancelled|paused|finished)\b|\s*[:.\u2014-]|$)/i;
 
-/** Extract a clean job label from a `job_result` notice (`details.label` or
-    `background job '<label>' ...`), returning null when unnamed. */
+/** Extract a clean job/subagent label from a `job_result` notice (`details.label`
+    or first line `background job '<label>' ...`), handling CRLF and apostrophes. */
 function jobResultLabelOf(entry: TranscriptEntry): string | null {
 	const detailLabel = cleanReceiptSender(entry.details?.label);
 	if (detailLabel) return detailLabel;
-	const match = JOB_RESULT_LABEL_RE.exec(entry.text.trim());
+	const trimmed = entry.text.trim();
+	if (!trimmed) return null;
+	const firstLine = trimmed.split(JOB_RESULT_LINE_BREAK, 1)[0] ?? "";
+	const match = JOB_RESULT_LABEL_RE.exec(firstLine);
 	if (!match) return null;
-	const parsed = cleanReceiptSender(match[1]);
+	const parsed = cleanReceiptSender(match[2]);
 	return parsed || null;
 }
 
 function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 	const customType = entry.custom_type || entry.details?.custom_kind;
 	if (customType !== "job_result") return false;
-	if (entry.details?.severity === "error" || entry.terminal === true) return false;
+	if (
+		entry.details?.severity === "error" ||
+		entry.details?.severity === "warning" ||
+		entry.terminal === true
+	) {
+		return false;
+	}
 	if (entry.details?.material === "music") return false;
 	return true;
+}
+
+/** Return an explicit advisory sender name for a hub receipt, or null when unnamed
+    (never inventing hardcoded English "Parent" / "Subagent"). */
+function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
+	const candidates = [
+		entry.details?.label,
+		entry.details?.sender?.conversation_name,
+		entry.details?.job_id,
+		entry.details?.sender?.session_id,
+	];
+	for (const candidate of candidates) {
+		const clean = cleanReceiptSender(candidate);
+		if (clean) return clean;
+	}
+	return null;
 }
 
 function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
@@ -235,21 +267,36 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			const label = hubReceiptLabel(entry);
 			const intent = [entry.details?.expects_reply === true ? "Reply requested" : "", entry.details?.steer === true ? "Steered" : ""].filter(Boolean);
 			const bodyText = typeof entry.details?.body === "string" ? entry.details.body : entry.text;
-			if (!insideGroup) {
+			if (!insideGroup && entry.details?.actor !== "operator") {
+				const explicitSender = hubReceiptExplicitSender(entry);
+				const barLabel = explicitSender
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: explicitSender })
+					: messageRuntime.t("relay.transcript.label.peer");
 				const metaParts = [
-					label,
+					explicitSender ?? "",
 					entry.details?.direction ? `${entry.details.direction}` : "",
 					entry.details?.job_id && entry.details?.label ? `Job ${entry.details.job_id}` : "",
 					...intent,
 				].filter(Boolean);
-				const barLabel = messageRuntime.t("relay.transcript.tool_group.message_from", { name: label });
+				const hasBody = bodyText.trim().length > 0;
+				const hasDetails = metaParts.length > 0 || hasBody || media.length > 0;
 				return (
 					<CalmReceiptBar label={barLabel} dataKind="hub">
-						<div className="flex flex-col gap-2">
-							<p className="text-meta text-ink-muted">{metaParts.join(" · ")}</p>
-							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">{bodyText}</p>
-							{media}
-						</div>
+						{hasDetails ? (
+							<div className="flex flex-col gap-2">
+								{metaParts.length > 0 ? (
+									<p className="text-meta text-ink-muted">
+										<bdi dir="auto">{metaParts.join(" · ")}</bdi>
+									</p>
+								) : null}
+								{hasBody ? (
+									<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+										<bdi dir="auto">{bodyText}</bdi>
+									</p>
+								) : null}
+								{media}
+							</div>
+						) : undefined}
 					</CalmReceiptBar>
 				);
 			}
@@ -266,23 +313,38 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   Standalone receipts use the calm one-line disclosure; inside an
 			   expanded tool/quiet group they keep the technical `↔` row. */
 			const sender = entry.details?.sender ?? {};
+			const pidLabel = positivePidLabel(sender.pid);
 			const parts: string[] = [];
 			if (sender.conversation_name) parts.push(sender.conversation_name);
-			if (sender.pid != null) parts.push(`pid ${sender.pid}`);
+			if (pidLabel) parts.push(pidLabel);
 			if (sender.model_label) parts.push(sender.model_label);
 			const label = parts.length > 0 ? parts.join(" · ") : "Peer session";
 			if (!insideGroup) {
 				const senderName =
 					cleanReceiptSender(sender.conversation_name) ||
 					cleanReceiptSender(sender.model_label) ||
-					(sender.pid != null ? `pid ${sender.pid}` : "");
+					pidLabel;
 				const barLabel = senderName
 					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: senderName })
 					: messageRuntime.t("relay.transcript.label.peer");
+				const hasBody = entry.text.trim().length > 0;
+				const hasDetails = parts.length > 0 || hasBody;
 				return (
 					<CalmReceiptBar label={barLabel} dataKind="peer">
-						<span className="block text-meta text-ink-dim">{label}</span>
-						<p className="text-body-sm text-ink whitespace-pre-wrap break-words">{entry.text}</p>
+						{hasDetails ? (
+							<>
+								{parts.length > 0 ? (
+									<span className="block text-meta text-ink-dim">
+										<bdi dir="auto">{parts.join(" · ")}</bdi>
+									</span>
+								) : null}
+								{hasBody ? (
+									<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+										<bdi dir="auto">{entry.text}</bdi>
+									</p>
+								) : null}
+							</>
+						) : undefined}
 					</CalmReceiptBar>
 				);
 			}
@@ -361,16 +423,14 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 				const barLabel = jobLabel
 					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: jobLabel })
 					: messageRuntime.t("relay.transcript.label.job");
+				const hasBody = entry.text.trim().length > 0;
 				return (
 					<CalmReceiptBar label={barLabel} dataKind="job">
-						<p
-							className={cn(
-								"text-body-sm whitespace-pre-wrap break-words",
-								entry.details?.severity === "warning" ? "text-warning" : "text-ink",
-							)}
-						>
-							{entry.text}
-						</p>
+						{hasBody ? (
+							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+								<bdi dir="auto">{entry.text}</bdi>
+							</p>
+						) : undefined}
 					</CalmReceiptBar>
 				);
 			}
@@ -546,7 +606,7 @@ function QuietGroupRow({
 				aria-controls={bodyId}
 				title={buttonTitle}
 				onClick={() => setOpen((was) => !was)}
-				className="lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
+				className="group lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim transition-colors select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
 			>
 				<span className="flex min-w-0 items-center gap-1 truncate">
 					<span className="shrink-0">{label}</span>
@@ -565,7 +625,10 @@ function QuietGroupRow({
 						<span key={fact} className="shrink-0">· {clauseText(fact)}</span>
 					))}
 				</span>
-				<InlineChevron open={open} />
+				<InlineChevron
+					open={open}
+					className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"
+				/>
 			</button>
 			{open ? (
 				<div
