@@ -28,6 +28,12 @@ Removing one is a product decision, never a code cleanup.
 **Translations are idiomatic, never literal.** An LLM translator produces them
 from `i18n/glossary.md` and the locale's style guide, then an **independent**
 auditor (never the same agent) passes them before the ledger row ships.
+Routine PR deltas (≤ ~30 new/changed keys) batch that work: one translator pass
+across all changed locales, then one independent consolidated auditor pass
+across them; per-locale splits are for bulk migrations (> ~50 keys) or a new
+language. Batching changes the shape of the work, not what is required: the
+second audit, per-(locale, namespace) receipts and the coverage/evidence gates
+all stay in full.
 Placeholders, ICU syntax and plural arms are preserved exactly; RTL locales
 follow the direction rules in their style guide.
 
