@@ -38,6 +38,10 @@ from local_operator.session.transcript import Transcript
 
 MODEL = ModelSpec(provider="test", model_id="m", context_window=100_000)
 PNG = ImageContent(data="iVBORw0KGgo=", mime_type="image/png")
+# The parent's system prompt is this one sentinel block; a child built by
+# ``run_subagent`` gets its own multi-block prompt, so ``system_blocks`` tells
+# the two apart on a provider the parent and child SHARE.
+PARENT_BLOCKS = ["parent"]
 
 
 def _text(body: str):
@@ -90,6 +94,20 @@ def _user_rows(request: ChatRequest) -> list[Message]:
     return [m for m in request.messages if isinstance(m, Message) and m.role == "user"]
 
 
+def _child_calls(provider: RecordingProvider) -> list[ChatRequest]:
+    """Only the CHILD's provider calls.
+
+    The provider is shared with the parent, whose own wake turns (the
+    completion notice, the "operator resumed your subagent" notice) are
+    recorded too — and they land asynchronously AFTER the child's job row
+    settles, so a raw ``len(provider.requests)`` read right after
+    ``_finished`` flips is a race on the parent's wake scheduling (the
+    convergence round saw it fail 2/9 alone). The child's own calls are all in
+    by the time its job has settled, so counting only those is stable.
+    """
+    return [r for r in provider.requests if r.system_blocks != PARENT_BLOCKS]
+
+
 @pytest.mark.asyncio
 async def test_a_resume_with_an_image_lands_as_one_row_on_the_first_request(iso: Path) -> None:
     provider = RecordingProvider()
@@ -98,7 +116,7 @@ async def test_a_resume_with_an_image_lands_as_one_row_on_the_first_request(iso:
         stream_fn=provider,
         tools=[],
         transcript=Transcript(iso / "parent"),
-        system_blocks_provider=lambda: ["parent"],
+        system_blocks_provider=lambda: list(PARENT_BLOCKS),
         cwd=str(iso),
     )
     await parent.async_init()
@@ -106,8 +124,8 @@ async def test_a_resume_with_an_image_lands_as_one_row_on_the_first_request(iso:
         comms = parent.subagent_comms
         job_id = parent._launch_subagent(label="worker", prompt="first brief")
         await _wait(lambda: _finished(parent, job_id))
-        first_run_calls = len(provider.requests)
-        assert first_run_calls == 1
+        first_run = _child_calls(provider)
+        assert len(first_run) == 1, [r.system_blocks for r in provider.requests]
 
         out = await comms.operator_input(
             job_id,
@@ -119,15 +137,14 @@ async def test_a_resume_with_an_image_lands_as_one_row_on_the_first_request(iso:
         new_id = out["job_id"]
         await _wait(lambda: _finished(parent, new_id))
 
-        # The provider is SHARED with the parent, whose own wake turns (the
-        # completion notice, the "operator resumed your subagent" notice) are
-        # recorded too; the child's requests are the ones carrying the
-        # operator envelope the relaunch prompt is built from.
-        child_calls = [
-            r
-            for r in provider.requests[first_run_calls:]
-            if any(extract_operator_message(row.text) is not None for row in _user_rows(r))
-        ]
+        # The resumed child's calls are the child calls recorded after the
+        # first run's one; they carry the operator envelope the relaunch
+        # prompt is built from.
+        child_calls = _child_calls(provider)[len(first_run) :]
+        assert all(
+            any(extract_operator_message(row.text) is not None for row in _user_rows(r))
+            for r in child_calls
+        ), [[row.text[:80] for row in _user_rows(r)] for r in child_calls]
         # ONE provider call for the resumed run: nothing was steered in to
         # buy a second one.
         assert len(child_calls) == 1, [len(_user_rows(r)) for r in child_calls]
