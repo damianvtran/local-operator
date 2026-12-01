@@ -101,6 +101,7 @@ from local_operator.harness import chrome_prompts as _chrome_prompts
 from local_operator.harness.approval import ApprovalGate, ask_approval
 from local_operator.harness.comms import SubagentComms
 from local_operator.harness.guard_area import source_is_exempt
+from local_operator.harness.intent import InputEpoch
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
     AsyncJob,
@@ -4695,7 +4696,12 @@ class Session:
         #: when it changes (ui-browser-tab §11.10). Minted here rather than left
         #: empty so a session whose first run a wake opens still sends ONE stable
         #: value, which the host can tell from the value after a person speaks.
-        self._input_epoch: str = uuid.uuid4().hex
+        #: Its start time is ``None`` on purpose: no person has written to THIS
+        #: process, and a host that saw a timestamp here would read a session
+        #: restart as "a person has spoken" and lift a take-over nobody lifted.
+        #: Token and start time are ONE tuple, replaced in one assignment
+        #: (``_advance_input_epoch``), so no reader can see half a rotation.
+        self._input_epoch: InputEpoch = InputEpoch(uuid.uuid4().hex, None)
         #: ADR 0009 origin: the surface of the most recent HUMAN input admitted
         #: into the current run (a stamped prompt/steer row, an ask answer, a live
         #: approval or picker answer), or ``None`` for a run with none so far.
@@ -21080,8 +21086,20 @@ class Session:
         failing the other way acts on a tab its user is holding. A live
         approval click is not one either: approving one action is not asking
         the agent to carry on in the tab.
+
+        The rotation is stamped with the wall clock (unix ms) and travels as
+        ``turn_started_at``. The host can only compare ``turn`` with the last
+        value it happened to see, so without a time a take-over pressed AFTER
+        this message but BEFORE the run's first browser command was lifted by
+        that command (UI review M2); with it the host lifts only when the
+        message is later than the press. Wall clock, not monotonic: the host
+        is another process comparing against its own ``Date.now()`` on the
+        same machine (loopback), and a monotonic reading means nothing there.
+        Deliberately NOT clamped to the previous value: after a backwards
+        clock step a clamped stamp would sit ahead of a take-over pressed
+        later, and lift it; the raw reading fails towards "still paused".
         """
-        self._input_epoch = uuid.uuid4().hex
+        self._input_epoch = InputEpoch(uuid.uuid4().hex, int(time.time() * 1000))
 
     def _note_run_input(self, message: AgentMessage) -> None:
         """Record one of the run's inputs for §14.2's trigger set.

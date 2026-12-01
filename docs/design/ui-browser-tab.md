@@ -2265,9 +2265,9 @@ input epoch to the host and renders what the host reports back; the host half
 | D1 | The cursor and intent label render **in the page**: one host element with a closed shadow root, created from the host's isolated world. Status and the take-over control live in the app's chrome band. | The only option that is smooth, zoom- and scroll-correct, visible in recordings, and identical on every OS (§11.3 rules out a view above the tab). |
 | D2 | **No input shield.** A person's input is never dropped. | `click` is node-targeted and synthetic and `type` reads back, so a stray pointer cannot misdirect either; a half-dropped gesture would be a new bug class; §6.4 forbids a claim on the user's input. |
 | D3 | **The agent yields, not the person.** An actuating command is held until the person is quiet (bounded), then refused `busy` + `data.reason: "human_active"`. | The agent resumes by itself on its next try. |
-| D4 | **Take over** is a host-local pause on one tab. It never touches owner, session, nonce or the ownership ledger. Cleared by Resume, by a command sent after a person has written to the agent again (`params.turn` differs from the value at take-over), or by an ownership change. | Revoke (§11.8) remains the only way to remove an agent's authority; this pauses actuation only. |
+| D4 | **Take over** is a host-local pause on one tab. It never touches owner, session, nonce or the ownership ledger. Cleared by Resume, by a command sent after a person has written to the agent again, or by an ownership change. **A take-over lifts by turn only when the command's `turn` differs from the turn recorded at take-over AND `turn_started_at` is present and later than the moment of take-over; an absent `turn_started_at` never lifts (Resume or ownership change only).** | Revoke (§11.8) remains the only way to remove an agent's authority; this pauses actuation only. |
 | D5 | The "thinking" indicator is host-only inference from command timing. | No run state crosses the wire; `turn` is not a liveness signal. |
-| D6 | The wire grows by params `intent` and `turn`, result keys `human_activity` and `control`, two `busy` reasons, and one capability token. **No new method and no new error code.** | A released session drops a code it does not know. |
+| D6 | The wire grows by params `intent`, `turn` and `turn_started_at`, result keys `human_activity` and `control`, two `busy` reasons, and one capability token. **No new method and no new error code.** | A released session drops a code it does not know. |
 | D7 | The host waits for the cursor's glide only while the overlay is actually being shown (tab presented, or being recorded). | Background agent work is not slowed. |
 
 **State machine (per tab, in the host)**
@@ -2280,7 +2280,7 @@ AGENT_OK ──actuating command, not quiet──► HOLDING ──quiet──�
 ACTING(glide) ──not quiet at the pre-dispatch check──► HOLDING (same budget)
 any ──Take over──► USER_CONTROL               waits abort → busy{reason:"user_takeover"}
 USER_CONTROL ──actuating command──► busy{reason:"user_takeover"}; reads succeed with control:"user"
-USER_CONTROL ──Resume | params.turn ≠ the turn at take-over | ownership change──► AGENT_OK
+USER_CONTROL ──Resume | (params.turn ≠ the turn at take-over AND params.turn_started_at > the moment of take-over) | ownership change──► AGENT_OK
 ```
 
 Actuating means `click type press select setvalue hover scroll goto upload
@@ -2293,6 +2293,7 @@ Take over is pressed finishes and returns its real result.
 |---|---|---|---|
 | `params.intent` | string ≤ 200, the model's `i` for the call: sanitised, passed through the session's redaction sink, withheld when it repeats the text being typed | ignored (params are read by name) | absent → the host derives a label from the method |
 | `params.turn` | opaque string ≤ 64, the session's *input epoch*: replaced when a person-authored message enters the conversation, unchanged otherwise | ignored | absent → a take-over clears only by Resume or an ownership change |
+| `params.turn_started_at` | integer, unix **milliseconds** (wall clock): when the person's message that began this `turn` entered the conversation. Sent only beside `turn`, and **omitted** (never `null` or `0`) for the epoch a session is constructed with, which no person began | ignored | absent → the command never lifts a take-over, whatever its `turn`; Resume or an ownership change only |
 | `result.human_activity` | `{clicks:int, keys:int, scrolled:bool, during:bool}`, counts and booleans only | n/a | ignored |
 | `result.control` | `"user"`, only under take-over, on reads | n/a | ignored |
 | `busy` + `data.reason` | `"human_active"` \| `"user_takeover"` | n/a | the generic busy sentence: one wasted retry, no hang |
@@ -2311,7 +2312,30 @@ Take over is pressed finishes and returns its real result.
   ownership change, and never by the agent waking by itself. The loop reads the
   value at each `tool.execute`, so a steer reaches the very next command. A
   session sends one stable value from its first command, before anybody has
-  written. The value is per process: a restarted session starts a new one.
+  written.
+- `turn_started_at` says **when** the epoch began, because equality cannot. The
+  host can only compare `turn` with the last value it happened to see, so with
+  `turn` alone a Take over pressed *after* the person's message but *before*
+  that run's first browser command was lifted by that command: the host had
+  never seen the new value, and it looked like a change made after the press.
+  The session stamps each person-driven rotation with the wall clock and sends
+  the stamp beside `turn`; the host lifts only when the stamp is later than the
+  moment of take-over (a tie stays paused). Token and stamp are one value in
+  the session, replaced in one assignment and read once per `tool.execute`, so
+  a command never carries a new `turn` with the previous stamp. Both processes
+  read the same machine clock (the host is on loopback), so the comparison
+  needs no skew allowance; the stamp is the raw reading and is not forced to
+  increase, so a clock stepped backwards fails towards "still paused".
+- **A restarted session cannot lift a pause.** The epoch is per process, so a
+  restarted session sends a `turn` the host has not seen, but the epoch a
+  session is constructed with has no start time and the key is omitted until a
+  person writes to that process. Under the rule in D4 an absent
+  `turn_started_at` never lifts, so a restart, a first run opened by a wake and
+  a harness older than this key all read the same way: still paused.
+- The stamp is taken when the message **enters the conversation** (the pipeline
+  head for a send, the tool boundary a steer is folded in at), not when it was
+  typed. A message typed while a run is busy, followed by Take over before it
+  is folded in, therefore still lifts the pause on the next command.
 - `intent` is display copy. It rides beside the trusted identity params, never
   inside them, and a host must not branch on it. It is redacted whole and only
   then cut to 200 characters, and it is computed when `browser` reads it, not

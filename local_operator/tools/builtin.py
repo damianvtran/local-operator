@@ -27238,7 +27238,7 @@ def _browser_ownership_text(state: str, has_surface: bool) -> str:
 
 def _browser_identity_params(context: ToolContext | None, tool_call_id: str) -> dict[str, Any]:
     """Trusted wire metadata; model/browser arguments cannot override it."""
-    identity = {
+    identity: dict[str, Any] = {
         "requester": _browser_requester(context, tool_call_id),
         "session_label": _browser_session_label(context),
     }
@@ -27257,9 +27257,21 @@ def _browser_identity_params(context: ToolContext | None, tool_call_id: str) -> 
     # with no session; a host treats absence as "cannot tell", never as a
     # change. A host that predates the key reads params by name and ignores
     # it, like ``session_label`` before it.
-    turn = CURRENT_INPUT_EPOCH.get()
-    if turn:
-        identity["turn"] = turn
+    #
+    # ``turn_started_at`` (unix ms) is WHEN the person's message began that
+    # epoch. A changed ``turn`` alone cannot lift a take-over safely: the host
+    # only knows the last value it happened to see, so a take-over pressed
+    # after the message but before this run's first command would be lifted
+    # by that command. The host lifts only when this is present and later
+    # than the press. Omitted (never ``null``, never 0) for the epoch a
+    # session is constructed with, so a restarted session cannot read as "a
+    # person has spoken". Both come from ONE read of the pair: a rotation
+    # between two reads must not pair a new ``turn`` with an old timestamp.
+    epoch = CURRENT_INPUT_EPOCH.get()
+    if epoch.token:
+        identity["turn"] = epoch.token
+        if epoch.started_at_ms is not None:
+            identity["turn_started_at"] = epoch.started_at_ms
     return identity
 
 

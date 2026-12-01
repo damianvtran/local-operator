@@ -8,6 +8,9 @@ the host's answers:
 * ``params.turn`` -- the session's input epoch: replaced when a PERSON-authored
   message enters the conversation (a send, a steer, an ask answer) and by
   nothing else. The host uses the change to lift a take-over.
+* ``params.turn_started_at`` -- unix ms of the person's message that began that
+  epoch, read with ``turn`` as one pair; absent until a person writes to this
+  process. The host lifts a take-over only when it is later than the press.
 * ``busy`` + ``data.reason`` ``human_active`` / ``user_takeover`` -- two
   different instructions to the agent, neither the generic busy sentence.
 * result keys ``human_activity`` / ``control`` / ``auth_pending`` -- note lines
@@ -19,9 +22,11 @@ none of the keys renders exactly as before. Both directions are pinned here.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Literal
 from unittest.mock import AsyncMock
@@ -46,6 +51,7 @@ from local_operator.harness.intent import (
     CURRENT_INPUT_EPOCH,
     CURRENT_TOOL_INTENT,
     INTENT_MAX_CHARS,
+    InputEpoch,
     ToolNarration,
     apply_intent_schema,
     current_wire_intent,
@@ -74,6 +80,10 @@ from tests.unit.session.test_session import ScriptedStream as SessionStream
 from tests.unit.session.test_session import make_session
 
 PAGE = {"url": "https://example.test/", "title": "Example"}
+
+#: A fixed ``turn_started_at`` for the wire tests (unix ms; the value is opaque
+#: to this side, only its presence, type and pairing with ``turn`` matter).
+STARTED_AT_MS = 1_796_000_000_123
 
 #: A stand-in for the session's mask. Deliberately NOT the harness's real
 #: marker: these tests are about the sink being CALLED, not about its spelling.
@@ -143,13 +153,17 @@ def in_call():
     the sync tests, whose set would otherwise leak into the next test.
     """
 
-    def enter(intent: str | None = "Submitting the form", epoch: str = "epoch-a") -> None:
+    def enter(
+        intent: str | None = "Submitting the form",
+        epoch: str = "epoch-a",
+        started_at_ms: int | None = None,
+    ) -> None:
         CURRENT_TOOL_INTENT.set(ToolNarration(intent, None) if intent is not None else None)
-        CURRENT_INPUT_EPOCH.set(epoch)
+        CURRENT_INPUT_EPOCH.set(InputEpoch(epoch, started_at_ms))
 
     yield enter
     CURRENT_TOOL_INTENT.set(None)
-    CURRENT_INPUT_EPOCH.set("")
+    CURRENT_INPUT_EPOCH.set(InputEpoch())
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +175,7 @@ def _probe_tool(seen: list[tuple[str | None, str]]) -> AgentTool:
     """A tool that reports what the two ContextVars hold WHILE it executes."""
 
     async def execute(tool_call_id, args, signal, on_update, context):
-        seen.append((current_wire_intent(), CURRENT_INPUT_EPOCH.get()))
+        seen.append((current_wire_intent(), CURRENT_INPUT_EPOCH.get().token))
         return ToolResult(
             tool_call_id=tool_call_id, tool_name="probe", content=[TextContent(text="ok")]
         )
@@ -205,12 +219,14 @@ async def _loop_run(seen: list[tuple[str | None, str]], *raw_args: str, **config
 async def test_the_executing_tool_can_read_its_intent_and_input_epoch() -> None:
     seen: list[tuple[str | None, str]] = []
     await _loop_run(
-        seen, '{"i": "Opening the pricing page", "text": "a"}', input_epoch=lambda: "epoch-1"
+        seen,
+        '{"i": "Opening the pricing page", "text": "a"}',
+        input_epoch=lambda: InputEpoch("epoch-1"),
     )
     assert seen == [("Opening the pricing page", "epoch-1")]
     # Reset in the executor's own ``finally``: nothing outlives the call.
     assert CURRENT_TOOL_INTENT.get() is None
-    assert CURRENT_INPUT_EPOCH.get() == ""
+    assert CURRENT_INPUT_EPOCH.get() == InputEpoch()
 
 
 @pytest.mark.asyncio
@@ -219,7 +235,7 @@ async def test_the_input_epoch_is_read_at_every_tool_call_not_once_per_loop_run(
     run. A value captured when the run started would hide it from the next
     command, so the loop asks again each time."""
     seen: list[tuple[str | None, str]] = []
-    ticks = iter(["before-steer", "after-steer"])
+    ticks = iter([InputEpoch("before-steer"), InputEpoch("after-steer")])
     await _loop_run(seen, '{"text": "a"}', '{"text": "b"}', input_epoch=lambda: next(ticks))
     assert [epoch for _, epoch in seen] == ["before-steer", "after-steer"]
 
@@ -296,7 +312,7 @@ async def test_a_call_nested_under_eval_never_inherits_the_outer_intent() -> Non
             [StreamTextDelta(delta="done"), StreamEndEvent(stop_reason="stop")],
         ]
     )
-    config = make_config(stream, input_epoch=lambda: "epoch-1")
+    config = make_config(stream, input_epoch=lambda: InputEpoch("epoch-1"))
     async for _ in AgentLoop().run([Message.user("go")], context, config, None):
         pass
     assert outer == ["Outer eval intent", "Outer eval intent"]
@@ -309,7 +325,10 @@ async def test_a_call_without_an_intent_publishes_none_not_the_previous_calls() 
     ``eval``) must not inherit a narration that was written for another."""
     seen: list[tuple[str | None, str]] = []
     await _loop_run(
-        seen, '{"i": "First step", "text": "a"}', '{"text": "b"}', input_epoch=lambda: "r"
+        seen,
+        '{"i": "First step", "text": "a"}',
+        '{"text": "b"}',
+        input_epoch=lambda: InputEpoch("r"),
     )
     assert seen == [("First step", "r"), (None, "r")]
 
@@ -453,12 +472,23 @@ def _epoch_session(tmp_path, turns: list[list[str]], during: dict[str, Any] | No
     ``turns`` is one list of probe ``text`` values per run, in the order the
     runs will be opened; each run ends with a spoken closing turn.
     """
+    session, seen, _ = _epoch_session_wire(tmp_path, turns, during)
+    return session, seen
+
+
+def _epoch_session_wire(tmp_path, turns: list[list[str]], during: dict[str, Any] | None = None):
+    """``_epoch_session`` plus, per probe call, the trusted wire params
+    ``browser`` would send from inside that call -- the real path from the
+    session's rotation to the frame, so ``turn`` and ``turn_started_at`` are
+    observed as the PAIR the host receives."""
     seen: list[tuple[str, str]] = []
+    wire: list[dict[str, Any]] = []
     hooks = during or {}
     holder: dict[str, Any] = {}
 
     async def execute(tool_call_id, args, signal, on_update, context):
-        seen.append((args["text"], CURRENT_INPUT_EPOCH.get()))
+        seen.append((args["text"], CURRENT_INPUT_EPOCH.get().token))
+        wire.append(builtin._browser_identity_params(None, tool_call_id))
         hook = hooks.get(args["text"])
         if hook is not None:
             hook(holder["session"])
@@ -471,7 +501,7 @@ def _epoch_session(tmp_path, turns: list[list[str]], during: dict[str, Any] | No
         turn for run in turns for turn in _calls(*(json.dumps({"text": text}) for text in run))
     ]
     holder["session"] = make_session(tmp_path, SessionStream(script), tools=[tool])
-    return holder["session"], seen
+    return holder["session"], seen, wire
 
 
 @pytest.mark.asyncio
@@ -631,6 +661,197 @@ async def test_a_session_nobody_has_written_to_still_sends_one_stable_turn(tmp_p
 
 
 # ---------------------------------------------------------------------------
+# turn_started_at: WHEN a person began the epoch (UI review M2)
+# ---------------------------------------------------------------------------
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _pair(frame: dict[str, Any]) -> tuple[str, int | None]:
+    return frame["turn"], frame.get("turn_started_at")
+
+
+@pytest.mark.asyncio
+async def test_turn_started_at_is_absent_until_a_person_writes(tmp_path) -> None:
+    """The epoch a session is constructed with was begun by nobody. A first run
+    a wake opens (and a restarted session, which is the same thing to the host)
+    sends ``turn`` alone, so it can never lift a take-over."""
+    session, _, wire = _epoch_session_wire(tmp_path, [["a"], ["b"], ["c"]])
+    try:
+        await session._prompt_messages([_wake("w1")])
+        await session._prompt_messages([_wake("w2")])
+        before = _now_ms()
+        await session.prompt("now do this")
+        after = _now_ms()
+    finally:
+        await session.dispose()
+
+    first, second, third = wire
+    assert first["turn"] and "turn_started_at" not in first
+    assert second["turn"] == first["turn"] and "turn_started_at" not in second
+    assert third["turn"] != first["turn"]
+    # Unix MILLISECONDS, an int, stamped while the person's send was admitted.
+    assert type(third["turn_started_at"]) is int
+    assert before <= third["turn_started_at"] <= after
+
+
+@pytest.mark.asyncio
+async def test_every_person_message_stamps_its_own_rotation_and_time_never_runs_back(
+    tmp_path,
+) -> None:
+    """A send, a typed steer, an ask answer and another send: four rotations,
+    each with its own stamp, in order."""
+
+    def steer(session: Any) -> None:
+        session.steer("I have logged in, continue")
+
+    session, _, wire = _epoch_session_wire(
+        tmp_path, [["act", "act again"], ["b"], ["c"]], during={"act": steer}
+    )
+    try:
+        before = _now_ms()
+        await session.prompt("fill in the form")
+        await session._prompt_messages([_ask_answer()])
+        await session.prompt("and one more")
+        after = _now_ms()
+    finally:
+        await session.dispose()
+
+    assert len(wire) == 4
+    assert len({frame["turn"] for frame in wire}) == 4, "send, steer, ask answer, send"
+    stamps = [frame["turn_started_at"] for frame in wire]
+    assert all(type(stamp) is int for stamp in stamps)
+    assert stamps == sorted(stamps), "monotonic non-decreasing"
+    assert before <= stamps[0] and stamps[-1] <= after
+
+
+@pytest.mark.asyncio
+async def test_nothing_but_a_person_moves_turn_started_at(tmp_path) -> None:
+    """A wake, a peer message, a continuation and a harness-injected steer keep
+    BOTH halves: a stamp that moved under an unchanged ``turn`` (or the other
+    way round) would be a time at which nobody spoke."""
+
+    def inject(session: Any) -> None:
+        session.steer("Keep going (injected).", harness_injected=True)
+        session._steering_queue.put_nowait(_wake("w-folded"))
+
+    session, _, wire = _epoch_session_wire(
+        tmp_path, [["a"], ["b"], ["c"], ["d"], ["act", "act again"]], during={"act": inject}
+    )
+    try:
+        await session.prompt("watch the build")
+        # Long enough that a stamp taken again would differ in milliseconds.
+        await asyncio.sleep(0.01)
+        await session._prompt_messages([_wake()])
+        await session._prompt_messages([_peer()])
+        await session.prompt("Continue toward the goal.", harness_injected=True)
+        await session._prompt_messages([_wake("w2")])
+        # Both mid-run arrivals were really folded in (two run-opening wakes
+        # plus the folded one), so the unchanged pair below is a decision.
+        assert _entered(session, "Keep going (injected).")
+        wakes = [
+            message
+            for message in session._context.messages
+            if getattr(message, "custom_type", None) == WAKE_PROMPT_MESSAGE_TYPE
+        ]
+        assert len(wakes) == 3
+    finally:
+        await session.dispose()
+
+    assert len(wire) == 6
+    spoken = _pair(wire[0])
+    assert spoken[1] is not None
+    assert [_pair(frame) for frame in wire[1:]] == [spoken] * 5
+
+
+@pytest.mark.asyncio
+async def test_turn_and_turn_started_at_are_always_from_the_same_rotation(tmp_path) -> None:
+    """Every frame's pair is one the session actually minted TOGETHER: never a
+    new ``turn`` with the previous rotation's stamp, nor the reverse. Rotations
+    are spaced so each has a distinct millisecond and a mix-up would show."""
+    rotations: list[InputEpoch] = []
+
+    def steer(session: Any) -> None:
+        time.sleep(0.005)
+        session.steer("I have logged in, continue")
+
+    session, _, wire = _epoch_session_wire(
+        tmp_path, [["w"], ["act", "act again"], ["b"]], during={"act": steer}
+    )
+    minted_at_construction = session._input_epoch
+    advance = session._advance_input_epoch
+
+    def recording_advance() -> None:
+        advance()
+        rotations.append(session._input_epoch)
+
+    session._advance_input_epoch = recording_advance
+    try:
+        await session._prompt_messages([_wake()])
+        await session.prompt("fill in the form")
+        await asyncio.sleep(0.005)
+        await session.prompt("and one more")
+    finally:
+        await session.dispose()
+
+    assert minted_at_construction.started_at_ms is None
+    assert len(rotations) == 3, "send, steer, send"
+    stamps = [rotation.started_at_ms for rotation in rotations]
+    assert len(set(stamps)) == 3 and len({rotation.token for rotation in rotations}) == 3
+    assert [_pair(frame) for frame in wire] == [
+        (minted_at_construction.token, None),  # the wake-opened run
+        tuple(rotations[0]),  # "act": the send
+        tuple(rotations[1]),  # "act again": the steer folded in at the boundary
+        tuple(rotations[2]),  # "b": the next send
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_pair_is_one_read_of_the_config_per_tool_call() -> None:
+    """Atomicity at the loop: the reader is asked ONCE per ``tool.execute`` and
+    the frame carries both halves of that one answer. Two reads (one per key)
+    could straddle a steer and pair a new ``turn`` with an old stamp."""
+    reads = iter([InputEpoch("before-steer", 1_000), InputEpoch("after-steer", 2_000)])
+    frames: list[dict[str, Any]] = []
+
+    async def execute(tool_call_id, args, signal, on_update, context):
+        frames.append(builtin._browser_identity_params(None, tool_call_id))
+        return ToolResult(
+            tool_call_id=tool_call_id, tool_name="probe", content=[TextContent(text="ok")]
+        )
+
+    tool = _probe_tool([]).model_copy(update={"execute": execute})
+    context = LoopContext(system_blocks=["sys"], tools=[tool])
+    stream = ScriptedStream(_calls('{"text": "a"}', '{"text": "b"}'))
+    config = make_config(stream, input_epoch=lambda: next(reads))
+    async for _ in AgentLoop().run([Message.user("go")], context, config, None):
+        pass
+
+    assert [_pair(frame) for frame in frames] == [("before-steer", 1_000), ("after-steer", 2_000)]
+    assert next(reads, None) is None, "exactly one read per call"
+
+
+def test_the_wire_omits_turn_started_at_when_nobody_began_the_epoch(in_call) -> None:
+    """Omitted, never ``null`` and never ``0``: the host's rule is "absent
+    never lifts", and a placeholder would be a time."""
+    in_call("Submitting the form", "epoch-a")
+    assert "turn_started_at" not in builtin._browser_identity_params(None, "t")
+
+    in_call("Submitting the form", "epoch-a", STARTED_AT_MS)
+    identity = builtin._browser_identity_params(None, "t")
+    assert identity["turn"] == "epoch-a" and identity["turn_started_at"] == STARTED_AT_MS
+    # Trusted identity, like ``turn``: not display copy beside the intent.
+    assert "turn_started_at" not in builtin._browser_presence_params()
+
+    # No epoch (a loop with no session): a stamp is never sent without its turn.
+    in_call("Submitting the form", "", STARTED_AT_MS)
+    identity = builtin._browser_identity_params(None, "t")
+    assert "turn" not in identity and "turn_started_at" not in identity
+
+
+# ---------------------------------------------------------------------------
 # The wire: what a non-cmux host is sent
 # ---------------------------------------------------------------------------
 
@@ -727,12 +948,13 @@ async def test_the_extension_is_sent_the_same_frame_and_its_envelope_accepts_it(
     """Both non-cmux hosts read params by name. The daemon's own envelope is the
     strict part of that leg (``extra="forbid"``), and ``params`` is a free
     dict inside it, so the two new keys validate like ``session_label`` does."""
-    in_call("Submitting the form", "epoch-a")
+    in_call("Submitting the form", "epoch-a", STARTED_AT_MS)
     host = Host(host=HOST_EXTENSION)
     result = await act(host)
     assert not result.is_error, result.text
     method, wire = host.sent[0]
     assert wire["intent"] == "Submitting the form" and wire["turn"] == "epoch-a"
+    assert wire["turn_started_at"] == STARTED_AT_MS
     assert Request(id="1", method=method, params=wire).params == wire
 
 
@@ -762,11 +984,13 @@ async def test_cmux_argv_is_untouched(monkeypatch, in_call) -> None:
     monkeypatch.setattr(builtin, "bridge_browser_reachable", AsyncMock(return_value=False))
     monkeypatch.setattr(builtin, "ui_browser_reachable", AsyncMock(return_value=False))
     before = await run()
-    in_call("Opening the page", "epoch-a")
+    in_call("Opening the page", "epoch-a", STARTED_AT_MS)
     after = await run()
     assert before and after == before
     assert not any(
-        "Opening the page" in part or "epoch-a" in part for argv in after for part in argv
+        "Opening the page" in part or "epoch-a" in part or str(STARTED_AT_MS) in part
+        for argv in after
+        for part in argv
     )
 
 
@@ -1178,7 +1402,7 @@ async def test_real_loopback_frames_and_rendering_against_a_fake_desktop_peer(
     server = HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    in_call("Submitting the form", "epoch-a")
+    in_call("Submitting the form", "epoch-a", STARTED_AT_MS)
     try:
         ui_state.publish(
             ui_state.UiHostState.model_validate(
@@ -1211,6 +1435,9 @@ async def test_real_loopback_frames_and_rendering_against_a_fake_desktop_peer(
     for frame in frames:
         assert frame["params"]["intent"] == "Submitting the form"
         assert frame["params"]["turn"] == "epoch-a"
+        # Through real JSON: an integer, not a float and not a string.
+        assert frame["params"]["turn_started_at"] == STARTED_AT_MS
+        assert type(frame["params"]["turn_started_at"]) is int
     noted, active, taken, old = results
     assert not noted.is_error and noted.text.endswith(f"{SINCE} (2 clicks, typing){STALE}")
     assert active.is_error and "wait a few seconds and retry this action once" in active.text

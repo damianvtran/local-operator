@@ -41,7 +41,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, NamedTuple
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -411,8 +411,30 @@ def current_wire_intent_uncut() -> str | None:
     return narration.uncut() if narration is not None else None
 
 
-#: The session's INPUT EPOCH as of the executing tool call; ``""`` when the
-#: loop is driven without a session (nobody to have spoken).
+class InputEpoch(NamedTuple):
+    """The session's input epoch and when a person began it, as ONE value.
+
+    The two travel as a pair, never as two readings: a person's steer can be
+    folded in between any two tool calls, so reading the token and its start
+    time separately could pair the NEW ``turn`` with the OLD timestamp (or the
+    reverse) and tell the host a person spoke at a moment nobody did. The
+    session replaces the whole tuple in one assignment and every reader takes
+    it in one read.
+    """
+
+    #: Opaque; the only promise is equality. ``""`` = no session to have one.
+    token: str = ""
+    #: Unix milliseconds (wall clock) of the PERSON's message that began this
+    #: epoch. ``None`` for the epoch a session is constructed with: no person
+    #: has written to THIS process yet, which is also what a restarted session
+    #: looks like. The host must be able to tell that from "a person spoke"
+    #: (it sends no ``turn_started_at``), so it is never filled with a guess.
+    started_at_ms: int | None = None
+
+
+#: The session's INPUT EPOCH as of the executing tool call; an empty
+#: ``InputEpoch()`` when the loop is driven without a session (nobody to have
+#: spoken).
 #:
 #: An opaque token the session replaces each time a PERSON-authored message
 #: enters the conversation -- a typed send, a typed steer folded into a live
@@ -422,10 +444,15 @@ def current_wire_intent_uncut() -> str | None:
 #: deliberately NOT an agent-run id: runs start for many reasons, and only one
 #: of them is a person asking for something.
 #:
-#: ``browser`` sends it as ``params.turn``. The desktop host compares it across
-#: commands to answer one question: "has a person spoken to the agent since I
-#: last looked?" That is what lifts a person's take-over of a tab without a
-#: button press, and why nothing but a person's message may move it.
+#: ``browser`` sends it as ``params.turn``, with ``params.turn_started_at``
+#: (when the person's message began it) beside it. The desktop host uses the
+#: pair to answer one question: "has a person spoken to the agent since the
+#: tab was taken over?" That is what lifts a person's take-over of a tab
+#: without a button press, and why nothing but a person's message may move it.
+#: Equality alone cannot answer it: the host only knows the last ``turn`` it
+#: happened to SEE, so a take-over pressed after the person's message but
+#: before that run's first browser command would be lifted by that command
+#: (UI review M2). The start time is what orders the message and the press.
 #:
 #: The loop reads it from ``LoopConfig.input_epoch`` at the execute site, on
 #: every call, because it can change BETWEEN two tool calls of one loop run (a
@@ -434,9 +461,11 @@ def current_wire_intent_uncut() -> str | None:
 #: bridge may be scheduled from another thread's context, and reading the
 #: config at the execute site is right on every route.
 #:
-#: The only promise is equality. It is not an identity, carries no authority
-#: and must never be treated as one.
-CURRENT_INPUT_EPOCH: ContextVar[str] = ContextVar("lop_current_input_epoch", default="")
+#: The token's only promise is equality. It is not an identity, carries no
+#: authority and must never be treated as one.
+CURRENT_INPUT_EPOCH: ContextVar[InputEpoch] = ContextVar(
+    "lop_current_input_epoch", default=InputEpoch()
+)
 
 
 def scan_streaming_intent(prefix: str) -> str | None:

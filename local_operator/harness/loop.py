@@ -66,6 +66,7 @@ from local_operator.harness.intent import (
     CURRENT_TOOL_INTENT,
     INTENT_FIELD,
     INTENT_SCAN_LIMIT,
+    InputEpoch,
     ToolNarration,
     intent_is_injected,
     sanitize_intent,
@@ -6916,8 +6917,9 @@ class AgentLoop:
             # Read NOW, per call, not once per loop run: a person's steer folded
             # in at the previous tool boundary has already replaced it, and the
             # next browser command is how the host learns of that.
+            # ONE read for token and start time together (``InputEpoch``).
             epoch_token = CURRENT_INPUT_EPOCH.set(
-                config.input_epoch() if config.input_epoch is not None else ""
+                config.input_epoch() if config.input_epoch is not None else InputEpoch()
             )
             try:
                 result = await tool.execute(

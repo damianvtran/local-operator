@@ -79,6 +79,7 @@ from typing_extensions import TypeVar
 # buy the approval-gate and wake-scheduler contracts on ``ToolContext`` real
 # types instead of ``Any``.
 from local_operator.harness.approval import ApprovalGate
+from local_operator.harness.intent import InputEpoch
 
 # ``wake_types``, NOT ``wake``. The scheduler module defines nothing this file
 # needs, so importing it here bought the whole live layer — asyncio timers, the
@@ -4332,10 +4333,13 @@ class LoopConfig(BaseModel):
     #: time (see ``harness.intent.CURRENT_INPUT_EPOCH``). ``None`` for a host
     #: with nobody to have spoken. A CALLABLE, not a value: the token can change
     #: between two tool calls of one loop run (a steer folded in at a tool
-    #: boundary), and a string captured when the run started would hide exactly
-    #: that. The loop only republishes what it returns around ``tool.execute``;
-    #: nothing in the loop branches on it.
-    input_epoch: Callable[[], str] | None = Field(default=None, exclude=True)
+    #: boundary), and a value captured when the run started would hide exactly
+    #: that. It returns the token AND the time a person began it as one
+    #: ``InputEpoch``, so the pair is taken in a single read and a rotation can
+    #: never pair a new token with the previous start time. The loop only
+    #: republishes what it returns around ``tool.execute``; nothing in the loop
+    #: branches on it.
+    input_epoch: Callable[[], InputEpoch] | None = Field(default=None, exclude=True)
 
     #: Report one tool call's outcome to the host, as
     #: ``(tool_name, origin, fault, duration_ms)``. A CALLBACK rather than a
