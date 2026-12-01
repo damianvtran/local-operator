@@ -207,7 +207,7 @@ describe("rows the phone used to drop entirely", () => {
 });
 
 describe("a hub steer never leaks its envelope", () => {
-	it("renders the parent's own words as a parent_message card", () => {
+	it("renders the parent's own words behind a calm disclosure without leaking its envelope", () => {
 		render(
 			<Transcript
 				pid="1"
@@ -216,8 +216,10 @@ describe("a hub steer never leaks its envelope", () => {
 		);
 
 		expect(screen.queryByText("focus on the parser")).toBeNull();
-		fireEvent.click(screen.getByText("Hub · From Parent · Steered").closest("button")!);
+		expect(screen.queryByText(/Hub · From/)).toBeNull();
+		fireEvent.click(screen.getByText("Message from Parent").closest("button")!);
 		expect(screen.getByText("focus on the parser")).toBeTruthy();
+		expect(screen.getByText(/Steered/)).toBeTruthy();
 		expect(document.body.textContent).not.toContain("<parent-message>");
 	});
 });

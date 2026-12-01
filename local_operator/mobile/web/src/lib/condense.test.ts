@@ -931,4 +931,137 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 		});
 		expect(headCutPlan.runs[0].segments[0].facts.activeStartedAtMs).toBeNull();
 	});
+
+	it("extracts singleReceiptSenderOf for collapsed team_bridge_message, peer, and hub receipts while returning null for multi/tool/other receipts", () => {
+		const planFor = (entries: TranscriptEntry[]) =>
+			collapsePlan(buildRows(toCondenseRecords(entries), []), {
+				live: false,
+				mode: "by-turn",
+				olderRowsExist: false,
+			});
+
+		// 1. Single collapsed team_bridge_message via bridge_receipt.sender.name
+		const bridgeFromReceipt = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "b1",
+				kind: "notice",
+				text: "Aida (Damian) · #qa-coordination",
+				custom_type: "team_bridge_message",
+				details: {
+					bridge_receipt: {
+						v: 1,
+						sender: { name: "Aida (Damian)", kind: "agent" },
+						conversation: { kind: "channel", label: "qa-coordination" },
+					},
+				},
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "acknowledged" }),
+		]);
+		expect(bridgeFromReceipt.runs[0].segments[0].facts.receiptSender).toBe("Aida (Damian)");
+
+		// 2. Single collapsed team_bridge_message via details.sender.name
+		const bridgeFromSender = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "b2",
+				kind: "notice",
+				text: "Priya · DM",
+				custom_type: "team_bridge_message",
+				details: { sender: { name: "Priya" } },
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "acknowledged" }),
+		]);
+		expect(bridgeFromSender.runs[0].segments[0].facts.receiptSender).toBe("Priya");
+
+		// 3. Single collapsed anonymous team_bridge_message -> null
+		const bridgeAnon = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "b3",
+				kind: "notice",
+				text: "a teammate",
+				custom_type: "team_bridge_message",
+				details: {},
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "acknowledged" }),
+		]);
+		expect(bridgeAnon.runs[0].segments[0].facts.receiptSender).toBeNull();
+
+		// 4. Single collapsed peer_message (conversation_name / model_label / pid)
+		const peerModelFallback = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "p1",
+				kind: "peer_message",
+				text: "ping",
+				details: { sender: { model_label: "claude-sonnet" } },
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "pong" }),
+		]);
+		expect(peerModelFallback.runs[0].segments[0].facts.receiptSender).toBe("claude-sonnet");
+
+		// 5. Single collapsed hub_message (job_id fallback, clean without Reply requested/Steered)
+		const hubJobFallback = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "h1",
+				kind: "subagent_message",
+				text: "done",
+				details: { direction: "to_parent", job_id: "job-99", expects_reply: true },
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "got it" }),
+		]);
+		expect(hubJobFallback.runs[0].segments[0].facts.receiptSender).toBe("job-99");
+
+		// 6. Negative controls: multi-receipt & tool-bearing & wake -> null
+		const multiBridge = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "b1",
+				kind: "notice",
+				text: "A · DM",
+				custom_type: "team_bridge_message",
+				details: { sender: { name: "Alice" } },
+			}),
+			wireEntry({
+				id: "b2",
+				kind: "notice",
+				text: "B · DM",
+				custom_type: "team_bridge_message",
+				details: { sender: { name: "Bob" } },
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "both seen" }),
+		]);
+		expect(multiBridge.runs[0].segments[0].facts.receiptSender).toBeNull();
+
+		const bridgeWithTool = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "b1",
+				kind: "notice",
+				text: "A · DM",
+				custom_type: "team_bridge_message",
+				details: { sender: { name: "Alice" } },
+			}),
+			wireTool("read", { id: "t1" }),
+			wireEntry({ id: "a2", kind: "assistant", text: "checked" }),
+		]);
+		expect(bridgeWithTool.runs[0].segments[0].facts.receiptSender).toBeNull();
+
+		const wakeOnly = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({ id: "w1", kind: "notice", text: "wake", details: { notice_kind: "wake" } }),
+			wireEntry({ id: "a2", kind: "assistant", text: "awake" }),
+		]);
+		expect(wakeOnly.runs[0].segments[0].facts.receiptSender).toBeNull();
+	});
 });

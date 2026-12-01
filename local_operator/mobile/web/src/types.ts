@@ -81,6 +81,11 @@ export interface TranscriptEntryDetails {
 	   conversation_name / model_label / session_id / cwd, all advisory. Rides
 	   through the fold's `details` so the card can label who reached in. */
 	sender?: PeerSender;
+	/* Validated display receipt projected onto an inbound `team_bridge_message`
+	   notice (`projected_display_receipt`). */
+	bridge_receipt?: BridgeDisplayReceipt;
+	/* Material family discriminator (e.g. `"music"` on music job receipts). */
+	material?: string;
 	/* Optional hub receipt facts. A requested agent reply is not operator
 	   attention and cannot establish an outstanding-reply state. */
 	body?: string;
@@ -162,12 +167,27 @@ export interface BridgeRowFacts {
 	code?: string | null;
 }
 
+export interface BridgeDisplayReceipt {
+	v?: number;
+	sender?: {
+		name?: string;
+		kind?: string;
+		organization?: string;
+	};
+	conversation?: {
+		kind?: string;
+		label?: string;
+	};
+	attachment_count?: number;
+}
+
 export interface PeerSender {
 	pid?: number;
 	session_id?: string;
 	conversation_name?: string;
 	model_label?: string;
 	cwd?: string;
+	name?: string;
 }
 
 export interface TranscriptEntry {

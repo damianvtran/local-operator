@@ -17,7 +17,7 @@
  * - Expanded body renders flat tool/receipt rows inside a quiet inline-start
  *   rail (`mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3`).
  */
-import { type ReactNode, useEffect, useLayoutEffect, useState } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useState } from "react";
 import { imageUrl } from "../api";
 import { cn } from "../lib/cn";
 import { messageRuntime, useLocaleSnapshot } from "../store";
@@ -91,7 +91,7 @@ function CollapsedThumbTile({
 	);
 }
 
-function InlineChevron({ open }: { open: boolean }) {
+export function InlineChevron({ open }: { open: boolean }) {
 	return (
 		<span
 			aria-hidden
@@ -113,6 +113,54 @@ function InlineChevron({ open }: { open: boolean }) {
 				<path d="M6 4l4 4-4 4" />
 			</svg>
 		</span>
+	);
+}
+
+/**
+ * Calm standalone disclosure bar for ungrouped inbound peer/hub/bridge/job
+ * receipts, matching `<TurnBar>`'s quiet trigger geometry (full-width 44px
+ * touch target, dimmed sans copy, inline trailing chevron, zero card box or
+ * leading glyphs, one-click expand into an indented left-railed body).
+ */
+export function CalmReceiptBar({
+	label,
+	title,
+	dataKind,
+	children,
+}: {
+	label: string;
+	title?: string;
+	dataKind?: string;
+	children: ReactNode;
+}) {
+	const [open, setOpen] = useState(false);
+	const bodyId = useId();
+	return (
+		<div data-calm-receipt={dataKind ?? ""}>
+			<button
+				type="button"
+				aria-expanded={open}
+				aria-controls={bodyId}
+				title={title ?? label}
+				onClick={() => setOpen((was) => !was)}
+				className="lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
+			>
+				{/* Deliberately omit `dir="auto"`: localized strings like Urdu
+				    `"{name} کی طرف سے پیغام"` must inherit the active UI locale
+				    direction so a leading Latin sender name does not invert them. */}
+				<span className="min-w-0 truncate">{label}</span>
+				<InlineChevron open={open} />
+			</button>
+			{open ? (
+				<div
+					id={bodyId}
+					data-calm-receipt-body=""
+					className="mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3 py-1"
+				>
+					{children}
+				</div>
+			) : null}
+		</div>
 	);
 }
 

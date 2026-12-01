@@ -28,7 +28,11 @@
  * were removed.
  */
 
-import type { CondenseRecord } from "./condense-records";
+import {
+	bridgeReceiptSenderOf,
+	cleanReceiptSender,
+	type CondenseRecord,
+} from "./condense-records";
 import type { TranscriptDisplayMode } from "./condense-segments";
 import { type Row, type TurnRun, isStatementRow, ledgerName, paintsSomething, runsOf } from "./condense-rows";
 import {
@@ -1536,22 +1540,40 @@ function singleReceiptSenderOf(rows: readonly Row[]): string | null {
 		if (rec.kind === "peer") {
 			receiptCount += 1;
 			if (receiptCount > 1) return null;
-			const { name } = peerName({ ...EMPTY_SENDER, ...(rec.sender ?? {}) });
-			found = name || null;
+			const fullSender = { ...EMPTY_SENDER, ...(rec.sender ?? {}) };
+			const { name } = peerName(fullSender);
+			found =
+				cleanReceiptSender(name) ||
+				cleanReceiptSender(fullSender.modelLabel) ||
+				(fullSender.pid ? `pid ${cleanReceiptSender(fullSender.pid)}` : "") ||
+				null;
+		} else if (rec.kind === "custom" && rec.customType === "hub_message") {
+			receiptCount += 1;
+			if (receiptCount > 1) return null;
+			const label = cleanReceiptSender(rec.receipt?.label);
+			const senderName = cleanReceiptSender(
+				peerName({
+					...EMPTY_SENDER,
+					...(rec.receipt?.sender ?? {}),
+				}).name,
+			);
+			const jobId = cleanReceiptSender(rec.receipt?.jobId);
+			found = label || senderName || jobId || null;
 		} else if (
 			rec.kind === "custom" &&
-			(rec.customType === "hub_message" ||
-				rec.customType === "team_bridge_message")
+			rec.customType === "team_bridge_message"
 		) {
 			receiptCount += 1;
 			if (receiptCount > 1) return null;
-			const label =
-				typeof rec.receipt?.label === "string" ? rec.receipt.label.trim() : "";
-			const senderName = peerName({
-				...EMPTY_SENDER,
-				...(rec.receipt?.sender ?? {}),
-			}).name;
-			found = label || senderName || null;
+			const bridgeSender = bridgeReceiptSenderOf(rec.details);
+			const label = cleanReceiptSender(rec.receipt?.label);
+			const senderName = cleanReceiptSender(
+				peerName({
+					...EMPTY_SENDER,
+					...(rec.receipt?.sender ?? {}),
+				}).name,
+			);
+			found = bridgeSender || label || senderName || null;
 		} else if (isInternalEpisodeOrigin(rec) || isQuietGroupTrigger(rec)) {
 			receiptCount += 1;
 			if (receiptCount > 1) return null;

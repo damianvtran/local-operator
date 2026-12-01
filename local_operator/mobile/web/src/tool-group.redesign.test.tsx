@@ -15,7 +15,7 @@ import {
 	PROCESS_TITLE_MINIMUM_MS,
 	THINKING_GAP_GRACE_MS,
 } from "./components/intent-shimmer";
-import { LIVE_ELAPSED_THRESHOLD_S } from "./components/condense-rows";
+import { CalmReceiptBar, LIVE_ELAPSED_THRESHOLD_S } from "./components/condense-rows";
 import { Transcript } from "./components/transcript";
 import { WorkingLine } from "./components/working-line";
 import { composeCondensedEntries } from "./lib/condense-view";
@@ -902,5 +902,329 @@ describe("Wave 1 remediation regressions", () => {
 		const css = readFileSync(resolve(__dirname, "styles/index.css"), "utf8");
 		expect(css).toContain('.lo-intent-shimmer-wave[data-run="true"]:dir(rtl)');
 		expect(css).not.toContain(':dir(rtl) .lo-intent-shimmer-wave[data-run="true"]');
+	});
+});
+
+describe("calm standalone peer-communication disclosures vs in-group rows", () => {
+	it("renders standalone peer_message with calm full-row trigger, sender fallback ladder, no card/glyph, and one-click expand", () => {
+		const { container } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-named",
+						kind: "peer_message",
+						text: "Ship the release",
+						details: {
+							sender: {
+								conversation_name: "Scout",
+								pid: 4210,
+								model_label: "claude-sonnet",
+							},
+						},
+					}),
+				]}
+			/>,
+		);
+		const trigger = container.querySelector<HTMLButtonElement>('[data-calm-receipt="peer"] > button')!;
+		expect(trigger).not.toBeNull();
+		expect(trigger.className).toContain("lo-tool-group-trigger");
+		expect(trigger.className).toContain("min-h-11");
+		expect(trigger.className).toContain("w-full");
+		expect(trigger.className).toContain("rounded-md");
+		expect(trigger.className).toContain("text-body-sm");
+		expect(trigger.className).toContain("text-ink-dim");
+		expect(trigger.getAttribute("title")).toBe("Message from Scout");
+		expect(trigger.textContent).toBe("Message from Scout");
+		expect(trigger.textContent).not.toContain("↔");
+		expect(container.textContent).not.toContain("Ship the release");
+		// Inline trailing chevron sits directly after the truncated label; label has no dir="auto".
+		const labelSpan = trigger.querySelector("span")!;
+		expect(labelSpan.getAttribute("dir")).toBeNull();
+		const chevron = trigger.querySelector("[data-tool-group-chevron] svg")!;
+		expect(chevron.getAttribute("class")).not.toContain("rotate-90");
+
+		// One click expands directly to full sender metadata + prose in left-railed body.
+		fireEvent.click(trigger);
+		expect(trigger.getAttribute("aria-expanded")).toBe("true");
+		expect(chevron.getAttribute("class")).toContain("rotate-90");
+		const body = container.querySelector("[data-calm-receipt-body]")!;
+		expect(body.className).toContain("border-s");
+		expect(body.className).toContain("border-hairline");
+		expect(body.className).toContain("ps-3");
+		expect(body.className).toContain("py-1");
+		expect(body.textContent).toContain("Scout · pid 4210 · claude-sonnet");
+		expect(body.textContent).toContain("Ship the release");
+
+		// Model-label, pid, and anonymous fallbacks
+		cleanup();
+		const { container: modelView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-model",
+						kind: "peer_message",
+						text: "Model ping",
+						details: { sender: { model_label: "claude-opus" } },
+					}),
+				]}
+			/>,
+		);
+		expect(modelView.querySelector('[data-calm-receipt="peer"] > button')?.textContent).toBe(
+			"Message from claude-opus",
+		);
+
+		cleanup();
+		const { container: pidView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-pid",
+						kind: "peer_message",
+						text: "PID ping",
+						details: { sender: { pid: 9012 } },
+					}),
+				]}
+			/>,
+		);
+		expect(pidView.querySelector('[data-calm-receipt="peer"] > button')?.textContent).toBe(
+			"Message from pid 9012",
+		);
+
+		cleanup();
+		const { container: anonView } = render(
+			<Transcript
+				pid="s1"
+				entries={[row({ id: "p-anon", kind: "peer_message", text: "Anon ping" })]}
+			/>,
+		);
+		expect(anonView.querySelector('[data-calm-receipt="peer"] > button')?.textContent).toBe(
+			"Peer message",
+		);
+	});
+
+	it("renders standalone hub receipts calmly while keeping non-receipt Parent/Subagent launch blocks untouched", () => {
+		const { container: parentView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "launch-parent",
+						kind: "parent_message",
+						text: "Implement the feature",
+					}),
+				]}
+			/>,
+		);
+		expect(parentView.querySelector("[data-calm-receipt]")).toBeNull();
+		expect(screen.getByText("Parent")).toBeTruthy();
+		expect(screen.getByText("Implement the feature")).toBeTruthy();
+
+		cleanup();
+		const { container: subView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "launch-sub",
+						kind: "subagent_message",
+						text: "Subagent initial context",
+					}),
+				]}
+			/>,
+		);
+		expect(subView.querySelector("[data-calm-receipt]")).toBeNull();
+		expect(screen.getByText("Subagent")).toBeTruthy();
+		expect(screen.getByText("Subagent initial context")).toBeTruthy();
+
+		cleanup();
+		const { container } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "hub-1",
+						kind: "parent_message",
+						text: "Please check edge cases",
+						details: {
+							direction: "to_child",
+							label: "Coordinator",
+							job_id: "job-7",
+							body: "Please check edge cases",
+							expects_reply: true,
+							steer: true,
+						},
+					}),
+				]}
+			/>,
+		);
+
+		// Standalone hub receipt uses calm disclosure without `Hub · From`, `Reply requested`, or `Steered` on the collapsed line.
+		const trigger = container.querySelector<HTMLButtonElement>('[data-calm-receipt="hub"] > button')!;
+		expect(trigger.textContent).toBe("Message from Coordinator");
+		expect(trigger.textContent).not.toContain("Hub");
+		expect(trigger.textContent).not.toContain("Reply requested");
+		expect(trigger.textContent).not.toContain("Steered");
+		expect(screen.queryByText("Please check edge cases")).toBeNull();
+
+		fireEvent.click(trigger);
+		const body = container.querySelector("[data-calm-receipt-body]")!;
+		expect(body.textContent).toContain("Coordinator · to_child · Job job-7 · Reply requested · Steered");
+		expect(body.textContent).toContain("Please check edge cases");
+	});
+
+	it("renders standalone non-music non-error job_result notices behind CalmReceiptBar while keeping error and music notices visible", () => {
+		const { container: namedView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "job-named",
+						kind: "notice",
+						custom_type: "job_result",
+						text: "background job 'reviewer' completed:\nAll checks green.",
+					}),
+				]}
+			/>,
+		);
+		const namedTrigger = namedView.querySelector<HTMLButtonElement>('[data-calm-receipt="job"] > button')!;
+		expect(namedTrigger.textContent).toBe("Message from reviewer");
+		expect(screen.queryByText(/All checks green/)).toBeNull();
+		fireEvent.click(namedTrigger);
+		expect(screen.getByText(/All checks green/)).toBeTruthy();
+
+		cleanup();
+		const { container: unnamedView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "job-unnamed",
+						kind: "notice",
+						custom_type: "job_result",
+						text: "Finished indexing.",
+					}),
+				]}
+			/>,
+		);
+		const unnamedTrigger = unnamedView.querySelector<HTMLButtonElement>('[data-calm-receipt="job"] > button')!;
+		expect(unnamedTrigger.textContent).toBe("Job result");
+		expect(screen.queryByText("Finished indexing.")).toBeNull();
+		fireEvent.click(unnamedTrigger);
+		expect(screen.getByText("Finished indexing.")).toBeTruthy();
+
+		cleanup();
+		const { container: errView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "job-error",
+						kind: "notice",
+						custom_type: "job_result",
+						text: "background job 'deployer' failed: timeout",
+						details: { severity: "error" },
+					}),
+				]}
+			/>,
+		);
+		expect(errView.querySelector('[data-calm-receipt="job"]')).toBeNull();
+		expect(screen.getByText("background job 'deployer' failed: timeout")).toBeTruthy();
+
+		cleanup();
+		const { container: musicView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "job-music",
+						kind: "notice",
+						custom_type: "job_result",
+						text: "Track ready: Ambient Pulse",
+						details: { material: "music" },
+					}),
+				]}
+			/>,
+		);
+		expect(musicView.querySelector('[data-calm-receipt="job"]')).toBeNull();
+		expect(screen.getByText("Track ready: Ambient Pulse")).toBeTruthy();
+	});
+
+	it("keeps technical rows inside expanded TurnBar and QuietGroupRow and upgrades QuietGroupRow to inline trailing chevron", () => {
+		// 1. Inside an expanded TurnBar (`insideGroup={true}`): peer + mid-turn hub keep `↔` and `Hub · From`!
+		const { container } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Coordinate"),
+					tool("t0", "read", { summary: "spec.md", intent: "Reading spec.md" }),
+					row({
+						id: "h1",
+						kind: "parent_message",
+						text: "Run lint too",
+						details: {
+							direction: "to_child",
+							label: "Lead",
+							body: "Run lint too",
+							expects_reply: true,
+						},
+					}),
+					tool("t1", "bash", { summary: "pnpm lint", intent: "Running lint" }),
+					answer("a1", "Ready."),
+					peer("p1", "Check staging", "Scout"),
+					tool("t2", "read", { summary: "app.ts", intent: "Reading app.ts" }),
+				]}
+			/>,
+		);
+		expect(container.querySelector("[data-calm-receipt]")).toBeNull();
+		const headers = [...container.querySelectorAll<HTMLButtonElement>("[data-condense-header]")];
+		expect(headers).toHaveLength(2);
+		for (const header of headers) fireEvent.click(header);
+		// Inside the expanded rails: zero nested CalmReceiptBars; technical `↔` and `Hub · From` rows render directly!
+		expect(container.querySelector("[data-calm-receipt]")).toBeNull();
+		expect(screen.getByText("↔ Scout")).toBeTruthy();
+		expect(screen.getByText("Check staging")).toBeTruthy();
+		expect(screen.getByText("Hub · From Lead · Reply requested")).toBeTruthy();
+
+		// 2. QuietGroupRow uses calm `lo-tool-group-trigger` + inline trailing chevron (no leading `▸`/`▾`)
+		//    and keeps technical `↔` rows inside when expanded!
+		cleanup();
+		const { container: qgContainer } = render(
+			<Transcript
+				pid="s1"
+				entries={[peer("p1", "Ping 1", "Alpha"), peer("p2", "Ping 2", "Beta")]}
+			/>,
+		);
+		const qgButton = qgContainer.querySelector<HTMLButtonElement>("[data-quiet-group] > button")!;
+		expect(qgButton).not.toBeNull();
+		expect(qgButton.className).toContain("lo-tool-group-trigger");
+		expect(qgButton.className).toContain("min-h-11");
+		expect(qgButton.className).toContain("w-full");
+		expect(qgButton.className).toContain("text-body-sm");
+		expect(qgButton.className).toContain("text-ink-dim");
+		expect(qgButton.textContent).not.toMatch(/[▸▾]/);
+		const qgChevron = qgButton.querySelector("[data-tool-group-chevron] svg")!;
+		expect(qgChevron.getAttribute("class")).not.toContain("rotate-90");
+
+		fireEvent.click(qgButton);
+		expect(qgChevron.getAttribute("class")).toContain("rotate-90");
+		expect(qgContainer.querySelector("[data-calm-receipt]")).toBeNull();
+		expect(screen.getByText("↔ Alpha")).toBeTruthy();
+		expect(screen.getByText("↔ Beta")).toBeTruthy();
+	});
+
+	it("omits dir='auto' on CalmReceiptBar localized labels so Urdu postpositions inherit UI locale RTL dir", () => {
+		const { container } = render(
+			<CalmReceiptBar label="Alice کی طرف سے پیغام" dataKind="peer">
+				<p>Body</p>
+			</CalmReceiptBar>,
+		);
+		const button = container.querySelector("button")!;
+		const labelSpan = button.querySelector("span")!;
+		expect(button.getAttribute("dir")).toBeNull();
+		expect(labelSpan.getAttribute("dir")).toBeNull();
+		expect(labelSpan.textContent).toBe("Alice کی طرف سے پیغام");
 	});
 });
