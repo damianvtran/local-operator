@@ -1087,10 +1087,30 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 				id: "h-op",
 				kind: "parent_message",
 				text: "operator steer",
-				details: { direction: "to_child", actor: "operator", label: "Parent", steer: true },
+				details: { direction: "to_child", actor: " operator ", label: "Parent", steer: true },
 			}),
 			wireEntry({ id: "a2", kind: "assistant", text: "ack" }),
 		]);
 		expect(operatorHub.runs[0].segments[0].facts.receiptSender).toBeNull();
+
+		// 8. Bidi/whitespace-only conversation_name falls through cleanly to cwd basename
+		const bidiCwdPeer = planFor([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({
+				id: "p-bidi-cwd",
+				kind: "peer_message",
+				text: "ping",
+				details: {
+					sender: {
+						conversation_name: " \u200f\u202e ",
+						cwd: "/work/billing-svc/",
+						model_label: "claude-sonnet",
+					},
+				},
+			}),
+			wireEntry({ id: "a2", kind: "assistant", text: "pong" }),
+		]);
+		expect(bidiCwdPeer.runs[0].segments[0].facts.receiptSender).toBe("billing-svc/");
 	});
 });

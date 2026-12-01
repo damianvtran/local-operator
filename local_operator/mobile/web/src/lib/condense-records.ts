@@ -366,6 +366,8 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 const RECEIPT_LABEL_SPACE = /\s+/g;
 const RECEIPT_LABEL_CONTROLS =
 	/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069]/g;
+const PEER_TRAILING_SEPARATORS = /[\\/]+$/;
+const PEER_PATH_SEPARATOR = /[\\/]/;
 
 /** Sanitize a single-line receipt sender name (controls/bidi stripped, bounded). */
 export function cleanReceiptSender(value: unknown): string {
@@ -389,6 +391,55 @@ export function positivePidLabel(pid: unknown): string {
 		return Number.isSafeInteger(parsed) && parsed > 0 ? `pid ${parsed}` : "";
 	}
 	return "";
+}
+
+type RawPeerSenderLike = {
+	conversationName?: unknown;
+	conversation_name?: unknown;
+	sessionId?: unknown;
+	session_id?: unknown;
+	modelLabel?: unknown;
+	model_label?: unknown;
+	cwd?: unknown;
+	pid?: unknown;
+};
+
+/**
+ * Extract the primary sanitized peer identity matching Desktop `peerName` and
+ * Core `peer_name`: `conversation_name` -> `cwd` basename + `/` -> `session_id[:8]`.
+ * Sanitizing before checking truthiness prevents whitespace/bidi-only wire values
+ * from shadowing a real fallback or leaking control characters.
+ */
+export function peerPrimaryNameOf(sender?: RawPeerSenderLike | null): string {
+	if (!sender) return "";
+	const conv =
+		cleanReceiptSender(sender.conversationName) ||
+		cleanReceiptSender(sender.conversation_name);
+	if (conv) return conv;
+	const cwd = cleanReceiptSender(sender.cwd).replace(PEER_TRAILING_SEPARATORS, "");
+	if (cwd) {
+		const base = cleanReceiptSender(cwd.split(PEER_PATH_SEPARATOR).pop() ?? "");
+		if (base) return `${base}/`;
+	}
+	const sessionId =
+		cleanReceiptSender(sender.sessionId) || cleanReceiptSender(sender.session_id);
+	if (sessionId) return sessionId.slice(0, 8);
+	return "";
+}
+
+/**
+ * Full sanitized peer sender ladder shared by collapsed `TurnBar` and standalone
+ * `peer_message` disclosures:
+ * `conversation_name` -> `cwd` basename `/` -> `session_id[:8]` -> `model_label` -> `pid <N>`.
+ */
+export function peerSenderNameOf(sender?: RawPeerSenderLike | null): string {
+	if (!sender) return "";
+	const primary = peerPrimaryNameOf(sender);
+	if (primary) return primary;
+	const model =
+		cleanReceiptSender(sender.modelLabel) || cleanReceiptSender(sender.model_label);
+	if (model) return model;
+	return positivePidLabel(sender.pid);
 }
 
 /** Extract the sender display name from a `team_bridge_message` details payload. */

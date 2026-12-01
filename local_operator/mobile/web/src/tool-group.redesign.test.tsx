@@ -1383,4 +1383,269 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		const jobBdi = crlfJobView.querySelector('[data-calm-receipt-body] p > bdi[dir="auto"]')!;
 		expect(jobBdi.textContent).toContain("All green.");
 	});
+
+	it("matches peerName ladder (cwd basename & session_id[:8]), sanitizes bidi/whitespace sender fields, aligns hub sender & attachment wrapper, fixes QuietGroupRow truncation/RTL/partial title, and aligns TurnBar chevron hover parity", () => {
+		// R-MAJOR-1: cwd basename -> session_id[:8] -> model_label -> pid, plus bidi sanitization
+		const { container: cwdView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-cwd",
+						kind: "peer_message",
+						text: "Deploy complete",
+						details: {
+							sender: {
+								cwd: "/work/billing-svc/",
+								session_id: "abcdef1234567890",
+								pid: 4210,
+								model_label: "claude-sonnet",
+							},
+						},
+					}),
+				]}
+			/>,
+		);
+		const cwdBtn = cwdView.querySelector<HTMLButtonElement>('[data-calm-receipt="peer"] > button')!;
+		expect(cwdBtn.textContent).toBe("Message from billing-svc/");
+		fireEvent.click(cwdBtn);
+		expect(cwdView.querySelector('[data-calm-receipt-body] bdi[dir="auto"]')?.textContent).toBe(
+			"billing-svc/ · pid 4210 · claude-sonnet",
+		);
+
+		cleanup();
+		const { container: sidView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-sid",
+						kind: "peer_message",
+						text: "Session ping",
+						details: { sender: { session_id: "abcdef1234567890" } },
+					}),
+				]}
+			/>,
+		);
+		const sidBtn = sidView.querySelector<HTMLButtonElement>('[data-calm-receipt="peer"] > button')!;
+		expect(sidBtn.textContent).toBe("Message from abcdef12");
+		fireEvent.click(sidBtn);
+		expect(sidView.querySelector('[data-calm-receipt-body] bdi[dir="auto"]')?.textContent).toBe(
+			"abcdef12",
+		);
+
+		// Bidi/whitespace-only conversation_name + empty body -> non-expandable static row (no button/chevron)
+		cleanup();
+		const { container: bidiEmptyView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-bidi-empty",
+						kind: "peer_message",
+						text: "   ",
+						details: {
+							sender: {
+								conversation_name: " \u200f\u202e ",
+								model_label: " \u200e ",
+							},
+						},
+					}),
+				]}
+			/>,
+		);
+		expect(bidiEmptyView.querySelector('[data-calm-receipt="peer"] button')).toBeNull();
+		expect(bidiEmptyView.querySelector('[data-calm-receipt="peer"]')?.textContent).toBe(
+			"Peer message",
+		);
+
+		// Bidi/whitespace-only conversation_name falls through cleanly to cwd basename without leaking bidi chars
+		cleanup();
+		const { container: bidiFallthroughView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "p-bidi-cwd",
+						kind: "peer_message",
+						text: "Hello",
+						details: {
+							sender: {
+								conversation_name: " \u200f\u202e ",
+								cwd: "/work/billing-svc",
+								model_label: "claude\u202e-sonnet",
+							},
+						},
+					}),
+				]}
+			/>,
+		);
+		const fallthroughBtn = bidiFallthroughView.querySelector<HTMLButtonElement>(
+			'[data-calm-receipt="peer"] > button',
+		)!;
+		expect(fallthroughBtn.textContent).toBe("Message from billing-svc/");
+		fireEvent.click(fallthroughBtn);
+		const metaText =
+			bidiFallthroughView.querySelector('[data-calm-receipt-body] bdi[dir="auto"]')?.textContent ??
+			"";
+		expect(metaText).toBe("billing-svc/ · claude-sonnet");
+		expect(metaText).not.toMatch(/[\u200f\u202e]/);
+
+		// R-MINOR-1 & D2: hubReceiptExplicitSender (cwd & 8-char session_id ahead of job_id), trimmed operator actor,
+		// whitespace-only label no-dup job_id, and flex-wrap attachment container
+		cleanup();
+		const { container: hubCwdView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "h-cwd",
+						kind: "subagent_message",
+						text: "Worker report",
+						details: {
+							direction: "to_parent",
+							job_id: "job-7",
+							sender: { cwd: "/work/api-svc", session_id: "0123456789abcdef" },
+							body: "Worker report",
+						},
+						images: [{ index: 0, mime_type: "image/png" }],
+					}),
+				]}
+			/>,
+		);
+		const hubCwdBtn = hubCwdView.querySelector<HTMLButtonElement>('[data-calm-receipt="hub"] > button')!;
+		expect(hubCwdBtn.textContent).toBe("Message from api-svc/");
+		// D2: expanded standalone hub wraps <AttachmentImage> in flex-wrap gap-1.5
+		fireEvent.click(hubCwdBtn);
+		const cwdMediaWrap = hubCwdView
+			.querySelector("[data-calm-receipt-body] img")
+			?.closest("div.flex.flex-wrap");
+		expect(cwdMediaWrap).not.toBeNull();
+		expect(cwdMediaWrap?.className).toContain("gap-1.5");
+
+		cleanup();
+		const { container: hubSidView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "h-sid",
+						kind: "subagent_message",
+						text: "Session report",
+						details: {
+							direction: "to_parent",
+							job_id: "job-8",
+							sender: { session_id: "0123456789abcdef" },
+							body: "Session report",
+						},
+					}),
+				]}
+			/>,
+		);
+		expect(
+			hubSidView.querySelector<HTMLButtonElement>('[data-calm-receipt="hub"] > button')?.textContent,
+		).toBe("Message from 01234567");
+
+		cleanup();
+		const { container: hubBlankLabelView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "h-blank-label",
+						kind: "subagent_message",
+						text: "Job report",
+						details: {
+							direction: "to_parent",
+							label: " \u200f ",
+							job_id: "job-9",
+							body: "Job report",
+						},
+					}),
+				]}
+			/>,
+		);
+		const blankLabelBtn = hubBlankLabelView.querySelector<HTMLButtonElement>(
+			'[data-calm-receipt="hub"] > button',
+		)!;
+		expect(blankLabelBtn.textContent).toBe("Message from job-9");
+		fireEvent.click(blankLabelBtn);
+		expect(
+			hubBlankLabelView.querySelector('[data-calm-receipt-body] p bdi[dir="auto"]')?.textContent,
+		).toBe("job-9 · to_parent");
+
+		cleanup();
+		const { container: hubOpView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "h-op-padded",
+						kind: "parent_message",
+						text: "Operator steer",
+						details: {
+							direction: "to_child",
+							actor: " operator ",
+							label: "Operator",
+							body: "Operator steer",
+							steer: true,
+						},
+					}),
+				]}
+			/>,
+		);
+		// Padded operator actor was NOT collapsed behind CalmReceiptBar
+		expect(hubOpView.querySelector('[data-calm-receipt="hub"]')).toBeNull();
+		expect(hubOpView.textContent).toContain("Hub · From Operator · Steered");
+
+		// R-MAJOR-2 & D1: QuietGroupRow uses block-level truncate (no flex), wraps in <bdi dir="auto">,
+		// and preserves clauses in button title when partial === true
+		cleanup();
+		const { container: qgView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					peer("qg-p1", "Ping 1", "Alpha"),
+					tool("qg-t1", "bash", { summary: "echo hi" }),
+					row({
+						id: "qg-h1",
+						kind: "parent_message",
+						text: "Check it",
+						details: { direction: "to_child", label: "Lead", expects_reply: true, steer: true },
+					}),
+				]}
+			/>,
+		);
+		const qgBtn = qgView.querySelector<HTMLButtonElement>("[data-quiet-group] > button")!;
+		const qgLabelWrap = qgBtn.querySelector<HTMLElement>(":scope > span")!;
+		expect(qgLabelWrap.className).toContain("block");
+		expect(qgLabelWrap.className).toContain("truncate");
+		expect(qgLabelWrap.className).not.toContain("flex");
+		expect(qgLabelWrap.querySelector('bdi[dir="auto"]')).not.toBeNull();
+		const qgTitle = qgBtn.getAttribute("title") ?? "";
+		expect(qgTitle).toContain("Peer messages · 2+");
+		expect(qgTitle).toContain("1 action");
+		expect(qgTitle).toContain("1 reply requested");
+		expect(qgTitle).toContain("1 steered");
+		expect(qgTitle).toContain("At least 2 messages");
+
+		// D3: TurnBar button carries `group` and chevron carries hover/focus-visible ink-muted
+		cleanup();
+		const { container: turnView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("tb-u1", "Run check"),
+					tool("tb-t1", "read", { summary: "README.md", elapsed_s: 3 }),
+					answer("tb-a1", "Checked."),
+				]}
+			/>,
+		);
+		const turnBtn = turnView.querySelector<HTMLButtonElement>("[data-condense-header]")!;
+		const turnChevron = turnBtn.querySelector<HTMLElement>("[data-tool-group-chevron]")!;
+		expect(turnBtn.className.split(/\s+/)).toContain("group");
+		expect(turnChevron.className).toContain("text-ink-dim");
+		expect(turnChevron.className).toContain("group-hover:text-ink-muted");
+		expect(turnChevron.className).toContain("group-focus-visible:text-ink-muted");
+	});
 });

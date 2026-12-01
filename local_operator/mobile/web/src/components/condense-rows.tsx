@@ -313,7 +313,7 @@ export function TurnBar({
 				aria-controls={`${entry.key}:body`}
 				title={header.tooltip ?? (header.text || undefined)}
 				onClick={onToggle}
-				className="lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal select-none hover:bg-surface active:bg-surface"
+				className="group lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal select-none hover:bg-surface active:bg-surface"
 			>
 				<IntentShimmer
 					text={header.text}
@@ -330,7 +330,10 @@ export function TurnBar({
 						{elapsedText}
 					</span>
 				) : null}
-				<InlineChevron open={expanded} />
+				<InlineChevron
+					open={expanded}
+					className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"
+				/>
 				{segment.completed ? (
 					<span className="sr-only">
 						{messageRuntime.t("relay.transcript.turn.completed")}

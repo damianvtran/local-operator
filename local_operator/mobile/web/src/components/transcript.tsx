@@ -42,6 +42,8 @@ import type { TranscriptEntry } from "../types";
 import {
 	bridgeReceiptSenderOf,
 	cleanReceiptSender,
+	peerPrimaryNameOf,
+	peerSenderNameOf,
 	positivePidLabel,
 	rowKey,
 } from "../lib/condense-records";
@@ -162,20 +164,16 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 	return true;
 }
 
-/** Return an explicit advisory sender name for a hub receipt, or null when unnamed
-    (never inventing hardcoded English "Parent" / "Subagent"). */
+/** Return an explicit advisory sender name for a hub receipt matching
+    `singleReceiptSenderOf` (`label` -> `peerPrimaryNameOf(sender)` -> `job_id`),
+    or null when unnamed (never inventing hardcoded English "Parent" / "Subagent"). */
 function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
-	const candidates = [
-		entry.details?.label,
-		entry.details?.sender?.conversation_name,
-		entry.details?.job_id,
-		entry.details?.sender?.session_id,
-	];
-	for (const candidate of candidates) {
-		const clean = cleanReceiptSender(candidate);
-		if (clean) return clean;
-	}
-	return null;
+	const label = cleanReceiptSender(entry.details?.label);
+	if (label) return label;
+	const senderName = peerPrimaryNameOf(entry.details?.sender);
+	if (senderName) return senderName;
+	const jobId = cleanReceiptSender(entry.details?.job_id);
+	return jobId || null;
 }
 
 function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
@@ -267,15 +265,19 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			const label = hubReceiptLabel(entry);
 			const intent = [entry.details?.expects_reply === true ? "Reply requested" : "", entry.details?.steer === true ? "Steered" : ""].filter(Boolean);
 			const bodyText = typeof entry.details?.body === "string" ? entry.details.body : entry.text;
-			if (!insideGroup && entry.details?.actor !== "operator") {
+			const isOperatorHub =
+				typeof entry.details?.actor === "string" && entry.details.actor.trim() === "operator";
+			if (!insideGroup && !isOperatorHub) {
 				const explicitSender = hubReceiptExplicitSender(entry);
 				const barLabel = explicitSender
 					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: explicitSender })
 					: messageRuntime.t("relay.transcript.label.peer");
+				const cleanedLabel = cleanReceiptSender(entry.details?.label);
+				const cleanedJobId = cleanReceiptSender(entry.details?.job_id);
 				const metaParts = [
 					explicitSender ?? "",
 					entry.details?.direction ? `${entry.details.direction}` : "",
-					entry.details?.job_id && entry.details?.label ? `Job ${entry.details.job_id}` : "",
+					cleanedJobId && cleanedLabel ? `Job ${cleanedJobId}` : "",
 					...intent,
 				].filter(Boolean);
 				const hasBody = bodyText.trim().length > 0;
@@ -294,7 +296,9 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 										<bdi dir="auto">{bodyText}</bdi>
 									</p>
 								) : null}
-								{media}
+								{media.length > 0 ? (
+									<div className="flex flex-wrap gap-1.5">{media}</div>
+								) : null}
 							</div>
 						) : undefined}
 					</CalmReceiptBar>
@@ -313,17 +317,16 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   Standalone receipts use the calm one-line disclosure; inside an
 			   expanded tool/quiet group they keep the technical `↔` row. */
 			const sender = entry.details?.sender ?? {};
+			const primaryName = peerPrimaryNameOf(sender);
 			const pidLabel = positivePidLabel(sender.pid);
+			const modelLabel = cleanReceiptSender(sender.model_label);
 			const parts: string[] = [];
-			if (sender.conversation_name) parts.push(sender.conversation_name);
+			if (primaryName) parts.push(primaryName);
 			if (pidLabel) parts.push(pidLabel);
-			if (sender.model_label) parts.push(sender.model_label);
+			if (modelLabel) parts.push(modelLabel);
 			const label = parts.length > 0 ? parts.join(" · ") : "Peer session";
 			if (!insideGroup) {
-				const senderName =
-					cleanReceiptSender(sender.conversation_name) ||
-					cleanReceiptSender(sender.model_label) ||
-					pidLabel;
+				const senderName = peerSenderNameOf(sender);
 				const barLabel = senderName
 					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: senderName })
 					: messageRuntime.t("relay.transcript.label.peer");
@@ -596,8 +599,8 @@ function QuietGroupRow({
 	);
 	const label = quietGroupLabel(group.family);
 	const countText = partial ? `${group.count}+` : `${group.count}`;
-	const buttonTitle =
-		countTitle ?? [label, countText, ...clauses.map(clauseText)].join(" · ");
+	const summaryText = [label, countText, ...clauses.map(clauseText)].join(" · ");
+	const buttonTitle = countTitle ? `${summaryText} — ${countTitle}` : summaryText;
 	return (
 		<div data-quiet-group={group.key}>
 			<button
@@ -608,22 +611,30 @@ function QuietGroupRow({
 				onClick={() => setOpen((was) => !was)}
 				className="group lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim transition-colors select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
 			>
-				<span className="flex min-w-0 items-center gap-1 truncate">
-					<span className="shrink-0">{label}</span>
-					<span aria-hidden className="shrink-0">·</span>
-					<span className="shrink-0" title={countTitle} aria-label={countTitle}>
-						{countText}
-					</span>
-					{/* The clause set (presence AND order) comes from the SHARED
-					    derivation, never from inline conditions here: the desktop and
-					    the phone disagreed for exactly as long as each decided its own
-					    gate, so the one place that decides is `quietGroupClauseFacts`
-					    - the same function the parity fixture pins. `count:` is the
-					    line's leading number and is not rendered as a clause, so it is
-					    filtered out rather than duplicated. */}
-					{clauses.map((fact) => (
-						<span key={fact} className="shrink-0">· {clauseText(fact)}</span>
-					))}
+				{/* Block-level `truncate` (never `flex`) restores real CSS
+				    `text-overflow: ellipsis` on narrow viewports; `<bdi dir="auto">`
+				    keeps the English summary clause order natural under RTL locales. */}
+				<span className="block min-w-0 truncate">
+					<bdi dir="auto">
+						<span>{label}</span>
+						<span aria-hidden> · </span>
+						<span title={countTitle} aria-label={countTitle}>
+							{countText}
+						</span>
+						{/* The clause set (presence AND order) comes from the SHARED
+						    derivation, never from inline conditions here: the desktop and
+						    the phone disagreed for exactly as long as each decided its own
+						    gate, so the one place that decides is `quietGroupClauseFacts`
+						    - the same function the parity fixture pins. `count:` is the
+						    line's leading number and is not rendered as a clause, so it is
+						    filtered out rather than duplicated. */}
+						{clauses.map((fact) => (
+							<span key={fact}>
+								{" "}
+								<span>· {clauseText(fact)}</span>
+							</span>
+						))}
+					</bdi>
 				</span>
 				<InlineChevron
 					open={open}

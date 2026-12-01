@@ -3428,3 +3428,77 @@ def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
         wire_size(_wire_history_page_dict(split_page, journal_order=True))
         <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
     )
+
+
+def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) -> None:
+    """R-MINOR-2: non-string values in bridge sender metadata never stringify to 'True'/'{}'."""
+    from local_operator.session.condensed_projection import _bridge_sender_name
+
+    assert (
+        _bridge_sender_name(
+            {
+                "bridge_receipt": {"sender": {"name": True}},
+                "sender": {"name": {"nested": 1}, "conversation_name": 42},
+                "label": 123,
+            }
+        )
+        == ""
+    )
+    assert (
+        _bridge_sender_name(
+            {
+                "bridge_receipt": {"sender": {"name": True}},
+                "sender": {"name": "Priya Shah"},
+            }
+        )
+        == "Priya Shah"
+    )
+
+    # Full indexed condensed reader round-trip: malformed bridge sender omits receipt_sender
+    sid = "sess-bridge-nonstring-sender"
+    lines = [
+        _entry_line("u-0", 100.0, "message", {"role": "user", "content": [{"text": "Hi"}]}),
+        _entry_line(
+            "a-0",
+            101.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "b-0",
+            102.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "team_bridge_message",
+                "details": {
+                    "text": "Malformed sender payload",
+                    "bridge_receipt": {"v": 1, "sender": {"name": True}},
+                    "sender": {"name": {"bad": 1}},
+                    "label": 999,
+                },
+            },
+        ),
+        _entry_line(
+            "nr-0",
+            103.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-nr-0",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    page = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+    assert page.condensed_state == "indexed"
+    assert len(page.collapsed_segments) == 1
+    assert "receipt_sender" not in page.collapsed_segments[0]

@@ -722,16 +722,21 @@ def _bridge_sender_name(details: Mapping[str, Any]) -> str:
     if isinstance(bridge_receipt, Mapping):
         br_sender = bridge_receipt.get("sender")
         if isinstance(br_sender, Mapping):
-            name = sender_field(br_sender.get("name"))
-            if name:
-                return name
+            raw_name = br_sender.get("name")
+            if isinstance(raw_name, str):
+                name = sender_field(raw_name)
+                if name:
+                    return name
     raw_sender = details.get("sender")
     if isinstance(raw_sender, Mapping):
         for key in ("name", "conversation_name"):
-            name = sender_field(raw_sender.get(key))
-            if name:
-                return name
-    return sender_field(details.get("label"))
+            raw_val = raw_sender.get(key)
+            if isinstance(raw_val, str):
+                name = sender_field(raw_val)
+                if name:
+                    return name
+    raw_label = details.get("label")
+    return sender_field(raw_label) if isinstance(raw_label, str) else ""
 
 
 def display_name(tool_name: str) -> str:
