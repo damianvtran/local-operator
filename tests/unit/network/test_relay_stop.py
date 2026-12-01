@@ -249,10 +249,13 @@ def _wait_for_pairing_drain(server: relay.RelayServer) -> None:
         with server._links_lock:  # noqa: SLF001 — synchronize snapshot with link admission
             return not any(link.alive for link in server.links.values())
 
-    assert net_fixtures.wait_for(_drained), (
-        f"the pairing link never drained: blocker={server.reload_blocker()!r}, "
-        f"links={list(server.links)}"
-    )
+    if not net_fixtures.wait_for(_drained):
+        with server._links_lock:  # noqa: SLF001 — synchronize diagnostic snapshot
+            link_ids = list(server.links)
+        raise AssertionError(
+            f"the pairing link never drained: blocker={server.reload_blocker()!r}, "
+            f"links={link_ids}"
+        )
 
 
 def _member_credential(root: Path, network_id: str, epoch: int) -> Credential:
@@ -434,12 +437,14 @@ def test_a_handshake_in_flight_when_a_non_admin_panic_runs_is_refused(
     pair_devices: Devices = request.getfixturevalue("devices")
     server_a, server_b, _host, _port = pair_devices
     record, _pair_host, _pair_port = _pair(pair_devices, monkeypatch, role="drive")
+    # Drain A's inviter-side pairing handshake/link BEFORE starting B so A's pairing
+    # thread never leaks past teardown and B's redial loop cannot race the wait.
+    _wait_for_pairing_drain(server_a)
     # B is the device that panics, so B is the device the survivor meets: it has to be
-    # listening, and its own table has to be empty for the park to mean anything.
+    # listening, and its own table starts empty.
     b_host, b_port = server_b.bind()
     server_b.start()
     try:
-        _wait_for_pairing_drain(server_b)
         with _parked_member_handshake(
             server_a,
             host=b_host,
@@ -486,8 +491,10 @@ def test_a_handshake_in_flight_when_a_peer_panic_arrives_is_refused(
     pair_devices: Devices = request.getfixturevalue("devices")
     server_a, server_b, host, port = pair_devices
     record, _pair_host, _pair_port = _pair(pair_devices, monkeypatch, role="drive")
-    server_b.start()
+    # Drain A's pairing handshake/link BEFORE starting B so B's background redial loop
+    # (REDIAL_TICK_S=1.0s) cannot establish a fresh live link to A mid-wait.
     _wait_for_pairing_drain(server_a)
+    server_b.start()
 
     alarm, reason = server_b.dial(
         record.network_id,
