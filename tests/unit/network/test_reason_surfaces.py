@@ -216,9 +216,26 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the local guard prompt's closed reason token on the card's wire field, never rendered raw",
     ),
+    # Two reads. (1) ``ask_dismiss``'s closed-set operator token. (2) ``child_pause``'s
+    # ``reason`` (docs/SUBAGENT_COMPOSER.md §3.3): the OPERATOR's own free-text note
+    # for pausing a subagent, coerced in transit and handed to
+    # ``SubagentComms.operator_pause`` → ``begin_stop``, which caps it into the job
+    # record's ``ended_reason`` exactly as a routed ``/jobs cancel`` reason is. It is
+    # this device's operator prose about this device's child, never a peer's token;
+    # the ack the surface renders is the handle's own ``detail`` ("paused").
     ("local_operator/session/runtime/server.py", "RuntimeServer._dispatch", "reason"): (
+        2,
+        "ask_dismiss closed-set token, and child_pause's operator-typed stop note stamped "
+        "on the job record; neither is a peer code rendered raw",
+    ),
+    # The composer family's ack fold (``child_input``/``child_set_model``/``child_pause``):
+    # ``detail`` is the sentence ``SubagentComms`` itself wrote for the outcome ("queued
+    # behind the current step", "model switched", "paused") — this project's own prose,
+    # of the same kind the other ack arms pass as ``AckDetail.detail``; the machine
+    # fields (``job_id``/``outcome``/``resumed_from``) ride beside it, untouched.
+    ("local_operator/session/runtime/server.py", "_child_ack", "detail"): (
         1,
-        "ask_dismiss closed-set operator token forwarded to the session, never rendered",
+        "the handle's own outcome sentence folded into the ack frame, not a peer code",
     ),
     # The same ``ask_dismiss`` token, read once more with the SAME ``str(... or "")``
     # coercion the ``_dispatch`` arm forwards with, so the app-signature attestation
@@ -866,6 +883,15 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/server/routes/desktop_sessions.py", "create_session", "detail"): (
         2,
         "the peer's own sentences, carried as declared reply fields",
+    ),
+    # The desktop composer's ``POST …/children/{id}/messages`` reply (``ChildMessageReceipt``)
+    # carries the owner runtime's own ``detail`` sentence for the admitted message
+    # beside the typed fields the client branches on (``outcome``/``job_id``), the
+    # same shape ``create_session`` declares two rows up. Prose written by this
+    # project's ``SubagentComms`` on the owner, not a glossable token.
+    ("local_operator/server/routes/desktop_sessions.py", "child_message", "detail"): (
+        1,
+        "the owner runtime's own admission sentence, carried as a declared reply field",
     ),
     # Carried into ``SessionRow.unreachable_reason`` / ``UnansweredPeer.reason``. Both
     # readers are glossed or hidden by design: the sidebar tooltip goes through

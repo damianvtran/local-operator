@@ -137,6 +137,24 @@ child_status     {job_id}                        → payload (see 3.5)
 job_cancel       {job_id, mode?}  (EXISTING)     → now routes task rows through comms.cancel(by=…)
 ```
 
+**Mesh capability tier (`network/types.py` `INNER_OP_CAPABILITY`).** Over a
+peer link every op arrives wrapped in `net_forward`, and an op with no row is
+refused closed (`unknown_op`); the totality guards in
+`tests/unit/network/test_authorizer.py` fail by name without one. Each child
+op rides EXACTLY its parent-level sibling's capability — a peer may never do
+through a child what it could not do to the parent with the equivalent verb:
+
+| Op | Capability | Mirrors | Why not weaker |
+|---|---|---|---|
+| `child_input` | `prompt` | `prompt` | operator-grade input; `resume: true` + `model` relaunch a child, the same act as prompting the parent into spawning one |
+| `child_set_model` | `prompt` | `set_model` / `set_effort` / `peer_set_model` | identical effect: choose what a runtime runs on |
+| `child_recall` | `steer` | `recall_steer` | unsends one queued steer, one level down |
+| `child_pause` | `stop` | `job_cancel` / `cancel_subagents` | ends work in flight; resume is `child_input {resume}` on `prompt`, so `stop` alone cannot bounce a child |
+| `child_status` | `view` | `job_trajectory` / roster rows | read-only; the roster already carries model label, effort, `session_id` and the four composer facts at `view` |
+
+The runtime arm stamps a forwarded `child_input` with the connection's
+`owner_typed`/`mesh_origin`/`input_surface` exactly as `prompt`'s arm does (§8).
+
 **Replay idempotency.** `child_input` dedupes by `(job_id, command_id)` on the
 owner (`ServingSessionHandle._child_input_acks`, the twin of `prompt`'s
 `_prompt_commands`): a second delivery of the same pair — the relay re-sending
