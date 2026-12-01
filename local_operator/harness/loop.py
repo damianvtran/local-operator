@@ -62,12 +62,15 @@ from local_operator.harness.guard_area import (
     resolves_to_exempt_source,
 )
 from local_operator.harness.intent import (
+    CURRENT_RUN_ID,
+    CURRENT_TOOL_INTENT,
     INTENT_FIELD,
     INTENT_SCAN_LIMIT,
     intent_is_injected,
     sanitize_intent,
     scan_streaming_intent,
     synthesize_wait_intent,
+    wire_intent,
 )
 from local_operator.harness.provider_empty import is_provider_empty
 from local_operator.harness.redaction import PUBLIC_COPY_TOOLS, tool_source
@@ -6876,12 +6879,29 @@ class AgentLoop:
             execution_token = (
                 EXECUTION_SOURCE.set(native_source) if config.file_provenance is not None else None
             )
+            # The intent was lifted off the arguments in ``_plan_call`` and is
+            # not an argument (harness/intent.py rule 1), so a tool that needs
+            # the narration reads it here instead. Today that is ``browser``,
+            # which forwards it to the desktop host so the person watching the
+            # tab sees what the agent says it is doing. ALWAYS set, ``None``
+            # included: this site also serves a call nested under ``eval``, and
+            # a nested call with no intent of its own must not inherit the
+            # outer ``eval``'s. Redacted unconditionally (not only under a
+            # one-turn lease, as the start event is) because this copy leaves
+            # the process. The run id rides beside it for the same reader; see
+            # ``CURRENT_RUN_ID`` for why it is set here rather than inherited.
+            intent_token = CURRENT_TOOL_INTENT.set(
+                wire_intent(item.intent, config.redact_tool_arguments or config.redact_tool_result)
+            )
+            run_token = CURRENT_RUN_ID.set(config.run_id)
             try:
                 result = await tool.execute(
                     call.id, item.args, signal, on_update, execution_context
                 )
             finally:
                 native_source["executing"] = False
+                CURRENT_RUN_ID.reset(run_token)
+                CURRENT_TOOL_INTENT.reset(intent_token)
                 if execution_token is not None:
                     EXECUTION_SOURCE.reset(execution_token)
             if config.file_provenance is not None:

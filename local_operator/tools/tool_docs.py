@@ -527,7 +527,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "is approved first, never overwritten. width=/height= go together "
             "(area <= 3840x2160). A default clip over 64 MiB (32 in a scratchpad) "
             "is discarded: 4K ~150 s, 75 s there. Desktop host only.\n"
-            "- Hosts, setup, approvals, error meanings: ``guide://browser``."
+            # The cap leaves ~30 chars here, so shared-tab behaviour is a pointer:
+            # the `Note:` lines and the two busy sentences explain themselves
+            # where they are emitted, and the guide carries the rest.
+            "- Hosts, setup, approvals, error meanings, `Note:` lines: ``guide://browser``."
         ),
     ),
     # -- console ------------------------------------------------------------

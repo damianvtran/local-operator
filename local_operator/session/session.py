@@ -4685,6 +4685,12 @@ class Session:
         #: provenance: the pre-filter's touched-directory sweep only lists files modified
         #: at or after it.
         self._run_started_at: float = 0.0
+        #: Opaque id of the current agent run, minted at every pipeline head
+        #: beside ``_run_started_at`` and handed to the loop as
+        #: ``LoopConfig.run_id``. Equality is its whole contract: the browser
+        #: host compares it across commands to tell "the same run is still
+        #: acting" from "the agent was started again" (ui-browser-tab §11.10).
+        self._run_id: str = ""
         #: ADR 0009 origin: the surface of the most recent HUMAN input admitted
         #: into the current run (a stamped prompt/steer row, an ask answer, a live
         #: approval or picker answer), or ``None`` for a run with none so far.
@@ -24152,6 +24158,11 @@ class Session:
         self._run_last_trigger = None
         self._run_user_text = ""
         self._run_started_at = time.time()
+        # A fresh id per pipeline, so every loop run inside this one (the turn,
+        # its auto-continuations, a post-compaction continuation) shares it and
+        # the next arrival does not. Steering folded into a live run keeps the
+        # id on purpose: the run never went idle, so it is not a new run.
+        self._run_id = uuid.uuid4().hex
         # ADR 0009: origin is per run, so the previous run's human input never
         # labels this one (a wake after a phone prompt inherits it instead).
         self._run_input_surface = None
@@ -25650,6 +25661,8 @@ class Session:
                 redact_tool_arguments=(
                     self._redact_tool_arguments_text if self._variables is not None else None
                 ),
+                # The pipeline's run id, constant across every loop run it makes.
+                run_id=self._run_id,
                 # Tool-call outcomes into the shared ledger, so /session can
                 # report this model's tool-call validity. Supplied as a closure
                 # for the same reason redact_tool_result is: the harness has no

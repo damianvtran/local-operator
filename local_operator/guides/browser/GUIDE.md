@@ -1293,6 +1293,14 @@ If `close` errors, the tool drops the stale handle so it cannot accidentally
 control another tab. Report that the close failed and the handle was dropped;
 do not try to close redacted tabs from `tabs` as a substitute.
 
+### Sharing a tab with the user (desktop app)
+
+The user can use a tab while you drive it; the host never drops their input and tells you instead:
+- **`Note: the user interacted with this tab since your last action …`** — refs and page state from before may be stale; `snapshot` again before relying on them.
+- **`Note: the user currently has control of this tab …`** / **"the user took control of this browser tab"** (`busy`) — reads still work, actions are refused. Do not retry: say you are waiting, and continue once they resume or ask you to.
+- **"the user is interacting with this tab right now"** (`busy`) — momentary; wait a few seconds and retry the action once.
+- **`Note: a sign-in / passkey prompt is waiting …`** — only the user can answer it; do not try to dismiss it.
+
 ## Troubleshooting (what each error means)
 
 Every failure is one actionable string; act on it rather than retrying blindly:

@@ -38,7 +38,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from typing import Any
 
 from local_operator.ansi import sanitize_prompt_line
@@ -269,6 +270,67 @@ def sanitize_intent(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     return sanitize_prompt_line(value, limit=INTENT_MAX_CHARS) or None
+
+
+#: The intent of the tool call that is EXECUTING in this context, or ``None``.
+#:
+#: Rule 1 above stands: the intent is never an argument, so a tool cannot read
+#: it off its own parameters. One tool nevertheless has a legitimate use for
+#: it: ``browser`` forwards it to the desktop app's browser host, which shows
+#: the person watching an agent-driven tab what the agent says it is doing
+#: (docs/design/ui-browser-tab.md §11.10). A ContextVar rather than a
+#: ``ToolContext`` field because the value is per CALL while the tool context
+#: is per turn and shared by a parallel batch: each runner task has its own
+#: context copy, so two concurrent calls cannot read each other's narration.
+#:
+#: The loop sets it around ``tool.execute`` and resets it in the same
+#: ``finally``. The value is already sanitised AND already passed through the
+#: session's argument-redaction sink (see ``wire_intent``), because a reader of
+#: this variable is by definition about to send it somewhere outside the
+#: transcript.
+CURRENT_TOOL_INTENT: ContextVar[str | None] = ContextVar("lop_current_tool_intent", default=None)
+
+#: Opaque id of the agent RUN the executing tool call belongs to; ``""`` when
+#: the loop is driven without a session (no run boundary exists to name).
+#:
+#: A run is one ``Session._run_turn_pipeline``: the span from one arrival (a
+#: person's send, a peer message, a wake) through its auto-continuations until
+#: the session is idle again. The session mints the id there and hands it to
+#: the loop on ``LoopConfig.run_id``; the loop publishes it here around
+#: ``tool.execute``, at the same site as the intent. It deliberately does not
+#: ride an inherited context from the pipeline task: a call dispatched from the
+#: eval bridge may be scheduled from another thread's context, and reading the
+#: id off the config at the execute site is right on every route.
+#:
+#: The only promise is equality: constant for every tool call of one run,
+#: different for the next. The browser host uses that to notice "the agent was
+#: started again" and lift a person's take-over of a tab; it is not an
+#: identity, carries no authority and must never be treated as one.
+CURRENT_RUN_ID: ContextVar[str] = ContextVar("lop_current_run_id", default="")
+
+
+def wire_intent(intent: Any, redact: Callable[[str], str] | None) -> str | None:
+    """The intent as it may leave the process, or ``None`` when it may not.
+
+    The transcript's copy of an intent is redacted only while a one-turn
+    secret lease is active (``_public_tool_start_event``), which is right for
+    an event the session itself owns. This copy goes further: it crosses to
+    another process and is painted over a web page, where a recording can
+    capture it. So the session's argument-redaction sink runs on it whenever
+    one is wired, and it FAILS CLOSED: a redactor that raises costs the
+    narration (rule 2: a malformed intent must cost nothing), never the call
+    and never an unscrubbed string.
+
+    Re-sanitised after redaction because a marker may lengthen the text past
+    the bound the first pass enforced.
+    """
+    cleaned = sanitize_intent(intent)
+    if cleaned is None or redact is None:
+        return cleaned
+    try:
+        return sanitize_intent(redact(cleaned))
+    except Exception:  # noqa: BLE001 - narration is optional; never fail the call
+        return None
 
 
 def scan_streaming_intent(prefix: str) -> str | None:

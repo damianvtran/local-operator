@@ -252,6 +252,20 @@ CAPABILITY_GATED_METHODS: frozenset[str] = frozenset(
 #: request method); the tool checks it in ``_press_chord_problem``.
 PRESS_CHORD_CAPABILITY = "press_chord"
 
+#: The capability token a desktop host advertises when it implements agent
+#: presence and cooperation (docs/design/ui-browser-tab.md §11.10): it reads
+#: ``params.intent`` / ``params.turn``, may answer ``busy`` with
+#: ``data.reason`` ``human_active`` / ``user_takeover``, and may add
+#: ``human_activity`` / ``control`` to a result.
+#:
+#: DIAGNOSTIC ONLY, and deliberately gates nothing. Every part of the contract
+#: is additive in both directions: a host that predates it reads params by name
+#: and ignores the two new ones, and a harness that predates it ignores the new
+#: result keys and renders the generic ``busy`` copy. So there is no request the
+#: harness must withhold from an older host, which is what a gate is for. Not
+#: in ``CAPABILITY_GATED_METHODS`` (that set is keyed by request method).
+AGENT_PRESENCE_CAPABILITY = "agent_presence"
+
 #: The capability token a desktop host advertises when ``record_start`` accepts
 #: ``quality: "high"`` (H.264 in an MP4, a separate encoder from the default AV1
 #: path). A capability TOKEN and not a wire method, on the same terms as

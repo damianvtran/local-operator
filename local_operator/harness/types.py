@@ -4327,6 +4327,14 @@ class LoopConfig(BaseModel):
     #: ``redact_tool_result`` for backwards compatibility.
     redact_tool_arguments: Callable[[str], str] | None = Field(default=None, exclude=True)
 
+    #: Opaque id of the agent RUN this config belongs to, or ``""`` for a host
+    #: with no run boundary to name. A session mints one per turn pipeline (one
+    #: arrival plus its auto-continuations) and passes the SAME value to every
+    #: loop run inside it, so a post-compaction continuation is still the same
+    #: run. The loop only republishes it around ``tool.execute`` (see
+    #: ``harness.intent.CURRENT_RUN_ID``); nothing in the loop branches on it.
+    run_id: str = ""
+
     #: Report one tool call's outcome to the host, as
     #: ``(tool_name, origin, fault, duration_ms)``. A CALLBACK rather than a
     #: direct analytics call because this package has no analytics dependency

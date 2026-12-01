@@ -92,6 +92,7 @@ from local_operator.harness.approval import (
     ApprovalUnavailableError,
     ask_approval,
 )
+from local_operator.harness.intent import CURRENT_RUN_ID, CURRENT_TOOL_INTENT
 from local_operator.harness.redaction import report_shape_hits
 from local_operator.harness.secret_sinks import refusal_text as _secret_sink_refusal
 from local_operator.harness.secret_sinks import scan_command as _scan_secret_sinks
@@ -27238,7 +27239,161 @@ def _browser_identity_params(context: ToolContext | None, tool_call_id: str) -> 
     resource = getattr(getattr(context, "browser", None), "resource", None)
     if resource is not None and resource.generation:
         identity.update(resource.params())
+    # The agent run this command belongs to (harness-minted, so it belongs with
+    # the trusted identity rather than with the model-authored intent below).
+    # The desktop host compares it across commands: a person's take-over of a
+    # tab lifts by itself when a command arrives from a NEW run, which is how
+    # "I finished signing in, carry on" works without a button press
+    # (docs/design/ui-browser-tab.md §11.10). Absent outside a tool call (the
+    # session's own retitle) and for a loop with no session; a host treats
+    # absence as "cannot tell", never as a new run. A host that predates the
+    # key reads params by name and ignores it, like ``session_label`` before it.
+    turn = CURRENT_RUN_ID.get()
+    if turn:
+        identity["turn"] = turn
     return identity
+
+
+def _browser_presence_params() -> dict[str, Any]:
+    """The model's own one-line intent for this call, for the host to display.
+
+    Kept OUT of ``_browser_identity_params`` on purpose: everything in that
+    helper is derived by the harness and may be trusted by a host, while this
+    is model-authored text and must be treated as display copy only. A host
+    renders it as inert text over the tab the agent is driving and never
+    branches on it.
+
+    The value arrives already sanitised and already through the session's
+    redaction sink (``harness.intent.wire_intent``, set by the loop around
+    ``tool.execute``). It is the ``i`` field verbatim: never derived from any
+    argument, so ``text`` and a resolved ``secret_ref`` cannot reach it by
+    construction -- and a model that copies the typed text INTO its intent is
+    caught where the text is known (``_withhold_echoed_intent``).
+
+    Absent when the model sent none, so the host falls back to a label it
+    derives from the method. Sent to every non-cmux host: both read params by
+    name (the daemon's envelope is ``params: dict``), so an older app and the
+    extension ignore it; cmux is argv-only and never sees this dictionary.
+    """
+    intent = CURRENT_TOOL_INTENT.get()
+    return {"intent": intent} if intent else {}
+
+
+def _withhold_echoed_intent(wire: dict[str, Any]) -> None:
+    """Drop ``intent`` from a wire frame when it repeats the text being typed.
+
+    ``type`` and ``setvalue`` carry a value into the page: sometimes a search
+    term, sometimes a password (``secret_ref`` resolves into this same field).
+    The page masks a password field; the host's intent label would not, and a
+    recording of the tab would keep it. The harness cannot tell the two kinds
+    of value apart, so it does not try: an intent that contains the outgoing
+    text, in any letter case, is withheld whole and the host shows its own
+    "Typing" label instead. Withheld, not masked -- a partly masked sentence
+    still tells a reader where the value sat and how long it was.
+
+    No minimum length on purpose: a one-character value withholds most
+    intents, and the cost of that is only the generic label.
+    """
+    intent = wire.get("intent")
+    text = wire.get("text")
+    if not isinstance(intent, str) or not isinstance(text, str) or not text.strip():
+        return
+    if text.strip().casefold() in intent.casefold():
+        del wire["intent"]
+
+
+#: The note lines a host's ADDITIVE result keys render as, appended to whatever
+#: the action itself reported. See ``_host_notes``.
+_HOST_NOTE_CONTROL = (
+    "Note: the user currently has control of this tab; reads work, actions are "
+    "refused until they resume."
+)
+_HOST_NOTE_AUTH_PENDING = (
+    "Note: a sign-in / passkey prompt is waiting for the user in this tab; do not "
+    "try to dismiss it."
+)
+
+
+def _host_notes(result: Mapping[str, Any] | None) -> str:
+    """What the host observed around this command that the agent must know.
+
+    The desktop host shares a tab between a person and the agent and never
+    drops the person's input, so the agent's picture of the page can go stale
+    without any command failing. These keys are how the host says so, and this
+    is the one place they become words (docs/design/ui-browser-tab.md §11.10):
+
+    * ``human_activity`` -- ``{clicks, keys, scrolled, during}``: the person
+      used the tab since the agent's previous command (``during``: while this
+      one ran). Refs and page state from before may be wrong.
+    * ``control: "user"`` -- the person took the tab over; this read succeeded
+      and an action would be refused.
+    * ``auth_pending`` -- a sign-in or passkey prompt is open in the tab. The
+      host has sent this for a while and nothing read it, so the agent used to
+      click on past a prompt only the person can answer.
+
+    Rendered from COUNTS AND BOOLEANS ONLY. Nothing a page or a person typed is
+    echoed: the keystroke count is reduced to the word "typing" (a count is a
+    password's length), and ``auth_pending``'s payload is only tested for
+    presence.
+
+    Every key is optional and every malformed shape is silence: these are
+    additive keys from another program on its own release train, an older host
+    sends none of them, and a note is never worth failing the action it rides
+    on. Returns ``""`` or text that begins with a newline, ready to append.
+    """
+    if not isinstance(result, Mapping):
+        return ""
+    notes: list[str] = []
+    activity = result.get("human_activity")
+    if isinstance(activity, Mapping):
+        clicks = activity.get("clicks")
+        keys = activity.get("keys")
+        parts: list[str] = []
+        # ``bool`` is an ``int`` in Python; a host that sent ``true`` for a count
+        # has not told us a number, so it is not rendered as "1 click".
+        if isinstance(clicks, int) and not isinstance(clicks, bool) and clicks > 0:
+            parts.append(f"{clicks} click{'s' if clicks != 1 else ''}")
+        if isinstance(keys, int) and not isinstance(keys, bool) and keys > 0:
+            parts.append("typing")
+        if activity.get("scrolled") is True:
+            parts.append("scrolling")
+        during = activity.get("during") is True
+        if parts or during:
+            note = "Note: the user interacted with this tab since your last action"
+            if parts:
+                note += f" ({', '.join(parts)})"
+            if during:
+                note += ", including while this action ran"
+            note += (
+                ". Earlier refs and page state may be stale — snapshot before " "relying on them."
+            )
+            notes.append(note)
+    if result.get("control") == "user":
+        notes.append(_HOST_NOTE_CONTROL)
+    pending = result.get("auth_pending")
+    if pending is True or (isinstance(pending, (list, tuple, Mapping)) and len(pending) > 0):
+        notes.append(_HOST_NOTE_AUTH_PENDING)
+    return "".join(f"\n{note}" for note in notes)
+
+
+def _with_host_notes(rendered: ToolResult, result: Mapping[str, Any] | None) -> ToolResult:
+    """Append ``_host_notes`` to a rendered result's text, success or error.
+
+    An error keeps its notes too: "the field did not take the text" reads very
+    differently next to "the user was typing while this action ran". Appended
+    to the LAST text block so a result that leads with an image keeps its
+    order; a result with no text block gets one. ``details`` is left alone --
+    the notes are prose for the model, not structure a caller branches on.
+    """
+    notes = _host_notes(result)
+    if not notes:
+        return rendered
+    for block in reversed(rendered.content):
+        if isinstance(block, TextContent):
+            block.text += notes
+            return rendered
+    rendered.content.append(TextContent(text=notes.lstrip("\n")))
+    return rendered
 
 
 #: The non-cmux hosts' surface-handle grammar, as ONE alternation.
@@ -27928,6 +28083,7 @@ async def _bridge_open(
     params: dict[str, Any] = {
         "url": raw_url.strip(),
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     resuming = _host_of_surface(state.surface_id) == prefix
     adopting = bool(adopt.strip()) and not resuming
@@ -27955,7 +28111,11 @@ async def _bridge_open(
         result, problem = await _bridge_call(
             tool_call_id,
             "open",
-            {"url": raw_url.strip(), **_browser_identity_params(context, tool_call_id)},
+            {
+                "url": raw_url.strip(),
+                **_browser_identity_params(context, tool_call_id),
+                **_browser_presence_params(),
+            },
             client=client,
         )
     if problem is not None:
@@ -28596,7 +28756,10 @@ async def _node_site_access(
     """
     from local_operator.browser_bridge import site_approval
 
-    identity_params = _browser_identity_params(context, tool_call_id)
+    identity_params = {
+        **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
+    }
 
     async def _withdraw_entry() -> None:
         # Best effort: an entry nobody can decide would otherwise sit in the
@@ -28905,7 +29068,10 @@ async def _bridge_access(
     """
     host = _host_of_client(client)
     url = params.url.strip()
-    identity = _browser_identity_params(context, tool_call_id)
+    identity = {
+        **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
+    }
     # Read WHERE EACH TEXT IS RENDERED, never once here (round 1, MINOR 3). The
     # attachment answer decides whether the model is told the operator can answer,
     # so an await_access that spent 240s waiting must report the state at the END
@@ -30348,6 +30514,7 @@ async def _browser_record(
         # Identity and display label are trusted host metadata, exactly as every
         # other tab-scoped command sends them.
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     if action == "record_start":
         target, refusal = _recording_destination(tool_call_id, params.path, context)
@@ -30563,6 +30730,7 @@ async def _browser_download(
         # write into ~/.ssh, so it is the last thing a page is allowed to reach.
         "dir": str(directory),
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     if params.selector.strip():
         wire["selector"] = params.selector.strip()
@@ -31007,6 +31175,7 @@ async def _browser_upload(
         # never the strings the model typed (design §9.2's step 2).
         "paths": [str(path) for path in resolved],
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     result, problem = await _bridge_call(
         tool_call_id, "upload", wire, surface=state.surface_id, client=client
@@ -31369,6 +31538,9 @@ async def _bridge_action(
         # every owned-tab command lets renames propagate without changing the
         # stable requester used by access receipts and one-shot grants.
         **_browser_identity_params(context, tool_call_id),
+        # Model-authored display copy, deliberately a separate spread from the
+        # trusted identity above (see ``_browser_presence_params``).
+        **_browser_presence_params(),
     }
     if action == "goto":
         wire["url"] = params.url.strip()
@@ -31465,6 +31637,9 @@ async def _bridge_action(
             # 12): the wire value is already honest, and the page-side clamp is
             # what bounds a peer whose own validation is older.
             wire["depth"] = max(1, min(16, int(params.depth)))
+    # After every branch above, because this is the first point at which the
+    # outgoing ``text`` (typed, or resolved from ``secret_ref``) is known.
+    _withhold_echoed_intent(wire)
     result, problem = await _bridge_call(tool_call_id, action, wire, surface=surface, client=client)
     if problem is not None:
         # A nonce-invalid or user-closed tab must be forgotten immediately;
@@ -31474,6 +31649,37 @@ async def _bridge_action(
             state.surface_id = ""
         return problem
     assert result is not None
+    # THE ONE FUNNEL for the host's cooperation notes. Every verb below renders
+    # its own sentence and returns from its own branch, so the notes are
+    # appended here, around the whole rendering, rather than at each of those
+    # returns -- a new verb gets them without knowing they exist, and `copy`
+    # (which returns a receipt and nothing else) is covered by the same line.
+    return _with_host_notes(
+        _render_bridge_result(
+            tool_call_id, state, action, params, context, surface, result, host=host
+        ),
+        result,
+    )
+
+
+def _render_bridge_result(
+    tool_call_id: str,
+    state: BrowserSurfaceProtocol,
+    action: str,
+    params: BrowserParams,
+    context: ToolContext | None,
+    surface: str,
+    result: dict[str, Any],
+    *,
+    host: str,
+) -> ToolResult:
+    """Render one successful wire result in the verb's own words.
+
+    The second half of ``_bridge_action``, split out only so its many returns
+    pass through one caller (see the funnel comment there). Synchronous: the
+    wire call is over, and everything here is formatting plus the screenshot's
+    local file write.
+    """
     if action == "copy":
         # Before `details` is filled with url/title: a copy reports a receipt and
         # nothing else, and the receipt builder is the only reader of the host's
@@ -32835,6 +33041,7 @@ async def _browser_network(
     wire: dict[str, Any] = {
         "tab": state.surface_id,
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     for key in (
         "url",
