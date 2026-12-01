@@ -717,7 +717,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # 875 -> 876 (PR #4566): the ``peek`` range blurb now spells the bare
     # ``'start[-]'`` form the parser accepts. Re-measured via this test's print.
     "hub": 876,
-    "integrations": 501,
+    # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
+    # ``chat:history`` and the default scope. Canonical render: only this entry moved.
+    "integrations": 532,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
