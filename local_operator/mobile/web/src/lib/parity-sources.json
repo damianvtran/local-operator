@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "bff5ca3857d23bdc2f8aedd0a009cb3fafad34d0",
-		"revisionNote": "Pinned to Desktop main (bff5ca3857d2) after damianvtran/local-operator-ui#2213 kept Ask cards and activity rows steady. The model source hash changed; condense cases and expected outputs did not.",
-		"sha256": "dd534e91c1d3ee6e06b717e9512ec6292d9b0dfbe132a27204430e1aa1a0b774",
-		"sourceHash": "185a68c3bc3cae0075e14538b2b0d60178ec65f562fb03fc43ea33b8cac044de"
+		"revision": "d41c79e7fe5af9d2e4d4fb5fd4910be7132bf081",
+		"revisionNote": "Pinned to Desktop main (d41c79e7fe5a) after damianvtran/local-operator-ui#2214 compacted assistant response footers. The model source hash changed; condense cases and expected outputs did not.",
+		"sha256": "76bb53b0d1a4061524668f5af57a592baaad598e2942fd1c95cfef69f483c427",
+		"sourceHash": "1623dd7dd3d15e275596351b4f03d1ae730d51231e7091b07e691ecd958c1997"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
