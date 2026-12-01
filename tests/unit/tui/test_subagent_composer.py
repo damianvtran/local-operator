@@ -490,7 +490,7 @@ async def test_a_follower_routes_model_and_effort_to_the_child_not_the_owners_sl
         return "routed"
 
     session.route_shared_slash = route_shared_slash  # type: ignore[attr-defined]
-    session.frontend_state = FrontendSessionState(
+    session.frontend_state = FrontendSessionState(  # type: ignore[attr-defined]
         session_id=session.session_id,
         epoch="owner",
         slash_capabilities=[
@@ -601,8 +601,7 @@ def test_durable_operator_rows_render_as_you() -> None:
     )
     from local_operator.session.transcript import TranscriptEntry
 
-    stamped = Message.user("look at ingest.py")
-    stamped.content[0].text = format_operator_message("look at ingest.py")
+    stamped = Message.user(format_operator_message("look at ingest.py"))
     stamped.provider_payload = {
         "hub_receipt": {
             "direction": "to_child",
@@ -641,13 +640,16 @@ def test_durable_operator_rows_render_as_you() -> None:
     assert len(operator_rows) == 2
     assert all(row.kind == "parent_message" for row in operator_rows)
     assert operator_rows[0].text == "look at ingest.py"
-    assert operator_rows[1].details["communication_id"] == "cmd-2"
+    assert (operator_rows[1].details or {})["communication_id"] == "cmd-2"
 
 
 def test_a_recalled_steer_fact_leaves_the_page_with_its_retraction() -> None:
     """`kind: recalled` under the same communication_id drops BOTH facts; an
     unrelated steer with another id still renders."""
-    from local_operator.harness.comms import HUB_COMMUNICATION_CUSTOM_TYPE, RECALLED_KIND
+    from local_operator.harness.comms import (
+        HUB_COMMUNICATION_CUSTOM_TYPE,
+        RECALLED_KIND,
+    )
     from local_operator.session.transcript import TranscriptEntry
 
     def fact(entry_id: str, body: str, kind: str, communication_id: str) -> TranscriptEntry:
@@ -676,7 +678,7 @@ def test_a_recalled_steer_fact_leaves_the_page_with_its_retraction() -> None:
             fact("f3", "taken back", RECALLED_KIND, "cmd-1"),
         ]
     )
-    bodies = [row.details.get("body") for row in rows if row.kind == "parent_message"]
+    bodies = [(row.details or {}).get("body") for row in rows if row.kind == "parent_message"]
     assert bodies == ["kept"]
 
 
@@ -702,7 +704,7 @@ async def test_an_operator_resumed_launch_prompt_renders_as_you_not_as_a_brief()
         head = view._known["__prompt__"]
         assert head.kind == "parent_message"
         assert head.text == "focus on the retry loop"
-        assert head.details["actor"] == "operator"
+        assert (head.details or {})["actor"] == "operator"
         assert "<operator-message>" not in head.text
 
         # Once the durable launch row arrives it is the SAME "You" row, matched
@@ -767,3 +769,185 @@ async def test_an_echo_retires_when_its_journal_twin_lands() -> None:
         entries = view._chronological_entries()
         assert [e.key for e in entries if e.key.startswith(OPERATOR_ECHO_PREFIX)] == []
         assert any(e.key == "fact-9" for e in entries)
+
+
+# -- round-1 remediation: owner Esc recall, delivered prune, resume prefix, label hint ----
+
+
+class _OwnerLikeChildSession(_ChildSession):
+    """The OWNER path: ``Session.child_input`` hands the composer's own Message
+    to ``comms.operator_input``, which rewrites its text into the model-facing
+    ``<operator-message>`` envelope IN PLACE (``replace_user_text``)."""
+
+    async def child_input(  # type: ignore[override]
+        self, job_id, message, **kwargs  # noqa: ANN001
+    ):
+        from local_operator.harness.comms import replace_user_text
+
+        out = await super().child_input(job_id, message, **kwargs)
+        replace_user_text(
+            message, f"<operator-message>\nenvelope\n\n{message.text}\n</operator-message>"
+        )
+        return out
+
+
+@pytest.mark.asyncio
+async def test_owner_esc_recall_reloads_the_typed_text_not_the_envelope() -> None:
+    """Round 1, M3 (QA row 26): on the owner TUI, Esc after a queued steer put
+    the ``<operator-message>`` XML in the composer because the recall reloaded
+    ``message.text`` after comms had rewritten it in place."""
+    session = _OwnerLikeChildSession()
+    job = _job_with(TRAJECTORY, status="running")
+    job.id = "sub-1"
+    job.label = "reviewer"
+    session.jobs = _fake_jobs(job)
+    session._subagent_comms = _Comms(_Node("sub-1", "reviewer", "running"))
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(120, 36)) as pilot:
+        editor = await _boot(pilot, app)
+        view = await _open(pilot, app)
+        editor.text = "owner chord: both"
+        await pilot.press("enter")
+        await _settle(pilot, app)
+        sent = session.child_inputs[0]["message"]
+        assert sent.text.startswith("<operator-message>"), "the owner double must rewrite in place"
+
+        await pilot.press("escape")
+        await _settle(pilot, app)
+        assert session.child_recalls == [("sub-1", str(sent.id))]
+        assert editor.text == "owner chord: both"
+        assert "<operator-message>" not in editor.text
+        assert view.operator_echo_keys() == []
+
+
+@pytest.mark.asyncio
+async def test_esc_never_recalls_a_steer_the_child_already_read() -> None:
+    """Round 1, m2: a held steer whose journal twin landed on the page was
+    delivered; Esc must not "recall" it (echo gone, text reloaded, press spent)
+    but climb the page as if nothing were held."""
+    from local_operator.tui.widgets.subagent_view import SubagentEntry
+
+    session = _session()
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(120, 36)) as pilot:
+        editor = await _boot(pilot, app)
+        view = await _open(pilot, app)
+        editor.text = "delivered already"
+        await pilot.press("enter")
+        await _settle(pilot, app)
+        message_id = str(session.child_inputs[0]["message"].id)
+        # The child's journal confirms it read the row.
+        view._history_entries = [
+            SubagentEntry(
+                "fact-d",
+                "parent_message",
+                text="delivered already",
+                details={
+                    "direction": "to_child",
+                    "body": "delivered already",
+                    "actor": "operator",
+                    "communication_id": message_id,
+                },
+            )
+        ]
+        view._chronological_entries()
+        assert view.delivered_operator_echoes() == {message_id}
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert session.child_recalls == [], "a delivered row is not recallable"
+        assert editor.text == ""
+        assert app._subagent_view is None, "Esc climbed the page instead of spending itself"
+        assert app._held_child_steers == []
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_launch_with_a_resume_prefix_still_renders_as_you() -> None:
+    """Round 1, M5 (QA row 34): the REAL relaunch row is ``[resume context …]`` +
+    preamble + envelope (``run_subagent`` prepends both), so a prefix-only
+    envelope match painted the operator's words as the parent's brief."""
+    from local_operator.harness.comms import format_operator_message
+    from local_operator.session.transcript import TranscriptEntry
+
+    envelope = format_operator_message("owner resume: carry on")
+    row_text = (
+        "[resume context — the previous attempt ended: paused by the operator. "
+        "Continue from where it left off.]\n\nYou are a reviewer.\n\n" + envelope
+    )
+    launch = Message.user(row_text)
+    app = OperatorApp(_async_factory(_session()))
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _boot(pilot, app)
+        view = SubagentView("sub-2")
+        await app.mount(view)
+        await pilot.pause()
+        _show_resumed(view, row_text, launch)
+        head = view._known["__prompt__"]
+        assert head.kind == "parent_message" and (head.details or {})["actor"] == "operator"
+        assert head.text == "owner resume: carry on"
+
+        durable = TranscriptEntry(
+            id=f"subagent-launch:{launch.id}",
+            ts=1.0,
+            type="message",
+            payload=launch.model_dump(mode="json"),
+        )
+        view._history_entries = fold_transcript_entries([durable])
+        entries = view._chronological_entries()
+        bodies = [(e.kind, e.text, (e.details or {}).get("actor")) for e in entries]
+        assert bodies.count(("parent_message", "owner resume: carry on", "operator")) == 1
+        assert not any(e.kind == "prompt" and "carry on" in e.text for e in entries), bodies
+        assert view._launch_prompts[f"subagent-launch:{launch.id}"] == "owner resume: carry on"
+
+
+@pytest.mark.asyncio
+async def test_the_placeholder_keeps_the_label_across_a_resume_rekey() -> None:
+    """Round 1, n2: right after a resume the roster does not yet name the new
+    job, so the placeholder read the raw id; the predecessor's label is kept."""
+    session = _session(status="completed")
+    session.input_outcome = "resumed"
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(120, 36)) as pilot:
+        editor = await _boot(pilot, app)
+        await _open(pilot, app)
+        editor.text = "carry on"
+        await pilot.press("enter")
+        await _settle(pilot, app)
+        assert app._composer_target == "sub-1-r2"
+        assert app._composer_target_label() == "reviewer"
+        assert "sub-1-r2" not in str(editor.placeholder)
+        assert "reviewer" in str(editor.placeholder)
+
+
+def test_each_folded_steer_fact_carries_its_own_communication_id() -> None:
+    """Found by pyright in round-1 remediation (``communication_id`` possibly
+    unbound): the fold's third pass read the loop variable the SECOND pass left
+    behind, so with two operator facts in one window both folded rows carried
+    the LAST fact's id — and the page would retire the wrong echo."""
+    from local_operator.harness.comms import HUB_COMMUNICATION_CUSTOM_TYPE
+    from local_operator.session.transcript import TranscriptEntry
+
+    def fact(entry_id: str, body: str, communication_id: str) -> TranscriptEntry:
+        return TranscriptEntry(
+            id=entry_id,
+            ts=1.0,
+            type="custom",
+            payload={
+                "custom_type": HUB_COMMUNICATION_CUSTOM_TYPE,
+                "details": {
+                    "direction": "to_child",
+                    "body": body,
+                    "actor": "operator",
+                    "kind": "steer",
+                    "communication_id": communication_id,
+                    "job_id": "sub-1",
+                    "label": "reviewer",
+                },
+            },
+        )
+
+    rows = fold_transcript_entries([fact("f1", "first", "cmd-1"), fact("f2", "second", "cmd-2")])
+    ids = [
+        (row.details or {}).get("communication_id") for row in rows if row.kind == "parent_message"
+    ]
+    assert ids == ["cmd-1", "cmd-2"]

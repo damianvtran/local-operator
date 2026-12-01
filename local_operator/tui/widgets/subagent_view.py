@@ -781,6 +781,7 @@ def fold_transcript_entries(
             if not body:
                 continue
             kind = str(details.get("kind") or "")
+            communication_id = str(details.get("communication_id") or "")
             if direction == "to_child":
                 # Typed facts, not a label baked into the body: the child page
                 # paints the receipt block the main transcript uses, so intent
@@ -2711,6 +2712,37 @@ class SubagentView(Vertical):
             self._order = [item for item in self._order if item != key]
             self._reconcile_current_body()
 
+    def _confirmed_communication_ids(self) -> set[str]:
+        """Message ids the durable window CONFIRMS the child received.
+
+        The fact carries the composer's message id as `communication_id`, and
+        the marked user row (a child that adopted the id) is keyed by it
+        directly. Matched by identity only — never by body text — for the
+        reason the fold gives at the marked-row arm.
+        """
+        history = self._history_entries
+        confirmed = {
+            str((entry.details or {}).get("communication_id") or "") for entry in history
+        } | {entry.key for entry in history}
+        confirmed.discard("")
+        return confirmed
+
+    def delivered_operator_echoes(self) -> set[str]:
+        """Message ids of operator echoes whose journal twin has landed.
+
+        What the app's Esc ladder prunes its held (recallable) steers against:
+        a row the child already read is not recallable, however recently it
+        was sent (docs/SUBAGENT_COMPOSER.md §4, round 1 m2).
+        """
+        confirmed = self._confirmed_communication_ids()
+        return {
+            key[len(OPERATOR_ECHO_PREFIX) :]
+            for key in self._known
+            if key.startswith(OPERATOR_ECHO_PREFIX)
+            and key != f"{OPERATOR_ECHO_PREFIX}notice"
+            and key[len(OPERATOR_ECHO_PREFIX) :] in confirmed
+        }
+
     def operator_echo_keys(self) -> list[str]:
         """Message ids of the echo rows still standing, oldest first."""
         return [
@@ -3169,14 +3201,8 @@ class SubagentView(Vertical):
         durable_keys = {entry.key for entry in self._history_entries}
         history = list(self._history_entries)
         # An operator echo retires the moment its JOURNAL twin is in the
-        # window: the fact carries the composer's message id as
-        # `communication_id`, and the marked user row (a child that adopted the
-        # id) is keyed by it directly. Matched by identity only — never by body
-        # text — for the reason the fold gives at the marked-row arm.
-        confirmed = {
-            str((entry.details or {}).get("communication_id") or "") for entry in history
-        } | durable_keys
-        confirmed.discard("")
+        # window (see `_confirmed_communication_ids`).
+        confirmed = self._confirmed_communication_ids()
         live = [
             entry
             for entry in live

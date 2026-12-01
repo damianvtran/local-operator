@@ -137,6 +137,36 @@ child_status     {job_id}                        → payload (see 3.5)
 job_cancel       {job_id, mode?}  (EXISTING)     → now routes task rows through comms.cancel(by=…)
 ```
 
+**Replay idempotency.** `child_input` dedupes by `(job_id, command_id)` on the
+owner (`ServingSessionHandle._child_input_acks`, the twin of `prompt`'s
+`_prompt_commands`): a second delivery of the same pair — the relay re-sending
+a frame whose ack it lost — awaits and answers the ORIGINAL ack; the child is
+never steered twice. A refused send leaves no entry, so its retry is re-judged.
+
+#### Per-transport answer shapes (what a client actually parses)
+
+The ONE implementation answers a dict; each transport wraps it differently.
+These are the shapes on the wire today — clients parse these, not the abstract
+rows above.
+
+| Op | Control socket (`AttachClient` frame) | Desktop HTTP (`CRUDResponse.result`) | Relay `POST /api/sessions/{sid}/command` |
+|---|---|---|---|
+| `child_input` | `{op:"ack", req, detail, job_id, outcome, resumed_from?}` | `{status:"admitted", command_id, job_id, outcome, resumed_from, detail}` (`ChildMessageReceipt`) | `{ok:true, detail, job_id, outcome, resumed_from?}` |
+| `child_set_model` | `{op:"ack", req, detail, model_label, effort, effort_choices}` | `{detail, model_label, effort, effort_choices}` (`ChildModelReceipt`) | `{ok:true, detail, model_label, effort}` (no `effort_choices`: read `child_status` after the ack) |
+| `child_recall` | `{op:"ack", req, detail:"steering recalled"}`; a row already drained is an `error` frame (`RuntimeError` text) | `{recalled: bool}` (`ChildRecallReceipt`; `false` is an answer, not an error) | `{ok:true, detail:"steering recalled"}` / `422 {error}` when already drained |
+| `child_pause` | `{op:"ack", req, detail:"paused", job_id, outcome:"paused"}` | `{detail:"paused", job_id, outcome:"paused"}` (`ChildPauseReceipt`) | `{ok:true, detail:"paused", job_id, outcome:"paused"}` |
+| `child_status` | `{op:"result", req, data:{…§3.5 payload…}}` | the §3.5 payload itself (`ChildStatus`, `extra=allow`) | `{ok:true, status:{…§3.5 payload…}}` — the payload is NESTED under `status` |
+
+Refusals carry the same `code` token on every transport; the HTTP status
+differs: control socket → `error` frame `{message, code, resumable?, job_id,
+error_code:"child_input_refused"}`; desktop → `404` (`unknown_job`,
+`foreign_job`) / `409` (`child_not_live` + `resumable`, `attachment_missing`,
+`model_refused`) with `{error, code, resumable}`; relay → `404`
+(`unknown_job`, `foreign_job` — the relay refuses a job it can place under
+another session BEFORE any frame) / `409` (`child_not_live` + `resumable`) /
+`422` (everything else, `{error, code?}`). An owner from before the family
+answers `unknown op: 'child_…'` on every transport.
+
 Validation (`validate_control_frame`): `job_id` non-empty string (as `job_cancel`
 `:553-561`); `child_input` text/images/`_input_annotation`/`_delivery`/
 `ContinuationCommand.from_json` exactly as `prompt|steer` (`:319-347`);

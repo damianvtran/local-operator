@@ -20,8 +20,13 @@ import pytest
 from local_operator.mobile.types import CHILD_OPS, SubagentRow, validate_control_frame
 from local_operator.session.errors import ChildInputRefused
 from local_operator.session.frontend_state import JobState
-from local_operator.session.runtime.server import RuntimeServer, _MAX_LINE_BYTES
-from tests.unit.session.runtime.test_server import FakeHandle, _dial, _until, _wait_record
+from local_operator.session.runtime.server import _MAX_LINE_BYTES, RuntimeServer
+from tests.unit.session.runtime.test_server import (
+    FakeHandle,
+    _dial,
+    _until,
+    _wait_record,
+)
 from tests.unit.session.runtime.test_serving import make_handle
 
 #: Command ids are UUIDs on every composer path (``ContinuationCommand``), the
@@ -406,3 +411,96 @@ async def test_child_ops_on_a_session_that_never_delegated_are_unknown_job() -> 
     assert refused.value.code == "unknown_job"
     with pytest.raises(ChildInputRefused):
         await handle.child_input("j1", "hi", command_id=CMD)
+
+
+class _ReplayComms(_StopRecordingComms):
+    """``operator_input`` that records every admission and can be made slow."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.admitted: list[tuple[str, str]] = []
+        self.gate: asyncio.Event | None = None
+        self.refuse_first = False
+
+    def child_status(self, job_id: str) -> dict[str, Any]:
+        return {"job_id": job_id, "model": {"label": "test/m"}}
+
+    async def operator_input(  # type: ignore[override]
+        self, job_id, message, **kwargs  # noqa: ANN001
+    ):
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.refuse_first:
+            self.refuse_first = False
+            raise ChildInputRefused("child_not_live", job_id=job_id, resumable=True)
+        self.admitted.append((job_id, str(message.id)))
+        return {"detail": "steer injected", "job_id": job_id, "outcome": "injected"}
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_child_input_command_id_answers_the_original_ack_once() -> None:
+    """Mobile review round 1, X1: the relay re-sends a ``child_input`` whose ack
+    it lost; ``prompt`` dedupes by ``command_id`` while ``child_input`` steered
+    the child twice. The second delivery answers the FIRST admission's ack and
+    the child reads ONE row — also when the replay arrives mid-admission."""
+    handle, session = make_handle()
+    comms = _ReplayComms()
+    session._subagent_comms = comms  # type: ignore[attr-defined]
+
+    first = await handle.child_input("j1", "fix it", command_id=CMD)
+    again = await handle.child_input("j1", "fix it", command_id=CMD)
+    assert first == again == {"detail": "steer injected", "job_id": "j1", "outcome": "injected"}
+    assert comms.admitted == [("j1", CMD)]
+
+    # The same id against ANOTHER child is a different command.
+    await handle.child_input("j2", "fix it", command_id=CMD)
+    assert comms.admitted == [("j1", CMD), ("j2", CMD)]
+
+    # Mid-flight replay: the second call awaits the first admission.
+    comms.gate = asyncio.Event()
+    inflight = asyncio.create_task(handle.child_input("j1", "slow", command_id="cmd-slow"))
+    await asyncio.sleep(0.02)
+    replay = asyncio.create_task(handle.child_input("j1", "slow", command_id="cmd-slow"))
+    await asyncio.sleep(0.02)
+    assert not inflight.done() and not replay.done()
+    comms.gate.set()
+    assert await inflight == await replay
+    assert comms.admitted.count(("j1", "cmd-slow")) == 1
+    comms.gate = None
+
+    # A REFUSED send is not remembered: its retry is judged afresh.
+    comms.refuse_first = True
+    with pytest.raises(ChildInputRefused):
+        await handle.child_input("j1", "retry me", command_id="cmd-refused")
+    out = await handle.child_input("j1", "retry me", command_id="cmd-refused")
+    assert out["outcome"] == "injected"
+    assert comms.admitted.count(("j1", "cmd-refused")) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_jobs_slash_stamps_the_routing_connections_actor() -> None:
+    """Round 1, n1: ``_jobs_slash`` hardcoded ``operator-desktop``; the actor now
+    rides from ``run_slash_authoritative(actor=)`` (the connection's
+    ``operator-<surface>`` token), and a caller naming none keeps the desktop
+    reading the seam had."""
+    from types import SimpleNamespace
+
+    handle, session = make_handle()
+    comms = _StopRecordingComms()
+    session._subagent_comms = comms  # type: ignore[attr-defined]
+
+    async def never(job_id, signal, report_progress):  # noqa: ANN001, ANN202
+        await asyncio.sleep(30)
+
+    task_id = session.jobs.register("task", "worker", never)
+    await asyncio.sleep(0.05)
+    try:
+        await handle._jobs_slash(
+            session,
+            json.dumps({"op": "cancel", "job_id": task_id}),
+            SimpleNamespace,
+            actor="operator-mobile",
+        )
+        assert comms.cancels[-1] == (task_id, "operator-mobile", "stopped from a composer")
+    finally:
+        await session.jobs.cancel(task_id)

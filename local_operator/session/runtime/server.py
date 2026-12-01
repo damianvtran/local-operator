@@ -2261,7 +2261,11 @@ def _operator_actor_for(authority: "_ConnectionAuthority") -> str:
     surface pressed Stop (``tools/builtin._ACTOR_LABELS`` renders the family
     as "you"); a connection with no origin reads plain ``operator``.
     """
-    surface = getattr(authority, "input_surface", "") or ""
+    return _operator_actor_for_surface(getattr(authority, "input_surface", "") or "")
+
+
+def _operator_actor_for_surface(surface: str) -> str:
+    """:func:`_operator_actor_for` from the resolved input surface alone."""
     return f"operator-{surface}" if surface and surface != "unknown" else "operator"
 
 
@@ -8309,6 +8313,14 @@ class RuntimeServer:
                     # this connection would be refused, and must not deny one it
                     # could carry.
                     may_loosen=self._connection_may_loosen(frame, conn),
+                    actor=_operator_actor_for_surface(
+                        _input_surface_for(
+                            declared_origin=conn.origin,
+                            kind=conn.kind,
+                            locality=conn.locality,
+                            surface=conn.surface,
+                        )
+                    ),
                 )
                 if _is_switch_frame(frame):
                     self._switch_revision += 1
@@ -10412,7 +10424,7 @@ class RuntimeServer:
                 # the stop receipt name. Probed, so a reduced handle keeps its
                 # one-argument shape.
                 cancel_fields["by"] = _operator_actor_for(authority)
-            return await cancel_job(job_id, **cancel_fields)
+            return await cast(Callable[..., Awaitable[Any]], cancel_job)(job_id, **cancel_fields)
         if op in _CHILD_RECEIPT_OPS:
             # THE OPERATOR→SUBAGENT FAMILY (docs/SUBAGENT_COMPOSER.md §3.3).
             # Job-addressed ops on the parent runtime, implemented once in
@@ -10422,9 +10434,13 @@ class RuntimeServer:
             # client renders "this runtime predates subagent messaging".
             # Additive — no ``PROTOCOL_VERSION`` move. ``child_status`` is the
             # family's payload op and lives in ``_dispatch_payload``.
-            method = getattr(h, op, None)
-            if not callable(method):
+            probe = getattr(h, op, None)
+            if not callable(probe):
                 raise ValueError("this session cannot message subagents; update the owner")
+            # ``callable()`` narrows to ``(...) -> object``; every handle method
+            # in this family is a coroutine (``ServingSessionHandle``), so the
+            # cast states the awaitable shape the arms below rely on.
+            method = cast(Callable[..., Awaitable[Any]], probe)
             job_id = str(frame.get("job_id") or "")
             if not job_id:
                 raise ValueError("job_id must be a non-empty string")
@@ -10494,8 +10510,14 @@ class RuntimeServer:
         capabilities: frozenset[str] = frozenset(),
         may_loosen: bool | None = None,
         peer_cycle_capable: bool = False,
+        actor: str | None = None,
     ) -> Any:
         """Structured-answer ops: the return value becomes the ``result`` data.
+
+        ``actor`` is the connection's ``operator-<surface>`` token (the one
+        ``job_cancel`` stamps as ``by=``), read off the connection by the reader
+        loop for the same reason ``locality`` is; a routed ``/jobs cancel`` on a
+        task row stamps it as the record's ``ended_by``.
 
         ``consumers`` is the calling connection's declared
         ``slash_consumers`` set (``None`` when the auth frame omitted it),
@@ -10587,6 +10609,12 @@ class RuntimeServer:
                 # when literally ``true``. Absent means "not acknowledged",
                 # which refuses a loosening for a latched conversation.
                 kwargs["bridge_ack"] = True
+            if actor is not None and _accepts_kw(run, "actor"):
+                # Stop attribution for ``/jobs cancel`` on a task row: the
+                # same ``operator-<surface>`` token ``job_cancel`` stamps, read
+                # off the connection because only the connection knows which
+                # composer pressed Stop (docs/SUBAGENT_COMPOSER.md §3.4).
+                kwargs["actor"] = actor
             # The settings switch's identity, so the owner can publish its
             # outcome as ``settings_result`` (a ``defer_ok`` ack may have
             # answered before it landed). Same optional probe as above.
@@ -10925,7 +10953,7 @@ class RuntimeServer:
         if op == "child_status":
             # The subagent composer's snapshot (docs/SUBAGENT_COMPOSER.md §3.5),
             # probed like ``job_trajectory`` so an older owner answers unknown-op.
-            status = getattr(h, "child_status", None)
+            status: Any = getattr(h, "child_status", None)
             if not callable(status):
                 raise ValueError("this session cannot message subagents; update the owner")
             job_id = str(frame.get("job_id") or "")

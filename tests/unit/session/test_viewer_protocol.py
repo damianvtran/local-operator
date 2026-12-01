@@ -1326,9 +1326,14 @@ def test_app_py_dominates_the_derivation_so_a_global_floor_cannot_work() -> None
     # ``ViewerSessionProtocol`` in the same commit; the floors stay put.
     # 82 → 83 is ``rehome_to_auth_default``: only a viewer must send an
     # omitted selector over the wire; the owner already holds the selection.
-    assert len(viewer_only) == 83, (
+    # 83 → 84 is ``admit_child_input`` (PR #4722, docs/SUBAGENT_COMPOSER.md
+    # §3.6): the desktop child-reader route admits the operator's wire-shaped
+    # composer body through the facade, exactly as ``admit_prompt`` does for
+    # the parent. Facade-only — an in-process owner has no wire to admit from.
+    # Declared in ``ViewerSessionProtocol`` in the same commit; the floors stay put.
+    assert len(viewer_only) == 84, (
         f"there are {len(viewer_only)} viewer-only members; _SCANNED's comment "
-        "says 83, and the aggregate floor is set at 40 against that number. A "
+        "says 84, and the aggregate floor is set at 40 against that number. A "
         "drop here is the decay that floor exists to catch, so check it is "
         "genuinely a removal before editing this figure."
     )

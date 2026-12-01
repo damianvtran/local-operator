@@ -83,6 +83,7 @@ from local_operator.harness.message_types import (
 from local_operator.harness.types import (
     AgentEvent,
     AsideResult,
+    Content,
     CustomMessage,
     Message,
     MessageEndEvent,
@@ -281,20 +282,28 @@ def extract_operator_message(text: str) -> str | None:
 
     Same discipline as :func:`extract_parent_message`: the instruction line
     must match byte-for-byte, so a human quoting the tag is left alone.
+
+    The envelope is matched at the END of the row, not at its start: a child
+    the operator RESUMED is relaunched with the envelope as its prompt, and
+    ``run_subagent`` prepends the ``[resume context …]`` block and the role's
+    preamble to that prompt (``_resume_context`` / ``_effective_prompt``, both
+    strictly before the prompt), so the durable launch row reads ``prefix +
+    envelope``. A prefix-only match left that row folding as a plain user row,
+    which the TUI then painted as the PARENT's brief (review round 1, M5). The
+    search key is the whole byte-stable HEADER (tag, newline, instruction line,
+    blank line), not the bare tag, so a preamble or body that merely mentions
+    ``<operator-message>`` can neither match nor shift the body; the first
+    header wins, exactly as the prefix match did.
     """
     stripped = text.strip()
-    if not stripped.startswith(OPERATOR_MESSAGE_TAG):
+    if not stripped.endswith(OPERATOR_MESSAGE_CLOSE_TAG):
         return None
-    end = stripped.rfind(OPERATOR_MESSAGE_CLOSE_TAG)
-    if end < 0:
+    header = f"{OPERATOR_MESSAGE_TAG}\n{OPERATOR_MESSAGE_INSTRUCTION}\n\n"
+    start = stripped.find(header)
+    if start < 0:
         return None
-    inner = stripped[len(OPERATOR_MESSAGE_TAG) : end]
-    if inner.startswith("\n"):
-        inner = inner[1:]
-    separator = inner.find("\n\n")
-    if separator < 0 or inner[:separator].strip() != OPERATOR_MESSAGE_INSTRUCTION:
-        return None
-    return inner[separator + 2 :].strip()
+    end = len(stripped) - len(OPERATOR_MESSAGE_CLOSE_TAG)
+    return stripped[start + len(header) : end].strip()
 
 
 #: How many child records to keep. A record is ~4 short strings and outlives
@@ -587,6 +596,11 @@ class ChildSession(Protocol):
 
     def queued_steering(self) -> list[Any]: ...
 
+    # A PROPERTY, as ``Session.is_streaming`` is (``session/session.py``). The
+    # protocol first declared it a method and ``composer_facts`` probed it with
+    # ``callable()``, so on a real child the probe was never called and
+    # ``streaming`` read False for every live child (review round 1, M1).
+    @property
     def is_streaming(self) -> bool: ...
 
     @property
@@ -614,12 +628,24 @@ def user_text_of(message: Message) -> str:
 def replace_user_text(message: Message, text: str) -> None:
     """Swap the row's text blocks for ONE block of ``text``, keeping attachments
     in place (they follow the text, as ``Message.user`` orders them)."""
-    rest = [block for block in message.content if not isinstance(block, TextContent)]
+    rest: list[Content] = [b for b in message.content if not isinstance(b, TextContent)]
     message.content = [TextContent(text=text), *rest] if text else rest
 
 
-def _has_attachments(message: Message) -> bool:
-    return any(not isinstance(block, TextContent) for block in message.content)
+def _child_is_streaming(child: Any) -> bool:
+    """Whether a live child has a turn running, however it spells the fact.
+
+    ``Session.is_streaming`` is a PROPERTY; the reduced test doubles and an
+    embedded host may spell it as a method. Read first, then call only when
+    the read handed back a callable — the ``callable()``-gated probe this
+    replaces never called the property and reported every real child idle
+    (review round 1, M1). A probe that raises reads as not streaming.
+    """
+    try:
+        probe = getattr(child, "is_streaming", False)
+        return bool(probe() if callable(probe) else probe)
+    except Exception:  # noqa: BLE001 — a dead probe reads as not streaming
+        return False
 
 
 def _is_text_block(block: Any) -> bool:
@@ -1744,13 +1770,20 @@ class SubagentComms:
             child.queue_aside(self._thunk(record, message, awaiting=awaiting))
         record.pending.clear()
         record.pending_asks.clear()
-        # Operator messages buffered while the child was parked: delivered as
-        # the real user rows they are (not asides), after the parent's notes.
-        for waiting in record.pending_operator:
-            self._inject_operator_message(
-                record, waiting.message, waiting.delivery, waiting.surface
-            )
-        record.pending_operator.clear()
+        # Operator messages buffered while the child was parked are NOT flushed
+        # here. ``attach`` runs before the launcher's ``child.prompt`` (the
+        # child is idle), and ``steer_message`` on an idle session opens a
+        # rival wake turn (``Session._ensure_steering_wake``) that races the
+        # launch prompt for the turn lock; the row also drained URGENT at the
+        # first boundary and cancelled the child's first tool (round 1, M4).
+        # They are delivered by the reply watcher below on the child's FIRST
+        # event instead — its launch turn is then running, so the steer only
+        # queues — and always as ``queue`` (see ``_flush_pending_operator``).
+        # A child that is ALREADY mid-turn at attach (a host that attached
+        # late) may never emit a first event this record sees, so it is
+        # flushed now; the non-urgent mode still protects its running step.
+        if record.pending_operator and _child_is_streaming(child):
+            self._flush_pending_operator(record)
         # Last: everything a waiter in ``_await_child`` needs must be in place
         # before it is allowed to proceed, or it would queue its question onto
         # a record whose buffered notes had not been flushed yet.
@@ -3499,6 +3532,22 @@ class SubagentComms:
         payload["hub_receipt"] = marker
         message.provider_payload = payload
 
+    def _flush_pending_operator(self, record: _ChildRecord) -> None:
+        """Deliver the operator rows buffered while this child was parked.
+
+        Called once the child's launch turn is RUNNING (see :meth:`attach`).
+        Every buffered row goes in as ``delivery="queue"`` whatever mode the
+        sender chose: the ack promised "queued until it starts", and the only
+        step a steer could interrupt here is the child reading its own brief
+        — an urgent delivery would cancel the first tool the brief asked for
+        (measured: ``steering interrupted; the command continues in the
+        background`` as the child's first tool result, round 1, M4). The
+        parent's own buffered notes keep their aside path (``queue_aside``).
+        """
+        waiting, record.pending_operator = list(record.pending_operator), []
+        for item in waiting:
+            self._inject_operator_message(record, item.message, "queue", item.surface)
+
     def _inject_operator_message(
         self, record: _ChildRecord, message: Message, delivery: str | None, surface: str
     ) -> None:
@@ -3552,31 +3601,27 @@ class SubagentComms:
         """Relaunch a settled child with the operator's text as its follow-up.
 
         ``run_subagent`` takes a TEXT prompt, so the envelope is the relaunch
-        prompt and any attachments ride a second, text-less operator row
-        buffered on the NEW record — it lands at attach, right behind the
-        prompt, as one more user row the child reads before its first call.
+        prompt; the row's attachments (images, documents, audio) ride the
+        relaunch itself (``launch_attachments``) and land on the child's FIRST
+        request as one user row with the text. They used to ride a second,
+        text-less operator row buffered on the new record, which steered in
+        at attach: it reached the model only on the child's second call and,
+        when the first step was a tool, cancelled it (round 1, M4).
         """
         from local_operator.session.errors import ChildInputRefused
 
         old_id = record.job_id
+        attachments = tuple(block for block in message.content if not _is_text_block(block))
         new_id, error = await self.resume_async(
-            old_id, format_operator_message(text), model=model, by=OPERATOR_ACTOR
+            old_id,
+            format_operator_message(text),
+            model=model,
+            by=OPERATOR_ACTOR,
+            attachments=attachments,
         )
         if new_id is None:
             code = "model_refused" if model and "model" in (error or "") else "child_not_live"
             raise ChildInputRefused(code, job_id=old_id, resumable=False, detail=error or "")
-        if _has_attachments(message):
-            follow_up = Message.user("", id=f"{message.id}:attachments")
-            follow_up.content = [block for block in message.content if not _is_text_block(block)]
-            self._stamp_operator_message(
-                follow_up,
-                "(attachments for the message above)",
-                surface=surface,
-                bridge_tainted=False,
-            )
-            target = self._record(new_id)
-            if target is not None:
-                target.pending_operator.append(OperatorInput(follow_up, None, surface))
         self._notify_parent_of_operator_input(record, text, resumed_as=new_id)
         return {
             "detail": f"resumed {record.label} as job {new_id}",
@@ -3672,7 +3717,7 @@ class SubagentComms:
         recall = getattr(child, "recall_steering", None)
         if not callable(queued) or not callable(recall):
             return False
-        for item in queued():
+        for item in cast(Callable[[], list[Any]], queued)():
             if str(getattr(item, "id", "") or "") == command_id:
                 if not recall(item):
                     return False
@@ -3714,6 +3759,12 @@ class SubagentComms:
         record, state = self.classify_target(job_id)
         if record is None:
             raise ChildInputRefused(state + "_job", job_id=job_id)
+        # A ``pending`` child is refused too: ``set_model`` has no pin-at-launch
+        # arm yet (a parked record answers "it has not started yet; it
+        # launches on its resolved model"), so letting it through would only
+        # trade ``child_not_live`` for a misleading ``model_refused``. Pick
+        # the model on the launch (or on the resume) until the launcher reads
+        # the record's selector (round 1, m1 — deferred).
         if state != "live":
             raise ChildInputRefused(
                 "child_not_live",
@@ -3788,14 +3839,10 @@ class SubagentComms:
         streaming = False
         queued = 0
         if child is not None and state == "live":
-            probe = getattr(child, "is_streaming", None)
-            try:
-                streaming = bool(probe()) if callable(probe) else False
-            except Exception:  # noqa: BLE001 — a dead probe reads as not streaming
-                streaming = False
+            streaming = _child_is_streaming(child)
             rows = getattr(child, "queued_steering", None)
             try:
-                queued = len(rows()) if callable(rows) else 0
+                queued = len(cast(Callable[[], list[Any]], rows)()) if callable(rows) else 0
             except Exception:  # noqa: BLE001
                 queued = 0
         return {
@@ -4306,11 +4353,13 @@ class SubagentComms:
         model: str | None = None,
         _subtree_pause: tuple[str, str] | None = None,
         by: str = "",
+        attachments: tuple[Any, ...] = (),
     ) -> tuple[str | None, str | None]:
         """Prepare exact selectors before the loop-owned resume transaction.
 
         ``by="operator"`` skips the model-choice gate exactly as
-        :meth:`set_model` does, and for the same reason.
+        :meth:`set_model` does, and for the same reason. ``attachments`` are
+        the operator's non-text blocks for the relaunch row (see :meth:`resume`).
         """
         from local_operator.mobile.peer_model import prepared_subagent_selections
 
@@ -4368,10 +4417,16 @@ class SubagentComms:
             # to revive that superseded pause. No await before registration.
             if not still_paused_for_attempt():
                 return None, "subtree pause no longer belongs to this parent attempt"
-            return self.resume(job_id, message, model=model, by=by)
+            return self.resume(job_id, message, model=model, by=by, attachments=attachments)
 
     def resume(
-        self, job_id: str, message: str, *, model: str | None = None, by: str = ""
+        self,
+        job_id: str,
+        message: str,
+        *,
+        model: str | None = None,
+        by: str = "",
+        attachments: tuple[Any, ...] = (),
     ) -> tuple[str | None, str | None]:
         """Relaunch a stopped child against its own transcript: ``(new job id,
         error)``.
@@ -4382,6 +4437,11 @@ class SubagentComms:
         instead of quietly spawning a fresh agent: a "resume" that starts a
         stranger is worse than no resume at all, because the parent believes
         the context survived.
+
+        ``attachments`` (image/document/audio blocks) join the relaunch row
+        itself, so the child's first request carries them WITH the text — the
+        operator composer's resume-with-attachments path (§7: one row). The
+        hub's own resume never passes any.
         """
         from local_operator.harness.subagent import run_subagent
 
@@ -4578,6 +4638,7 @@ class SubagentComms:
             restricted=record.restricted,
             inherited_model=inherited,
             target=target,
+            launch_attachments=tuple(attachments),
         )
         if inherited is not None or note:
             self._resume_models[new_job_id] = (inherited is not None and not note, note)
@@ -4926,6 +4987,13 @@ class SubagentComms:
             # shared registry sees every attached child. Notify detail consumers
             # before ask-specific filtering so mobile history stays fresh.
             self._notify_detail_change(record.job_id)
+            if record.pending_operator and record.child is not None and not record.settled:
+                # The child's first event: its launch turn is running (the
+                # session sets ``_is_streaming`` before it announces anything),
+                # so the operator rows parked while it waited for a slot can
+                # join its steering queue without opening a rival turn — the
+                # delivery ``attach`` deliberately left to this moment (M4).
+                self._flush_pending_operator(record)
             if not record.armed or record.ask is None or record.ask.done():
                 return
             if not isinstance(event, MessageEndEvent):

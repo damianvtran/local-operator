@@ -2758,7 +2758,7 @@ def test_a_job_cancel_command_forwards_the_job_id_and_carries_the_receipt(
     assert len(written) == frames_before
 
 
-def _courier(daemon: MobileDaemon, record: SessionRecord) -> tuple[list, list]:
+def _courier(daemon: MobileDaemon, record: SessionRecord) -> tuple[list[Any], list[Any]]:
     """Wire a fake owner writer that answers queued replies (the job_cancel shape)."""
     entry = SessionEntry(record)
     daemon.table.entries[record.pid] = entry

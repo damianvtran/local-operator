@@ -5986,11 +5986,20 @@ class OperatorApp(App[None]):
         #: effort cycle read them from here.
         self._child_composer_status: dict[str, dict[str, Any]] = {}
         #: Operator steers to children the composer sent and the child has
-        #: not yet drained: (job id, the Message the queue holds, attachments).
-        #: Esc on the child's page recalls the newest one (`child_recall`),
-        #: lifting it back into the composer and taking its echo row off the
-        #: page — the child-page twin of `_held_steer_blocks`.
-        self._held_child_steers: list[tuple[str, Message, dict[int, Marked]]] = []
+        #: not yet drained: (job id, the Message the queue holds, attachments,
+        #: the text as TYPED). Esc on the child's page recalls the newest one
+        #: (`child_recall`), lifting it back into the composer and taking its
+        #: echo row off the page — the child-page twin of `_held_steer_blocks`.
+        #: The typed text is held separately because the owner `Session`
+        #: hands this very Message to `comms.operator_input`, which rewrites
+        #: its text into the model-facing `<operator-message>` envelope in
+        #: place; reloading `message.text` on Esc put that XML in the composer
+        #: (review round 1, M3).
+        self._held_child_steers: list[tuple[str, Message, dict[int, Marked], str]] = []
+        #: Display labels learnt from a resume ack, keyed by the NEW job id: the
+        #: follower's roster names the relaunched job only on its next frame,
+        #: and until then the placeholder would read the raw id (round 1, n2).
+        self._child_label_hints: dict[str, str] = {}
         #: Children whose NEXT send carries ``resume=True`` because the owner
         #: answered ``child_not_live (resumable)`` to the last one: the child
         #: settled between the page's paint and the press, the refusal row said
@@ -44289,6 +44298,10 @@ class OperatorApp(App[None]):
             manager = getattr(self._session, "jobs", None)
             job = manager.get(job_id) if manager is not None else None
             label = str(getattr(job, "label", "") or "")
+        if not label:
+            # A relaunch keeps its predecessor's label (`comms.resume` passes
+            # `record.label`), so the hint is the truth the roster will confirm.
+            label = self._child_label_hints.get(job_id, "")
         return strip_control_sequences(label or job_id)
 
     def _child_composer_text(self, msg: Any) -> str:
@@ -44312,7 +44325,7 @@ class OperatorApp(App[None]):
 
         async def run() -> None:
             try:
-                payload = await fetch(job_id)
+                payload = await cast(Callable[..., Awaitable[Any]], fetch)(job_id)
             except RuntimeError as error:
                 if self._is_unknown_child_op(error):
                     self._note_child_ops_unsupported()
@@ -44415,7 +44428,9 @@ class OperatorApp(App[None]):
             from local_operator.session.errors import ChildInputRefused
 
             try:
-                result = await send(job_id, message, delivery=mode, resume=resume)
+                result = await cast(Callable[..., Awaitable[Any]], send)(
+                    job_id, message, delivery=mode, resume=resume
+                )
             except ChildInputRefused as refusal:
                 view.remove_operator_echo(message.id)
                 self._hand_back_to_composer(text, held_attachments)
@@ -44450,8 +44465,9 @@ class OperatorApp(App[None]):
             if outcome == "queued":
                 view.set_composer_notice(t(k.receipt_queued(label=label)), "note")
                 return
-            # ``injected``: recallable until the child drains it.
-            self._held_child_steers.append((job_id, message, held_attachments))
+            # ``injected``: recallable until the child drains it. The TYPED
+            # text rides along: `message.text` may already be the envelope.
+            self._held_child_steers.append((job_id, message, held_attachments, text))
             view.set_composer_notice(t(k.receipt_injected(label=label)), "note")
 
         self.run_worker(run(), group="child-composer", exclusive=False)
@@ -44469,9 +44485,12 @@ class OperatorApp(App[None]):
         if old_id in self._child_composer_status:
             self._child_composer_status[new_id] = self._child_composer_status.pop(old_id)
         self._child_resume_armed.discard(old_id)
+        # Resolved BEFORE the page retargets, while the old id still names a
+        # roster row this side knows.
+        self._child_label_hints[new_id] = self._composer_target_label(old_id)
         self._held_child_steers = [
-            (new_id if held_id == old_id else held_id, message, atts)
-            for held_id, message, atts in self._held_child_steers
+            (new_id if held_id == old_id else held_id, message, atts, typed)
+            for held_id, message, atts, typed in self._held_child_steers
         ]
         self._open_subagent_view(new_id)
         self._refresh_subagent_view(new_id)
@@ -44489,17 +44508,34 @@ class OperatorApp(App[None]):
         recall = getattr(session, "child_recall", None)
         if job_id is None or session is None or view is None or not callable(recall):
             return False
+        # A held row whose journal twin has landed on the page was READ by the
+        # child: it is no longer recallable, and keeping it would make Esc
+        # "recall" a delivered steer (echo gone, text reloaded, press spent)
+        # before climbing out (round 1, m2). Pruned here, on the press, from
+        # the page's own confirmation set rather than on every roster tick.
+        confirmed = getattr(view, "delivered_operator_echoes", None)
+        delivered: set[str] = (
+            set(cast(Callable[[], set[str]], confirmed)()) if callable(confirmed) else set()
+        )
+        if delivered:
+            self._held_child_steers = [
+                entry
+                for entry in self._held_child_steers
+                if not (entry[0] == job_id and str(entry[1].id) in delivered)
+            ]
         held = [entry for entry in self._held_child_steers if entry[0] == job_id]
         if not held:
             return False
-        _, message, attachments = held[-1]
+        _, message, attachments, typed = held[-1]
         editor = self._editor()
         if editor.text.strip():
             # Same rule as the parent recall: a half-typed draft is never
             # displaced on the cancel key, and the decline says so.
             self._replace_stop_notice(RECALL_DECLINE_NOTICE, "note")
             return True
-        row_text = message.text
+        # The text as typed, never `message.text`: on the owner path the
+        # Message now carries the `<operator-message>` envelope (M3).
+        row_text = typed
         editor.forget_prompt(row_text)
         editor.load_text(row_text)
         editor.adopt_attachments(attachments)
@@ -44510,7 +44546,9 @@ class OperatorApp(App[None]):
 
         async def run() -> None:
             try:
-                taken = bool(await recall(job_id, str(message.id)))
+                taken = bool(
+                    await cast(Callable[..., Awaitable[Any]], recall)(job_id, str(message.id))
+                )
             except Exception as error:  # noqa: BLE001
                 if self._is_unknown_child_op(error):
                     self._note_child_ops_unsupported()
@@ -44538,7 +44576,9 @@ class OperatorApp(App[None]):
             from local_operator.session.errors import ChildInputRefused
 
             try:
-                await pause(job_id, reason="stopped from the composer")
+                await cast(Callable[..., Awaitable[Any]], pause)(
+                    job_id, reason="stopped from the composer"
+                )
             except ChildInputRefused as refusal:
                 view.set_composer_notice(
                     t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
@@ -44598,7 +44638,9 @@ class OperatorApp(App[None]):
             from local_operator.session.errors import ChildInputRefused
 
             try:
-                result = await setter(job_id, provider=provider, model_id=model_id, effort=effort)
+                result = await cast(Callable[..., Awaitable[Any]], setter)(
+                    job_id, provider=provider, model_id=model_id, effort=effort
+                )
             except ChildInputRefused as refusal:
                 view.set_composer_notice(
                     t(k.refused_model(label=label, detail=refusal.detail or refusal.code)),
@@ -67723,7 +67765,7 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
 
     **Why a predicate and not ``isinstance(session, ViewerSessionProtocol)``.**
     The obvious conversion is the honest-looking one and it costs three orders
-    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 159
+    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 165
     public members, and a positive ``isinstance`` walks every one of them.
     (The figure is RECOMPUTED with ``len(typing._get_protocol_attrs(...))`` at
     the time of measurement rather than adjusted by the size of one's own

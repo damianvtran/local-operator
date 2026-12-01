@@ -2822,7 +2822,7 @@ class AttachClient:
 
     async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
         """The composer's Stop on a child: pause, resumable."""
-        fields = {"reason": reason} if reason else {}
+        fields: dict[str, Any] = {"reason": reason} if reason else {}
         reply = await self._request_frame("child_pause", job_id=job_id, **fields)
         self._raise_for_reply_error(reply)
         return {key: reply[key] for key in ("detail", "job_id", "outcome") if key in reply}

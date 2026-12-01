@@ -4284,8 +4284,11 @@ class ProjectionFold:
             # (a reduced double) leaves the additive defaults.
             facts_of = getattr(comms, "composer_facts", None)
             if callable(facts_of):
+                facts: dict[str, Any]
                 try:
-                    facts = facts_of(node.job_id, job=job)
+                    facts = dict(
+                        cast(Callable[..., dict[str, Any]], facts_of)(node.job_id, job=job) or {}
+                    )
                 except Exception:  # noqa: BLE001 — a dead probe keeps the defaults
                     facts = {}
                 row.streaming = bool(facts.get("streaming", False))

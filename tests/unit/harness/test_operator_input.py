@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -23,7 +23,13 @@ from local_operator.harness.comms import (
     format_operator_message,
 )
 from local_operator.harness.hub_receipts import hub_receipt_marker
-from local_operator.harness.types import CustomMessage, ImageContent, Message, ModelSpec
+from local_operator.harness.types import (
+    AgentStartEvent,
+    CustomMessage,
+    ImageContent,
+    Message,
+    ModelSpec,
+)
 from local_operator.session.errors import ChildInputRefused
 from local_operator.session.transcript import TRANSCRIPT_FILENAME
 from tests.unit.harness.test_comms import FakeChild, FakeJobs, FakeParent
@@ -40,29 +46,32 @@ class ComposerChild(FakeChild):
         self.model = model
         self.deliveries: list[str | None] = []
         self.queue: list[Message] = []
+        # ``is_streaming`` is a PROPERTY on the base double, as it is on
+        # ``Session``. It used to be a method here, which is why
+        # ``composer_facts``'s ``callable()``-gated probe passed while every
+        # real child read ``streaming: False`` (M1).
         self.streaming = True
         self.switches: list[tuple[ModelSpec, bool, Any]] = []
 
-    def steer_message(self, message: Message, delivery: str | None = None) -> None:
+    def steer_message(self, message: Message, delivery: Any = None) -> None:
         super().steer_message(message)
         self.deliveries.append(delivery)
         self.queue.append(message)
 
-    def queued_steering(self) -> list[Message]:
+    def queued_steering(self) -> list[Any]:
         return list(self.queue)
 
-    def recall_steering(self, message: Message) -> bool:
+    def recall_steering(self, message: Any) -> bool:
         if message in self.queue:
             self.queue.remove(message)
             return True
         return False
 
-    def is_streaming(self) -> bool:
-        return self.streaming
-
-    def set_model(self, spec: ModelSpec, *, explicit: bool = False, effort_choice: Any = None):
-        self.switches.append((spec, explicit, effort_choice))
-        self.model = spec
+    def set_model(
+        self, model: ModelSpec, *, explicit: bool = False, effort_choice: Any = None
+    ) -> None:
+        self.switches.append((model, explicit, effort_choice))
+        self.model = model
 
     def request_route_reprobe(self, **_kwargs: Any) -> None:
         return None
@@ -193,12 +202,71 @@ async def test_a_pending_child_buffers_the_row_and_flushes_it_at_attach(tmp_path
     assert len(parent.asides) == 1
 
     child = ComposerChild()
+    child.streaming = False  # idle at attach, as a freshly built child is
     comms.attach("j2", child, tmp_path / "j2")  # type: ignore[arg-type]
+    # NOT at attach: the child is idle there (``attach`` runs before the
+    # launcher's ``prompt``), and a steer on an idle session opens a rival
+    # turn that races the launch prompt (M4). The row waits for the child's
+    # FIRST event, when its launch turn is running.
+    assert child.steer_messages == []
+    assert len(comms._records["j2"].pending_operator) == 1
+    child.streaming = True
+    await child.emit(AgentStartEvent())
     assert [extract_operator_message(m.text) for m in child.steer_messages] == [
         "start with the README"
     ]
     assert child.deliveries == ["queue"]
     assert comms._records["j2"].pending_operator == []
+
+
+@pytest.mark.asyncio
+async def test_a_pending_childs_rows_land_as_queue_never_urgent(tmp_path):
+    """Round 1, M4 (row 10): the ack said "queued until it starts", yet the
+    flush kept the sender's mode and an urgent ``steer`` interrupted the
+    child's FIRST tool (``steering interrupted; the command continues in the
+    background``). Every buffered row is delivered as ``queue``."""
+    jobs = FakeJobs()
+    parent = FakeParent(jobs)
+    comms = SubagentComms(parent)  # type: ignore[arg-type]
+    jobs.add("j2")
+    comms.record_launch("j2", "late", prompt="go")
+    for delivery in (None, "steer", "both"):
+        out = await comms.operator_input(
+            "j2", Message.user(f"mode {delivery}", id=f"c-{delivery}"), delivery=delivery
+        )
+        assert out["outcome"] == "queued"
+
+    child = ComposerChild()
+    child.streaming = False
+    comms.attach("j2", child, tmp_path / "j2")  # type: ignore[arg-type]
+    assert child.steer_messages == []
+    child.streaming = True
+    await child.emit(AgentStartEvent())
+    assert [extract_operator_message(m.text) for m in child.steer_messages] == [
+        "mode None",
+        "mode steer",
+        "mode both",
+    ]
+    assert child.deliveries == ["queue", "queue", "queue"]
+    # A second event does not deliver anything twice.
+    await child.emit(AgentStartEvent())
+    assert len(child.steer_messages) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_child_already_streaming_at_attach_gets_its_rows_at_once(tmp_path):
+    """A host that attaches a child mid-turn may never emit a first event the
+    record sees, so the buffered rows are flushed at attach — still as queue."""
+    jobs = FakeJobs()
+    parent = FakeParent(jobs)
+    comms = SubagentComms(parent)  # type: ignore[arg-type]
+    jobs.add("j2")
+    comms.record_launch("j2", "late", prompt="go")
+    await comms.operator_input("j2", Message.user("hi", id="c-late"), delivery="steer")
+    child = ComposerChild()  # streaming=True
+    comms.attach("j2", child, tmp_path / "j2")  # type: ignore[arg-type]
+    assert [extract_operator_message(m.text) for m in child.steer_messages] == ["hi"]
+    assert child.deliveries == ["queue"]
 
 
 # -- settled child: explicit resume ---------------------------------------------------
@@ -250,9 +318,10 @@ async def test_resume_true_relaunches_with_the_envelope_and_rekeys_the_alias(tmp
         lambda role, tier, **kwargs: (OPUS, "model")
     )
 
+    picture = ImageContent(data="AA==", mime_type="image/png")
     out = await comms.operator_input(
         "j1",
-        Message.user("carry on, use the new API", id="c4"),
+        Message.user("carry on, use the new API", [picture], id="c4"),
         resume=True,
         model="anthropic/opus-5-5",
         surface="tui",
@@ -261,9 +330,37 @@ async def test_resume_true_relaunches_with_the_envelope_and_rekeys_the_alias(tmp
     assert out["outcome"] == "resumed"
     assert out["job_id"] == "j1b" and out["resumed_from"] == "j1"
     assert extract_operator_message(seen["prompt"]) == "carry on, use the new API"
+    # ONE row (§7): the attachment rides the relaunch itself, on the child's
+    # first request with the text — never a second operator row steered in
+    # at attach (round 1, M4: it reached the model on the 2nd call and
+    # interrupted the first tool).
+    assert seen["launch_attachments"] == (picture,)
+    assert comms._records["j1b"].pending_operator == []
+    assert comms._records["j1b"].child.steer_messages == []  # type: ignore[union-attr]
     # The old id resolves to the new record from now on.
     assert comms._record("j1") is comms._records["j1b"]
     assert len(parent.asides) == 1
+
+
+def test_the_envelope_is_found_behind_a_resume_prefix_and_a_preamble():
+    """Round 1, M5: a resumed child's durable launch row is ``[resume context …]``
+    + role preamble + envelope (``run_subagent`` prepends both), so a
+    prefix-only match left the operator's words painted as the parent's brief."""
+    envelope = format_operator_message("owner resume: carry on")
+    row = (
+        "[resume context — the previous attempt ended: paused by the operator. "
+        "Continue from where it left off.]\n\nYou are a reviewer.\n\n" + envelope
+    )
+    assert extract_operator_message(row) == "owner resume: carry on"
+    # Trailing text after the close tag is not an envelope this code built…
+    assert extract_operator_message(envelope + "\nmore") is None
+    # …nor is a prefix that merely mentions the tag without the instruction line.
+    assert extract_operator_message("<operator-message>\nquoted\n\n</operator-message>") is None
+    # A preamble that names the tag cannot shift the body.
+    assert (
+        extract_operator_message("an `<operator-message>` row is the operator.\n\n" + envelope)
+        == "owner resume: carry on"
+    )
 
 
 @pytest.mark.asyncio
@@ -388,6 +485,33 @@ def test_composer_facts_and_child_status_read_the_live_child(tmp_path):
     assert status["job_id"] == "j1" and status["label"] == "worker"
     child.streaming = False
     assert comms.composer_facts("j1")["streaming"] is False
+
+
+def test_composer_facts_read_a_real_sessions_streaming_property(tmp_path):
+    """Round 1, M1: ``Session.is_streaming`` is a ``@property``; the old
+    ``callable()``-gated probe never called it and every live child read
+    ``streaming: False``. A real ``Session`` with ``_is_streaming`` set is
+    the regression the doubles could not provide."""
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    comms, _jobs, _child, _parent = wire(tmp_path)
+    session = Session(
+        model=FABLE,
+        stream_fn=cast(Any, lambda *a, **k: None),  # never streams: the flag is set by hand
+        tools=[],
+        transcript=Transcript(tmp_path / "child-session"),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    comms._records["j1"].child = session  # type: ignore[assignment]
+    try:
+        session._is_streaming = True
+        assert comms.composer_facts("j1")["streaming"] is True
+        assert comms.child_status("j1")["streaming"] is True
+        session._is_streaming = False
+        assert comms.composer_facts("j1")["streaming"] is False
+    finally:
+        session._transcript.close()
 
 
 @pytest.mark.asyncio
