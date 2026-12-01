@@ -96,6 +96,8 @@ class FakeSession:
         #: double. Declared here rather than attached per-test so the shape is
         #: part of the double's contract.
         self.mcp_manager: Any = None
+        #: A fired cache keep-alive's task, which ``is_busy`` counts as work.
+        self._keepalive_fire_task: asyncio.Future[None] | None = None
         #: The boot record the listing consults when there is NO manager, since
         #: discovery that raised never assigns one and records itself here
         #: instead. ``None`` is the not-yet-wired state; a test wanting the
@@ -914,6 +916,21 @@ async def test_detached_background_work_is_busy_until_done() -> None:
     handle._background_tasks.add(future)
     assert handle.is_busy() is True
     future.set_result(None)
+    assert handle.is_busy() is False
+
+
+@pytest.mark.asyncio
+async def test_an_in_flight_cache_keepalive_fire_is_busy_until_done() -> None:
+    """The fire runs as a SESSION background task after the wake pump returns.
+
+    Uncounted, the relaunched runtime idle-exited 3 s later and cancelled any
+    ping slower than that (15% of ping-shaped requests on the chief of staff).
+    """
+    handle, session = make_handle()
+    fire: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    session._keepalive_fire_task = fire
+    assert handle.is_busy() is True
+    fire.set_result(None)
     assert handle.is_busy() is False
 
 
