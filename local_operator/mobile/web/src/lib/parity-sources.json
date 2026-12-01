@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "1bb82ea12b885ff4640775fb0f3cb55d9cba2d19",
-		"revisionNote": "Pinned to Desktop main (1bb82ea12b88) after damianvtran/local-operator-ui#2208 added inline Ask placement and unified the activity shimmer. The model source hash changed; condense cases and expected outputs did not.",
-		"sha256": "9805a493d649ab64ac20021898e3b1be4b8b012473f01eeab5ce624b024795f9",
-		"sourceHash": "c75e0c468ad97c80cf850696c2dc0c1afda49043c61c2221a562653be457f0b3"
+		"revision": "bff5ca3857d23bdc2f8aedd0a009cb3fafad34d0",
+		"revisionNote": "Pinned to Desktop main (bff5ca3857d2) after damianvtran/local-operator-ui#2213 kept Ask cards and activity rows steady. The model source hash changed; condense cases and expected outputs did not.",
+		"sha256": "dd534e91c1d3ee6e06b717e9512ec6292d9b0dfbe132a27204430e1aa1a0b774",
+		"sourceHash": "185a68c3bc3cae0075e14538b2b0d60178ec65f562fb03fc43ea33b8cac044de"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
