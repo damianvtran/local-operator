@@ -46,7 +46,9 @@ _THINKING = {"type": "thinking", "thinking": "Check the fixture.", "signature": 
 
 
 def _sse(blocks: list[dict[str, Any]], *, stop: str = "end_turn") -> httpx.Response:
-    events = [("message_start", {"message": {"id": "msg_fixture", "usage": {"input_tokens": 12}}})]
+    events: list[tuple[str, dict[str, Any]]] = [
+        ("message_start", {"message": {"id": "msg_fixture", "usage": {"input_tokens": 12}}})
+    ]
     for index, block in enumerate(blocks):
         events.append(("content_block_start", {"index": index, "content_block": block}))
         if block["type"] == "text":
@@ -97,11 +99,13 @@ def _roles(body: dict[str, Any]) -> list[str]:
 
 
 def _stream(
-    http: httpx.AsyncClient,
+    http: httpx.AsyncClient, *, head_hint: str | None = None
 ) -> Callable[[ChatRequest, AbortSignal | None], AsyncIterator[StreamEvent]]:
     client = AnthropicClient(http_client=http)
 
     def stream(request: ChatRequest, _signal: AbortSignal | None) -> AsyncIterator[StreamEvent]:
+        if head_hint is not None:
+            request = request.model_copy(update={"inline_ui_hint": head_hint})
         return client.stream(request, "synthetic-key")
 
     return stream
@@ -178,7 +182,13 @@ async def test_saved_session_messages_transport(
             if trigger == "typed":
                 await resumed.prompt("Synthetic typed follow-up")
             elif trigger == "peer":
-                await resumed.receive_peer_message("Synthetic peer follow-up", wake=True)
+                # Peer wake schedules the real prompt on a background task.
+                # Join that task rather than racing its first cold import.
+                prior_tasks = set(resumed._background_tasks)
+                delivery = await resumed.receive_peer_message("Synthetic peer follow-up", wake=True)
+                assert delivery.delivery["committed"]
+                await asyncio.gather(*(resumed._background_tasks - prior_tasks))
+                assert settled.done()
             elif trigger == "wake":
                 schedule = WakeSchedule(
                     id="w_fixture", message="Synthetic wake", next_due_at=0, created_at=0
@@ -212,16 +222,33 @@ async def test_saved_session_messages_transport(
     entries = [entry.payload for entry in reopened.entries()]
     assert entries[: len(original_entries)] == original_entries
     assert _PROVENANCE not in json.dumps(entries, ensure_ascii=False)
-    assert reopened.build_llm_history()[-1].text == _REPLY
+    reply = reopened.build_llm_history()[-1]
+    assert isinstance(reply, Message) and reply.text == _REPLY
 
 
 async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path) -> None:
     directory = tmp_path / "synthetic-signed-session"
     saved = Transcript(directory)
+    foreign = "fixture.foreign"
     await saved.append_messages(
-        [Message.user("Synthetic request"), Message.assistant("Saved answer")]
+        [
+            Message.user("Synthetic request"),
+            Message.assistant(
+                "",
+                tool_calls=[
+                    ToolCall(id=foreign, name="lookup", arguments={"cache_control": "tool input"}),
+                    ToolCall(id="toolu_prior", name="lookup", arguments={}),
+                ],
+            ),
+            Message(role="tool", tool_call_id=foreign, content=[TextContent(text="Prior one")]),
+            Message(
+                role="tool", tool_call_id="toolu_prior", content=[TextContent(text="Prior two")]
+            ),
+            Message.assistant("Saved answer"),
+        ]
     )
     sent: list[dict[str, Any]] = []
+    head_hint = "Synthetic fixed head hint"
 
     async def lookup(call_id: str, *_args: Any) -> ToolResult:
         return ToolResult(
@@ -235,10 +262,23 @@ async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path
             return _sse(
                 [
                     dict(_THINKING),
+                    {"type": "text", "text": ""},
                     {"type": "tool_use", "name": "lookup", "id": "toolu_fixture", "input": {}},
                 ],
                 stop="tool_use",
             )
+        rows = _without_cache_markers(body["messages"])
+        first = _without_cache_markers(sent[0]["messages"])
+        for index, row in enumerate(rows):
+            if _THINKING in row["content"] and (
+                rows[:index] != first
+                or [b["text"] for b in body.get("system", [])]
+                != [b["text"] for b in sent[0].get("system", [])]
+            ):
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Content that preceded this block is missing"}},
+                )
         return _provider_reply(body)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
@@ -250,7 +290,7 @@ async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path
         )
         resumed = Session(
             model=model,
-            stream_fn=_stream(http),
+            stream_fn=_stream(http, head_hint=head_hint),
             tools=[AgentTool(name="lookup", execute=lookup)],
             transcript=Transcript(directory),
             system_blocks_provider=lambda: ["Synthetic system"],
@@ -262,13 +302,29 @@ async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path
 
         assert len(sent) == 2
         first, followup = [_without_cache_markers(body["messages"]) for body in sent]
-        assert [row["role"] for row in first] == ["user", "assistant", "user"]
+        assert [row["role"] for row in first] == [
+            "user",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert first[0]["content"][0]["text"] == head_hint
+        aliased = first[2]["content"][0]
+        assert aliased["id"].startswith("toolu_lop_")
+        assert aliased["input"] == {"cache_control": "tool input"}
+        assert [block["tool_use_id"] for block in first[3]["content"]] == [
+            aliased["id"],
+            "toolu_prior",
+        ]
         assert first[-1]["content"][0]["text"].startswith(_PROVENANCE)
         assert followup[: len(first)] == first
         signed, result = followup[len(first) :]
         assert signed["role"] == "assistant"
         assert signed["content"][0] == _THINKING
-        use = signed["content"][1]
+        assert signed["content"][1] == {"type": "text", "text": _REPLY}
+        use = signed["content"][2]
         assert result["role"] == "user"
         assert result["content"][0]["type"] == "tool_result"
         assert result["content"][0]["tool_use_id"] == use["id"] == "toolu_fixture"
@@ -277,13 +333,14 @@ async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path
         assert _PROVENANCE not in json.dumps(
             [entry.payload for entry in reopened.entries()], ensure_ascii=False
         )
-        assert reopened.build_llm_history()[-1].text == _REPLY
+        reply = reopened.build_llm_history()[-1]
+        assert isinstance(reply, Message) and reply.text == _REPLY
 
         # Replay the durable native state after a fresh Session opens, rather
         # than relying on the original client or its in-memory request.
         resumed = Session(
             model=model,
-            stream_fn=_stream(http),
+            stream_fn=_stream(http, head_hint=head_hint),
             tools=[AgentTool(name="lookup", execute=lookup)],
             transcript=reopened,
             system_blocks_provider=lambda: ["Synthetic system"],
@@ -295,38 +352,72 @@ async def test_signed_tool_step_keeps_continuation_in_wire_prefix(tmp_path: Path
         assert len(sent) == 3
         assert _without_cache_markers(sent[-1]["messages"])[: len(followup)] == followup
 
-        # If a replay edit removes the anchor, don't replay a signature that
-        # depended on it or manufacture a new anchor. The pair remains visible.
+        # IDs can survive an edit/projection; that is not proof that the
+        # bytes still match. Also cover a missing anchor and each signed head.
+        history = [m for m in reopened.build_llm_history() if isinstance(m, Message)]
+        system = [block["text"] for block in sent[0]["system"]]
+        removed = [m for m in history if m.text != "Saved answer"]
         edited = [
-            message
-            for message in reopened.build_llm_history()
-            if isinstance(message, Message) and message.text != "Saved answer"
+            (
+                m.model_copy(update={"content": [TextContent(text="Edited answer")]})
+                if m.text == "Saved answer"
+                else m
+            )
+            for m in history
         ]
+        assert [m.id for m in edited] == [m.id for m in history]
+        assert any(m.text == "Edited answer" for m in edited)
         client = AnthropicClient(http_client=http)
-        request = ChatRequest(model=model, messages=[*edited, Message.user("After edit")])
-        assert [event async for event in client.stream(request, "synthetic-key")]
-        repaired = json.dumps(sent[-1], ensure_ascii=False)
-        assert _PROVENANCE not in repaired
-        assert _THINKING["signature"] not in repaired
-        assert repaired.count("toolu_fixture") == 2
+        for messages, system_blocks, hint in (
+            (edited, system, head_hint),
+            (removed, system, head_hint),
+            (history, ["Changed system"], head_hint),
+            (history, system, "Changed head hint"),
+        ):
+            request = ChatRequest(
+                model=model,
+                messages=[*messages, Message.user("After edit")],
+                system_blocks=system_blocks,
+                inline_ui_hint=hint,
+            )
+            events = [event async for event in client.stream(request, "synthetic-key")]
+            assert isinstance(events[-1], StreamEndEvent) and events[-1].error is None
+            wire = _without_cache_markers(sent[-1]["messages"])
+            assert _PROVENANCE not in json.dumps(wire, ensure_ascii=False)
+            repaired, tool_result = next(
+                (row, wire[index + 1]) for index, row in enumerate(wire) if use in row["content"]
+            )
+            assert repaired["content"] == [{"type": "text", "text": _REPLY}, use]
+            assert tool_result == result
+            assert _THINKING["signature"] not in json.dumps(wire)
 
 
 @pytest.mark.parametrize(
-    ("provider", "model_id", "want_marker"),
+    ("provider", "model_id", "base_url", "want_marker"),
     [
-        ("bedrock", "global.anthropic.claude-sonnet-5-5", True),
-        ("bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", False),
-        ("openrouter", "anthropic/claude-sonnet-5.5", True),
-        ("openrouter", "anthropic/claude-sonnet-4.5", False),
-        ("radient", "anthropic/claude-sonnet-5.5", True),
-        ("radient-key", "anthropic/claude-sonnet-5-5", True),
+        ("anthropic-key", _SONNET, None, True),
+        ("bedrock", "global.anthropic.claude-sonnet-5-5", None, True),
+        ("bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", None, False),
+        ("openrouter", "anthropic/claude-sonnet-5.5", None, True),
+        ("openrouter", "anthropic/claude-sonnet-4.5", None, False),
+        ("radient", "anthropic/claude-sonnet-5.5", None, True),
+        ("radient-key", "anthropic/claude-sonnet-5-5", None, True),
+        ("anthropic", _SONNET, "https://unaudited.invalid", False),
+        ("radient", "anthropic/claude-sonnet-5.5", "https://unaudited.invalid", False),
+        ("bedrock", "global.anthropic.claude-sonnet-5-5", "https://unaudited.invalid", False),
     ],
 )
 async def test_hosted_claude_transport(
-    monkeypatch: pytest.MonkeyPatch, provider: str, model_id: str, want_marker: bool
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
+    base_url: str | None,
+    want_marker: bool,
 ) -> None:
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "synthetic-key")
-    spec = ModelSpec(provider=provider, model_id=model_id)
+    if provider == "bedrock" and base_url:
+        monkeypatch.setenv("LOP_BEDROCK_ENDPOINT_URL", base_url)
+    spec = ModelSpec(provider=provider, model_id=model_id, base_url=base_url)
     request = ChatRequest(
         model=spec, messages=[Message.user("Fixture"), Message.assistant("Saved")]
     )
@@ -334,9 +425,16 @@ async def test_hosted_claude_transport(
 
     def handler(http_request: httpx.Request) -> httpx.Response:
         assert http_request.method == "POST"
+        if base_url:
+            assert str(http_request.url).startswith(base_url + "/")
         body = json.loads(http_request.content)
         requests.append(body)
+        if provider in ("anthropic", "anthropic-key"):
+            assert http_request.url.path == "/v1/messages"
+            return _reply()
         if provider == "bedrock":
+            if not base_url:
+                assert http_request.url.host == "bedrock-runtime.us-west-2.amazonaws.com"
             assert http_request.url.path.endswith("/invoke-with-response-stream")
             assert body["anthropic_version"] == "bedrock-2023-05-31"
             return httpx.Response(
