@@ -47,6 +47,7 @@ import importlib
 import json
 import os
 import sys
+import types
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Generator
@@ -437,6 +438,9 @@ class _DependencyRecorder:
         if not self._installed:
             return
         self._current_file = None
+        self._cur_py_files = None
+        self._cur_recorded_imports.clear()
+        self._events_active = False
         if _ACTIVE_RECORDER is self:
             _ACTIVE_RECORDER = None
         if self._tool_id is not None:
@@ -592,18 +596,28 @@ class _DependencyRecorder:
 
     @staticmethod
     def _resolve_warm_import_target(
-        name: str,
+        name: Any,
         globals_dict: Any,
         fromlist: Any,
-        level: int,
+        level: Any,
     ) -> tuple[str | None, Any, tuple[str, ...] | None]:
         """Return ``(target_name, loaded_module, fl_tuple)`` iff guaranteed warm.
 
         A call is guaranteed warm (cannot trigger cold module execution, PEP 562
-        ``__getattr__``, or submodule loading) only when the target module is
-        already in ``sys.modules`` and every requested ``fromlist`` attribute is
-        a non-wildcard string already present in ``mod.__dict__``.
+        ``__getattr__``, custom ``ModuleType`` proxy hooks, or unloaded parent
+        package loading) only when ``name`` is a ``str``, ``level`` is a
+        non-negative ``int``, every dotted ancestor of ``target_name`` is
+        already in ``sys.modules``, ``type(mod) is types.ModuleType``, and
+        ``fromlist`` is empty or a ``tuple``/``list`` of non-wildcard strings
+        already present in ``mod.__dict__``.
         """
+        if (
+            not isinstance(name, str)
+            or not isinstance(level, int)
+            or isinstance(level, bool)
+            or level < 0
+        ):
+            return (None, None, None)
         if level == 0:
             target_name = name
         else:
@@ -619,14 +633,28 @@ class _DependencyRecorder:
                     return (None, None, None)
                 base = ".".join(parts[:-up])
                 target_name = f"{base}.{name}" if name else base
-        mod = sys.modules.get(target_name)
-        if mod is None:
+        if not target_name:
             return (None, None, None)
+        mod = sys.modules.get(target_name)
+        if mod is None or type(mod) is not types.ModuleType:
+            return (None, None, None)
+        # Ensure every ancestor package is already loaded: CPython's
+        # `__import__('toppkg.sub')` returns `toppkg` and will cold-import
+        # `toppkg/__init__.py` if `toppkg` is absent from `sys.modules`.
+        if "." in target_name:
+            parts = target_name.split(".")
+            for k in range(1, len(parts)):
+                anc = sys.modules.get(".".join(parts[:k]))
+                if anc is None or type(anc) is not types.ModuleType:
+                    return (None, None, None)
         if not fromlist:
             return (target_name, mod, ())
-        mod_dict = getattr(mod, "__dict__", None)
-        if not isinstance(mod_dict, dict):
+        # Never iterate arbitrary iterables (exhausts single-use generators) or
+        # non-iterables like `fromlist=True`: only plain tuples/lists take the
+        # warm fast path.
+        if not isinstance(fromlist, (tuple, list)):
             return (None, None, None)
+        mod_dict = mod.__dict__
         fl_tuple = fromlist if isinstance(fromlist, tuple) else tuple(fromlist)
         for attr in fl_tuple:
             if not isinstance(attr, str) or attr == "*" or attr not in mod_dict:
@@ -704,9 +732,9 @@ class _DependencyRecorder:
             cur = self._current_file
             if self._in_import_hook or cur is None:
                 return orig(name, package=package)
-            if not name.startswith("."):
+            if isinstance(name, str) and name and not name.startswith("."):
                 warm_mod = sys.modules.get(name)
-                if warm_mod is not None:
+                if warm_mod is not None and type(warm_mod) is types.ModuleType:
                     key = (name, ())
                     if (
                         not self._import_stack
