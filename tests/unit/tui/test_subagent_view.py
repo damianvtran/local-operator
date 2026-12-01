@@ -84,12 +84,12 @@ from local_operator.tui.widgets.subagent_view import (
     HISTORY_UNAVAILABLE_NOTE,
     INSTRUCTION_ROWS,
     LEDGER_GONE_NOTE,
-    READ_ONLY_NOTE,
     TRAJECTORY_MAX_EVENTS,
     TRUNCATION_NOTE,
     InstructionBlock,
     SubagentView,
     _mark_consecutive_notices,
+    composer_note,
     entry_block,
     fold_trajectory,
     fold_transcript_entries,
@@ -1364,6 +1364,13 @@ async def test_peer_keys_cycle_all_siblings_in_opposite_directions() -> None:
     async with app.run_test(size=(90, 28)) as pilot:
         view = await _open(pilot, app, jobs[1])
         assert view.job_id == "b"
+        # The letter keys navigate only while NO typist claims them: the
+        # composer addresses the child (docs/SUBAGENT_COMPOSER.md §4) and a
+        # focused composer keeps first refusal on every printable, exactly as
+        # the `?` legend yields to it. Clicking the page body (or any
+        # non-composer surface) is what this models.
+        app.screen.set_focus(None)
+        await pilot.pause()
 
         await pilot.press("]")
         await pilot.pause()
@@ -1622,7 +1629,7 @@ async def test_durable_history_opens_at_tail_and_pages_to_the_start(tmp_path) ->
         # recomputed on a later refresh, so a slow runner reads the previous
         # "loading earlier…" caption (CI shard 3, 3.12). Poll for the settled
         # caption rather than asserting on whichever frame arrives first.
-        settled = f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
+        settled = HISTORY_START_NOTE
         for _ in range(50):
             if view._state_hint.rendered().endswith(settled):
                 break
@@ -1654,6 +1661,11 @@ async def test_history_home_key_lands_on_newly_loaded_page(tmp_path) -> None:
         assert view._body.scroll_y >= view._body.max_scroll_y - 1
         before_max = view._body.max_scroll_y
 
+        # The composer addresses the child and holds the caret, so Home is a
+        # cursor key there; the page-back gesture belongs to the BODY (a click
+        # or the scroll hints move focus to it). Model that click.
+        view.focus_body()
+        await pilot.pause()
         await pilot.press("home")
         await _wait_history(pilot, view)
         for _ in range(5):
@@ -2018,6 +2030,8 @@ async def test_history_settles_tool_split_across_durable_page_boundary(tmp_path)
         await _wait_history(pilot, view)
         assert all(entry.key != "boundary-call" for entry in view._history_entries)
 
+        view.focus_body()  # Home pages the BODY; the composer holds the caret
+        await pilot.pause()
         await pilot.press("home")
         await _wait_history(pilot, view)
 
@@ -2918,7 +2932,7 @@ async def test_historical_attempt_opens_current_identity_and_restores_root_row()
 
 
 @pytest.mark.asyncio
-async def test_the_page_states_the_way_out_and_that_it_is_read_only() -> None:
+async def test_the_page_states_the_way_out_and_what_enter_does() -> None:
     """The complaint that started this was "there is no stated way out". The
     hint is chrome, not scrollback, so it cannot scroll away."""
     session = FakeSession()
@@ -2929,7 +2943,11 @@ async def test_the_page_states_the_way_out_and_that_it_is_read_only() -> None:
         hint = view.rendered_rows()[-1]
         assert "esc" in hint
         assert "back to conversation" in hint
-        assert "read-only" in hint
+        # The footer no longer claims `read-only`: the composer addresses the
+        # child (docs/SUBAGENT_COMPOSER.md §4) and the note says what Enter
+        # does to it instead.
+        assert "read-only" not in hint
+        assert composer_note(view.composer_state()) in hint
 
 
 @pytest.mark.asyncio
@@ -2946,10 +2964,10 @@ async def test_the_way_out_survives_a_terminal_too_narrow_for_the_sentence() -> 
 
 
 @pytest.mark.asyncio
-async def test_the_composer_refuses_input_while_the_page_is_open() -> None:
-    """Read-only, and visibly so: the editor keeps whatever was typed, takes
-    no more of it, and cannot hold focus — a caret blinking in a field that
-    ignores every key is the most misleading thing this mode could paint."""
+async def test_the_composer_addresses_the_child_while_the_page_is_open() -> None:
+    """LIVE, and visibly so (docs/SUBAGENT_COMPOSER.md §4): the composer keeps
+    its keyboard, its placeholder names the child, and the parent's half-typed
+    draft is parked under its own key rather than sent to the child."""
     session = FakeSession()
     session.jobs = _fake_jobs(_job_with(TRAJECTORY))
     app = OperatorApp(_async_factory(session))
@@ -2965,12 +2983,16 @@ async def test_the_composer_refuses_input_while_the_page_is_open() -> None:
         app._open_subagent_view("sub-1")
         await pilot.pause()
 
-        assert editor.read_only is True
-        assert editor.can_focus is False
+        assert editor.read_only is False
+        assert editor.can_focus is True
         assert app.screen.has_class(SUBAGENT_LAYOUT_CLASS)
-        before = editor.text
+        assert app._composer_target == "sub-1"
+        # The parent's draft is parked, not shown under the child's page.
+        assert editor.text == ""
+        assert app._composer_drafts[None][0] == "half-written prompt"
+        assert editor.placeholder == "Message audit the ingest path…"
         await pilot.press("x", "y", "z")
-        assert editor.text == before == "half-written prompt"
+        assert editor.text == "xyz"
 
 
 @pytest.mark.asyncio
@@ -3249,8 +3271,10 @@ async def test_a_long_transcript_scrolls_instead_of_stopping() -> None:
         assert body.virtual_size.height > body.size.height, "premise: this overflows"
         assert body.show_vertical_scrollbar is True
         assert isinstance(body, TranscriptView)
-        # Focus is on the body, so the keys the hint advertises reach it.
-        assert app.focused is body
+        # The caret rests in the composer, which ADDRESSES this child
+        # (docs/SUBAGENT_COMPOSER.md §4); the body still opens at its tail and
+        # the scroll hints/clicks move focus to it when the reader wants keys.
+        assert app.focused is app._editor()
         assert body.scroll_offset.y >= body.virtual_size.height - body.size.height - 2
 
 
@@ -3806,7 +3830,8 @@ async def test_only_the_hints_that_do_something_answer_the_pointer() -> None:
     app = OperatorApp(_async_factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         view = await _open(pilot, app, _job_with(TRAJECTORY))
-        assert view._state_hint.rendered().strip().endswith("read-only")
+        assert view._composer_hint.rendered().strip().endswith(composer_note(view.composer_state()))
+        assert not view._composer_hint.has_class("actionable")
         assert not view._state_hint.has_class("actionable")
         assert view._exit_hint.has_class("actionable")
         # This run's transcript fits the viewport, so paging is a no-op and
@@ -3826,8 +3851,8 @@ async def test_only_the_hints_that_do_something_answer_the_pointer() -> None:
         assert lit.plain == resting.plain, "hover changes ink, never the words"
         assert lit.spans != resting.spans, "an actionable hint answers the pointer"
 
-        await pilot.hover(view._state_hint)
-        assert view._state_hint._hovered is False, "an inert hint never lights"
+        await pilot.hover(view._composer_hint)
+        assert view._composer_hint._hovered is False, "an inert hint never lights"
         assert view._exit_hint._hovered is False, "and leaving restores the resting tone"
 
 
@@ -5380,7 +5405,7 @@ async def test_a_persistently_failing_probe_costs_no_extra_reads_per_refresh(
 
         # And the reader sees one stable, truthful note throughout — no blink
         # between the absence and an error nobody asked to hear about.
-        assert footers == {f"{HISTORY_UNAVAILABLE_NOTE} · {READ_ONLY_NOTE}"}, footers
+        assert footers == {HISTORY_UNAVAILABLE_NOTE}, footers
 
 
 @pytest.mark.asyncio
@@ -5457,7 +5482,7 @@ async def test_follower_pages_durable_history_from_the_projected_session_dir(
                 await _wait_history(pilot, view)
             assert len(view._history_ids) == 120, shape
             assert f"{shape} durable 0" in " ".join(view.rendered_rows()), shape
-            settled = f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
+            settled = HISTORY_START_NOTE
             for _ in range(50):
                 if view._state_hint.rendered().endswith(settled):
                     break
@@ -5574,7 +5599,7 @@ async def test_a_restored_swept_child_pages_its_transcript_on_a_follower(
             await _wait_history(pilot, view)
         assert len(view._history_ids) == 140
         assert "durable 0" in " ".join(view.rendered_rows())
-        settled = f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
+        settled = HISTORY_START_NOTE
         for _ in range(50):
             if view._state_hint.rendered().endswith(settled):
                 break

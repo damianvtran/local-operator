@@ -68,6 +68,8 @@ from local_operator.ansi import strip_control_sequences
 from local_operator.cross_session import SEND_TOOL_NAME, cross_session_hidden
 from local_operator.harness.comms import (
     HUB_COMMUNICATION_CUSTOM_TYPE,
+    RECALLED_KIND,
+    extract_operator_message,
     extract_parent_message,
 )
 from local_operator.harness.hub_receipts import (
@@ -84,6 +86,7 @@ from local_operator.harness.types import FAULT_KEY, INTERRUPTED_FAULTS
 # copy, extracted so a locale can carry them; `_t` is bound BELOW the whole
 # import block so no later import reads as not-at-top (E402).
 from local_operator.i18n.keys import tui_small as _x
+from local_operator.i18n.keys import tui_subagent_composer as _composer_keys
 from local_operator.i18n.text import tr
 from local_operator.session.attachments import AttachmentStore, store_for_transcript_dir
 from local_operator.session.page_cache import load_transcript_page
@@ -200,12 +203,48 @@ TRUNCATION_NOTE = f"earlier activity dropped — last {TRAJECTORY_MAX_EVENTS} ev
 #: true when they were captured, and this row says exactly that and no more.
 LEDGER_GONE_NOTE = "this subagent has left the ledger — what is above was captured before it did"
 
-#: The mode's one always-visible statement of fact. It duplicates the
-#: composer's own read-only placeholder ON PURPOSE: the placeholder is only
-#: drawn while the buffer is empty, so a reader who had half a prompt typed
-#: when they opened the page would otherwise have nothing on screen saying why
-#: their keys do nothing.
+#: The read-only modes' one always-visible statement of fact (the org chart
+#: and projects pages still import it). The SUBAGENT page no longer paints it:
+#: its composer is live and addresses the child (docs/SUBAGENT_COMPOSER.md §4),
+#: so the footer carries a COMPOSER STATE NOTE instead — see
+#: :meth:`SubagentView.composer_state` and :func:`composer_note`.
 READ_ONLY_NOTE = "read-only"
+
+#: The composer states the footer note distinguishes (§3.1). ``live`` is a
+#: running, attached child (Enter steers); ``pending`` is registered but not
+#: started (Enter buffers); ``paused``/``settled`` need an explicit resume
+#: (Enter relaunches, and the note says so BEFORE the press); ``unsupported``
+#: is an attached runtime that answered ``unknown op`` — the honest sentence
+#: for a build older than the feature.
+ComposerState = Literal["live", "pending", "paused", "settled", "unsupported"]
+
+
+def composer_note(state: ComposerState) -> str:
+    """The footer's state note for ``state``, resolved at paint time.
+
+    Resolved on every paint rather than bound at import so a live language
+    switch repaints the footer in the new locale (the ``register_refresh``
+    rule in ``docs/I18N.md``), and keyed per state so a reader never has to
+    infer from a generic sentence whether Enter will steer or relaunch.
+    """
+    _t = tr("tui.subagent_composer")
+    if state == "live":
+        return str(_t(_composer_keys.note_live()))
+    if state == "pending":
+        return str(_t(_composer_keys.note_pending()))
+    if state == "paused":
+        return str(_t(_composer_keys.note_paused()))
+    if state == "unsupported":
+        return str(_t(_composer_keys.note_unsupported()))
+    return str(_t(_composer_keys.note_settled()))
+
+
+#: Key prefix of the operator's OWN echo rows (the message the composer just
+#: sent, painted before the child's journal confirms it). Distinct from every
+#: producer id so a durable row can never collide with it; the message id
+#: after the colon is what :meth:`SubagentView._chronological_entries` matches
+#: against the journal's ``communication_id`` to retire the echo.
+OPERATOR_ECHO_PREFIX = "echo:"
 HISTORY_PAGE_ROWS = 100
 #: Shown while a FOLLOWER is fetching this child's retained events from the
 #: owner. Attach snapshots carry no trajectories (they do not fit the control
@@ -690,6 +729,12 @@ def fold_transcript_entries(
     # on opposite sides of a page boundary.
     entry_ids = {entry.id for entry in entries}
     to_child_facts: list[tuple[str, str]] = []
+    # A steer the operator RECALLED (Esc on the child's page, `comms.recall_steer`)
+    # never reached the child's model, and the journal says so with a
+    # `kind: recalled` fact under the same `communication_id`. Both facts leave
+    # the page: a "Steered" row for words the child never saw is the one
+    # thing the recall promised would not stand (docs/SUBAGENT_COMPOSER.md §4).
+    recalled_ids: set[str] = set()
     for entry in entries:
         if (
             entry.type == ENTRY_CUSTOM
@@ -697,6 +742,17 @@ def fold_transcript_entries(
         ):
             details = entry.payload.get("details") or {}
             communication_id = str(details.get("communication_id") or "")
+            if details.get("kind") == RECALLED_KIND and communication_id:
+                recalled_ids.add(communication_id)
+    for entry in entries:
+        if (
+            entry.type == ENTRY_CUSTOM
+            and entry.payload.get("custom_type") == HUB_COMMUNICATION_CUSTOM_TYPE
+        ):
+            details = entry.payload.get("details") or {}
+            communication_id = str(details.get("communication_id") or "")
+            if communication_id in recalled_ids:
+                continue
             if communication_id:
                 communication_ids.add(communication_id)
             if details.get("direction") == "to_child":
@@ -718,11 +774,14 @@ def fold_transcript_entries(
             if payload.get("custom_type") != HUB_COMMUNICATION_CUSTOM_TYPE:
                 continue
             details = payload.get("details") or {}
+            if str(details.get("communication_id") or "") in recalled_ids:
+                continue
             direction = details.get("direction")
             body = strip_control_sequences(str(details.get("body") or "")).strip()
             if not body:
                 continue
             kind = str(details.get("kind") or "")
+            communication_id = str(details.get("communication_id") or "")
             if direction == "to_child":
                 # Typed facts, not a label baked into the body: the child page
                 # paints the receipt block the main transcript uses, so intent
@@ -737,6 +796,16 @@ def fold_transcript_entries(
                     "job_id": details.get("job_id"),
                     "expects_reply": kind == "ask",
                     "steer": kind == "steer",
+                    # WHO spoke (docs/SUBAGENT_COMPOSER.md §3.2): the operator's
+                    # composer and the hub's `<parent-message>` both journal a
+                    # `to_child` fact, and `actor` is the one field that tells
+                    # the row's header to say "You" rather than the parent's
+                    # name. `communication_id` is the composer's own message
+                    # id, which is how the page retires the echo it painted
+                    # before this fact landed (`_chronological_entries`).
+                    "actor": details.get("actor"),
+                    "surface": details.get("surface"),
+                    "communication_id": communication_id,
                 }
                 receipt_body, facts = hub_receipt_fields(
                     {k: v for k, v in carry.items() if v is not None}
@@ -874,6 +943,30 @@ def fold_transcript_entries(
                 parsed_body, facts = hub_receipt_fields({"text": text})
                 folded.append(
                     SubagentEntry(entry.id, "parent_message", text=parsed_body, details=facts)
+                )
+                continue
+            # The OPERATOR's envelope without a marker: a resumed child's
+            # relaunch prompt is the `<operator-message>` text itself
+            # (`comms._operator_resume` hands `resume_async` the envelope, not
+            # a Message, so nothing stamps it). Same rule as the parent
+            # envelope above — the XML is for the model and a person reads the
+            # body — and the row carries `actor: operator` so it renders "You",
+            # the same block the stamped and journaled rows render.
+            operator_body = None if hub_receipt_stamped(payload) else extract_operator_message(text)
+            if operator_body is not None:
+                folded.append(
+                    SubagentEntry(
+                        entry.id,
+                        "parent_message",
+                        text=operator_body,
+                        details={
+                            "direction": "to_child",
+                            "body": operator_body,
+                            "actor": "operator",
+                            "steer": True,
+                            "expects_reply": False,
+                        },
+                    )
                 )
                 continue
             if text:
@@ -1950,8 +2043,17 @@ class SubagentView(Vertical):
         # painted `faint` — the seam ink — which made the mode's one
         # always-visible statement of fact the least legible thing on the page.
         # It still never lights: it has no action.
-        self._state_hint = HintButton(READ_ONLY_NOTE)
+        self._state_hint = HintButton("")
+        # The composer's state note (what Enter does to THIS child) is its own
+        # hint, shed FIRST: the history notes above it are facts about the
+        # rows on screen, while this one is restated by the composer's
+        # placeholder and the receipts, so it is the cheapest thing to lose.
+        self._composer_hint = HintButton(composer_note("settled"))
         self._hints = Horizontal(classes="subagent-view-hints")
+        #: Latched the first time the owner answers ``unknown op`` to a child
+        #: op: an attached runtime older than the feature. Per PAGE, not per
+        #: app — a reattach to a newer owner is a new page.
+        self._composer_unsupported = False
         #: Everything the page KNOWS, by key and in arrival order. Merged from
         #: successive folds rather than replaced by them — see the module
         #: docstring and :func:`_supersedes`.
@@ -2149,6 +2251,7 @@ class SubagentView(Vertical):
             yield self._scroll_label
             yield self._exit_hint
             yield self._state_hint
+            yield self._composer_hint
 
     def on_mount(self) -> None:
         # The app opens the page and paints it in the same synchronous call —
@@ -2159,10 +2262,15 @@ class SubagentView(Vertical):
         self._paint_chrome()
         # Focus lands HERE rather than at the app's open call, for the same
         # reason: `focus()` on a widget that is not yet in the focus chain is
-        # a silent no-op, which left the keystrokes the hint advertises going
-        # to the composer the mode had just made inert, and left the dock lit
-        # as `:focus-within` with an accent chevron over a read-only field.
-        self.focus_body()
+        # a silent no-op. The BODY took it while the composer was inert; now
+        # that the composer addresses this child (docs/SUBAGENT_COMPOSER.md
+        # §4) the app's `focus_composer_for_page` hook decides, so the caret
+        # lands where Enter goes and `pageup`/`pagedown` still page this body
+        # through `on_editor_page_requested`. The body keeps focus on hosts
+        # without that hook (the unit harnesses that mount the view bare).
+        hook = getattr(self.app, "focus_composer_for_page", None)
+        if not (callable(hook) and hook(self)):
+            self.focus_body()
         # The arrows' answer is a function of the scroll offset, and nothing
         # else repaints when a reader scrolls — on a settled job there is no
         # spinner tick at all, so an arrow disarmed at mount (before the
@@ -2293,10 +2401,15 @@ class SubagentView(Vertical):
         for key, value in (launch_prompts or {}).items():
             identity = str(key or "").strip()
             concise = strip_control_sequences(str(value or "")).strip()
+            # A predecessor launch the operator resumed carries the envelope;
+            # the collapsed row shows the words, never the model-facing XML.
+            concise = extract_operator_message(concise) or concise
             if identity and concise:
                 resolved_prompts[identity] = concise
         if self._launch_message_id and self._instruction:
-            resolved_prompts[self._launch_message_id] = self._instruction
+            resolved_prompts[self._launch_message_id] = (
+                extract_operator_message(self._instruction) or self._instruction
+            )
         self._launch_prompts = resolved_prompts
         if self._instruction and _PROMPT_KEY not in self._known:
             # HEAD position, and it is safe only because `AsyncJob.prompt` is
@@ -2311,9 +2424,31 @@ class SubagentView(Vertical):
             else:
                 self._order.insert(0, _PROMPT_KEY)
         if self._instruction:
-            self._known[_PROMPT_KEY] = SubagentEntry(
-                key=_PROMPT_KEY, kind="prompt", text=self._instruction
-            )
+            # A child the OPERATOR resumed from the composer was relaunched
+            # with the `<operator-message>` envelope as its prompt
+            # (`comms._operator_resume`), so its "brief" is the operator's
+            # own words. Rendered as the same "You" receipt row every other
+            # operator message gets — never the raw XML a model reads, and
+            # never as a delegation brief, which would attribute the words to
+            # the parent (docs/SUBAGENT_COMPOSER.md §3.2).
+            operator_body = extract_operator_message(self._instruction)
+            if operator_body is not None:
+                self._known[_PROMPT_KEY] = SubagentEntry(
+                    key=_PROMPT_KEY,
+                    kind="parent_message",
+                    text=operator_body,
+                    details={
+                        "direction": "to_child",
+                        "body": operator_body,
+                        "actor": "operator",
+                        "steer": True,
+                        "expects_reply": False,
+                    },
+                )
+            else:
+                self._known[_PROMPT_KEY] = SubagentEntry(
+                    key=_PROMPT_KEY, kind="prompt", text=self._instruction
+                )
         head: SubagentEntry | None = None
         for entry in fold_trajectory(events, settled=not self._running and not queued):
             if entry.head:
@@ -2470,18 +2605,155 @@ class SubagentView(Vertical):
         failure always reaches the reader with the key that fixes it rather
         than hiding behind a stale absence.
         """
+        # The `read-only` tail this used to carry is gone with the read-only
+        # composer: the composer is live on this page and its own hint
+        # (:meth:`composer_state`) says what Enter will DO to this child.
+        # Empty when there is no history fact to state; the ladder skips an
+        # empty hint rather than painting a bare seam.
         if self._history_unavailable:
-            return f"{HISTORY_UNAVAILABLE_NOTE} · {READ_ONLY_NOTE}"
+            return HISTORY_UNAVAILABLE_NOTE
         if self._history_loading:
-            return f"{HISTORY_LOADING_NOTE} · {READ_ONLY_NOTE}"
+            return HISTORY_LOADING_NOTE
         if self._history_error:
-            return f"{HISTORY_ERROR_NOTE} · {READ_ONLY_NOTE}"
+            return HISTORY_ERROR_NOTE
         if self._history_exhausted and self._history_entries:
-            return f"{HISTORY_START_NOTE} · {READ_ONLY_NOTE}"
-        return READ_ONLY_NOTE
+            return HISTORY_START_NOTE
+        return ""
+
+    # -- composer target -----------------------------------------------------
+    def composer_state(self) -> ComposerState:
+        """What a composer press means for THIS child right now (§3.1).
+
+        Derived from the same fields the title paints (``status``/``queued``/
+        ``paused``) so the footer and the title can never disagree about
+        whether the child is running. ``unsupported`` is a latch the app sets
+        after the owner refused the op family outright; it outranks every
+        state because no press can do anything on that runtime.
+        """
+        if self._composer_unsupported:
+            return "unsupported"
+        if self._paused:
+            return "paused"
+        if self._status == "running":
+            return "pending" if self._queued else "live"
+        return "settled"
+
+    def set_composer_unsupported(self, unsupported: bool = True) -> None:
+        """Latch (or clear) the old-runtime note; repaints the footer."""
+        if self._composer_unsupported == unsupported:
+            return
+        self._composer_unsupported = unsupported
+        self._paint_history_state()
+
+    def echo_operator_message(self, message_id: str, text: str, *, delivery: str = "") -> str:
+        """Paint the operator's own message on this page before the child confirms it.
+
+        The main transcript paints a user row the instant Enter is pressed and
+        this page owes the same promise: a message sent to the child must be
+        visible WHERE it was sent, not only in the main conversation hidden
+        under this mode. The row is the same receipt block a durable operator
+        row renders (``actor: operator`` → "You"), so the echo and its journal
+        twin are pixel-identical and the swap is invisible.
+
+        Returns the entry key, which :meth:`remove_operator_echo` takes back on
+        an Esc recall or a refused send.
+        """
+        key = f"{OPERATOR_ECHO_PREFIX}{message_id}"
+        details: dict[str, Any] = {
+            "direction": "to_child",
+            "body": text,
+            "actor": "operator",
+            "surface": "tui",
+            "steer": True,
+            "expects_reply": False,
+            "communication_id": message_id,
+        }
+        if delivery:
+            details["delivery"] = delivery
+        entry = SubagentEntry(key, "parent_message", text=text, details=details)
+        if key not in self._known:
+            self._order.append(key)
+        self._known[key] = entry
+        self._reconcile_current_body()
+        return key
+
+    def remove_operator_echo(self, message_id: str) -> bool:
+        """Take an echo row back out (recall or refusal). True if it was there."""
+        key = f"{OPERATOR_ECHO_PREFIX}{message_id}"
+        if key not in self._known:
+            return False
+        del self._known[key]
+        self._order = [item for item in self._order if item != key]
+        # `_sync_body` walks the mounted blocks by KEY, so a row leaving the
+        # middle remounts only the suffix below it — no whole-page rebuild.
+        self._reconcile_current_body()
+        return True
+
+    def set_composer_notice(self, text: str, kind: NoticeKind = "note") -> None:
+        """ONE receipt row under the operator's echo, replaced on repeat.
+
+        The child-page twin of the main transcript's steer receipt ("queued —
+        waits for the current step"): the answer to "did my text just get
+        thrown away?", painted where the text was sent. One slot rather than
+        a row per outcome because the page is the child's transcript and a
+        ladder of the operator's own receipts would bury it. Re-appended at the
+        tail on each call so the row sits under the newest echo.
+        """
+        key = f"{OPERATOR_ECHO_PREFIX}notice"
+        self._order = [item for item in self._order if item != key]
+        self._order.append(key)
+        self._known[key] = _notice(key, text, kind)
+        self._reconcile_current_body()
+
+    def clear_composer_notice(self) -> None:
+        key = f"{OPERATOR_ECHO_PREFIX}notice"
+        if key in self._known:
+            del self._known[key]
+            self._order = [item for item in self._order if item != key]
+            self._reconcile_current_body()
+
+    def _confirmed_communication_ids(self) -> set[str]:
+        """Message ids the durable window CONFIRMS the child received.
+
+        The fact carries the composer's message id as `communication_id`, and
+        the marked user row (a child that adopted the id) is keyed by it
+        directly. Matched by identity only — never by body text — for the
+        reason the fold gives at the marked-row arm.
+        """
+        history = self._history_entries
+        confirmed = {
+            str((entry.details or {}).get("communication_id") or "") for entry in history
+        } | {entry.key for entry in history}
+        confirmed.discard("")
+        return confirmed
+
+    def delivered_operator_echoes(self) -> set[str]:
+        """Message ids of operator echoes whose journal twin has landed.
+
+        What the app's Esc ladder prunes its held (recallable) steers against:
+        a row the child already read is not recallable, however recently it
+        was sent (docs/SUBAGENT_COMPOSER.md §4, round 1 m2).
+        """
+        confirmed = self._confirmed_communication_ids()
+        return {
+            key[len(OPERATOR_ECHO_PREFIX) :]
+            for key in self._known
+            if key.startswith(OPERATOR_ECHO_PREFIX)
+            and key != f"{OPERATOR_ECHO_PREFIX}notice"
+            and key[len(OPERATOR_ECHO_PREFIX) :] in confirmed
+        }
+
+    def operator_echo_keys(self) -> list[str]:
+        """Message ids of the echo rows still standing, oldest first."""
+        return [
+            key[len(OPERATOR_ECHO_PREFIX) :]
+            for key in self._order
+            if key.startswith(OPERATOR_ECHO_PREFIX) and key != f"{OPERATOR_ECHO_PREFIX}notice"
+        ]
 
     def _paint_history_state(self) -> None:
         self._state_hint.set_key(self._history_state_text())
+        self._composer_hint.set_key(composer_note(self.composer_state()))
         self._hint_width = None
         self._chrome_state = None
         if self.is_mounted:
@@ -2928,18 +3200,38 @@ class SubagentView(Vertical):
         live = [self._known[key] for key in self._order]
         durable_keys = {entry.key for entry in self._history_entries}
         history = list(self._history_entries)
+        # An operator echo retires the moment its JOURNAL twin is in the
+        # window (see `_confirmed_communication_ids`).
+        confirmed = self._confirmed_communication_ids()
+        live = [
+            entry
+            for entry in live
+            if not (
+                entry.key.startswith(OPERATOR_ECHO_PREFIX)
+                and entry.key[len(OPERATOR_ECHO_PREFIX) :] in confirmed
+            )
+        ]
         prompt_entry = self._known.get(_PROMPT_KEY)
         # The synthetic head is the fallback for the CURRENT launch only, so its
         # suppression tracks that row specifically: a paged window holding a
         # prior attempt's launch but not the current one still needs the head.
         current_matched = False
         for index, candidate in enumerate(history):
-            if candidate.kind != "user":
-                continue
             concise = self._launch_prompts.get(candidate.key)
             if concise is None:
                 continue
-            history[index] = SubagentEntry(candidate.key, "prompt", text=concise)
+            if candidate.kind == "user":
+                history[index] = SubagentEntry(candidate.key, "prompt", text=concise)
+            elif not (
+                candidate.kind == "parent_message"
+                and (candidate.details or {}).get("actor") == "operator"
+            ):
+                # Only a plain user row becomes the brief. An OPERATOR-resumed
+                # launch already folded as the "You" receipt it is (the
+                # `<operator-message>` arm), and that row is kept as-is — but
+                # it still SATISFIES the current-launch match below, or the
+                # synthetic head would paint the same words twice.
+                continue
             if candidate.key == self._launch_message_id:
                 current_matched = True
         entries = [
@@ -3893,9 +4185,15 @@ class SubagentView(Vertical):
         arrows = (self._up_hint, self._down_hint, self._scroll_label)
         relations = (self._parent_hint, self._peer_hint, self._child_hint, self._root_hint)
         back_label = "back to parent" if self._ancestors else "back to conversation"
+        # An EMPTY history hint is left out of every rung rather than painting
+        # a bare seam: the history notes are stated only when there is one.
+        state: tuple[HintButton, ...] = (self._state_hint,) if self._state_hint._key else ()
+        composer = self._composer_hint
         rungs: tuple[tuple[tuple[HintButton, ...], str], ...] = (
-            ((*relations, *arrows, self._exit_hint, self._state_hint), back_label),
-            ((*arrows, self._exit_hint, self._state_hint), back_label),
+            ((*relations, *arrows, self._exit_hint, *state, composer), back_label),
+            ((*arrows, self._exit_hint, *state, composer), back_label),
+            ((*relations, *arrows, self._exit_hint, *state), back_label),
+            ((*arrows, self._exit_hint, *state), back_label),
             ((*relations, *arrows, self._exit_hint), back_label),
             ((*arrows, self._exit_hint), back_label),
             ((*arrows, self._exit_hint), "back"),
@@ -3908,7 +4206,7 @@ class SubagentView(Vertical):
                 visible, esc_label = candidate
                 break
         self._paint_hints(visible, esc_label)
-        for hint in (*relations, *arrows, self._exit_hint, self._state_hint):
+        for hint in (*relations, *arrows, self._exit_hint, self._state_hint, composer):
             hint.display = hint in visible
         return self._hints_text(visible, esc_label)
 

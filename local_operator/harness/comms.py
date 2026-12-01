@@ -43,6 +43,7 @@ still working) also resolves the question. Whichever lands first wins.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from dataclasses import dataclass, field
@@ -82,11 +83,13 @@ from local_operator.harness.message_types import (
 from local_operator.harness.types import (
     AgentEvent,
     AsideResult,
+    Content,
     CustomMessage,
     Message,
     MessageEndEvent,
     ModelSpec,
     StaleAside,
+    TextContent,
 )
 from local_operator.session import subagent_ledger as ledger
 from local_operator.session.transcript import TranscriptEntry
@@ -129,6 +132,42 @@ HUB_NOTE_WAKE_GRACE_S = 20.0
 #: tag changed.
 PARENT_MESSAGE_TAG = "<parent-message>"
 PARENT_MESSAGE_CLOSE_TAG = "</parent-message>"
+
+#: The OPERATOR's envelope (docs/SUBAGENT_COMPOSER.md §3.2). Distinct from
+#: ``<parent-message>`` on purpose: a child's launch prompt is itself a
+#: user-role row, so a bare user row reads as the PARENT's words. The human who
+#: types into a subagent's composer is neither the parent nor the task, and
+#: the model must be able to tell. One instruction line, byte-stable for the
+#: same reason ``TO_CHILD_INSTRUCTIONS`` is: :func:`extract_operator_message`
+#: requires an exact match so a human quoting the tag is never re-rendered.
+OPERATOR_MESSAGE_TAG = "<operator-message>"
+OPERATOR_MESSAGE_CLOSE_TAG = "</operator-message>"
+OPERATOR_MESSAGE_INSTRUCTION = (
+    "The operator — the human this session ultimately serves — is speaking to you "
+    "directly, not your parent agent. Apply it from now on."
+)
+
+#: Surfaces an operator message may name (``hub_receipt.surface``). Closed set
+#: so a label on a transcript row is one of a few known words, never prose.
+OPERATOR_SURFACES: frozenset[str] = frozenset({"tui", "desktop", "mobile", "remote"})
+
+#: The ``by=``/``actor`` token for a human acting through a composer. One
+#: constant because it is compared in three places (``set_model``, ``resume``,
+#: the journal) and a misspelling in any of them would silently re-apply the
+#: model's policy gate to the operator.
+OPERATOR_ACTOR = "operator"
+
+#: Journal ``kind`` of the fact :meth:`SubagentComms.recall_steer` appends when a
+#: queued operator steer is taken back before the child's model saw it. The
+#: steer's own ``to_child`` fact was journalled at injection (so a reader on
+#: another surface saw it immediately); the journal is append-only, so the
+#: retraction is a SECOND fact under the same ``communication_id`` and readers
+#: (the TUI child page, the mobile projection) drop the pair.
+RECALLED_KIND = "recalled"
+
+#: Parent-notice coalescing key prefix (§3.2): ONE aside per child however many
+#: operator messages land while the parent is mid-turn.
+OPERATOR_NOTICE_KEY = "operator-child-input"
 
 #: The instruction line the envelope carries, per communication kind. Keyed by
 #: the same ``kind`` vocabulary the journaled communication fact uses
@@ -223,6 +262,48 @@ def extract_parent_message(text: str) -> ParentMessage | None:
     if kind is None:
         return None
     return ParentMessage(kind=kind, body=inner[separator + 2 :].strip())
+
+
+def format_operator_message(text: str) -> str:
+    """The model-facing envelope for an operator's message to a child.
+
+    ``<operator-message>\\n{instruction}\\n\\n{text}\\n</operator-message>`` —
+    the same three-part shape as the parent envelope so one reader
+    (:func:`extract_operator_message`) is its exact inverse.
+    """
+    return (
+        f"{OPERATOR_MESSAGE_TAG}\n{OPERATOR_MESSAGE_INSTRUCTION}\n\n{text}\n"
+        f"{OPERATOR_MESSAGE_CLOSE_TAG}"
+    )
+
+
+def extract_operator_message(text: str) -> str | None:
+    """The body of an ``<operator-message>`` envelope THIS code built, else None.
+
+    Same discipline as :func:`extract_parent_message`: the instruction line
+    must match byte-for-byte, so a human quoting the tag is left alone.
+
+    The envelope is matched at the END of the row, not at its start: a child
+    the operator RESUMED is relaunched with the envelope as its prompt, and
+    ``run_subagent`` prepends the ``[resume context …]`` block and the role's
+    preamble to that prompt (``_resume_context`` / ``_effective_prompt``, both
+    strictly before the prompt), so the durable launch row reads ``prefix +
+    envelope``. A prefix-only match left that row folding as a plain user row,
+    which the TUI then painted as the PARENT's brief (review round 1, M5). The
+    search key is the whole byte-stable HEADER (tag, newline, instruction line,
+    blank line), not the bare tag, so a preamble or body that merely mentions
+    ``<operator-message>`` can neither match nor shift the body; the first
+    header wins, exactly as the prefix match did.
+    """
+    stripped = text.strip()
+    if not stripped.endswith(OPERATOR_MESSAGE_CLOSE_TAG):
+        return None
+    header = f"{OPERATOR_MESSAGE_TAG}\n{OPERATOR_MESSAGE_INSTRUCTION}\n\n"
+    start = stripped.find(header)
+    if start < 0:
+        return None
+    end = len(stripped) - len(OPERATOR_MESSAGE_CLOSE_TAG)
+    return stripped[start + len(header) : end].strip()
 
 
 #: How many child records to keep. A record is ~4 short strings and outlives
@@ -487,7 +568,7 @@ class SubagentNode:
 
 
 class ChildSession(Protocol):
-    """The three things this module needs from a live child.
+    """What this module needs from a live child.
 
     Narrower than :class:`~local_operator.session.session.Session` on
     purpose: it is the whole coupling between the parent's channel and a
@@ -495,6 +576,14 @@ class ChildSession(Protocol):
     ``queue_aside``, course changes through ``steer_message``, and the reply
     watcher rides ``subscribe``. Anything a future op needs from a child
     belongs here first, where the cost of the coupling is visible.
+
+    The OPERATOR composer (docs/SUBAGENT_COMPOSER.md §3.4) added the second
+    group: ``recall_steering``/``queued_steering`` for Esc-recall and the
+    queued-steer count, ``is_streaming`` for the composer's busy state, and
+    ``model``/``set_model`` for ``/model`` on a child. :class:`SubagentComms`
+    reaches every one of them through ``getattr`` probing so a reduced test
+    double (or an embedded child without a model) degrades to "unsupported"
+    rather than an AttributeError mid-op.
     """
 
     def queue_aside(self, thunk: Callable[[], AsideResult]) -> None: ...
@@ -502,6 +591,80 @@ class ChildSession(Protocol):
     def steer_message(self, message: Message) -> None: ...
 
     def subscribe(self, handler: Callable[[AgentEvent], Any]) -> Callable[[], None]: ...
+
+    def recall_steering(self, message: Any) -> bool: ...
+
+    def queued_steering(self) -> list[Any]: ...
+
+    # A PROPERTY, as ``Session.is_streaming`` is (``session/session.py``). The
+    # protocol first declared it a method and ``composer_facts`` probed it with
+    # ``callable()``, so on a real child the probe was never called and
+    # ``streaming`` read False for every live child (review round 1, M1).
+    @property
+    def is_streaming(self) -> bool: ...
+
+    @property
+    def model(self) -> ModelSpec: ...
+
+    def set_model(
+        self, model: ModelSpec, *, explicit: bool = ..., effort_choice: object = ...
+    ) -> None: ...
+
+
+@dataclass
+class _OperatorNotice:
+    """One coalesced parent notice (§3.2) and whether it has been read yet."""
+
+    message: CustomMessage
+    count: int = 1
+    delivered: bool = False
+
+
+def user_text_of(message: Message) -> str:
+    """The human-typed text of a composer row (every text block joined)."""
+    return "".join(block.text for block in message.content if isinstance(block, TextContent))
+
+
+def replace_user_text(message: Message, text: str) -> None:
+    """Swap the row's text blocks for ONE block of ``text``, keeping attachments
+    in place (they follow the text, as ``Message.user`` orders them)."""
+    rest: list[Content] = [b for b in message.content if not isinstance(b, TextContent)]
+    message.content = [TextContent(text=text), *rest] if text else rest
+
+
+def _child_is_streaming(child: Any) -> bool:
+    """Whether a live child has a turn running, however it spells the fact.
+
+    ``Session.is_streaming`` is a PROPERTY; the reduced test doubles and an
+    embedded host may spell it as a method. Read first, then call only when
+    the read handed back a callable — the ``callable()``-gated probe this
+    replaces never called the property and reported every real child idle
+    (review round 1, M1). A probe that raises reads as not streaming.
+    """
+    try:
+        probe = getattr(child, "is_streaming", False)
+        return bool(probe() if callable(probe) else probe)
+    except Exception:  # noqa: BLE001 — a dead probe reads as not streaming
+        return False
+
+
+def _is_text_block(block: Any) -> bool:
+    return isinstance(block, TextContent)
+
+
+@dataclass
+class OperatorInput:
+    """One operator message waiting for a child that has not attached yet.
+
+    A sibling of ``_ChildRecord.pending`` for the OPERATOR path: those are
+    asides (``queue_aside`` thunks) while an operator message is a real user
+    row delivered through ``steer_message`` with its busy-delivery mode, so
+    the two buffers cannot share a flush loop (§3.1 ``pending`` row).
+    """
+
+    message: Message
+    delivery: str | None
+    surface: str
 
 
 @dataclass
@@ -557,6 +720,11 @@ class _ChildRecord:
     unsubscribe: Callable[[], None] | None = None
     #: Notes addressed to this child before its session existed.
     pending: list[CustomMessage] = field(default_factory=list)
+    #: Operator composer messages addressed to this child before its session
+    #: existed (see :class:`OperatorInput`); flushed by :meth:`attach` AFTER
+    #: the parent's buffered notes so the order a human would expect (parent
+    #: brief, then the operator's correction) is the order the child reads.
+    pending_operator: list[OperatorInput] = field(default_factory=list)
     #: Futures for BUFFERED questions, keyed by the id of the message they were
     #: created for. Identity, not type: :meth:`SubagentComms.attach` must arm
     #: each flushed question with the future belonging to THAT message. Binding
@@ -1324,6 +1492,9 @@ class SubagentComms:
         self._detail_listeners: set[Callable[[str], None]] = set()
         self._change_listeners: set[Callable[[], None]] = set()
         self._aliases: dict[str, str] = {}
+        #: Coalesced operator→parent notices still queued, keyed
+        #: ``operator-child-input:<job_id>`` (§3.2).
+        self._operator_notices: dict[str, _OperatorNotice] = {}
         #: new resumed job id -> ``(from its real parent?, fallback note)``, for
         #: the ``hub`` receipt. Recorded at resume time because the new job's
         #: record learns its lineage only at ``attach``, which may not have run
@@ -1599,6 +1770,20 @@ class SubagentComms:
             child.queue_aside(self._thunk(record, message, awaiting=awaiting))
         record.pending.clear()
         record.pending_asks.clear()
+        # Operator messages buffered while the child was parked are NOT flushed
+        # here. ``attach`` runs before the launcher's ``child.prompt`` (the
+        # child is idle), and ``steer_message`` on an idle session opens a
+        # rival wake turn (``Session._ensure_steering_wake``) that races the
+        # launch prompt for the turn lock; the row also drained URGENT at the
+        # first boundary and cancelled the child's first tool (round 1, M4).
+        # They are delivered by the reply watcher below on the child's FIRST
+        # event instead — its launch turn is then running, so the steer only
+        # queues — and always as ``queue`` (see ``_flush_pending_operator``).
+        # A child that is ALREADY mid-turn at attach (a host that attached
+        # late) may never emit a first event this record sees, so it is
+        # flushed now; the non-urgent mode still protects its running step.
+        if record.pending_operator and _child_is_streaming(child):
+            self._flush_pending_operator(record)
         # Last: everything a waiter in ``_await_child`` needs must be in place
         # before it is allowed to proceed, or it would queue its question onto
         # a record whose buffered notes had not been flushed yet.
@@ -2641,8 +2826,16 @@ class SubagentComms:
         effort: str | None,
         cascade: bool = False,
         scope: str | None = None,
+        by: str = "",
     ) -> list[Delivery]:
         """Switch RUNNING children's model in place: ``hub op='set_model'``.
+
+        ``by="operator"`` is the composer's spelling (docs/SUBAGENT_COMPOSER.md
+        §3.4): it skips ``model_may_choose_tier``, a gate that by its own
+        docstring governs the DELEGATING MODEL's freedom to pick a model, not
+        a human's. Everything else — role pins, the resolver, the re-probe — is
+        the same path the hub takes, so the operator cannot land on a model the
+        hub could not have.
 
         WHY. Before this the only lever on a child stuck on a fallback was
         pause + resume, which cancelled a manager's children, changed every job
@@ -2677,15 +2870,21 @@ class SubagentComms:
         level = effort.strip().lower() if effort and effort.strip() else None
         tier: str | None = None
         refusal: str | None = None
+        operator = by == OPERATOR_ACTOR
         if level in CANONICAL_EFFORT_TIERS:
             tier, level = level, None
             if model is not None:
                 refusal = f"effort={tier} picks a model tier as in task(); omit model="
-            elif not model_may_choose_tier():
+            elif not operator and not model_may_choose_tier():
                 refusal = "model tiers require subagents.model_choice=model; use a reasoning level"
         elif level is not None and level not in TIER_EFFORTS:
             refusal = f"unknown effort {effort!r}; use {'|'.join(TIER_EFFORTS)} or lo|med|hi"
-        elif model is not None and model != "inherit" and not model_may_choose_tier():
+        elif (
+            model is not None
+            and model != "inherit"
+            and not operator
+            and not model_may_choose_tier()
+        ):
             refusal = "specific models require subagents.model_choice=model; use 'inherit'"
         if refusal is not None:
             return [
@@ -3205,6 +3404,516 @@ class SubagentComms:
             reprobe(withdraw=False)
         return Delivery(job_id, record.label, "injected")
 
+    # -- operator -> child (docs/SUBAGENT_COMPOSER.md §3) --------------------------
+
+    def classify_target(self, job_id: str) -> tuple[_ChildRecord | None, str]:
+        """``(record, state)`` for an operator op's target, before acting.
+
+        ``state`` is one of ``unknown`` (no record after alias resolution),
+        ``foreign`` (a job the session's ledger knows but no subagent record
+        owns — a bash/video job, or another tree's row), ``pending`` (record,
+        job running, child not attached), ``live``, ``paused`` or ``settled``.
+        The dispatch maps these onto the contract's error codes; the method
+        exists so the five ops classify the same way.
+        """
+        record = self._record(job_id)
+        if record is None:
+            jobs = self._jobs()
+            try:
+                known = jobs is not None and jobs.get(job_id) is not None
+            except Exception:  # noqa: BLE001 — an unreadable ledger reads as unknown
+                known = False
+            return None, ("foreign" if known else "unknown")
+        # ``paused`` BEFORE ``live``: a pause cancels the job and the child is
+        # being torn down, so a steer admitted in that window would be lost
+        # with it. The record's flag is set the instant the pause is asked for.
+        if record.paused:
+            return record, "paused"
+        if record.child is not None and not record.settled:
+            return record, "live"
+        if not record.settled and self._is_running(record):
+            return record, "pending"
+        return record, "settled"
+
+    async def operator_input(
+        self,
+        job_id: str,
+        message: Message,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        surface: str = "",
+        bridge_tainted: bool = False,
+    ) -> dict[str, Any]:
+        """Deliver an operator's composer message to a child — the ONE
+        implementation every surface lands on (§3.4).
+
+        ``message`` is the fully built user row (text plus any images/audio/
+        documents, ``id`` = the client's command id). Its text is rewritten
+        into the ``<operator-message>`` envelope here, so callers hand over
+        what the human typed and this method owns the model-facing shape.
+
+        Outcomes (``outcome`` key): ``injected`` (live child, queued on its
+        steering queue with ``delivery``), ``queued`` (child not attached yet;
+        buffered and flushed at attach), ``resumed`` (settled/paused child
+        relaunched with the text as its follow-up; ``job_id`` is the NEW id and
+        ``resumed_from`` the old). ``resume`` is EXPLICIT: a settled target
+        without it raises :class:`ChildInputRefused` ``child_not_live`` with
+        ``resumable`` set, so a child that settled between the composer's
+        paint and the press never spends a relaunch nobody saw coming (§3.1).
+
+        ``bridge_tainted`` is the SENDING CONNECTION's taint, not the parent's
+        (§8): a desk composer is clean even under a latched parent, and a
+        relayed send carries whatever its authority says.
+        """
+        from local_operator.session.errors import ChildInputRefused
+
+        record, state = self.classify_target(job_id)
+        if record is None:
+            raise ChildInputRefused(state + "_job", job_id=job_id)
+        text = user_text_of(message)
+        if state in ("settled", "paused"):
+            if not resume:
+                raise ChildInputRefused(
+                    "child_not_live",
+                    job_id=record.job_id,
+                    resumable=record.session_dir is not None,
+                    detail=self._gone_reason(record),
+                )
+            return await self._operator_resume(record, message, text, model=model, surface=surface)
+        # ``resume=True`` against a LIVE or pending child (a stale snapshot) is
+        # not an error: the message is what the human typed, so it lands as a
+        # steer and the ack's ``outcome`` says which it was.
+        self._stamp_operator_message(message, text, surface=surface, bridge_tainted=bridge_tainted)
+        if state == "pending":
+            record.pending_operator.append(OperatorInput(message, delivery, surface))
+            self._notify_parent_of_operator_input(record, text)
+            return {
+                "detail": f"queued for {record.label} until it starts",
+                "job_id": record.job_id,
+                "outcome": "queued",
+            }
+        self._inject_operator_message(record, message, delivery, surface)
+        self._notify_parent_of_operator_input(record, text)
+        word = {"queue": "queued behind the current step", "both": "steer queued"}.get(
+            delivery or "", "steer injected"
+        )
+        return {"detail": word, "job_id": record.job_id, "outcome": "injected"}
+
+    def _stamp_operator_message(
+        self, message: Message, text: str, *, surface: str, bridge_tainted: bool
+    ) -> None:
+        """Rewrite the row's text into the envelope and stamp its marker.
+
+        The marker (``provider_payload.hub_receipt``) is what every surface
+        renders instead of the XML (``hub_receipts.hub_receipt_marker``); it
+        carries ``actor: operator`` so a reader can label the row "You" /
+        "Operator (phone)" rather than as the parent's words. Attachment
+        blocks are left exactly where the caller put them.
+        """
+        from local_operator.harness.bridge_egress import BRIDGE_TAINT_DETAILS_KEY
+
+        replace_user_text(message, format_operator_message(text))
+        payload = dict(getattr(message, "provider_payload", None) or {})
+        marker: dict[str, Any] = {
+            "direction": "to_child",
+            "expects_reply": False,
+            "steer": True,
+            # A row with no words (an image-only send) still needs a non-empty
+            # body or the marker fails validation and the row reads as human.
+            "body": text or "(attachment)",
+            "actor": OPERATOR_ACTOR,
+        }
+        if surface in OPERATOR_SURFACES:
+            marker["surface"] = surface
+        if bridge_tainted:
+            marker[BRIDGE_TAINT_DETAILS_KEY] = True
+        payload["hub_receipt"] = marker
+        message.provider_payload = payload
+
+    def _flush_pending_operator(self, record: _ChildRecord) -> None:
+        """Deliver the operator rows buffered while this child was parked.
+
+        Called once the child's launch turn is RUNNING (see :meth:`attach`).
+        Every buffered row goes in as ``delivery="queue"`` whatever mode the
+        sender chose: the ack promised "queued until it starts", and the only
+        step a steer could interrupt here is the child reading its own brief
+        — an urgent delivery would cancel the first tool the brief asked for
+        (measured: ``steering interrupted; the command continues in the
+        background`` as the child's first tool result, round 1, M4). The
+        parent's own buffered notes keep their aside path (``queue_aside``).
+        """
+        waiting, record.pending_operator = list(record.pending_operator), []
+        for item in waiting:
+            self._inject_operator_message(record, item.message, "queue", item.surface)
+
+    def _inject_operator_message(
+        self, record: _ChildRecord, message: Message, delivery: str | None, surface: str
+    ) -> None:
+        """Queue one stamped operator row on a LIVE child and journal it."""
+        child = record.child
+        if child is None:
+            return
+        marker = (getattr(message, "provider_payload", None) or {}).get("hub_receipt", {})
+        body = str(marker.get("body", ""))
+        self._journal_communication(
+            record,
+            direction="to_child",
+            body=body,
+            communication_id=message.id,
+            kind="steer",
+            actor=OPERATOR_ACTOR,
+            surface=surface,
+        )
+        # ``delivery`` rides only to a child whose ``steer_message`` takes it
+        # (a real ``Session`` does; the protocol's minimum and the reduced test
+        # doubles do not). Probed by signature, not try/except: a TypeError
+        # raised INSIDE the real method must not be mistaken for a missing
+        # keyword and silently retried without the mode.
+        steer = child.steer_message
+        try:
+            accepts_delivery = "delivery" in inspect.signature(steer).parameters
+        except (TypeError, ValueError):
+            accepts_delivery = False
+        if delivery and accepts_delivery:
+            cast(Any, steer)(message, delivery=delivery)
+        else:
+            steer(message)
+        from local_operator.harness.bridge_egress import BRIDGE_TAINT_DETAILS_KEY
+
+        if marker.get(BRIDGE_TAINT_DETAILS_KEY):
+            self._mark_child_bridge_latched(record.job_id)
+        # Same re-probe boundary a parent steer is (see :meth:`steer`).
+        reprobe = getattr(child, "request_route_reprobe", None)
+        if callable(reprobe):
+            reprobe(withdraw=False)
+
+    async def _operator_resume(
+        self,
+        record: _ChildRecord,
+        message: Message,
+        text: str,
+        *,
+        model: str | None,
+        surface: str,
+    ) -> dict[str, Any]:
+        """Relaunch a settled child with the operator's text as its follow-up.
+
+        ``run_subagent`` takes a TEXT prompt, so the envelope is the relaunch
+        prompt; the row's attachments (images, documents, audio) ride the
+        relaunch itself (``launch_attachments``) and land on the child's FIRST
+        request as one user row with the text. They used to ride a second,
+        text-less operator row buffered on the new record, which steered in
+        at attach: it reached the model only on the child's second call and,
+        when the first step was a tool, cancelled it (round 1, M4).
+        """
+        from local_operator.session.errors import ChildInputRefused
+
+        old_id = record.job_id
+        attachments = tuple(block for block in message.content if not _is_text_block(block))
+        new_id, error = await self.resume_async(
+            old_id,
+            format_operator_message(text),
+            model=model,
+            by=OPERATOR_ACTOR,
+            attachments=attachments,
+        )
+        if new_id is None:
+            code = "model_refused" if model and "model" in (error or "") else "child_not_live"
+            raise ChildInputRefused(code, job_id=old_id, resumable=False, detail=error or "")
+        self._notify_parent_of_operator_input(record, text, resumed_as=new_id)
+        return {
+            "detail": f"resumed {record.label} as job {new_id}",
+            "job_id": new_id,
+            "outcome": "resumed",
+            "resumed_from": old_id,
+        }
+
+    def _notify_parent_of_operator_input(
+        self, record: _ChildRecord, text: str, *, resumed_as: str | None = None
+    ) -> None:
+        """Tell the parent ONCE that the operator addressed its child (§3.2).
+
+        An aside, never a steer: the parent's turn is not touched. Coalesced
+        per child: while an earlier notice for this job is still queued (not
+        yet materialised into the parent's context) a second send rewrites
+        that notice's body in place rather than queueing another, so three
+        rapid sends cost the parent one row.
+        """
+        key = f"{OPERATOR_NOTICE_KEY}:{record.job_id}"
+        pending = self._operator_notices.get(key)
+        excerpt = text[:200] if text else "(attachment)"
+        if pending is not None and not pending.delivered:
+            pending.count += 1
+            pending.message.details.update(
+                self._operator_notice_details(record, excerpt, pending.count, resumed_as)
+            )
+            return
+        message = CustomMessage(
+            custom_type=HUB_MESSAGE_TYPE,
+            attribution="user",
+            details=self._operator_notice_details(record, excerpt, 1, resumed_as),
+        )
+        notice = _OperatorNotice(message=message)
+
+        def committed() -> None:
+            notice.delivered = True
+            self._operator_notices.pop(key, None)
+
+        message.on_commit = committed
+        self._operator_notices[key] = notice
+        parent_session = self._parent_session_of(record)
+        coalesce = getattr(parent_session, "queue_aside_coalesced", None)
+        jobs = self._owning_jobs(record.job_id)
+        settled_event = getattr(jobs, "settled_event", None) if jobs is not None else None
+        if callable(coalesce) and callable(settled_event):
+            coalesce(
+                lambda: message,
+                settled=settled_event(record.job_id),
+                grace_s=HUB_NOTE_WAKE_GRACE_S,
+            )
+        else:
+            queue = getattr(parent_session, "queue_aside", None)
+            if callable(queue):
+                queue(lambda: message)
+
+    @staticmethod
+    def _operator_notice_details(
+        record: _ChildRecord, excerpt: str, count: int, resumed_as: str | None
+    ) -> dict[str, Any]:
+        times = f" ({count} messages so far; latest shown)" if count > 1 else ""
+        verb = (
+            f"resumed your subagent {record.label} ({record.job_id}) as {resumed_as} with"
+            if resumed_as
+            else f"messaged your subagent {record.label} ({record.job_id}) directly:"
+        )
+        body = f'The operator {verb} "{excerpt}"{times}'
+        return {
+            "direction": "to_parent",
+            "job_id": record.job_id,
+            "label": record.label,
+            "body": body,
+            "kind": "operator_notice",
+            "text": f"<notice>{body}</notice>",
+        }
+
+    def recall_steer(self, job_id: str, command_id: str) -> bool:
+        """Remove ONE queued operator (or parent) steer from a live child by id.
+
+        Matched by the queued row's ``id`` — the client's command id — because
+        the caller is across a socket and cannot hold the object identity
+        :meth:`Session.recall_steering` matches on (pattern: the runtime's own
+        ``recall_steering`` op). False when the child is not live, the row is
+        not queued (already drained at a boundary) or the child cannot recall.
+        """
+        record, state = self.classify_target(job_id)
+        if record is None or state != "live":
+            return False
+        child = record.child
+        if child is None:
+            return False
+        queued = getattr(child, "queued_steering", None)
+        recall = getattr(child, "recall_steering", None)
+        if not callable(queued) or not callable(recall):
+            return False
+        for item in cast(Callable[[], list[Any]], queued)():
+            if str(getattr(item, "id", "") or "") == command_id:
+                if not recall(item):
+                    return False
+                # Retract the fact `_inject_operator_message` journalled, so a
+                # reader opening this page later does not see a "Steered" row
+                # for words the child never received (measured on the owner
+                # TUI after a follower's Esc: the row stood).
+                marker = (getattr(item, "provider_payload", None) or {}).get("hub_receipt", {})
+                self._journal_communication(
+                    record,
+                    direction="to_child",
+                    body=str(marker.get("body") or user_text_of(item) or ""),
+                    communication_id=command_id,
+                    kind=RECALLED_KIND,
+                    actor=str(marker.get("actor") or OPERATOR_ACTOR),
+                    surface=str(marker.get("surface") or ""),
+                )
+                return True
+        return False
+
+    async def operator_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``child_set_model``: ``/model`` or ``/effort`` on a live child as the operator.
+
+        Bypasses ``subagents.model_choice`` (that gate is the delegating MODEL's,
+        §3.4) and raises ``model_refused`` when the resolver refuses. A settled
+        or paused child answers ``child_not_live``: pick the model on the resume
+        instead (``child_input.model``). Shared by the owner ``Session`` and the
+        serving handle so the two hosts cannot drift.
+        """
+        from local_operator.session.errors import ChildInputRefused
+
+        record, state = self.classify_target(job_id)
+        if record is None:
+            raise ChildInputRefused(state + "_job", job_id=job_id)
+        # A ``pending`` child is refused too: ``set_model`` has no pin-at-launch
+        # arm yet (a parked record answers "it has not started yet; it
+        # launches on its resolved model"), so letting it through would only
+        # trade ``child_not_live`` for a misleading ``model_refused``. Pick
+        # the model on the launch (or on the resume) until the launcher reads
+        # the record's selector (round 1, m1 — deferred).
+        if state != "live":
+            raise ChildInputRefused(
+                "child_not_live",
+                job_id=record.job_id,
+                resumable=state in ("settled", "paused") and record.session_dir is not None,
+            )
+        spec = f"{provider}/{model_id}" if provider and model_id else None
+        deliveries = await self.set_model(
+            [record.job_id], model=spec, effort=effort, by=OPERATOR_ACTOR
+        )
+        receipt = deliveries[0] if deliveries else None
+        # ``set_model`` answers ``switched`` (live, in force at the next call)
+        # or ``queued`` (pinned for a child still parked); ``failed`` is the
+        # resolver's or the gate's refusal, surfaced as ``model_refused``.
+        if receipt is None or receipt.outcome == "failed":
+            raise ChildInputRefused(
+                "model_refused",
+                job_id=record.job_id,
+                detail=str(getattr(receipt, "error", "") or ""),
+            )
+        status = self.child_status(record.job_id)
+        return {
+            # ``Delivery.error`` doubles as the receipt's note on success (the
+            # tier word, a kept pin) — the hub prints it the same way.
+            "detail": receipt.error or f"model {receipt.outcome}",
+            "model_label": status["model"]["label"],
+            "effort": status["effort"],
+            "effort_choices": status["effort_choices"],
+        }
+
+    async def operator_pause(
+        self, job_id: str, *, reason: str = "", by: str = ""
+    ) -> dict[str, Any]:
+        """``child_pause``: the composer's Stop on a live or pending child — resumable."""
+        from local_operator.session.errors import ChildInputRefused
+
+        record, state = self.classify_target(job_id)
+        if record is None:
+            raise ChildInputRefused(state + "_job", job_id=job_id)
+        if state not in ("live", "pending"):
+            raise ChildInputRefused(
+                "child_not_live", job_id=record.job_id, resumable=record.session_dir is not None
+            )
+        receipt = await self.pause(record.job_id, by=by or OPERATOR_ACTOR, reason=reason)
+        return {"detail": "paused", "job_id": record.job_id, "outcome": receipt.outcome}
+
+    def composer_facts(self, job_id: str, *, job: Any = None) -> dict[str, Any]:
+        """The four composer booleans/counts a roster row carries (§3.5).
+
+        Cheap by design — read off the record and the live child, no transcript,
+        no disk, and NO JOB-TABLE LOOKUP when the caller hands over the row it
+        already resolved (``job``): both stampers (``frontend_state._with_lineage``
+        and the mobile projection fold) run per row per tick, and the fold's
+        cost is pinned at three ``jobs.get`` per record
+        (``test_roster_job_snapshot_and_graph_counts_are_deterministic``).
+        ``job`` only decides "pending" (a record whose child has not attached
+        and whose job is still running); a caller without it pays one lookup.
+        """
+        record = self._record(job_id)
+        if record is None:
+            return {"streaming": False, "queued_steers": 0, "input_ready": False, "paused": False}
+        child = record.child
+        if record.paused:
+            state = "paused"
+        elif child is not None and not record.settled:
+            state = "live"
+        elif record.settled:
+            state = "settled"
+        else:
+            row = job if job is not None else self.job(record.job_id)
+            state = "pending" if getattr(row, "status", "") == "running" else "settled"
+        streaming = False
+        queued = 0
+        if child is not None and state == "live":
+            streaming = _child_is_streaming(child)
+            rows = getattr(child, "queued_steering", None)
+            try:
+                queued = len(cast(Callable[[], list[Any]], rows)()) if callable(rows) else 0
+            except Exception:  # noqa: BLE001
+                queued = 0
+        return {
+            "streaming": streaming,
+            "queued_steers": queued,
+            "input_ready": state in ("live", "pending"),
+            "paused": state == "paused",
+        }
+
+    def child_status(self, job_id: str) -> dict[str, Any]:
+        """The on-demand composer snapshot (§3.5 ``child_status``).
+
+        Effort rungs are per-model and so live HERE, not on every roster row.
+        Raises :class:`ChildInputRefused` for an unknown/foreign id.
+        """
+        from local_operator.session.errors import ChildInputRefused
+
+        record, state = self.classify_target(job_id)
+        if record is None:
+            raise ChildInputRefused(state + "_job", job_id=job_id)
+        facts = self.composer_facts(record.job_id)
+        child = record.child if state == "live" else None
+        spec = getattr(child, "model", None) if child is not None else None
+        model: dict[str, Any] = {"provider": "", "model_id": "", "label": "", "requested_label": ""}
+        effort = ""
+        choices: list[str] = []
+        audio_capable = False
+        if isinstance(spec, ModelSpec):
+            model = {
+                "provider": spec.provider,
+                "model_id": spec.model_id,
+                "label": f"{spec.provider}/{spec.model_id}",
+                "requested_label": "",
+            }
+            effort = str(spec.reasoning_effort or "")
+            choices = [str(rung) for rung in (spec.reasoning_efforts or ())]
+            audio_capable = bool(getattr(spec, "supports_audio_input", False))
+        else:
+            label = self.last_model_label(record.job_id)
+            if label:
+                provider, _, model_id = label.partition("/")
+                model = {
+                    "provider": provider,
+                    "model_id": model_id,
+                    "label": label,
+                    "requested_label": "",
+                }
+        job = record.job_ref or self.job(record.job_id)
+        requested = getattr(job, "requested_model_label", None)
+        if requested:
+            model["requested_label"] = str(requested)
+        if not effort:
+            effort = str(getattr(job, "effort", "") or record.effort or "")
+        node = self.node(record.job_id)
+        return {
+            "job_id": record.job_id,
+            "status": node.status if node is not None else state,
+            "live": state == "live",
+            "paused": facts["paused"],
+            "resumable": state in ("settled", "paused") and record.session_dir is not None,
+            "streaming": facts["streaming"],
+            "queued_steers": facts["queued_steers"],
+            "input_ready": facts["input_ready"],
+            "model": model,
+            "effort": effort,
+            "effort_choices": choices,
+            "audio_capable": audio_capable,
+            "session_id": record.session_dir.name if record.session_dir is not None else None,
+            "label": record.label,
+        }
+
     async def _await_child(self, record: _ChildRecord, timeout_s: float) -> bool:
         """Wait (briefly) for a registered child's session to become live.
 
@@ -3643,11 +4352,18 @@ class SubagentComms:
         *,
         model: str | None = None,
         _subtree_pause: tuple[str, str] | None = None,
+        by: str = "",
+        attachments: tuple[Any, ...] = (),
     ) -> tuple[str | None, str | None]:
-        """Prepare exact selectors before the loop-owned resume transaction."""
+        """Prepare exact selectors before the loop-owned resume transaction.
+
+        ``by="operator"`` skips the model-choice gate exactly as
+        :meth:`set_model` does, and for the same reason. ``attachments`` are
+        the operator's non-text blocks for the relaunch row (see :meth:`resume`).
+        """
         from local_operator.mobile.peer_model import prepared_subagent_selections
 
-        if model is not None and model != "inherit":
+        if model is not None and model != "inherit" and by != OPERATOR_ACTOR:
             from local_operator.harness.subagent import model_may_choose_tier
 
             if not model_may_choose_tier():
@@ -3701,10 +4417,16 @@ class SubagentComms:
             # to revive that superseded pause. No await before registration.
             if not still_paused_for_attempt():
                 return None, "subtree pause no longer belongs to this parent attempt"
-            return self.resume(job_id, message, model=model)
+            return self.resume(job_id, message, model=model, by=by, attachments=attachments)
 
     def resume(
-        self, job_id: str, message: str, *, model: str | None = None
+        self,
+        job_id: str,
+        message: str,
+        *,
+        model: str | None = None,
+        by: str = "",
+        attachments: tuple[Any, ...] = (),
     ) -> tuple[str | None, str | None]:
         """Relaunch a stopped child against its own transcript: ``(new job id,
         error)``.
@@ -3715,10 +4437,15 @@ class SubagentComms:
         instead of quietly spawning a fresh agent: a "resume" that starts a
         stranger is worse than no resume at all, because the parent believes
         the context survived.
+
+        ``attachments`` (image/document/audio blocks) join the relaunch row
+        itself, so the child's first request carries them WITH the text — the
+        operator composer's resume-with-attachments path (§7: one row). The
+        hub's own resume never passes any.
         """
         from local_operator.harness.subagent import run_subagent
 
-        if model is not None and model != "inherit":
+        if model is not None and model != "inherit" and by != OPERATOR_ACTOR:
             from local_operator.harness.subagent import model_may_choose_tier
 
             if not model_may_choose_tier():
@@ -3911,6 +4638,7 @@ class SubagentComms:
             restricted=record.restricted,
             inherited_model=inherited,
             target=target,
+            launch_attachments=tuple(attachments),
         )
         if inherited is not None or note:
             self._resume_models[new_job_id] = (inherited is not None and not note, note)
@@ -4259,6 +4987,13 @@ class SubagentComms:
             # shared registry sees every attached child. Notify detail consumers
             # before ask-specific filtering so mobile history stays fresh.
             self._notify_detail_change(record.job_id)
+            if record.pending_operator and record.child is not None and not record.settled:
+                # The child's first event: its launch turn is running (the
+                # session sets ``_is_streaming`` before it announces anything),
+                # so the operator rows parked while it waited for a slot can
+                # join its steering queue without opening a rival turn — the
+                # delivery ``attach`` deliberately left to this moment (M4).
+                self._flush_pending_operator(record)
             if not record.armed or record.ask is None or record.ask.done():
                 return
             if not isinstance(event, MessageEndEvent):
@@ -4386,8 +5121,15 @@ class SubagentComms:
         kind: str | None = None,
         on_durable: Callable[[], None] | None = None,
         on_failure: Callable[[Exception], None] | None = None,
+        actor: str = "parent",
+        surface: str = "",
     ) -> None:
         """Append a human-facing communication fact to the child's transcript.
+
+        ``actor`` (default ``"parent"``, additive) and ``surface`` say WHO
+        spoke: an operator's composer steer and the hub's ``<parent-message>``
+        both ride ``steer_message`` and can interleave on one child (§8), so
+        the journal is the only place a reader can tell them apart.
 
         This is intentionally additive beside the replay-visible hub message.
         Reusing that row cannot represent replies consumed by ``ask`` (they
@@ -4409,7 +5151,10 @@ class SubagentComms:
             "communication_id": communication_id,
             "reply_to": reply_to,
             "kind": kind,
+            "actor": actor,
         }
+        if surface:
+            details["surface"] = surface
 
         started = False
 

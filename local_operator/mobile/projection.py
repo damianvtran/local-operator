@@ -4279,6 +4279,22 @@ class ProjectionFold:
             # parse the badge's prose back out of ``model_label``, and the
             # two can never disagree because one is the other's emptiness.
             row.model_fallback = bool(badge)
+            # The composer's four live facts (docs/SUBAGENT_COMPOSER.md §3.5),
+            # read off the live child by comms; a registry that predates them
+            # (a reduced double) leaves the additive defaults.
+            facts_of = getattr(comms, "composer_facts", None)
+            if callable(facts_of):
+                facts: dict[str, Any]
+                try:
+                    facts = dict(
+                        cast(Callable[..., dict[str, Any]], facts_of)(node.job_id, job=job) or {}
+                    )
+                except Exception:  # noqa: BLE001 — a dead probe keeps the defaults
+                    facts = {}
+                row.streaming = bool(facts.get("streaming", False))
+                row.queued_steers = int(facts.get("queued_steers", 0) or 0)
+                row.input_ready = bool(facts.get("input_ready", False))
+            row.transcript_seq = len(getattr(job, "trajectory", None) or []) if job else 0
             if lifecycle is not None:
                 # SubagentComms owns the merge between the live manager row and
                 # its durable record. Consuming that resolved view here prevents

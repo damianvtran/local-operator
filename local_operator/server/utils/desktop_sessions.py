@@ -610,6 +610,18 @@ DESKTOP_JOB_ROW_KEYS: Final = frozenset(
         "prompt",
         "launch_prompts",
         "launch_message_id",
+        # The subagent composer's four row facts (docs/SUBAGENT_COMPOSER.md
+        # §3.5), read by the child reader's composer (busy spinner, queued
+        # count, send-vs-resume, paused). The ``frontend.update`` delta rows
+        # keep every key (``bound_delta_rows_in_place``), so without these the
+        # OPEN snapshot read ``queued_steers: 0 / input_ready: false`` until a
+        # row's first delta (review round 1, M2). ``_empty_wire_value`` omits
+        # ``False`` (never ``0``): the app reads an absent ``streaming`` /
+        # ``input_ready`` / ``paused`` as false, exactly like ``queued``.
+        "streaming",
+        "queued_steers",
+        "input_ready",
+        "paused",
     }
 )
 

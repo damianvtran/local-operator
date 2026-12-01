@@ -44,11 +44,16 @@ class ModelChild(FakeChild):
         spec = self.fallback or self.model
         return f"{spec.provider}/{spec.model_id}"
 
-    def set_model(self, spec: ModelSpec, *, explicit: bool = False, effort_choice: Any = None):
+    def set_model(
+        self, model: ModelSpec, *, explicit: bool = False, effort_choice: Any = None
+    ) -> None:
         # Mirrors ``Session.set_model(explicit=True)``: an explicit choice
-        # withdraws an active fallback, same pair or not.
-        self.switches.append((spec, explicit, effort_choice))
-        self.model = spec
+        # withdraws an active fallback, same pair or not. The parameter is
+        # named ``model`` like ``SessionProtocol.set_model`` and the base
+        # ``FakeChild.set_model`` it now overrides — a different name is an
+        # incompatible override to pyright, not just a style nit.
+        self.switches.append((model, explicit, effort_choice))
+        self.model = model
         if explicit:
             self.fallback = None
 

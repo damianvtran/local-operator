@@ -2039,53 +2039,42 @@ Screen.subagent-compact #status-band {
     background: $lo-overlay;
 }
 
-/* The dock in subagent mode: PRESENT and RECEDED, never removed.
+/* The dock in subagent mode: the TODO panel recedes; the composer does not.
  *
- * `text-opacity` and not `color`, because every one of these paints rich
- * `Text` with its ink already chosen — a `color` declaration would be
- * overridden by the styles the widget builds, and the greying would silently
- * do nothing. Opacity blends whatever was painted toward the ground, which is
- * exactly "this belongs to the session you are not currently reading".
+ * `text-opacity` and not `color`, because the panel paints rich `Text` with
+ * its ink already chosen — a `color` declaration would be overridden by the
+ * styles the widget builds, and the greying would silently do nothing.
+ * Opacity blends whatever was painted toward the ground, which is exactly
+ * "this belongs to the session you are not currently reading": the todo list
+ * is the PARENT's.
  *
- * 45%: enough that the composer reads as unavailable at a glance, not so much
- * that the status band stops being legible — it is still the parent's live
- * state, and a subagent page is precisely where someone watches for the
- * parent finishing.
+ * The composer and its chevron used to be in this list. They are not any
+ * more: the composer ADDRESSES the child while its page is open
+ * (docs/SUBAGENT_COMPOSER.md §4) — Enter steers it, `/model` switches it,
+ * ctrl+c pauses it — so the dock is live and its spine marker is live. What
+ * says "this is the child's, not the parent's" is the placeholder (`Message
+ * <label>…`), the footer's state note and the `⇢` on the band's model/effort
+ * cells, not a greyed chevron over a composer that works.
  *
- * `#subagent-panel` is deliberately NOT in this list. It is the one thing in
- * the dock that still does something in this mode (a row retargets the page),
- * and the mode's whole visual argument is that what recedes is what is inert. */
-Screen.subagent #prompt-chevron,
+ * `#subagent-panel` is deliberately NOT in this list either. It is the roster
+ * (a row retargets the page), and the mode's whole visual argument is that what
+ * recedes is what is inert. */
 Screen.subagent #todo-panel {
     text-opacity: 45%;
 }
 
-/* The status band is NOT greyed, and the composer is not greyed either.
+/* The status band is NOT greyed either.
  *
- * The band carries the parent's live state, including the streaming spinner —
- * accent site 3 of the five. At 45% that green blends to roughly 2.6:1 and the
- * shimmer loses half its amplitude, so the mode would put out the one mark
- * answering the question a reader on this page is most likely waiting on
- * ("has the parent finished?"). The rule the mode paints by is that what
- * recedes is what is INERT; the band is not inert, it is just not yours.
+ * The band carries the child's overlay (model, effort, context, spend) and the
+ * parent's streaming spinner — accent site 3 of the five. At 45% that green
+ * blends to roughly 2.6:1 and the shimmer loses half its amplitude, so the
+ * mode would put out the one mark answering the question a reader on this
+ * page is most likely waiting on ("has the parent finished?"). The rule the
+ * mode paints by is that what recedes is what is INERT; the band is not inert.
  *
- * The composer keeps its ink because in this mode its placeholder is a
- * SENTENCE about the mode (`Read-only — press esc to reply`), not an
- * invitation, and a statement nobody can read is not a statement. Its
- * chevron carries the greying instead: a dead spine marker over a live one is
- * the whole signal, at no cost to legibility. */
-
-/* The chevron stays DIM in this mode, stated rather than inferred from where
- * focus happens to be. A composer that refuses every key is not one you are
- * typing into, whatever the focus chain says — that is a property of the MODE,
- * so the mode says it. Higher specificity by one TYPE than the focus rule
- * above, so it wins outright whatever the dock's class says. (It also used to
- * be the only thing holding: the focus treatment was driven by
- * `#input-dock:focus-within`, which never turned back off — see that rule for
- * the mechanism.) */
-Screen.subagent #input-dock #prompt-chevron {
-    color: $lo-dim;
-}
+ * (The chevron-dimming rule this block used to end with is gone with the
+ * read-only composer it described: the org chart's twin at `Screen.org-chart`
+ * is the one that still holds, because that page's composer is still inert.) */
 
 
 /* ── full-page org-chart view ──────────────────────────────────────────── *

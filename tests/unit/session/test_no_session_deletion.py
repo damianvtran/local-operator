@@ -3761,6 +3761,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "widget.remove() / list.remove",
         3,
     ),
+    (
+        # ``self._held_child_steers.remove(entry)``: a LIST of held composer
+        # steers to a child (docs/SUBAGENT_COMPOSER.md §4); no path is involved.
+        "local_operator/tui/app.py::OperatorApp._recall_child_steer",
+        "<path>.remove",
+        "list.remove on the held child-steer tuples",
+    ),
     ("local_operator/tui/app.py::OperatorApp._unmount_prompt", "<path>.remove", "widget.remove()"),
     (
         "local_operator/tui/widgets/subagent_panel.py::SubagentPanel._sync_rows",

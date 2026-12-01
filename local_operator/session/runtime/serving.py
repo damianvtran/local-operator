@@ -35,7 +35,7 @@ import unicodedata
 import uuid
 import weakref
 from asyncio import InvalidStateError
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -391,6 +391,12 @@ MAX_QUEUED_PROMPTS = 32
 #: ``Session._schedule_frontend_jobs``; see ``_schedule_roster_refresh``.
 _ROSTER_REFRESH_COALESCE_S = 0.05
 
+#: How many ``child_input`` acks an owner remembers for replay dedupe (see
+#: ``ServingSessionHandle._child_input_acks``). A relay replays within seconds
+#: of the first send; 256 is two orders past any composer's burst and costs a
+#: few tens of KB on the longest-lived owner.
+_CHILD_INPUT_ACKS_KEPT = 256
+
 #: Floor between two disk re-reads of the ask fold on the ``_notify`` path (see
 #: ``ServingSessionHandle._refresh_ask_projection``). Only another process's
 #: change to this session's ``asks.jsonl`` waits on it; this process's own ask
@@ -638,6 +644,20 @@ def session_may_announce(session: Any) -> bool:
 # inside a tick whose exceptions are only logged. The private alias stays so
 # this module's own call sites and existing tests keep reading unchanged.
 _session_may_announce = session_may_announce
+
+
+def _operator_surface(input_surface: str | None, owner_typed: bool) -> str:
+    """The ``hub_receipt.surface`` word for an operator row (§3.2 closed set).
+
+    From the connection's ADR 0009 origin when it is one of the four words;
+    a remote-but-unlabelled connection reads ``remote`` and an in-process
+    owner with no origin reads ``tui``.
+    """
+    from local_operator.harness.comms import OPERATOR_SURFACES
+
+    if input_surface in OPERATOR_SURFACES:
+        return str(input_surface)
+    return "tui" if owner_typed else "remote"
 
 
 def _already_bounded(images: Any) -> bool:
@@ -1616,6 +1636,16 @@ class ServingSessionHandle(SessionHandle):
         # completed duplicates are recognized from transcript-backed history.
         self._prompt_commands: dict[str, _PromptCommand] = {}
         self._prompt_drain_task: asyncio.Task[None] | None = None
+        # ``child_input`` acks by ``(job_id, command_id)``: the composer family's
+        # twin of ``_prompt_commands``. A replayed command (the relay re-sends a
+        # frame whose ack it did not see) answers the ORIGINAL ack rather than
+        # steering the child twice (mobile review round 1, X1). Bounded: a
+        # replay arrives within the relay's retry window, so only the recent
+        # tail is kept (``_CHILD_INPUT_ACKS_KEPT``); the bound caps memory on a
+        # long-lived owner, not the dedupe window a client could notice.
+        self._child_input_acks: OrderedDict[tuple[str, str], asyncio.Future[dict[str, Any]]] = (
+            OrderedDict()
+        )
         # STEER ADMISSION IS SERIALIZED, and the reason is ordering rather than
         # exclusion. A steer is admitted through an awaited durable write (the
         # successor spool — see ``steer``), so without this lock two corrections
@@ -9753,6 +9783,12 @@ class ServingSessionHandle(SessionHandle):
         #: ``_approvals_slash``.
         bridge_ack: bool = False,
         request_id: str | None = None,
+        #: The ``operator-<surface>`` actor of the CONNECTION that routed the
+        #: verb (``RuntimeServer`` derives it as it does for ``job_cancel``'s
+        #: ``by=``). Read only by ``/jobs cancel`` on a task row, which stamps
+        #: it as the record's ``ended_by``; ``None`` keeps the desktop default,
+        #: the one caller the seam had before (round 1, n1).
+        actor: str | None = None,
     ) -> dict[str, Any]:
         """Run one shared slash command against the session and answer as data.
 
@@ -9819,6 +9855,7 @@ class ServingSessionHandle(SessionHandle):
                 may_loosen,
                 capabilities,
                 bridge_ack=bridge_ack,
+                actor=actor,
             )
         except Exception as exc:
             if settings_request is not None:
@@ -10049,6 +10086,7 @@ class ServingSessionHandle(SessionHandle):
         capabilities: frozenset[str] | None = None,
         *,
         bridge_ack: bool = False,
+        actor: str | None = None,
     ) -> Any:
         """Dispatch one routed slash command. Mirrors ``OperatorApp._slash_result``.
 
@@ -10331,7 +10369,7 @@ class ServingSessionHandle(SessionHandle):
         if command == "monitor":
             return await self._monitor_slash(session, args, SlashResult)
         if command == "jobs":
-            return await self._jobs_slash(session, args, SlashResult)
+            return await self._jobs_slash(session, args, SlashResult, actor=actor)
         if command == "highlights":
             # Supplement actions (memo §3.2 T5) as a routed verb: the follower's
             # typed command and the phone composer land here with the VERB only,
@@ -10764,7 +10802,9 @@ class ServingSessionHandle(SessionHandle):
         map a code to a status without reading prose."""
         return SlashResult(kind="error", text=text, data={"code": code})
 
-    async def _jobs_slash(self, session: Any, arg: str, SlashResult: Any) -> Any:
+    async def _jobs_slash(
+        self, session: Any, arg: str, SlashResult: Any, *, actor: str | None = None
+    ) -> Any:
         """Run one job mutation INSIDE the session that owns the manager.
 
         Reached from the desktop by
@@ -10828,7 +10868,28 @@ class ServingSessionHandle(SessionHandle):
 
             return self._jobs_failure(SlashResult, _CANCEL_PHRASES["not_found"], "jobs_not_found")
 
-        cancelled = await manager.cancel(job.id)
+        comms: Any = getattr(session, "_subagent_comms", None)
+        if getattr(job, "type", "") == "task" and callable(getattr(comms, "cancel", None)):
+            # A subagent row: the SAME attributed stop ``job_cancel`` and the
+            # ``jobs`` tool perform (docs/SUBAGENT_COMPOSER.md §3.4), so the
+            # roster's ``ended_by`` names the composer that pressed Stop rather
+            # than reading as an unexplained cancellation. The actor is the
+            # routing connection's (``run_slash_authoritative(actor=)``); the
+            # desktop route was this seam's only caller when it was built, so
+            # a caller that names none keeps that reading.
+            receipt = await comms.cancel(
+                job.id, by=actor or "operator-desktop", reason="stopped from a composer"
+            )
+            if getattr(receipt, "outcome", "") != "cancelled":
+                return self._jobs_failure(
+                    SlashResult,
+                    f"job {job.id} was not cancelled "
+                    f"({getattr(receipt, 'error', '') or receipt.outcome})",
+                    "jobs_not_cancelled",
+                )
+            cancelled = True
+        else:
+            cancelled = await manager.cancel(job.id)
         if not cancelled:
             # The row passed the lookup but the manager still refused: it
             # settled in the window between. The tool's own honest sentence
@@ -13032,7 +13093,7 @@ class ServingSessionHandle(SessionHandle):
         }
 
     @_on_session_loop
-    async def job_cancel(self, job_id: str) -> str:
+    async def job_cancel(self, job_id: str, by: str = "") -> str:
         """``job_cancel``: cancel ONE background job by id — the rail's only mechanism.
 
         Lands on :meth:`AsyncJobManager.cancel`, the engine call the ``jobs``
@@ -13048,30 +13109,238 @@ class ServingSessionHandle(SessionHandle):
         Optional capability, getattr-probed by the dispatch — no
         ``PROTOCOL_VERSION`` move.
 
-        THE DELIBERATE OMISSION (review round 1, R1-2). The ``jobs`` TOOL's
-        cancel path additionally attributes a deliberate stop for ``task``
-        rows — ``SubagentComms.begin_stop`` stamps ``ended_by``/
-        ``cancel_reason`` and stages the durable ``subagent-stop-<job>.v1.json``
-        receipt — and this op deliberately does NOT. The two paths agree on
-        the engine call and the receipt words; the attribution is left out
-        rather than mirrored because the actor for a phone- or peer-issued
-        cancel has no name in the wire's vocabulary yet (a new ``stopped by …``
-        string every surface would render), and the right home for the
-        alignment is a stop-issue helper shared with ``tools/builtin.py``, not
-        a second inline copy of the stamp sequence. THE CONDITION TO REVISIT:
-        when a task-job stop rides this op — a carrier cancelling ``task`` /
-        subagent rows through the rail — align it via that shared helper
-        first. Blast radius today is nil: v1 mounts no carrier, and the video
-        jobs this op was built for are not ``task`` rows.
+        TASK ROWS ARE ATTRIBUTED (docs/SUBAGENT_COMPOSER.md §3.4; it closes the
+        omission review round 1 R1-2 recorded here). A ``task`` row — a
+        subagent — is stopped through ``SubagentComms.cancel(by=…)``, the same
+        seam the ``jobs`` tool and the hub's stop use, so ``ended_by`` /
+        ``cancel_reason`` and the durable ``subagent-stop-<job>.v1.json``
+        receipt name the composer that pressed Stop (``by`` is the
+        dispatcher's ``operator-<surface>``). The engine call is unchanged —
+        ``comms.cancel`` lands on the same ``AsyncJobManager.cancel`` — and
+        every other row type (bash, eval, video) keeps the bare manager call,
+        because it has no comms record to stamp. The desktop's
+        ``POST …/jobs/{id}/cancel`` reaches the same stamp through
+        :meth:`_jobs_slash`.
         """
         self._check_loop_thread()
-        job = self._session.jobs.get(job_id)
+        job: Any = self._session.jobs.get(job_id)
+        comms: Any = getattr(self._session, "_subagent_comms", None)
+        if job is None and comms is not None:
+            # A resumed child's pre-resume id is an alias, not a ledger key.
+            lookup = getattr(comms, "job", None)
+            job = lookup(job_id) if callable(lookup) else None
         if job is None:
             raise ValueError(f"unknown job {job_id}")
+        # THE CONDITION THE DOCSTRING SET has arrived (docs/SUBAGENT_COMPOSER.md
+        # §3.3): a task row's stop now rides this op from a composer, so it goes
+        # through ``comms.cancel`` — the shared helper that stamps ``ended_by``/
+        # ``cancel_reason`` and stages the durable stop receipt — with the
+        # connection's surface as the actor. Non-task rows keep the bare engine
+        # call exactly as before.
+        if getattr(job, "type", "") == "task" and comms is not None:
+            cancel = getattr(comms, "cancel", None)
+            if callable(cancel):
+                receipt = await cast(Callable[..., Awaitable[Any]], cancel)(
+                    job_id, by=by or "operator", reason="stopped from a composer"
+                )
+                if getattr(receipt, "outcome", "") == "cancelled":
+                    return f"cancelled job {job_id} ({job.label})"
+                why = getattr(receipt, "error", "") or receipt.outcome
+                return f"job {job_id} was not cancelled ({why})"
         cancelled = await self._session.jobs.cancel(job_id)
         if not cancelled:
             return f"job {job_id} was not cancelled (status: {job.status})"
         return f"cancelled job {job_id} ({job.label})"
+
+    # -- operator -> child composer ops (docs/SUBAGENT_COMPOSER.md §3.3) ---------
+
+    def _comms_for_child_ops(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self._session, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            # No registry at all (a session that never delegated) — every id is
+            # unknown rather than an AttributeError mid-op.
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    @_on_session_loop
+    async def child_input(
+        self,
+        job_id: str,
+        text: str,
+        command_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str | None = None,
+        input_path: str | None = None,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+        input_surface: str | None = None,
+        owner_typed: bool = True,
+        mesh_origin: Mapping[str, Any] | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """``child_input``: an operator's composer message to ONE subagent.
+
+        Decodes attachments through :mod:`harness.child_input` (the parent's
+        own helpers) and hands the row to ``SubagentComms.operator_input``,
+        which owns the envelope, the marker, the journal and the parent notice.
+        ``input_surface``/``owner_typed``/``mesh_origin`` are the connection's
+        facts, probed in by ``_dispatch`` exactly as for ``prompt``; the bridge
+        taint stamped on the row comes from THIS connection's authority (§8),
+        never from the parent session's latch.
+        """
+        self._check_loop_thread()
+        comms = self._comms_for_child_ops()
+        command_id = command_id or str(uuid.uuid4())
+        # REPLAY DEDUPE, the parent ``prompt`` path's semantics (``_prompt_commands``):
+        # a second delivery of the same ``(job_id, command_id)`` awaits and
+        # answers the ORIGINAL admission — never a second row on the child. The
+        # relay re-sends a frame whose ack it lost; without this the child read
+        # the operator twice (mobile review round 1, X1). Keyed per job because
+        # a client may reuse a draft id against a different child. A refusal is
+        # NOT remembered: the retry of a refused send must be re-judged (the
+        # child may have attached since), exactly as a failed prompt admission
+        # leaves no entry behind.
+        key = (job_id, command_id)
+        pending = self._child_input_acks.get(key)
+        if pending is not None:
+            return dict(await asyncio.shield(pending))
+        admission: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._child_input_acks[key] = admission
+        while len(self._child_input_acks) > _CHILD_INPUT_ACKS_KEPT:
+            self._child_input_acks.popitem(last=False)
+        try:
+            outcome = await self._admit_child_input(
+                comms,
+                job_id,
+                text,
+                command_id,
+                images=images,
+                audio=audio,
+                files=files,
+                input_mode=input_mode,
+                input_path=input_path,
+                delivery=delivery,
+                resume=resume,
+                model=model,
+                input_surface=input_surface,
+                owner_typed=owner_typed,
+                mesh_origin=mesh_origin,
+            )
+        except BaseException as exc:
+            self._child_input_acks.pop(key, None)
+            if not admission.done():
+                admission.set_exception(exc)
+                # A replay that is already awaiting sees the exception; nobody
+                # else ever reads it, so keep the loop's "never retrieved" log quiet.
+                admission.exception()
+            raise
+        admission.set_result(dict(outcome))
+        return outcome
+
+    async def _admit_child_input(
+        self,
+        comms: Any,
+        job_id: str,
+        text: str,
+        command_id: str,
+        *,
+        images: list[dict[str, str]] | None,
+        audio: list[dict[str, str]] | None,
+        files: list[dict[str, Any]] | None,
+        input_mode: str | None,
+        input_path: str | None,
+        delivery: str | None,
+        resume: bool,
+        model: str | None,
+        input_surface: str | None,
+        owner_typed: bool,
+        mesh_origin: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """The one admission behind :meth:`child_input`'s dedupe gate."""
+        from local_operator.harness.child_input import (
+            build_child_message,
+            child_model_of,
+        )
+
+        message = await build_child_message(
+            text=text,
+            command_id=command_id,
+            images=images,
+            audio=audio,
+            files=files,
+            input_mode=input_mode,
+            input_path=input_path,
+            model=child_model_of(comms, job_id),
+        )
+        if mesh_origin:
+            # The receiver-minted stamp rides the row's payload exactly as a
+            # remote ``prompt``'s does (``session._stamp_mesh_origin``).
+            from local_operator.network.origin import MESH_ORIGIN_PAYLOAD_KEY
+
+            payload = dict(message.provider_payload or {})
+            payload[MESH_ORIGIN_PAYLOAD_KEY] = dict(mesh_origin)
+            message.provider_payload = payload
+        return await comms.operator_input(
+            job_id,
+            message,
+            delivery=delivery,
+            resume=resume,
+            model=model,
+            surface=_operator_surface(input_surface, owner_typed),
+            # BRIDGE TAINT COMES FROM THE SENDING CONNECTION, NOT THE PARENT
+            # (§8). No connection authority carries Team Bridge content — a
+            # composer is a human typing on a desk, phone or mesh peer — so the
+            # row is clean even when the PARENT session is latched. The hub's
+            # ``_to_child_message`` keeps stamping from the parent because
+            # there the writer IS the (possibly latched) parent model.
+            bridge_tainted=False,
+        )
+
+    @_on_session_loop
+    async def child_set_model(
+        self,
+        job_id: str,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``child_set_model``: ``/model`` or ``/effort`` on a child, as the operator.
+
+        Bypasses ``subagents.model_choice`` (that gate is the delegating
+        MODEL's, §3.4) and refuses with ``model_refused`` when the resolver
+        does. A settled child answers ``child_not_live``: pick the model on the
+        resume instead (``child_input.model``).
+        """
+        self._check_loop_thread()
+        return await self._comms_for_child_ops().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    @_on_session_loop
+    async def child_recall(self, job_id: str, command_id: str) -> str:
+        """``child_recall``: Esc on a queued operator steer to a child."""
+        self._check_loop_thread()
+        comms = self._comms_for_child_ops()
+        if not comms.recall_steer(job_id, command_id):
+            raise ValueError("that steering message is no longer queued")
+        return "steering recalled"
+
+    @_on_session_loop
+    async def child_pause(self, job_id: str, reason: str = "", by: str = "") -> dict[str, Any]:
+        """``child_pause``: the composer's Stop on a live child — resumable."""
+        self._check_loop_thread()
+        return await self._comms_for_child_ops().operator_pause(job_id, reason=reason, by=by)
+
+    @_on_session_loop
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        """``child_status``: the composer's on-demand model/effort/liveness snapshot."""
+        self._check_loop_thread()
+        return self._comms_for_child_ops().child_status(job_id)
 
     @_on_session_loop
     async def refresh(self) -> None:

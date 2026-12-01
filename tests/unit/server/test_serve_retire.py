@@ -1289,6 +1289,48 @@ REFUSAL_MATRIX: tuple[_DoorRoute, ...] = (
         "POST",
         "/v1/desktop/sessions/{session_id}/children/abcdef012345/trajectory",
     ),
+    # The subagent composer's five routes (docs/SUBAGENT_COMPOSER.md §3.6).
+    # Every one takes a bridge from the door (``host(request).session(...)``)
+    # and dispatches ONE control op to the parent runtime, so on a latched
+    # daemon each must answer the typed refusal, start nothing and claim
+    # nothing — the four writes for the reason ``prompt``/``interrupt`` carry a
+    # row, and ``child_status`` (a ``read=True`` GET) for the reason ``snapshot``
+    # and ``history`` do: a read under the door is still under the door. The
+    # bodies are the smallest payload each route VALIDATES (``child_message``
+    # is ``Prompt`` verbatim, like the ``prompt`` row; ``child_model`` needs a
+    # pair or an effort; ``child_recall`` needs the queued ``command_id``), so
+    # the request reaches the door instead of proving nothing with a 422.
+    # ``child_message`` journals its receipt under ``<session>:child:<request>``
+    # AFTER the door, which the receipt assertion below is what proves.
+    _DoorRoute(
+        "child_message",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/children/abcdef012345/messages",
+        {"request_id": "01234567-89ab-cdef-0123-456789abcdef", "text": "hello"},
+    ),
+    _DoorRoute(
+        "child_model",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/children/abcdef012345/model",
+        {"request_id": "01234567-89ab-cdef-0123-456789abcdef", "effort": "hi"},
+    ),
+    _DoorRoute(
+        "child_recall",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/children/abcdef012345/recall",
+        {"request_id": "01234567-89ab-cdef-0123-456789abcdef", "command_id": "steer-1"},
+    ),
+    _DoorRoute(
+        "child_pause",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/children/abcdef012345/pause",
+        {"request_id": "01234567-89ab-cdef-0123-456789abcdef"},
+    ),
+    _DoorRoute(
+        "child_status",
+        "GET",
+        "/v1/desktop/sessions/{session_id}/children/abcdef012345/status",
+    ),
 )
 
 #: Routes that refuse WITHOUT the door, because they never take a bridge: a

@@ -1213,6 +1213,10 @@ _PAYLOAD_OPS = {
     "register_secret_redaction",
     "history_page",
     "frontend_sync",
+    # The subagent composer's on-demand snapshot (docs/SUBAGENT_COMPOSER.md
+    # §3.5): its answer IS data (model, effort rungs, liveness), like
+    # ``job_trajectory``. Additive: an older runtime answers ``unknown op``.
+    "child_status",
     "record_shell",
 }
 
@@ -2227,6 +2231,42 @@ def receives_bridge_meta(target: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return "bridge_meta" in parameters
+
+
+#: The receipt half of the operator→subagent family (docs/SUBAGENT_COMPOSER.md
+#: §3.3); ``child_status`` is its payload op and rides ``_PAYLOAD_OPS``.
+_CHILD_RECEIPT_OPS: frozenset[str] = frozenset(
+    {"child_input", "child_set_model", "child_recall", "child_pause"}
+)
+
+
+def _child_ack(outcome: Any) -> Any:
+    """Fold a child op's dict answer into an :class:`AckDetail`.
+
+    The handle answers ``{detail, job_id, outcome, ...}``; the ack frame needs
+    ``detail`` as its sentence and the rest as additive frame fields (the
+    contract's ``job_id``/``outcome``/``resumed_from``). A bare string passes
+    through unchanged.
+    """
+    if not isinstance(outcome, dict):
+        return outcome
+    rest = {key: value for key, value in outcome.items() if key != "detail"}
+    return AckDetail(detail=str(outcome.get("detail", "") or ""), attention={}, fields=rest)
+
+
+def _operator_actor_for(authority: "_ConnectionAuthority") -> str:
+    """The ``by=`` token a composer-issued stop/pause stamps on the record.
+
+    ``operator-<surface>`` so the record and the stop receipt name WHICH
+    surface pressed Stop (``tools/builtin._ACTOR_LABELS`` renders the family
+    as "you"); a connection with no origin reads plain ``operator``.
+    """
+    return _operator_actor_for_surface(getattr(authority, "input_surface", "") or "")
+
+
+def _operator_actor_for_surface(surface: str) -> str:
+    """:func:`_operator_actor_for` from the resolved input surface alone."""
+    return f"operator-{surface}" if surface and surface != "unknown" else "operator"
 
 
 def _ack_frame_parts(outcome: Any) -> tuple[str, dict[str, Any]]:
@@ -8273,6 +8313,14 @@ class RuntimeServer:
                     # this connection would be refused, and must not deny one it
                     # could carry.
                     may_loosen=self._connection_may_loosen(frame, conn),
+                    actor=_operator_actor_for_surface(
+                        _input_surface_for(
+                            declared_origin=conn.origin,
+                            kind=conn.kind,
+                            locality=conn.locality,
+                            surface=conn.surface,
+                        )
+                    ),
                 )
                 if _is_switch_frame(frame):
                     self._switch_revision += 1
@@ -8407,6 +8455,23 @@ class RuntimeServer:
 
             frame = {"op": "error", "req": req, "message": bounded_error_message(str(exc))}
             from local_operator.model.configure import ModelSelectionRefused
+            from local_operator.session.errors import ChildInputRefused
+
+            if isinstance(exc, ChildInputRefused):
+                # The child-op family (docs/SUBAGENT_COMPOSER.md §3.3): ``code``
+                # is the contract's additive token field and ``resumable`` the
+                # one fact the composer needs to offer "send to resume".
+                # ``error_code`` rides too so an attach client's generic decoder
+                # (``admission_error``) rebuilds the typed exception.
+                frame["error_code"] = exc.error_code
+                frame["code"] = exc.code
+                frame["resumable"] = exc.resumable
+                if exc.job_id:
+                    frame["job_id"] = exc.job_id
+            elif isinstance(exc, AttachmentMissing):
+                # The same family's ``attachment_missing`` arm, on the class the
+                # parent's prompt/steer already raise.
+                frame["code"] = exc.code
 
             if isinstance(exc, ModelSelectionRefused):
                 # WHICH selection refusal, as the validator's own stable code
@@ -10352,8 +10417,84 @@ class RuntimeServer:
             job_id = str(frame.get("job_id") or "")
             if not job_id:
                 raise ValueError("job_id must be a non-empty string")
-            typed_cancel = cast(Callable[[str], Awaitable[str]], cancel_job)
-            return await typed_cancel(job_id)
+            cancel_fields: dict[str, Any] = {}
+            if "by" in inspect.signature(cancel_job).parameters:
+                # Stop attribution for task rows (docs/SUBAGENT_COMPOSER.md
+                # §3.3): the connection's surface is the actor the record and
+                # the stop receipt name. Probed, so a reduced handle keeps its
+                # one-argument shape.
+                cancel_fields["by"] = _operator_actor_for(authority)
+            return await cast(Callable[..., Awaitable[Any]], cancel_job)(job_id, **cancel_fields)
+        if op in _CHILD_RECEIPT_OPS:
+            # THE OPERATOR→SUBAGENT FAMILY (docs/SUBAGENT_COMPOSER.md §3.3).
+            # Job-addressed ops on the parent runtime, implemented once in
+            # ``SubagentComms`` and reached here by every surface (TUI attach,
+            # desktop bridge, phone relay, mesh peer). getattr-probed like
+            # ``job_cancel``: an older owner answers ``unknown op`` and each
+            # client renders "this runtime predates subagent messaging".
+            # Additive — no ``PROTOCOL_VERSION`` move. ``child_status`` is the
+            # family's payload op and lives in ``_dispatch_payload``.
+            probe = getattr(h, op, None)
+            if not callable(probe):
+                raise ValueError("this session cannot message subagents; update the owner")
+            # ``callable()`` narrows to ``(...) -> object``; every handle method
+            # in this family is a coroutine (``ServingSessionHandle``), so the
+            # cast states the awaitable shape the arms below rely on.
+            method = cast(Callable[..., Awaitable[Any]], probe)
+            job_id = str(frame.get("job_id") or "")
+            if not job_id:
+                raise ValueError("job_id must be a non-empty string")
+            if op == "child_recall":
+                return await method(job_id, str(frame.get("command_id") or ""))
+            if op == "child_pause":
+                return _child_ack(
+                    await method(
+                        job_id,
+                        reason=str(frame.get("reason") or ""),
+                        by=_operator_actor_for(authority),
+                    )
+                )
+            if op == "child_set_model":
+                return _child_ack(
+                    await method(
+                        job_id,
+                        provider=frame.get("provider"),
+                        model_id=frame.get("model_id"),
+                        effort=frame.get("effort"),
+                    )
+                )
+            # child_input: the connection's facts ride exactly as ``prompt``'s
+            # do — ``input_surface`` (ADR 0009), ``owner_typed`` (a remote
+            # connection is the user's turn but not the owner typing here),
+            # ``mesh_origin`` (the receiver-minted stamp). The bridge taint on
+            # the row is the CONNECTION's, never the parent's (§8); see the
+            # handle for why a composer connection is always clean.
+            parameters = inspect.signature(method).parameters
+            fields: dict[str, Any] = {
+                "command_id": frame.get("command_id"),
+                "images": frame.get("images"),
+                "audio": frame.get("audio"),
+                "files": frame.get("files"),
+                "input_mode": frame.get("input_mode") or None,
+                "input_path": frame.get("input_path") or None,
+                "delivery": frame.get("delivery") or None,
+                "resume": frame.get("resume") is True,
+                "model": frame.get("model") or None,
+            }
+            if authority.locality != "local" and "owner_typed" in parameters:
+                fields["owner_typed"] = False
+            stamp = authority.mesh_origin()
+            if stamp is not None and "mesh_origin" in parameters:
+                fields["mesh_origin"] = stamp
+            if authority.input_surface and "input_surface" in parameters:
+                fields["input_surface"] = authority.input_surface
+            if "inline_ui" in parameters and authority.input_surface in {
+                "desktop",
+                "mobile",
+                "tui",
+            }:
+                fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
+            return _child_ack(await method(job_id, str(frame.get("text") or ""), **fields))
         raise ValueError(f"unknown op: {op!r}")
 
     async def _dispatch_payload(
@@ -10369,8 +10510,14 @@ class RuntimeServer:
         capabilities: frozenset[str] = frozenset(),
         may_loosen: bool | None = None,
         peer_cycle_capable: bool = False,
+        actor: str | None = None,
     ) -> Any:
         """Structured-answer ops: the return value becomes the ``result`` data.
+
+        ``actor`` is the connection's ``operator-<surface>`` token (the one
+        ``job_cancel`` stamps as ``by=``), read off the connection by the reader
+        loop for the same reason ``locality`` is; a routed ``/jobs cancel`` on a
+        task row stamps it as the record's ``ended_by``.
 
         ``consumers`` is the calling connection's declared
         ``slash_consumers`` set (``None`` when the auth frame omitted it),
@@ -10462,6 +10609,12 @@ class RuntimeServer:
                 # when literally ``true``. Absent means "not acknowledged",
                 # which refuses a loosening for a latched conversation.
                 kwargs["bridge_ack"] = True
+            if actor is not None and _accepts_kw(run, "actor"):
+                # Stop attribution for ``/jobs cancel`` on a task row: the
+                # same ``operator-<surface>`` token ``job_cancel`` stamps, read
+                # off the connection because only the connection knows which
+                # composer pressed Stop (docs/SUBAGENT_COMPOSER.md §3.4).
+                kwargs["actor"] = actor
             # The settings switch's identity, so the owner can publish its
             # outcome as ``settings_result`` (a ``defer_ok`` ack may have
             # answered before it landed). Same optional probe as above.
@@ -10794,6 +10947,19 @@ class RuntimeServer:
             requested = int(frame.get("limit") or _TRAJECTORY_PAGE_MAX)
             limit = max(1, min(requested, _TRAJECTORY_PAGE_MAX))
             result = fetch(job_id, offset, limit)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        if op == "child_status":
+            # The subagent composer's snapshot (docs/SUBAGENT_COMPOSER.md §3.5),
+            # probed like ``job_trajectory`` so an older owner answers unknown-op.
+            status: Any = getattr(h, "child_status", None)
+            if not callable(status):
+                raise ValueError("this session cannot message subagents; update the owner")
+            job_id = str(frame.get("job_id") or "")
+            if not job_id:
+                raise ValueError("job_id must be a non-empty string")
+            result = status(job_id)
             if inspect.isawaitable(result):
                 result = await result
             return result

@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "آپ",
+  "tui.subagent_composer.note.live": "اس ذیلی ایجنٹ کو لکھیں · esc قطار کی ہدایت واپس لیتا ہے",
+  "tui.subagent_composer.note.paused": "رکا ہوا — بھیجنے سے یہ ذیلی ایجنٹ دوبارہ چلے گا",
+  "tui.subagent_composer.note.pending": "شروع ہونے تک قطار میں",
+  "tui.subagent_composer.note.settled": "بھیجنے سے یہ ذیلی ایجنٹ دوبارہ چلے گا",
+  "tui.subagent_composer.note.unsupported": "یہ رن ٹائم ذیلی ایجنٹ پیغام رسانی سے پرانا ہے",
+  "tui.subagent_composer.placeholder": "{label} کو پیغام لکھیں…",
+  "tui.subagent_composer.receipt.injected": "{label} کو ہدایت بھیج دی گئی — اگلے قدم پر پہنچے گی",
+  "tui.subagent_composer.receipt.paused": "{label} رک گیا — دوبارہ چلانے کے لیے پیغام بھیجیں",
+  "tui.subagent_composer.receipt.queued": "{label} کے شروع ہونے تک قطار میں",
+  "tui.subagent_composer.receipt.resumed": "{label} آپ کے پیغام کے ساتھ دوبارہ چل پڑا",
+  "tui.subagent_composer.refused.child_not_live": "{label} نہیں چل رہا — دوبارہ چلانے کے لیے enter پھر دبائیں",
+  "tui.subagent_composer.refused.generic": "{label} نے پیغام مسترد کر دیا: {detail}",
+  "tui.subagent_composer.refused.model": "{label} نے ماڈل کی تبدیلی مسترد کر دی: {detail}",
+  "tui.subagent_composer.model.effort_set": "{label} کی استدلالی کوشش: {effort}",
+  "tui.subagent_composer.model.effort_listing": "{label} کی استدلالی کوشش: {current} — درجے: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} استدلالی کوشش کے درجے قبول نہیں کرتا",
+  "tui.subagent_composer.model.switched": "{label} کا ماڈل: {model}"
+}

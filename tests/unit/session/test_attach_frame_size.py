@@ -1009,6 +1009,26 @@ _BOUNDED_JOB_FIELDS = {
         "one model selector stamped at registration; omitted on the wire when "
         "unset (see _elide_row_facts_in_place), never growing with use"
     ),
+    # The subagent composer's live facts (docs/SUBAGENT_COMPOSER.md §3.5),
+    # stamped by ``_with_lineage`` from comms. Three fixed-width bools and one
+    # small int: none can grow with conversation length or child count — a
+    # bool is 4-5 B whatever the session did, and ``queued_steers`` counts the
+    # child's bounded steering queue, not its history. MEASURED on this head:
+    # +79 B per row with the wire's separators (3,051 -> 3,122 B compact; the
+    # PR body's 77 B/row = +3,850 B on a 50-row roster, 3.96 % of
+    # ``_MAX_LINE_BYTES``). At the all-year guard's worst case (200 released
+    # rows) ``jobs`` grew 624,693 -> 640,493 B and the residual budget paid for
+    # it (``usage_components`` 48,504 -> 33,024 B), so the released arm moved
+    # only 1,048,240 -> 1,048,560 B — still 16 B UNDER the 1 MiB line and
+    # 2,193 B under the ceiling, so ``_RELEASED_ARM_PRE_EXISTING_EXCESS_BYTES``
+    # is NOT re-derived (it is a ceiling; the comment on it forbids spending
+    # headroom). The 320 B that did not yield is the next editor's problem to
+    # know about: a frame-level field over +16 B now crosses the line into the
+    # pre-existing allowance.
+    "streaming": "bool",
+    "queued_steers": "int: the child's bounded steering queue depth, not a history",
+    "input_ready": "bool",
+    "paused": "bool",
 }
 
 #: Row fields bounded by THIS module, each of which the frame guard must

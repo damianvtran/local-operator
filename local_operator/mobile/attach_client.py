@@ -1908,6 +1908,11 @@ class AttachClient:
             # field carriage as ``error_model``: the sentence is rebuilt here
             # around the sanitised value.
             filename=reply.get("error_name"),
+            # The child-op family's token and resumable flag (contract §3.3),
+            # rebuilt into ``ChildInputRefused`` from the closed set.
+            child_code=reply.get("code"),
+            resumable=reply.get("resumable"),
+            job_id=reply.get("job_id"),
         )
         if known is not None:
             raise known
@@ -2734,6 +2739,97 @@ class AttachClient:
     async def unwatch_job(self, job_id: str) -> str:
         """Stop receiving one job's trajectory appends (the page closed)."""
         return await self._request("unwatch_job", job_id=job_id)
+
+    # -- operator → subagent composer (docs/SUBAGENT_COMPOSER.md §3.3) -----------
+
+    async def child_input(
+        self,
+        job_id: str,
+        text: str,
+        *,
+        command_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
+        audio: list[dict[str, str]] | None = None,
+        files: list[dict[str, Any]] | None = None,
+        input_mode: str = "",
+        input_path: str = "",
+        delivery: str = "",
+        resume: bool = False,
+        model: str | None = None,
+        inline_ui: bool = False,
+    ) -> dict[str, Any]:
+        """Message ONE subagent as the operator; returns the ack frame's facts.
+
+        ``{"detail", "job_id", "outcome", "resumed_from"?}`` — ``job_id`` is
+        canonical AFTER the call (a resume answers the NEW id). A settled child
+        without ``resume`` raises ``ChildInputRefused(code="child_not_live",
+        resumable=…)``; an owner that predates the family raises the generic
+        unknown-op ``RuntimeError`` the caller renders as "unsupported".
+        """
+        fields: dict[str, Any] = dict(self._annotation_fields(input_mode, input_path))
+        if inline_ui is True:
+            fields["inline_ui"] = True
+        if resume:
+            fields["resume"] = True
+        if model:
+            fields["model"] = model
+        if audio:
+            fields["audio"] = list(audio)
+        if files:
+            fields["files"] = list(files)
+        reply = await self._request_frame(
+            "child_input",
+            job_id=job_id,
+            command_id=command_id or str(uuid.uuid4()),
+            text=text,
+            images=list(images or []),
+            **fields,
+            **self._delivery_fields(delivery),
+        )
+        self._raise_for_reply_error(reply)
+        return {
+            key: reply[key]
+            for key in ("detail", "job_id", "outcome", "resumed_from")
+            if key in reply
+        }
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        """``/model`` or ``/effort`` on ONE subagent, as the operator."""
+        fields: dict[str, Any] = {}
+        if provider and model_id:
+            fields["provider"] = provider
+            fields["model_id"] = model_id
+        if effort:
+            fields["effort"] = effort
+        reply = await self._request_frame("child_set_model", job_id=job_id, **fields)
+        self._raise_for_reply_error(reply)
+        return {
+            key: reply[key]
+            for key in ("detail", "model_label", "effort", "effort_choices")
+            if key in reply
+        }
+
+    async def child_recall(self, job_id: str, command_id: str) -> str:
+        """Esc on a queued operator steer to a child; the owner's verdict line."""
+        return await self._request("child_recall", job_id=job_id, command_id=command_id)
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        """The composer's Stop on a child: pause, resumable."""
+        fields: dict[str, Any] = {"reason": reason} if reason else {}
+        reply = await self._request_frame("child_pause", job_id=job_id, **fields)
+        self._raise_for_reply_error(reply)
+        return {key: reply[key] for key in ("detail", "job_id", "outcome") if key in reply}
+
+    async def child_status(self, job_id: str) -> Any:
+        """The composer's on-demand snapshot (model, effort rungs, liveness)."""
+        return await self._request_payload("child_status", job_id=job_id)
 
     async def slash(
         self,
