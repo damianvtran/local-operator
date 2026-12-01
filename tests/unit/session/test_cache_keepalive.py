@@ -441,6 +441,149 @@ async def test_a_turn_ending_on_a_todo_reminder_still_pings(tmp_path, relaunch: 
 
 
 @pytest.mark.asyncio
+async def test_a_state_delta_journalled_ahead_of_its_reply_still_pings(tmp_path) -> None:
+    """Review R1-2: the measured swap, with the ids hashed in order.
+
+    The todo continuation commits a ``session_state`` delta before the reply
+    it follows in memory is journalled, so the live list and the transcript's
+    replay hold the same rows in different orders (the chief of staff's 1,119
+    ids, two adjacent swapped). Both ends hash the replay, so the relaunched
+    runtime the fire runs in still matches without an order-free hash.
+    """
+    from local_operator.tools import builtin
+
+    session_id = "keepalive-swap"
+    calls = {"n": 0}
+
+    def blocks(model_label: str = "") -> list[str]:
+        # The state moves once, between the turn's last call and the todo
+        # continuation, as an operator's goal edit or a new ask would.
+        calls["n"] += 1
+        return ["standing instructions", "tools", "environment", "g" if calls["n"] < 3 else "g2"]
+
+    setattr(blocks, "append_only_state", True)
+    nudged = _signed(4, read=CONTEXT_READ + TAIL_WRITE, write_1h=40, tool=False)
+    wire = Wire([*TURN, nudged, PING])
+
+    def build() -> Session:
+        return Session(
+            model=THINKING_SPEC,
+            stream_fn=wire,
+            tools=[_bash()],
+            transcript=Transcript(tmp_path / "sess"),
+            system_blocks_provider=blocks,
+            session_id=session_id,
+        )
+
+    builtin.TODO_STORE[session_id] = [{"text": "check the deploy", "status": "pending"}]
+    session = build()
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        replayed = [m.id for m in session._transcript.build_llm_history()]
+        live = [m.id for m in session._context.messages if m.id in set(replayed)]
+        assert sorted(live) == sorted(replayed) and live != replayed, "the swap is reproduced"
+        await session.dispose()
+        session = build()
+        (row,) = _keepalive_rows(session)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None and record["outcome"] == "sent", record
+        assert len(wire.bodies) == 4 and wire.requests[3].purpose == "cache_keepalive"
+    finally:
+        builtin.TODO_STORE.pop(session_id, None)
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notice", ["mcp_recovery", "credential"])
+async def test_a_live_only_notice_mid_day_still_pings_after_a_relaunch(
+    tmp_path, notice: str
+) -> None:
+    """Review R1-1: an MCP recovery or a credential notice is never journalled.
+
+    Both enter the live context and are deliberately not persisted, so a digest
+    over the live list could never be matched by the relaunched runtime the
+    fire runs in: an MCP grant that expires and recovers during the day ended
+    every overnight chain on ``prefix_changed``. The digest reads the
+    transcript's projection instead, which no live-only kind can enter.
+    """
+    from local_operator.harness.message_types import (
+        SESSION_CREDENTIAL_MESSAGE_TYPE,
+        SESSION_MCP_RECOVERY_MESSAGE_TYPE,
+    )
+
+    second = _signed(3, read=CONTEXT_READ + TAIL_WRITE, write_1h=40, tool=False)
+    ping = _signed(4, read=CONTEXT_READ + TAIL_WRITE + 40, write_1h=60, tool=False)
+    wire = Wire([*TURN, second, ping])
+    state = {"goal": "g"}
+    session = _session(tmp_path, wire, state)
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        if notice == "mcp_recovery":
+            await session.journal_mcp_recovery("minerva-qa", 7)
+            custom_type = SESSION_MCP_RECOVERY_MESSAGE_TYPE
+        else:
+            session.journal_credential_change("DEPLOY_TOKEN")
+            custom_type = SESSION_CREDENTIAL_MESSAGE_TYPE
+        await _drain(session)
+        await session.prompt("again")
+        await _drain(session)
+        assert any(
+            getattr(m, "custom_type", "") == custom_type for m in session._context.messages
+        ), "the notice reached the live context, as in production"
+        assert all(
+            e.payload.get("custom_type") != custom_type for e in session._transcript.entries()
+        ), "and was never journalled"
+        await session.dispose()
+        session = _session(tmp_path, wire, state)
+        (row,) = _keepalive_rows(session)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None and record["outcome"] == "sent", record
+        assert len(wire.bodies) == 4 and wire.requests[3].purpose == "cache_keepalive"
+    finally:
+        await session.dispose()
+
+
+def test_the_fire_record_is_bookkeeping() -> None:
+    """Review R1-3: an overnight fire must not move the session's activity clock.
+
+    The literal in ``transcript.BOOKKEEPING_CUSTOM_TYPES`` is pinned against the
+    writer's constant (the transcript module does not import the compaction
+    package).
+    """
+    from local_operator.session.transcript import BOOKKEEPING_CUSTOM_TYPES
+
+    assert keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE in BOOKKEEPING_CUSTOM_TYPES
+
+
+@pytest.mark.asyncio
+async def test_a_fire_record_keeps_the_transcript_mtime(tmp_path) -> None:
+    import os
+
+    wire = Wire([*TURN])
+    session = _session(tmp_path, wire, {"goal": "g"})
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        (row,) = _keepalive_rows(session)
+        path = tmp_path / "sess" / "transcript.jsonl"
+        past = time.time() - 3600
+        os.utime(path, (past, past))
+        before = path.stat().st_mtime_ns
+        size = path.stat().st_size
+        await session._record_keepalive_fire(row, "not_sent", "prefix_changed")
+        assert path.stat().st_size > size, "the record was written"
+        assert path.stat().st_mtime_ns == before
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("relaunch", [False, True])
 async def test_a_peer_message_appended_after_the_arm_still_pings(tmp_path, relaunch: bool) -> None:
     """The regression: a quiet peer message between arm and fire is uncached tail.

@@ -145,21 +145,18 @@ def test_prefix_digest_tracks_system_tools_and_history_ids() -> None:
     assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], ["m1"])
 
 
-def test_prefix_digest_ignores_journal_order_of_the_same_rows() -> None:
-    """A resume orders rows by journal time, the live context by append time.
+def test_prefix_digest_is_order_sensitive() -> None:
+    """Review R1-2: both ends hash the same journal-ordered projection.
 
-    A turn's ``session_state`` record is journalled before the reply it follows
-    in memory, so the relaunched runtime the fire runs in sees the same ids
-    permuted at the tail; the in-order hash refused every such fire.
+    So a permutation of the same rows is a real change to the cached bytes and
+    refuses, rather than buying a full write the ping's ``low_read`` check
+    only notices afterwards.
     """
-    live = ["m0", "state-1", "reply", "state-2", "reply-2"]
-    replayed = ["m0", "state-1", "state-2", "reply", "reply-2"]
+    journal = ["m0", "state-1", "state-2", "reply", "reply-2"]
+    swapped = ["m0", "state-1", "reply", "state-2", "reply-2"]
     tools = [_tool("bash")]
-    assert keepalive.prefix_digest(["a"], tools, live) == keepalive.prefix_digest(
-        ["a"], tools, replayed
-    )
-    assert keepalive.prefix_digest(["a"], tools, live) != keepalive.prefix_digest(
-        ["a"], tools, [*replayed[:-1], "other"]
+    assert keepalive.prefix_digest(["a"], tools, journal) != keepalive.prefix_digest(
+        ["a"], tools, swapped
     )
 
 

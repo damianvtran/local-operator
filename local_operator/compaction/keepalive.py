@@ -38,8 +38,8 @@ __all__ = [
     "KEEPALIVE_KIND",
     "KEEPALIVE_LEAD_S",
     "KEEPALIVE_MAX_TOKENS",
-    "KEEPALIVE_PING_TIMEOUT_S",
     "KEEPALIVE_PING_INTERVAL_S",
+    "KEEPALIVE_PING_TIMEOUT_S",
     "KEEPALIVE_PURPOSE",
     "KEEPALIVE_ROW_PREFIX",
     "KEEPALIVE_TTL_S",
@@ -126,10 +126,10 @@ def prefix_digest(
 ) -> str:
     """sha256 over what the cached prefix is made of: system, tools, history ids.
 
-    ``message_ids`` is the id of every message the arm saw that a resume
-    replays (``""`` for one without an id, so it still counts; the caller drops
-    rows that are never journalled, see ``Session._keepalive_prefix_digest``),
-    in context order. The row stores the digest AND
+    ``message_ids`` is the id of every message in the transcript's replay of
+    the context (``""`` for one without an id, so it still counts; see
+    ``Session._keepalive_prefix_digest`` for why the replay and not the live
+    list), in journal order. The row stores the digest AND
     that count; the fire hashes only its context's FIRST ``count`` ids. A
     message appended since (a quiet peer message, which never runs a turn) is
     therefore not part of the comparison: the ping sends it as uncached tail
@@ -145,17 +145,8 @@ def prefix_digest(
     are reduced to their wire fields; ``execute`` and other callables never
     reach the provider and are not stable across processes.
 
-    The ids are hashed as a SORTED multiset, not in order. The arm reads the
-    live context, and the fire (in a relaunched runtime) reads the context a
-    resume rebuilds from the transcript, which orders rows by when they were
-    JOURNALLED: a turn's ``session_state`` record is journalled before the
-    assistant reply it follows in memory, so the two orders differ at the tail
-    (measured on a copy of the chief-of-staff transcript, 2026-12-01: same 1,119
-    ids, two adjacent rows swapped, every fire refused ``prefix_changed``).
-    Removing, replacing or adding an id inside the span still changes the
-    digest; only a permutation of the same rows does not, and the ping's own
-    ``read * 2 < context`` check bounds what a real reorder could cost to one
-    write.
+    The ids are hashed IN ORDER: both ends read the same journal-ordered
+    projection, so a reorder is a real change to the prefix and refuses.
     """
     wire_tools = [
         {
@@ -171,7 +162,7 @@ def prefix_digest(
             "tools": wire_tools,
             # A key the pre-split digest never used, so a row armed by that
             # build can never compare equal here: it refuses once and clears.
-            "message_ids": sorted(message_ids),
+            "message_ids": list(message_ids),
         },
         sort_keys=True,
         default=str,

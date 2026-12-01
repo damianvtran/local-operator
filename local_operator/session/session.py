@@ -2677,30 +2677,6 @@ def _is_persistable_message(message: AgentMessage) -> bool:
     return not message.id.startswith(PRESERVED_TURN_ELISION_ID_PREFIX)
 
 
-def _replayed_on_resume(message: AgentMessage) -> bool:
-    """Whether a resumed runtime's context holds ``message`` again.
-
-    The cache keep-alive's question, and narrower than
-    :func:`_is_persistable_message`: peer, bridge and wake rows are journalled
-    by their own writers, and the compaction marker, elision and carried tier
-    are re-synthesized from the marker, so all of those come back. What never
-    comes back are the rows that live only in memory by design: the todo and
-    project continuation reminders and a transient fallback's model-switch
-    record. The chief of staff almost always has open todos, so her turns end
-    with a reminder in the live context; an arm that hashed it could never be
-    matched by the relaunched runtime the fire runs in (measured 2026-12-01:
-    three overnight fires, all ``prefix_changed``).
-    """
-    if not isinstance(message, CustomMessage):
-        return True
-    if message.custom_type in (TODO_REMINDER_MESSAGE_TYPE, PROJECT_REMINDER_MESSAGE_TYPE):
-        return False
-    return not (
-        message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE
-        and bool(message.details.get("transient"))
-    )
-
-
 def _stamped_todo_fingerprint(details: Mapping[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
     """The todo fingerprint a reminder was built from, normalized for compare.
 
@@ -33017,14 +32993,22 @@ class Session:
         ``keepalive.prefix_digest``). A context now SHORTER than that count
         lost part of the cached span: ``None``, which refuses.
 
-        Both ends hash only the rows a resume replays (:func:`_replayed_on_resume`),
-        and ``count`` counts those: the fire almost always runs in a relaunched
-        runtime, which never holds the arm's in-memory-only rows.
+        Both ends hash the TRANSCRIPT's projection (``build_llm_history``, the
+        replay a resume builds its context from), never the live list, and
+        ``count`` counts its rows. The fire almost always runs in a relaunched
+        runtime, which holds exactly that projection: none of the live-only rows
+        (todo/project reminders, a transient model switch, MCP recovery and
+        credential notices, any future one), and rows in JOURNAL order, which
+        differs from the live order where a continuation's ``session_state`` is
+        journalled ahead of the reply it follows in memory. Measured 2026-12-01:
+        three overnight fires, all ``prefix_changed``. One projection on both
+        sides covers every such row without enumerating kinds, and keeps the
+        ids ordered.
         """
         from local_operator.compaction import keepalive
 
         _desired, blocks = await self._read_only_system_blocks()
-        messages = [m for m in self._context.messages if _replayed_on_resume(m)]
+        messages = self._transcript.build_llm_history()
         if count is None:
             count = len(messages)
         elif len(messages) < count:
@@ -33354,7 +33338,11 @@ class Session:
             **extra,
         }
         try:
-            await self._transcript.append_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE, payload)
+            # Bookkeeping: an overnight fire is not operator activity, so it
+            # must not re-rank the session or reset its cleanup age.
+            await self._transcript.append_custom(
+                keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE, payload, preserve_mtime=True
+            )
         except Exception:  # noqa: BLE001 - a record must never change the fire's outcome
             logger.warning("cache keep-alive %s: could not record the outcome", row.id)
 
