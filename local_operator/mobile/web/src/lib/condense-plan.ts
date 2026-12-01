@@ -2304,14 +2304,14 @@ function planRun(
 	/*
 	 * Distinguish segmentActive (`activeHere`) from enclosing `turnActive`
 	 * (`runTurnActive`): while the enclosing tail turn is still in flight
-	 * (including across mid-turn commentary or a pinned artifact), earlier
-	 * settled tool groups in that same turn render dimmed without shimmer/timer
-	 * while retaining their present-tense intent until the turn finishes and
+	 * (including across mid-turn commentary, a pinned artifact, or a paused
+	 * approval gate where `activeBlocked` suppresses the shimmer/timer), tool
+	 * groups in that open cycle render dimmed without shimmer/timer while
+	 * retaining their present-tense intent until the turn finishes and
 	 * transitions strictly to past tense.
 	 */
 	const runTurnActive =
 		run.endIndex === rows.length - 1 &&
-		!activeBlocked &&
 		(activeTurn || runStatesItsOwnLiveness(records));
 
 	const segments: SegmentPlan[] = partition.segments.map(

@@ -5,6 +5,8 @@
  * stability, live elapsed timer (>= 10s), failed-tool rollup, and bottom
  * WorkingLine yielding.
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,7 +18,7 @@ import {
 import { LIVE_ELAPSED_THRESHOLD_S } from "./components/condense-rows";
 import { Transcript } from "./components/transcript";
 import { WorkingLine } from "./components/working-line";
-import { hasActiveToolGroup } from "./lib/condense-view";
+import { composeCondensedEntries } from "./lib/condense-view";
 import { buildToolGroupHeader, formatCompactDuration } from "./lib/tool-group-header";
 import type { TranscriptEntry } from "./types";
 
@@ -454,9 +456,12 @@ describe("Transcript integration: 3-state tense transitions, failed-tool rollup,
 		const { container } = render(<Transcript pid="s1" entries={entries} />);
 		// Image `read` did NOT split the tool group: all 3 tools sit in ONE bar!
 		expect(container.querySelectorAll("[data-condensed-turn]")).toHaveLength(1);
-		// Compact horizontal thumbnail preview strip renders beneath the collapsed bar.
+		// Compact horizontal thumbnail preview strip renders beneath the collapsed bar
+		// with tight top grouping (`-mt-1`) and generous bottom clearance (`pb-2`, D1).
 		const strip = container.querySelector("[data-tool-group-thumbs]")!;
 		expect(strip).not.toBeNull();
+		expect(strip.className).toContain("-mt-1");
+		expect(strip.className).toContain("pb-2");
 		const thumbButton = strip.querySelector<HTMLButtonElement>("button")!;
 		expect(thumbButton).not.toBeNull();
 		expect(thumbButton.className).toContain("h-11");
@@ -668,21 +673,21 @@ describe("WorkingLine yielding & hasActiveToolGroup", () => {
 			user("u1", "Check"),
 			tool("t1", "read", { tool_state: "running", intent: "Reading file" }),
 		];
-		expect(hasActiveToolGroup(activeEntries, { live: true, activeTurn: true })).toBe(true);
+		expect(composeCondensedEntries(activeEntries, { live: true }).hasActiveToolGroup).toBe(true);
 
 		// Before tool #1: no active tool group yet -> WorkingLine keeps ownership.
-		expect(hasActiveToolGroup([user("u1", "Check")], { live: true, activeTurn: true })).toBe(false);
+		expect(composeCondensedEntries([user("u1", "Check")], { live: true }).hasActiveToolGroup).toBe(false);
 
 		// Streaming assistant prose after tools -> prose owns the tail, not a tool bar.
 		expect(
-			hasActiveToolGroup(
+			composeCondensedEntries(
 				[
 					user("u1", "Check"),
 					tool("t1", "read", { tool_state: "done", intent: "Reading file" }),
 					answer("a1", "Here is what I found...", { final: false }),
 				],
 				{ live: true, activeTurn: true },
-			),
+			).hasActiveToolGroup,
 		).toBe(false);
 	});
 
@@ -706,5 +711,196 @@ describe("WorkingLine yielding & hasActiveToolGroup", () => {
 			<WorkingLine activity="Running tests" startedS={Math.floor(Date.now() / 1000) - 20} yieldActivity />,
 		);
 		expect(sub.innerHTML).toBe("");
+	});
+
+	it("yields neither working line when the rendered live tail is a quiet group (R-MAJOR-3)", () => {
+		const entries: TranscriptEntry[] = [
+			user("u1", "Monitor peers"),
+			answer("a1", "Standing by."),
+			peer("p1", "ping 1", "Peer A"),
+			tool("t1", "no_reply", { tool_state: "done", summary: "quiet" }),
+			peer("p2", "ping 2", "Peer B"),
+			tool("t2", "no_reply", { tool_state: "running", summary: "quiet" }),
+		];
+		// Counterfactual: planning the same wire slice without the scroller's
+		// ownership would suppress the activity, even though no bar will pulse.
+		expect(composeCondensedEntries(entries, { live: true }).hasActiveToolGroup).toBe(true);
+		const { container } = render(
+			<Transcript
+				pid="s1"
+				entries={entries}
+				streaming
+				renderAfterScroller={(yieldActivity) => (
+					<WorkingLine activity="Parent still working" startedS={0} stopPid="s1" yieldActivity={yieldActivity} />
+				)}
+				renderTailContent={(yieldActivity) => (
+					<WorkingLine activity="Child still working" startedS={0} yieldActivity={yieldActivity} />
+				)}
+			/>,
+		);
+		expect(container.querySelector("[data-tool-group-active]")).toBeNull();
+		expect(screen.getByText("Parent still working").closest(".lo-scroll")).toBeNull();
+		expect(screen.getByText("Child still working").closest(".lo-scroll")).not.toBeNull();
+	});
+});
+
+describe("Wave 1 remediation regressions", () => {
+	it("keeps in-flight tools in dimmed present tense while activeBlocked (approval gate open) instead of past tense (R-MAJOR-1)", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+
+		const liveEntries: TranscriptEntry[] = [
+			user("u1", "Deploy"),
+			tool("t1", "bash", {
+				tool_state: "running",
+				summary: "deploy.sh",
+				intent: "Running deploy script",
+			}),
+		];
+		const { container, rerender } = render(
+			<Transcript pid="s1" entries={liveEntries} streaming activeTurn activeBlocked />,
+		);
+		const bar = container.querySelector("[data-condensed-turn]")!;
+		// Blocked on approval: shimmer & live timer are suppressed...
+		expect(bar.getAttribute("data-tool-group-active")).toBeNull();
+		expect(container.querySelector(".lo-intent-shimmer")?.getAttribute("data-active")).toBeNull();
+		// ...yet present-tense intent stays visible (NOT prematurely past-tense "Ran 1 command")!
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe(
+			"Running deploy script",
+		);
+		// Single-step trigger still exposes native hover tooltip text (D2).
+		expect(container.querySelector("[data-condense-header]")?.getAttribute("title")).toBe(
+			"Running deploy script",
+		);
+		act(() => {
+			vi.advanceTimersByTime(15_000);
+		});
+		expect(container.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+		// Once the turn actually finishes, the bar transitions cleanly to past tense.
+		rerender(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					tool("t1", "bash", {
+						tool_state: "done",
+						summary: "deploy.sh",
+						intent: "Running deploy script",
+						elapsed_s: 0.4,
+					}),
+					answer("a1", "Deployed."),
+				]}
+				streaming={false}
+				activeTurn={false}
+				activeBlocked={false}
+			/>,
+		);
+		expect(container.querySelector(".lo-intent-shimmer-base")?.textContent).toBe(
+			"Ran 1 command",
+		);
+	});
+
+	it.each(["prose", "answer"] as const)("keeps the user-opened bar mounted across qg: -> seg: on %s (R-MAJOR-2)", (boundary) => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+
+		const liveEntries: TranscriptEntry[] = [
+			user("u1", "Build"),
+			tool("t1", "bash", {
+				tool_state: "running",
+				summary: "pnpm build",
+				intent: "Building bundle",
+			}),
+		];
+		const { container, rerender } = render(
+			<Transcript pid="s1" entries={liveEntries} streaming activeTurn />,
+		);
+		const liveSeg = container.querySelector("[data-condense-segment]")!;
+		expect(liveSeg.getAttribute("data-condense-segment")).toMatch(/^qg:/);
+		const liveShimmer = container.querySelector(".lo-intent-shimmer")!;
+
+		// User opens the live bar while it is still running.
+		const headerBtn = container.querySelector<HTMLButtonElement>("[data-condense-header]")!;
+		fireEvent.click(headerBtn);
+		expect(headerBtn.getAttribute("aria-expanded")).toBe("true");
+		expect(container.querySelector("[data-tool-group-rail]")).not.toBeNull();
+
+		// Prose or the answer bounds the previously appendable segment.
+		rerender(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Build"),
+					tool("t1", "bash", {
+						tool_state: "done",
+						summary: "pnpm build",
+						intent: "Building bundle",
+						elapsed_s: 12,
+					}),
+					answer("a1", "Build succeeded.", { final: boundary === "answer" }),
+				]}
+				streaming={boundary === "prose"}
+			/>,
+		);
+		const settledSeg = container.querySelector("[data-condense-segment]")!;
+		expect(settledSeg.getAttribute("data-condense-segment")).toMatch(/^seg:/);
+		// Expanded state transferred seamlessly without snapping shut!
+		const settledBtn = container.querySelector<HTMLButtonElement>("[data-condense-header]")!;
+		expect(settledBtn.getAttribute("aria-expanded")).toBe("true");
+		expect(container.querySelector("[data-tool-group-rail]")).not.toBeNull();
+		// Same mounted DOM node allows the 200ms exit cross-fade to run cleanly.
+		expect(container.querySelector(".lo-intent-shimmer")).toBe(liveShimmer);
+		expect(container.querySelector(".lo-intent-shimmer-wave")?.getAttribute("data-run")).toBe(
+			"true",
+		);
+		act(() => {
+			vi.advanceTimersByTime(EXIT_FADE_MS + 10);
+		});
+		expect(container.querySelector(".lo-intent-shimmer-wave")?.getAttribute("data-run")).toBeNull();
+
+		// User can still collapse the transferred settled bar with one click.
+		fireEvent.click(settledBtn);
+		expect(settledBtn.getAttribute("aria-expanded")).toBe("false");
+		expect(container.querySelector("[data-tool-group-rail]")).toBeNull();
+	});
+
+	it("withholds live elapsed timer on head-cut partial:true active segments (R-MAJOR-4)", () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+
+		// No opening user row + `hasOlder`: head-cut partial segment (`facts.partial === true`).
+		const entries: TranscriptEntry[] = [
+			tool("t1", "bash", {
+				tool_state: "running",
+				summary: "pytest",
+				intent: "Running tests",
+				elapsed_s: 25,
+			}),
+		];
+		const { container } = render(
+			<Transcript
+				pid="s1"
+				entries={entries}
+				streaming
+				activeTurn
+				hasOlder
+				activeFallbackElapsedS={45}
+			/>,
+		);
+		const bar = container.querySelector("[data-condensed-turn]")!;
+		expect(bar.getAttribute("data-tool-group-active")).toBe("true");
+		expect(container.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+		act(() => {
+			vi.advanceTimersByTime(20_000);
+		});
+		expect(container.querySelector("[data-tool-group-elapsed]")).toBeNull();
+	});
+
+	it("scopes RTL shimmer reversal to the wave element's own resolved direction (D3 / R-MINOR-1)", () => {
+		const css = readFileSync(resolve(__dirname, "styles/index.css"), "utf8");
+		expect(css).toContain('.lo-intent-shimmer-wave[data-run="true"]:dir(rtl)');
+		expect(css).not.toContain(':dir(rtl) .lo-intent-shimmer-wave[data-run="true"]');
 	});
 });

@@ -2364,10 +2364,7 @@ def _plan_run(
         )
         is_tail_run = run.end_index == len(rows) - 1
         is_active_tail_span = (
-            live
-            and span.to_idx >= live_from
-            and span.to_idx == len(run_rows) - 1
-            and is_tail_run
+            live and span.to_idx >= live_from and span.to_idx == len(run_rows) - 1 and is_tail_run
         )
         active_here = (
             anchored and span.to_idx >= live_from and is_tail_run and has_in_flight_tool

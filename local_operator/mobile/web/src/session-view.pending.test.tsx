@@ -12,7 +12,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionScreen } from "./screens/session-view";
-import type { PendingRequest, SessionProjection } from "./types";
+import type { PendingRequest, SessionProjection, TranscriptEntry } from "./types";
 
 vi.mock("./api", () => ({
 	getHistory: vi.fn(async () => ({ entries: [], has_more: false })),
@@ -68,7 +68,7 @@ function pendingQuestion(index: number, total: number): PendingRequest {
 	};
 }
 
-function projection(pending: PendingRequest): SessionProjection {
+function projection(pending: PendingRequest | null): SessionProjection {
 	return {
 		session_id: "s1",
 		pid: 1,
@@ -102,6 +102,47 @@ function projection(pending: PendingRequest): SessionProjection {
 }
 
 const { sendCommand } = await import("./api");
+
+it("pauses the tool bar at an approval or outage without closing the turn (R-MAJOR-1)", () => {
+	const prompt: TranscriptEntry = {
+		id: "prompt", kind: "user", text: "Build", final: true,
+		tool_call_id: "", tool_name: "", tool_state: "done", summary: "", intent: "",
+		diff_added: 0, diff_removed: 0, elapsed_s: 0, error: "", details: {},
+	};
+	const call: TranscriptEntry = {
+		...prompt, id: "call", kind: "tool", text: "", tool_call_id: "c1",
+		tool_name: "bash", tool_state: "running", summary: "pnpm build", intent: "Building bundle",
+	};
+	const live = { ...projection(null), streaming: true, transcript: [prompt, call] };
+	slot = { projection: live, connected: true };
+	const { container, rerender } = render(<SessionScreen sessionId="s1" />);
+	const active = () => container.querySelector("[data-tool-group-active]");
+	const label = () => container.querySelector(".lo-intent-shimmer-base")?.textContent;
+	const stop = container.querySelector("[data-working-stop]");
+	expect(active()).not.toBeNull();
+	expect(container.querySelector("[data-working-yielded]")).not.toBeNull();
+	expect(stop).not.toBeNull();
+	expect(stop?.closest(".lo-scroll")).toBeNull();
+
+	const approval: PendingRequest = { ...pendingQuestion(0, 1), kind: "approval" };
+	slot.projection = { ...live, pending: approval, transcript: [prompt, { ...call, intent: "" }] };
+	rerender(<SessionScreen sessionId="s1" />);
+	expect(active()).toBeNull();
+	expect(label()).toBe("Working");
+	expect(container.querySelector("[data-working-yielded]")).toBeNull();
+
+	// The last accepted frame can be in a gap between calls when transport drops.
+	const completedCall = { ...call, tool_state: "done" as const };
+	slot = { projection: { ...live, transcript: [prompt, completedCall] }, connected: false };
+	rerender(<SessionScreen sessionId="s1" />);
+	expect(active()).toBeNull();
+	expect(label()).toBe("Building bundle");
+
+	const answer: TranscriptEntry = { ...prompt, id: "answer", kind: "assistant", text: "Built." };
+	slot = { projection: { ...live, streaming: false, transcript: [prompt, completedCall, answer] }, connected: true };
+	rerender(<SessionScreen sessionId="s1" />);
+	expect(label()).toBe("Ran 1 command");
+});
 
 afterEach(() => {
 	cleanup();

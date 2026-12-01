@@ -17,7 +17,7 @@
  * - Expanded body renders flat tool/receipt rows inside a quiet inline-start
  *   rail (`mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3`).
  */
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useState } from "react";
 import { imageUrl } from "../api";
 import { cn } from "../lib/cn";
 import { messageRuntime, useLocaleSnapshot } from "../store";
@@ -139,50 +139,65 @@ export function TurnBar({
 	// Anchor the live elapsed clock once when this segment first becomes active,
 	// incorporating any already-reported tool duration (or projection age on
 	// rejoin) and never resetting forward between tool calls in the same group.
-	const startMsRef = useRef<number | null>(null);
-	const [, setTick] = useState(0);
+	// Head-cut (`partial: true`) segments intentionally withhold elapsed time
+	// because earlier work above the loaded window is unknown.
+	const trackElapsed = segment.active && !segment.facts.partial;
+	const reportedStart = segment.facts.activeStartedAtMs;
+	const reportedWorkedS = segment.facts.rawWorkedS ?? 0;
+	const fallbackS =
+		activeFallbackElapsedS !== null &&
+		Number.isFinite(activeFallbackElapsedS) &&
+		activeFallbackElapsedS > 0
+			? activeFallbackElapsedS
+			: 0;
 
-	if (segment.active) {
+	const [clock, setClock] = useState<{ startMs: number; nowMs: number } | null>(null);
+
+	useLayoutEffect(() => {
+		if (!trackElapsed) {
+			setClock((prev) => (prev === null ? prev : null));
+			return;
+		}
 		const now = Date.now();
-		const reportedStart = segment.facts.activeStartedAtMs;
-		const reportedWorkedS = segment.facts.rawWorkedS ?? 0;
-		const fallbackS =
-			!segment.facts.partial &&
-			activeFallbackElapsedS !== null &&
-			Number.isFinite(activeFallbackElapsedS) &&
-			activeFallbackElapsedS > 0
-				? activeFallbackElapsedS
-				: 0;
-		const seedS = Math.max(reportedWorkedS, fallbackS);
 		const candidateStart =
 			reportedStart !== null
-				? Math.min(reportedStart, now - Math.round(seedS * 1000))
-				: now - Math.round(seedS * 1000);
-		if (startMsRef.current === null) {
-			startMsRef.current = candidateStart;
-		} else if (reportedStart !== null && reportedStart < startMsRef.current) {
-			startMsRef.current = reportedStart;
-		} else if (reportedWorkedS > 0) {
-			const workedStart = now - Math.round(reportedWorkedS * 1000);
-			if (workedStart < startMsRef.current) {
-				startMsRef.current = workedStart;
+				? reportedWorkedS > 0
+					? Math.min(reportedStart, now - Math.round(reportedWorkedS * 1000))
+					: reportedStart
+				: now - Math.round(Math.max(reportedWorkedS, fallbackS) * 1000);
+		setClock((prev) => {
+			if (prev === null) {
+				return { startMs: candidateStart, nowMs: now };
 			}
-		}
-	} else if (startMsRef.current !== null) {
-		startMsRef.current = null;
-	}
+			let nextStart = prev.startMs;
+			if (reportedStart !== null && reportedStart < nextStart) {
+				nextStart = reportedStart;
+			}
+			if (reportedWorkedS > 0) {
+				const workedStart = now - Math.round(reportedWorkedS * 1000);
+				if (workedStart < nextStart) {
+					nextStart = workedStart;
+				}
+			}
+			if (nextStart === prev.startMs && prev.nowMs === now) return prev;
+			return { startMs: nextStart, nowMs: now };
+		});
+	}, [trackElapsed, reportedStart, reportedWorkedS, fallbackS]);
 
 	useEffect(() => {
-		if (!segment.active) return;
-		const timer = window.setInterval(() => setTick((n) => n + 1), 1000);
+		if (!trackElapsed) return;
+		const timer = window.setInterval(() => {
+			const now = Date.now();
+			setClock((prev) => (prev === null ? prev : { startMs: prev.startMs, nowMs: now }));
+		}, 1000);
 		return () => window.clearInterval(timer);
-	}, [segment.active]);
+	}, [trackElapsed]);
 
 	const liveElapsedS =
-		segment.active && startMsRef.current !== null
-			? Math.floor(Math.max(0, Date.now() - startMsRef.current) / 1000)
+		trackElapsed && clock !== null
+			? Math.floor(Math.max(0, clock.nowMs - clock.startMs) / 1000)
 			: 0;
-	const showElapsed = segment.active && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
+	const showElapsed = trackElapsed && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
 	const elapsedText = showElapsed ? formatCompactDuration(liveElapsedS) : "";
 
 	const group = segment.facts.group;
@@ -223,7 +238,7 @@ export function TurnBar({
 				data-condense-header={entry.key}
 				aria-expanded={expanded}
 				aria-controls={`${entry.key}:body`}
-				title={header.tooltip ?? undefined}
+				title={header.tooltip ?? (header.text || undefined)}
 				onClick={onToggle}
 				className="lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal select-none hover:bg-surface active:bg-surface"
 			>
@@ -252,7 +267,7 @@ export function TurnBar({
 			{!expanded && visibleThumbs.length > 0 ? (
 				<div
 					data-tool-group-thumbs=""
-					className="flex flex-wrap items-center gap-1.5 px-2 pt-1 pb-0.5"
+					className="-mt-1 flex flex-wrap items-center gap-1.5 px-2 pb-2"
 				>
 					{visibleThumbs.map((thumb) => (
 						<CollapsedThumbTile

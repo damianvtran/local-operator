@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Transcript } from "./components/transcript";
 import { getHistory } from "./api";
@@ -38,9 +38,10 @@ describe("condensed history and recovery", () => {
 		const view = render(<Transcript pid="history-regression" entries={rows} />);
 		const scroller = view.container.querySelector(".lo-scroll")!;
 		for (let i = 0; i < 22; i++) {
-			fireEvent.scroll(scroller);
-			await waitFor(() => expect(getHistory).toHaveBeenCalledTimes(i + 1));
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			// The mock resolves immediately. Flush its page commit before asking
+			// for the next cursor, rather than racing a timer against React.
+			await act(async () => { fireEvent.scroll(scroller); });
+			expect(getHistory).toHaveBeenCalledTimes(i + 1);
 		}
 		const cursors = vi.mocked(getHistory).mock.calls.map((call) => call[1]);
 		expect(cursors).toEqual(Array.from({ length: 22 }, (_, i) => `row-${3000 - 120 * i}`));
@@ -49,8 +50,9 @@ describe("condensed history and recovery", () => {
 		// still discarded. Single-tier expand reveals both ends directly in one tap.
 		fireEvent.click(view.container.querySelector("[data-condensed-turn] > button")!);
 		expect(view.container.querySelector("[data-condense-fold]")).toBeNull();
-		expect(screen.getByText("run row-360")).toBeTruthy();
-		expect(screen.getByText("run row-3077")).toBeTruthy();
+		for (const id of ["row-360", "row-3077"]) {
+			expect(scroller.querySelector(`[data-completion-anchor="${id}"]`)?.textContent).toContain(`run ${id}`);
+		}
 		expect(view.container.querySelectorAll("[data-completion-anchor]").length).toBeGreaterThan(2000);
 		console.log("history: 22 unique 120-row cursors, row-3000 through row-480; loaded row-360 and row-3077 visible");
 	});

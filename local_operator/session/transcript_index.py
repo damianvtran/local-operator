@@ -213,7 +213,13 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: split) on each ``CondensedSegmentSummary`` inside ``condensed_runs``.
 #: Discards v9 caches on rebuild while preserving ``naming`` via
 #: ``preserved_naming``.
-TRANSCRIPT_INDEX_VERSION = 10
+#: 11: reprojects ``condensed_runs`` under the unified single-tier rules
+#: (paintable between-call prose stays visible and splits segments in
+#: ``by-turn`` mode; failed/stopped/not-run tools, mid-turn compaction,
+#: image-bearing ``read`` calls, and non-error ``hub_message`` receipts roll
+#: into their enclosing tool group). Discards v10 caches on rebuild while
+#: preserving ``naming`` via ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 11
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024

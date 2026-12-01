@@ -889,7 +889,7 @@ html :focus-visible {
 	animation: lo-intent-shimmer-sweep 1.5s linear infinite;
 	animation-delay: var(--lo-shimmer-phase, 0ms);
 }
-:dir(rtl) .lo-intent-shimmer-wave[data-run="true"] {
+.lo-intent-shimmer-wave[data-run="true"]:dir(rtl) {
 	animation-direction: reverse;
 }
 @media (prefers-reduced-motion: reduce), (forced-colors: active) {

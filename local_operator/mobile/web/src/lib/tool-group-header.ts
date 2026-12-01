@@ -6,10 +6,9 @@
  *    Shows the active tool's normalized intent (or `"Working"` when intent is
  *    absent), transitioning to `"Thinking"` (`kind: "thinking-gap"`) during
  *    inter-tool gaps so `IntentShimmer` holds the prior intent for 400ms.
- * 2. `active === false && turnActive === true` (an earlier settled tool group
- *    inside a STILL-RUNNING turn, e.g. before mid-turn commentary or a pinned
- *    artifact): dimmed (no shimmer, no live timer), keeps its latest present-
- *    tense intent (unless receipt-only or quiet group) until the turn finishes.
+ * 2. `active === false && turnActive === true` (a paused or earlier tool group
+ *    inside a still-open turn): dimmed (no shimmer, no live timer). A parked
+ *    tool keeps its live label; earlier groups keep their latest intent.
  * 3. `turnActive !== true` (finished turn — closing answer settled, stopped,
  *    or historical): strictly past tense — never present-participle `-ing`:
  *      a) Quiet group -> `<Group label> · <count[+]>`
@@ -194,25 +193,26 @@ export function buildToolGroupHeader(
 ): ToolGroupHeaderResult {
 	const partial = input.partial === true;
 	const uniqueIntents = dedupeIntents(input.intents);
+	const activeTool = input.activeTool ?? null;
 
 	let text = "";
 	let kind: ToolGroupHeaderKind = "summary";
 
-	if (input.active) {
-		const activeTool = input.activeTool ?? null;
-		if (activeTool !== null) {
-			const activeIntent = normalizeIntent(activeTool.intent);
-			if (activeIntent !== null) {
-				text = activeIntent;
-				kind = "intent";
-			} else if (activeTool.toolName.trim().toLowerCase() === "wait") {
-				text = messageRuntime.t("relay.transcript.tool_group.waiting_for_jobs");
-				kind = "active-tool";
-			} else {
-				text = messageRuntime.t("relay.transcript.tool_group.working");
-				kind = "active-tool";
-			}
-		} else if (input.actionCount > 0) {
+	if (activeTool !== null && (input.active || (input.turnActive === true && input.group == null))) {
+		// Approval/disconnect suppress motion, not the fact that the tool has yet to finish.
+		const activeIntent = normalizeIntent(activeTool.intent);
+		if (activeIntent !== null) {
+			text = activeIntent;
+			kind = "intent";
+		} else if (activeTool.toolName.trim().toLowerCase() === "wait") {
+			text = messageRuntime.t("relay.transcript.tool_group.waiting_for_jobs");
+			kind = "active-tool";
+		} else {
+			text = messageRuntime.t("relay.transcript.tool_group.working");
+			kind = "active-tool";
+		}
+	} else if (input.active) {
+		if (input.actionCount > 0) {
 			text = messageRuntime.t("relay.transcript.tool_group.thinking");
 			kind = "thinking-gap";
 		} else if (input.receiptSender && input.group == null) {

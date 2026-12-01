@@ -1002,6 +1002,69 @@ describe("AgentConversation", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it.each([false, true])("does not seed a subagent tool group with lifetime (prior group: %s, R-MAJOR-4)", (priorGroup) => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+		try {
+			const { detail, projection } = fixture();
+			detail.status = "running";
+			detail.elapsed_s = 125;
+			detail.transcript = [
+				entry("subagent-launch:current", "user", "Role instructions\n\nFix tests"),
+				...(priorGroup ? [
+					{
+						...entry("t1", "tool", ""),
+						tool_call_id: "c1",
+						tool_name: "read",
+						tool_state: "done" as const,
+						summary: "app.ts",
+						intent: "Reading app.ts",
+						elapsed_s: 3,
+					},
+					entry("a1", "assistant", "Found the root cause, applying patch now."),
+				] : []),
+				{
+					...entry("t2", "tool", ""),
+					tool_call_id: "c2",
+					tool_name: "edit",
+					tool_state: "running",
+					summary: "app.ts",
+					intent: "Applying patch",
+					elapsed_s: 0,
+				},
+			];
+
+			const { container } = render(
+				<AgentConversation
+					sessionId="root"
+					jobId="current"
+					projection={projection}
+					connected
+					detail={detail}
+				/>,
+			);
+			const activeBar = container.querySelector("[data-tool-group-active='true']")!;
+			expect(activeBar).not.toBeNull();
+			expect(activeBar.querySelector(".lo-intent-shimmer-base")?.textContent).toBe(
+				"Applying patch",
+			);
+			// Must NOT inherit the 2m 5s total subagent lifetime!
+			expect(activeBar.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+			act(() => {
+				vi.advanceTimersByTime(5_000);
+			});
+			expect(activeBar.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+			act(() => {
+				vi.advanceTimersByTime(5_000);
+			});
+			expect(activeBar.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("10s");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe("the detail loader's failure kinds (U6, batch 2)", () => {

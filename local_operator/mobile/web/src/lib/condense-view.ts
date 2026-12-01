@@ -10,6 +10,8 @@
 import type { TranscriptEntry } from "../types";
 import { rowKey, toCondenseRecords } from "./condense-records";
 import { buildRows, type Row } from "./condense-rows";
+import { contextualQuietGroupsOf } from "./peer-cycles";
+import type { QuietGroup } from "./quiet-groups";
 import {
 	collapsePlan,
 	ownsMaterialArtifact,
@@ -17,6 +19,27 @@ import {
 	type RunCollapsePlan,
 	type SegmentPlan,
 } from "./condense-plan";
+
+/**
+ * Quiet grouping speaks wire IDs, but tool-group planning speaks canonical
+ * `rowKey` identities (`call:<tool_call_id>`). Normalize once so the fold
+ * exclusions and the separate quiet disclosure own exactly the same rows.
+ */
+export function canonicalQuietGroupsOf(
+	entries: readonly TranscriptEntry[],
+	pid: string,
+	peerCycles: boolean,
+): { groups: QuietGroup[]; quietRowIds: ReadonlySet<string> } {
+	const canonicalIds = new Map(entries.map((entry) => [entry.id, rowKey(entry)]));
+	const groups = contextualQuietGroupsOf(entries, pid, peerCycles).map((group) => ({
+		...group,
+		rowIds: group.rowIds.map((id) => canonicalIds.get(id) ?? id),
+	}));
+	return {
+		groups,
+		quietRowIds: new Set(groups.flatMap((group) => group.rowIds)),
+	};
+}
 
 export type CondenseEntry =
 	| { kind: "row"; key: string; entry: TranscriptEntry; condensed: boolean }
@@ -133,9 +156,14 @@ export function composeCondensedEntries(
 			if (segment && segmentIndex !== undefined && segment.collapsed) {
 				let bar = bars.get(segmentIndex);
 				if (!bar) {
+					/* Key the rendered bar on its stable first member ID (`firstId`) rather
+					   than `segment.key`: when an appendable live bar (`qg:<firstId>`) settles
+					   to `seg:<nextId>`, keeping the same React key preserves the mounted
+					   `TurnBar`/`IntentShimmer` node so the 200ms exit cross-fade runs smoothly
+					   and click-anchor scroll restoration stays attached across the settle. */
 					bar = {
 						kind: "turn",
-						key: `turn:${segment.key}`,
+						key: `turn:${segment.firstId}`,
 						run: renderRun,
 						segment,
 						children: [],
@@ -163,27 +191,4 @@ export function composeCondensedEntries(
 		watchedRunId,
 		hasActiveToolGroup,
 	};
-}
-
-/**
- * Pure check for whether the transcript currently paints an active pulsing
- * tool-group bar, used by session/agent screens to yield duplicate bottom
- * `WorkingLine` activity without extra render cycles.
- */
-export function hasActiveToolGroup(
-	entries: readonly TranscriptEntry[],
-	options: {
-		live: boolean;
-		activeTurn?: boolean;
-		activeBlocked?: boolean;
-		quietRowIds?: ReadonlySet<string>;
-	},
-): boolean {
-	if (!options.live || options.activeBlocked) return false;
-	return composeCondensedEntries(entries, {
-		live: options.live,
-		activeTurn: options.activeTurn ?? options.live,
-		activeBlocked: options.activeBlocked,
-		quietRowIds: options.quietRowIds,
-	}).hasActiveToolGroup;
 }

@@ -414,17 +414,16 @@ def synthesize_wait_intent(
     """
     raw_targets: list[str] = []
     if isinstance(args, Mapping):
-        raw_job_id = args.get("job_id")
-        if isinstance(raw_job_id, str):
-            cleaned = raw_job_id.strip()
-            if cleaned:
-                raw_targets.append(cleaned)
-        elif isinstance(raw_job_id, Sequence) and not isinstance(raw_job_id, (bytes, bytearray)):
-            for item in raw_job_id:
-                if isinstance(item, str):
-                    cleaned = item.strip()
-                    if cleaned:
-                        raw_targets.append(cleaned)
+        # The start event precedes validation. Use WaitParams' coercer so both
+        # sides agree on quoted arrays and opaque numeric-looking ids, without
+        # loading builtins on the general tool-intent hot path.
+        from local_operator.tools.builtin import _coerce_job_targets
+
+        raw_job_id = _coerce_job_targets(args.get("job_id"))
+        if isinstance(raw_job_id, str) and raw_job_id.strip():
+            raw_targets.append(raw_job_id.strip())
+        elif isinstance(raw_job_id, list) and all(isinstance(item, str) for item in raw_job_id):
+            raw_targets.extend(raw_job_id)
     raw_targets = list(dict.fromkeys(raw_targets))
     if not raw_targets:
         return "Waiting for jobs"

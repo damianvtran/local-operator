@@ -12,7 +12,6 @@ import { TodosPanel } from "../components/todos-panel";
 import { Transcript } from "../components/transcript";
 import { Button } from "../components/ui/button";
 import { WorkingLine } from "../components/working-line";
-import { hasActiveToolGroup } from "../lib/condense-view";
 import { DetailRequestCoordinator } from "../detail-loader";
 import { cn } from "../lib/cn";
 import { formatEffort } from "../lib/format";
@@ -880,13 +879,13 @@ export function AgentConversation({
 				jobId={jobId}
 				entries={entries}
 				streaming={detail.status === "running"}
-				activeTurn={detail.status === "running" && connected}
+				/* detail.elapsed_s is the child's lifetime, not the age of even its
+				   first tool group. Let the bar use its own stamps/observed time. */
 				activeBlocked={!connected}
-				activeFallbackElapsedS={detail.elapsed_s}
 				revealEpoch={detail.transcript.length > 0 ? revealEpoch : undefined}
 				journalArrivals={arrivals}
 				peerCycles={projection?.peer_cycles === 1}
-				tailContent={
+				renderTailContent={(activeToolGroup) => (
 					<>
 						{/* The notice belongs to the rows it explains, so it sits after them
 						   and above the result/activity tail (D1); the launch row stays as
@@ -896,14 +895,10 @@ export function AgentConversation({
 							detail={detail}
 							sessionId={sessionId}
 							projection={projection}
-							yieldWorkingLine={hasActiveToolGroup(entries, {
-								live: detail.status === "running",
-								activeTurn: detail.status === "running" && connected,
-								activeBlocked: !connected,
-							})}
+							yieldWorkingLine={activeToolGroup}
 						/>
 					</>
-				}
+				)}
 				emptyContent={hasRows ? null : fetchState}
 			/>
 			{detail.status === "running" ? (

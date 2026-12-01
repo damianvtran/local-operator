@@ -27,7 +27,12 @@ from local_operator.harness.intent import (
     scan_streaming_intent,
     synthesize_wait_intent,
 )
-from local_operator.harness.loop import AgentLoop, LoopContext, _OneTurnSecretLease, _PlannedCall
+from local_operator.harness.loop import (
+    AgentLoop,
+    LoopContext,
+    _OneTurnSecretLease,
+    _PlannedCall,
+)
 from local_operator.harness.types import (
     AgentTool,
     Message,
@@ -557,6 +562,7 @@ def test_synthesize_wait_intent_formats_named_and_unnamed_jobs() -> None:
         _FakeJob("j3", "designer"),
         _FakeJob("j_long", "a" * 80),
         _FakeJob("j_unnamed", ""),
+        _FakeJob("7019316393e2", "numeric-shape job"),
     )
     comms = _FakeComms({"scout-alias": "j1"})
 
@@ -582,6 +588,20 @@ def test_synthesize_wait_intent_formats_named_and_unnamed_jobs() -> None:
 
     # 3+ named jobs
     assert synthesize_wait_intent({"job_id": ["j1", "j2", "j3"]}, jobs) == "Waiting for 3 jobs"
+
+    # Bracketed JSON-list string `job_id` shapes unwrap identically to real arrays
+    assert synthesize_wait_intent({"job_id": '["j1", "j2"]'}, jobs) == "Waiting for coder, reviewer"
+    assert synthesize_wait_intent({"job_id": '["j1"]'}, jobs) == "Waiting for coder"
+    assert synthesize_wait_intent({"job_id": "['j1', 'j2', 'j3']"}, jobs) == "Waiting for 3 jobs"
+    assert (
+        synthesize_wait_intent({"job_id": '["j1", "scout-alias"]'}, jobs, comms)
+        == "Waiting for coder"
+    )
+    # The execution coercer keeps this exponent-shaped id as source text.
+    assert synthesize_wait_intent({"job_id": "[7019316393e2]"}, jobs) == (
+        "Waiting for numeric-shape job"
+    )
+    assert synthesize_wait_intent({"job_id": []}, jobs) == "Waiting for jobs"
 
     # Unresolved / unnamed job IDs
     assert synthesize_wait_intent({"job_id": "j_unnamed"}, jobs) == "Waiting for background job"
@@ -612,16 +632,16 @@ def test_public_tool_start_event_synthesizes_wait_intent_and_preserves_explicit_
         update={"redact_tool_arguments": lambda s: s.replace("SECRET_XYZ", "[REDACTED]")}
     )
 
-    # 1. Omitted `i` synthesizes intent from job label
+    # 1. Omitted `i` synthesizes intent from the wrapped job target before validation.
     ctx = LoopContext(
         system_blocks=["sys"],
         tools=[wait_tool],
         tool_context=ToolContext.model_construct(jobs=jobs),
     )
     omitted = _PlannedCall(
-        call=ToolCall(id="c1", name="wait", arguments={"job_id": "j1"}),
+        call=ToolCall(id="c1", name="wait", arguments={"job_id": '["j1"]'}),
         tool=wait_tool,
-        args={"job_id": "j1"},
+        args={"job_id": '["j1"]'},
         intent=None,
     )
     ev_omitted = loop._public_tool_start_event(omitted, ctx, config)
