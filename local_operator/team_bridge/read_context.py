@@ -83,6 +83,7 @@ from local_operator.team_bridge.types import (
     OwnerSnapshot,
     TeamBridgeTypeError,
     is_account_id,
+    parse_vault_item_pills,
     project_inbox_page,
     project_message_ref,
 )
@@ -722,7 +723,8 @@ def _row(
     """
 
     admission = admit_read_content(context, raw, proof)
-    return {
+    vault_pills = parse_vault_item_pills(raw.get("vault_items"))
+    row: dict[str, Any] = {
         "message_id": item.message_id,
         "thread_id": item.thread_id,
         "message_type": item.message_type,
@@ -745,6 +747,9 @@ def _row(
         "screening": _screening_state((proof or {}).get("hold")),
         "content": _content_object(admission, excerpt=excerpt),
     }
+    if vault_pills:
+        row["vault_items"] = [pill.to_dict() for pill in vault_pills]
+    return row
 
 
 def _bind_ref(context: ReadContext, item: MessageRef) -> None:

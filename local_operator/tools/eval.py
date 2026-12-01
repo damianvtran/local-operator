@@ -383,6 +383,39 @@ def _session_id_of(context: ToolContext | None) -> str:
     return raw if isinstance(raw, str) else ""
 
 
+def _session_credentials_snapshot(context: ToolContext | None) -> dict[str, str]:
+    """Snapshot the session's in-memory credentials for one eval IPC request (S-6).
+
+    Passed ephemerally over stdin to the worker and never persisted to disk.
+    """
+    store = getattr(context, "variables", None) if context is not None else None
+    getter = getattr(store, "credential_env", None)
+    if not callable(getter):
+        return {}
+    try:
+        raw = getter()
+    except Exception:  # noqa: BLE001 - unreadable store degrades to no overlay
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _redact_for_context(text: str, context: ToolContext | None) -> str:
+    """Defense-in-depth parent redaction via ``context.variables.redact`` (S-6)."""
+    if not text:
+        return text
+    store = getattr(context, "variables", None) if context is not None else None
+    redact = getattr(store, "redact", None)
+    if not callable(redact):
+        return text
+    try:
+        redacted = redact(text)
+    except Exception:  # noqa: BLE001 - never drop output if custom store fails
+        return text
+    return redacted if isinstance(redacted, str) else text
+
+
 def _session_dir_of(context: ToolContext | None) -> str | None:
     """The session directory a live tool context carries, or ``None``.
 
@@ -1119,17 +1152,22 @@ async def _run_in_background(
         appender = getattr(jobs, "append_output", None)
 
         def _publish(channel: str, text: str) -> None:
+            safe_text = _redact_for_context(text, context)
             if appender is not None:
-                appender(job_id, text)
-            line = text.strip().splitlines()
+                appender(job_id, safe_text)
+            line = safe_text.strip().splitlines()
             if line:
                 report_progress(line[-1][:200])
 
         request_id = uuid.uuid4().hex
+        bg_request: dict[str, Any] = {"id": request_id, "code": code, "stream": True}
+        session_creds = _session_credentials_snapshot(context)
+        if session_creds:
+            bg_request["session_credentials"] = session_creds
         exchange = asyncio.create_task(
             _exchange(
                 kernel,
-                {"id": request_id, "code": code, "stream": True},
+                bg_request,
                 request_id,
                 _publish,
             )
@@ -1146,7 +1184,10 @@ async def _run_in_background(
                 try:
                     response = exchange.result()
                 except _WorkerCrash as exc:
-                    tail = exc.stderr[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
+                    # Scrub BEFORE slicing so a secret straddling the 2000-char
+                    # boundary cannot leak its trailing half (S-1 / S-6).
+                    redacted = _redact_for_context(exc.stderr, context)
+                    tail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
                     return f"Python kernel crashed.\n--- stderr (tail) ---\n{tail}"
                 # Off the loop: _background_summary runs spill_truncate, whose
                 # store-eviction sweep is O(entries) synchronous disk I/O (see
@@ -1238,10 +1279,12 @@ def _background_summary(response: dict[str, Any], context: ToolContext | None) -
     through the spill handle, which is the same bargain the foreground path
     already makes.
     """
-    stdout = str(response.get("stdout") or "")
-    stderr = str(response.get("stderr") or "")
-    error = response.get("error")
-    result = response.get("result")
+    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
+    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
+    raw_error = response.get("error")
+    error = _redact_for_context(str(raw_error), context) if raw_error else None
+    raw_result = response.get("result")
+    result = _redact_for_context(str(raw_result), context) if raw_result is not None else None
     parts: list[str] = []
     if error:
         parts.append(str(error))
@@ -1412,10 +1455,18 @@ async def execute_eval(
 
     request_id = uuid.uuid4().hex
     dispatch = context.dispatch_tool if context is not None else None
+    fg_request: dict[str, Any] = {
+        "id": request_id,
+        "code": params.code,
+        "tool_bridge": callable(dispatch),
+    }
+    session_creds = _session_credentials_snapshot(context)
+    if session_creds:
+        fg_request["session_credentials"] = session_creds
     exchange = asyncio.create_task(
         _exchange(
             kernel,
-            {"id": request_id, "code": params.code, "tool_bridge": callable(dispatch)},
+            fg_request,
             request_id,
             dispatch_tool=dispatch,
         )
@@ -1494,8 +1545,10 @@ async def execute_eval(
         )
     if crash is not None:
         _retire(kernel)
-        tail = crash.stderr[-_CRASH_STDERR_TAIL_CHARS:]
-        detail = tail.strip() or "(no stderr)"
+        # Scrub BEFORE slicing so a secret straddling the tail boundary is
+        # redacted whole rather than leaked half-sliced (S-1 / S-6).
+        redacted = _redact_for_context(crash.stderr, context)
+        detail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
         return _error(
             tool_call_id,
             "eval",
@@ -1573,21 +1626,28 @@ async def _render(
     without waiting for the spill/truncate work behind it.
     """
     ok = bool(response.get("ok"))
-    stdout = str(response.get("stdout") or "")
-    stderr = str(response.get("stderr") or "")
+    stdout = _redact_for_context(str(response.get("stdout") or ""), context)
+    stderr = _redact_for_context(str(response.get("stderr") or ""), context)
     result_repr = response.get("result")
-    result_repr = str(result_repr) if result_repr is not None else None
+    result_repr = (
+        _redact_for_context(str(result_repr), context) if result_repr is not None else None
+    )
     # Kept raw and stringified lazily in the error branch of
     # _build_render_result: on the common success path the message is discarded,
     # so building it here would be wasted work on every call (review round 1, m1).
-    error = response.get("error")
-    display = [str(item) for item in response.get("display") or []]
+    raw_error = response.get("error")
+    error = _redact_for_context(str(raw_error), context) if raw_error is not None else None
+    display = [_redact_for_context(str(item), context) for item in response.get("display") or []]
     # The failed ``tool()`` calls this cell made (the worker records them; see
     # ``_tool_failures_notice`` for why their ABSENCE from this result was the
     # incident). Tolerant of the field's absence so an older-generation worker
     # response renders exactly as before.
     raw_failures = response.get("tool_failures")
-    tool_failures = [item for item in raw_failures or [] if isinstance(item, dict)]
+    tool_failures = [
+        {**item, "text": _redact_for_context(str(item.get("text") or ""), context)}
+        for item in raw_failures or []
+        if isinstance(item, dict)
+    ]
     raw_count = response.get("tool_failure_count")
     failure_count = raw_count if isinstance(raw_count, int) else len(tool_failures)
 

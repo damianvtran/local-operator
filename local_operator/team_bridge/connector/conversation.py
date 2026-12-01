@@ -81,7 +81,13 @@ from ..client import (
     screening_template_v4_usable,
 )
 from ..hold_release import REVIEW_HOLD_CODES, WORK_SCOPE_HOLD
-from ..types import ConversationFeedRef, sender_class
+from ..types import (
+    ConversationFeedRef,
+    VaultItemPill,
+    format_vault_item_hints,
+    parse_vault_item_pills,
+    sender_class,
+)
 from .batch_screen import (
     allocation_for,
     came_from_void_batch,
@@ -201,6 +207,10 @@ class ConversationCardMetadata:
     #: The explicit line when those files were NOT admitted, so the agent is told
     #: files exist (and why it cannot read them) rather than silently missing them.
     files_note: str | None = None
+    #: Vault item reference pills attached to the message (closed-grammar ids
+    #: only — never secret values). Omitted from ``_card_record`` when empty for
+    #: rollback safety, and rehydrated via ``parse_vault_item_pills`` on replay.
+    vault_items: tuple[VaultItemPill, ...] = ()
     #: WAKE-ON-EVERY-MESSAGE (wake contract): every message one coalesced card
     #: names, oldest → newest; empty for a single-message card. ``message_id`` is
     #: always the NEWEST of them, so reply routing keeps binding to one id.
@@ -542,6 +552,10 @@ def build_conversation_card(metadata: ConversationCardMetadata) -> str:
             lines.append("view: bridge channel_thread with this thread_root_id returns the files")
         else:
             lines.append("view: bridge channel_history returns the admitted files")
+    if metadata.vault_items:
+        # Closed-grammar Vault item references only (never secret values): tell
+        # the agent how to resolve each attached pill via secret(op="vault_resolve").
+        lines.extend(format_vault_item_hints(metadata.vault_items).splitlines())
     # ONE style line, on the card rather than the tool description for the
     # same budget reason as the route lines below (operator, 2026-11-17,
     # #general seq 94: channel replies in threads; no sign-off lines in agent
@@ -844,6 +858,7 @@ class _Fetched:
     attachments_hash: str | None = None
     files: tuple[FileDescriptor, ...] | None = ()
     files_hash: str | None = None
+    vault_items: tuple[VaultItemPill, ...] = ()
 
     @property
     def file_count(self) -> int:
@@ -887,7 +902,12 @@ async def _body_from_history(
         return None
     # The legacy fallback never screens images: a history row reaching here is
     # from a hub without the classification route, which predates attachments.
-    return _Fetched(body=body, body_hash=body_hash, display=message)
+    return _Fetched(
+        body=body,
+        body_hash=body_hash,
+        display=message,
+        vault_items=parse_vault_item_pills(message.get("vault_items")),
+    )
 
 
 async def _fetch_body(
@@ -942,6 +962,7 @@ async def _fetch_body(
         ),
         files=parse_file_descriptors(fetched.get("files")),
         files_hash=served_files_hash if isinstance(served_files_hash, str) else None,
+        vault_items=parse_vault_item_pills(fetched.get("vault_items")),
     )
 
 
@@ -2006,6 +2027,12 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # refuses a record with a key it does not know (rollback safety), and
         # the replay of a delayed card must render the same line it minted.
         raw.pop("held_for_s", None)
+    if metadata.vault_items:
+        raw["vault_items"] = [pill.to_dict() for pill in metadata.vault_items]
+    else:
+        # Absent unless Vault item pills ride this card (rollback safety: an
+        # older build refuses unknown keys in handoff records).
+        raw.pop("vault_items", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2037,6 +2064,14 @@ def _card_from_record(
         if not isinstance(several, bool) or not set(raw) <= known:
             raise ValueError("record shape")
         raw["coalesced_message_ids"] = tuple(raw.get("coalesced_message_ids") or ())
+        if "vault_items" in raw:
+            raw_vault_items = raw.pop("vault_items")
+            if not isinstance(raw_vault_items, list):
+                raise ValueError("record shape")
+            rehydrated = parse_vault_item_pills(raw_vault_items)
+            if len(rehydrated) != len(raw_vault_items):
+                raise ValueError("record shape")
+            raw["vault_items"] = rehydrated
         rebuilt = ConversationCardMetadata(
             **raw,
             conversation_label=live.conversation_label,
@@ -3228,6 +3263,9 @@ async def handle_conversation_available(
             # spend a recipient turn. Keep the exact locator pending so a later
             # authorized fetch can recover; this is not terminal consumption.
             return await held("body_hash_mismatch")
+
+        if fetched.vault_items:
+            metadata = replace(metadata, vault_items=fetched.vault_items)
 
         # IMAGES. Screened WITH the text only when every image is verified
         # and the screening model can see them; otherwise the text is

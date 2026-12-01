@@ -124,6 +124,7 @@ from local_operator.team_bridge.types import (
     reply_window_params,
     validate_member_mention,
     validate_send_recipient,
+    validate_vault_items,
 )
 
 logger = logging.getLogger(__name__)
@@ -4532,6 +4533,7 @@ class TeamBridgeClient:
         attachment_ids: Sequence[str] | None = None,
         mentions: Sequence[Mapping[str, Any]] | None = None,
         files: Sequence[str] | None = None,
+        vault_items: Sequence[Mapping[str, str]] | None = None,
         access: OAuthAccess | None = None,
         expected_account_id: str | None = None,
         pre_http_guard: Callable[[], None] | None = None,
@@ -4568,6 +4570,10 @@ class TeamBridgeClient:
         in display order. Sent only when non-empty, for the same reason as
         ``attachment_ids``: a hub predating S3b, or one with files off, must
         see the unchanged wire. Callers gate on :func:`files_capability`.
+
+        ``vault_items`` binds 1..10 shape-validated Radient Vault item refs
+        (``[{vault_id, item_id}]``); ``text`` may then be empty. Omitted from
+        JSON when empty for wire backward compatibility.
         """
 
         body: dict[str, Any] = {"client_ref": client_ref, "body": text}
@@ -4577,6 +4583,9 @@ class TeamBridgeClient:
         file_ids = _file_ids(files, ids)
         if file_ids:
             body["files"] = file_ids
+        validated_vault_items = validate_vault_items(vault_items)
+        if validated_vault_items:
+            body["vault_items"] = validated_vault_items
         if tenant_id:
             body["tenant_id"] = tenant_id
         if agent_label:

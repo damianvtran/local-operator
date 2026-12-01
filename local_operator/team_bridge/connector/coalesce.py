@@ -178,6 +178,23 @@ def merge_metadata(items: list[Any]) -> Any:
     # whole card because the agent reads every message of the group.
     files = sum(int(item.files or 0) for item in items)
     files_note = next((item.files_note for item in reversed(items) if item.files_note), None)
+    # Vault item pills: merge and deduplicate across the burst in message order
+    # so a follow-up text message never drops a Vault pill attached earlier.
+    from ..types import VAULT_ITEMS_MAX_PER_MESSAGE
+
+    merged_vault_items: list[Any] = []
+    seen_vault_pairs: set[tuple[str, str]] = set()
+    for item in items:
+        for pill in getattr(item, "vault_items", ()) or ():
+            pair = (pill.vault_id, pill.item_id)
+            if pair in seen_vault_pairs:
+                continue
+            seen_vault_pairs.add(pair)
+            merged_vault_items.append(pill)
+            if len(merged_vault_items) >= VAULT_ITEMS_MAX_PER_MESSAGE:
+                break
+        if len(merged_vault_items) >= VAULT_ITEMS_MAX_PER_MESSAGE:
+            break
     return replace(
         newest,
         mention=any(item.mention for item in items),
@@ -188,6 +205,7 @@ def merge_metadata(items: list[Any]) -> Any:
         attachments_note=note,
         files=files,
         files_note=files_note,
+        vault_items=tuple(merged_vault_items),
         coalesced_message_ids=tuple(item.message_id for item in items),
         # B4b: one released message in the burst puts the provenance line on the
         # whole card, because the agent reads every message of the group.
