@@ -638,6 +638,14 @@ async def _op_vault_resolve(
     if resolved.username:
         user_result = store.store_credential(user_key, resolved.username, "vault", trim=False)
         stored_username = bool(getattr(user_result, "ok", False))
+    else:
+        # S-4: re-resolving an existing Vault name onto a username-less item
+        # must not leave the previous item's Vault-sourced ``_USERNAME`` bound.
+        prev_user = next((c for c in existing_credentials if c.key == user_key), None)
+        if prev_user is not None and prev_user.source == "vault":
+            forget = getattr(store, "forget_credential", None)
+            if callable(forget):
+                forget(user_key)
     verb = "replacing the earlier Vault value" if getattr(result, "replaced", False) else ""
     lines = [
         f"Resolved {item_id} from Radient Vault into session credential {key}"
@@ -673,7 +681,11 @@ async def _op_vault_resolve(
 def _vault_share_confirmation_card(prepared: Any) -> str:
     """Metadata-only confirmation card for ``vault_share`` (S-10). Never includes secret bytes."""
 
+    from local_operator.ansi import sanitize_prompt_line
     from local_operator.vault_agent.share import format_ttl_short
+
+    def _clean(value: str) -> str:
+        return sanitize_prompt_line(value, limit=256)
 
     store_label = "lop secret" if prepared.source_store == "lop_secret" else "session"
     lines = [
@@ -681,20 +693,19 @@ def _vault_share_confirmation_card(prepared: Any) -> str:
             "Share an existing credential into Radient Vault "
             "(blind upload — secret bytes are never shown):"
         ),
-        f"  source_secret: {prepared.source_secret}",
+        f"  source_secret: {_clean(prepared.source_secret)}",
         f"  source_store:  {store_label}",
-        f"  vault_id:      {prepared.vault_id}",
-        f"  name:          {prepared.name}",
-        f"  kind:          {prepared.kind}",
+        f"  vault_id:      {_clean(prepared.vault_id)}",
+        f"  name:          {_clean(prepared.name)}",
+        f"  kind:          {_clean(prepared.kind)}",
         f"  ttl_seconds:   {prepared.ttl_seconds} ({format_ttl_short(prepared.ttl_seconds)})",
     ]
     if prepared.source_username_secret:
         user_store = "lop secret" if prepared.username_source_store == "lop_secret" else "session"
-        lines.append(
-            f"  source_username_secret: {prepared.source_username_secret} (from {user_store})"
-        )
+        user_ref = _clean(prepared.source_username_secret)
+        lines.append(f"  source_username_secret: {user_ref} (from {user_store})")
     elif prepared.literal_username:
-        lines.append(f"  username:      {prepared.literal_username}")
+        lines.append(f"  username:      {_clean(prepared.literal_username)}")
     return "\n".join(lines)
 
 
@@ -772,8 +783,11 @@ async def _op_vault_share(
             details={"op": "vault_share", "code": exc.code},
         )
 
+    from local_operator.harness.bridge_egress import context_is_latched
+
     card = _vault_share_confirmation_card(prepared)
     job_id = getattr(context, "job_id", None) if context is not None else None
+    bridge_latched = context_is_latched(context) if context is not None else False
     if prepared.uses_persistent_store:
         # S-10: exporting from persistent `lop secret` MUST always confirm with
         # a person through the never-auto-approved VAULT_SHARE_GATE; fail closed
@@ -793,7 +807,9 @@ async def _op_vault_share(
                 details={"op": "vault_share", "code": "approval_required"},
             )
         try:
-            approved = await ask_approval(gate, VAULT_SHARE_GATE, card, job_id)
+            approved = await ask_approval(
+                gate, VAULT_SHARE_GATE, card, job_id, bridge_latched=bridge_latched
+            )
         except ApprovalUnavailableError as exc:
             return _error(
                 tool_call_id,
@@ -815,7 +831,9 @@ async def _op_vault_share(
         gate = getattr(context, "request_approval", None) if context is not None else None
         if gate is not None:
             try:
-                approved = await ask_approval(gate, "secret", card, job_id)
+                approved = await ask_approval(
+                    gate, "secret", card, job_id, bridge_latched=bridge_latched
+                )
             except ApprovalUnavailableError as exc:
                 return _error(
                     tool_call_id,

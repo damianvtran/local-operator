@@ -107,6 +107,17 @@ def format_ttl_short(ttl_seconds: int) -> str:
     return f"{ttl_seconds}s"
 
 
+MAX_SOURCE_NAME_CHARS = 256
+
+
+def _has_forbidden_display_chars(text: str) -> bool:
+    """Reject control (Cc, including CR/LF/ESC/TAB/C1), line/paragraph separator
+    (Zl/Zp), and Unicode Cf format/BiDi characters so confirmation cards can
+    never be spoofed (S-3)."""
+
+    return any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in text)
+
+
 def _validate_item_name(raw_name: str | None) -> str:
     text = unicodedata.normalize("NFC", (raw_name or "").strip())
     if not text or len(text) > MAX_NAME_CHARS:
@@ -114,10 +125,10 @@ def _validate_item_name(raw_name: str | None) -> str:
             "invalid_request",
             f"vault_share requires a display name between 1 and {MAX_NAME_CHARS} characters.",
         )
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if _has_forbidden_display_chars(text):
         raise VaultAgentRefusal(
             "invalid_request",
-            "vault_share item name must not contain control characters.",
+            "vault_share item name must not contain control or invisible format characters.",
         )
     return text
 
@@ -141,9 +152,23 @@ def _validate_ttl(ttl_seconds: int | None) -> int:
 def _validate_source_name(raw: str | None, *, field_name: str) -> str:
     from local_operator.secrets.store import is_reserved_secret_name
 
-    ref = (raw or "").strip()
+    # S-3: NFKC-normalize BEFORE checking reserved prefixes so fullwidth
+    # lookalikes (e.g. ``ＬＯＰ_ＶＡＵＬＴ_ＤＥＬＥＧＡＴＩＯＮ_...``) are
+    # rejected before any confirmation card is displayed, and reject control/Cf
+    # characters + overly long names.
+    ref = unicodedata.normalize("NFKC", (raw or "").strip())
     if not ref:
         raise VaultAgentRefusal("invalid_request", f"vault_share requires {field_name}.")
+    if len(ref) > MAX_SOURCE_NAME_CHARS:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"{field_name} exceeds maximum length ({MAX_SOURCE_NAME_CHARS} characters).",
+        )
+    if _has_forbidden_display_chars(ref):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"{field_name} must not contain control or invisible format characters.",
+        )
     if is_reserved_secret_name(ref):
         raise VaultAgentRefusal(
             "reserved_secret",
@@ -256,6 +281,11 @@ def prepare_share(
             source_username_secret, field_name="source_username_secret"
         )
     elif username is not None:
+        if _has_forbidden_display_chars(username):
+            raise VaultAgentRefusal(
+                "invalid_request",
+                "username must not contain control or invisible format characters.",
+            )
         if len(username) > MAX_USERNAME_CHARS or len(username.encode("utf-8")) > MAX_USERNAME_BYTES:
             raise VaultAgentRefusal(
                 "invalid_request",
@@ -310,7 +340,7 @@ def prepare_share(
                 fingerprint=fingerprint,
             )
         except Exception as exc:  # noqa: BLE001
-            raise refusal_for(config_dir, exc) from None
+            raise refusal_for(config_dir, exc, operation="share") from None
         if refreshed:
             eligibility.write_grant(config_dir, refreshed[0], grants=refreshed)
         else:
@@ -490,7 +520,7 @@ def execute_prepared_share(
         except VaultAgentRefusal:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise refusal_for(config_dir, exc) from None
+            raise refusal_for(config_dir, exc, operation="share") from None
 
         challenge_id, authority_id, ledger = _validated_mint(
             answer, tenant_id=prepared.gate.tenant_id
@@ -541,7 +571,7 @@ def execute_prepared_share(
                 ttl_seconds=prepared.ttl_seconds,
             )
         except Exception as exc:  # noqa: BLE001 - single-shot; never auto-retried
-            raise refusal_for(config_dir, exc) from None
+            raise refusal_for(config_dir, exc, operation="share") from None
 
         item = body.get("item") if isinstance(body.get("item"), dict) else body
         item_id = item.get("id") if isinstance(item, dict) else None

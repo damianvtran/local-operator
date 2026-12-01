@@ -264,3 +264,34 @@ async def test_username_key_in_env_or_non_vault_store_refuses_before_mint(
     assert refused_store.is_error and "not replaced" in refused_store.text
     assert transport.calls == []
     assert store.credential_env() == {"RADIENT_VAULT_GH_USERNAME": "operator-user"}
+
+
+@pytest.mark.asyncio
+async def test_re_resolving_same_name_without_username_forgets_stale_vault_username(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """S-4 regression: replacing a Vault credential that carried a username
+    with one that has no username must drop the stale ``_USERNAME`` binding."""
+
+    transport = Transport(
+        answers=[
+            (200, mint_answer()),
+            (200, {"value": "first-secret", "username": "old-bot", "expires_at": None}),
+            (200, mint_answer()),
+            (200, {"value": "second-secret", "username": None, "expires_at": None}),
+        ]
+    )
+    monkeypatch.setitem(
+        resolve.resolve_item.__kwdefaults__, "client_factory", lambda _root: make_client(transport)
+    )
+    store = VariableStore()
+    ctx = ToolContext(variables=store)
+    first = await _call(ctx, vault_id=VAULT, item_id=ITEM, name="deploy")
+    assert not first.is_error, first.text
+    assert store.credential_env() == {
+        "RADIENT_VAULT_DEPLOY": "first-secret",
+        "RADIENT_VAULT_DEPLOY_USERNAME": "old-bot",
+    }
+    second = await _call(ctx, vault_id=VAULT, item_id=ITEM, name="deploy")
+    assert not second.is_error, second.text
+    assert store.credential_env() == {"RADIENT_VAULT_DEPLOY": "second-secret"}

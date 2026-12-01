@@ -144,14 +144,16 @@ class DynamicShareTransport(Transport):
         if method == "POST" and f"/vaults/{VLT}/items" in url:
             if self.echo_body_in_error:
                 sent = kwargs.get("json") or {}
+                reflected = (
+                    f"boom value={sent.get('value')} user={sent.get('username')} "
+                    f"key={sent.get('value_mac_key')}"
+                )
                 return FakeResponse(
                     500,
                     {
-                        "code": "internal_error",
-                        "message": (
-                            f"boom value={sent.get('value')} user={sent.get('username')} "
-                            f"key={sent.get('value_mac_key')}"
-                        ),
+                        "code": reflected,
+                        "error": reflected,
+                        "details": {"echo": reflected},
                     },
                 )
             return FakeResponse(self.post_status, self.post_body)
@@ -650,3 +652,206 @@ def test_secret_tool_describe_approval_never_echoes_secret_value(monkeypatch) ->
     assert tool.call_approval_tier is not None
     assert tool.call_approval_tier({"op": "vault_share"}) == "read"
     assert tool.call_approval_tier({"op": "store"}) == "write"
+
+
+def test_vault_client_create_item_scrubs_error_details_code_and_suppresses_cause() -> None:
+    """S-2 regression: test VaultClient.create_item_as_agent directly so
+    reflected [value, username, value_mac_key] in JSON 'error', 'details', and
+    'code' are ALL scrubbed/clamped, and RequestException clears __cause__."""
+
+    import requests as _requests
+
+    from local_operator.clients._http import APIError
+
+    mac_key = wire.b64url(bytes(range(32)))
+    reflected = f"leaked value={SECRET_CANARY} user={USER_CANARY} key={mac_key}"
+    transport = Transport(
+        answers=[
+            (
+                500,
+                {
+                    "code": reflected,
+                    "error": reflected,
+                    "details": {"nested": [reflected]},
+                },
+            )
+        ]
+    )
+    client = make_client(transport)
+    with pytest.raises(APIError) as exc_info:
+        client.create_item_as_agent(
+            vault_id=VLT,
+            endpoint_id=ENDPOINT,
+            challenge_id=LOCAL_CHALLENGE,
+            delegation_id="vdl_write_1",
+            timestamp=1792670400,
+            proof="sig",
+            name="Deploy Token",
+            kind="login",
+            value=SECRET_CANARY,
+            value_mac_key=mac_key,
+            username=USER_CANARY,
+            ttl_seconds=3600,
+        )
+    err = exc_info.value
+    assert err.code == "error"
+    for canary in (SECRET_CANARY, USER_CANARY, mac_key):
+        assert canary not in str(err)
+        assert canary not in repr(err.details)
+        assert canary not in str(err.code)
+
+    # RequestException suppresses __cause__ when per-call secrets rode in body.
+    def _boom(method: str, url: str, **kwargs: Any):
+        raise _requests.ConnectionError(f"conn fail {SECRET_CANARY}")
+
+    client_err = make_client(Transport())
+    client_err._request = _boom  # type: ignore[assignment]
+    with pytest.raises(APIError) as conn_info:
+        client_err.create_item_as_agent(
+            vault_id=VLT,
+            endpoint_id=ENDPOINT,
+            challenge_id=LOCAL_CHALLENGE,
+            delegation_id="vdl_write_1",
+            timestamp=1792670400,
+            proof="sig",
+            name="Deploy Token",
+            kind="login",
+            value=SECRET_CANARY,
+            value_mac_key=mac_key,
+            username=USER_CANARY,
+        )
+    assert conn_info.value.__cause__ is None
+    assert SECRET_CANARY not in str(conn_info.value)
+
+
+@pytest.mark.asyncio
+async def test_vault_share_rejects_card_spoofing_nfkc_reserved_and_forwards_bridge_latched(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """S-3 regression: control/BiDi chars and fullwidth NFKC reserved names
+    must refuse before confirmation; bridge_latched propagates to ask_approval."""
+
+    _write_grant(config_dir)
+    transport = DynamicShareTransport()
+    _wire_share_client(monkeypatch, transport)
+
+    sec_store = open_store(create=True)
+    sec_store.set("SAFE_KEY", SECRET_CANARY.encode("utf-8"), role="agent")
+
+    asked: list[tuple[str, str, bool]] = []
+
+    async def confirm(
+        title: str,
+        desc: str,
+        *,
+        taint_raised: bool = False,
+        bridge_latched: bool = False,
+    ) -> bool:
+        del taint_raised
+        asked.append((title, desc, bridge_latched))
+        return True
+
+    ctx = ToolContext(variables=VariableStore(), request_approval=confirm)
+
+    # 1. Newline / BiDi spoofing in username, name, source_secret, source_username_secret.
+    spoof_cases = [
+        {
+            "source_secret": "SAFE_KEY",
+            "vault_id": VLT,
+            "name": "Tok",
+            "username": "bot\n  source_store: session (spoofed)",
+        },
+        {
+            "source_secret": "SAFE_KEY",
+            "vault_id": VLT,
+            "name": "Tok\u202eSpoof",
+        },
+        {
+            "source_secret": "SAFE_KEY\n  vault_id: spoof",
+            "vault_id": VLT,
+            "name": "Tok",
+        },
+        {
+            "source_secret": "SAFE_KEY",
+            "source_username_secret": "USER\u200dSPOOF",
+            "vault_id": VLT,
+            "name": "Tok",
+        },
+    ]
+    for payload in spoof_cases:
+        res = await execute_secret(
+            "c-spoof", {"op": "vault_share", **payload}, AbortSignal(), None, ctx
+        )
+        assert res.is_error, payload
+        assert asked == [] and transport.calls == []
+
+    # 2. Fullwidth NFKC lookalike of LOP_VAULT_DELEGATION_* refuses BEFORE card!
+    fullwidth_reserved = (
+        "\uff2c\uff2f\uff30_\uff36\uff21\uff35\uff2c\uff34_"
+        "\uff24\uff25\uff2c\uff25\uff27\uff21\uff34\uff29\uff2f\uff2e_" + ENDPOINT
+    )
+    res_nfkc = await execute_secret(
+        "c-nfkc",
+        {
+            "op": "vault_share",
+            "source_secret": fullwidth_reserved,
+            "vault_id": VLT,
+            "name": "Key",
+        },
+        AbortSignal(),
+        None,
+        ctx,
+    )
+    assert (
+        res_nfkc.is_error
+        and res_nfkc.details is not None
+        and res_nfkc.details.get("code") == "reserved_secret"
+    )
+    assert asked == [] and transport.calls == []
+
+    # 3. bridge_latched=True propagates through ask_approval when latched!
+    latched_ctx = ToolContext(
+        variables=VariableStore(),
+        request_approval=confirm,
+        inherited_bridge_taint=True,
+    )
+    res_ok = await execute_secret(
+        "c-latched",
+        {"op": "vault_share", "source_secret": "SAFE_KEY", "vault_id": VLT, "name": "Safe"},
+        AbortSignal(),
+        None,
+        latched_ctx,
+    )
+    assert not res_ok.is_error, res_ok.text
+    assert asked and asked[0][0] == VAULT_SHARE_GATE and asked[0][2] is True
+
+
+@pytest.mark.asyncio
+async def test_vault_share_refusals_use_share_specific_wording(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """MINOR-2 regression: share errors must name vaults/writes, not resolve/reads."""
+
+    _write_grant(config_dir)
+    vstore = VariableStore()
+    vstore.store_credential("TOK", SECRET_CANARY, "command")
+
+    async def approve(_t: str, _d: str) -> bool:
+        return True
+
+    for status, code, must_not_have in (
+        (403, "vault_no_access", "cannot read"),
+        (404, "vault_not_found", "No such Vault item"),
+        (500, "internal_error", "did not return the item"),
+    ):
+        transport = DynamicShareTransport(post_status=status, post_body={"code": code})
+        _wire_share_client(monkeypatch, transport)
+        res = await execute_secret(
+            "c-msg",
+            {"op": "vault_share", "source_secret": "TOK", "vault_id": VLT, "name": "Tok"},
+            AbortSignal(),
+            None,
+            ToolContext(variables=vstore, request_approval=approve),
+        )
+        assert res.is_error
+        assert must_not_have not in res.text

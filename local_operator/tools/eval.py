@@ -1184,8 +1184,10 @@ async def _run_in_background(
                 try:
                     response = exchange.result()
                 except _WorkerCrash as exc:
-                    tail = exc.stderr[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
-                    tail = _redact_for_context(tail, context)
+                    # Scrub BEFORE slicing so a secret straddling the 2000-char
+                    # boundary cannot leak its trailing half (S-1 / S-6).
+                    redacted = _redact_for_context(exc.stderr, context)
+                    tail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
                     return f"Python kernel crashed.\n--- stderr (tail) ---\n{tail}"
                 # Off the loop: _background_summary runs spill_truncate, whose
                 # store-eviction sweep is O(entries) synchronous disk I/O (see
@@ -1543,8 +1545,10 @@ async def execute_eval(
         )
     if crash is not None:
         _retire(kernel)
-        tail = crash.stderr[-_CRASH_STDERR_TAIL_CHARS:]
-        detail = _redact_for_context(tail.strip() or "(no stderr)", context)
+        # Scrub BEFORE slicing so a secret straddling the tail boundary is
+        # redacted whole rather than leaked half-sliced (S-1 / S-6).
+        redacted = _redact_for_context(crash.stderr, context)
+        detail = redacted[-_CRASH_STDERR_TAIL_CHARS:].strip() or "(no stderr)"
         return _error(
             tool_call_id,
             "eval",

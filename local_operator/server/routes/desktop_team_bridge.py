@@ -5530,13 +5530,24 @@ def _desktop_vault_client(config_manager: ConfigManager) -> Any:
     return client
 
 
-async def _desktop_vault_call(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    """Run one blocking ``VaultClient`` metadata read and map upstream errors."""
+async def _desktop_vault_call(
+    config_manager: ConfigManager, fn: Callable[[Any], dict[str, Any]]
+) -> dict[str, Any]:
+    """Resolve ``VaultClient`` and run one blocking metadata read off the event loop.
+
+    ``default_client_factory`` delegates to ``hub_org.eligibility.person_client``,
+    which calls ``asyncio.run(...)`` internally and must never be invoked directly
+    on FastAPI's running event loop.
+    """
 
     from local_operator.clients._http import APIError
 
+    def _run() -> dict[str, Any]:
+        client = _desktop_vault_client(config_manager)
+        return fn(client)
+
     try:
-        return await asyncio.to_thread(fn)
+        return await asyncio.to_thread(_run)
     except HTTPException:
         raise
     except APIError as exc:
@@ -5576,8 +5587,7 @@ async def desktop_vault_status(
     if len(tenants) != 1 or _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None:
         _vault_bad_request("tenant_id must be a valid UUID")
     tenant_id = tenants[0]
-    client = _desktop_vault_client(config_manager)
-    result = await _desktop_vault_call(lambda: client.status(tenant_id))
+    result = await _desktop_vault_call(config_manager, lambda client: client.status(tenant_id))
     return reply(result)
 
 
@@ -5598,9 +5608,8 @@ async def desktop_vault_item_status(
         _vault_bad_request("unexpected query parameter")
     if _VAULT_ID.fullmatch(vault_id) is None or _VAULT_ITEM_ID.fullmatch(item_id) is None:
         _vault_bad_request("invalid vault_id or item_id")
-    client = _desktop_vault_client(config_manager)
     result = await _desktop_vault_call(
-        lambda: client.item_status(vault_id=vault_id, item_id=item_id)
+        config_manager, lambda client: client.item_status(vault_id=vault_id, item_id=item_id)
     )
     return reply(result)
 
@@ -5623,9 +5632,9 @@ async def desktop_vault_list_vaults(
     if len(tenants) != 1 or _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None:
         _vault_bad_request("tenant_id must be a valid UUID")
     tenant_id = tenants[0]
-    client = _desktop_vault_client(config_manager)
     result = await _desktop_vault_call(
-        lambda: client.list_vaults(tenant_id=tenant_id, cursor=cursor, limit=limit)
+        config_manager,
+        lambda client: client.list_vaults(tenant_id=tenant_id, cursor=cursor, limit=limit),
     )
     return reply(result)
 
@@ -5645,8 +5654,8 @@ async def desktop_vault_list_items(
     if _VAULT_ID.fullmatch(vault_id) is None:
         _vault_bad_request("invalid vault_id")
     cursor, limit = _parse_vault_paging(request, allowed_keys=frozenset({"cursor", "limit"}))
-    client = _desktop_vault_client(config_manager)
     result = await _desktop_vault_call(
-        lambda: client.list_items(vault_id=vault_id, cursor=cursor, limit=limit)
+        config_manager,
+        lambda client: client.list_items(vault_id=vault_id, cursor=cursor, limit=limit),
     )
     return reply(result)

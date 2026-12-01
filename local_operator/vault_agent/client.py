@@ -37,6 +37,8 @@ AUTHORITY_CHALLENGE_RE = re.compile(r"^vch_[0-9a-f]{32}$")
 #: smuggle a path segment or a query into the request.
 VAULT_ID_RE = re.compile(r"^vlt_[0-9A-Za-z_-]{1,128}$")
 ITEM_ID_RE = re.compile(r"^vit_[0-9A-Za-z_-]{1,128}$")
+#: Closed identifier grammar for upstream Vault error codes (S-2).
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 #: Route 29 pagination guard. The authority pages by a byte budget (VAULT.md
 #: §6.20: 16 live grants can take four pages at any limit), so "every page" is
@@ -130,9 +132,20 @@ class VaultClient:
                 code="unexpected_redirect",
             )
         if status >= 400 or status < 200:
-            raise api_error_from_response(
+            err = api_error_from_response(
                 response, fallback_message=f"Could not {action}", secrets=scrub_secrets
             )
+            # S-2: constrain upstream error ``code`` to a closed snake_case
+            # identifier grammar so a misbehaving proxy can never reflect raw
+            # request bytes or arbitrary prose through ``APIError.code``.
+            if err.code is not None and not _SAFE_ERROR_CODE_RE.fullmatch(err.code):
+                err = APIError(
+                    str(err),
+                    status_code=err.status_code,
+                    code="error",
+                    details=err.details,
+                )
+            raise err
         try:
             body = response.json()
         except ValueError:

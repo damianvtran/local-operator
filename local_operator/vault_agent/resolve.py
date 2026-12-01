@@ -30,7 +30,7 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
 from local_operator.vault_agent import eligibility, keys, wire
@@ -128,16 +128,31 @@ def default_client_factory(config_dir: Path) -> VaultClient | None:
     return None if resolved is None else VaultClient.for_person(resolved[0])
 
 
+#: Closed snake_case identifier grammar for upstream error codes (S-2).
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+def _sanitize_error_code(raw: Any) -> str | None:
+    if isinstance(raw, str) and _SAFE_ERROR_CODE_RE.fullmatch(raw):
+        return raw
+    return None
+
+
 def _code(exc: BaseException) -> tuple[int | None, str | None, dict[str, Any]]:
     details = getattr(exc, "details", None)
     return (
         getattr(exc, "status_code", None),
-        getattr(exc, "code", None),
+        _sanitize_error_code(getattr(exc, "code", None)),
         details if isinstance(details, dict) else {},
     )
 
 
-def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
+def refusal_for(
+    config_dir: Path,
+    exc: BaseException,
+    *,
+    operation: Literal["resolve", "share"] = "resolve",
+) -> VaultAgentRefusal:
     """Map an upstream refusal to its model message, applying its side effect.
 
     The side effects are the point of mapping here rather than in the tool:
@@ -161,6 +176,13 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
             "then try once more.",
         )
     if code == "vault_no_access":
+        if operation == "share":
+            return VaultAgentRefusal(
+                "vault_no_access",
+                "The user does not have write access to that vault, so their agent cannot "
+                "share items into it. Ask them to check their vault membership and "
+                "delegation permissions in the console.",
+            )
         return VaultAgentRefusal(
             "vault_no_access",
             "The user is no longer a member of that vault, so their agent cannot read "
@@ -187,6 +209,11 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
             code or "expired", "That Vault item has expired. Ask the user to share it again."
         )
     if status == 404:
+        if operation == "share":
+            return VaultAgentRefusal(
+                code or "not_found",
+                "No such Radient Vault for this user (check vault_id in the console).",
+            )
         return VaultAgentRefusal(
             code or "not_found",
             "No such Vault item for this user (check both ids, or ask the user for the "
@@ -214,6 +241,12 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
             "Ask the user to check their organization's Vault status in the console.",
         )
     label = code or (f"HTTP {status}" if status else "no response")
+    if operation == "share":
+        return VaultAgentRefusal(
+            code or "error",
+            f"Radient Vault did not accept the shared item ({label}); the outcome is unknown. "
+            "Do not retry in a loop.",
+        )
     return VaultAgentRefusal(
         code or "error",
         f"Radient Vault did not return the item ({label}); the outcome is unknown. "

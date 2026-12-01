@@ -45,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -334,6 +335,9 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
 # -- the grant cache ------------------------------------------------------------
 
 
+_ASCII_NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
 def _parse_max_share_ttl(raw: Any) -> int:
     """Parse ``max_share_ttl_seconds`` from cache or route-29 row. Fail closed on bad types."""
 
@@ -345,9 +349,8 @@ def _parse_max_share_ttl(raw: Any) -> int:
         if raw < 0:
             raise ValueError("max_share_ttl_seconds must be non-negative")
         return raw
-    if isinstance(raw, str):
-        if raw == "0" or (raw.isdigit() and not raw.startswith("0")):
-            return int(raw)
+    if isinstance(raw, str) and _ASCII_NONNEG_INT_RE.fullmatch(raw):
+        return int(raw)
     raise ValueError("max_share_ttl_seconds must be a non-negative integer")
 
 
@@ -570,6 +573,8 @@ def grant_allows_share(
     ``[MIN_ITEM_TTL_SECONDS, max_share_ttl_seconds]`` are allowed.
     """
 
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        return False
     if grant_expired(grant, now=now):
         return False
     if not grant.write or grant.tenant_wide:

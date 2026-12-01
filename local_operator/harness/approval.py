@@ -312,8 +312,8 @@ def never_auto_approved(tool_name: str) -> bool:
 #: behaviour changed, and the sentence must stay true if the set grows. Guard
 #: sharing consent joined the set in slice L2a, so it is named here too.
 AUTO_MODE_EFFECT = (
-    "every tool runs without asking, except account profile saves, community posts "
-    "and Radient Guard sharing consent"
+    "every tool runs without asking, except account profile saves, community posts, "
+    "local-secret Vault shares and Radient Guard sharing consent"
 )
 
 

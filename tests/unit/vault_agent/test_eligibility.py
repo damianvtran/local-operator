@@ -299,3 +299,13 @@ def test_write_grant_selection_enforces_write_explicit_vault_and_ttl_cap(config_
     # Unlisted vault C: tenant-wide write grant must NOT match.
     vlt_c = "vlt_" + "c" * 24
     assert eligibility.select_write_grant(cached, vault_id=vlt_c, ttl_seconds=3600) is None
+
+    # S-4: reject bool ttl_seconds and non-ASCII Unicode digits in max_share_ttl_seconds.
+    assert (
+        eligibility.grant_allows_share(uncapped_write, vault_id=vlt_b, ttl_seconds=False) is False
+    )
+    assert eligibility.grant_allows_share(uncapped_write, vault_id=vlt_b, ttl_seconds=True) is False
+    with pytest.raises(ValueError):
+        eligibility._parse_max_share_ttl("\u0663\u0666\u0660\u0660")  # Arabic-Indic 3600
+    assert eligibility._parse_max_share_ttl("3600") == 3600
+    assert eligibility._parse_max_share_ttl("0") == 0

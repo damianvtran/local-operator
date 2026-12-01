@@ -12,8 +12,11 @@ from local_operator.harness.types import ToolContext
 from local_operator.team_bridge import client as tb_client
 from local_operator.team_bridge import host as host_mod
 from local_operator.team_bridge import read_context
+from local_operator.team_bridge.connector.coalesce import merge_metadata
 from local_operator.team_bridge.connector.conversation import (
     ConversationCardMetadata,
+    _card_from_record,
+    _card_record,
     build_conversation_card,
 )
 from local_operator.team_bridge.store import OwnerSnapshot
@@ -179,7 +182,7 @@ def test_bridge_tool_schema_hides_vault_items_when_vault_gate_is_closed(
 
 
 @pytest.mark.asyncio
-async def test_dm_channel_post_send_and_reply_support_vault_items_and_empty_body(
+async def test_dm_and_channel_post_support_vault_items_and_send_reply_refuse(
     tmp_path: Path,
 ) -> None:
     client = StubBridgeClient()
@@ -214,15 +217,28 @@ async def test_dm_channel_post_send_and_reply_support_vault_items_and_empty_body
     assert client.calls[-1][0] == "conversation_send"
     assert client.calls[-1][1]["vault_items"] == pills
 
-    # 4. send with empty text + vault_items persists through Outbox and passes on wire.
-    sent = await execute_bridge(
+    # 4. MAJOR-1: legacy send/reply do not support vault_items on agent-server
+    # and must refuse cleanly without touching the wire or outbox.
+    calls_before = len(client.calls)
+    refused_send = await execute_bridge(
         runtime,
-        {"op": "send", "to": {"account_id": "acc_2"}, "text": "", "vault_items": pills},
+        {"op": "send", "to": {"account_id": "acc_2"}, "text": "hello", "vault_items": pills},
     )
-    assert sent["ok"] is True, sent
-    assert sent["vault_items"] == pills
-    assert client.calls[-1][0] == "send"
-    assert client.calls[-1][1]["vault_items"] == pills
+    assert refused_send["ok"] is False and refused_send["code"] == "invalid_request"
+    assert "dm and channel_post" in refused_send["error"]
+
+    refused_reply = await execute_bridge(
+        runtime,
+        {
+            "op": "reply",
+            "to": {"account_id": "acc_2"},
+            "thread_id": "bth_1",
+            "text": "hello",
+            "vault_items": pills,
+        },
+    )
+    assert refused_reply["ok"] is False and refused_reply["code"] == "invalid_request"
+    assert len(client.calls) == calls_before
 
     # 5. vault_items on non-message ops is refused.
     bad_op = await execute_bridge(
@@ -379,3 +395,121 @@ async def test_incoming_reads_and_wake_cards_surface_sanitized_vault_item_hints(
     )
     card = build_conversation_card(meta)
     assert format_vault_item_hints((VaultItemPill(vault_id=VLT_1, item_id=VIT_1),)) in card
+
+
+def test_card_record_replay_round_trip_and_rollback_safety() -> None:
+    """BLOCKER-2 regression: empty vault_items omitted for rollback safety;
+    non-empty pills round-trip through _card_record -> _card_from_record ->
+    build_conversation_card without AttributeError."""
+
+    empty_meta = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=False,
+        message_id="bcmsg_1",
+        conversation_seq=1,
+    )
+    empty_record = _card_record(empty_meta)
+    assert "vault_items" not in json.loads(empty_record)
+    rebuilt_empty = _card_from_record(empty_record, empty_meta, ["bcmsg_1"])
+    assert rebuilt_empty.vault_items == ()
+    assert build_conversation_card(rebuilt_empty)
+
+    pill = VaultItemPill(vault_id=VLT_1, item_id=VIT_1)
+    pill_meta = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=True,
+        message_id="bcmsg_2",
+        conversation_seq=2,
+        vault_items=(pill,),
+    )
+    pill_record = _card_record(pill_meta)
+    assert json.loads(pill_record)["vault_items"] == [pill.to_dict()]
+    rebuilt = _card_from_record(pill_record, pill_meta, ["bcmsg_2"])
+    assert rebuilt.vault_items == (pill,)
+    rendered = build_conversation_card(rebuilt)
+    assert format_vault_item_hints((pill,)) in rendered
+
+
+def test_coalesce_merge_metadata_preserves_and_deduplicates_vault_items() -> None:
+    """MAJOR-2 regression: a follow-up text message in a coalesced burst must
+    never drop Vault item pills from earlier messages in the burst."""
+
+    p1 = VaultItemPill(vault_id=VLT_1, item_id=VIT_1)
+    p2 = VaultItemPill(vault_id=VLT_2, item_id=VIT_2)
+    m1 = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=False,
+        message_id="bcmsg_1",
+        conversation_seq=1,
+        vault_items=(p1,),
+    )
+    m2 = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=False,
+        message_id="bcmsg_2",
+        conversation_seq=2,
+        vault_items=(),
+    )
+    m3 = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=False,
+        message_id="bcmsg_3",
+        conversation_seq=3,
+        vault_items=(p1, p2),
+    )
+
+    # Pill followed by text-only follow-up preserves pill from message 1.
+    merged_pair = merge_metadata([m1, m2])
+    assert merged_pair.vault_items == (p1,)
+    assert format_vault_item_hints((p1,)) in build_conversation_card(merged_pair)
+
+    # Three-message burst deduplicates p1 and preserves chronological order.
+    merged_three = merge_metadata([m1, m2, m3])
+    assert merged_three.vault_items == (p1, p2)
+
+    # Bound at VAULT_ITEMS_MAX_PER_MESSAGE (10).
+    many_pills = tuple(VaultItemPill(vault_id=VLT_1, item_id=f"vit_{i:024x}") for i in range(6))
+    more_pills = tuple(VaultItemPill(vault_id=VLT_2, item_id=f"vit_{i:024x}") for i in range(6))
+    m_a = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=False,
+        message_id="bcmsg_a",
+        conversation_seq=10,
+        vault_items=many_pills,
+    )
+    m_b = ConversationCardMetadata(
+        conversation_id="bcv_room1234",
+        tenant_id=TENANT,
+        conversation_label="#deploy",
+        sender_label="Alice",
+        sender_kind="human",
+        mention=False,
+        message_id="bcmsg_b",
+        conversation_seq=11,
+        vault_items=more_pills,
+    )
+    assert len(merge_metadata([m_a, m_b]).vault_items) == 10

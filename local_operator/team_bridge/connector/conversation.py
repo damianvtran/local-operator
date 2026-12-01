@@ -208,7 +208,8 @@ class ConversationCardMetadata:
     #: files exist (and why it cannot read them) rather than silently missing them.
     files_note: str | None = None
     #: Vault item reference pills attached to the message (closed-grammar ids
-    #: only — never secret values). Transient, never persisted.
+    #: only — never secret values). Omitted from ``_card_record`` when empty for
+    #: rollback safety, and rehydrated via ``parse_vault_item_pills`` on replay.
     vault_items: tuple[VaultItemPill, ...] = ()
     #: WAKE-ON-EVERY-MESSAGE (wake contract): every message one coalesced card
     #: names, oldest → newest; empty for a single-message card. ``message_id`` is
@@ -2026,6 +2027,12 @@ def _card_record(metadata: ConversationCardMetadata) -> str:
         # refuses a record with a key it does not know (rollback safety), and
         # the replay of a delayed card must render the same line it minted.
         raw.pop("held_for_s", None)
+    if metadata.vault_items:
+        raw["vault_items"] = [pill.to_dict() for pill in metadata.vault_items]
+    else:
+        # Absent unless Vault item pills ride this card (rollback safety: an
+        # older build refuses unknown keys in handoff records).
+        raw.pop("vault_items", None)
     return json.dumps(raw, sort_keys=True, separators=(",", ":"))
 
 
@@ -2057,6 +2064,14 @@ def _card_from_record(
         if not isinstance(several, bool) or not set(raw) <= known:
             raise ValueError("record shape")
         raw["coalesced_message_ids"] = tuple(raw.get("coalesced_message_ids") or ())
+        if "vault_items" in raw:
+            raw_vault_items = raw.pop("vault_items")
+            if not isinstance(raw_vault_items, list):
+                raise ValueError("record shape")
+            rehydrated = parse_vault_item_pills(raw_vault_items)
+            if len(rehydrated) != len(raw_vault_items):
+                raise ValueError("record shape")
+            raw["vault_items"] = rehydrated
         rebuilt = ConversationCardMetadata(
             **raw,
             conversation_label=live.conversation_label,

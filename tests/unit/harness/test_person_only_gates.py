@@ -184,3 +184,48 @@ async def test_plain_prompt_never_hides_a_tail_behind_invisible_characters(
     gate = session_factory._make_request_approval(yolo)
     assert await gate(COMMUNITY_POST_GATE, card) is True
     assert "TAIL-END" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yolo", [False, True])
+async def test_terminal_prompt_shows_full_vault_share_card_uncut_and_bridge_notice(
+    yolo: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S-3 regression: a long (>500 char) Vault share card must never clip
+    ``ttl_seconds`` or ``source_username_secret`` on the CLI prompt, and must
+    display the ``(Agent messages)`` taint warning when ``bridge_latched=True``."""
+
+    card = "\n".join(
+        [
+            "Share an existing credential into Radient Vault (blind upload):",
+            f"  source_secret: {'S' * 220}",
+            "  source_store:  lop secret",
+            "  vault_id:      vlt_" + "a" * 24,
+            f"  name:          {'N' * 120}",
+            "  kind:          login",
+            "  ttl_seconds:   0 (no expiry (durable))",
+            "  source_username_secret: PROD_USER_SECRET (from lop secret)",
+        ]
+    )
+    assert len(card) > 500
+
+    class _Tty:
+        def isatty(self) -> bool:
+            return True
+
+    prompts: list[str] = []
+
+    def fake_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(sys, "stdin", _Tty())
+    monkeypatch.setattr(session_factory, "_fullscreen_app_owns_terminal", lambda: False)
+    monkeypatch.setattr("builtins.input", fake_input)
+    gate = session_factory._make_request_approval(yolo)
+    assert await ask_approval(gate, VAULT_SHARE_GATE, card, None, bridge_latched=True) is True
+    shown = capsys.readouterr().out
+    assert "ttl_seconds: 0 (no expiry (durable))" in shown
+    assert "source_username_secret: PROD_USER_SECRET (from lop secret)" in shown
+    assert "(Agent messages)" in prompts[0]
+    assert "shown above" in prompts[0]

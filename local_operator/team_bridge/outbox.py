@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,7 @@ from typing import Any
 from .client import BridgeRefusal, BridgeUnreachable, TeamBridgeClient
 
 #: Our own schema generation; bump only for additive migrations.
-OUTBOX_SCHEMA_VERSION = 2
+OUTBOX_SCHEMA_VERSION = 1
 
 #: The three states an intent can hold. ``pending`` is the retry pool.
 INTENT_STATES = ("pending", "sent", "refused")
@@ -70,18 +70,11 @@ class SendIntent:
     state: str
     message_id: str | None
     error_code: str | None
-    vault_items: tuple[dict[str, str], ...] = ()
 
 
 def _row_to_intent(row: sqlite3.Row) -> SendIntent:
     import json
 
-    raw_vault_items = row["vault_items_json"] if "vault_items_json" in row.keys() else None
-    parsed_vault_items: tuple[dict[str, str], ...] = ()
-    if isinstance(raw_vault_items, str) and raw_vault_items:
-        loaded = json.loads(raw_vault_items)
-        if isinstance(loaded, list):
-            parsed_vault_items = tuple(dict(entry) for entry in loaded if isinstance(entry, dict))
     return SendIntent(
         intent_id=row["intent_id"],
         owner_key=row["owner_key"],
@@ -94,7 +87,6 @@ def _row_to_intent(row: sqlite3.Row) -> SendIntent:
         state=row["state"],
         message_id=row["message_id"],
         error_code=row["error_code"],
-        vault_items=parsed_vault_items,
     )
 
 
@@ -129,20 +121,10 @@ class Outbox:
                     " thread_id TEXT, expires_at TEXT,"
                     " state TEXT NOT NULL,"
                     " message_id TEXT, error_code TEXT,"
-                    " vault_items_json TEXT,"
                     " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
                     " UNIQUE (owner_key, client_ref)"
                     ")"
                 )
-                conn.execute(f"PRAGMA user_version = {OUTBOX_SCHEMA_VERSION}")
-                conn.commit()
-            elif version == 1:
-                cols = {
-                    row["name"]
-                    for row in conn.execute("PRAGMA table_info(send_intents)").fetchall()
-                }
-                if "vault_items_json" not in cols:
-                    conn.execute("ALTER TABLE send_intents ADD COLUMN vault_items_json TEXT")
                 conn.execute(f"PRAGMA user_version = {OUTBOX_SCHEMA_VERSION}")
                 conn.commit()
         finally:
@@ -158,7 +140,6 @@ class Outbox:
         text: str,
         thread_id: str | None = None,
         expires_at: str | None = None,
-        vault_items: Sequence[Mapping[str, str]] | None = None,
     ) -> SendIntent:
         """Record the intent and mint its ``client_ref`` — BEFORE any dispatch.
 
@@ -168,18 +149,14 @@ class Outbox:
         """
         import json
 
-        from .types import validate_vault_items
-
-        validated_vault_items = validate_vault_items(vault_items)
-        vault_items_json = json.dumps(validated_vault_items) if validated_vault_items else None
         intent_id = str(uuid.uuid4())
         client_ref = str(uuid.uuid4())
         conn = self._connect()
         try:
             conn.execute(
                 "INSERT INTO send_intents (intent_id, owner_key, client_ref, to_json,"
-                " type, text, thread_id, expires_at, state, vault_items_json)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                " type, text, thread_id, expires_at, state)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
                 (
                     intent_id,
                     owner_key,
@@ -189,7 +166,6 @@ class Outbox:
                     text,
                     thread_id,
                     expires_at,
-                    vault_items_json,
                 ),
             )
             conn.commit()
@@ -269,19 +245,16 @@ async def send_from_outbox(
     the retry reuses this row's ``client_ref`` by construction.
     """
     try:
-        send_kwargs: dict[str, Any] = {
-            "tenant_id": tenant_id,
-            "to": intent.to,
-            "type": intent.type,
-            "text": intent.text,
-            "client_ref": intent.client_ref,
-            "thread_id": intent.thread_id,
-            "expires_at": intent.expires_at,
-            "expected_account_id": expected_account_id,
-        }
-        if intent.vault_items:
-            send_kwargs["vault_items"] = list(intent.vault_items)
-        body = await client.send(**send_kwargs)
+        body = await client.send(
+            tenant_id=tenant_id,
+            to=intent.to,
+            type=intent.type,
+            text=intent.text,
+            client_ref=intent.client_ref,
+            thread_id=intent.thread_id,
+            expires_at=intent.expires_at,
+            expected_account_id=expected_account_id,
+        )
     except BridgeUnreachable:
         # Nothing answered — the ONE retryable outcome. The intent stays
         # PENDING by construction (we simply do not settle it), and the next

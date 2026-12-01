@@ -334,3 +334,83 @@ async def test_desktop_send_and_scheduled_routes_forward_vault_items(desktop_app
         )
         assert r5.status_code == 200, r5.text
         assert conv_client.calls[-1][1]["body"]["vault_items"] == pills
+
+
+@pytest.mark.asyncio
+async def test_desktop_vault_proxy_all_four_routes_work_on_real_async_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-1 regression: do NOT mock ``_desktop_vault_client`` or
+    ``default_client_factory``. All 4 routes must run ``person_client``
+    (which uses ``asyncio.run`` internally) off FastAPI's running event loop
+    without raising ``RuntimeError: asyncio.run() cannot be called from a
+    running event loop``."""
+
+    from types import SimpleNamespace
+
+    from local_operator.hub_org import eligibility as hub_elig
+
+    cfg = ConfigManager(config_dir=tmp_path)
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[get_config_manager] = lambda: cfg
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", TOKEN)
+
+    paths = (
+        f"/v1/desktop/vault/status?tenant_id={TENANT_UUID}",
+        f"/v1/desktop/vault/items/{VLT}/{VIT}/status",
+        f"/v1/desktop/vault/vaults?tenant_id={TENANT_UUID}",
+        f"/v1/desktop/vault/vaults/{VLT}/items",
+    )
+
+    # Case A: empty isolated config dir (unauthenticated) -> real person_client
+    # runs on worker thread via asyncio.to_thread and returns 401, never 500.
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        for path in paths:
+            res = await http.get(path, headers=AUTH)
+            assert res.status_code == 401, (path, res.status_code, res.text)
+            assert res.json()["detail"]["code"] == "signin_required"
+
+    # Case B: signed-in person via stubbed OAuth + stubbed requests.request ->
+    # real _desktop_vault_client -> default_client_factory -> person_client ->
+    # VaultClient.for_person runs cleanly on a live async loop and returns 200!
+    class _StubResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._body = body
+            self.content = b"{}"
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    recorded_urls: list[str] = []
+
+    def _stub_request(method: str, url: str, **kwargs: Any) -> _StubResp:
+        recorded_urls.append(f"{method} {url}")
+        if url.endswith("/vaults/status"):
+            return _StubResp({"organizations": [{"tenant_id": TENANT_UUID, "eligible": True}]})
+        if url.endswith(f"/vaults/{VLT}/items/{VIT}/status"):
+            return _StubResp({"vault_id": VLT, "item_id": VIT, "state": "active"})
+        if url.endswith("/vaults"):
+            return _StubResp({"vaults": [{"id": VLT, "name": "Ops"}], "next_cursor": None})
+        if url.endswith(f"/vaults/{VLT}/items"):
+            return _StubResp({"items": [{"id": VIT, "name": "Deploy"}], "next_cursor": None})
+        raise AssertionError(f"unexpected upstream request {method} {url}")
+
+    async def _fake_resolve_oauth(_store: Any, _base: str, **_kw: Any) -> Any:
+        return SimpleNamespace(access_token="person-oauth-token", account_id="acc_1")
+
+    monkeypatch.setattr(
+        hub_elig, "_configured_base_url", lambda _root: "https://api.example.test/v1"
+    )
+    monkeypatch.setattr(
+        "local_operator.providers.radient_credentials.resolve_radient_oauth_access",
+        _fake_resolve_oauth,
+    )
+    monkeypatch.setattr("requests.request", _stub_request)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        for path in paths:
+            res = await http.get(path, headers=AUTH)
+            assert res.status_code == 200, (path, res.status_code, res.text)
+    assert len(recorded_urls) == 4

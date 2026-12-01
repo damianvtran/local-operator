@@ -3809,7 +3809,6 @@ class TeamBridgeClient:
         client_ref: str,
         thread_id: str | None = None,
         expires_at: str | None = None,
-        vault_items: Sequence[Mapping[str, str]] | None = None,
         expected_account_id: str | None = None,
         access: OAuthAccess | None = None,
     ) -> dict[str, Any]:
@@ -3839,10 +3838,7 @@ class TeamBridgeClient:
         # must not silently lose unknown recipient fields at serialization either.
         recipient = validate_send_recipient(to)
         ref = _require_client_ref(client_ref)
-        validated_vault_items = validate_vault_items(vault_items)
-        normalized = (
-            "" if (validated_vault_items and not text.strip()) else _require_send_text(type, text)
-        )
+        normalized = _require_send_text(type, text)
         thread = str(thread_id or "").strip()
         body: dict[str, Any] = {
             "to": recipient,
@@ -3850,8 +3846,6 @@ class TeamBridgeClient:
             "body": {"text": normalized},
             "client_ref": ref,
         }
-        if validated_vault_items:
-            body["vault_items"] = validated_vault_items
         if thread:
             body["thread_id"] = thread
         if type == "request":

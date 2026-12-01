@@ -856,7 +856,7 @@ class BridgeToolParams(BaseModel):
     vault_items: list[dict[str, str]] = Field(
         default_factory=list,
         max_length=VAULT_ITEMS_MAX_PER_MESSAGE,
-        description="Vault item refs [{vault_id, item_id}] on dm/channel_post/send/reply.",
+        description="Vault item refs [{vault_id, item_id}] on dm/channel_post.",
     )
 
     @field_validator("to")
@@ -3954,9 +3954,9 @@ async def execute_bridge(
 
     validated_vault_items: list[dict[str, str]] = []
     if params.vault_items:
-        if params.op not in ("dm", "channel_post", "send", "reply"):
+        if params.op not in ("dm", "channel_post"):
             return _error(
-                "vault_items are accepted only by dm, channel_post, send and reply",
+                "vault_items are accepted only by dm and channel_post (not legacy send/reply)",
                 code="invalid_request",
             )
         try:
@@ -4128,7 +4128,7 @@ async def execute_bridge(
         return {"ok": True, "state": "done", "message_id": params.message_id, **hub}
 
     if params.op in ("send", "reply"):
-        if not params.text.strip() and not validated_vault_items:
+        if not params.text.strip():
             return _error("send/reply need non-empty text")
         if params.op == "reply" and not (params.thread_id or "").strip():
             return _error(
@@ -4142,7 +4142,6 @@ async def execute_bridge(
             text=params.text,
             thread_id=params.thread_id,
             expires_at=params.expires_at,
-            **({"vault_items": validated_vault_items} if validated_vault_items else {}),
         )
         try:
             result = await send_from_outbox(
@@ -4159,7 +4158,7 @@ async def execute_bridge(
         # proof of execution: even a read ACK precedes the local wake handoff.
         # These are result-only constants, not request/body fields or a new
         # outbox schema. Errors above must never acquire this success receipt.
-        send_receipt: dict[str, Any] = {
+        return {
             "ok": True,
             "message_id": str(message.get("id") or ""),
             "state": "sent",
@@ -4178,9 +4177,6 @@ async def execute_bridge(
                 "channel_post."
             ),
         }
-        if validated_vault_items:
-            send_receipt["vault_items"] = list(validated_vault_items)
-        return send_receipt
 
     if params.op == "channels":
         if not 1 <= int(params.limit) <= CONVERSATION_PAGE_MAX:

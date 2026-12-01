@@ -180,32 +180,42 @@ async def test_session_vault_secret_is_scrubbed_on_kernel_crash_stderr_tail(tmp_
     ctx, _store = _make_context(tmp_path)
     tool = eval_tool.build_eval_tool()
 
-    # Bind the secret first, then write it straight to raw fd 2 via globals() and exit abruptly.
-    setup = await tool.execute(
-        "call-setup",
-        {"code": 'tok = secrets["RADIENT_VAULT_DEPLOY"]'},
-        None,
-        None,
-        ctx,
-    )
-    assert setup.is_error is False, setup.text
-
-    code = """
+    # S-1 regression: place CANARY straddling the exact 2000-char crash stderr
+    # tail boundary (never calling secrets[...] beforehand, exercising eager
+    # _LEDGER + pre-slice parent redaction) so neither whole NOR half leaks!
+    tail_pad = eval_tool._CRASH_STDERR_TAIL_CHARS - (len(CANARY) // 2)
+    code = f"""
 import os
-os.write(2, ("CRASH:" + str(globals()["tok"]) + "\\n").encode("utf-8"))
+payload = ("A" * 400) + {CANARY!r} + ("B" * {tail_pad})
+os.write(2, payload.encode("utf-8"))
 os._exit(1)
 """
     result = await tool.execute("call-crash", {"code": code}, None, None, ctx)
     assert result.is_error is True
     assert CANARY not in result.text
+    assert CANARY[len(CANARY) // 2 :] not in result.text
     assert CANARY not in repr(result.details)
 
 
-def test_handle_pops_session_credentials_and_clears_overlay_even_on_exception() -> None:
-    """``_handle`` pops ``session_credentials`` before ``_execute`` and clears in ``finally``."""
+def test_handle_pops_session_credentials_hides_overlay_eagerly_registers_and_scrubs_failures() -> (
+    None
+):
+    """S-1 regression: ``_handle`` pops ``session_credentials``, deletes
+    ``raw_session_creds`` from its frame before ``_execute``, hides overlay off
+    ``secrets._overlay``, eagerly registers values in ``runtime._LEDGER`` (so
+    split-write ``_StreamingTextIO`` masks them), scrubs ``_TOOL_FAILURES``,
+    and clears the overlay unconditionally in ``finally``."""
 
+    import sys
+
+    import local_operator.secrets.runtime as runtime
+
+    ephemeral_canary = "s1-ephemeral-canary-77665544332211"
     seen_request_keys: list[set[str]] = []
     seen_overlay_inside: list[bool] = []
+    seen_frame_locals: list[set[str]] = []
+    seen_has_overlay_attr: list[bool] = []
+    emitted_frames: list[str] = []
     ns: dict[str, Any] = {"secrets": eval_worker._LazySecrets()}
 
     orig_execute = eval_worker._execute
@@ -213,13 +223,28 @@ def test_handle_pops_session_credentials_and_clears_overlay_even_on_exception() 
     def spy_execute(namespace: dict[str, Any], code: str):
         seen_request_keys.append(set(req.keys()))
         seen_overlay_inside.append("RADIENT_VAULT_X" in namespace["secrets"])
-        raise RuntimeError("boom")
+        seen_has_overlay_attr.append(hasattr(namespace["secrets"], "_overlay"))
+        # Inspect caller (_handle) frame locals: raw_session_creds must be gone!
+        frame = sys._getframe(1)
+        seen_frame_locals.append(set(frame.f_locals.keys()))
+        # Verify eager _LEDGER registration masks split-write streaming even
+        # when user code never calls secrets["RADIENT_VAULT_X"]!
+        stream = eval_worker._StreamingTextIO(4096, emitted_frames.append)
+        mid = len(ephemeral_canary) // 2
+        stream.write(ephemeral_canary[:mid])
+        stream.write(ephemeral_canary[mid:])
+        stream.release_held()
+        # Simulate a failing tool() entry carrying the secret value.
+        eval_worker._TOOL_FAILURES.append(
+            {"name": "bash", "call_id": "tc-1", "text": f"failed with {ephemeral_canary}"}
+        )
+        raise RuntimeError(f"boom {ephemeral_canary}")
 
     eval_worker._execute = spy_execute
     req = {
         "op": "exec",
         "code": "1",
-        "session_credentials": {"RADIENT_VAULT_X": "ephemeral-secret"},
+        "session_credentials": {"RADIENT_VAULT_X": ephemeral_canary},
     }
     try:
         response = eval_worker._handle(ns, req)
@@ -227,9 +252,19 @@ def test_handle_pops_session_credentials_and_clears_overlay_even_on_exception() 
         eval_worker._execute = orig_execute
 
     assert response["ok"] is False
-    assert "boom" in str(response.get("error") or "")
+    assert ephemeral_canary not in str(response.get("error") or "")
     assert "session_credentials" not in seen_request_keys[0]
+    assert "raw_session_creds" not in seen_frame_locals[0]
+    assert seen_has_overlay_attr == [False]
     assert seen_overlay_inside == [True]
+    # Split-write stream masked without ever reading secrets["RADIENT_VAULT_X"].
+    joined_stream = "".join(emitted_frames)
+    assert ephemeral_canary not in joined_stream
+    assert ephemeral_canary[: len(ephemeral_canary) // 2] not in joined_stream
+    assert ephemeral_canary[len(ephemeral_canary) // 2 :] not in joined_stream
+    assert ephemeral_canary in runtime._LEDGER.values()
+    # _TOOL_FAILURES scrubbed before leaving _handle.
+    assert response["tool_failures"]
+    assert ephemeral_canary not in repr(response["tool_failures"])
     # Overlay was cleared unconditionally in finally:.
-    assert ns["secrets"]._overlay == {}
     assert "RADIENT_VAULT_X" not in ns["secrets"]

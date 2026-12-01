@@ -1101,10 +1101,20 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
             # --yolo approves tool calls, never an account profile save: that
             # card must reach a person (``never_auto_approved``), so it takes
             # the interactive path — a y/N on a tty, a typed refusal without.
-            from local_operator.harness.approval import never_auto_approved
+            from local_operator.harness.approval import (
+                ask_approval,
+                never_auto_approved,
+            )
 
             if never_auto_approved(tool_name):
-                return await _make_request_approval(False)(tool_name, description)
+                return await ask_approval(
+                    _make_request_approval(False),
+                    tool_name,
+                    description,
+                    None,
+                    taint_raised=taint_raised,
+                    bridge_latched=bridge_latched,
+                )
             return True
 
         return auto_approve
@@ -1168,34 +1178,38 @@ def _make_request_approval(yolo: bool) -> Callable[[str, str], Awaitable[bool]]:
                 tool_name,
             )
             return False
-        from local_operator.harness.approval import COMMUNITY_POST_GATE
+        from local_operator.harness.approval import (
+            COMMUNITY_POST_GATE,
+            VAULT_SHARE_GATE,
+        )
 
-        if tool_name == COMMUNITY_POST_GATE:
-            # A community post card is approved for its EXACT text, so the
-            # one-line prompt below cannot carry it: ``sanitize_prompt_line``
-            # flattens and cuts at 500 characters with no marker, and a ``y``
-            # would then publish text the person never saw (review R2-1, a
-            # 3,689-character post). Print the whole card, line by line, BEFORE
-            # the question instead. Each line is still sanitised (escapes, Cf
-            # characters), but it is never cut: the limit is ``sys.maxsize``,
-            # not the line's raw length, because sanitising EXPANDS each
-            # invisible Cf character into a visible ``\\u200d``-style escape
-            # (1 char -> 6) before the limit applies, so a raw-length limit
-            # silently dropped the tail of any line with a zero-width joiner,
-            # direction mark or soft hyphen (review R3-1). Totals stay bounded:
-            # the post is capped by ``community.limits.MAX_TEXT_CHARS`` and
-            # the terminal's scrollback is the pager; the question itself stays
-            # short so it is the last thing on screen.
+        if tool_name in (COMMUNITY_POST_GATE, VAULT_SHARE_GATE):
+            # A community post or Vault share card is approved for its EXACT
+            # fields, so the one-line prompt below cannot carry it:
+            # ``sanitize_prompt_line`` flattens and cuts at 500 characters with
+            # no marker, and a ``y`` would then approve fields the person never
+            # saw (review R2-1 for community posts, S-3 for Vault share
+            # ``ttl_seconds`` / ``source_username_secret``). Print the whole
+            # card, line by line, BEFORE the question instead. Each line is
+            # still sanitised (escapes, Cf characters), but it is never cut:
+            # the limit is ``sys.maxsize``, not the line's raw length, because
+            # sanitising EXPANDS each invisible Cf character into a visible
+            # ``\\u200d``-style escape (1 char -> 6) before the limit applies,
+            # so a raw-length limit silently dropped the tail of any line with
+            # a zero-width joiner, direction mark or soft hyphen (review R3-1).
             card_lines = [
                 sanitize_prompt_line(line, limit=sys.maxsize) for line in description.splitlines()
             ]
+            question = (
+                "Publish the community post shown above in full? [y/N] "
+                if tool_name == COMMUNITY_POST_GATE
+                else "Share this secret to Radient Vault as shown above? [y/N] "
+            )
             try:
                 await asyncio.to_thread(print, "\n".join(card_lines), flush=True)
                 answer = await asyncio.to_thread(
                     input,
-                    "{}Publish the community post shown above in full? [y/N] ".format(
-                        _bridge_notice_prefix(bridge_latched)
-                    ),
+                    "{}{}".format(_bridge_notice_prefix(bridge_latched), question),
                 )
             except (EOFError, KeyboardInterrupt):
                 return False
