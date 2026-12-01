@@ -1300,6 +1300,21 @@ class SubagentBand:
     #: ``""`` = not recorded, and the segment falls back to the parent's level
     #: only when the child inherited the parent's model (see ``_shown_effort``).
     effort: str = ""
+    #: Whether the COMPOSER currently addresses this child (docs/SUBAGENT_COMPOSER.md
+    #: §4). While it does, the model and effort cells carry the ``⇢`` prefix:
+    #: the band sits directly under a composer whose Enter now goes to the
+    #: child, so these two cells — the ones ``/model`` and ``/effort`` change —
+    #: must never read as the parent's. The other segments (name, context,
+    #: spend) are unprefixed: they were already the child's before the composer
+    #: could reach it, and the name segment is what tells the reader whose page
+    #: this is.
+    addressed: bool = False
+
+
+#: The "addressed" mark on the model/effort cells of a child the composer
+#: targets. A rightwards dashed arrow: "a change here goes THERE", and visually
+#: distinct from both the fallback badge's solid ``→`` and the chevron spine.
+ADDRESSED_MARKER = "⇢"
 
 
 class StatusLine:
@@ -2013,15 +2028,23 @@ class StatusLine:
             # child runs, so it is the honest reading even on a different-model
             # child — the case that previously showed nothing at all.
             if self._subagent.effort:
-                return self._subagent.effort
+                return self._addressed(self._subagent.effort)
             # No recorded tier: fall back to the parent's level ONLY when the
             # child inherited the parent's model (the spec is copied whole,
             # effort included). A different model with no recorded tier still
             # gets nothing rather than a level its ladder may not contain.
             if self._subagent.model_label == self._model_label:
-                return self._effort
+                return self._addressed(self._effort)
             return ""
         return self._effort
+
+    def _addressed(self, text: str) -> str:
+        """Prefix a model/effort cell with the ``⇢`` mark while the composer
+        addresses the overlay's child; a no-op on an empty cell or when the
+        page is merely being read."""
+        if not text or self._subagent is None or not self._subagent.addressed:
+            return text
+        return f"{ADDRESSED_MARKER} {text}"
 
     def _shown_model_label(self) -> str:
         if self._subagent is not None:
@@ -2053,14 +2076,18 @@ class StatusLine:
             self._subagent.requested_model_label, self._subagent.model_label
         ):
             if not short:
-                return model_fallback_badge(
-                    self._subagent.requested_model_label,
-                    self._subagent.model_label,
-                    effective_name=self._shown_model_name(),
+                return self._addressed(
+                    model_fallback_badge(
+                        self._subagent.requested_model_label,
+                        self._subagent.model_label,
+                        effective_name=self._shown_model_name(),
+                    )
                 )
             shown = format_model_label(model_label, short=True, name=self._shown_model_name())
-            return f"{FALLBACK_MARKER} {shown}"
-        return format_model_label(model_label, short=short, name=self._shown_model_name())
+            return self._addressed(f"{FALLBACK_MARKER} {shown}")
+        return self._addressed(
+            format_model_label(model_label, short=short, name=self._shown_model_name())
+        )
 
     def _shown_model_name(self) -> str:
         """The resolved name for whichever model the segment is describing.

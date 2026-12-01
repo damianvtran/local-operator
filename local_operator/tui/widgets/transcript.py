@@ -73,6 +73,7 @@ from local_operator.harness.peer_cycles import PeerCycleCertificate
 from local_operator.i18n.format import format_number
 from local_operator.i18n.keys import (
     tui_bridge_card,
+    tui_subagent_composer,
     tui_transcript,
     tui_transcript_fold,
 )
@@ -4392,6 +4393,13 @@ class HubMessageBlock(PeerMessageBlock):
         return True
 
     def _sender_name(self) -> tuple[str, bool]:
+        if self.hub_details.get("actor") == "operator":
+            # The OPERATOR's own words to a child (docs/SUBAGENT_COMPOSER.md
+            # §3.2). The row's `label`/`job_id` name the CHILD it was sent to,
+            # which is the wrong answer to "who said this"; a bare label here
+            # would read as the child's or the parent's words, since the
+            # child's launch prompt is itself a user-role row.
+            return str(tr("tui.subagent_composer")(tui_subagent_composer.actor_you())), False
         label = _sanitize_sender_field(self.hub_details.get("label"))
         job = _sanitize_sender_field(self.hub_details.get("job_id"))
         if label or job:

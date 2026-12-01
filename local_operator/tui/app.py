@@ -161,6 +161,7 @@ from local_operator.i18n.keys import tui_setup_cues as _setup_keys
 from local_operator.i18n.keys import tui_small as _small_keys
 from local_operator.i18n.keys import tui_sound as _sound_keys
 from local_operator.i18n.keys import tui_status_command as _sc_keys
+from local_operator.i18n.keys import tui_subagent_composer
 from local_operator.i18n.keys import tui_tags as _tag_keys
 from local_operator.i18n.keys import tui_update as _upd
 from local_operator.i18n.keys import tui_welcome
@@ -5965,6 +5966,36 @@ class OperatorApp(App[None]):
         self._held_steer_blocks: list[
             tuple[Message, UserBlock, list[ImageBlock], NoticeBlock, dict[int, Marked]]
         ] = []
+        #: The subagent the composer ADDRESSES while its page is open, or
+        #: ``None`` for the conversation itself (docs/SUBAGENT_COMPOSER.md §4).
+        #: Set by `_set_composer_target`, which is the one writer: the view's
+        #: `job_id` is where the reader is LOOKING and this is where Enter GOES,
+        #: and the two are kept equal by construction (open/retarget/close all
+        #: pass through that method) rather than read off each other.
+        self._composer_target: str | None = None
+        #: Per-target drafts: the half-typed prompt and its attachments for the
+        #: conversation (`None`) and for each child page, so a reader who hops
+        #: into a child to ask it something and comes back finds their own
+        #: draft exactly as they left it — and never sends a child's draft to
+        #: the parent or the other way round.
+        self._composer_drafts: dict[str | None, tuple[str, dict[int, Marked]]] = {}
+        #: The last `child_status` payload per child (model, effort rungs,
+        #: liveness), fetched when the composer targets the child and after
+        #: every `child_set_model` ack. Effort rungs are per-model and the
+        #: roster frames deliberately omit them (§3.5), so `/effort` and the
+        #: effort cycle read them from here.
+        self._child_composer_status: dict[str, dict[str, Any]] = {}
+        #: Operator steers to children the composer sent and the child has
+        #: not yet drained: (job id, the Message the queue holds, attachments).
+        #: Esc on the child's page recalls the newest one (`child_recall`),
+        #: lifting it back into the composer and taking its echo row off the
+        #: page — the child-page twin of `_held_steer_blocks`.
+        self._held_child_steers: list[tuple[str, Message, dict[int, Marked]]] = []
+        #: Children whose NEXT send carries ``resume=True`` because the owner
+        #: answered ``child_not_live (resumable)`` to the last one: the child
+        #: settled between the page's paint and the press, the refusal row said
+        #: "press enter again to resume", and this is what makes that true.
+        self._child_resume_armed: set[str] = set()
         #: The one `UNSENT_RUNTIME_NOTICE` row currently on screen, if any.
         #:
         #: HELD SO THE STATE DOES NOT STACK. The row describes a STANDING fact —
@@ -28034,6 +28065,28 @@ class OperatorApp(App[None]):
                 self._append_block(NoticeBlock("draft cleared — ↑ to recover", "note"))
                 return
 
+        # STOP ON A CHILD'S PAGE = PAUSE THAT CHILD (docs/SUBAGENT_COMPOSER.md
+        # §4, §9). Two-stage, the way the conversation already stages Esc: the
+        # first press on a page whose child is live pauses the child and stays
+        # on the page (the pause is resumable from this very composer); the
+        # parent's own interrupt is reached only when the child is NOT live —
+        # or by a second press, now that nothing on the page is running. The
+        # press is absorbed WITHOUT arming the exit ladder, for the reason the
+        # draft rung gives: a reflexive double-tap on a live child must never
+        # quit the app.
+        target = self._composer_target
+        if (
+            target is not None
+            and self._subagent_view is not None
+            and self._child_composer_live(target)
+        ):
+            self._pause_child(target)
+            self._last_interrupt_at = 0.0
+            if self._exit_hint is not None:
+                self._transcript_view().remove_block(self._exit_hint)
+                self._exit_hint = None
+            return
+
         now = time.monotonic()
         if now - self._last_interrupt_at < DOUBLE_INTERRUPT_WINDOW_S:
             self._interrupt()  # stop the work before dropping the terminal
@@ -28267,6 +28320,13 @@ class OperatorApp(App[None]):
         if self._close_aside():
             return
         if self._subagent_view is not None and self._session is not None:
+            # Esc on a child's page recalls the newest queued operator steer
+            # FIRST (docs/SUBAGENT_COMPOSER.md §4) — the same precedence the
+            # conversation gives `_recall_queued_steers` below: a message not
+            # yet delivered is the cheapest thing the key can take back, and a
+            # press that climbed the page instead would leave it in flight.
+            if self._recall_child_steer():
+                return
             comms = getattr(self._session, "_subagent_comms", None)
             parent = comms.parent(self._subagent_view.job_id) if comms is not None else None
             if parent is not None:
@@ -30069,6 +30129,13 @@ class OperatorApp(App[None]):
             return ASIDE_PLACEHOLDER
         if editor.shell_mode:
             return SHELL_PLACEHOLDER
+        if self._composer_target is not None and self._subagent_view is not None:
+            # The composer ADDRESSES a child (docs/SUBAGENT_COMPOSER.md §4):
+            # the one line a reader has to learn where Enter goes names the
+            # child, in the resting placeholder's own voice.
+            return self._child_composer_text(
+                tui_subagent_composer.placeholder(label=self._composer_target_label())
+            )
         if self._setup_state:
             # The setup state's ONE action, where the eye already is (audit
             # D7): the composer said "Message Local Operator…" while every send
@@ -36443,6 +36510,15 @@ class OperatorApp(App[None]):
         images = images or []
         sent = text if sent is None else sent
         named = typed or text
+        # The composer ADDRESSES a child while its page is open
+        # (docs/SUBAGENT_COMPOSER.md §4): the row is painted on that page and
+        # the message goes to the child, never to the conversation under it.
+        # Decided before any main-transcript paint so a child send leaves the
+        # parent transcript byte-identical.
+        target = self._composer_target
+        if target is not None and self._subagent_view is not None:
+            self._submit_to_child(target, text, images, attachments, sent=sent, delivery=delivery)
+            return
         user_block = UserBlock(text, len(images))
         self._append_block(user_block)
         # The pictures themselves, under the prompt that cites them. The
@@ -40686,9 +40762,11 @@ class OperatorApp(App[None]):
                         exclusive=False,
                     )
             # Retargeting is opening another child's page; it owes the same
-            # fetch a first open does.
+            # fetch a first open does — and the composer follows the page, with
+            # the previous child's draft parked under its own key.
             self._load_subagent_trajectory(job_id)
             self._refresh_subagent_view(job_id)
+            self._set_composer_target(job_id)
             return
         # Captured before anything is blurred: this is where Esc puts the
         # user back, and it is almost always the composer.
@@ -40710,7 +40788,11 @@ class OperatorApp(App[None]):
         self._sync_boot_layout_class()
         self._sync_boot_layout()
         self._sync_subagent_compact_layout(self.size.height)
-        self._set_composer_read_only(True)
+        # The composer stays LIVE and addresses the child (docs/SUBAGENT_COMPOSER.md
+        # §4): the page is where the reader is looking, so it is where Enter
+        # goes. The read-only treatment this line used to apply is now the org
+        # chart's and the projects page's alone.
+        self._set_composer_target(job_id)
         # A follower has no trajectory until it asks for one: attach snapshots
         # omit retained events because they overflow the control socket's line
         # limit. Started before the first paint so the fetch overlaps the
@@ -40814,7 +40896,9 @@ class OperatorApp(App[None]):
         # still be mounted underneath this one.
         self._sync_boot_layout_class()
         self._sync_boot_layout()
-        self._set_composer_read_only(False)
+        # Back to the conversation: the child's draft is parked under its job
+        # id and the parent's own draft comes back into the buffer.
+        self._set_composer_target(None)
         if self._todo_panel is not None and self._session is not None:
             self._todo_panel.sync(self._session)
         # The band goes back to describing THIS session. Dropping the overlay
@@ -44021,14 +44105,34 @@ class OperatorApp(App[None]):
             cost = "$—"
         else:
             cost = ""
+        # The COMPOSER's reading wins over the roster's when the page is the
+        # composer's target (docs/SUBAGENT_COMPOSER.md §4): `child_status` is
+        # the live spec after an operator `/model` or `/effort`, while the
+        # job row's `model_label`/`effort` are launch-time records that an
+        # operator switch does not rewrite. Fetched on demand, so until it
+        # lands the roster's reading stands.
+        model_label = stats.model_label
+        effort = str(getattr(job, "effort", None) or "")
+        composer_status = (
+            self._child_composer_status.get(job_id) if job_id == self._composer_target else None
+        )
+        if composer_status:
+            live_label = str((composer_status.get("model") or {}).get("label") or "")
+            if live_label:
+                model_label = live_label
+            effort = str(composer_status.get("effort") or "") or effort
         self._status.set_subagent(
             SubagentBand(
-                model_label=stats.model_label,
+                model_label=model_label,
                 requested_model_label=stats.requested_model_label,
                 label=strip_control_sequences(str(getattr(job, "label", "") or "")),
                 context_tokens=stats.context_tokens,
                 context_window=stats.context_window,
                 cost=cost,
+                # `⇢` marks the model/effort cells as the CHILD's — the one the
+                # composer now addresses — so the band never reads as the
+                # parent's while a send would go somewhere else (§4).
+                addressed=job_id == self._composer_target,
                 # The child's own effort tier, recorded at launch on
                 # `AsyncJob.effort`. Carried so the band names the level even
                 # for a child on a DIFFERENT model than the parent — the case
@@ -44037,7 +44141,7 @@ class OperatorApp(App[None]):
                 # recorded, and the band then falls back to inherit-if-same-
                 # model. Role is deliberately NOT carried: it is an identity
                 # fact the page title owns, not a property of the model segment.
-                effort=str(getattr(job, "effort", None) or ""),
+                effort=effort,
                 # No duration. The page's title carries the child's age three
                 # rows above this, and the band's right group was otherwise
                 # reproducing the row beneath it cell for cell. The band keeps
@@ -44084,6 +44188,453 @@ class OperatorApp(App[None]):
             # `Screen.subagent` chevron rule then states the same thing a
             # second time, because it is a property of the MODE.
             self.screen.set_focus(None)
+
+    # ------------------------------------------------------------------
+    # Composer → subagent (docs/SUBAGENT_COMPOSER.md §4)
+    # ------------------------------------------------------------------
+
+    def _set_composer_target(self, job_id: str | None) -> None:
+        """Point the composer at one child (or back at the conversation).
+
+        The ONE writer of ``_composer_target``. Parks the outgoing target's
+        draft — text and attachment map — under its own key and restores the
+        incoming target's, so a reader who hops into a child to ask it
+        something and comes back finds their own draft exactly as they left it,
+        and can never send a child's draft to the parent or vice versa.
+
+        Gives the composer back if an earlier mode left it read-only: the
+        subagent page used to hold it inert, and the aside's docstring still
+        describes that; this method is what replaced the greying. Focus goes to
+        the composer when a child is targeted — the page is where the reader is
+        looking and now also where Enter goes, so the caret belongs there. The
+        cost is that the footer's letter hints (`p`/`c`/`r`/`[`/`]`) become
+        mouse targets while the composer holds the caret; Esc still climbs.
+        """
+        try:
+            editor = self._editor()
+        except Exception:
+            return  # a stripped harness with no composer
+        previous = self._composer_target
+        if previous == job_id:
+            if job_id is not None:
+                # Re-opened on the same child (the 1 Hz refresh path): keep
+                # the draft, refresh only what the status strip reads.
+                self._fetch_child_composer_status(job_id)
+            return
+        # Park the OUTGOING draft only when it carries something: the dict is
+        # per child and children settle and are swept, so an empty entry per
+        # page visited would be a leak with no reader.
+        outgoing = (editor.text, editor.attachments())
+        if outgoing[0] or outgoing[1]:
+            self._composer_drafts[previous] = outgoing
+        else:
+            self._composer_drafts.pop(previous, None)
+        editor.clear_content()
+        self._composer_target = job_id
+        if editor.read_only or not editor.can_focus:
+            editor.read_only = False
+            editor.can_focus = True
+        draft_text, draft_attachments = self._composer_drafts.pop(job_id, ("", {}))
+        editor.load_text(draft_text)
+        # AFTER `load_text`: adoption re-keys onto the markers now in the
+        # buffer (same order `_close_aside` restores a stashed draft in).
+        editor.adopt_attachments(draft_attachments)
+        editor.placeholder = self._composer_placeholder_for(editor)
+        if job_id is not None:
+            self._fetch_child_composer_status(job_id)
+            editor.focus()
+
+    def focus_composer_for_page(self, view: SubagentView) -> bool:
+        """``SubagentView.on_mount``'s focus hook: the caret goes to the composer.
+
+        True when the composer took focus (the page then leaves its body
+        unfocused). Only while the composer actually addresses THAT page's
+        child — a mount the app did not retarget for (never, in practice, but
+        the contract is stated) keeps the old body focus. The trade the
+        focused composer makes is documented on `_set_composer_target`: the
+        footer's letter hints become mouse targets while the caret is in the
+        composer, and navigate again the moment it is not.
+        """
+        if self._composer_target is None or self._composer_target != view.job_id:
+            return False
+        try:
+            editor = self._editor()
+        except Exception:
+            return False
+        if editor.read_only or not editor.can_focus:
+            return False
+        editor.focus()
+        return True
+
+    def _composer_target_label(self, job_id: str | None = None) -> str:
+        """The child's display label for notices and the placeholder."""
+        job_id = job_id or self._composer_target
+        if not job_id:
+            return ""
+        comms = getattr(self._session, "_subagent_comms", None)
+        node = (
+            comms.node(job_id)
+            if comms is not None and callable(getattr(comms, "node", None))
+            else None
+        )
+        label = str(getattr(node, "label", "") or "")
+        if not label:
+            manager = getattr(self._session, "jobs", None)
+            job = manager.get(job_id) if manager is not None else None
+            label = str(getattr(job, "label", "") or "")
+        return strip_control_sequences(label or job_id)
+
+    def _child_composer_text(self, msg: Any) -> str:
+        from local_operator.i18n.text import tr
+
+        return str(tr("tui.subagent_composer")(msg))
+
+    def _fetch_child_composer_status(self, job_id: str) -> None:
+        """Refresh the child's model/effort snapshot for the status strip.
+
+        On demand (§3.5): the roster frames carry no effort rungs, so the
+        composer asks once when it targets the child and after every model
+        change. Best effort — a refusal (unknown job, old runtime) leaves the
+        strip reading the roster's own label, and an ``unknown op`` answer
+        latches the page's unsupported note.
+        """
+        session = self._session
+        fetch = getattr(session, "child_status", None)
+        if session is None or not callable(fetch):
+            return
+
+        async def run() -> None:
+            try:
+                payload = await fetch(job_id)
+            except RuntimeError as error:
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                return
+            except Exception:  # noqa: BLE001 — a status read must never take the app down
+                return
+            if isinstance(payload, dict):
+                self._child_composer_status[job_id] = payload
+                if self._composer_target == job_id:
+                    self._refresh_band()
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    @staticmethod
+    def _is_unknown_child_op(error: BaseException) -> bool:
+        """An owner older than the child-op family answers ``unknown op``."""
+        text = str(error)
+        return text.startswith("unknown op") and "child_" in text
+
+    def _note_child_ops_unsupported(self) -> None:
+        view = self._subagent_view
+        if view is not None:
+            view.set_composer_unsupported(True)
+
+    def _child_composer_resume_armed(self, job_id: str) -> bool:
+        """Whether the next send to ``job_id`` relaunches it (§3.1 "wake").
+
+        Read off the PAGE's own state so the footer note and the press agree
+        — the note says "sending will resume" exactly when this is True. A
+        ``child_not_live`` refusal also arms it for the one job it named, so a
+        child that settled between paint and press resumes on the NEXT press
+        (the refusal's notice says so) rather than being refused twice.
+        """
+        if job_id in self._child_resume_armed:
+            return True
+        view = self._subagent_view
+        if view is None or view.job_id != job_id:
+            return False
+        return view.composer_state() in ("paused", "settled")
+
+    def _hand_back_to_composer(self, text: str, attachments: Mapping[int, Marked]) -> None:
+        """Return a refused child message to the composer, if it is free."""
+        try:
+            editor = self._editor()
+        except Exception:
+            return
+        if editor.text.strip():
+            return  # a newer draft is in the buffer; the refusal row keeps the text
+        editor.forget_prompt(text)
+        editor.load_text(text)
+        editor.adopt_attachments(attachments)
+        editor.move_cursor(editor._end_of_buffer())
+
+    def _submit_to_child(
+        self,
+        job_id: str,
+        text: str,
+        images: list[ImageContent],
+        attachments: Mapping[int, Marked] | None,
+        *,
+        sent: str,
+        delivery: str | None,
+    ) -> None:
+        """Send one composer row to the targeted child (``child_input``).
+
+        The child-page twin of :meth:`_submit_prompt`'s steer arm. The row is
+        painted on the PAGE (echo, actor "You"), never in the main transcript
+        hidden under it; the chord's ``delivery`` rides as-is; ``resume`` is
+        set only when the page shows the child settled/paused, so a stale
+        snapshot never relaunches a child nobody saw settle (§3.1). The ack's
+        ``job_id`` is canonical: on ``resumed`` the page, draft key and status
+        re-key to the new id.
+        """
+        session = self._session
+        view = self._subagent_view
+        send = getattr(session, "child_input", None)
+        if session is None or view is None or view.job_id != job_id:
+            return
+        if not callable(send):
+            # A session object without the op family at all (a build older
+            # than the feature, or a reduced test double): the note is the
+            # honest answer and the text is not lost.
+            self._note_child_ops_unsupported()
+            self._hand_back_to_composer(text, dict(attachments or {}))
+            return
+        from local_operator.session.session import stamp_tui_composer_steer
+
+        message = Message.user(sent, images)
+        stamp_tui_composer_steer(message)
+        mode = delivery or self._busy_delivery_mode()
+        resume = self._child_composer_resume_armed(job_id)
+        held_attachments = dict(attachments or {})
+        view.echo_operator_message(message.id, text, delivery=mode)
+        view.clear_composer_notice()
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                result = await send(job_id, message, delivery=mode, resume=resume)
+            except ChildInputRefused as refusal:
+                view.remove_operator_echo(message.id)
+                self._hand_back_to_composer(text, held_attachments)
+                if refusal.code == "child_not_live" and refusal.resumable:
+                    self._child_resume_armed.add(job_id)
+                    view.set_composer_notice(t(k.refused_child_not_live(label=label)), "warning")
+                    self._refresh_subagent_view(job_id)
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
+                        "warning",
+                    )
+                return
+            except Exception as error:  # noqa: BLE001 — every refusal keeps the text
+                view.remove_operator_echo(message.id)
+                self._hand_back_to_composer(text, held_attachments)
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=str(error))), "warning"
+                    )
+                return
+            self._child_resume_armed.discard(job_id)
+            outcome = str(result.get("outcome", "")) if isinstance(result, dict) else ""
+            if outcome == "resumed":
+                new_id = str(result.get("job_id") or job_id)
+                view.set_composer_notice(t(k.receipt_resumed(label=label)), "note")
+                if new_id != job_id:
+                    self._rekey_child_composer(job_id, new_id)
+                return
+            if outcome == "queued":
+                view.set_composer_notice(t(k.receipt_queued(label=label)), "note")
+                return
+            # ``injected``: recallable until the child drains it.
+            self._held_child_steers.append((job_id, message, held_attachments))
+            view.set_composer_notice(t(k.receipt_injected(label=label)), "note")
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _rekey_child_composer(self, old_id: str, new_id: str) -> None:
+        """After ``outcome: resumed`` the ack's id is canonical (§3.5).
+
+        The page, the draft key, the status snapshot and the held steers all
+        follow the new id; the old one is kept only as the alias ``comms``
+        resolves. ``_open_subagent_view`` retargets the page and, through
+        ``_set_composer_target``, the composer.
+        """
+        if old_id in self._composer_drafts:
+            self._composer_drafts[new_id] = self._composer_drafts.pop(old_id)
+        if old_id in self._child_composer_status:
+            self._child_composer_status[new_id] = self._child_composer_status.pop(old_id)
+        self._child_resume_armed.discard(old_id)
+        self._held_child_steers = [
+            (new_id if held_id == old_id else held_id, message, atts)
+            for held_id, message, atts in self._held_child_steers
+        ]
+        self._open_subagent_view(new_id)
+        self._refresh_subagent_view(new_id)
+
+    def _recall_child_steer(self) -> bool:
+        """Esc on a child's page: lift the newest queued operator steer back.
+
+        True when the press was SPENT — a steer was recalled, or the recall
+        declined with a row saying why — so the caller does not also climb
+        the page or stop anything. False when there was nothing to recall.
+        """
+        job_id = self._composer_target
+        session = self._session
+        view = self._subagent_view
+        recall = getattr(session, "child_recall", None)
+        if job_id is None or session is None or view is None or not callable(recall):
+            return False
+        held = [entry for entry in self._held_child_steers if entry[0] == job_id]
+        if not held:
+            return False
+        _, message, attachments = held[-1]
+        editor = self._editor()
+        if editor.text.strip():
+            # Same rule as the parent recall: a half-typed draft is never
+            # displaced on the cancel key, and the decline says so.
+            self._replace_stop_notice(RECALL_DECLINE_NOTICE, "note")
+            return True
+        row_text = message.text
+        editor.forget_prompt(row_text)
+        editor.load_text(row_text)
+        editor.adopt_attachments(attachments)
+        editor.move_cursor(editor._end_of_buffer())
+        self._held_child_steers.remove(held[-1])
+        view.remove_operator_echo(message.id)
+        view.clear_composer_notice()
+
+        async def run() -> None:
+            try:
+                taken = bool(await recall(job_id, str(message.id)))
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                taken = False
+            if not taken:
+                # Already drained at a boundary; the composer keeps the text
+                # (the same posture as `RECALL_UNCONFIRMED_NOTICE`).
+                view.set_composer_notice(RECALL_UNCONFIRMED_NOTICE, "warning")
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+        return True
+
+    def _pause_child(self, job_id: str) -> None:
+        """Stop on a child's page = pause (resumable), per §9."""
+        session = self._session
+        view = self._subagent_view
+        pause = getattr(session, "child_pause", None)
+        if session is None or view is None or not callable(pause):
+            return
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                await pause(job_id, reason="stopped from the composer")
+            except ChildInputRefused as refusal:
+                view.set_composer_notice(
+                    t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
+                    "warning",
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=str(error))), "warning"
+                    )
+                return
+            # The pause drains the child's queue with it: nothing held is
+            # recallable any more.
+            self._held_child_steers = [e for e in self._held_child_steers if e[0] != job_id]
+            view.set_composer_notice(t(k.receipt_paused(label=label)), "note")
+            self._refresh_subagent_view(job_id)
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _child_composer_live(self, job_id: str) -> bool:
+        """Whether Stop on the page has a live child to pause."""
+        view = self._subagent_view
+        if view is None or view.job_id != job_id:
+            return False
+        return view.composer_state() in ("live", "pending")
+
+    def _set_child_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> None:
+        """``/model`` / ``/effort`` / effort cycle on the targeted child.
+
+        Bypasses the delegating model's ``model_choice`` gate by design (the
+        operator is not the model). The ack carries the child's new label,
+        effort and rungs; they land in the status snapshot the strip reads.
+        """
+        session = self._session
+        view = self._subagent_view
+        setter = getattr(session, "child_set_model", None)
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+        if session is None or view is None:
+            return
+        if not callable(setter):
+            self._note_child_ops_unsupported()
+            return
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                result = await setter(job_id, provider=provider, model_id=model_id, effort=effort)
+            except ChildInputRefused as refusal:
+                view.set_composer_notice(
+                    t(k.refused_model(label=label, detail=refusal.detail or refusal.code)),
+                    "warning",
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_model(label=label, detail=str(error))), "warning"
+                    )
+                return
+            if isinstance(result, dict):
+                status = dict(self._child_composer_status.get(job_id, {}))
+                model_label = str(result.get("model_label") or "")
+                if model_label:
+                    status["model"] = {**(status.get("model") or {}), "label": model_label}
+                status["effort"] = str(result.get("effort") or "")
+                status["effort_choices"] = list(result.get("effort_choices") or [])
+                self._child_composer_status[job_id] = status
+                if effort is not None:
+                    view.set_composer_notice(
+                        t(k.model_effort_set(label=label, effort=status["effort"] or "auto")),
+                        "note",
+                    )
+                elif model_label:
+                    view.set_composer_notice(
+                        t(k.model_switched(label=label, model=model_label)), "note"
+                    )
+            self._refresh_band()
+            self._refresh_subagent_view(job_id)
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _child_effort_levels(self, job_id: str) -> tuple[str, ...]:
+        status = self._child_composer_status.get(job_id) or {}
+        return tuple(str(rung) for rung in status.get("effort_choices") or ())
+
+    def _child_effort(self, job_id: str) -> str:
+        status = self._child_composer_status.get(job_id) or {}
+        return str(status.get("effort") or "")
 
     def _job_count(self, kind: str) -> int:
         """Jobs of one ``kind`` the band counts — ``task`` (subagents),
@@ -47417,6 +47968,24 @@ class OperatorApp(App[None]):
             # on this route and on the keystroke route alike.
             self._open_model_picker()
             return
+        # WHILE THE COMPOSER ADDRESSES A CHILD (docs/SUBAGENT_COMPOSER.md §4) a
+        # selector switches the CHILD's model, as the operator, through
+        # `child_set_model`. Only the plain `/model <provider>/<id>` form: the
+        # persisting words (`default`, `saved`, `--all`) are about THIS
+        # session's configuration and keep their meaning, so a reader on a
+        # child page is never one typo from rewriting their own default.
+        child = self._composer_target
+        lowered_head = arg.strip().lower().split(" ")[0]
+        if (
+            child is not None
+            and self._subagent_view is not None
+            and lowered_head not in ("default", "saved", "--all")
+            and "/" in arg
+        ):
+            provider, _, model_id = arg.strip().partition("/")
+            if provider and model_id:
+                self._set_child_model(child, provider=provider, model_id=model_id)
+                return
         # ``/model default [<provider>/<id>]`` PERSISTS the choice as the boot
         # default (config ``hosting`` + ``model_name``), so later launches
         # open on it. Distinct from ``/model <p>/<id>``, which only switches
@@ -49056,6 +49625,48 @@ class OperatorApp(App[None]):
         settings row is (U2).
         """
         session = self._session
+        # WHILE THE COMPOSER ADDRESSES A CHILD (docs/SUBAGENT_COMPOSER.md §4)
+        # the dial is the CHILD's: its rungs come from the `child_status`
+        # snapshot (per-model, fetched on target; §3.5), the set goes through
+        # `child_set_model`, and the parent's own effort is not touched.
+        child = self._composer_target
+        if child is not None and self._subagent_view is not None:
+            child_levels = self._child_effort_levels(child)
+            child_label = self._composer_target_label(child)
+            t = self._child_composer_text
+            k = tui_subagent_composer
+            if not child_levels:
+                self._subagent_view.set_composer_notice(
+                    t(k.model_effort_unavailable(label=child_label)), "warning"
+                )
+                return
+            wanted = arg.strip().lower()
+            if not wanted:
+                self._subagent_view.set_composer_notice(
+                    t(
+                        k.model_effort_listing(
+                            label=child_label,
+                            current=self._child_effort(child) or "auto",
+                            levels=" ".join(child_levels),
+                        )
+                    ),
+                    "note",
+                )
+                return
+            if wanted != "auto" and wanted not in child_levels:
+                self._subagent_view.set_composer_notice(
+                    t(
+                        k.model_effort_listing(
+                            label=child_label,
+                            current=self._child_effort(child) or "auto",
+                            levels=" ".join(child_levels),
+                        )
+                    ),
+                    "warning",
+                )
+                return
+            self._set_child_model(child, effort=wanted)
+            return
         spec = _model_spec(session)
         if session is None or spec is None:
             self._system_notice("session is still starting…", "warning")
@@ -50546,6 +51157,29 @@ class OperatorApp(App[None]):
             # suggestion" everywhere else. Cycling under either changes a
             # billable setting with the receipt hidden, and pins a choice onto a
             # model the user is in the middle of choosing.
+            return
+        # ON A CHILD'S PAGE the dial is the CHILD's (docs/SUBAGENT_COMPOSER.md
+        # §4): step its own ladder (from the `child_status` snapshot) and set
+        # through `child_set_model`; the band's `⇢`-prefixed effort cell is the
+        # receipt. The refusal for a ladderless child is latched per child the
+        # same way the parent's is per model.
+        child = self._composer_target
+        if child is not None and self._subagent_view is not None:
+            child_levels = self._child_effort_levels(child)
+            child_label = self._composer_target_label(child)
+            if not child_levels:
+                if self._effort_refusal_shown != child:
+                    self._effort_refusal_shown = child
+                    self._subagent_view.set_composer_notice(
+                        self._child_composer_text(
+                            tui_subagent_composer.model_effort_unavailable(label=child_label)
+                        ),
+                        "warning",
+                    )
+                return
+            current = self._child_effort(child)
+            index = child_levels.index(current) if current in child_levels else -1
+            self._set_child_model(child, effort=child_levels[(index + 1) % len(child_levels)])
             return
         levels = self._effort_levels()
         label = getattr(self._session, "model_label", "") or "this model"

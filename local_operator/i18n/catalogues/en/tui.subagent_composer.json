@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "You",
+  "tui.subagent_composer.note.live": "message this subagent · esc recalls a queued steer",
+  "tui.subagent_composer.note.paused": "paused — sending will resume this subagent",
+  "tui.subagent_composer.note.pending": "queued until it starts",
+  "tui.subagent_composer.note.settled": "sending will resume this subagent",
+  "tui.subagent_composer.note.unsupported": "this runtime predates subagent messaging",
+  "tui.subagent_composer.placeholder": "Message {label}…",
+  "tui.subagent_composer.receipt.injected": "steer sent to {label} — delivered at its next step",
+  "tui.subagent_composer.receipt.paused": "{label} paused — send a message to resume it",
+  "tui.subagent_composer.receipt.queued": "queued for {label} until it starts",
+  "tui.subagent_composer.receipt.resumed": "{label} resumed with your message",
+  "tui.subagent_composer.refused.child_not_live": "{label} is not running — press enter again to resume it",
+  "tui.subagent_composer.refused.generic": "{label} refused the message: {detail}",
+  "tui.subagent_composer.refused.model": "{label} refused the model change: {detail}",
+  "tui.subagent_composer.model.effort_set": "{label} reasoning effort: {effort}",
+  "tui.subagent_composer.model.effort_listing": "{label} reasoning effort: {current} — levels: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} takes no reasoning effort levels",
+  "tui.subagent_composer.model.switched": "{label} model: {model}"
+}
