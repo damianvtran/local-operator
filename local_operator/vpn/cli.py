@@ -7,6 +7,7 @@ import ipaddress
 import json
 import math
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -330,11 +331,12 @@ def _cmd_discover(
     return 0
 
 
-def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
+def _cmd_enable(
+    root: Path, args: argparse.Namespace, *, before_config_write: Callable[[], None] | None
+) -> int:
     as_json = bool(getattr(args, "json", False))
-    # Validate all flags AND non-empty profile selection BEFORE constructing
-    # ConfigManager(root) (M1) so invalid invocations exit 2 without running
-    # ConfigManager's startup migration or touching config.yml / profiles.json.
+    # Flags and a non-empty profile selection must both pass before the CLI
+    # startup seam can migrate config or record the key inventory (M1).
     validated_defer, validated_timeout, validated_dns, validated_cidrs, err = (
         _validate_enable_flags(
             defer_s=getattr(args, "defer_while_active", None),
@@ -363,6 +365,8 @@ def _cmd_enable(root: Path, args: argparse.Namespace) -> int:
             "Run `lop vpn discover` and pass one or more profile names to `lop vpn enable`.",
         )
 
+    if before_config_write is not None:
+        before_config_write()
     manager = ConfigManager(root)
     profiles_str = ", ".join(profiles)
     settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], profiles_str)
@@ -484,8 +488,13 @@ def _cmd_ensure(
     return 0 if all(rep.verdict in CONNECTED_VERDICTS for rep in reports) else 2
 
 
-def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
-    """Dispatch ``lop vpn <subcommand>``."""
+def main(
+    args: argparse.Namespace,
+    *,
+    config_dir: Path | None = None,
+    before_config_write: Callable[[], None] | None = None,
+) -> int:
+    """Dispatch ``lop vpn``; only enable/disable may run the config-write seam."""
     root = Path(config_dir) if config_dir is not None else default_config_dir()
     cmd = getattr(args, "vpn_command", None)
     as_json = bool(getattr(args, "json", False))
@@ -500,8 +509,10 @@ def main(args: argparse.Namespace, *, config_dir: Path | None = None) -> int:
     if cmd == "discover":
         return _cmd_discover(root, as_json=as_json)
     if cmd == "enable":
-        return _cmd_enable(root, args)
+        return _cmd_enable(root, args, before_config_write=before_config_write)
     if cmd == "disable":
+        if before_config_write is not None:
+            before_config_write()
         return _cmd_disable(root, as_json=as_json)
     if cmd == "ensure":
         return _cmd_ensure(root, args)

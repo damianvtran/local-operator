@@ -19266,11 +19266,11 @@ def _install_headless_locale(args: argparse.Namespace) -> None:
     French ``--help``.
 
     WHERE IT RUNS. :func:`main` calls this after the config store this process
-    will read is final (``config_dir()`` plus the startup migrations) and
-    before the first dispatch branch, so every command below, the headless
-    REPL and the local ``exec`` run inherit the one move. It is deliberately
-    not per-command: one move per process is the contract ``set_active_locale``
-    documents, and a second call would only pay another config read.
+    will read is final and before dispatch, so every command, the headless
+    REPL and the local ``exec`` run inherit the one move. Most commands run
+    startup migrations first; VPN resolves locale read-only so it can also
+    localize a refusal before permitting any migration. One move per process
+    is the contract ``set_active_locale`` documents.
 
     THE TWO EXCLUSIONS, both of them reasoned in ``i18n.boot``:
 
@@ -19732,22 +19732,31 @@ def main() -> int:
         # own env config and the session factory does the same lazily — a
         # dead local would only invite drift.
         base_dir = config_dir()
-        # THE ONE place config migrations run: the `lop` entry point, for the
-        # config dir this command is about to use. Never from ConfigManager
-        # construction — see ``local_operator.config_migrations``.
-        from local_operator.config_migrations import run_startup_migrations
 
-        # ``surface``/``command`` feed the startup seam's seed-update arm only:
-        # the surface picks its notice channel and the command spelling skips
-        # the arm for `agents sync`, whose own body owns read-only/apply work.
-        # The surface comes from the SAME helper the ``use_tui`` decision below
-        # reads, so a launch the app runs as a TUI can never be tagged "cli"
-        # here (see ``_startup_surface`` for the one accepted drift).
-        run_startup_migrations(
-            base_dir,
-            surface=_startup_surface(args),
-            command=_seed_sync_command(args),
-        )
+        def prepare_config_write() -> None:
+            # THE ONE place config migrations run: the `lop` entry point, for
+            # the config dir this command will use, never ConfigManager construction.
+            from local_operator.config_migrations import run_startup_migrations
+
+            # Share the same surface decision as `use_tui`; the command spelling
+            # lets `agents sync` own its own read-only/apply work.
+            run_startup_migrations(
+                base_dir,
+                surface=_startup_surface(args),
+                command=_seed_sync_command(args),
+            )
+
+        if args.subcommand == "vpn":
+            # Inspection, the foreground supervisor, and rejected commands are
+            # not config writers. Even recording the startup key inventory here
+            # would leave a sidecar behind for a command that never made a change.
+            # Locale activation is read-only (and leaves --json in English).
+            _install_headless_locale(args)
+            from local_operator.vpn.cli import main as vpn_main
+
+            return vpn_main(args, config_dir=base_dir, before_config_write=prepare_config_write)
+
+        prepare_config_write()
         # THE HEADLESS COMMAND'S LANGUAGE, ONCE, BEFORE THE FIRST BRANCH BELOW.
         # Every dispatch branch below renders keyed copy, and until this call
         # nothing had moved the process off the renderer's `en` default — so a
@@ -20044,10 +20053,6 @@ def main() -> int:
             from local_operator.tunnels.cli import main as tunnel_main
 
             return tunnel_main(args)
-        elif args.subcommand == "vpn":
-            from local_operator.vpn.cli import main as vpn_main
-
-            return vpn_main(args)
         elif args.subcommand == "community":
             from local_operator.community.cli import main as community_main
 
