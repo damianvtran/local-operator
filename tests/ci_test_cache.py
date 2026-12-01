@@ -82,6 +82,18 @@ _SINGLE_PATH_MUTATION_DIR_FD_INDEX: dict[str, int | None] = {
     "os.truncate": None,
 }
 _DUAL_PATH_MUTATION_EVENTS = frozenset({"os.rename", "os.link"})
+_INTERESTING_AUDIT_EVENTS = frozenset(
+    {
+        "open",
+        "os.symlink",
+        *_SPAWN_AUDIT_EVENTS,
+        *_DIR_AUDIT_EVENTS,
+        *_SINGLE_PATH_MUTATION_DIR_FD_INDEX,
+        *_DUAL_PATH_MUTATION_EVENTS,
+    }
+)
+_UNSET: Any = object()
+_EMPTY_STR_SET: frozenset[str] = frozenset()
 _IGNORED_PREFIXES = (
     ".git/",
     ".venv/",
@@ -111,6 +123,8 @@ _AUDIT_HOOK_INSTALLED = False
 
 
 def _global_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if event not in _INTERESTING_AUDIT_EVENTS:
+        return
     rec = _ACTIVE_RECORDER
     if rec is not None:
         rec.on_audit(event, args)
@@ -301,8 +315,18 @@ class _DependencyRecorder:
 
         self._current_file: str | None = None
         self._last_monitored_file: str | None = None
+        self._events_active: bool = False
         self._in_audit: bool = False
         self._in_import_hook: bool = False
+
+        # Performance caches (cleared on file switch where per-file):
+        # `_path_cache` memoizes pure path->repo-rel normalization (capped for bounded RAM).
+        # `_cur_recorded_imports` memoizes warm imports already attributed to `_current_file`
+        # so tight-loop function-local imports (called 100k+ times per shard) cost one dict
+        # lookup instead of copying `sys.modules`.
+        self._path_cache: dict[str, str | None] = {}
+        self._cur_recorded_imports: dict[tuple[Any, ...], Any] = {}
+        self._cur_py_files: set[str] | None = None
 
         self._tool_id: int | None = None
         self._orig_builtin_import: Any = None
@@ -317,13 +341,19 @@ class _DependencyRecorder:
         return rec
 
     def _normalize(self, abs_or_norm: str) -> str | None:
-        return _normalize_repo_rel(
+        cached = self._path_cache.get(abs_or_norm, _UNSET)
+        if cached is not _UNSET:
+            return cached
+        res = _normalize_repo_rel(
             abs_or_norm,
             self.raw_root,
             self.real_root,
             self.raw_prefix,
             self.real_prefix,
         )
+        if len(self._path_cache) < 32768 and (res is not None or abs_or_norm.endswith(".py")):
+            self._path_cache[abs_or_norm] = res
+        return res
 
     def repo_rel_path(self, path: str | os.PathLike[str]) -> str | None:
         """Resolve a pytest/repo-root-relative path (immune to ``monkeypatch.chdir``)."""
@@ -386,7 +416,10 @@ class _DependencyRecorder:
         else:
             mon = sys.monitoring
             mon.register_callback(self._tool_id, mon.events.PY_START, self._on_py_start)
-            mon.set_events(self._tool_id, mon.events.PY_START)
+            # Keep PY_START disarmed until a test file becomes active so inter-test
+            # pytest/xdist/pluggy hooks pay zero monitoring callback overhead.
+            mon.set_events(self._tool_id, 0)
+            self._events_active = False
 
         self._orig_builtin_import = builtins.__import__
         self._orig_import_module = importlib.import_module
@@ -425,22 +458,48 @@ class _DependencyRecorder:
 
     def set_current_file(self, rel: str | None) -> None:
         self._current_file = rel
-        if rel is not None and rel != self._last_monitored_file:
+        if rel is None:
+            self._cur_py_files = None
+            if self._tool_id is not None and self._events_active:
+                try:
+                    sys.monitoring.set_events(self._tool_id, 0)
+                except Exception:
+                    pass
+                self._events_active = False
+            return
+        self._cur_py_files = self._rec(rel).py_files
+        file_changed = rel != self._last_monitored_file
+        if file_changed:
+            self._cur_recorded_imports.clear()
             self._last_monitored_file = rel
-            self._restart_monitoring()
+        if self._tool_id is not None:
+            if not self._events_active:
+                try:
+                    sys.monitoring.set_events(self._tool_id, sys.monitoring.events.PY_START)
+                    self._events_active = True
+                except Exception:
+                    pass
+            if file_changed:
+                self._restart_monitoring()
 
     def _on_py_start(self, code: Any, _offset: int) -> Any:
         cur = self._current_file
         if cur is None:
-            # Never DISABLE while no test file is active: returning None keeps
-            # PY_START armed so functions executed during inter-test hooks are
-            # still observed by the next test in the same file.
             return None
         fn = code.co_filename
         if isinstance(fn, str) and fn.endswith(".py"):
-            rel = self._normalize(fn)
+            rel = self._path_cache.get(fn, _UNSET)
+            if rel is _UNSET:
+                rel = self._normalize(fn)
             if rel is not None:
-                self._record_py_dep(cur, rel)
+                py_files = self._cur_py_files
+                if py_files is not None:
+                    py_files.add(rel)
+                else:
+                    self._rec(cur).py_files.add(rel)
+                if self._fixture_stack:
+                    for frame in self._fixture_stack:
+                        frame.py_files.add(rel)
         return sys.monitoring.DISABLE
 
     def _bubble_module_import_reads(self, mrel: str) -> None:
@@ -475,7 +534,7 @@ class _DependencyRecorder:
         mod: Any,
         fromlist: Any,
         cur: str | None,
-        new_py_files: set[str],
+        new_py_files: set[str] | frozenset[str],
     ) -> None:
         if cur is None or mod is None:
             return
@@ -531,6 +590,49 @@ class _DependencyRecorder:
             self._import_stack[-1].dir_deps |= frame.dir_deps
         return new_py_files
 
+    @staticmethod
+    def _resolve_warm_import_target(
+        name: str,
+        globals_dict: Any,
+        fromlist: Any,
+        level: int,
+    ) -> tuple[str | None, Any, tuple[str, ...] | None]:
+        """Return ``(target_name, loaded_module, fl_tuple)`` iff guaranteed warm.
+
+        A call is guaranteed warm (cannot trigger cold module execution, PEP 562
+        ``__getattr__``, or submodule loading) only when the target module is
+        already in ``sys.modules`` and every requested ``fromlist`` attribute is
+        a non-wildcard string already present in ``mod.__dict__``.
+        """
+        if level == 0:
+            target_name = name
+        else:
+            pkg = globals_dict.get("__package__") if isinstance(globals_dict, dict) else None
+            if not isinstance(pkg, str) or not pkg:
+                return (None, None, None)
+            if level == 1:
+                target_name = f"{pkg}.{name}" if name else pkg
+            else:
+                parts = pkg.split(".")
+                up = level - 1
+                if up >= len(parts):
+                    return (None, None, None)
+                base = ".".join(parts[:-up])
+                target_name = f"{base}.{name}" if name else base
+        mod = sys.modules.get(target_name)
+        if mod is None:
+            return (None, None, None)
+        if not fromlist:
+            return (target_name, mod, ())
+        mod_dict = getattr(mod, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            return (None, None, None)
+        fl_tuple = fromlist if isinstance(fromlist, tuple) else tuple(fromlist)
+        for attr in fl_tuple:
+            if not isinstance(attr, str) or attr == "*" or attr not in mod_dict:
+                return (None, None, None)
+        return (target_name, mod, fl_tuple)
+
     def _wrap_builtin_import(self, orig: Any) -> Any:
         @functools.wraps(orig)
         def _tracked_import(
@@ -540,8 +642,38 @@ class _DependencyRecorder:
             fromlist: Any = (),
             level: int = 0,
         ) -> Any:
-            if self._in_import_hook or self._current_file is None:
+            cur = self._current_file
+            if self._in_import_hook or cur is None:
                 return orig(name, globals, locals, fromlist, level)
+
+            # Ultra-fast warm path: avoids copying `sys.modules` (3,000+ keys)
+            # on repeated function-local imports (100k+ calls per shard).
+            target_name, warm_mod, fl_tuple = self._resolve_warm_import_target(
+                name, globals, fromlist, level
+            )
+            if warm_mod is not None and fl_tuple is not None:
+                key = (target_name, fl_tuple)
+                if (
+                    not self._import_stack
+                    and not self._fixture_stack
+                    and self._cur_recorded_imports.get(key) is warm_mod
+                ):
+                    return orig(name, globals, locals, fromlist, level)
+                mod = orig(name, globals, locals, fromlist, level)
+                self._in_import_hook = True
+                try:
+                    self._record_loaded_module(warm_mod, fl_tuple, cur, _EMPTY_STR_SET)
+                    if mod is not warm_mod:
+                        self._record_loaded_module(mod, fl_tuple, cur, _EMPTY_STR_SET)
+                    if not self._import_stack and not self._fixture_stack:
+                        self._cur_recorded_imports[key] = warm_mod
+                except Exception:
+                    pass
+                finally:
+                    self._in_import_hook = False
+                return mod
+
+            # Cold path: new module, unloaded submodule, wildcard, or PEP 562 attr.
             before_mods = set(sys.modules)
             frame = _ImportFrame()
             self._import_stack.append(frame)
@@ -569,8 +701,30 @@ class _DependencyRecorder:
     def _wrap_import_module(self, orig: Any) -> Any:
         @functools.wraps(orig)
         def _tracked_import_module(name: str, package: str | None = None) -> Any:
-            if self._in_import_hook or self._current_file is None:
+            cur = self._current_file
+            if self._in_import_hook or cur is None:
                 return orig(name, package=package)
+            if not name.startswith("."):
+                warm_mod = sys.modules.get(name)
+                if warm_mod is not None:
+                    key = (name, ())
+                    if (
+                        not self._import_stack
+                        and not self._fixture_stack
+                        and self._cur_recorded_imports.get(key) is warm_mod
+                    ):
+                        return orig(name, package=package)
+                    mod = orig(name, package=package)
+                    self._in_import_hook = True
+                    try:
+                        self._record_loaded_module(mod, (), cur, _EMPTY_STR_SET)
+                        if not self._import_stack and not self._fixture_stack:
+                            self._cur_recorded_imports[key] = mod
+                    except Exception:
+                        pass
+                    finally:
+                        self._in_import_hook = False
+                    return mod
             before_mods = set(sys.modules)
             frame = _ImportFrame()
             self._import_stack.append(frame)

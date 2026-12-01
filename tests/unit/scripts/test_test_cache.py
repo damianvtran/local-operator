@@ -1342,3 +1342,70 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     )
     assert res_bad.returncode == 0, res_bad.stderr
     assert "valid=false" in gh_out_bad.read_text()
+
+
+def test_warm_import_fast_path_scales_and_invalidates_across_files_and_swaps(
+    tmp_path: Path,
+) -> None:
+    """Tight-loop function-local imports stay fast and keep exact dependency attribution."""
+    repo = _make_mini_repo(tmp_path)
+    pkg = repo / "local_operator" / "hot"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+    (pkg / "alt.py").write_text("VAL = 2\n", encoding="utf-8")
+    (pkg / "caller.py").write_text(
+        "def read_rel() -> int:\n"
+        "    from .leaf import VAL\n"
+        "    return VAL\n"
+        "def read_abs() -> int:\n"
+        "    from local_operator.hot.leaf import VAL\n"
+        "    return VAL\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_hot_one.py").write_text(
+        "import importlib, sys\n"
+        "from local_operator.hot import caller\n"
+        "def test_tight_loop():\n"
+        "    total = 0\n"
+        "    for _ in range(5000):\n"
+        "        total += caller.read_rel() + caller.read_abs()\n"
+        "    assert total == 10000\n"
+        "def test_sys_modules_swap_still_records_replacement(monkeypatch):\n"
+        "    alt = importlib.import_module('local_operator.hot.alt')\n"
+        "    monkeypatch.setitem(sys.modules, 'local_operator.hot.leaf', alt)\n"
+        "    from local_operator.hot.leaf import VAL\n"
+        "    assert VAL == 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "unit" / "test_hot_two.py").write_text(
+        "from local_operator.hot import caller\n"
+        "def test_second_file_warm_import():\n"
+        "    assert caller.read_rel() == 1 and caller.read_abs() == 1\n",
+        encoding="utf-8",
+    )
+    cache_path = tmp_path / "hot.json.gz"
+    targets = ["tests/unit/test_hot_one.py", "tests/unit/test_hot_two.py"]
+
+    import time
+
+    t0 = time.monotonic()
+    rc, stats = _run_pytest_record(repo, targets, cache_path, workers="0")
+    elapsed = time.monotonic() - t0
+    assert rc == 0
+    assert stats.cached == 2
+    assert elapsed < 15.0, f"5,000 tight-loop warm imports took {elapsed:.2f}s"
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+
+    # Editing leaf.py must invalidate BOTH test_hot_one and test_hot_two.
+    (pkg / "leaf.py").write_text("VAL = 99\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).misses) == set(targets)
+
+    # Restore leaf.py; editing alt.py (imported only via sys.modules swap) must
+    # invalidate test_hot_one while keeping test_hot_two warm!
+    (pkg / "leaf.py").write_text("VAL = 1\n", encoding="utf-8")
+    assert set(tc.filter_targets(repo, cache_path, targets).hits) == set(targets)
+    (pkg / "alt.py").write_text("VAL = 42\n", encoding="utf-8")
+    fres = tc.filter_targets(repo, cache_path, targets)
+    assert fres.misses == ("tests/unit/test_hot_one.py",)
+    assert fres.hits == ("tests/unit/test_hot_two.py",)
