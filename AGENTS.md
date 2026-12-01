@@ -5118,13 +5118,30 @@ workflow authors must follow these rules so the suite stays fast and affordable.
     verdict; unverified or red-parent release commits still run in full).
   * A **6-hourly rolling batch** (`41 */6 * * *`) tests `main`'s tip on Python
     3.13 + Linux `tui-e2e` (skipping tips already covered, and reusing verified
-    unchanged pure-Python unit test results from nightly's content-addressed
+    unchanged pure-Python unit test results from `main`'s shared content-addressed
     cache while always running cache misses, `GUARD_TESTS`, and subprocess/walk
     tests).
   * A **daily nightly** (`17 7 * * *` in `full-suite.yml` and `17 6 * * *` in
     `ci.yml`) runs the full **100% uncached** 3.12 + 3.13 + Linux/macOS `tui-e2e`
     + `--cov` (`core = "sysmon"`) + whole-tree `pyright`/`lint`/`pip-audit`/
-    `xplat-probe` backstop and publishes the refreshed Python 3.13 test cache.
+    `xplat-probe` backstop.
+* **Shared CI test-result cache** (`full-suite.yml`, Python 3.13 only):
+  * **Writes happen only on `refs/heads/main`** (nightly, dispatch, non-batched
+    pushes, 6-hourly): shards record with `-p tests.ci_test_cache`, and the
+    `update-test-cache` job merges fragments into one gzipped
+    `test-cache-v1-linux-py3.13-<env16>-<run>` entry, saves only when bytes
+    changed, then prunes to the newest 2 generations. Retention: 14 days, 4
+    passing digests per file, 2 env keys (~hundreds of KiB total). Every
+    bookkeeping step is `continue-on-error`, so cache trouble never reds a green
+    suite.
+  * **Reads are read-only** (`actions/cache/restore`) and happen only on tiered
+    PR merge gates (helpers extracted from trusted `HEAD^1`) and the 6-hourly
+    batch. Nightly, `workflow_dispatch`, `push: main`, and Tier 3B / the
+    `run-full-suite` label always run uncached. A 100% hit still runs one smoke
+    file so JUnit and the serial-control proof stay valid.
+  * Do not add `actions/cache@`/`cache/save` to the `test` job or let PR runs
+    write the test cache; branch-scoped entries are invisible to other branches
+    and only consume quota.
 
 ### Local & cross-branch test caching (`make test-cached`)
 

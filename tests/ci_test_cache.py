@@ -179,7 +179,12 @@ def _normalize_repo_rel(
     parts = rel.split("/")
     if any(part in _IGNORED_DIR_PARTS for part in parts):
         return None
-    if rel.endswith(".pyc") or ".pyc." in parts[-1] or rel.startswith("junit-"):
+    if (
+        rel.endswith(".pyc")
+        or ".pyc." in parts[-1]
+        or rel.startswith("junit-")
+        or rel.startswith(".coverage.")
+    ):
         return None
     return rel
 
@@ -684,7 +689,10 @@ class _DependencyRecorder:
     def write_fragment(self, exitstatus: int) -> None:
         if not self.records and not self.collected_counts and not self.deselected_files:
             return
-        self.record_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.record_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
         files_payload: dict[str, dict[str, Any]] = {}
         for rel, rec in sorted(self.records.items()):
             if self.is_controller:
@@ -747,8 +755,16 @@ class _DependencyRecorder:
         prefix = "controller" if self.is_controller else self.worker_id
         out = self.record_dir / f"fragment-{prefix}-{os.getpid()}.json"
         tmp = self.record_dir / f".fragment-{prefix}-{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, out)
+        # A failed fragment write must never turn a green shard red: a missing
+        # fragment simply means nothing from this worker is cached (fail closed).
+        try:
+            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, out)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class _TestCachePlugin:

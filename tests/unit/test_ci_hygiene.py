@@ -65,7 +65,9 @@ CI_YML = REPO / ".github" / "workflows" / "ci.yml"
 #: `_ci_jobs` for how the pins follow them.
 FULL_SUITE_YML = REPO / ".github" / "workflows" / "full-suite.yml"
 #: Jobs that live in full-suite.yml, not ci.yml. `changes` is in both.
-FULL_SUITE_JOBS = frozenset({"test", "coverage-report", "tui-e2e", "merge-gate", "precondition"})
+FULL_SUITE_JOBS = frozenset(
+    {"test", "coverage-report", "update-test-cache", "tui-e2e", "merge-gate", "precondition"}
+)
 PYPROJECT = REPO / "pyproject.toml"
 MAKEFILE = REPO / "Makefile"
 
@@ -3127,7 +3129,10 @@ def test_coverage_report_inherits_a_skipped_test_job_and_has_no_always() -> None
     assert _needs("coverage-report") == {
         "test"
     }, "coverage-report's only dependency must stay `test`"
-    assert scope.INHERITS_SKIP == {"coverage-report": ("test",)}, (
+    assert scope.INHERITS_SKIP == {
+        "coverage-report": ("test",),
+        "update-test-cache": ("test",),
+    }, (
         "the module's job plan must model the inherited skip: the `--summary` "
         "job list is the only place the real per-run job set is written down, so "
         "listing a job as running when GitHub will skip it is a false report"
@@ -5069,6 +5074,7 @@ GATE_MERGE_JOBS = {
     "changes": "steps.gate_base.outputs.gate_base",
     "test": "needs.changes.outputs.gate_base",
     "coverage-report": "needs.test.outputs.gate_base",
+    "update-test-cache": "needs.test.outputs.gate_base",
     "tui-e2e": "needs.changes.outputs.gate_base",
 }
 
@@ -5121,6 +5127,10 @@ def test_every_full_suite_checkout_is_rebuilt_on_the_run_main_tip() -> None:
         "run_coverage": (
             "${{ needs.precondition.outputs.release_bump_batch == 'true' "
             "&& 'false' || needs.changes.outputs.run_coverage }}"
+        ),
+        "record_test_cache": (
+            "${{ needs.precondition.outputs.release_bump_batch != 'true' "
+            "&& needs.changes.outputs.record_test_cache == 'true' && 'true' || 'false' }}"
         ),
     }
     # The greppable per-job line the requester asked for, and the comment

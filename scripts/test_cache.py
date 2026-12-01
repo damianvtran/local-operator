@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gzip
 import hashlib
 import importlib.metadata
 import json
@@ -84,6 +85,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -703,7 +705,7 @@ def _cache_lock(cache_path: Path) -> Iterator[bool]:
     if fcntl is None:  # pragma: no cover - Windows
         yield True
         return
-    lock_path = cache_path.with_suffix(".lock")
+    lock_path = cache_path.parent / f"{cache_path.name}.lock"
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
     deadline = time.monotonic() + LOCK_TIMEOUT_S
@@ -732,12 +734,24 @@ def _empty_store() -> dict[str, Any]:
 
 
 def load_store(cache_path: Path) -> dict[str, Any]:
-    """Load cache JSON fail-open: missing or corrupt files return an empty store."""
+    """Load cache JSON (plain or `.gz`) fail-open: missing/corrupt returns empty store."""
     if not cache_path.is_file():
         return _empty_store()
     try:
-        data = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw_bytes = cache_path.read_bytes()
+        if cache_path.name.endswith(".gz") or raw_bytes.startswith(b"\x1f\x8b"):
+            raw_text = gzip.decompress(raw_bytes).decode("utf-8")
+        else:
+            raw_text = raw_bytes.decode("utf-8")
+        data = json.loads(raw_text)
+    except (
+        OSError,
+        EOFError,
+        gzip.BadGzipFile,
+        zlib.error,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ):
         return _empty_store()
     if (
         not isinstance(data, dict)
@@ -767,10 +781,14 @@ def _compact_and_save_store(
     store: dict[str, Any],
     *,
     prune_days: int = DEFAULT_PRUNE_DAYS,
+    max_entries_per_file: int = MAX_ENTRIES_PER_FILE,
+    max_env_keys: int = MAX_ENV_KEYS,
 ) -> None:
-    """Prune stale entries, re-intern path indices, and write atomically."""
+    """Prune stale entries, re-intern path indices, and write atomically (plain or `.gz`)."""
     now = time.time()
     cutoff = now - max(prune_days, 1) * 86400
+    max_entries = max(max_entries_per_file, 1)
+    max_envs = max(max_env_keys, 1)
     old_paths_raw = store.get("paths", [])
     old_paths: list[str] = [p for p in old_paths_raw if isinstance(p, str)]
 
@@ -798,7 +816,7 @@ def _compact_and_save_store(
                     continue
                 kept_pairs.append((rec_ts, e))
             kept_pairs.sort(key=lambda pair: pair[0], reverse=True)
-            kept_pairs = kept_pairs[:MAX_ENTRIES_PER_FILE]
+            kept_pairs = kept_pairs[:max_entries]
             if kept_pairs:
                 new_files[test_rel] = [pair[1] for pair in kept_pairs]
                 latest = max(latest, kept_pairs[0][0])
@@ -807,7 +825,7 @@ def _compact_and_save_store(
             env_latest_ts.append((latest, env_key))
 
     env_latest_ts.sort(reverse=True)
-    kept_env_keys = {ek for _, ek in env_latest_ts[:MAX_ENV_KEYS]}
+    kept_env_keys = {ek for _, ek in env_latest_ts[:max_envs]}
 
     # Rebuild compact interned path table referencing only surviving entries.
     path_to_id: dict[str, int] = {}
@@ -859,8 +877,12 @@ def _compact_and_save_store(
         "envs": out_envs,
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(final, separators=(",", ":")), encoding="utf-8")
+    tmp = cache_path.parent / f"{cache_path.name}.{os.getpid()}.tmp"
+    payload = json.dumps(final, separators=(",", ":")).encode("utf-8")
+    if cache_path.name.endswith(".gz"):
+        tmp.write_bytes(gzip.compress(payload, compresslevel=6, mtime=0))
+    else:
+        tmp.write_bytes(payload)
     for attempt in range(5):
         try:
             os.replace(tmp, cache_path)
@@ -968,15 +990,23 @@ def merge_fragments(
     fragments_dir: Path,
     *,
     python_exe: str | None = None,
+    env_key: str | None = None,
     prune_days: int = DEFAULT_PRUNE_DAYS,
+    max_entries_per_file: int = MAX_ENTRIES_PER_FILE,
+    max_env_keys: int = MAX_ENV_KEYS,
 ) -> MergeStats:
     """Merge recorded pytest fragments into ``cache_path`` atomically."""
-    env_key = compute_env_key(repo, python_exe=python_exe)
+    if env_key is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", env_key):
+            raise ValueError(f"invalid env_key (expected 32 lowercase hex chars): {env_key!r}")
+        resolved_env_key = env_key
+    else:
+        resolved_env_key = compute_env_key(repo, python_exe=python_exe)
     fragment_paths = (
         sorted(fragments_dir.rglob("fragment-*.json")) if fragments_dir.is_dir() else []
     )
     if not fragment_paths:
-        return MergeStats(0, 0, 0, 0, 0, 0, env_key)
+        return MergeStats(0, 0, 0, 0, 0, 0, resolved_env_key)
 
     # Aggregate across workers/shards by test file.
     collected_max: dict[str, int] = {}
@@ -1034,7 +1064,7 @@ def merge_fragments(
             agg_duration[rel] = agg_duration.get(rel, 0.0) + (dur if dur is not None else 0.0)
 
     if read_ok == 0:
-        return MergeStats(0, 0, 0, 0, 0, 0, env_key)
+        return MergeStats(0, 0, 0, 0, 0, 0, resolved_env_key)
 
     resolver = _TopLevelImportResolver(repo)
     hasher = _RepoHasher(repo)
@@ -1081,7 +1111,7 @@ def merge_fragments(
             d for d in agg_dirs.get(rel, set()) if (repo if d in ("", ".") else (repo / d)).is_dir()
         )
         pkg_trees = _touched_pkg_data_trees(repo, list(expanded_py))
-        digest = hasher.entry_digest(env_key, dep_files, dep_dirs, pkg_trees, test_rel=rel)
+        digest = hasher.entry_digest(resolved_env_key, dep_files, dep_dirs, pkg_trees, test_rel=rel)
         if digest is None:
             skipped_incomplete += 1
             continue
@@ -1102,10 +1132,11 @@ def merge_fragments(
             skipped_tainted,
             skipped_incomplete,
             skipped_static,
-            env_key,
+            resolved_env_key,
         )
 
     evicted_count = 0
+    max_entries = max(max_entries_per_file, 1)
     with _cache_lock(cache_path) as acquired:
         if not acquired:
             return MergeStats(
@@ -1115,10 +1146,10 @@ def merge_fragments(
                 skipped_tainted,
                 skipped_incomplete,
                 skipped_static,
-                env_key,
+                resolved_env_key,
             )
         store = load_store(cache_path)
-        env_obj = store.setdefault("envs", {}).setdefault(env_key, {"files": {}})
+        env_obj = store.setdefault("envs", {}).setdefault(resolved_env_key, {"files": {}})
         files_map: dict[str, list[dict[str, Any]]] = env_obj.setdefault("files", {})
         for rel in evict_files:
             if rel in files_map:
@@ -1130,8 +1161,14 @@ def merge_fragments(
             deduped = [
                 e for e in existing if isinstance(e, dict) and e.get("digest") != entry["digest"]
             ]
-            files_map[rel] = [entry] + deduped[: MAX_ENTRIES_PER_FILE - 1]
-        _compact_and_save_store(cache_path, store, prune_days=prune_days)
+            files_map[rel] = [entry] + deduped[: max_entries - 1]
+        _compact_and_save_store(
+            cache_path,
+            store,
+            prune_days=prune_days,
+            max_entries_per_file=max_entries,
+            max_env_keys=max_env_keys,
+        )
 
     return MergeStats(
         fragments_read=read_ok,
@@ -1140,7 +1177,7 @@ def merge_fragments(
         skipped_tainted=skipped_tainted,
         skipped_incomplete=skipped_incomplete,
         skipped_static=skipped_static,
-        env_key=env_key,
+        env_key=resolved_env_key,
     )
 
 
@@ -1215,7 +1252,10 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         cache_path,
         Path(args.fragments_dir),
         python_exe=args.python,
+        env_key=args.env_key or None,
         prune_days=args.prune_days,
+        max_entries_per_file=args.max_entries_per_file,
+        max_env_keys=args.max_env_keys,
     )
     print(
         f"test-cache merge (env={stats.env_key[:12]}): "
@@ -1223,6 +1263,12 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         f"skipped_tainted={stats.skipped_tainted} skipped_incomplete={stats.skipped_incomplete} "
         f"skipped_static={stats.skipped_static}"
     )
+    return 0
+
+
+def _cmd_env_key(args: argparse.Namespace) -> int:
+    repo = Path(args.root).resolve()
+    print(compute_env_key(repo, python_exe=args.python))
     return 0
 
 
@@ -1423,12 +1469,24 @@ def build_parser() -> argparse.ArgumentParser:
     pf.set_defaults(func=_cmd_filter)
 
     pm = sub.add_parser("merge", help="Merge recorded fragment JSONs into a cache file.")
-    pm.add_argument("--cache", required=True, help="Path to cache JSON file.")
+    pm.add_argument("--cache", required=True, help="Path to cache JSON (or .json.gz) file.")
     pm.add_argument("--fragments-dir", required=True, help="Directory holding fragment-*.json.")
     pm.add_argument("--root", default=".", help="Repository root.")
     pm.add_argument("--python", default=None, help="Target Python interpreter for env_key.")
+    pm.add_argument(
+        "--env-key",
+        default="",
+        help="Explicit 32-hex env_key captured from recording shards (skips interpreter probe).",
+    )
     pm.add_argument("--prune-days", type=int, default=DEFAULT_PRUNE_DAYS)
+    pm.add_argument("--max-entries-per-file", type=int, default=MAX_ENTRIES_PER_FILE)
+    pm.add_argument("--max-env-keys", type=int, default=MAX_ENV_KEYS)
     pm.set_defaults(func=_cmd_merge)
+
+    pe = sub.add_parser("env-key", help="Print the 32-hex environment cache key.")
+    pe.add_argument("--root", default=".", help="Repository root.")
+    pe.add_argument("--python", default=None, help="Target Python interpreter for env_key.")
+    pe.set_defaults(func=_cmd_env_key)
 
     ps = sub.add_parser("stats", help="Show cache stats.")
     ps.add_argument("--cache", default="", help="Optional explicit cache JSON path.")
