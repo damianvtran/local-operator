@@ -229,6 +229,32 @@ def _parked_member_handshake(
         peer.close()
 
 
+def _wait_for_pairing_drain(server: relay.RelayServer) -> None:
+    """Wait until any in-flight pairing handshake has finished AND its link has drained.
+
+    ``_pair`` returns as soon as the joiner reads the admission frame and closes its
+    socket; on the inviter, ``_run_pair_listener`` still writes the admission audit
+    record and calls ``_admit_link`` after ``sock.sendall``. Checking only
+    ``not any(link.alive for link in server.links.values())`` can pass while
+    ``server.links`` is still empty, letting the late-admitted pairing link appear
+    live moments later when the parked handshake runs. Waiting for
+    ``server.reload_blocker() is None`` first guarantees ``_handshake_inbound`` has
+    exited its ``finally`` block (so any pairing link is already registered), and
+    reading ``server.links`` under ``_links_lock`` waits for its reader to drain it.
+    """
+
+    def _drained() -> bool:
+        if server.reload_blocker() is not None:
+            return False
+        with server._links_lock:  # noqa: SLF001 — synchronize snapshot with link admission
+            return not any(link.alive for link in server.links.values())
+
+    assert net_fixtures.wait_for(_drained), (
+        f"the pairing link never drained: blocker={server.reload_blocker()!r}, "
+        f"links={list(server.links)}"
+    )
+
+
 def _member_credential(root: Path, network_id: str, epoch: int) -> Credential:
     """The credential a member dials with: that device's OWN copy of the epoch secret."""
     state = store.require_secrets(network_id, root)
@@ -255,11 +281,9 @@ def test_a_handshake_in_flight_when_stop_runs_leaves_no_live_link(
     # THE PRE-CONDITION IS WAITED FOR, NOT ASSUMED. The ceremony leaves a link on A
     # that the joiner's own socket close has to drain, and a cell that started with it
     # live could not tell a link made by the parked handshake from one made by the
-    # ceremony — so this asserts the event, not a sleep, and fails loudly rather than
-    # silently testing nothing.
-    assert net_fixtures.wait_for(
-        lambda: not any(link.alive for link in server_a.links.values())
-    ), f"the pairing link never drained: {list(server_a.links)}"
+    # ceremony — so this waits for both the pairing handshake thread and its link to
+    # finish, failing loudly rather than silently testing nothing.
+    _wait_for_pairing_drain(server_a)
 
     state = store.require_secrets(record.network_id, server_b.root)
     credential = Credential(
@@ -279,9 +303,11 @@ def test_a_handshake_in_flight_when_stop_runs_leaves_no_live_link(
         # THE STATE THE RACE NEEDS, read rather than assumed: the peer is provably
         # inside its handshake (it holds a challenge) and provably unregistered, and
         # the relay holds no live link for the arrival at ``stop()`` to be about.
-        assert not [
-            link for link in server_a.links.values() if link.alive
-        ], "a link was already live when stop() ran, so this cell proves nothing"
+        with server_a._links_lock:  # noqa: SLF001
+            live_before_stop = [link for link in server_a.links.values() if link.alive]
+        assert (
+            not live_before_stop
+        ), "a link was already live when stop() ran, so this cell proves nothing"
 
         server_a.stop()
         peer.release()
@@ -413,9 +439,7 @@ def test_a_handshake_in_flight_when_a_non_admin_panic_runs_is_refused(
     b_host, b_port = server_b.bind()
     server_b.start()
     try:
-        assert net_fixtures.wait_for(
-            lambda: not any(link.alive for link in server_b.links.values())
-        ), f"the pairing link never drained: {list(server_b.links)}"
+        _wait_for_pairing_drain(server_b)
         with _parked_member_handshake(
             server_a,
             host=b_host,
@@ -463,9 +487,7 @@ def test_a_handshake_in_flight_when_a_peer_panic_arrives_is_refused(
     server_a, server_b, host, port = pair_devices
     record, _pair_host, _pair_port = _pair(pair_devices, monkeypatch, role="drive")
     server_b.start()
-    assert net_fixtures.wait_for(
-        lambda: not any(link.alive for link in server_a.links.values())
-    ), f"the pairing link never drained: {list(server_a.links)}"
+    _wait_for_pairing_drain(server_a)
 
     alarm, reason = server_b.dial(
         record.network_id,
