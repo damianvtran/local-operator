@@ -1624,12 +1624,20 @@ def condensed_window(
                 node_ranges[int(nseq)] = (str(nid), s_i, e_i)
 
         for run in runs:
+            hi_seq = (
+                cursor_seq - 1
+                if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
+                else run.last_seq
+            )
             if not run.settled:
-                _fetch_seq_range(run.first_seq, run.last_seq)
+                # Honor ``cursor_seq`` even on an unsettled run: ``before_id`` is
+                # strictly exclusive, so rows ``>= cursor_seq`` must never be
+                # loaded or emitted when paging backward inside an unsettled run.
+                _fetch_seq_range(run.first_seq, hi_seq)
                 continue
             if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
                 # Mid-run cursor: fetch the prefix `< cursor_seq` so caller can re-project cleanly.
-                _fetch_seq_range(run.first_seq, cursor_seq - 1)
+                _fetch_seq_range(run.first_seq, hi_seq)
                 continue
             needed_seqs.update(run.visible_seqs_by_turn)
             if display_mode == "by-response":

@@ -714,3 +714,247 @@ async def test_condensed_history_emits_normalized_intents_streaming_indexed_and_
         ["Checking workspace files", "Running test suite"],
         [],
     ]
+
+
+@pytest.mark.asyncio
+async def test_sse_snapshot_and_history_pagination_bound_giant_unsettled_session(
+    tmp_path: Path,
+) -> None:
+    """Real SSE /events snapshot on a >8.5 MiB unsettled tail stays far below Electron's
+    8 MiB IPC frame limit (<= 2.6 MiB) and paginates backward cleanly via /history."""
+    from local_operator.session.condensed_reader import (
+        CONDENSED_HISTORY_MAX_WIRE_BYTES,
+        CONDENSED_SNAPSHOT_MAX_WIRE_BYTES,
+    )
+    from local_operator.session.row_clip import wire_size
+
+    sid = "c0de00000008"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    t = 1_700_050_000.0
+    lines: list[bytes] = []
+
+    # One older settled turn followed by a giant unsettled turn (> 8.5 MiB on disk).
+    lines.append(
+        _line(
+            "u-old", t, "message", {"role": "user", "content": [{"type": "text", "text": "Init"}]}
+        )
+    )
+    lines.append(
+        _line(
+            "ac-old",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-old", "name": "bash", "arguments": {"cmd": "echo init"}}],
+            },
+        )
+    )
+    lines.append(
+        _line(
+            "tr-old",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-old",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "init ok"}],
+                "provider_payload": {"duration_s": 0.3},
+            },
+        )
+    )
+    lines.append(
+        _line(
+            "ans-old",
+            t + 5.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Initialized."}]},
+        )
+    )
+    lines.append(
+        _line(
+            "att-old-end",
+            t + 5.5,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"anchor": "ans-old", "kind": "closed"},
+            },
+        )
+    )
+
+    # Giant unsettled tail run: 1,100 tool pairs * ~8 KiB -> ~9.0 MiB raw.
+    t_live = t + 100.0
+    lines.append(
+        _line(
+            "u-live",
+            t_live,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Coordinate release"}]},
+        )
+    )
+    lines.append(
+        _line(
+            "att-live-start",
+            t_live + 0.1,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-live"}},
+        )
+    )
+    expected_live_ids = ["u-live"]
+    pad = "R" * 7800
+    for k in range(1100):
+        cid = f"lc-{k}"
+        ac_id = f"lac-{k}"
+        tr_id = f"ltr-{k}"
+        lines.append(
+            _line(
+                ac_id,
+                t_live + 1.0 + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"Working {k}"}],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": {"cmd": f"step {k}"}}],
+                },
+            )
+        )
+        lines.append(
+            _line(
+                tr_id,
+                t_live + 2.0 + k * 2.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"res-{k}:{pad}"}],
+                    "is_error": False,
+                    "provider_payload": {"duration_s": 0.2},
+                },
+            )
+        )
+        expected_live_ids.extend([ac_id, tr_id])
+
+    raw_bytes = sum(len(ln) for ln in lines)
+    assert raw_bytes > 8_500_000
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+    _index_session(tmp_path, sid)
+
+    # 1. Open real ASGI SSE stream with the desktop's exact condensed snapshot query.
+    app, _ = _build_app(tmp_path)
+    raw_data_lines: list[bytes] = []
+    frames: list[dict[str, Any]] = []
+    disconnected = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: MutableMapping[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message["type"] == "http.response.body":
+            raw_chunk = message.get("body", b"")
+            for raw_line in raw_chunk.splitlines():
+                if raw_line.startswith(b"data: "):
+                    raw_data_lines.append(raw_line)
+                    frames.append(json.loads(raw_line[6:].decode("utf-8")))
+            if len(frames) >= 2:
+                disconnected.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": f"/v1/desktop/sessions/{sid}/events",
+        "raw_path": f"/v1/desktop/sessions/{sid}/events".encode("ascii"),
+        "query_string": b"open_frame=1&condensed=1&display_mode=by-turn&journal_order=1",
+        "headers": [(b"authorization", f"Bearer {TOKEN}".encode("ascii"))],
+        "client": ("127.0.0.1", 0),
+        "server": ("test", 80),
+    }
+    sse_task = asyncio.create_task(app(scope, _receive, _send))
+    await asyncio.wait_for(disconnected.wait(), timeout=15.0)
+    try:
+        await asyncio.wait_for(sse_task, timeout=2.0)
+    except (TimeoutError, asyncio.CancelledError):
+        sse_task.cancel()
+        try:
+            await sse_task
+        except asyncio.CancelledError:
+            pass
+
+    assert frames[0]["type"] == "open"
+    assert frames[1]["type"] == "snapshot"
+    snapshot_record_bytes = len(raw_data_lines[1])
+    # Entire SSE `data:` frame (frontend + history + envelope) stays well under 8 MiB!
+    assert snapshot_record_bytes <= 2_600_000, f"SSE snapshot too large: {snapshot_record_bytes} B"
+
+    snap_hist = frames[1]["payload"]["history"]
+    assert snap_hist["condensed"] is True
+    assert snap_hist["condensed_state"] == "indexed"
+    assert snap_hist["has_more"] is True
+    assert snap_hist["entries"]
+    assert snap_hist["entries"][-1]["id"] == expected_live_ids[-1]
+    assert snap_hist["next_before_id"] == snap_hist["entries"][0]["id"]
+    assert wire_size(snap_hist) <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    # journal_ordinals pruned strictly to surviving items
+    assert set(snap_hist["journal_ordinals"]) == {e["id"] for e in snap_hist["entries"]}
+
+    # 2. Walk backward via HTTP GET /history?condensed=1&before_id=... to BOF.
+    collected_ids = [e["id"] for e in snap_hist["entries"]]
+    collected_seg_keys: set[str] = {s["run_key"] for s in snap_hist["collapsed_segments"]}
+    seq_by_id: dict[str, int] = dict(snap_hist["journal_ordinals"])
+    cursor = snap_hist["next_before_id"]
+    pages_fetched = 0
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        while cursor is not None:
+            pages_fetched += 1
+            assert pages_fetched <= 10, "backward /history pagination failed to terminate"
+            resp = await client.get(
+                f"/v1/desktop/sessions/{sid}/history",
+                params={
+                    "condensed": 1,
+                    "before_id": cursor,
+                    "display_mode": "by-turn",
+                    "journal_order": 1,
+                },
+                headers=AUTH,
+            )
+            assert resp.status_code == 200
+            page = resp.json()["result"]
+            assert page["condensed"] is True
+            assert page["condensed_state"] == "indexed"
+            assert wire_size(page) <= CONDENSED_HISTORY_MAX_WIRE_BYTES
+
+            cursor_seq = seq_by_id[cursor]
+            for row in page["entries"]:
+                assert row["journal_seq"] < cursor_seq
+                seq_by_id[row["id"]] = row["journal_seq"]
+            for seg in page["collapsed_segments"]:
+                assert seg["last_seq"] < cursor_seq
+                seq_by_id[seg["span_start_id"]] = seg["first_seq"]
+                collected_seg_keys.add(seg["run_key"])
+
+            collected_ids = [row["id"] for row in page["entries"]] + collected_ids
+            if not page["has_more"]:
+                break
+            assert page["next_before_id"] is not None
+            assert page["next_before_id"] != cursor
+            cursor = page["next_before_id"]
+
+    assert pages_fetched >= 2
+    assert len(collected_ids) == len(set(collected_ids)), "duplicate rows across pages"
+    live_recovered = [
+        eid for eid in collected_ids if eid == "u-live" or eid.startswith(("lac-", "ltr-"))
+    ]
+    assert live_recovered == expected_live_ids
+    assert "u-old" in collected_ids and "ans-old" in collected_ids
+    assert collected_seg_keys == {"ans-old"}

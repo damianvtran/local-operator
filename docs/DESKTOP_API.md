@@ -1691,6 +1691,8 @@ could not open. Rows are now bounded per row, and the bare page in total
 | --- | --- | --- | --- |
 | open frame (`open_frame=1`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 1.5 MiB (unchanged; the newest row is always admitted) | `"open_frame_cap"` |
 | bare `/history` | 1.5 MiB | 4 MiB, newest rows first; older rows go to the next page and `has_more` is `true`. With `around_id` the page grows outward from the anchor, which is always kept; rows left out on the newer side set `has_newer: true` | `"history_cap"` |
+| condensed snapshot (`condensed=1` on `GET .../{id}` or SSE `snapshot`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 1.5 MiB (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), measured in SSE wire bytes across `entries`, `collapsed_segments`, `journal_ordinals`, `inline_ui`, and page metadata; newest item is always admitted, older omitted items set `has_more: true` and anchor `next_before_id` on the earliest surviving item | `"open_frame_cap"` |
+| condensed `/history` (`condensed=1`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 4 MiB (`CONDENSED_HISTORY_MAX_WIRE_BYTES`), newest-first on tail/`before_id` or outward from anchor on `around_id`; omitted older items set `has_more: true` (anchoring `next_before_id` on the earliest surviving item), and omitted newer items on `around_id` set `has_newer: true` | `"open_frame_cap"` |
 
 **Every budget counts WIRE bytes**: the row's compact JSON with non-ASCII
 escaped (`\uXXXX`), i.e. exactly its bytes inside the SSE `data:` record the
@@ -2066,12 +2068,46 @@ surrounding condensed runs with the single collapsed segment containing
   (base64 inline media rows stay verbatim in `entries`).
 - `next_before_id: string | null` — earliest journal entry id covered by the
   page across runs, `entries`, and `collapsed_segments`, so backward
-  pagination never skips or duplicates rows.
+  pagination never skips or duplicates rows. When the wire-byte page budget
+  omits older items, `next_before_id` anchors strictly on the earliest
+  surviving item (`entries[0].id` or `collapsed_segments[0].span_start_id`) and
+  `has_more` is forced `true` so the next `before_id` page resumes immediately
+  before the trimmed boundary.
+
+**Wire-byte page budget & pagination.** Every condensed read (SQLite companion,
+append-prefix hybrid, resident index, and cold backward streaming) bounds the
+total serialized `HistoryPage` in SSE wire bytes (`row_clip.wire_size`, compact
+ASCII JSON with `\uXXXX` escaping) across `entries`, `collapsed_segments`,
+`journal_ordinals`, `inline_ui`, and page metadata:
+
+- Snapshot reads (`GET /v1/desktop/sessions/{id}` and initial/resync SSE
+  `snapshot` frames, `snapshot_budget=True`): **1.5 MiB**
+  (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`, matching `OPEN_FRAME_MAX_BYTES`) so the
+  combined SSE `snapshot` record (`frontend <= 1 MiB` + `history <= 1.5 MiB`)
+  remains comfortably below the desktop renderer's 8 MiB per-record IPC limit.
+- Explicit history pages (`GET /v1/desktop/sessions/{id}/history?condensed=1`,
+  `snapshot_budget=False`): **4 MiB** (`CONDENSED_HISTORY_MAX_WIRE_BYTES`,
+  matching bare `/history`).
+
+`entries` and `collapsed_segments` are interleaved chronologically by sequence
+ordinal before trimming so capping never introduces transcript holes. On tail
+and `before_id` reads, the newest item is always admitted (so a page is never
+empty when paintable rows exist) and items are admitted newest-first until the
+budget is reached; any omitted older item forces `has_more: true` and sets
+`next_before_id` to the earliest surviving item's id (`id` or `span_start_id`).
+On `around_id` reads, the anchor item (exact `around_id` entry or nearest item
+to its ordinal) is always admitted and the window grows outward alternating
+older and newer, setting `has_more: true` / `has_newer: true` whenever items
+are omitted on that side. `journal_ordinals` is pruned to surviving items plus
+explicitly requested `order_ids`, and `inline_ui` is computed only over
+surviving entries. Backward `before_id` pagination is strictly exclusive
+(`< before_id`) inside both settled and unsettled runs.
 
 **Fail-safe & live tail invariants.** Unknown future entry types and legacy
 inline-base64 media rows stay verbatim in `entries`. Active or unsettled tail
 runs (including live streaming, waiting, or parked ask/approval sessions) are
-never collapsed.
+never collapsed, and large unsettled runs are bounded by the wire-byte page
+budget above (paginating backward via `before_id`).
 
 **Lazy bar expansion (`GET /v1/desktop/sessions/{id}/history/span`).** Behind
 the exact same desktop admission door as `/history` and `/history/rows/{ref}`,

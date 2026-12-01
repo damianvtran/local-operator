@@ -45,9 +45,9 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Final, Literal, Mapping, Sequence
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.harness.rows import visible_transcript_rows
@@ -68,7 +68,7 @@ from local_operator.session.condensed_projection import (
     project_run,
 )
 from local_operator.session.open_frame import OPEN_FRAME_MAX_BYTES, StripMemo, clip_row
-from local_operator.session.row_clip import wire_size
+from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import attach_journal_inline_ui
 from local_operator.session.transcript import (
     TranscriptEntry,
@@ -84,6 +84,13 @@ CONDENSED_SNAPSHOT_BUDGET_BYTES = 8 * 1024 * 1024
 CONDENSED_SNAPSHOT_BUDGET_S = 0.080
 CONDENSED_HISTORY_BUDGET_BYTES = 16 * 1024 * 1024
 CONDENSED_HISTORY_BUDGET_S = 0.150
+#: Total SSE wire-byte page budgets for condensed pages (compact ASCII JSON via
+#: ``row_clip.wire_size``). Snapshot opens stay at 1.5 MiB (matching
+#: ``OPEN_FRAME_MAX_BYTES``) so ``snapshot`` (``frontend <= 1 MiB`` +
+#: ``history <= 1.5 MiB``) stays comfortably under Electron's 8 MiB IPC record
+#: cap; explicit ``/history`` pages match bare ``/history`` (4 MiB).
+CONDENSED_SNAPSHOT_MAX_WIRE_BYTES: Final = OPEN_FRAME_MAX_BYTES
+CONDENSED_HISTORY_MAX_WIRE_BYTES: Final = HISTORY_MAX_BYTES
 #: Maximum appended tail delta on the same inode handled by the append-prefix hybrid.
 CONDENSED_PREFIX_MAX_BYTES = 8 * 1024 * 1024
 #: Default and maximum turn limits for condensed pages.
@@ -101,6 +108,10 @@ _SPAN_MAX_RAW_READ_BYTES = 16 * 1024 * 1024
 _MAX_INDEXED_ROW_BYTES = 32 * 1024 * 1024
 #: Maximum byte gap to coalesce adjacent ``pread`` ranges into one ``read()``.
 _COALESCE_GAP_BYTES = 8 * 1024
+#: Batch size (raw journal rows) for bounded pread/strip inside huge raw runs
+#: and large pre-expanded segments so a multi-thousand-row unsettled turn does
+#: not pread and strip rows that cannot fit within ``max_wire_bytes``.
+_RAW_RUN_BATCH_ROWS: Final = 256
 
 #: Non-paintable top-level ``type:"custom"`` markers safe to skip BEFORE
 #: ``json.loads`` during cold backward streaming. Notice ``completion_attention``,
@@ -260,27 +271,31 @@ def _strip_and_clip_entries(
     journal_order: bool,
     clip_reason: Literal["open_frame_cap", "history_cap"] = "open_frame_cap",
     memo: StripMemo | None = None,
-) -> tuple[list[dict[str, Any]], list[TranscriptEntry]]:
+) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]:
     """Convert raw entries to stripped, clipped desktop wire rows.
 
-    Returns ``(wire_entries, surviving_raw_entries)`` in chronological order.
+    Returns ``(wire_entries, surviving_raw_entries, surviving_seqs)`` in
+    chronological order (guaranteed same length).
     """
     if not raw_entries:
-        return [], []
+        return [], [], []
     binding_view = session_id if diff_bindings and session_id else None
     strip_memo = memo or StripMemo(supplements=supplements, diff_bindings=binding_view)
     seq_by_id: dict[str, int] = {}
+    sort_seq_by_id: dict[str, int] = {}
     raw_by_id: dict[str, TranscriptEntry] = {}
     wire_candidates: list[dict[str, Any]] = []
-    for seq, entry in raw_entries:
+    for idx, (seq, entry) in enumerate(raw_entries):
         if seq is not None:
             seq_by_id[entry.id] = seq
+        sort_seq_by_id[entry.id] = seq if seq is not None else idx
         raw_by_id[entry.id] = entry
         wire_candidates.append(_wire_entry_dict(entry))
 
     visible = visible_transcript_rows(wire_candidates)
     served: list[dict[str, Any]] = []
     surviving_raw: list[TranscriptEntry] = []
+    surviving_seqs: list[int] = []
     for row in visible:
         stripped = strip_memo(row)
         if stripped is None:
@@ -300,13 +315,313 @@ def _strip_and_clip_entries(
         else:
             out_row = dict(stripped)
         eid = str(out_row.get("id") or "")
+        raw_match = raw_by_id.get(eid)
+        if raw_match is None:
+            continue
         if journal_order and eid in seq_by_id:
             out_row["journal_seq"] = seq_by_id[eid]
         served.append(out_row)
-        raw_match = raw_by_id.get(eid)
-        if raw_match is not None:
-            surviving_raw.append(raw_match)
-    return served, surviving_raw
+        surviving_raw.append(raw_match)
+        surviving_seqs.append(sort_seq_by_id.get(eid, len(surviving_seqs)))
+    return served, surviving_raw, surviving_seqs
+
+
+@dataclass(frozen=True)
+class _WirePageItem:
+    """One chronologically ordered item (entry or collapsed segment) for wire budgeting."""
+
+    kind: Literal["entry", "segment"]
+    seq: int
+    end_seq: int
+    item_id: str
+    payload: dict[str, Any]
+    raw_entry: TranscriptEntry | None
+    wire_bytes: int
+    ordinal_id: str | None
+    ordinal_seq: int | None
+    ordinal_bytes: int
+
+
+@dataclass(frozen=True)
+class _BoundedCondensedPage:
+    """Output of :func:`_bound_condensed_page` after wire-byte capping."""
+
+    entries: list[dict[str, Any]]
+    collapsed_segments: list[dict[str, Any]]
+    capped_older: bool
+    capped_newer: bool
+    earliest_item_id: str | None
+    journal_ordinals: dict[str, int] | None
+    inline_ui: dict[str, Any] | None
+
+
+def _condensed_page_base_wire_bytes(
+    *,
+    condensed_state: Literal["indexed", "streaming"],
+    journal_order: bool,
+    include_ordinals: bool,
+    journal_generation: str | None,
+    requested_ordinals: Mapping[str, int] | None,
+    missing_ids: Sequence[str] | None,
+    max_id_wire_len: int,
+) -> int:
+    """Conservative wire size of a serialized ``HistoryPage`` envelope without items/inline_ui.
+
+    Uses longest boolean/state spellings (``false``, ``streaming``, ``building``)
+    and reserves ``open_frame`` keys + ``next_before_id`` length so incremental
+    accounting stays a strict upper bound on the actual SSE wire payload.
+    """
+    skeleton: dict[str, Any] = {
+        "entries": [],
+        "has_more": False,
+        "cursor_missing": False,
+        "has_newer": False,
+        "condensed": True,
+        "condensed_state": condensed_state,
+        "collapsed_segments": [],
+        "next_before_id": "x" * max(64, max_id_wire_len),
+        "runs": [],
+        "runs_state": "building",
+        "head_cut": False,
+    }
+    if journal_order:
+        skeleton["journal_order_state"] = "building"
+        if journal_generation is not None:
+            skeleton["journal_generation"] = journal_generation
+        if include_ordinals:
+            skeleton["journal_ordinals"] = dict(requested_ordinals or {})
+            skeleton["journal_missing_ids"] = list(missing_ids or [])
+    return wire_size(skeleton)
+
+
+def _bound_condensed_page(
+    *,
+    entries: Sequence[dict[str, Any]],
+    raw_entries: Sequence[TranscriptEntry],
+    entry_seqs: Sequence[int],
+    collapsed_with_seqs: Sequence[tuple[int, int, dict[str, Any]]],
+    max_wire_bytes: int,
+    around_id: str | None,
+    target_seq: int | None,
+    condensed_state: Literal["indexed", "streaming"],
+    journal_order: bool,
+    include_ordinals: bool,
+    journal_generation: str | None,
+    requested_ordinals: Mapping[str, int] | None,
+    missing_ids: Sequence[str] | None,
+    inline_ui: bool,
+) -> _BoundedCondensedPage:
+    """Bound a condensed page's total SSE wire bytes (compact ASCII JSON).
+
+    WHY THIS EXISTS. Per-row clipping caps each individual row at 1.5 MiB, but
+    a single unsettled turn (or pre-expanded segment) with thousands of raw
+    paintable rows can still serialize to 9+ MiB in ``history`` alone —
+    exceeding Electron's 8 MiB per-record SSE IPC limit and wedging the session.
+
+    INVARIANTS:
+    - Interleaves ``entries`` and ``collapsed_segments`` chronologically by
+      sequence ordinal so capping never introduces transcript holes.
+    - Non-anchored reads (tail / ``before_id``) keep the newest item (always
+      admitted so a page is never empty when paintable rows exist) and walk
+      newest-first, setting ``capped_older=True`` if any older item is omitted.
+    - Anchored reads (``around_id``) always admit the anchor item (exact match
+      or nearest to ``target_seq``) and expand outward alternating older/newer,
+      setting ``capped_older`` / ``capped_newer`` honestly on either trimmed side.
+    - Total serialized ``HistoryPage`` wire bytes stay ``<= max_wire_bytes``
+      whenever more than one item is kept, including ``entries``,
+      ``collapsed_segments``, ``journal_ordinals``, ``inline_ui``, and page
+      envelope metadata.
+    - ``journal_ordinals`` contains only surviving items plus explicitly
+      requested ``order_ids``; ``inline_ui`` is computed only on surviving raw
+      entries.
+    """
+    req_ord = dict(requested_ordinals or {})
+    items: list[_WirePageItem] = []
+
+    for row, raw, seq in zip(entries, raw_entries, entry_seqs, strict=True):
+        eid = str(row["id"])
+        ord_seq = row.get("journal_seq") if include_ordinals else None
+        ord_id = eid if isinstance(ord_seq, int) else None
+        ord_bytes = 0
+        if ord_id is not None and isinstance(ord_seq, int) and ord_id not in req_ord:
+            ord_bytes = wire_size(ord_id) + 1 + len(str(ord_seq)) + 1
+        items.append(
+            _WirePageItem(
+                kind="entry",
+                seq=seq,
+                end_seq=seq,
+                item_id=eid,
+                payload=row,
+                raw_entry=raw,
+                wire_bytes=wire_size(row) + 1,
+                ordinal_id=ord_id,
+                ordinal_seq=ord_seq if isinstance(ord_seq, int) else None,
+                ordinal_bytes=ord_bytes,
+            )
+        )
+
+    for seg_first, seg_last, seg_dict in collapsed_with_seqs:
+        sid_start = str(seg_dict["span_start_id"])
+        ord_seq = seg_dict.get("first_seq") if include_ordinals else None
+        ord_id = sid_start if isinstance(ord_seq, int) else None
+        ord_bytes = 0
+        if ord_id is not None and isinstance(ord_seq, int) and ord_id not in req_ord:
+            ord_bytes = wire_size(ord_id) + 1 + len(str(ord_seq)) + 1
+        items.append(
+            _WirePageItem(
+                kind="segment",
+                seq=seg_first,
+                end_seq=seg_last,
+                item_id=sid_start,
+                payload=seg_dict,
+                raw_entry=None,
+                wire_bytes=wire_size(seg_dict) + 1,
+                ordinal_id=ord_id,
+                ordinal_seq=ord_seq if isinstance(ord_seq, int) else None,
+                ordinal_bytes=ord_bytes,
+            )
+        )
+
+    if not items:
+        return _BoundedCondensedPage(
+            entries=[],
+            collapsed_segments=[],
+            capped_older=False,
+            capped_newer=False,
+            earliest_item_id=None,
+            journal_ordinals=dict(req_ord) if include_ordinals else None,
+            inline_ui=None,
+        )
+
+    items.sort(key=lambda it: (it.seq, 0 if it.kind == "entry" else 1))
+    max_id_wire_len = max(wire_size(it.item_id) for it in items)
+    base_bytes = _condensed_page_base_wire_bytes(
+        condensed_state=condensed_state,
+        journal_order=journal_order,
+        include_ordinals=include_ordinals,
+        journal_generation=journal_generation,
+        requested_ordinals=req_ord,
+        missing_ids=missing_ids,
+        max_id_wire_len=max_id_wire_len,
+    )
+    item_costs = [it.wire_bytes + it.ordinal_bytes for it in items]
+
+    # Locate the anchor item that is always admitted.
+    anchor: int | None = None
+    if around_id is not None:
+        anchor = next(
+            (i for i, it in enumerate(items) if it.kind == "entry" and it.item_id == around_id),
+            None,
+        )
+        if anchor is None and target_seq is not None:
+            anchor = next(
+                (i for i, it in enumerate(items) if it.seq <= target_seq <= it.end_seq),
+                None,
+            )
+            if anchor is None:
+                anchor = min(
+                    range(len(items)),
+                    key=lambda i: min(
+                        abs(items[i].seq - target_seq),
+                        abs(items[i].end_seq - target_seq),
+                    ),
+                )
+    if anchor is None:
+        anchor = len(items) - 1
+
+    lo = hi = anchor
+    total = base_bytes + item_costs[anchor]
+    capped_older = False
+    capped_newer = False
+
+    if around_id is None:
+        while lo > 0:
+            if total + item_costs[lo - 1] <= max_wire_bytes:
+                lo -= 1
+                total += item_costs[lo]
+            else:
+                capped_older = True
+                break
+    else:
+        while True:
+            grew = False
+            if lo > 0 and not capped_older:
+                if total + item_costs[lo - 1] <= max_wire_bytes:
+                    lo -= 1
+                    total += item_costs[lo]
+                    grew = True
+                else:
+                    capped_older = True
+            if hi + 1 < len(items) and not capped_newer:
+                if total + item_costs[hi + 1] <= max_wire_bytes:
+                    hi += 1
+                    total += item_costs[hi]
+                    grew = True
+                else:
+                    capped_newer = True
+            if not grew:
+                break
+
+    def _slice_entries_and_ui(
+        cur_lo: int, cur_hi: int
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+        kept = items[cur_lo : cur_hi + 1]
+        kept_e = [it.payload for it in kept if it.kind == "entry"]
+        kept_r = [it.raw_entry for it in kept if it.kind == "entry" and it.raw_entry is not None]
+        kept_s = [it.payload for it in kept if it.kind == "segment"]
+        sidecar: dict[str, Any] | None = None
+        if inline_ui and kept_e and kept_r:
+            tmp_answer: dict[str, Any] = {"entries": kept_e}
+            attach_journal_inline_ui(tmp_answer, kept_r)
+            raw_ui = tmp_answer.get("inline_ui")
+            if isinstance(raw_ui, dict):
+                sidecar = raw_ui
+        return kept_e, kept_s, sidecar
+
+    kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+    # If optional ``inline_ui`` pushes a multi-item page over ``max_wire_bytes``,
+    # trim farthest non-anchor items and recompute ``inline_ui`` strictly on the
+    # remaining entries so dropped rows never leave orphan sidecar widgets.
+    while hi > lo and inline_ui_sidecar is not None:
+        sidecar_bytes = wire_size({"inline_ui": inline_ui_sidecar}) - 1
+        if total + sidecar_bytes <= max_wire_bytes:
+            break
+        if around_id is None:
+            total -= item_costs[lo]
+            lo += 1
+            capped_older = True
+        elif hi > anchor and (hi - anchor) >= (anchor - lo):
+            total -= item_costs[hi]
+            hi -= 1
+            capped_newer = True
+        elif lo < anchor:
+            total -= item_costs[lo]
+            lo += 1
+            capped_older = True
+        else:
+            total -= item_costs[hi]
+            hi -= 1
+            capped_newer = True
+        kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+
+    ordinals_out: dict[str, int] | None = None
+    if include_ordinals:
+        ordinals_out = {}
+        for it in items[lo : hi + 1]:
+            if it.ordinal_id is not None and it.ordinal_seq is not None:
+                ordinals_out[it.ordinal_id] = it.ordinal_seq
+        for oid, oseq in req_ord.items():
+            ordinals_out.setdefault(oid, oseq)
+
+    return _BoundedCondensedPage(
+        entries=kept_entries,
+        collapsed_segments=kept_segments,
+        capped_older=capped_older,
+        capped_newer=capped_newer,
+        earliest_item_id=items[lo].item_id,
+        journal_ordinals=ordinals_out,
+        inline_ui=inline_ui_sidecar,
+    )
 
 
 def _segment_media_payload(
@@ -681,12 +996,17 @@ def _resident_condensed_window(
             node_ranges[seq] = (eid, span[0], span[1])
 
     for run in runs:
+        hi_seq = (
+            cursor_seq - 1
+            if (cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq)
+            else run.last_seq
+        )
         if not run.settled:
-            for s in range(run.first_seq, run.last_seq + 1):
+            for s in range(run.first_seq, hi_seq + 1):
                 _add_seq(s)
             continue
         if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
-            for s in range(run.first_seq, cursor_seq):
+            for s in range(run.first_seq, hi_seq + 1):
                 _add_seq(s)
             continue
         needed_seqs.update(run.visible_seqs_by_turn)
@@ -996,6 +1316,212 @@ def _partition_entries_into_runs(
     return runs_out
 
 
+def _load_and_strip_span_bounded(
+    journal: Path,
+    *,
+    span_lo: int,
+    span_hi: int,
+    direction: Literal["backward", "forward", "outward"],
+    anchor_seq: int | None,
+    budget_bytes: int,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: dict[int, tuple[str, int, int]],
+    hide_cross_session: bool,
+    session_id: str | None,
+    supplements: bool,
+    diff_bindings: bool,
+    journal_order: bool,
+    strip_memo: StripMemo,
+) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int, bool, bool]:
+    """Load, filter, strip, and clip rows in ``[span_lo..span_hi]`` in bounded batches.
+
+    Avoids preading and stripping thousands of rows from a giant unsettled run
+    or huge pre-expanded segment once surviving stripped wire bytes have
+    already filled ``budget_bytes``. Because every surviving entry + page
+    envelope adds strictly positive wire bytes, stopping once accumulated
+    stripped bytes reach ``budget_bytes`` never drops any row that could fit
+    inside :func:`_bound_condensed_page`.
+
+    Returns ``(wire_entries, raw_entries, entry_seqs, wire_bytes, omitted_older, omitted_newer)``
+    in strict chronological order.
+    """
+    if span_lo > span_hi:
+        return [], [], [], 0, False, False
+
+    def _entry_wire_cost(row: Mapping[str, Any]) -> int:
+        cost = wire_size(row) + 1
+        if journal_order and isinstance(row.get("journal_seq"), int):
+            cost += wire_size(str(row["id"])) + 1 + len(str(row["journal_seq"])) + 1
+        return cost
+
+    def _process_batch(
+        b_lo: int, b_hi: int
+    ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int], int]:
+        missing = [
+            s
+            for s in range(b_lo, b_hi + 1)
+            if s < covered_rows and s not in appended_entries and s not in node_ranges
+        ]
+        if missing:
+            fetched = _fetch_seq_range_from_store(
+                root,
+                sid,
+                resident_index,
+                journal,
+                min(missing),
+                max(missing),
+                covered_end=covered_end,
+                live_inode=live_inode,
+                existing_ranges=node_ranges,
+            )
+            node_ranges.update(fetched)
+
+        batch_ranges: dict[int, tuple[str, int, int]] = {}
+        for s in range(b_lo, b_hi + 1):
+            if s in appended_entries or s >= covered_rows:
+                continue
+            rng = node_ranges.get(s)
+            if rng is None:
+                raise _CompanionMismatch(f"missing byte range for seq {s}")
+            batch_ranges[s] = rng
+
+        batch_raw: dict[int, TranscriptEntry] = {
+            s: appended_entries[s] for s in range(b_lo, b_hi + 1) if s in appended_entries
+        }
+        if batch_ranges:
+            batch_raw.update(
+                _pread_entries_by_seq(
+                    journal, batch_ranges, expected_inode=live_inode, file_size=live_size
+                )
+            )
+
+        pairs: list[tuple[int | None, TranscriptEntry]] = []
+        for s in range(b_lo, b_hi + 1):
+            entry = batch_raw.get(s)
+            if entry is None:
+                continue
+            if hide_cross_session:
+                rec = durable_record_from_entry(
+                    _wire_entry_dict(entry),
+                    seq=s,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                )
+                if rec is not None and is_cross_session_record(rec):
+                    continue
+            pairs.append((s, entry))
+
+        w_entries, r_entries, e_seqs = _strip_and_clip_entries(
+            pairs,
+            session_id=session_id,
+            supplements=supplements,
+            diff_bindings=diff_bindings,
+            journal_order=journal_order,
+            clip_reason="open_frame_cap",
+            memo=strip_memo,
+        )
+        b_bytes = sum(_entry_wire_cost(row) for row in w_entries)
+        return w_entries, r_entries, e_seqs, b_bytes
+
+    def _flatten(
+        chunks: Sequence[tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]],
+    ) -> tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]:
+        out_w: list[dict[str, Any]] = []
+        out_r: list[TranscriptEntry] = []
+        out_s: list[int] = []
+        for w_e, r_e, e_sq in chunks:
+            out_w.extend(w_e)
+            out_r.extend(r_e)
+            out_s.extend(e_sq)
+        return out_w, out_r, out_s
+
+    if direction == "backward":
+        chunks: list[tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]] = []
+        acc_bytes = 0
+        cur_hi = span_hi
+        omitted_older = False
+        while cur_hi >= span_lo:
+            cur_lo = max(span_lo, cur_hi - _RAW_RUN_BATCH_ROWS + 1)
+            w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi)
+            chunks.append((w_e, r_e, e_sq))
+            acc_bytes += b_bytes
+            cur_hi = cur_lo - 1
+            if acc_bytes >= budget_bytes:
+                omitted_older = cur_hi >= span_lo
+                break
+        chunks.reverse()
+        out_w, out_r, out_s = _flatten(chunks)
+        return out_w, out_r, out_s, acc_bytes, omitted_older, False
+
+    if direction == "forward":
+        chunks = []
+        acc_bytes = 0
+        cur_lo = span_lo
+        omitted_newer = False
+        while cur_lo <= span_hi:
+            cur_hi = min(span_hi, cur_lo + _RAW_RUN_BATCH_ROWS - 1)
+            w_e, r_e, e_sq, b_bytes = _process_batch(cur_lo, cur_hi)
+            chunks.append((w_e, r_e, e_sq))
+            acc_bytes += b_bytes
+            cur_lo = cur_hi + 1
+            if acc_bytes >= budget_bytes:
+                omitted_newer = cur_lo <= span_hi
+                break
+        out_w, out_r, out_s = _flatten(chunks)
+        return out_w, out_r, out_s, acc_bytes, False, omitted_newer
+
+    # ``direction == "outward"``: start with a centered batch around ``anchor_seq``
+    # and grow older and newer sides independently until each side alone (plus the
+    # anchor) reaches ``budget_bytes`` or the span boundary.
+    center = span_hi if anchor_seq is None else max(span_lo, min(span_hi, anchor_seq))
+    half = _RAW_RUN_BATCH_ROWS // 2
+    lo_loaded = max(span_lo, center - half)
+    hi_loaded = min(span_hi, center + half)
+    cw, cr, csq, _ = _process_batch(lo_loaded, hi_loaded)
+    anchor_bytes = 0
+    older_bytes = 0
+    newer_bytes = 0
+    for row, s in zip(cw, csq, strict=True):
+        cost = _entry_wire_cost(row)
+        if s < center:
+            older_bytes += cost
+        elif s > center:
+            newer_bytes += cost
+        else:
+            anchor_bytes += cost
+
+    older_chunks: list[tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]] = []
+    while lo_loaded > span_lo and (anchor_bytes + older_bytes) < budget_bytes:
+        b_hi = lo_loaded - 1
+        b_lo = max(span_lo, b_hi - _RAW_RUN_BATCH_ROWS + 1)
+        w_e, r_e, e_sq, b_bytes = _process_batch(b_lo, b_hi)
+        older_chunks.append((w_e, r_e, e_sq))
+        older_bytes += b_bytes
+        lo_loaded = b_lo
+
+    newer_chunks: list[tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]] = []
+    while hi_loaded < span_hi and (anchor_bytes + newer_bytes) < budget_bytes:
+        b_lo = hi_loaded + 1
+        b_hi = min(span_hi, b_lo + _RAW_RUN_BATCH_ROWS - 1)
+        w_e, r_e, e_sq, b_bytes = _process_batch(b_lo, b_hi)
+        newer_chunks.append((w_e, r_e, e_sq))
+        newer_bytes += b_bytes
+        hi_loaded = b_hi
+
+    older_chunks.reverse()
+    all_chunks = [*older_chunks, (cw, cr, csq), *newer_chunks]
+    out_w, out_r, out_s = _flatten(all_chunks)
+    total_bytes = anchor_bytes + older_bytes + newer_bytes
+    return out_w, out_r, out_s, total_bytes, (lo_loaded > span_lo), (hi_loaded < span_hi)
+
+
 def _assemble_indexed_page(
     journal: Path,
     *,
@@ -1016,6 +1542,7 @@ def _assemble_indexed_page(
     supplements: bool,
     diff_bindings: bool,
     inline_ui: bool,
+    max_wire_bytes: int,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
     live_inode, live_size, _live_mtime = live_source
@@ -1060,91 +1587,134 @@ def _assemble_indexed_page(
                 r.kind != "other" or r.condense_record is not None for r in suffix_rows
             )
             if has_structural:
-                # Re-project the last companion run together with the appended suffix.
-                seed_entries: list[tuple[int, TranscriptEntry]] = []
-                prefix_runs = runs[:-1] if runs else []
-                older_exists = has_more or bool(prefix_runs)
-                if runs:
-                    last_run = runs[-1]
-                    last_ranges = _fetch_seq_range_from_store(
-                        root,
-                        sid,
-                        resident_index,
-                        journal,
-                        last_run.first_seq,
-                        last_run.last_seq,
-                        covered_end=selection.covered_end,
-                        live_inode=live_inode,
-                        existing_ranges=node_ranges,
-                    )
-                    if len(last_ranges) < (last_run.last_seq - last_run.first_seq + 1):
-                        raise _CompanionMismatch("incomplete last-run ranges")
-                    node_ranges.update(last_ranges)
-                    last_loaded = _pread_entries_by_seq(
-                        journal, last_ranges, expected_inode=live_inode, file_size=live_size
-                    )
-                    seed_entries.extend(sorted(last_loaded.items(), key=lambda kv: kv[0]))
-                seed_entries.extend((s, e) for s, e, _, _ in suffix_entries)
-                merged_tail_runs = _partition_entries_into_runs(
-                    seed_entries,
-                    supplements=supplements,
-                    diff_bindings=diff_bindings,
-                    older_rows_exist=older_exists,
-                    live_tail=live,
-                    tail_at_eof=True,
+                # Fast-path for an actively growing unsettled tail: when ``live=True``
+                # on a plain tail read and no appended row opens a new user run, the
+                # tail stays unsettled and raw — extend ``last_run`` directly across
+                # ``suffix_entries`` without preading/re-partitioning ``last_run``'s
+                # historical rows (which may be thousands of rows).
+                can_extend_unsettled_tail = (
+                    bool(runs)
+                    and (not runs[-1].settled)
+                    and live
+                    and before_id is None
+                    and around_id is None
+                    and bool(suffix_entries)
+                    and not any(_is_run_boundary_entry(e)[0] for _, e, _, _ in suffix_entries)
                 )
-                combined = prefix_runs + merged_tail_runs
-                if around_id is not None and target_seq is not None and combined:
-                    center_pos = 0
-                    for pos, run_c in enumerate(combined):
-                        if run_c.first_seq <= target_seq:
-                            center_pos = pos
-                        else:
-                            break
-                    half = max(0, (limit_turns - 1) // 2)
-                    start_pos = max(0, center_pos - half)
-                    end_pos = min(len(combined) - 1, start_pos + limit_turns - 1)
-                    start_pos = max(0, end_pos - limit_turns + 1)
-                    if start_pos > 0:
-                        has_more = True
-                    has_newer = end_pos < len(combined) - 1
-                    runs = combined[start_pos : end_pos + 1]
-                    for run_c in runs:
-                        segs_c = (
-                            run_c.segments_by_response
-                            if (
-                                display_mode == "by-response"
-                                and run_c.segments_by_response is not None
-                            )
-                            else run_c.segments_by_turn
+                if can_extend_unsettled_tail:
+                    last_run = runs[-1]
+                    last_s, last_e, _, _ = suffix_entries[-1]
+                    if last_s > last_run.last_seq:
+                        runs[-1] = replace(
+                            last_run,
+                            last_seq=last_s,
+                            last_id=last_e.id,
+                            settled=False,
                         )
-                        for seg_c in segs_c:
-                            if (
-                                seg_c.first_seq is not None
-                                and seg_c.last_seq is not None
-                                and seg_c.first_seq <= target_seq <= seg_c.last_seq
-                            ):
-                                pre_expand_ids.add(seg_c.id)
                 else:
-                    if len(combined) > limit_turns:
-                        has_more = True
-                        combined = combined[-limit_turns:]
-                    runs = combined
+                    # Re-project the last companion run together with the appended suffix.
+                    seed_entries: list[tuple[int, TranscriptEntry]] = []
+                    prefix_runs = runs[:-1] if runs else []
+                    older_exists = has_more or bool(prefix_runs)
+                    if runs:
+                        last_run = runs[-1]
+                        last_ranges = _fetch_seq_range_from_store(
+                            root,
+                            sid,
+                            resident_index,
+                            journal,
+                            last_run.first_seq,
+                            last_run.last_seq,
+                            covered_end=selection.covered_end,
+                            live_inode=live_inode,
+                            existing_ranges=node_ranges,
+                        )
+                        if len(last_ranges) < (last_run.last_seq - last_run.first_seq + 1):
+                            raise _CompanionMismatch("incomplete last-run ranges")
+                        node_ranges.update(last_ranges)
+                        last_loaded = _pread_entries_by_seq(
+                            journal, last_ranges, expected_inode=live_inode, file_size=live_size
+                        )
+                        seed_entries.extend(sorted(last_loaded.items(), key=lambda kv: kv[0]))
+                    seed_entries.extend((s, e) for s, e, _, _ in suffix_entries)
+                    merged_tail_runs = _partition_entries_into_runs(
+                        seed_entries,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        older_rows_exist=older_exists,
+                        live_tail=live,
+                        tail_at_eof=True,
+                    )
+                    combined = prefix_runs + merged_tail_runs
+                    if around_id is not None and target_seq is not None and combined:
+                        center_pos = 0
+                        for pos, run_c in enumerate(combined):
+                            if run_c.first_seq <= target_seq:
+                                center_pos = pos
+                            else:
+                                break
+                        half = max(0, (limit_turns - 1) // 2)
+                        start_pos = max(0, center_pos - half)
+                        end_pos = min(len(combined) - 1, start_pos + limit_turns - 1)
+                        start_pos = max(0, end_pos - limit_turns + 1)
+                        if start_pos > 0:
+                            has_more = True
+                        has_newer = end_pos < len(combined) - 1
+                        runs = combined[start_pos : end_pos + 1]
+                        for run_c in runs:
+                            segs_c = (
+                                run_c.segments_by_response
+                                if (
+                                    display_mode == "by-response"
+                                    and run_c.segments_by_response is not None
+                                )
+                                else run_c.segments_by_turn
+                            )
+                            for seg_c in segs_c:
+                                if (
+                                    seg_c.first_seq is not None
+                                    and seg_c.last_seq is not None
+                                    and seg_c.first_seq <= target_seq <= seg_c.last_seq
+                                ):
+                                    pre_expand_ids.add(seg_c.id)
+                    else:
+                        if len(combined) > limit_turns:
+                            has_more = True
+                            combined = combined[-limit_turns:]
+                        runs = combined
 
-    # Empty journal / zero paintable runs.
+    # Empty journal / zero paintable runs before cursor.
     if not runs:
+        empty_ordinals: dict[str, int] | None = None
+        empty_missing: list[str] | None = None
+        if journal_order:
+            empty_ordinals = {}
+            empty_missing = []
+            if order_ids:
+                _resolve_extra_ordinals(
+                    root,
+                    sid,
+                    resident_index,
+                    appended_entries,
+                    list(order_ids),
+                    empty_ordinals,
+                    empty_missing,
+                )
         return CondensedPageResult(
             entries=[],
             collapsed_segments=[],
             has_more=False,
-            cursor_missing=bool(before_id or around_id),
+            cursor_missing=bool(
+                (before_id is not None and cursor_seq is None)
+                or (around_id is not None and target_seq is None)
+            ),
             has_newer=False if around_id is not None else None,
             next_before_id=None,
             condensed_state="indexed",
             journal_generation=selection.journal_generation if journal_order else None,
             journal_order_state="ready" if journal_order else None,
-            journal_ordinals={} if journal_order else None,
-            journal_missing_ids=list(order_ids or []) if journal_order else None,
+            journal_ordinals=empty_ordinals,
+            journal_missing_ids=empty_missing,
             needs_index_refresh=needs_refresh,
             source_signature=live_source,
         )
@@ -1153,36 +1723,174 @@ def _assemble_indexed_page(
     # force the newest run raw (unsettled) even if the companion marked it settled.
     tail_reaches_eof = not has_newer and before_id is None
     force_tail_raw = live and tail_reaches_eof and runs[-1].settled
-    if force_tail_raw:
-        tail_run = runs[-1]
-        tail_ranges = _fetch_seq_range_from_store(
-            root,
-            sid,
-            resident_index,
-            journal,
-            tail_run.first_seq,
-            min(tail_run.last_seq, selection.covered_rows - 1),
-            covered_end=selection.covered_end,
-            live_inode=live_inode,
-            existing_ranges=node_ranges,
-        )
-        node_ranges.update(tail_ranges)
 
-    # Check if any run needs mid-run re-projection (``before_id`` inside a run)
-    # or full cross-session re-projection (``hide_cross_session=True``, B3).
+    # Classify each run upfront so ``cursor_seq`` upper bounds apply uniformly to
+    # both settled and unsettled runs (``before_id`` is strictly exclusive).
+    run_modes: list[tuple[bool, bool, int]] = []
+    for idx, run in enumerate(runs):
+        is_mid_cut = cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq
+        is_raw_run = (not run.settled) or (force_tail_raw and idx == len(runs) - 1)
+        hi_seq = (cursor_seq - 1) if (is_mid_cut and cursor_seq is not None) else run.last_seq
+        run_modes.append((is_raw_run, is_mid_cut, hi_seq))
+
+    binding_view = session_id if diff_bindings and session_id else None
+    strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
+
+    batched_capped_older = False
+    batched_capped_newer = False
+    lo_seq_cut: int | None = None
+    hi_seq_cut: int | None = None
+    preloaded_raw: dict[int, tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]] = {}
+    preloaded_pre_expand: dict[
+        tuple[int, str], tuple[list[dict[str, Any]], list[TranscriptEntry], list[int]]
+    ] = {}
+    start_run_idx = 0
+    end_run_idx = len(runs) - 1
+
+    # Step 1: Load raw/unsettled runs in bounded batches so giant unsettled runs
+    # never pread/strip rows beyond ``max_wire_bytes``, and skip older/newer runs
+    # that cannot fit alongside them.
+    if around_id is None:
+        raw_acc_bytes = 0
+        for idx in range(len(runs) - 1, -1, -1):
+            is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
+            if not is_raw_run:
+                break
+            run = runs[idx]
+            w_e, r_e, e_sq, b_bytes, om_older, _ = _load_and_strip_span_bounded(
+                journal,
+                span_lo=run.first_seq,
+                span_hi=hi_seq,
+                direction="backward",
+                anchor_seq=None,
+                budget_bytes=max(1, max_wire_bytes - raw_acc_bytes),
+                root=root,
+                sid=sid,
+                resident_index=resident_index,
+                covered_end=selection.covered_end,
+                covered_rows=selection.covered_rows,
+                live_inode=live_inode,
+                live_size=live_size,
+                appended_entries=appended_entries,
+                node_ranges=node_ranges,
+                hide_cross_session=hide_cross_session,
+                session_id=session_id,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                journal_order=journal_order,
+                strip_memo=strip_memo,
+            )
+            preloaded_raw[idx] = (w_e, r_e, e_sq)
+            raw_acc_bytes += b_bytes
+            if om_older or (raw_acc_bytes >= max_wire_bytes and idx > 0):
+                batched_capped_older = True
+                start_run_idx = idx
+                if e_sq:
+                    lo_seq_cut = e_sq[0]
+                break
+    else:
+        for idx, run in enumerate(runs):
+            is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
+            if not is_raw_run:
+                continue
+            if target_seq is not None and run.first_seq <= target_seq <= hi_seq:
+                direction: Literal["backward", "forward", "outward"] = "outward"
+                anchor: int | None = target_seq
+            elif target_seq is not None and target_seq < run.first_seq:
+                direction = "forward"
+                anchor = None
+            else:
+                direction = "backward"
+                anchor = None
+            w_e, r_e, e_sq, _b_bytes, om_older, om_newer = _load_and_strip_span_bounded(
+                journal,
+                span_lo=run.first_seq,
+                span_hi=hi_seq,
+                direction=direction,
+                anchor_seq=anchor,
+                budget_bytes=max_wire_bytes,
+                root=root,
+                sid=sid,
+                resident_index=resident_index,
+                covered_end=selection.covered_end,
+                covered_rows=selection.covered_rows,
+                live_inode=live_inode,
+                live_size=live_size,
+                appended_entries=appended_entries,
+                node_ranges=node_ranges,
+                hide_cross_session=hide_cross_session,
+                session_id=session_id,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                journal_order=journal_order,
+                strip_memo=strip_memo,
+            )
+            preloaded_raw[idx] = (w_e, r_e, e_sq)
+            if om_older:
+                batched_capped_older = True
+                if e_sq:
+                    lo_seq_cut = e_sq[0] if lo_seq_cut is None else max(lo_seq_cut, e_sq[0])
+                start_run_idx = max(start_run_idx, idx)
+            if om_newer:
+                batched_capped_newer = True
+                if e_sq:
+                    hi_seq_cut = e_sq[-1] if hi_seq_cut is None else min(hi_seq_cut, e_sq[-1])
+                end_run_idx = min(end_run_idx, idx)
+
+    # Handle any non-tail raw run not reached by the tail loop above.
+    for idx in range(start_run_idx, end_run_idx + 1):
+        is_raw_run, _is_mid_cut, hi_seq = run_modes[idx]
+        if is_raw_run and idx not in preloaded_raw:
+            run = runs[idx]
+            w_e, r_e, e_sq, _b_bytes, om_older, om_newer = _load_and_strip_span_bounded(
+                journal,
+                span_lo=run.first_seq,
+                span_hi=hi_seq,
+                direction="backward",
+                anchor_seq=None,
+                budget_bytes=max_wire_bytes,
+                root=root,
+                sid=sid,
+                resident_index=resident_index,
+                covered_end=selection.covered_end,
+                covered_rows=selection.covered_rows,
+                live_inode=live_inode,
+                live_size=live_size,
+                appended_entries=appended_entries,
+                node_ranges=node_ranges,
+                hide_cross_session=hide_cross_session,
+                session_id=session_id,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                journal_order=journal_order,
+                strip_memo=strip_memo,
+            )
+            preloaded_raw[idx] = (w_e, r_e, e_sq)
+            if om_older:
+                batched_capped_older = True
+                if e_sq:
+                    lo_seq_cut = e_sq[0] if lo_seq_cut is None else max(lo_seq_cut, e_sq[0])
+                start_run_idx = max(start_run_idx, idx)
+            if om_newer:
+                batched_capped_newer = True
+                if e_sq:
+                    hi_seq_cut = e_sq[-1] if hi_seq_cut is None else min(hi_seq_cut, e_sq[-1])
+
+    # Step 2: Check settled runs in ``[start_run_idx..end_run_idx]`` for mid-run
+    # cuts, cross-session re-projection, and large pre-expanded segments.
     extra_full_run_seqs: set[int] = set()
     hide_cross_reproj_indices: set[int] = set()
     mid_cut_run_idx: int | None = None
-    for idx, run in enumerate(runs):
-        if cursor_seq is not None and run.first_seq < cursor_seq <= run.last_seq:
+    for idx in range(start_run_idx, end_run_idx + 1):
+        is_raw_run, is_mid_cut, _hi_seq = run_modes[idx]
+        if is_raw_run:
+            continue
+        run = runs[idx]
+        if is_mid_cut and cursor_seq is not None:
             mid_cut_run_idx = idx
             for s in range(run.first_seq, cursor_seq):
                 extra_full_run_seqs.add(s)
-        elif (
-            hide_cross_session
-            and run.settled
-            and _run_needs_hide_cross_reprojection(run, display_mode)
-        ):
+        elif hide_cross_session and _run_needs_hide_cross_reprojection(run, display_mode):
             hide_cross_reproj_indices.add(idx)
             if run.first_seq < selection.covered_rows:
                 r_ranges = _fetch_seq_range_from_store(
@@ -1199,15 +1907,63 @@ def _assemble_indexed_page(
                 node_ranges.update(r_ranges)
             for s in range(run.first_seq, run.last_seq + 1):
                 extra_full_run_seqs.add(s)
+        elif around_id is not None and target_seq is not None:
+            segs = (
+                run.segments_by_response
+                if (display_mode == "by-response" and run.segments_by_response is not None)
+                else run.segments_by_turn
+            )
+            for seg in segs:
+                if (
+                    seg.first_seq is not None
+                    and seg.last_seq is not None
+                    and (seg.id in pre_expand_ids or seg.first_seq <= target_seq <= seg.last_seq)
+                    and (seg.last_seq - seg.first_seq + 1) > _RAW_RUN_BATCH_ROWS
+                ):
+                    w_e, r_e, e_sq, _b_bytes, om_older, om_newer = _load_and_strip_span_bounded(
+                        journal,
+                        span_lo=seg.first_seq,
+                        span_hi=seg.last_seq,
+                        direction="outward",
+                        anchor_seq=target_seq,
+                        budget_bytes=max_wire_bytes,
+                        root=root,
+                        sid=sid,
+                        resident_index=resident_index,
+                        covered_end=selection.covered_end,
+                        covered_rows=selection.covered_rows,
+                        live_inode=live_inode,
+                        live_size=live_size,
+                        appended_entries=appended_entries,
+                        node_ranges=node_ranges,
+                        hide_cross_session=hide_cross_session,
+                        session_id=session_id,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        journal_order=journal_order,
+                        strip_memo=strip_memo,
+                    )
+                    preloaded_pre_expand[(idx, seg.id)] = (w_e, r_e, e_sq)
+                    if om_older:
+                        batched_capped_older = True
+                        if e_sq:
+                            lo_seq_cut = e_sq[0] if lo_seq_cut is None else max(lo_seq_cut, e_sq[0])
+                        start_run_idx = max(start_run_idx, idx)
+                    if om_newer:
+                        batched_capped_newer = True
+                        if e_sq:
+                            hi_seq_cut = (
+                                e_sq[-1] if hi_seq_cut is None else min(hi_seq_cut, e_sq[-1])
+                            )
+                        end_run_idx = min(end_run_idx, idx)
 
-    # Collect all seqs we need to pread from disk (only those not already in appended_entries).
+    # Collect discrete seqs needed for settled runs in one coalesced pread pass.
     seqs_to_load: set[int] = set(extra_full_run_seqs)
-    for idx, run in enumerate(runs):
-        is_raw_tail = (not run.settled) or (force_tail_raw and idx == len(runs) - 1)
-        if is_raw_tail:
-            for s in range(run.first_seq, run.last_seq + 1):
-                seqs_to_load.add(s)
+    for idx in range(start_run_idx, end_run_idx + 1):
+        is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
+        if is_raw_run:
             continue
+        run = runs[idx]
         seqs_to_load.update(run.visible_seqs_by_turn)
         if display_mode == "by-response":
             seqs_to_load.update(run.narration_seqs)
@@ -1218,34 +1974,47 @@ def _assemble_indexed_page(
         )
         for seg in segs:
             seqs_to_load.update(seg.media_seqs)
-            if seg.id in pre_expand_ids and seg.first_seq is not None and seg.last_seq is not None:
+            if (
+                (idx, seg.id) not in preloaded_pre_expand
+                and seg.first_seq is not None
+                and seg.last_seq is not None
+                and (
+                    seg.id in pre_expand_ids
+                    or (target_seq is not None and seg.first_seq <= target_seq <= seg.last_seq)
+                )
+            ):
                 for s in range(seg.first_seq, seg.last_seq + 1):
                     seqs_to_load.add(s)
 
-    # Ensure we have byte ranges for every seq we plan to pread (if any came from
-    # merged tail runs or live-tail raw expansion).
+    if lo_seq_cut is not None:
+        seqs_to_load = {s for s in seqs_to_load if s >= lo_seq_cut}
+    if hi_seq_cut is not None:
+        seqs_to_load = {s for s in seqs_to_load if s <= hi_seq_cut}
+
+    # Ensure byte ranges exist for every seq we plan to pread.
     missing_from_ranges = [
-        s for s in seqs_to_load if s not in appended_entries and s not in node_ranges
+        s
+        for s in seqs_to_load
+        if s < selection.covered_rows and s not in appended_entries and s not in node_ranges
     ]
     if missing_from_ranges:
         lo_m, hi_m = min(missing_from_ranges), max(missing_from_ranges)
-        if hi_m < selection.covered_rows:
-            fetched = _fetch_seq_range_from_store(
-                root,
-                sid,
-                resident_index,
-                journal,
-                lo_m,
-                hi_m,
-                covered_end=selection.covered_end,
-                live_inode=live_inode,
-                existing_ranges=node_ranges,
-            )
-            node_ranges.update(fetched)
+        fetched = _fetch_seq_range_from_store(
+            root,
+            sid,
+            resident_index,
+            journal,
+            lo_m,
+            hi_m,
+            covered_end=selection.covered_end,
+            live_inode=live_inode,
+            existing_ranges=node_ranges,
+        )
+        node_ranges.update(fetched)
 
     ranges_to_pread: dict[int, tuple[str, int, int]] = {}
     for s in seqs_to_load:
-        if s in appended_entries:
+        if s in appended_entries or s >= selection.covered_rows:
             continue
         rng = node_ranges.get(s)
         if rng is None:
@@ -1260,32 +2029,16 @@ def _assemble_indexed_page(
             )
         )
 
-    # Now project each run into visible entries + collapsed segments in chronological order.
-    visible_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
-    collapsed_out: list[dict[str, Any]] = []
-    seen_visible_seqs: set[int] = set()
+    # Step 3: Project settled runs into visible entries + collapsed segments.
+    settled_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
+    collapsed_with_seqs: list[tuple[int, int, dict[str, Any]]] = []
+    seen_settled_seqs: set[int] = set()
 
-    for idx, run in enumerate(runs):
-        is_raw_tail = (not run.settled) or (force_tail_raw and idx == len(runs) - 1)
-        if is_raw_tail:
-            for s in range(run.first_seq, run.last_seq + 1):
-                entry = raw_by_seq.get(s)
-                if entry is None:
-                    continue
-                if hide_cross_session:
-                    rec = durable_record_from_entry(
-                        _wire_entry_dict(entry),
-                        seq=s,
-                        supplements=supplements,
-                        diff_bindings=diff_bindings,
-                    )
-                    if rec is not None and is_cross_session_record(rec):
-                        continue
-                if s not in seen_visible_seqs:
-                    seen_visible_seqs.add(s)
-                    visible_raw_pairs.append((s, entry))
+    for idx in range(start_run_idx, end_run_idx + 1):
+        is_raw_run, _is_mid_cut, _hi_seq = run_modes[idx]
+        if is_raw_run:
             continue
-
+        run = runs[idx]
         active_run = run
         reprojected_hide_cross = False
         if idx == mid_cut_run_idx and cursor_seq is not None:
@@ -1345,6 +2098,8 @@ def _assemble_indexed_page(
             else active_run.segments_by_turn
         )
         for seg in segs:
+            if (idx, seg.id) in preloaded_pre_expand:
+                continue
             if (
                 seg.first_seq is not None
                 and seg.last_seq is not None
@@ -1379,43 +2134,79 @@ def _assemble_indexed_page(
                 include_seqs=True,
             )
             if wire_seg is not None:
-                collapsed_out.append(wire_seg)
+                seg_first = seg.first_seq if seg.first_seq is not None else run.first_seq
+                seg_last = seg.last_seq if seg.last_seq is not None else seg_first
+                collapsed_with_seqs.append((seg_first, seg_last, wire_seg))
 
         for s in sorted(vis_seqs):
             entry = raw_by_seq.get(s)
-            if entry is None or s in seen_visible_seqs:
+            if entry is None or s in seen_settled_seqs:
                 continue
-            seen_visible_seqs.add(s)
-            visible_raw_pairs.append((s, entry))
+            seen_settled_seqs.add(s)
+            settled_raw_pairs.append((s, entry))
 
-    visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
-    entries, surviving_raw = _strip_and_clip_entries(
-        visible_raw_pairs,
+    settled_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    settled_entries, settled_raw, settled_seqs = _strip_and_clip_entries(
+        settled_raw_pairs,
         session_id=session_id,
         supplements=supplements,
         diff_bindings=diff_bindings,
         journal_order=journal_order,
         clip_reason="open_frame_cap",
+        memo=strip_memo,
     )
-    collapsed_out.sort(key=lambda seg: (seg["first_seq"] if seg["first_seq"] is not None else -1))
 
-    # Compute exact earliest journal entry id covered by this page.
-    next_before_id = _compute_next_before_id(runs, entries, collapsed_out)
+    # Merge batched raw runs, batched pre-expanded segments, and settled entries
+    # in strict chronological order, enforcing ``lo_seq_cut`` / ``hi_seq_cut`` so
+    # an omitted batch never leaves a transcript hole across runs.
+    by_seq: dict[int, tuple[dict[str, Any], TranscriptEntry]] = {}
+    for w_e, r_e, e_sq in [
+        *preloaded_raw.values(),
+        *preloaded_pre_expand.values(),
+        (settled_entries, settled_raw, settled_seqs),
+    ]:
+        for row, raw, seq in zip(w_e, r_e, e_sq, strict=True):
+            if lo_seq_cut is not None and seq < lo_seq_cut:
+                continue
+            if hi_seq_cut is not None and seq > hi_seq_cut:
+                continue
+            if seq not in by_seq:
+                by_seq[seq] = (row, raw)
 
-    # Journal ordinals & missing ids when ``journal_order=True``.
-    ordinals: dict[str, int] | None = None
+    ordered_seqs = sorted(by_seq)
+    merged_entries = [by_seq[s][0] for s in ordered_seqs]
+    merged_raw = [by_seq[s][1] for s in ordered_seqs]
+
+    filtered_collapsed: list[tuple[int, int, dict[str, Any]]] = []
+    for seg_first, seg_last, wire_seg in collapsed_with_seqs:
+        if lo_seq_cut is not None and seg_first < lo_seq_cut:
+            continue
+        if hi_seq_cut is not None and seg_last > hi_seq_cut:
+            continue
+        filtered_collapsed.append((seg_first, seg_last, wire_seg))
+
+    # Resolve explicitly requested ``order_ids`` upfront so their wire cost is
+    # accounted for inside :func:`_bound_condensed_page` and dropped page items
+    # never leak into ``journal_ordinals``.
+    requested_ordinals: dict[str, int] | None = None
     missing_ids: list[str] | None = None
     if journal_order:
-        ordinals = {}
-        for row in entries:
-            if isinstance(row.get("journal_seq"), int):
-                ordinals[str(row["id"])] = row["journal_seq"]
-        for seg in collapsed_out:
-            if isinstance(seg.get("first_seq"), int):
-                ordinals[str(seg["span_start_id"])] = seg["first_seq"]
+        requested_ordinals = {}
         missing_ids = []
         if order_ids:
-            needed_order = [oid for oid in order_ids if oid not in ordinals]
+            known_seqs: dict[str, int] = {}
+            for row in merged_entries:
+                if isinstance(row.get("journal_seq"), int):
+                    known_seqs[str(row["id"])] = row["journal_seq"]
+            for _sf, _sl, seg in filtered_collapsed:
+                if isinstance(seg.get("first_seq"), int):
+                    known_seqs[str(seg["span_start_id"])] = seg["first_seq"]
+            needed_order: list[str] = []
+            for oid in order_ids:
+                if oid in known_seqs:
+                    requested_ordinals[oid] = known_seqs[oid]
+                else:
+                    needed_order.append(oid)
             if needed_order:
                 _resolve_extra_ordinals(
                     root,
@@ -1423,20 +2214,45 @@ def _assemble_indexed_page(
                     resident_index,
                     appended_entries,
                     needed_order,
-                    ordinals,
+                    requested_ordinals,
                     missing_ids,
                 )
 
-    inline_ui_sidecar: dict[str, Any] | None = None
-    if inline_ui:
-        tmp_answer: dict[str, Any] = {"entries": entries}
-        attach_journal_inline_ui(tmp_answer, surviving_raw)
-        if isinstance(tmp_answer.get("inline_ui"), dict):
-            inline_ui_sidecar = tmp_answer["inline_ui"]
+    # Step 4: Enforce total SSE wire-byte page budget across entries, collapsed
+    # segments, journal ordinals, and inline_ui.
+    bounded = _bound_condensed_page(
+        entries=merged_entries,
+        raw_entries=merged_raw,
+        entry_seqs=ordered_seqs,
+        collapsed_with_seqs=filtered_collapsed,
+        max_wire_bytes=max_wire_bytes,
+        around_id=around_id,
+        target_seq=target_seq,
+        condensed_state="indexed",
+        journal_order=journal_order,
+        include_ordinals=journal_order,
+        journal_generation=selection.journal_generation if journal_order else None,
+        requested_ordinals=requested_ordinals,
+        missing_ids=missing_ids,
+        inline_ui=inline_ui,
+    )
+
+    capped_older_any = batched_capped_older or bounded.capped_older
+    capped_newer_any = batched_capped_newer or bounded.capped_newer
+    has_more = has_more or capped_older_any
+    has_newer = has_newer or capped_newer_any
+
+    # Honest ``next_before_id``: when older rows were trimmed by the wire budget
+    # or batched loading, anchor strictly on the earliest SURVIVING item so the
+    # next backward page resumes right before it without skipping dropped rows.
+    if capped_older_any:
+        next_before_id = bounded.earliest_item_id
+    else:
+        next_before_id = _compute_next_before_id(runs, bounded.entries, bounded.collapsed_segments)
 
     return CondensedPageResult(
-        entries=entries,
-        collapsed_segments=collapsed_out,
+        entries=bounded.entries,
+        collapsed_segments=bounded.collapsed_segments,
         has_more=has_more,
         cursor_missing=False,
         has_newer=has_newer if around_id is not None else None,
@@ -1444,9 +2260,9 @@ def _assemble_indexed_page(
         condensed_state="indexed",
         journal_generation=selection.journal_generation if journal_order else None,
         journal_order_state="ready" if journal_order else None,
-        journal_ordinals=ordinals,
+        journal_ordinals=bounded.journal_ordinals,
         journal_missing_ids=missing_ids,
-        inline_ui=inline_ui_sidecar,
+        inline_ui=bounded.inline_ui,
         needs_index_refresh=needs_refresh,
         source_signature=live_source,
     )
@@ -1608,14 +2424,17 @@ def read_condensed_tail_streaming(
     inline_ui: bool = False,
     max_bytes: int = CONDENSED_SNAPSHOT_BUDGET_BYTES,
     max_seconds: float = CONDENSED_SNAPSHOT_BUDGET_S,
+    max_wire_bytes: int | None = None,
 ) -> CondensedPageResult:
     """Bounded cold backward streaming fallback when no valid index exists.
 
     Walks backward in 256 KiB chunks, skipping non-paintable bookkeeping custom
     rows before ``json.loads``, until ``limit_turns`` complete runs are
     accumulated OR ``max_bytes`` / ``max_seconds`` is reached. Runs the exact
-    same ``condensed_projection.project_run`` over the accumulated runs and
-    returns ``condensed_state="streaming"`` with ``needs_index_refresh=True``.
+    same ``condensed_projection.project_run`` over the accumulated runs, bounds
+    the serialized SSE wire payload to ``max_wire_bytes`` (defaulting to
+    :data:`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), and returns
+    ``condensed_state="streaming"`` with ``needs_index_refresh=True``.
     """
     path = _resolved_transcript_path(directory)
     if path is None:
@@ -1634,6 +2453,11 @@ def read_condensed_tail_streaming(
     started = time.monotonic()
     deadline = started + max(0.01, max_seconds)
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
+    wire_budget = (
+        max(1, int(max_wire_bytes))
+        if max_wire_bytes is not None
+        else CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    )
     source_sig: tuple[int, int, float] | None = None
 
     with path.open("rb") as handle:
@@ -1842,7 +2666,7 @@ def read_condensed_tail_streaming(
         local_target_seq = next((s for s, e in entries_with_seq if e.id == around_id), None)
 
     visible_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
-    collapsed_out: list[dict[str, Any]] = []
+    collapsed_with_seqs: list[tuple[int, int, dict[str, Any]]] = []
     seen_seqs: set[int] = set()
 
     for r_idx, run in enumerate(runs):
@@ -1884,7 +2708,7 @@ def read_condensed_tail_streaming(
                     if rec is not None and is_cross_session_record(rec):
                         continue
                 seen_seqs.add(s)
-                visible_raw_pairs.append((None, entry))
+                visible_raw_pairs.append((s, entry))
             continue
 
         cross_vis = set(active_run.cross_session_visible_seqs) if hide_cross_session else set()
@@ -1928,16 +2752,19 @@ def read_condensed_tail_streaming(
                 include_seqs=False,
             )
             if wire_seg is not None:
-                collapsed_out.append(wire_seg)
+                seg_first = seg.first_seq if seg.first_seq is not None else active_run.first_seq
+                seg_last = seg.last_seq if seg.last_seq is not None else seg_first
+                collapsed_with_seqs.append((seg_first, seg_last, wire_seg))
 
         for s in sorted(vis_seqs):
             entry = raw_by_seq.get(s)
             if entry is None or s in seen_seqs:
                 continue
             seen_seqs.add(s)
-            visible_raw_pairs.append((None, entry))
+            visible_raw_pairs.append((s, entry))
 
-    entries, surviving_raw = _strip_and_clip_entries(
+    visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
         visible_raw_pairs,
         session_id=session_id,
         supplements=supplements,
@@ -1946,23 +2773,39 @@ def read_condensed_tail_streaming(
         clip_reason="open_frame_cap",
     )
 
-    # Earliest raw entry id covered by the streamed window.
+    bounded = _bound_condensed_page(
+        entries=entries,
+        raw_entries=surviving_raw,
+        entry_seqs=entry_seqs,
+        collapsed_with_seqs=collapsed_with_seqs,
+        max_wire_bytes=wire_budget,
+        around_id=around_id,
+        target_seq=local_target_seq,
+        condensed_state="streaming",
+        journal_order=journal_order,
+        include_ordinals=False,
+        journal_generation=None,
+        requested_ordinals=None,
+        missing_ids=None,
+        inline_ui=inline_ui,
+    )
+
+    has_more = has_more or bounded.capped_older
+    if around_id is not None:
+        has_newer = bool(has_newer) or bounded.capped_newer
+
+    # Earliest raw entry id covered by the served page.
     next_before_id: str | None = None
-    if runs:
+    if bounded.capped_older:
+        next_before_id = bounded.earliest_item_id
+    elif runs:
         next_before_id = runs[0].first_id
     elif all_entries:
         next_before_id = all_entries[0].id
 
-    inline_ui_sidecar: dict[str, Any] | None = None
-    if inline_ui:
-        tmp_answer: dict[str, Any] = {"entries": entries}
-        attach_journal_inline_ui(tmp_answer, surviving_raw)
-        if isinstance(tmp_answer.get("inline_ui"), dict):
-            inline_ui_sidecar = tmp_answer["inline_ui"]
-
     return CondensedPageResult(
-        entries=entries,
-        collapsed_segments=collapsed_out,
+        entries=bounded.entries,
+        collapsed_segments=bounded.collapsed_segments,
         has_more=has_more,
         cursor_missing=False,
         has_newer=has_newer,
@@ -1970,7 +2813,7 @@ def read_condensed_tail_streaming(
         condensed_state="streaming",
         journal_generation=None,
         journal_order_state="building" if journal_order else None,
-        inline_ui=inline_ui_sidecar,
+        inline_ui=bounded.inline_ui,
         needs_index_refresh=True,
         source_signature=source_sig,
     )
@@ -1997,14 +2840,28 @@ def read_condensed_page(
     diff_bindings: bool = False,
     inline_ui: bool = False,
     snapshot_budget: bool = False,
+    max_wire_bytes: int | None = None,
 ) -> CondensedPageResult:
     """Read one condensed transcript page via SQLite companion, resident index, or streaming.
 
     Safe to call from a worker thread (``asyncio.to_thread``). Never mutates the
-    journal or writes index files on the request hot path.
+    journal or writes index files on the request hot path. Enforces an SSE
+    wire-byte cap (``max_wire_bytes``, defaulting to
+    :data:`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES` when ``snapshot_budget=True`` and
+    :data:`CONDENSED_HISTORY_MAX_WIRE_BYTES` otherwise) across every resolution
+    path.
     """
     session_dir = Path(directory)
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
+    wire_budget = (
+        max(1, int(max_wire_bytes))
+        if max_wire_bytes is not None
+        else (
+            CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+            if snapshot_budget
+            else CONDENSED_HISTORY_MAX_WIRE_BYTES
+        )
+    )
     plain = _plain_journal_sig(session_dir)
     coords = _store_coords(session_dir)
 
@@ -2067,6 +2924,7 @@ def read_condensed_page(
                     supplements=supplements,
                     diff_bindings=diff_bindings,
                     inline_ui=inline_ui,
+                    max_wire_bytes=wire_budget,
                 )
             except _CompanionMismatch:
                 # Corrupt or racing companion -> fall back transparently to streaming.
@@ -2092,6 +2950,7 @@ def read_condensed_page(
         max_seconds=(
             CONDENSED_SNAPSHOT_BUDGET_S if snapshot_budget else CONDENSED_HISTORY_BUDGET_S
         ),
+        max_wire_bytes=wire_budget,
     )
 
 
@@ -2524,10 +3383,12 @@ __all__ = [
     "CONDENSED_DEFAULT_LIMIT",
     "CONDENSED_HISTORY_BUDGET_BYTES",
     "CONDENSED_HISTORY_BUDGET_S",
+    "CONDENSED_HISTORY_MAX_WIRE_BYTES",
     "CONDENSED_MAX_LIMIT",
     "CONDENSED_PREFIX_MAX_BYTES",
     "CONDENSED_SNAPSHOT_BUDGET_BYTES",
     "CONDENSED_SNAPSHOT_BUDGET_S",
+    "CONDENSED_SNAPSHOT_MAX_WIRE_BYTES",
     "CONDENSED_STREAM_CHUNK_BYTES",
     "CondensedPageResult",
     "HistorySpanResult",
