@@ -468,6 +468,68 @@ async def test_slash_effort_and_the_cycle_step_the_childs_ladder() -> None:
         assert "levels: low medium high" in " ".join(view.rendered_rows())
 
 
+@pytest.mark.asyncio
+async def test_a_follower_routes_model_and_effort_to_the_child_not_the_owners_slash() -> None:
+    """Measured on an attached viewer: with `/effort` advertised by the owner
+    as an authoritative slash, the follower forwarded `/effort low` typed on a
+    child's page to the OWNER's `set_effort`, which answered with the parent
+    model's ladder refusal in the main transcript. On a child's page the two
+    commands are pulled back local and reach the owner as `child_set_model`,
+    and the pullback is not read as "unadvertised" by the shared-slash guard."""
+    from local_operator.session.frontend_state import (
+        CommandScope,
+        FrontendSessionState,
+        SlashCapability,
+    )
+
+    session = _session()
+    routed: list[tuple[str, str]] = []
+
+    async def route_shared_slash(command: str, args: str, images=()):  # noqa: ANN001
+        routed.append((command, args))
+        return "routed"
+
+    session.route_shared_slash = route_shared_slash  # type: ignore[attr-defined]
+    session.frontend_state = FrontendSessionState(
+        session_id=session.session_id,
+        epoch="owner",
+        slash_capabilities=[
+            SlashCapability(
+                command=command,
+                scope=CommandScope.AUTHORITATIVE_SESSION,
+                operation="slash",
+            )
+            for command in ("model", "effort", "goal")
+        ],
+    )
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(120, 36)) as pilot:
+        editor = await _boot(pilot, app)
+        view = await _open(pilot, app)
+        before = list(app._transcript_view().blocks())
+        editor.text = "/effort low"
+        await pilot.press("enter")
+        await _settle(pilot, app)
+        assert "reasoning effort: low" in " ".join(view.rendered_rows())
+        editor.text = "/model openai/gpt-6"
+        await pilot.press("enter")
+        await _settle(pilot, app)
+        assert routed == [], "neither command may reach the owner as its own slash"
+        assert [(m["effort"], m["model_id"]) for m in session.child_models] == [
+            ("low", None),
+            (None, "gpt-6"),
+        ]
+        assert list(app._transcript_view().blocks()) == before, "main transcript untouched"
+
+        # Off the page the same commands take the owner's route again.
+        app._close_subagent_view()
+        await pilot.pause()
+        editor.text = "/effort low"
+        await pilot.press("enter")
+        await _settle(pilot, app)
+        assert routed == [("effort", "low")]
+
+
 # -- Stop -------------------------------------------------------------------
 
 
@@ -552,7 +614,9 @@ def test_durable_operator_rows_render_as_you() -> None:
         }
     }
     entries = [
-        TranscriptEntry(id=stamped.id, ts=1.0, type="message", payload=stamped.model_dump(mode="json")),
+        TranscriptEntry(
+            id=stamped.id, ts=1.0, type="message", payload=stamped.model_dump(mode="json")
+        ),
         TranscriptEntry(
             id="fact-1",
             ts=2.0,
@@ -578,6 +642,101 @@ def test_durable_operator_rows_render_as_you() -> None:
     assert all(row.kind == "parent_message" for row in operator_rows)
     assert operator_rows[0].text == "look at ingest.py"
     assert operator_rows[1].details["communication_id"] == "cmd-2"
+
+
+def test_a_recalled_steer_fact_leaves_the_page_with_its_retraction() -> None:
+    """`kind: recalled` under the same communication_id drops BOTH facts; an
+    unrelated steer with another id still renders."""
+    from local_operator.harness.comms import HUB_COMMUNICATION_CUSTOM_TYPE, RECALLED_KIND
+    from local_operator.session.transcript import TranscriptEntry
+
+    def fact(entry_id: str, body: str, kind: str, communication_id: str) -> TranscriptEntry:
+        return TranscriptEntry(
+            id=entry_id,
+            ts=1.0,
+            type="custom",
+            payload={
+                "custom_type": HUB_COMMUNICATION_CUSTOM_TYPE,
+                "details": {
+                    "direction": "to_child",
+                    "body": body,
+                    "actor": "operator",
+                    "kind": kind,
+                    "communication_id": communication_id,
+                    "job_id": "sub-1",
+                    "label": "reviewer",
+                },
+            },
+        )
+
+    rows = fold_transcript_entries(
+        [
+            fact("f1", "taken back", "steer", "cmd-1"),
+            fact("f2", "kept", "steer", "cmd-2"),
+            fact("f3", "taken back", RECALLED_KIND, "cmd-1"),
+        ]
+    )
+    bodies = [row.details.get("body") for row in rows if row.kind == "parent_message"]
+    assert bodies == ["kept"]
+
+
+@pytest.mark.asyncio
+async def test_an_operator_resumed_launch_prompt_renders_as_you_not_as_a_brief() -> None:
+    """A child the operator resumed from the composer is relaunched with the
+    `<operator-message>` envelope as its prompt. Measured on the real path
+    before this: the page painted the raw XML ("The operator — the human this
+    session ultimately serves — is speaking to you directly…") as the child's
+    brief, twice (the synthetic head and the durable launch row)."""
+    from local_operator.harness.comms import format_operator_message
+    from local_operator.session.transcript import TranscriptEntry
+
+    envelope = format_operator_message("focus on the retry loop")
+    launch = Message.user(envelope)
+    app = OperatorApp(_async_factory(_session()))
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _boot(pilot, app)
+        view = SubagentView("sub-2")
+        await app.mount(view)
+        await pilot.pause()
+        _show_resumed(view, envelope, launch)
+        head = view._known["__prompt__"]
+        assert head.kind == "parent_message"
+        assert head.text == "focus on the retry loop"
+        assert head.details["actor"] == "operator"
+        assert "<operator-message>" not in head.text
+
+        # Once the durable launch row arrives it is the SAME "You" row, matched
+        # as the current launch so the synthetic head retires instead of
+        # doubling.
+        durable = TranscriptEntry(
+            id=f"subagent-launch:{launch.id}",
+            ts=1.0,
+            type="message",
+            payload=launch.model_dump(mode="json"),
+        )
+        view._history_entries = fold_transcript_entries([durable])
+        entries = view._chronological_entries()
+        bodies = [(e.kind, e.text, (e.details or {}).get("actor")) for e in entries]
+        assert bodies.count(("parent_message", "focus on the retry loop", "operator")) == 1
+        assert all("<operator-message>" not in e.text for e in entries)
+        assert view._launch_prompts[f"subagent-launch:{launch.id}"] == "focus on the retry loop"
+
+
+def _show_resumed(view: SubagentView, envelope: str, launch: Message) -> None:
+    view.show(
+        job_id="sub-2",
+        label="reviewer",
+        status="running",
+        queued=False,
+        elapsed="1s",
+        events=[],
+        prompt=envelope,
+        launch_message_id=f"subagent-launch:{launch.id}",
+        launch_prompts={
+            "subagent-launch:old": "REVIEW_CHILD: review",
+            f"subagent-launch:{launch.id}": envelope,
+        },
+    )
 
 
 @pytest.mark.asyncio

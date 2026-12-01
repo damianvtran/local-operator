@@ -1661,6 +1661,11 @@ async def test_history_home_key_lands_on_newly_loaded_page(tmp_path) -> None:
         assert view._body.scroll_y >= view._body.max_scroll_y - 1
         before_max = view._body.max_scroll_y
 
+        # The composer addresses the child and holds the caret, so Home is a
+        # cursor key there; the page-back gesture belongs to the BODY (a click
+        # or the scroll hints move focus to it). Model that click.
+        view.focus_body()
+        await pilot.pause()
         await pilot.press("home")
         await _wait_history(pilot, view)
         for _ in range(5):
@@ -2025,6 +2030,8 @@ async def test_history_settles_tool_split_across_durable_page_boundary(tmp_path)
         await _wait_history(pilot, view)
         assert all(entry.key != "boundary-call" for entry in view._history_entries)
 
+        view.focus_body()  # Home pages the BODY; the composer holds the caret
+        await pilot.pause()
         await pilot.press("home")
         await _wait_history(pilot, view)
 
@@ -3264,8 +3271,10 @@ async def test_a_long_transcript_scrolls_instead_of_stopping() -> None:
         assert body.virtual_size.height > body.size.height, "premise: this overflows"
         assert body.show_vertical_scrollbar is True
         assert isinstance(body, TranscriptView)
-        # Focus is on the body, so the keys the hint advertises reach it.
-        assert app.focused is body
+        # The caret rests in the composer, which ADDRESSES this child
+        # (docs/SUBAGENT_COMPOSER.md §4); the body still opens at its tail and
+        # the scroll hints/clicks move focus to it when the reader wants keys.
+        assert app.focused is app._editor()
         assert body.scroll_offset.y >= body.virtual_size.height - body.size.height - 2
 
 

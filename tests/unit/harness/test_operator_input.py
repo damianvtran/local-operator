@@ -351,6 +351,34 @@ async def test_recall_removes_the_queued_row_by_command_id(tmp_path):
     assert comms.recall_steer("nope", "cb") is False
 
 
+@pytest.mark.asyncio
+async def test_recall_journals_a_retraction_under_the_same_communication_id(tmp_path):
+    """The steer's `to_child` fact was journalled at injection; the journal is
+    append-only, so a successful recall adds a `recalled` fact the readers pair
+    it with. Measured before this on the owner TUI after a follower's Esc: the
+    "Steered" row stood for words the child never received."""
+    from local_operator.harness.comms import RECALLED_KIND
+
+    comms, _jobs, _child, _parent = wire(tmp_path)
+    seen: list[dict[str, Any]] = []
+
+    def journal(record, **kwargs):  # noqa: ANN001
+        seen.append(kwargs)
+
+    comms._journal_communication = journal  # type: ignore[method-assign]
+    await comms.operator_input(
+        "j1", Message.user("take it back", id="cr"), delivery="queue", surface="tui"
+    )
+    assert comms.recall_steer("j1", "cr") is True
+    kinds = [(row["kind"], row["communication_id"]) for row in seen]
+    assert kinds == [("steer", "cr"), (RECALLED_KIND, "cr")]
+    assert seen[1]["actor"] == "operator" and seen[1]["surface"] == "tui"
+    assert seen[1]["body"] == "take it back"
+    # A failed recall (already drained) journals nothing more.
+    assert comms.recall_steer("j1", "cr") is False
+    assert len(seen) == 2
+
+
 def test_composer_facts_and_child_status_read_the_live_child(tmp_path):
     comms, _jobs, child, _parent = wire(tmp_path)
     facts = comms.composer_facts("j1")
