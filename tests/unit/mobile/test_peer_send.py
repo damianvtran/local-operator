@@ -2447,3 +2447,76 @@ async def test_a_send_to_a_wedged_live_inbox_owner_is_queued_durably(
     assert [(r.text, r.message_id, r.wake) for r in rows] == [
         ("ping while you work", outcome.message_id, True)
     ]
+
+
+def test_parent_pid_uses_getppid_for_self_without_spawning_ps(monkeypatch) -> None:
+    """Self-lookup uses the builtin syscall on every OS, never ``subprocess.run``."""
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called for os.getpid()")
+
+    monkeypatch.setattr(peer_send.subprocess, "run", boom)
+    assert peer_send._parent_pid(1) is None
+    assert peer_send._parent_pid(0) is None
+    assert peer_send._parent_pid(os.getpid()) == os.getppid()
+
+
+def test_parent_pid_reads_linux_proc_stat_without_spawning_ps(tmp_path: Path, monkeypatch) -> None:
+    """On Linux with procfs mounted, ancestry hops parse ``/proc/<pid>/stat`` in-process."""
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "stat").write_text("100 (python3) S 1 100 100\n", encoding="utf-8")
+
+    # Standard comm, plus adversarial comm containing spaces, parens, and newline.
+    (proc / "4200").mkdir()
+    (proc / "4200" / "stat").write_text("4200 (python3) S 4100 4200 4200 0 -1\n", encoding="utf-8")
+    (proc / "4201").mkdir()
+    (proc / "4201" / "stat").write_text(
+        "4201 (foo ) (bar\nbaz)) R 4199 4201 4201 0 -1\n", encoding="utf-8"
+    )
+    (proc / "4202").mkdir()
+    (proc / "4202" / "stat").write_text("4202 (swapper) S 0 0 0\n", encoding="utf-8")
+    (proc / "4203").mkdir()
+    (proc / "4203" / "stat").write_text("corrupt without parens", encoding="utf-8")
+    (proc / "4204").mkdir()
+    (proc / "4204" / "stat").write_text("4204 (bad) S notanint\n", encoding="utf-8")
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called when Linux /proc is mounted")
+
+    monkeypatch.setattr(peer_send.os, "getpid", lambda: 100)
+    monkeypatch.setattr(peer_send.sys, "platform", "linux")
+    monkeypatch.setattr(peer_send, "_PROC_ROOT", proc)
+    monkeypatch.setattr(peer_send.subprocess, "run", boom)
+
+    assert peer_send._parent_pid(4200) == 4100
+    assert peer_send._parent_pid(4201) == 4199
+    assert peer_send._parent_pid(4202) is None  # ppid 0 ends walk
+    assert peer_send._parent_pid(4203) is None  # corrupt stat degrades cleanly
+    assert peer_send._parent_pid(4204) is None  # non-numeric ppid degrades cleanly
+    assert peer_send._parent_pid(999999) is None  # dead pid degrades without spawning ps
+
+
+def test_parent_pid_falls_back_to_ps_when_procfs_is_unavailable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When procfs is absent (macOS or unmounted /proc), ``_parent_pid`` uses ``ps``."""
+    calls: list[list[str]] = []
+
+    class _FakeCompleted:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> _FakeCompleted:
+        calls.append(argv)
+        return _FakeCompleted("  7777\n")
+
+    empty_proc = tmp_path / "empty_proc"
+    empty_proc.mkdir()
+    monkeypatch.setattr(peer_send.sys, "platform", "linux")
+    monkeypatch.setattr(peer_send, "_PROC_ROOT", empty_proc)
+    monkeypatch.setattr(peer_send.subprocess, "run", fake_run)
+
+    other_pid = os.getpid() + 10000
+    assert peer_send._parent_pid(other_pid) == 7777
+    assert calls == [["ps", "-o", "ppid=", "-p", str(other_pid)]]

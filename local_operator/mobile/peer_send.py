@@ -23,6 +23,7 @@ import asyncio
 import os
 import re
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -2292,20 +2293,50 @@ def validate_peer_body(text: str) -> "str | None":
 #: Bounded so a pathological tree cannot turn identity lookup into a walk, and
 #: because a session more than a few hops up is not plausibly the sender.
 _ANCESTRY_MAX_HOPS = 8
+_PROC_ROOT = Path("/proc")
+
+
+def _linux_proc_parent_pid(pid: int, *, proc_root: Path = _PROC_ROOT) -> "int | None":
+    """Read PPID from ``/proc/<pid>/stat`` on Linux without spawning ``ps``.
+
+    Per ``proc(5)``, field 2 (``comm``) is parenthesized and may itself contain
+    spaces, newlines, or ``)``. Splitting after the *last* ``)`` yields
+    ``fields[0] == state`` and ``fields[1] == ppid``.
+    """
+    try:
+        raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        parent = int(fields[1])
+    except ValueError:
+        return None
+    return parent if parent > 0 else None
 
 
 def _parent_pid(pid: int) -> "int | None":
     """The parent of ``pid``, or ``None`` when it cannot be determined.
 
-    Uses ``ps`` because it is the one answer available on both macOS and Linux
-    without a dependency; ``/proc`` does not exist on macOS and ``psutil`` is not
-    a hard requirement of this package. Every failure mode (no such process, a
-    ``ps`` that is missing or slow, unparseable output) degrades to ``None``,
-    which simply ends the walk — identity is advisory and must never block a
-    send.
+    Uses ``os.getppid()`` for the current process, reads ``/proc/<pid>/stat``
+    directly on Linux when procfs is mounted (avoiding up to 8 ``ps`` forks per
+    ancestry walk on TUI/CLI startup and keeping pure Linux unit tests free of
+    spurious subprocess spawns), and falls back to ``ps`` on macOS or hosts
+    without procfs. Every failure mode degrades to ``None``, which simply ends
+    the walk — identity is advisory and must never block a send.
     """
     if pid <= 1:
         return None
+    if pid == os.getpid():
+        ppid = os.getppid()
+        return ppid if ppid > 0 else None
+    if sys.platform.startswith("linux") and (_PROC_ROOT / "self" / "stat").is_file():
+        return _linux_proc_parent_pid(pid, proc_root=_PROC_ROOT)
     try:
         out = subprocess.run(
             ["ps", "-o", "ppid=", "-p", str(pid)],
