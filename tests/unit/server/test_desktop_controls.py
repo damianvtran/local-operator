@@ -968,7 +968,7 @@ async def test_settings_projection_carries_the_derived_hotkey_scope(desktop):
 
 
 async def test_settings_projection_carries_the_bounded_duration_contract(desktop):
-    """minimum / maximum / unit are what a bounded-hours control renders from.
+    """minimum / maximum / unit are what bounded controls render from.
 
     The delegated retention window is the first INT whose unit matters to a
     renderer; the contract is asserted against the live route so the desktop
@@ -1041,16 +1041,29 @@ async def test_settings_projection_carries_the_bounded_duration_contract(desktop
     )
     assert volume["default"] == 70
     assert volume["gated_by"] == "notifications.sound.enabled"
+    # VPN deferral is measured in seconds even when VPN is disabled; the
+    # bounds let the desktop control expose both no delay and the capped wait.
+    vpn_deferral = rows["vpn.defer_while_active_s"]
+    assert (
+        vpn_deferral["kind"],
+        vpn_deferral["minimum"],
+        vpn_deferral["maximum"],
+        vpn_deferral["unit"],
+    ) == ("int", 0, 600, "seconds")
+    assert vpn_deferral["default"] == 20
+    assert vpn_deferral["gated_by"] == "vpn.enabled"
     unit_rows = {
         hours["key"],
         scratchpad["key"],
         compression_age["key"],
         command_interval["key"],
         volume["key"],
+        vpn_deferral["key"],
     }
-    assert all(
-        row["unit"] == "" for key, row in rows.items() if key not in unit_rows
-    ), "only the hours, bytes, days, seconds and percent rows declare a unit"
+    unexpected_units = {
+        key: row["unit"] for key, row in rows.items() if key not in unit_rows and row["unit"] != ""
+    }
+    assert not unexpected_units, f"unexpected settings units: {unexpected_units}"
 
 
 async def test_a_patch_of_a_desktop_hotkey_dispatches_to_the_desktop_rules(desktop):
