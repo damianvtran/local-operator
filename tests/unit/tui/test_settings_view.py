@@ -5508,6 +5508,32 @@ async def test_vpn_inactive_detail_keeps_long_localized_facts_at_80_columns(tmp_
 
 
 @pytest.mark.asyncio
+async def test_vpn_inactive_detail_keeps_urdu_direction_at_80_columns(tmp_path: Path) -> None:
+    from local_operator.i18n import text
+
+    ConfigManager(tmp_path).update_config({"language": "ur", "vpn": {"enabled": True}})
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert text.active_locale() == "ur"
+            view = await _open_page(pilot, app)
+            for key in ("vpn.enabled", "vpn.profiles"):
+                _select(view, key)
+                await pilot.pause()
+                detail = view.render_lines_for_test()[-1]
+                # Keep both translated facts isolated around the count, with the
+                # technical command independently isolated left-to-right.
+                assert "\u2066lop vpn discover\u2069" in detail
+                assert "\u2069: 0 · \u2067" in detail
+                assert detail.count("\u2067") == 2
+                assert detail.count("\u2069") == 3
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
 async def test_a_bool_that_declares_choices_shows_their_descriptions(tmp_path: Path) -> None:
     """Design round 1, D2 / UX U8: ``_bool_choices(...)`` descriptions were
     dead text because every BOOL expanded into the synthesised on/off pair."""

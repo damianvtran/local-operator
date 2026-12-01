@@ -5915,10 +5915,10 @@ class SettingsView(Vertical):
             if vpn.enabled and not vpn.profile_list():
                 # Paint the registry's live copy, keeping its two localized
                 # facts without replacing the persisted switch or owning its keys.
-                profiles = _paint(settings_io.BY_KEY["vpn.profiles"].label, source_locale="en")
+                profiles = _paint(settings_io.BY_KEY["vpn.profiles"].label)
                 enabled = settings_io.BY_KEY["vpn.enabled"]
                 off = next(choice for choice in enabled.choices if choice.value is False)
-                inactive = _paint(off.description, source_locale="en")
+                inactive = _paint(off.description)
                 return f"{profiles}: 0 · {inactive}"
             return ""
         if setting.key != "session.cleanup.enabled":
