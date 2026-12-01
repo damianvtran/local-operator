@@ -367,10 +367,78 @@ def guard_insights_tenants(config_dir: Path | str | None) -> list[tuple[str, str
     return [(tenant, name) for tenant, name in admins if tenant in raised]
 
 
+class GuardInsightsRefused(Exception):
+    """An admin insights handoff receipt could not be minted."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def insights_url(tenant_id: str) -> str:
     """The opaque first-party Console link for one org's Guard insights."""
 
     return f"{CONSOLE_ORIGIN}{CONSOLE_GUARD_PATH}?tenant={quote(tenant_id, safe='')}"
+
+
+def request_insights_receipt(
+    config_dir: Path | str,
+    tenant_id: str,
+    *,
+    transport: Any = None,
+) -> dict[str, Any]:
+    """Mint a short-lived admin insights handoff URL via ``POST /v1/guard/insights-receipts``.
+
+    Returns ONLY ``{receipt_id, url, expires_at}`` (never any Guard figures or
+    metrics). Raises :class:`GuardInsightsRefused` when signed out, unauthorized,
+    or unavailable.
+    """
+
+    from local_operator.guard import consent as _consent
+
+    client: Any = (
+        transport()
+        if callable(transport) and not hasattr(transport, "guard_create_insights_receipt")
+        else transport
+    )
+    if client is None:
+        client = _consent.default_transport(config_dir)
+    if client is None:
+        raise GuardInsightsRefused(
+            "guard_signed_out",
+            "Sign in to Radient to open Guard insights.",
+        )
+    try:
+        raw = client.guard_create_insights_receipt(tenant_id)
+    except Exception as exc:  # noqa: BLE001
+        code = str(getattr(exc, "code", "") or "guard_insights_unavailable")
+        raise GuardInsightsRefused(
+            code,
+            str(exc) or "Could not mint a Guard insights link right now.",
+        ) from None
+    if not isinstance(raw, Mapping):
+        raise GuardInsightsRefused(
+            "guard_insights_invalid",
+            "Radient returned an invalid Guard insights handoff response.",
+        )
+    receipt_id = raw.get("receipt_id")
+    url = raw.get("url")
+    expires_at = raw.get("expires_at")
+    if (
+        not isinstance(receipt_id, str)
+        or not receipt_id
+        or not isinstance(url, str)
+        or not (url.startswith("https://") or url.startswith("http://"))
+    ):
+        raise GuardInsightsRefused(
+            "guard_insights_invalid",
+            "Radient returned an incomplete Guard insights handoff link.",
+        )
+    return {
+        "receipt_id": receipt_id,
+        "url": url,
+        "expires_at": str(expires_at or ""),
+    }
 
 
 def team_url() -> str:
@@ -557,6 +625,7 @@ def non_team_card(eligibility: Mapping[str, Any] | None) -> NonTeamCard:
 
 
 __all__ = [
+    "GuardInsightsRefused",
     "INSIGHTS_ROLES",
     "NonTeamCard",
     "OrgState",
@@ -583,6 +652,7 @@ __all__ = [
     "insights_url",
     "non_team_card",
     "org_states",
+    "request_insights_receipt",
     "served_host_can_answer",
     "should_show_notice",
     "team_url",

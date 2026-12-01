@@ -1256,6 +1256,12 @@ async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
     fetch_cache.note_host_success(ref.host)
     entry = _build_entry(ref, prior, outcome, adapter)
     fetch_cache.write_entry(config_dir, entry, ref=ref)
+    try:
+        from local_operator.guard.work_runtime import record_attributed_review_cycle
+
+        record_attributed_review_cycle(entry)
+    except Exception:  # noqa: BLE001 -- Guard telemetry never fails forge refreshes
+        pass
     return bool(outcome.pieces)
 
 
@@ -1309,7 +1315,14 @@ async def _handle_fetch_error(
             return await _handle_fetch_error(config_dir, ref, prior, second, fresh)
         fetch_cache.clear_key_backoff(ref.key)
         fetch_cache.note_host_success(ref.host)
-        fetch_cache.write_entry(config_dir, _build_entry(ref, prior, outcome, adapter), ref=ref)
+        entry = _build_entry(ref, prior, outcome, adapter)
+        fetch_cache.write_entry(config_dir, entry, ref=ref)
+        try:
+            from local_operator.guard.work_runtime import record_attributed_review_cycle
+
+            record_attributed_review_cycle(entry)
+        except Exception:  # noqa: BLE001 -- Guard telemetry never fails forge refreshes
+            pass
         return bool(outcome.pieces)
     if exc.kind == "rate_limited":
         fetch_cache.note_rate_limited(ref.host, reset_at=exc.reset_at, retry_after=exc.retry_after)

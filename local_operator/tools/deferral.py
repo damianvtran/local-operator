@@ -208,7 +208,8 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     "harness_import": "import Claude Code/Codex/omp sessions and memory",
     "integrations": "Team apps/tokens",
     "guard": (
-        "draft a report of a leaked credential or over-blocking guardrail for the user to send"
+        "draft a member report (leaked credential / over-blocking guardrail) "
+        "or mint an org-admin Console insights link"
     ),
 }
 

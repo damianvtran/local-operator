@@ -5309,6 +5309,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
     # announcement is the first thing the handler does, and it must not be the
     # one step that answers a bare 500 (review round 1, R6-note).
     async with errors(request):
+        # Durable one-way Guard work seal: refuse new turns before announcing admission.
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
         announced = await host(request).announce_admission(
             session_id, request_id=body.request_id, mode=body.mode
         )

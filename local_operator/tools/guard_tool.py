@@ -257,13 +257,29 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
         if isinstance(picked, str):
             return _error(tool_call_id, TOOL_NAME, picked)
         tenant, name = picked
-        url = surface.insights_url(tenant)
+        try:
+            receipt = surface.request_insights_receipt(root, tenant)
+        except surface.GuardInsightsRefused as exc:
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                f"Could not open Guard insights for {_org_label(name)} right now: {exc}",
+                details={"action": "open_insights", "tenant": tenant, "code": exc.code},
+            )
+        url = receipt["url"]
         return _text(
             tool_call_id,
             TOOL_NAME,
             f"Guard insights for {_org_label(name)} are in Console: {url}\n"
-            "Give the user this link. Figures are shown there only, after sign-in.",
-            details={"action": "open_insights", "tenant": tenant, "url": url},
+            "Give the user this short-lived handoff link. "
+            "Figures are shown there only, after sign-in.",
+            details={
+                "action": "open_insights",
+                "tenant": tenant,
+                "url": url,
+                "receipt_id": receipt["receipt_id"],
+                "expires_at": receipt["expires_at"],
+            },
         )
 
     states = surface.org_states(root)

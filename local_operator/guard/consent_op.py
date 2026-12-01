@@ -116,6 +116,38 @@ def settle_mirror(root: Path, approval_id: str) -> None:
     A.withdraw(approval_id, requested_by=dict(_REQUESTED_BY), root=root)
 
 
+def _retire_reset_mirror(root: Path, approval_id: str) -> bool:
+    """Withdraw a linked unanswered card; report an already-written human deny.
+
+    Unlike background mirror maintenance, unexpected withdrawal failures must
+    reach the durable reset marker so the cleanup can be retried. The approval
+    lock arbitrates a concurrent deny versus withdrawal; re-read a conflict so
+    a deny that won is not lost when its queue row is removed.
+    """
+
+    from local_operator.network import approvals as A
+
+    try:
+        try:
+            settle_mirror(root, approval_id)
+        except MeshRefusal as exc:
+            if exc.code != "approval_withdraw_conflict":
+                raise
+            return A.load_record(approval_id, root=root)["state"] == A.STATE_DENIED
+    except MeshRefusal as exc:
+        if exc.code == "approval_expired":
+            return False
+        if exc.code == "unknown_approval":
+            # The general approvals reader deliberately conflates missing and
+            # unreadable records. Only actual absence settles reset cleanup.
+            try:
+                A.record_path(approval_id, root).stat()
+            except FileNotFoundError:
+                return False
+        raise
+    return False
+
+
 def mirror_state(root: Path, approval_id: str) -> str:
     """The card's folded state, or ``missing``."""
 

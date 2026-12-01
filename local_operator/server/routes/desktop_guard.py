@@ -35,7 +35,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Path as PathParam
-from fastapi import Request
+from fastapi import Query, Request
 
 from local_operator.guard import surface
 from local_operator.i18n.keys import wire_errors_desktop as _wd
@@ -46,9 +46,16 @@ from local_operator.server.models.desktop_guard import (
     GuardNoticeDueRequest,
     GuardNoticeShownResult,
     GuardReportDiscardResult,
+    GuardReportSendRequest,
+    GuardReportSendResult,
     GuardRevokeResult,
+    GuardSessionBindRequest,
+    GuardSessionScope,
     GuardShareAgainResult,
     GuardStatus,
+    GuardTenantRequest,
+    GuardWorkScope,
+    GuardWorkScopeUpdateRequest,
 )
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import errors, reply
@@ -182,3 +189,119 @@ async def guard_notice_shown(request: Request, notice_id: int):
 async def guard_notice_due(request: Request, body: GuardNoticeDueRequest):
     """The once-a-local-day C6 notice cadence for one surface. Asking consumes the day."""
     return reply(await _local(request, lambda: guard.notice_due(_root(request), body.surface)))
+
+
+# ---------------------------------------------------------------------------
+# C4 work-only scope, session controls, and deliberate one-shot reports
+# ---------------------------------------------------------------------------
+
+_TENANT_QUERY = Query(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+_SESSION_ID = PathParam(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+
+
+@router.get("/v1/desktop/guard/work-scope", response_model=CRUDResponse[GuardWorkScope])
+async def guard_get_work_scope(request: Request, tenant_id: str = _TENANT_QUERY):
+    """Per-org C4 work-only team selection, pause state, and local checker status."""
+    return reply(await _local(request, lambda: guard.work_scope(_root(request), tenant_id)))
+
+
+@router.put("/v1/desktop/guard/work-scope", response_model=CRUDResponse[GuardWorkScope])
+async def guard_put_work_scope(request: Request, body: GuardWorkScopeUpdateRequest):
+    """Update selected work teams for one org (enforces single-destination local-team rule)."""
+    return reply(
+        await _local(
+            request,
+            lambda: guard.update_work_scope(
+                _root(request), body.tenant_id, body.team_ids, can_answer=_can_answer(request)
+            ),
+        )
+    )
+
+
+@router.post("/v1/desktop/guard/work-scope/pause", response_model=CRUDResponse[GuardWorkScope])
+async def guard_pause_work_scope(request: Request, body: GuardTenantRequest):
+    """Pause work-session sharing for one org (serialized cutoff; discards pending queue)."""
+    return reply(
+        await _local(request, lambda: guard.pause_work_scope(_root(request), body.tenant_id))
+    )
+
+
+@router.post("/v1/desktop/guard/work-scope/resume", response_model=CRUDResponse[GuardWorkScope])
+async def guard_resume_work_scope(request: Request, body: GuardTenantRequest):
+    """Resume work-session sharing for one org (applies to future sessions only)."""
+    return reply(
+        await _local(
+            request,
+            lambda: guard.resume_work_scope(
+                _root(request), body.tenant_id, can_answer=_can_answer(request)
+            ),
+        )
+    )
+
+
+@router.post("/v1/desktop/guard/reports/send", response_model=CRUDResponse[GuardReportSendResult])
+async def guard_send_report(request: Request, body: GuardReportSendRequest):
+    """Deliberate settings-only one-shot signed report (works during Pause; blocked by Stop)."""
+    return reply(
+        await _local(
+            request,
+            lambda: guard.send_report(
+                _root(request),
+                body.tenant_id,
+                body.kind,
+                can_answer=_can_answer(request),
+                surface_name=guard.SURFACE,
+            ),
+        )
+    )
+
+
+@router.get(
+    "/v1/desktop/guard/sessions/{session_id}",
+    response_model=CRUDResponse[GuardSessionScope],
+)
+async def guard_get_session_scope(request: Request, session_id: str = _SESSION_ID):
+    """Per-session Guard binding, privacy/temporary markers, durable seal, and share_state."""
+    return reply(await _local(request, lambda: guard.session_scope(_root(request), session_id)))
+
+
+@router.post(
+    "/v1/desktop/guard/sessions/{session_id}/bind",
+    response_model=CRUDResponse[GuardSessionScope],
+)
+async def guard_bind_session(
+    request: Request, body: GuardSessionBindRequest, session_id: str = _SESSION_ID
+):
+    """Bind a fresh, unstarted session to one (tenant_id, team_id) work scope."""
+    return reply(
+        await _local(
+            request,
+            lambda: guard.bind_session(
+                _root(request),
+                session_id,
+                body.tenant_id,
+                body.team_id,
+                can_answer=_can_answer(request),
+            ),
+        )
+    )
+
+
+@router.post(
+    "/v1/desktop/guard/sessions/{session_id}/private",
+    response_model=CRUDResponse[GuardSessionScope],
+)
+async def guard_mark_session_private(request: Request, session_id: str = _SESSION_ID):
+    """Irreversibly mark ``.guard-private`` and immediately discard buffered/queued candidates."""
+    return reply(
+        await _local(request, lambda: guard.mark_session_private(_root(request), session_id))
+    )
+
+
+@router.post(
+    "/v1/desktop/guard/sessions/{session_id}/finish",
+    response_model=CRUDResponse[GuardSessionScope],
+)
+async def guard_finish_session(request: Request, session_id: str = _SESSION_ID):
+    """Durably seal ``.guard-sealed``, run local checker, promote & upload if ``work_only``."""
+    return reply(await _local(request, lambda: guard.finish_session(_root(request), session_id)))

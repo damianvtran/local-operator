@@ -485,6 +485,9 @@ _EVIDENCE_FILES = (
     "asks.jsonl",
     "subagent-roster*.json",
     "temporary.json",
+    ".guard-private",
+    ".guard-sealed",
+    ".guard-work-scope.json",
 )
 #: Matched case-insensitively (APFS/HFS+ are case-insensitive, so
 #: ``ORIGIN.JSON`` is the same file) and with sqlite's side files (review

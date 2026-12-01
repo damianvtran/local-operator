@@ -563,7 +563,9 @@ from local_operator.tui.widgets.settings_view import (
     SettingsView,
     SettingsViewDismissed,
 )
-from local_operator.tui.widgets.status_line import AGENT_PROFILE_CELLS
+from local_operator.tui.widgets.status_line import (
+    AGENT_PROFILE_CELLS,
+)
 from local_operator.tui.widgets.status_line import (
     FORK_PENDING_TEXT as _FORK_PENDING_TEXT,
 )
@@ -13157,6 +13159,12 @@ class OperatorApp(App[None]):
         # Radient Guard's passive indicator (RFC v0.9 slice L2b). Local reads
         # only (the cached membership record, then the Guard SQLite files when
         # they exist); a non-Team account returns at the first, memoised read.
+        try:
+            from local_operator.guard.work_runtime import ensure_work_runtime_sinks
+
+            ensure_work_runtime_sinks()
+        except Exception:  # noqa: BLE001 -- Guard telemetry never blocks TUI boot
+            pass
         self.set_interval(GUARD_POLL_S, self._poll_guard)
         self.call_after_refresh(self._poll_guard)
         # ALWAYS ON, and deliberately NOT the sidebar's timer: that poll is
@@ -36526,6 +36534,20 @@ class OperatorApp(App[None]):
         images = images or []
         sent = text if sent is None else sent
         named = typed or text
+        # Durable one-way Guard work seal: block new turns on a finished session.
+        if self._session is not None:
+            try:
+                from local_operator.guard.session_scope import is_session_sealed
+                from local_operator.paths import config_dir
+
+                if is_session_sealed(config_dir(), self._session.session_id):
+                    self._system_notice(
+                        "This Guard work session is finished and read-only. "
+                        "Use /new to continue in a fresh unshared session."
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         # The composer ADDRESSES a child while its page is open
         # (docs/SUBAGENT_COMPOSER.md §4): the row is painted on that page and
         # the message goes to the child, never to the conversation under it.
@@ -47016,7 +47038,7 @@ class OperatorApp(App[None]):
         elif command == "/credential":
             self._cmd_credential(arg, notice)
         elif command == "/guard":
-            self._cmd_guard()
+            self._cmd_guard(arg, notice)
         elif command == "/team":
             self._cmd_team(arg, notice, attachments)
         elif command == "/aida":
@@ -58869,28 +58891,181 @@ class OperatorApp(App[None]):
         """
         return not (self._session is None and self._setup_state)
 
-    def _cmd_guard(self) -> None:
-        """``/guard`` — the Radient Guard screen (RFC v0.9 slice L2b).
+    def _cmd_guard(self, arg: str = "", notice: NoticeFn | None = None) -> None:
+        """``/guard`` — Radient Guard consent, reports, and ``/guard work`` controls.
 
-        A modal over the transcript, never part of a turn: the session keeps
-        running underneath, and nothing here sends to it. A non-Team account
-        gets the Team card, whose one network read (trial eligibility) runs on a
-        worker thread inside the screen.
+        Subcommands:
+        - ``/guard`` — open the Guard overview / consent / report screen.
+        - ``/guard work`` — open work-session settings (teams, pause/resume, reports).
+        - ``/guard work finish`` — seal current session, run local checker, promote/upload.
+        - ``/guard work private`` — mark current session ``.guard-private`` irreversibly.
+        - ``/guard work start [<org> <team>]`` — bind a fresh work session explicitly.
+        - ``/guard work pause [<org>]`` / ``resume [<org>]`` / ``report <kind> [<org>]``.
         """
+        from local_operator.guard import surface as guard_surface
         from local_operator.paths import config_dir
+        from local_operator.server.utils import desktop_guard as _dg
         from local_operator.tui.widgets.guard_view import (
             GuardScreen,
+            GuardWorkScreen,
+            format_work_status,
             load_trial_eligibility,
+            parse_guard_work_command,
         )
 
         root = config_dir()
+        emit = notice or self._system_notice
+        verb, rest = parse_guard_work_command(arg)
 
         def _done(_result: str | None) -> None:
             self._poll_guard()
 
-        self.push_screen(
-            GuardScreen(root, eligibility_loader=lambda: load_trial_eligibility(root)),
-            _done,
+        if verb == "screen":
+            self.push_screen(
+                GuardScreen(root, eligibility_loader=lambda: load_trial_eligibility(root)),
+                _done,
+            )
+            return
+
+        if verb == "work_settings":
+            self.push_screen(GuardWorkScreen(root), _done)
+            return
+
+        if verb == "work_finish":
+            if self._session is None:
+                emit("No active session to finish.")
+                return
+            sid = self._session.session_id
+            try:
+                status = _dg.finish_session(root, sid)
+                emit(f"Guard work session: {format_work_status(status)}")
+            except _dg.GuardRefusal as exc:
+                emit(exc.message)
+            self._poll_guard()
+            return
+
+        if verb == "work_private":
+            if self._session is None:
+                emit("No active session to mark private.")
+                return
+            sid = self._session.session_id
+            try:
+                status = _dg.mark_session_private(root, sid)
+                emit(f"Guard work session: {format_work_status(status)}")
+            except _dg.GuardRefusal as exc:
+                emit(exc.message)
+            self._poll_guard()
+            return
+
+        if verb == "work_start":
+            if not rest:
+                self.push_screen(GuardWorkScreen(root), _done)
+                return
+            if self._session is None:
+                emit("No active session to bind. Open a fresh session first.")
+                return
+            if len(rest) < 2:
+                emit("Usage: /guard work start <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            states = guard_surface.org_states(root)
+            tenant = next(
+                (
+                    s.tenant
+                    for s in states
+                    if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                ),
+                org_ref,
+            )
+            scope = _dg.work_scope(root, tenant)
+            team_id = next(
+                (
+                    t["id"]
+                    for t in scope.get("teams") or []
+                    if t["id"] == team_ref
+                    or str(t.get("name", "")).casefold() == team_ref.casefold()
+                ),
+                team_ref,
+            )
+            try:
+                status = _dg.bind_session(
+                    root,
+                    self._session.session_id,
+                    tenant,
+                    team_id,
+                    can_answer=guard_surface.host_can_answer(),
+                )
+                emit(
+                    f"Bound work session to {status.get('org_name') or tenant} / "
+                    f"{status.get('team_name') or team_id}."
+                )
+            except _dg.GuardRefusal as exc:
+                emit(exc.message)
+            self._poll_guard()
+            return
+
+        if verb in ("work_pause", "work_resume"):
+            states = guard_surface.org_states(root)
+            tenant = rest[0] if rest else (states[0].tenant if len(states) == 1 else "")
+            if not tenant:
+                emit(f"Usage: /guard work {verb.removeprefix('work_')} <org>")
+                return
+            tenant = next(
+                (
+                    s.tenant
+                    for s in states
+                    if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                ),
+                tenant,
+            )
+            try:
+                if verb == "work_pause":
+                    _dg.pause_work_scope(root, tenant)
+                    emit("Work-session sharing paused; pending queue discarded.")
+                else:
+                    _dg.resume_work_scope(root, tenant, can_answer=guard_surface.host_can_answer())
+                    emit("Work-session sharing resumed for future work sessions.")
+            except _dg.GuardRefusal as exc:
+                emit(exc.message)
+            return
+
+        if verb == "work_report":
+            if not rest:
+                emit(
+                    "Usage: /guard work report "
+                    "<credential_exposure|excessive_guardrail|other> [org]"
+                )
+                return
+            kind = rest[0]
+            states = guard_surface.org_states(root)
+            tenant = rest[1] if len(rest) > 1 else (states[0].tenant if len(states) == 1 else "")
+            if not tenant:
+                emit("Specify an organization: /guard work report <kind> <org>")
+                return
+            tenant = next(
+                (
+                    s.tenant
+                    for s in states
+                    if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                ),
+                tenant,
+            )
+            try:
+                receipt = _dg.send_report(
+                    root,
+                    tenant,
+                    kind,
+                    can_answer=guard_surface.host_can_answer(),
+                    surface_name="tui",
+                )
+                emit(f"Guard report sent ({kind}, receipt {receipt['receipt_id']}).")
+            except _dg.GuardRefusal as exc:
+                emit(exc.message)
+            return
+
+        emit(
+            "Usage: /guard [work | work start <org> <team> | work finish | "
+            "work private | work pause [org] | work resume [org] | work report <kind> [org]]"
         )
 
     def _poll_guard(self) -> None:

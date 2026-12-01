@@ -11874,6 +11874,11 @@ class Session:
         """
         if self._disposed:
             raise RuntimeError("session is disposed")
+        # Durable one-way Guard work seal: refuse any new user turn before
+        # touching files, locks, or the model.
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         # THE PROBE COMES FIRST, ahead of anything that can touch the disk or a
         # human. Expansion reads every referenced file and can raise a live
         # approval card, so with the probe below it a caller that arrives
@@ -12268,6 +12273,9 @@ class Session:
         against an idle session (running subagents, a parked job) was never
         processed — the operator's report.
         """
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         extra: dict[str, Any] = {}
         if message_id:
             extra["id"] = message_id
@@ -23775,6 +23783,11 @@ class Session:
         """
         if self._disposed:
             raise RuntimeError("session is disposed")
+        # Durable one-way Guard work seal: refuse any new user turn before
+        # touching files, locks, or the model.
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         # Sampled BEFORE the lock wait, so it dates this work's ARRIVAL rather
         # than the moment it reached the front of the queue. An abort landing
         # during the wait therefore bumps the epoch past this sample, which is
@@ -23785,6 +23798,13 @@ class Session:
         # release rule.
         await self._turn_lock.acquire()
         try:
+            from local_operator.guard.session_scope import is_session_sealed
+
+            if is_session_sealed(self._config_dir, self._session_id):
+                logger.info(
+                    "delivery skipped: Guard work session %s is sealed read-only", self._session_id
+                )
+                return
             if self._leaving_deliveries:
                 # THE LATCH, RE-CHECKED AT ADMISSION (session 664a234ec561,
                 # 2026-09-28). The spawn-time check (``_deliver_job_results``)
@@ -25139,6 +25159,7 @@ class Session:
             # Ctrl+C in the microseconds this turn took to start. Honour it on
             # the fresh signal rather than running work the user just stopped.
             signal.abort("interrupted")
+        _guard_ctx_token: Any = None
         try:
             await self._ensure_selected_model()
             # Before anything is sent: the one point that can see the user's
@@ -25689,6 +25710,17 @@ class Session:
                 final_response_gate=self._output_contract,
             )
 
+            # Install process-boundary C4 work-session sinks (O(1) no-op for
+            # non-Team/unshared sessions) and bind this turn's ContextVar + trace.
+            from local_operator.guard import work_runtime as _guard_rt
+
+            _guard_rt.ensure_work_runtime_sinks()
+            _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
+            _guard_rt.begin_active_trace(
+                workflow_class=_guard_rt._act.workflow_class_of(
+                    getattr(self, "_agent_role", None) or getattr(self, "_agent_name", None)
+                )
+            )
             new_messages: list[AgentMessage] = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
@@ -25924,6 +25956,19 @@ class Session:
             # warm. Every main-thread turn end, wakes and quiet turns included.
             self._arm_cache_keepalive()
         finally:
+            try:
+                from local_operator.guard import work_runtime as _guard_rt
+
+                if _guard_ctx_token is not None:
+                    _outcome = (
+                        _guard_rt._act.TERMINAL_CANCELLED
+                        if self._abort_requested
+                        else _guard_rt._act.TERMINAL_DONE
+                    )
+                    _guard_rt.end_active_trace(outcome=_outcome)
+                    _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
+            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
+                pass
             runtime = getattr(self, "bridge_runtime", None)
             if runtime is not None:
                 # Clear before awaited cleanup, including error/cancellation:
@@ -40249,6 +40294,10 @@ class Session:
             # FIRST, ahead of the refetch below: a keep-alive delivers nothing
             # into the session, so the context did not move.
             await self._deliver_cache_keepalive(due)
+            return
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(self._config_dir, self._session_id):
             return
         # A delivery into the session is one of the design's refetch moments
         # (§D.5): the context moved, and the operator may look next.
