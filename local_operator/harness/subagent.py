@@ -148,6 +148,7 @@ from local_operator.harness.intent import (
     ACTIVITY_RESPONDING,
     ACTIVITY_THINKING,
     batch_activity,
+    delegated_input_from,
     tool_activity,
 )
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY, effort_fallback_clause
@@ -3096,6 +3097,20 @@ def _make_runner(
                 # views of one turn. Persist the job-derived correlation id so
                 # projections render that durable row once without text matching.
                 media = _launch_media(surface, launch_attachments)
+                # The launch prompt is the PARENT's words, not a person's: say
+                # so before it is minted, and hand down the person stamp the
+                # parent holds right now (``intent.DelegatedInput``). Without
+                # this the child's first browser command claimed "a person
+                # spoke at launch time" (agent review round 2, R2-M1). Every
+                # launch takes this path, a resume included: an operator's
+                # resume text is relaunched as a prompt too and deliberately
+                # reads the same way (it fails towards "still paused"; the
+                # live composer row is the one that counts as the person).
+                # Probed, not required: the reduced child doubles have no
+                # epoch to protect.
+                announce = getattr(child, "expect_delegated_prompt", None)
+                if callable(announce):
+                    announce(f"subagent-launch:{job_id}", delegated_input_from(parent_session))
                 if media:
                     # ``Session.prompt`` takes the three block kinds by name;
                     # only the kinds present are passed (``None`` adds nothing)

@@ -2292,8 +2292,8 @@ Take over is pressed finishes and returns its real result.
 | Addition | Shape | New harness → old host | Old harness → new host |
 |---|---|---|---|
 | `params.intent` | string ≤ 200, the model's `i` for the call: sanitised, passed through the session's redaction sink, withheld when it repeats the text being typed | ignored (params are read by name) | absent → the host derives a label from the method |
-| `params.turn` | opaque string ≤ 64, the session's *input epoch*: replaced when a person-authored message enters the conversation, unchanged otherwise | ignored | absent → a take-over clears only by Resume or an ownership change |
-| `params.turn_started_at` | integer, unix **milliseconds** (wall clock): when the person's message that began this `turn` entered the conversation. Sent only beside `turn`, and **omitted** (never `null` or `0`) for the epoch a session is constructed with, which no person began | ignored | absent → the command never lifts a take-over, whatever its `turn`; Resume or an ownership change only |
+| `params.turn` | opaque string ≤ 64, the session's *input epoch*: replaced when a person-authored message enters the conversation or reaches a subagent down its delegation chain, unchanged otherwise | ignored | absent → a take-over clears only by Resume or an ownership change |
+| `params.turn_started_at` | integer, unix **milliseconds** (wall clock): when the person's message that began this `turn` entered the conversation (for a subagent: the conversation of the session the person wrote to; the stamp is carried down, never re-taken). Sent only beside `turn`, and **omitted** (never `null` or `0`) for the epoch a session is constructed with, which no person began | ignored | absent → the command never lifts a take-over, whatever its `turn`; Resume or an ownership change only |
 | `result.human_activity` | `{clicks:int, keys:int, scrolled:bool, during:bool}`, counts and booleans only | n/a | ignored |
 | `result.control` | `"user"`, only under take-over, on reads | n/a | ignored |
 | `busy` + `data.reason` | `"human_active"` \| `"user_takeover"` | n/a | the generic busy sentence: one wasted retry, no hang |
@@ -2303,13 +2303,18 @@ Take over is pressed finishes and returns its real result.
 
 - `turn` is the session's *input epoch*, not a run id. The session replaces it
   when a **person-authored** message enters the conversation: a typed send, a
-  typed steer folded into a live run, a person's answer to an ask. Nothing else
-  moves it: a wake, a monitor delivery, a peer message, a job result, an
-  auto-continuation and every harness-injected row keep the value, and so does
-  a live approval click (approving one action is not asking the agent to carry
-  on). So a take-over is lifted by Resume, by the person writing to the agent
-  ("I have signed in, continue", as a new message or as a steer), or by an
-  ownership change, and never by the agent waking by itself. The loop reads the
+  typed steer folded into a live run, a person's answer to an ask, the
+  operator's own composer message into a subagent. One more thing moves it,
+  under the delegation rule below: a parent's row that carries a newer person
+  stamp than the subagent holds. Nothing else does: a wake, a monitor delivery,
+  a peer message from another session, a job result, an auto-continuation,
+  every harness-injected row and a parent agent writing on its own initiative
+  keep the value, and so does a live approval click (approving one action is
+  not asking the agent to carry on). So a take-over is lifted by Resume, by the
+  person writing to the agent ("I have signed in, continue", as a new message
+  or as a steer, to the session that drives the tab or to a session above it),
+  or by an ownership change, and never by an agent waking or writing by
+  itself. The loop reads the
   value at each `tool.execute`, so a steer reaches the very next command. A
   session sends one stable value from its first command, before anybody has
   written.
@@ -2329,9 +2334,35 @@ Take over is pressed finishes and returns its real result.
 - **A restarted session cannot lift a pause.** The epoch is per process, so a
   restarted session sends a `turn` the host has not seen, but the epoch a
   session is constructed with has no start time and the key is omitted until a
-  person writes to that process. Under the rule in D4 an absent
+  person-authored message reaches that process: one written to it, or one
+  handed down to it (next item). Under the rule in D4 an absent
   `turn_started_at` never lifts, so a restart, a first run opened by a wake and
   a harness older than this key all read the same way: still paused.
+- **Delegation: the stamp means "the last person-authored message behind this
+  command", and it follows the chain.** A row a parent *agent* writes to a
+  subagent (a `hub` note, ask or steer, and the launch prompt) is not a
+  person's message and never stamps the clock, although a steer and a launch
+  prompt reach the subagent as ordinary typed rows. Instead the harness
+  attaches the sender's own current stamp to the row (none, when no person
+  stands behind the sender either), and the subagent takes it only when it is
+  strictly later than the one it holds, or it holds none: a new `turn`, with
+  the **carried** time. So: a person tells the parent "I have signed in,
+  continue" at T1 and the parent relays it → the subagent's next command
+  carries T1; a later relay with no new person message carries T1 again and
+  changes nothing; a parent that writes with no person behind it changes
+  nothing; and a take-over pressed at T2 is not lifted by anything until a
+  person writes after T2, at any level. The operator's own message into the
+  subagent's composer is a person's message and stamps the time it is folded
+  in. A subagent's first command therefore carries its parent's stamp at
+  launch, or omits the key. The carried stamp exists only on the queued
+  in-memory row: it is set by the harness from the sender's epoch, is never
+  read from message text or from a stored row, and is not written to a
+  transcript, so a model cannot write one and a replayed row cannot carry one
+  (such a row is still recognised as a parent's by its durable hub marker, and
+  moves nothing). Two cases deliberately fail towards "still paused": a
+  relaunch whose prompt is the operator's resume text reads as a launch, and a
+  sender resolved as the subagent's live parent when an ancestor further up
+  wrote the row carries that parent's stamp.
 - The stamp is taken when the message **enters the conversation** (the pipeline
   head for a send, the tool boundary a steer is folded in at), not when it was
   typed. A message typed while a run is busy, followed by Take over before it
@@ -2350,8 +2381,9 @@ Take over is pressed finishes and returns its real result.
   render them like `click` does, and a host can drain its counters on whichever
   command comes next. When one tool call makes several wire calls the facts are
   combined and said once. The exceptions are the frames no tool call returns a
-  result for: the `owner_*` lifecycle verbs and the session's own `retitle`. A
-  host must not spend a counter on those.
+  result for: the `owner_*` lifecycle verbs, the session's own `retitle`, and
+  the best-effort `cancel_access` sent when an access wait is abandoned (its
+  result is discarded). A host must not spend a counter on those.
 - The notes are the result's **own, final text block**, never appended to text
   the action returned: `read` / `snapshot` / `query` / `logs` return
   page-controlled text, and a page must not be able to print a line that reads

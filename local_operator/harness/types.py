@@ -79,7 +79,7 @@ from typing_extensions import TypeVar
 # buy the approval-gate and wake-scheduler contracts on ``ToolContext`` real
 # types instead of ``Any``.
 from local_operator.harness.approval import ApprovalGate
-from local_operator.harness.intent import InputEpoch
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 
 # ``wake_types``, NOT ``wake``. The scheduler module defines nothing this file
 # needs, so importing it here bought the whole live layer — asyncio timers, the
@@ -1210,6 +1210,12 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
+    # a child's launch prompt): not a person's message, plus the sender's own
+    # person stamp (``intent.DelegatedInput``). In memory only, for the same
+    # reason as the line above: a replayed or model-written row must never be
+    # able to say when a person spoke.
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
     # Journal-envelope presentation provenance; never serialized as a Message field.
     _inline_ui_source_version: int | None = PrivateAttr(default=None)
     _inline_ui_overlay: dict[str, Any] | None = PrivateAttr(default=None)
@@ -1560,6 +1566,9 @@ class CustomMessage(BaseModel):
     # transient frames (PendingTurn body frames) are skipped when placing the
     # tail prompt-cache breakpoint.
     _ephemeral: bool = PrivateAttr(default=False)
+    # A hub note / ask a parent agent wrote: the sender's person stamp, in
+    # memory only (see ``Message._delegated_input``).
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
 
 
 class StaleAside:

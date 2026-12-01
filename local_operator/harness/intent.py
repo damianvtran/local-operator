@@ -425,11 +425,64 @@ class InputEpoch(NamedTuple):
     #: Opaque; the only promise is equality. ``""`` = no session to have one.
     token: str = ""
     #: Unix milliseconds (wall clock) of the PERSON's message that began this
-    #: epoch. ``None`` for the epoch a session is constructed with: no person
-    #: has written to THIS process yet, which is also what a restarted session
-    #: looks like. The host must be able to tell that from "a person spoke"
-    #: (it sends no ``turn_started_at``), so it is never filled with a guess.
+    #: epoch: one written to this session, or, for a subagent, the one behind
+    #: the parent row that delegated to it (``DelegatedInput``; the parent's
+    #: stamp is carried, never re-read as "now"). ``None`` for the epoch a
+    #: session is constructed with: no person-authored message has reached
+    #: THIS process yet, which is also what a restarted session looks like.
+    #: The host must be able to tell that from "a person spoke" (it sends no
+    #: ``turn_started_at``), so it is never filled with a guess.
     started_at_ms: int | None = None
+
+
+class DelegatedInput(NamedTuple):
+    """Marks ONE queued row as written by a delegating AGENT, not by a person.
+
+    A parent agent's ``hub`` note / ask / steer and the launch prompt it writes
+    for a child all reach the child as ordinary conversation rows, and a typed
+    user row is what moves the input epoch. They are not a person speaking, so
+    they must never stamp "a person spoke now" on the child: that would let an
+    agent acting on its own initiative lift a person's take-over of the tab the
+    child drives (agent review round 2, R2-M1).
+
+    What they carry instead is the SENDER's own person stamp at the moment the
+    row was built, so "the last person-authored message behind this command"
+    flows down a delegation chain: a person tells the parent "I have signed in,
+    continue", the parent relays it, and the child's next command carries the
+    time of that person's message. A relay with no newer person message behind
+    it carries the same stamp again and changes nothing.
+
+    The carrier is a private attribute on the in-memory row
+    (``Message._delegated_input`` / ``CustomMessage._delegated_input``), set by
+    the harness from the sender's epoch and never serialized. That is the whole
+    trust argument: it cannot be written by a model (nothing parses it from
+    text or from ``provider_payload``), and it cannot be replayed (a row read
+    back from a transcript or a spool has none, and reads as "no stamp").
+    """
+
+    #: The sender's ``InputEpoch.started_at_ms`` when the row was built; ``None``
+    #: when no person-authored message stands behind the sender either.
+    person_at_ms: int | None = None
+
+
+def delegated_input_from(sender: object) -> DelegatedInput:
+    """The delegation mark for a row ``sender`` (a session) writes to a child.
+
+    Reads the sender's CURRENT epoch through its public ``input_epoch``. Fails
+    towards "no stamp": a sender without an epoch (a reduced test double, a
+    session-less driver), a read that raises, or a value that is not a plain
+    non-negative integer all yield ``DelegatedInput(None)``, which marks the
+    row as agent-written and advances nothing.
+    """
+    try:
+        epoch = getattr(sender, "input_epoch", None)
+        stamp = getattr(epoch, "started_at_ms", None)
+    except Exception:  # noqa: BLE001 - an unreadable sender has no person behind it
+        return DelegatedInput(None)
+    # ``bool`` is an ``int`` subclass; ``True`` is not a time.
+    if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
+        return DelegatedInput(None)
+    return DelegatedInput(stamp)
 
 
 #: The session's INPUT EPOCH as of the executing tool call; an empty
@@ -438,11 +491,14 @@ class InputEpoch(NamedTuple):
 #:
 #: An opaque token the session replaces each time a PERSON-authored message
 #: enters the conversation -- a typed send, a typed steer folded into a live
-#: run, a person's answer to an ask -- and at no other time. A wake, a monitor
-#: delivery, a peer message, a job result, an auto-continuation and every
-#: harness-injected row leave it alone (``Session._note_run_input``). It is
-#: deliberately NOT an agent-run id: runs start for many reasons, and only one
-#: of them is a person asking for something.
+#: run, a person's answer to an ask -- or reaches it down a delegation chain
+#: (a parent's hub row or launch prompt carrying a NEWER person stamp than this
+#: session holds; see ``DelegatedInput``), and at no other time. A wake, a
+#: monitor delivery, a peer message, a job result, an auto-continuation, every
+#: harness-injected row and a parent agent writing on its own initiative leave
+#: it alone (``Session._note_run_input``). It is deliberately NOT an agent-run
+#: id: runs start for many reasons, and only one of them is a person asking
+#: for something.
 #:
 #: ``browser`` sends it as ``params.turn``, with ``params.turn_started_at``
 #: (when the person's message began it) beside it. The desktop host uses the

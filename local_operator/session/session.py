@@ -101,7 +101,7 @@ from local_operator.harness import chrome_prompts as _chrome_prompts
 from local_operator.harness.approval import ApprovalGate, ask_approval
 from local_operator.harness.comms import SubagentComms
 from local_operator.harness.guard_area import source_is_exempt
-from local_operator.harness.intent import InputEpoch
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 from local_operator.harness.jobs import (
     JOB_RESULT_MESSAGE_TYPE,
     AsyncJob,
@@ -4699,9 +4699,18 @@ class Session:
         #: Its start time is ``None`` on purpose: no person has written to THIS
         #: process, and a host that saw a timestamp here would read a session
         #: restart as "a person has spoken" and lift a take-over nobody lifted.
+        #: A subagent starts the same way: its launch prompt is written by its
+        #: parent, so the first stamp it can hold is the one that prompt
+        #: carries from the parent (``_adopt_delegated_person_stamp``), never
+        #: the time of its own launch.
         #: Token and start time are ONE tuple, replaced in one assignment
-        #: (``_advance_input_epoch``), so no reader can see half a rotation.
+        #: (``_advance_input_epoch`` / ``_adopt_delegated_person_stamp``), so
+        #: no reader can see half a rotation.
         self._input_epoch: InputEpoch = InputEpoch(uuid.uuid4().hex, None)
+        #: ``message_id -> DelegatedInput`` for a prompt the launcher has
+        #: announced as parent-written (``expect_delegated_prompt``); consumed
+        #: when ``prompt`` mints that row. At most one entry per launch.
+        self._delegated_prompts: dict[str, DelegatedInput] = {}
         #: ADR 0009 origin: the surface of the most recent HUMAN input admitted
         #: into the current run (a stamped prompt/steer row, an ask answer, a live
         #: approval or picker answer), or ``None`` for a run with none so far.
@@ -12077,6 +12086,14 @@ class Session:
             elif input_path is not None:
                 extra["input_path"] = input_path
             user = Message.user(text, images, audio=audio, documents=documents, **extra)
+            # A launch prompt its launcher announced as parent-written: marked
+            # on the row itself, at the one place the row is born, so the
+            # pipeline head classifies it as delegated rather than as a person
+            # typing (``_note_run_input``). Popped so a later prompt reusing
+            # the id cannot inherit the mark.
+            delegated_prompt = self._delegated_prompts.pop(user.id, None)
+            if delegated_prompt is not None:
+                user._delegated_input = delegated_prompt
             # Every other prompt disarms: only this message id is asked to carry it.
             self._voice_note_for = user.id if wants_voice_note else None
             voice_note_armed = wants_voice_note
@@ -21076,6 +21093,12 @@ class Session:
         pipeline head (a send) or through ``_drain_steering`` (a steer folded
         into a live run).
 
+        One more thing moves it, by a different door and never to "now": a
+        row a delegating agent wrote that carries a NEWER person stamp than
+        this session holds (``_adopt_delegated_person_stamp``). The operator's
+        own composer message into a subagent is a person's message and lands
+        here.
+
         Everything else keeps the epoch, deliberately: a wake or monitor
         delivery, a peer message, a job result, a goal/judge continuation,
         spooled owner chrome. The browser host lifts a person's take-over of a
@@ -21100,6 +21123,96 @@ class Session:
         later, and lift it; the raw reading fails towards "still paused".
         """
         self._input_epoch = InputEpoch(uuid.uuid4().hex, int(time.time() * 1000))
+
+    @property
+    def input_epoch(self) -> InputEpoch:
+        """This session's current input epoch (token and person stamp, one read).
+
+        Public because a session that DELEGATES reads its own stamp to hand
+        down with the row it writes (``intent.delegated_input_from``): a hub
+        note / ask / steer, a child's launch prompt.
+        """
+        return self._input_epoch
+
+    def expect_delegated_prompt(self, message_id: str, delegated: DelegatedInput) -> None:
+        """Announce that the prompt with ``message_id`` is written by a parent agent.
+
+        Called by the subagent launcher immediately before ``prompt``. The
+        launch prompt is a typed user row like any other, and the epoch rule
+        cannot tell it from a person typing; this is the explicit "not a
+        person" flag for it, with the parent's person stamp to carry instead.
+
+        A separate call rather than a ``prompt`` keyword so the launch keeps
+        its historical call shape (the reduced child doubles the launcher is
+        tested with take ``prompt(text, message_id=...)`` only), and keyed by
+        the id only to bind the mark to that one call, not to recognise the
+        row by its name.
+        """
+        if message_id:
+            self._delegated_prompts[message_id] = delegated
+
+    @staticmethod
+    def _delegated_input_of(message: AgentMessage) -> DelegatedInput | None:
+        """How a parent-written row is told from a person's, or ``None`` for a person.
+
+        Two sources, in this order:
+
+        * the in-memory mark the harness put on the row (a hub note / ask /
+          steer, a launch prompt), which also carries the sender's stamp;
+        * the durable ``hub_receipt`` marker of a hub steer, for a row that
+          lost the mark (queued in one process and read back in another, or
+          written by a producer that never set it): it is still a parent's
+          row, so it must not count as a person, and it carries no stamp.
+
+        ``actor == "operator"`` on the marker is the operator's own composer
+        message into this child (``SubagentComms._stamp_operator_message``):
+        a person, whatever else is on the row. Anything else under the marker
+        key -- no actor, another actor, a malformed value -- is not a person:
+        failing towards "still paused" costs one press of Resume.
+        """
+        from local_operator.harness.comms import OPERATOR_ACTOR
+        from local_operator.harness.hub_receipts import HUB_RECEIPT_MARKER_KEY
+
+        payload = getattr(message, "provider_payload", None)
+        marker = payload.get(HUB_RECEIPT_MARKER_KEY) if isinstance(payload, Mapping) else None
+        if isinstance(marker, Mapping) and marker.get("actor") == OPERATOR_ACTOR:
+            return None
+        carried = getattr(message, "_delegated_input", None)
+        if isinstance(carried, DelegatedInput):
+            return carried
+        if isinstance(payload, Mapping) and HUB_RECEIPT_MARKER_KEY in payload:
+            return DelegatedInput(None)
+        return None
+
+    def _adopt_delegated_person_stamp(self, delegated: DelegatedInput) -> None:
+        """A parent-written row entered: take its person stamp if it is newer.
+
+        The stamp means "the time of the last PERSON-authored message behind
+        this command", so it has to follow a delegation: a person who tells
+        the PARENT "I have signed in, continue" expects the child that drives
+        the tab to carry on by itself. The epoch advances only when the row
+        carries a stamp and that stamp is strictly later than the one held
+        (or none is held): a new token, with the CARRIED time. Never the wall
+        clock: the parent writing is not a person speaking, and stamping "now"
+        here is what let an agent's own steer lift a person's take-over
+        (agent review round 2, R2-M1).
+
+        So a parent that steers twice with no new person message carries the
+        same stamp twice and the second changes nothing; a parent with no
+        person behind it carries ``None`` and changes nothing; and a take-over
+        pressed at T2 is not lifted by anything that happened before T2, on
+        any hop, because every stamp on the chain is a person's own time.
+
+        A ``bool`` or a negative value is not a time (``delegated_input_from``
+        already refuses them; checked again because this is where it counts).
+        """
+        stamp = delegated.person_at_ms
+        if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
+            return
+        held = self._input_epoch.started_at_ms
+        if held is not None and stamp <= held:
+            return
+        self._input_epoch = InputEpoch(uuid.uuid4().hex, stamp)
 
     def _note_run_input(self, message: AgentMessage) -> None:
         """Record one of the run's inputs for §14.2's trigger set.
@@ -21202,7 +21315,15 @@ class Session:
                 self._run_last_trigger = TRIGGER_TYPED
                 self._run_user_text = str(getattr(message, "text", "") or "")[:USER_TEXT_MAX_CHARS]
                 self._last_typed_user_text = self._run_user_text
-                self._advance_input_epoch()
+                # A typed user row is a person speaking UNLESS a delegating
+                # agent wrote it (a parent's hub steer, a child's launch
+                # prompt): that one only hands down the person stamp it
+                # carries. Everything else this branch records is unchanged.
+                delegated = self._delegated_input_of(message)
+                if delegated is None:
+                    self._advance_input_epoch()
+                else:
+                    self._adopt_delegated_person_stamp(delegated)
                 # THE OWNER-PROMPT WITNESS for account profile saves. Only this
                 # branch writes it: a typed, non-injected user row with no
                 # custom type. An ask answer also sets ``_run_typed_user`` above
@@ -30714,6 +30835,17 @@ class Session:
         thunks = self._aside_thunks
         self._aside_thunks = []
         messages = _materialize_asides(thunks)
+        # A parent's hub note / ask (and a steer buffered before this child
+        # attached) arrives HERE, not through ``_note_run_input``. It is never
+        # a person's message, but it may hand down the person stamp its sender
+        # held (``DelegatedInput``): "the user has signed in, carry on" relayed
+        # as a note must reach the next browser command like a steer does.
+        # Only rows the harness marked carry one; a child's reply to its
+        # parent, a wake and a job result have none and leave the epoch alone.
+        for message in messages:
+            carried = getattr(message, "_delegated_input", None)
+            if isinstance(carried, DelegatedInput):
+                self._adopt_delegated_person_stamp(carried)
         # Asides explicitly admit custom hub/wake rows, which the generic
         # flush excludes because those producers already own persistence.
         await self._transcript.append_messages(
