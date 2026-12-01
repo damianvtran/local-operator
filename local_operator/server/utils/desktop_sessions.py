@@ -2101,6 +2101,11 @@ class DesktopSessionBridge:
         #: in time, so the refresh that lands afterwards must publish the
         #: ``attention`` frame even when this bridge had no baseline before.
         self.attention_served_stale = False
+        #: Monotonic count incremented synchronously whenever
+        #: :meth:`_apply_attention_state` commits a fresh read, so
+        #: :meth:`snapshot` can tell at capture time whether a shielded refresh
+        #: that missed ``ATTENTION_SNAPSHOT_WAIT_S`` still landed before capture.
+        self._attention_applied_seq = 0
         #: Pace for the next lease-driven attempt, valid only between an attempt
         #: that failed and the retry it earned; ``warm_not_before`` is the
         #: monotonic deadline, ``warm_backoff_s`` the value it was set from so
@@ -2989,6 +2994,7 @@ class DesktopSessionBridge:
                 await self.attention_refresh
             self.attention_refresh = None
         self.attention_served_stale = False
+        self._attention_applied_seq = 0
 
     async def close(self) -> None:
         self._closing = True
@@ -3936,6 +3942,7 @@ class DesktopSessionBridge:
         if changed or stale:
             previous = self.attention
             self.attention = state
+            self._attention_applied_seq += 1
             if previous or stale:
                 # The frame carries the attach projection; ``self.attention`` and
                 # the notification edge below keep the full store state (R3-2).
@@ -3948,6 +3955,8 @@ class DesktopSessionBridge:
                     # news, and opening a conversation must not announce the
                     # completion it ended on last week.
                     await self._maybe_publish_notification(previous, state)
+        else:
+            self._attention_applied_seq += 1
         return state
 
     async def _read_attention(self) -> dict[str, Any]:
@@ -4524,12 +4533,16 @@ class DesktopSessionBridge:
             or (remote is not None and (remote.is_cold or self.remote_row is not None))
         )
 
+        attention_applied_before = self._attention_applied_seq
+        attention_timed_out = False
+
         async def _wait_attention() -> float:
+            nonlocal attention_timed_out
             refresh = self._shared_attention_refresh()
             try:
                 await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)
             except TimeoutError:
-                self.attention_served_stale = True
+                attention_timed_out = True
             except (sqlite3.Error, OSError):
                 pass
             return (time.monotonic() - started) * 1000
@@ -4578,8 +4591,15 @@ class DesktopSessionBridge:
                     session=self.session_id,
                     **trace_fields,
                 )
-        # ATOMIC WATERMARK CAPTURE: zero awaits between state capture, cold
-        # verdict, (sequence, epoch) read, and ``on_capture(seq)``.
+        # ATOMIC WATERMARK CAPTURE: zero awaits between stale-flag decision,
+        # state capture, cold verdict, (sequence, epoch) read, and
+        # ``on_capture(seq)``. Only mark attention stale if the shielded
+        # refresh STILL has not applied by capture time; marking it early inside
+        # ``_wait_attention`` races with ``_read_history`` and lets a refresh
+        # that completes during the same gather publish a redundant ``attention``
+        # frame (bumping ``self.sequence``) before this snapshot even captures.
+        if attention_timed_out and self._attention_applied_seq == attention_applied_before:
+            self.attention_served_stale = True
         capture = self._capture_wire_state()
         # THE VERDICT IS ASKED AGAIN HERE, not carried over (review round 1, m1).
         # The read above yields the loop twice, and a facade can finish a resync

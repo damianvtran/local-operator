@@ -2111,6 +2111,12 @@ class WelcomeView(Static):
         unconditionally would send the terminal byte-identical output four times
         out of five.
         """
+        # Never repaint an obscured splash while a modal/overlay screen is on
+        # top: dirtying a background screen makes Textual forward a full-screen
+        # refresh onto the active modal (`Screen._compositor_refresh`), burning
+        # CPU and repainting the modal at 12.5 FPS for an invisible glow.
+        if not self.is_mounted or self.screen is not self.app.screen:
+            return
         color = mark_pulse_color(mark_pulse_phase(time.monotonic() - self._pulse_origin))
         if color == self._mark_color:
             return
@@ -2203,6 +2209,9 @@ class WelcomeView(Static):
         is the one place in the app where a row appearing or vanishing moves the
         whole splash.
         """
+        # Never rotate or repaint while covered by a modal/overlay screen.
+        if not self.is_mounted or self.screen is not self.app.screen:
+            return
         # The pinned first tip hands off to the drawn resume point once; every
         # tick after that is a plain step round the ring.
         resume, self._tip_resume = self._tip_resume, None

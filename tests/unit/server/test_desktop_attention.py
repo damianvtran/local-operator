@@ -1028,3 +1028,87 @@ async def test_the_single_receipt_route_answers_in_its_own_nouns(tmp_path, monke
         read = await client.post(route, json={"completion_token": token})
         assert read.status_code == 200, read.text
         assert read.json()["result"]["unseen"] is False
+
+
+@pytest.mark.asyncio
+async def test_snapshot_does_not_publish_redundant_attention_when_refresh_lands_before_capture(
+    tmp_path, monkeypatch
+):
+    """A refresh that finishes during snapshot's own gather must not advance seq.
+
+    Regression for the ``attention_served_stale`` race seen in CI: when
+    ``_wait_attention`` hits ``ATTENTION_SNAPSHOT_WAIT_S`` while ``_read_history``
+    is still running, the shielded refresh can finish before snapshot captures
+    its watermark. Marking ``attention_served_stale`` inside ``_wait_attention``
+    caused ``_apply_attention_state`` to emit a redundant ``attention`` frame
+    (bumping ``bridge.sequence`` from 0 to 1) even though the snapshot already
+    captured the confirmed attention state. Conversely, if the refresh is STILL
+    in flight when snapshot captures, the stale flag must still arm so the late
+    refresh publishes a confirming frame.
+    """
+    from local_operator.server.utils import desktop_sessions as desktop_sessions_util
+
+    monkeypatch.setattr(desktop_sessions_util, "ATTENTION_SNAPSHOT_WAIT_S", 0.005)
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    _publish(tmp_path, sid, "result-1")
+
+    try:
+        # Case A: attention read misses the 5ms glance timeout, but lands while
+        # history is still running (before snapshot's watermark capture).
+        async with pool.session(sid) as bridge:
+            orig_read = bridge._read_attention
+            orig_history = bridge.history
+            refresh_landed = asyncio.Event()
+
+            async def slow_then_land() -> dict[str, object]:
+                await asyncio.sleep(0.03)
+                return await orig_read()
+
+            orig_apply = bridge._apply_attention_state
+
+            async def tracked_apply(state):  # noqa: ANN001
+                result = await orig_apply(state)
+                refresh_landed.set()
+                return result
+
+            async def history_after_refresh(*args, **kwargs):  # noqa: ANN002, ANN003
+                await asyncio.wait_for(refresh_landed.wait(), timeout=DEADLOCK_GUARD_S)
+                return await orig_history(*args, **kwargs)
+
+            monkeypatch.setattr(bridge, "_read_attention", slow_then_land)
+            monkeypatch.setattr(bridge, "_apply_attention_state", tracked_apply)
+            monkeypatch.setattr(bridge, "history", history_after_refresh)
+
+            frame = await bridge.snapshot()
+            assert frame["seq"] == 0
+            assert bridge.sequence == 0
+            assert bridge.attention_served_stale is False
+            assert len(bridge.replay) == 0
+            assert frame["payload"]["frontend"]["snapshot"]["attention"]["unseen"] is True
+    finally:
+        await pool.close()
+
+    # Case B: attention read stays blocked past snapshot capture; releasing it
+    # afterwards MUST still publish the confirming ``attention`` frame.
+    pool2 = DesktopSessions(tmp_path)
+    try:
+        async with pool2.session(sid) as bridge2:
+            orig_read2 = bridge2._read_attention
+            release_read = asyncio.Event()
+
+            async def blocked_read() -> dict[str, object]:
+                await asyncio.wait_for(release_read.wait(), timeout=DEADLOCK_GUARD_S)
+                return await orig_read2()
+
+            monkeypatch.setattr(bridge2, "_read_attention", blocked_read)
+            frame2 = await bridge2.snapshot()
+            assert frame2["seq"] == 0
+            assert bridge2.attention_served_stale is True
+            release_read.set()
+            await _attention_settled(bridge2)
+            assert bridge2.attention_served_stale is False
+            assert bridge2.sequence == 1
+            assert bridge2.replay[-1][0]["type"] == "attention"
+    finally:
+        await pool2.close()

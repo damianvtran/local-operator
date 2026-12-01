@@ -338,15 +338,33 @@ class DetailAttachmentRow(DetailRow):
         which was measured inflating a boundary-length row to three blank rows
         at 100x30 and four at 60 columns.
         """
-        target = self.content_region.width or self.size.width or width
-        if target <= 0 or self._width == target:
+        gutter_w = int(self.styles.gutter.width)
+        if self.content_region.width > 0:
+            target = self.content_region.width
+        elif self.size.width > 0:
+            target = max(1, self.size.width - gutter_w)
+        elif width > 0:
+            target = max(1, width - gutter_w)
+        else:
+            return
+        if target <= 0:
+            return
+        if self._width == target:
+            # If a pre-fit layout pass left the Static stuck at a multi-line
+            # box height even after fitting to `target`, re-request layout so
+            # Textual re-measures the 1-line content instead of short-circuiting.
+            if self.size.height > 1:
+                self.refresh(layout=True)
             return
         self._width = target
         self.set_selected(self._selected)
 
+    def _refit_after_resize(self) -> None:
+        self.fit_width(self.size.width)
+
     def on_resize(self) -> None:
         """Re-fit when this row's own box moves — deferred, never inline."""
-        self.call_after_refresh(lambda: self.fit_width(self.size.width))
+        self.call_after_refresh(self._refit_after_resize)
 
     def action_label(self) -> str | None:
         """No verb while the copy is gone (UX round 1, U3).
@@ -491,11 +509,26 @@ class DetailAttachmentPathRow(DetailRow):
         # is circular: measured at 60 cols it answered the un-padded width and
         # the fitted path wrapped onto a second row). The stored width also
         # keeps a second fit at the same box from re-cutting the text.
-        target = self.content_region.width or self.size.width or width
-        if target <= 0 or target == self._width:
+        gutter_w = int(self.styles.gutter.width)
+        if self.content_region.width > 0:
+            target = self.content_region.width
+        elif self.size.width > 0:
+            target = max(1, self.size.width - gutter_w)
+        elif width > 0:
+            target = max(1, width - gutter_w)
+        else:
+            return
+        if target <= 0:
+            return
+        if target == self._width:
+            if self.size.height > 1:
+                self.refresh(layout=True)
             return
         self._width = target
         self.update(attachment_path_text(self._attachment, width=target, style_for=self._style_for))
+
+    def _refit_after_resize(self) -> None:
+        self.fit_width(self.size.width)
 
     def on_resize(self) -> None:
         """Re-fit when this row's own box moves — deferred, never inline.
@@ -507,7 +540,7 @@ class DetailAttachmentPathRow(DetailRow):
         the affordance row). The refit runs on the next refresh: doing it inside
         the layout pass re-enters it.
         """
-        self.call_after_refresh(lambda: self.fit_width(self.size.width))
+        self.call_after_refresh(self._refit_after_resize)
 
     def readback(self) -> str | None:
         """The path line as plain text, for ``painted_rows``."""

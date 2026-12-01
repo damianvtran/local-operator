@@ -1116,6 +1116,63 @@ async def test_both_timers_stop_when_the_view_is_unmounted(animation_on: None) -
 
 
 @pytest.mark.asyncio
+async def test_pulse_and_tip_ticks_skip_repaint_while_covered_by_a_modal(
+    animation_on: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An obscured splash must not repaint a modal sitting on top of it.
+
+    In Textual, calling ``refresh()`` on a widget belonging to a background
+    screen forwards a full-screen dirty region onto the active modal
+    (``Screen._compositor_refresh``), repainting the modal at 12.5 FPS and
+    flaking modal frame-count tests.
+    """
+    from textual.screen import ModalScreen
+
+    class _CoverModal(ModalScreen[None]):
+        pass
+
+    app = _make_app(FakeSession())
+    async with app.run_test(size=(100, 30)) as pilot:
+        welcome = await _settled_welcome(pilot)
+        assert welcome.screen is app.screen
+
+        refreshes: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        orig_refresh = welcome.refresh
+
+        def counted_refresh(*args: object, **kwargs: object) -> object:
+            refreshes.append((args, kwargs))
+            return orig_refresh(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(welcome, "refresh", counted_refresh)
+
+        await app.push_screen(_CoverModal())
+        await pilot.pause()
+        assert welcome.screen is not app.screen
+
+        refreshes.clear()
+        tip_before = welcome._tip_index
+        color_before = welcome._mark_color
+        # Force the pulse clock into the active swell phase so a live tick
+        # would change ``_mark_color`` if not gated on screen visibility.
+        welcome._pulse_origin = time.monotonic() - 3.6
+        welcome._pulse_tick()
+        welcome._tip_tick()
+        assert refreshes == [], "obscured splash must not refresh behind a modal"
+        assert welcome._mark_color == color_before
+        assert welcome._tip_index == tip_before
+
+        # Dismissing the modal restores normal tick repaints.
+        app.pop_screen()
+        await pilot.pause()
+        assert welcome.screen is app.screen
+        welcome._pulse_origin = time.monotonic() - 3.6
+        welcome._pulse_tick()
+        welcome._tip_tick()
+        assert len(refreshes) >= 1, "dismissed modal should allow splash ticks again"
+        assert welcome._tip_index != tip_before
+
+
+@pytest.mark.asyncio
 async def test_a_glow_frame_repaints_the_mark_and_moves_no_row(animation_on: None) -> None:
     """The composed frame, not the builder: two phases of the glow restyle the
     mark's rows and leave every row's TEXT and the frame's height untouched.

@@ -51,10 +51,13 @@ _NOW = int(time.time() * 1000)
 
 def _row(ask_id: str, *, status: str = "open", **extra: Any) -> dict[str, Any]:
     """One fold-shaped ask record, the shape ``ask_rows`` flattens."""
+    # Fresh wall-clock ms per call so long CI shards never age module-import
+    # timestamps past stale/expiry boundaries.
+    now_ms = int(time.time() * 1000)
     return {
         "ask_id": ask_id,
-        "created_at": _NOW - 60_000,
-        "expires_at": _NOW + 3_600_000,
+        "created_at": now_ms - 60_000,
+        "expires_at": now_ms + 3_600_000,
         "timeout_s": 3600,
         "urgent": False,
         "status": status,
@@ -710,6 +713,20 @@ async def test_a_click_on_a_reason_sends_that_reason(enabled) -> None:
         listing = await _open_list(pilot, app, [_row("a1"), _row("a2")])
         await pilot.press("x")
         await _settle(pilot)
+        # Wait until the chooser's taller layout has actually settled on the
+        # widget's region & top inset so `pilot.click` cannot compute screen
+        # coordinates against a pre-chooser height/inset and land on choice 0.
+        for _ in range(20):
+            width = max(1, int(listing.content_size.width))
+            owners = listing._line_owners(width)
+            if (
+                listing.choosing
+                and listing._top_inset() > 0
+                and listing.region.height
+                >= listing._top_inset() + listing.HEADER_ROWS + len(owners)
+            ):
+                break
+            await pilot.pause()
         width = max(1, int(listing.content_size.width))
         owners = listing._line_owners(width)
         second = owners.index(("reason", 1))

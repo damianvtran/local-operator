@@ -336,6 +336,20 @@ async def test_live_locale_move_repaints_the_open_footer_without_reloading(monke
     async with app.run_test(size=(100, 30)) as pilot:
         await await_session_boot(app)
         await _open_model_picker(app, pilot)
+        # Settle the picker's async live-catalogue worker AND the construction-time
+        # quota-notice prewarm worker (`_prewarm_quota_notice` calls
+        # `_welcome.refresh_info()` -> `is_usable()` when it lands) so a slow CI
+        # worker cannot tick `credential_reads` between `before_reads` and
+        # `_apply_language("fr")`.
+        from local_operator.tui.quota_notice import await_prewarm
+
+        await await_prewarm()
+        pending_workers = [
+            w for w in app.workers if w.group == "catalogue" or w.name == "_prewarm_quota_notice"
+        ]
+        if pending_workers:
+            await app.workers.wait_for_complete(pending_workers)
+        await pilot.pause()
         before_paint = [strip.text for strip in app.screen._compositor.render_strips()]
         before_reads = (ctrl.catalogue_reads, ctrl.live_fetches, ctrl.credential_reads)
         app._apply_language("fr")

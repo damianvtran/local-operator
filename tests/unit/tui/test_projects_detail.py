@@ -2471,8 +2471,7 @@ async def test_a_boundary_length_name_keeps_the_row_on_one_line(
         again = await _settled_selected_row(pilot, page)
         assert again.size.height == 1, "the row wrapped once the picture was mounted"
         await pilot.resize_terminal(*other)
-        for _ in range(3):
-            await pilot.pause()
+        again = await _settled_selected_row(pilot, page)
         assert again.size.height == 1, "the row wrapped after the terminal resized"
         assert cell_len(str(again.content.plain)) <= again.content_region.width
 
