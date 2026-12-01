@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -93,7 +94,7 @@ def _seed(config_dir: Path) -> None:
     )
 
 
-def _write_schedules(config_dir: Path, schedules: list[dict]) -> None:
+def _write_schedules(config_dir: Path, schedules: list[dict[str, Any]]) -> None:
     from local_operator.harness.wake import WAKE_SCHEDULES_CUSTOM_TYPE
     from local_operator.session.transcript import Transcript
     from local_operator.wakes.store import write_entry
@@ -103,7 +104,7 @@ def _write_schedules(config_dir: Path, schedules: list[dict]) -> None:
     write_entry(config_dir, SESSION_ID, cwd=str(config_dir), schedules=schedules)
 
 
-def _keepalive_rows(config_dir: Path) -> list[dict]:
+def _keepalive_rows(config_dir: Path) -> list[dict[str, Any]]:
     from local_operator.wakes.store import read_entry
 
     entry = read_entry(config_dir, SESSION_ID) or {}

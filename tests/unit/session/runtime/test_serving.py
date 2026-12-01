@@ -96,6 +96,8 @@ class FakeSession:
         #: double. Declared here rather than attached per-test so the shape is
         #: part of the double's contract.
         self.mcp_manager: Any = None
+        #: A fired cache keep-alive's task, which ``is_busy`` counts as work.
+        self._keepalive_fire_task: asyncio.Future[None] | None = None
         #: The boot record the listing consults when there is NO manager, since
         #: discovery that raised never assigns one and records itself here
         #: instead. ``None`` is the not-yet-wired state; a test wanting the

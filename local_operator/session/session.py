@@ -33211,7 +33211,9 @@ class Session:
         because the runtime stays resident while this runs.
         """
         from local_operator.compaction import keepalive
-        from local_operator.session.declared_mcp_ready import DECLARED_MCP_READY_TIMEOUT_S
+        from local_operator.session.declared_mcp_ready import (
+            DECLARED_MCP_READY_TIMEOUT_S,
+        )
 
         epoch = self._keepalive_turn_ends
         mcp_s = (
