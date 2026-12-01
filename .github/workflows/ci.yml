@@ -694,46 +694,154 @@ jobs:
         if: steps.pyright_targets.outputs.mode != 'none'
         shell: bash
         env:
-          NODE_OPTIONS: "--max-old-space-size=8192"
+          # Pyright 1.1.414 CLI `--threads N` spawns N separate child_process
+          # Node workers, each inheriting NODE_OPTIONS independently (no shared
+          # heap cap across CLI workers). 2 workers x 6144 MB caps combined V8
+          # old-space at 12288 MB on the 16 GB 4-vCPU ubuntu-latest runner
+          # (per-worker cache eviction fires at ~90% of 6144 MB), replacing the
+          # single-threaded 8255 MB / 707s cliff (run 46705125955) while keeping
+          # comfortable OS headroom and satisfying ci_heap >= local NODE_HEAP_MB.
+          NODE_OPTIONS: "--max-old-space-size=6144"
           PYRIGHT_MODE: ${{ steps.pyright_targets.outputs.mode }}
+          PYRIGHT_THREADS: "2"
+          PYRIGHT_AGG_WARN_MB: "12288"
         run: |
-          heap_mb=8192
-          time_log="$RUNNER_TEMP/pyright-time.txt"
-          start=$SECONDS
-          rc=0
-          run_pyright() {
-            if [ "$PYRIGHT_MODE" = "changed" ]; then
-              xargs -0 pyright < "$RUNNER_TEMP/pyright_files.txt"
-            else
-              pyright
-            fi
-          }
-          if [ -x /usr/bin/time ]; then
-            /usr/bin/time -v -o "$time_log" bash -c '
-              if [ "$PYRIGHT_MODE" = "changed" ]; then
-                xargs -0 pyright < "$RUNNER_TEMP/pyright_files.txt"
-              else
-                pyright
-              fi
-            ' || rc=$?
-          else
-            run_pyright || rc=$?
-          fi
-          wall=$((SECONDS - start))
-          peak_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$time_log" 2>/dev/null || true)
-          if [ -n "$peak_kb" ]; then
-            peak_mb=$((peak_kb / 1024))
-            msg="pyright (${PYRIGHT_MODE}) peak RSS ${peak_mb} MB (heap cap ${heap_mb} MB), wall ${wall}s, exit ${rc}"
-            if [ $((peak_mb * 100)) -gt $((heap_mb * 75)) ]; then
-              echo "::warning::${msg}: above 75% of the configured heap; raise it before the next OOM"
-            fi
-          else
-            msg="pyright (${PYRIGHT_MODE}) peak RSS unavailable (no GNU time), wall ${wall}s, exit ${rc}"
-          fi
-          echo "$msg"
-          echo "### pyright resource use" >> "$GITHUB_STEP_SUMMARY"
-          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-          exit "$rc"
+          heap_mb=6144
+          HEAP_MB="$heap_mb" python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import time
+
+          mode = os.environ.get("PYRIGHT_MODE", "full")
+          threads = os.environ.get("PYRIGHT_THREADS", "2")
+          heap_mb = int(os.environ.get("HEAP_MB", "6144"))
+          agg_warn_mb = int(os.environ.get("PYRIGHT_AGG_WARN_MB", "12288"))
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          def _snapshot_tree_rss_kb(root_pid: int) -> tuple[int, int, int]:
+              """Return (aggregate_rss_kb, max_single_rss_kb, proc_count) for root_pid + descendants."""
+              children: dict[int, list[int]] = {}
+              rss_by_pid: dict[int, int] = {}
+              if sys.platform.startswith("linux") and pathlib.Path("/proc").is_dir():
+                  for entry in pathlib.Path("/proc").iterdir():
+                      if not entry.name.isdigit():
+                          continue
+                      pid = int(entry.name)
+                      try:
+                          stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                          rp = stat.rfind(")")
+                          if rp < 0:
+                              continue
+                          fields = stat[rp + 2 :].split()
+                          if len(fields) < 2:
+                              continue
+                          ppid = int(fields[1])
+                          rss_kb = 0
+                          for line in (entry / "status").read_text(
+                              encoding="utf-8", errors="replace"
+                          ).splitlines():
+                              if line.startswith("VmRSS:"):
+                                  parts = line.split()
+                                  if len(parts) >= 2:
+                                      rss_kb = int(parts[1])
+                                  break
+                      except (OSError, ValueError):
+                          continue
+                      children.setdefault(ppid, []).append(pid)
+                      rss_by_pid[pid] = rss_kb
+              else:
+                  try:
+                      out = subprocess.check_output(
+                          ["ps", "-eo", "pid=,ppid=,rss="],
+                          text=True,
+                          stderr=subprocess.DEVNULL,
+                          timeout=2,
+                      )
+                  except (OSError, subprocess.SubprocessError):
+                      return 0, 0, 0
+                  for line in out.splitlines():
+                      parts = line.split()
+                      if len(parts) != 3:
+                          continue
+                      try:
+                          pid, ppid, rss_kb = int(parts[0]), int(parts[1]), int(parts[2])
+                      except ValueError:
+                          continue
+                      children.setdefault(ppid, []).append(pid)
+                      rss_by_pid[pid] = rss_kb
+              if root_pid not in rss_by_pid:
+                  return 0, 0, 0
+              stack = [root_pid]
+              seen: set[int] = set()
+              agg_kb = 0
+              max_kb = 0
+              while stack:
+                  cur = stack.pop()
+                  if cur in seen:
+                      continue
+                  seen.add(cur)
+                  rss = rss_by_pid.get(cur, 0)
+                  agg_kb += rss
+                  if rss > max_kb:
+                      max_kb = rss
+                  stack.extend(children.get(cur, ()))
+              return agg_kb, max_kb, len(seen)
+
+          if mode == "changed":
+              raw_paths = (runner_temp / "pyright_files.txt").read_bytes()
+              targets = [p.decode("utf-8") for p in raw_paths.split(b"\0") if p]
+              if not targets:
+                  sys.exit("pyright (changed): empty target list")
+              argv = ["pyright", "--threads", threads, *targets]
+          else:
+              argv = ["pyright", "--threads", threads]
+
+          t0 = time.monotonic()
+          proc = subprocess.Popen(argv)
+          peak_agg_kb = 0
+          peak_single_kb = 0
+          max_procs = 0
+          sample_idx = 0
+          while True:
+              agg_kb, single_kb, n_procs = _snapshot_tree_rss_kb(proc.pid)
+              if agg_kb > peak_agg_kb:
+                  peak_agg_kb = agg_kb
+              if single_kb > peak_single_kb:
+                  peak_single_kb = single_kb
+              if n_procs > max_procs:
+                  max_procs = n_procs
+              if proc.poll() is not None:
+                  break
+              time.sleep(0.05 if sample_idx < 10 else 0.25)
+              sample_idx += 1
+          rc = proc.wait()
+          wall = int(round(time.monotonic() - t0))
+
+          peak_agg_mb = peak_agg_kb // 1024
+          peak_single_mb = peak_single_kb // 1024
+          combined_cap_mb = heap_mb * max(int(threads), 1)
+          msg = (
+              f"pyright ({mode}, threads={threads}) aggregate peak RSS {peak_agg_mb} MB "
+              f"(max single proc {peak_single_mb} MB, max procs {max_procs}, "
+              f"per-worker cap {heap_mb} MB x {threads} = {combined_cap_mb} MB, "
+              f"runner warn {agg_warn_mb} MB), wall {wall}s, exit {rc}"
+          )
+          if peak_agg_mb > agg_warn_mb:
+              print(
+                  f"::warning::{msg}: aggregate RSS exceeds {agg_warn_mb} MB "
+                  f"(75% of 16 GB runner); lower PYRIGHT_THREADS or per-worker "
+                  f"--max-old-space-size before OOM",
+                  flush=True,
+              )
+          print(msg, flush=True)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"### pyright resource use\n{msg}\n")
+          sys.exit(rc)
+          PY
 
       - name: Verify benchmark analysis and offline guards
         if: steps.pyright_targets.outputs.mode == 'full' || steps.pyright_targets.outputs.benchmarks_changed == 'true'
