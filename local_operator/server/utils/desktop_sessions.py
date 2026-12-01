@@ -2102,9 +2102,10 @@ class DesktopSessionBridge:
         #: ``attention`` frame even when this bridge had no baseline before.
         self.attention_served_stale = False
         #: Monotonic count incremented synchronously whenever
-        #: :meth:`_apply_attention_state` commits a fresh read, so
-        #: :meth:`snapshot` can tell at capture time whether a shielded refresh
-        #: that missed ``ATTENTION_SNAPSHOT_WAIT_S`` still landed before capture.
+        #: :meth:`refresh_attention` commits a fresh read via
+        #: :meth:`_apply_attention_state`, so :meth:`snapshot` can tell at
+        #: capture time whether its shielded refresh landed before capture
+        #: without letting unrelated coordinator polls mask a still-blocked read.
         self._attention_applied_seq = 0
         #: Pace for the next lease-driven attempt, valid only between an attempt
         #: that failed and the retry it earned; ``warm_not_before`` is the
@@ -3922,9 +3923,11 @@ class DesktopSessionBridge:
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._read_attention()
-        return await self._apply_attention_state(state)
+        return await self._apply_attention_state(state, from_refresh=True)
 
-    async def _apply_attention_state(self, state: dict[str, Any]) -> dict[str, Any]:
+    async def _apply_attention_state(
+        self, state: dict[str, Any], *, from_refresh: bool = False
+    ) -> dict[str, Any]:
         remote = self.remote
         state["supported"] = bool(
             remote is not None
@@ -3941,7 +3944,8 @@ class DesktopSessionBridge:
         previous = self.attention
         if changed or stale:
             self.attention = state
-        self._attention_applied_seq += 1
+        if from_refresh:
+            self._attention_applied_seq += 1
         if (changed or stale) and (previous or stale):
             # The frame carries the attach projection; ``self.attention`` and
             # the notification edge below keep the full store state (R3-2).

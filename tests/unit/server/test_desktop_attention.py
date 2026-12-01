@@ -1079,8 +1079,8 @@ async def test_snapshot_does_not_publish_redundant_attention_when_refresh_lands_
 
             orig_apply = bridge._apply_attention_state
 
-            async def tracked_apply(state):  # noqa: ANN001
-                result = await orig_apply(state)
+            async def tracked_apply(state, **kwargs):  # noqa: ANN001, ANN003
+                result = await orig_apply(state, **kwargs)
                 refresh_landed.set()
                 return result
 
