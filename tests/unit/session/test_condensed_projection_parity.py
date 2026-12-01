@@ -1809,3 +1809,237 @@ def test_non_error_hub_messages_roll_up_into_tool_group_while_incidents_stay_pin
     assert 7 in summary.visible_seqs_by_turn
     assert second_seg.span_start_id == "t3"
     assert second_seg.action_count == 1
+
+
+def test_single_receipt_sender_projection_and_round_trip() -> None:
+    """Single collapsed peer, hub_message, and team_bridge_message segments populate
+    ``receipt_sender`` cleanly; multi-receipt, tool-bearing, non-named, and other
+    receipt kinds return ``None`` and omit the key from serialized dicts."""
+    from local_operator.session.condensed_projection import (
+        HubReceipt,
+        PeerSender,
+        _single_receipt_sender_of,
+    )
+
+    # Direct helper checks for all sender extraction ladders and exclusions
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="peer", id="p1", sender=PeerSender(conversation_name="Scout"))]
+        )
+        == "Scout"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="peer", id="p2", sender=PeerSender(model_label="claude-sonnet"))]
+        )
+        == "claude-sonnet"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="peer", id="p3", sender=PeerSender(pid="4210"))]
+        )
+        == "pid 4210"
+    )
+    for bad_pid in ("0", "-1", "-42", "abc", "12.5", ""):
+        assert (
+            _single_receipt_sender_of(
+                [CondenseRecord(kind="peer", id="p-bad", sender=PeerSender(pid=bad_pid))]
+            )
+            is None
+        )
+    assert _single_receipt_sender_of([CondenseRecord(kind="peer", id="p4")]) is None
+
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h-op",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_child",
+                        label="Parent",
+                        actor="operator",
+                    ),
+                )
+            ]
+        )
+        is None
+    )
+
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h1",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_parent",
+                        label="Coordinator",
+                        expects_reply=True,
+                        steer=True,
+                    ),
+                )
+            ]
+        )
+        == "Coordinator"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h2",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(
+                        direction="to_child",
+                        sender=PeerSender(conversation_name="Manager"),
+                    ),
+                )
+            ]
+        )
+        == "Manager"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="h3",
+                    custom_type="hub_message",
+                    receipt=HubReceipt(direction="to_parent", job_id="job-77"),
+                )
+            ]
+        )
+        == "job-77"
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(
+                    kind="custom",
+                    id="b1",
+                    custom_type="team_bridge_message",
+                    bridge_sender="Aida (Damian)",
+                )
+            ]
+        )
+        == "Aida (Damian)"
+    )
+
+    # Non-named triggers (wake / job_result / monitor_prompt) and >1 receipts return None
+    assert _single_receipt_sender_of([CondenseRecord(kind="wake", id="w1", text="ping")]) is None
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="custom", id="j1", custom_type="job_result", text="done")]
+        )
+        is None
+    )
+    assert (
+        _single_receipt_sender_of(
+            [CondenseRecord(kind="custom", id="m1", custom_type="monitor_prompt", text="tick")]
+        )
+        is None
+    )
+    assert (
+        _single_receipt_sender_of(
+            [
+                CondenseRecord(kind="peer", id="p1", sender=PeerSender(conversation_name="A")),
+                CondenseRecord(kind="peer", id="p2", sender=PeerSender(conversation_name="B")),
+            ]
+        )
+        is None
+    )
+
+    # Full journal entry projection: team_bridge_message via bridge_receipt AND details.sender.name
+    for idx, (details, expected) in enumerate(
+        [
+            (
+                {
+                    "text": "Thread reply",
+                    "bridge_receipt": {
+                        "v": 1,
+                        "sender": {"name": "Priya Shah", "kind": "human"},
+                        "conversation": {"kind": "dm"},
+                    },
+                },
+                "Priya Shah",
+            ),
+            (
+                {
+                    "text": "Direct bridge note",
+                    "sender": {"name": "Ops Bot"},
+                },
+                "Ops Bot",
+            ),
+            (
+                {
+                    "text": "Legacy pre-receipt bridge card",
+                    "sender": {"source": "team_bridge_message"},
+                },
+                None,
+            ),
+        ]
+    ):
+        entries = [
+            {
+                "id": f"u-{idx}",
+                "ts": 100.0,
+                "type": "message",
+                "payload": {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+            },
+            {
+                "id": f"a-{idx}",
+                "ts": 101.0,
+                "type": "message",
+                "payload": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Ready."}],
+                    "stop_reason": "stop",
+                },
+            },
+            {
+                "id": f"b-{idx}",
+                "ts": 102.0,
+                "type": "message",
+                "payload": {
+                    "kind": "custom",
+                    "custom_type": "team_bridge_message",
+                    "details": details,
+                },
+            },
+            {
+                "id": f"nr-{idx}",
+                "ts": 103.0,
+                "type": "message",
+                "payload": {
+                    "role": "tool",
+                    "tool_call_id": f"cnr-{idx}",
+                    "tool_name": "no_reply",
+                    "content": [{"text": ""}],
+                },
+            },
+        ]
+        summary = project_run(
+            [
+                RawRunRow(
+                    seq=i,
+                    entry_id=e["id"],
+                    ts_s=e["ts"],
+                    record=durable_record_from_entry(e, seq=i),
+                )
+                for i, e in enumerate(entries)
+            ],
+            settled=True,
+        )
+        assert summary is not None and len(summary.segments_by_turn) == 1
+        seg = summary.segments_by_turn[0]
+        assert seg.receipt_sender == expected
+        serialized = seg.to_dict()
+        if expected is None:
+            assert "receipt_sender" not in serialized
+        else:
+            assert serialized["receipt_sender"] == expected
+        restored = CondensedSegmentSummary.from_dict(serialized)
+        assert restored.receipt_sender == expected

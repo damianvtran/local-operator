@@ -239,6 +239,7 @@ class HubReceipt:
     sender: PeerSender = field(default_factory=PeerSender)
     expects_reply: bool | None = None
     steer: bool | None = None
+    actor: str = ""
 
 
 @dataclass(frozen=True)
@@ -320,6 +321,7 @@ class CondenseRecord:
     body: str = ""
     sender: PeerSender | None = None
     receipt: HubReceipt | None = None
+    bridge_sender: str = ""
     has_music_receipt: bool = False
     # Media flags (attachment refs vs inline base64)
     has_media: bool = False
@@ -500,6 +502,7 @@ class TurnSummaryFacts:
     count_units: tuple[CountUnit, ...]
     action_buckets: tuple[ActionBucket, ...]
     group: QuietGroup | None = None
+    receipt_sender: str | None = None
 
 
 @dataclass(frozen=True)
@@ -697,6 +700,9 @@ def hub_fields(details: Mapping[str, Any]) -> HubReceipt:
     else:
         steer = None
 
+    raw_actor = details.get("actor")
+    actor = raw_actor.strip() if isinstance(raw_actor, str) else ""
+
     return HubReceipt(
         body=body,
         envelope=envelope,
@@ -706,7 +712,31 @@ def hub_fields(details: Mapping[str, Any]) -> HubReceipt:
         sender=sender,
         expects_reply=expects_reply,
         steer=steer,
+        actor=actor,
     )
+
+
+def _bridge_sender_name(details: Mapping[str, Any]) -> str:
+    """Extract a sanitized sender display name from a ``team_bridge_message`` details mapping."""
+    bridge_receipt = details.get("bridge_receipt")
+    if isinstance(bridge_receipt, Mapping):
+        br_sender = bridge_receipt.get("sender")
+        if isinstance(br_sender, Mapping):
+            raw_name = br_sender.get("name")
+            if isinstance(raw_name, str):
+                name = sender_field(raw_name)
+                if name:
+                    return name
+    raw_sender = details.get("sender")
+    if isinstance(raw_sender, Mapping):
+        for key in ("name", "conversation_name"):
+            raw_val = raw_sender.get(key)
+            if isinstance(raw_val, str):
+                name = sender_field(raw_val)
+                if name:
+                    return name
+    raw_label = details.get("label")
+    return sender_field(raw_label) if isinstance(raw_label, str) else ""
 
 
 def display_name(tool_name: str) -> str:
@@ -2105,6 +2135,71 @@ def _segment_gap(
     return first.gap
 
 
+def _positive_pid_label(pid: str) -> str:
+    """Return ``"pid <N>"`` only for a positive integer PID, else ``""``."""
+    raw = sender_field(pid)
+    if not raw or not raw.isdigit():
+        return ""
+    value = int(raw)
+    return f"pid {value}" if value > 0 else ""
+
+
+def _single_receipt_sender_of(records: Sequence[CondenseRecord]) -> str | None:
+    """Return the clean sender name for a single named peer/hub/bridge receipt.
+
+    Matches Desktop's ``singleReceiptSenderOf`` so collapsed single-receipt
+    segments can display ``Message from <sender>`` directly from server-side
+    condensed history without waiting for raw row expansion.
+    """
+    found: str | None = None
+    receipt_count = 0
+    for rec in records:
+        if rec.kind == "peer":
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            sender = rec.sender or PeerSender()
+            name, _quoted = peer_name(sender)
+            if not name:
+                if sender.model_label:
+                    name = sender.model_label
+                else:
+                    name = _positive_pid_label(sender.pid)
+            found = sender_field(name) or None
+        elif rec.kind == "custom" and rec.custom_type == "hub_message":
+            if rec.receipt is not None and rec.receipt.actor == "operator":
+                return None
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            receipt = rec.receipt
+            if receipt is not None:
+                label = sender_field(receipt.label)
+                sender_name, _quoted = peer_name(receipt.sender)
+                job_id = sender_field(receipt.job_id)
+                found = label or sender_field(sender_name) or job_id or None
+            else:
+                found = None
+        elif rec.kind == "custom" and rec.custom_type == "team_bridge_message":
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            bridge_name = sender_field(rec.bridge_sender)
+            if not bridge_name and rec.receipt is not None:
+                bridge_name = sender_field(rec.receipt.label) or sender_field(
+                    peer_name(rec.receipt.sender)[0]
+                )
+            if not bridge_name and rec.sender is not None:
+                bridge_name = sender_field(peer_name(rec.sender)[0])
+            found = bridge_name or None
+        elif is_internal_episode_origin(rec) or _is_quiet_group_trigger(rec):
+            receipt_count += 1
+            if receipt_count > 1:
+                return None
+            found = None
+    return found if receipt_count == 1 else None
+
+
 def _facts_of(
     rows: Sequence[Row],
     *,
@@ -2133,6 +2228,11 @@ def _facts_of(
                 first_failed_id = row.record.id
     worked = worked_seconds(work_rows)
     duration_s = worked if (head_loaded and worked is not None and worked >= 1) else None
+    receipt_sender = (
+        _single_receipt_sender_of([row.record for row in work_rows])
+        if (not actions and group is None)
+        else None
+    )
     return TurnSummaryFacts(
         duration_s=duration_s,
         actions=len(actions),
@@ -2142,6 +2242,7 @@ def _facts_of(
         count_units=tuple(fold_count_segments(actions)) if actions else (),
         action_buckets=tuple(action_buckets_of(work_rows)),
         group=group,
+        receipt_sender=receipt_sender,
     )
 
 
@@ -2354,6 +2455,7 @@ def _plan_run(
             and facts.actions == 0
             and facts.duration_s is None
             and not collect_segment_intents(seg_rows)
+            and facts.receipt_sender is None
         )
         collapsed_here = fold_eligible and not has_nothing_to_show
         has_in_flight_tool = any(
@@ -2731,6 +2833,7 @@ def durable_record_from_entry(
                 return None
         music = ctype == "job_result" and is_music_receipt(details_map)
         music_refs = _music_receipt_media_refs(details_map) if music else []
+        bridge_sender = _bridge_sender_name(details_map) if ctype == "team_bridge_message" else ""
         lvl = "error" if ctype == "session_incident" else "info"
         return CondenseRecord(
             kind="custom",
@@ -2741,6 +2844,7 @@ def durable_record_from_entry(
             custom_type=ctype,
             text=text,
             level=lvl,
+            bridge_sender=bridge_sender,
             has_music_receipt=music,
             has_media=bool(music_refs),
             media_refs=tuple(music_refs),
@@ -2948,6 +3052,9 @@ class CondensedSegmentSummary:
     # Non-cross-session intent list computed only when ``cross_session_action_count > 0``
     # so ``_segment_to_wire(..., hide_cross_session=True)`` never leaks ``send`` intents.
     non_cross_session_intents: tuple[str, ...] | None = None
+    # Clean sender display name when this collapsed segment holds strictly one named
+    # peer, hub_message, or team_bridge_message receipt with zero tool actions.
+    receipt_sender: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -2993,6 +3100,8 @@ class CondensedSegmentSummary:
         }
         if self.non_cross_session_intents is not None:
             out["non_cross_session_intents"] = list(self.non_cross_session_intents)
+        if self.receipt_sender is not None:
+            out["receipt_sender"] = self.receipt_sender
         return out
 
     @classmethod
@@ -3002,6 +3111,7 @@ class CondensedSegmentSummary:
         intr = raw.get("internal")
         raw_intents = raw.get("intents")
         raw_non_cross_intents = raw.get("non_cross_session_intents")
+        raw_receipt_sender = raw.get("receipt_sender")
         return cls(
             id=str(raw["id"]),
             run_key=str(raw["run_key"]),
@@ -3059,6 +3169,11 @@ class CondensedSegmentSummary:
             non_cross_session_intents=(
                 _dedupe_normalized_intents(raw_non_cross_intents)
                 if isinstance(raw_non_cross_intents, list)
+                else None
+            ),
+            receipt_sender=(
+                sender_field(raw_receipt_sender) or None
+                if isinstance(raw_receipt_sender, str)
                 else None
             ),
         )
@@ -3404,6 +3519,7 @@ def _project_mode_segments(
                 exits_receipt_context=exits_receipt_context,
                 intents=seg_intents,
                 non_cross_session_intents=non_cross_intents,
+                receipt_sender=seg.facts.receipt_sender,
             )
         )
 

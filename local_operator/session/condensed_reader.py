@@ -708,7 +708,7 @@ def _segment_to_wire(
 
     media = _segment_media_payload(seg, raw_by_seq)
     media_count = len(media) if seg.media_seqs else seg.media_count
-    return {
+    wire: dict[str, Any] = {
         "id": seg.id,
         "run_key": seg.run_key,
         "segment_key": seg.segment_key,
@@ -748,6 +748,9 @@ def _segment_to_wire(
         "has_internal_origin": seg.has_internal_origin,
         "exits_receipt_context": seg.exits_receipt_context,
     }
+    if seg.receipt_sender is not None and not (hide_cross_session and seg.has_cross_session):
+        wire["receipt_sender"] = seg.receipt_sender
+    return wire
 
 
 def _raw_run_rows_from_entries(

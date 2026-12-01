@@ -942,6 +942,7 @@ class CollapsedSegment(BaseModel):
     carries_turn_head: bool = False
     has_internal_origin: bool = False
     exits_receipt_context: bool = False
+    receipt_sender: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class HistorySpanPage(BaseModel):

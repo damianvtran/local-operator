@@ -73,10 +73,11 @@ describe("the quiet-group bar", () => {
 		expect(screen.getByText("image unavailable")).toBeTruthy();
 		const hub = {...launch, details: {body, direction: "to_parent", label: "worker", job_id: "job-1"}};
 		view.rerender(<Transcript pid="synthetic" entries={[hub]} />);
-		fireEvent.click(screen.getByText("Hub · From worker").closest("button")!);
+		fireEvent.click(screen.getByText("Message from worker").closest("button")!);
 		expect(screen.getByText((_, node) => node?.tagName === "P" && node.textContent === body)).toBeTruthy();
 		view.rerender(<Transcript pid="synthetic" entries={[{...hub, details: {...hub.details, label: "worker-corrected", expects_reply: true}}]} />);
-		expect(screen.getByText("Hub · From worker-corrected · Reply requested")).toBeTruthy();
+		expect(screen.getByText("Message from worker-corrected")).toBeTruthy();
+		expect(screen.getByText(/Reply requested/)).toBeTruthy();
 		expect(screen.getByText((_, node) => node?.tagName === "P" && node.textContent === body)).toBeTruthy();
 		expect(originalUrl).toHaveBeenCalledWith("synthetic", "source-entry", 2);
 		originalUrl.mockRestore();
@@ -140,9 +141,12 @@ describe("the quiet-group bar", () => {
 		expect(screen.getByText("echo hi")).toBeTruthy();
 	});
 
-	it("leaves a single receipt as its ordinary card", () => {
+	it("leaves a single receipt outside a quiet group as a calm standalone disclosure", () => {
 		render(<Transcript pid="s1" entries={[peer("p1", "only one")]} />);
 		expect(screen.queryByText("Peer messages")).toBeNull();
+		expect(screen.queryByText("only one")).toBeNull();
+		const trigger = screen.getByText("Peer message").closest("button")!;
+		fireEvent.click(trigger);
 		expect(screen.getByText("only one")).toBeTruthy();
 	});
 

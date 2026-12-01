@@ -958,3 +958,203 @@ async def test_sse_snapshot_and_history_pagination_bound_giant_unsettled_session
     assert live_recovered == expected_live_ids
     assert "u-old" in collected_ids and "ans-old" in collected_ids
     assert collected_seg_keys == {"ans-old"}
+
+
+@pytest.mark.asyncio
+async def test_condensed_history_emits_receipt_sender_for_single_receipt_segments_only(
+    tmp_path: Path,
+) -> None:
+    """Real HTTP GET /history?condensed=1 emits receipt_sender on single peer/hub/bridge
+    segments and omits it on multi-receipt, tool-bearing, or non-named segments."""
+    sid = "c0de00000009"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    t = 1_700_060_000.0
+    lines = [
+        _line("u-0", t, "message", {"role": "user", "content": [{"type": "text", "text": "Go"}]}),
+        _line(
+            "ans-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _line(
+            "peer-0",
+            t + 2.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "text": "Status?",
+                    "sender": {"conversation_name": "Release Bot", "pid": "8801"},
+                },
+            },
+        ),
+        _line(
+            "nr-0",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-0",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _line(
+            "u-1",
+            t + 10.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Bridge"}]},
+        ),
+        _line(
+            "ans-1",
+            t + 11.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Listening."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _line(
+            "bridge-1",
+            t + 12.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "team_bridge_message",
+                "details": {
+                    "text": "DM from teammate",
+                    "bridge_receipt": {
+                        "v": 1,
+                        "sender": {"name": "Priya Shah", "kind": "human"},
+                        "conversation": {"kind": "dm"},
+                    },
+                },
+            },
+        ),
+        _line(
+            "nr-1",
+            t + 12.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-1",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _line(
+            "u-2",
+            t + 20.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Hub"}]},
+        ),
+        _line(
+            "ans-2",
+            t + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Standing by."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _line(
+            "hub-2",
+            t + 22.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "Check status",
+                    "direction": "to_parent",
+                    "label": "Worker 1",
+                    "expects_reply": False,
+                    "steer": False,
+                },
+            },
+        ),
+        _line(
+            "nr-2",
+            t + 22.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-2",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _line(
+            "u-3",
+            t + 30.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Work"}]},
+        ),
+        _line(
+            "ac-3",
+            t + 31.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-3", "name": "bash", "arguments": {"cmd": "ls"}}],
+            },
+        ),
+        _line(
+            "tr-3",
+            t + 32.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-3",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 1.2},
+            },
+        ),
+        _line(
+            "ans-3",
+            t + 33.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+    _index_session(tmp_path, sid)
+
+    app, _ = _build_app(tmp_path)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        default_res = (
+            await client.get(f"/v1/desktop/sessions/{sid}/history?condensed=1", headers=AUTH)
+        ).json()["result"]
+        hidden_res = (
+            await client.get(
+                f"/v1/desktop/sessions/{sid}/history?condensed=1&hide_cross_session=1",
+                headers=AUTH,
+            )
+        ).json()["result"]
+
+    assert default_res["condensed_state"] == "indexed"
+    by_first = {seg["first_id"]: seg for seg in default_res["collapsed_segments"]}
+    assert by_first["peer-0"]["receipt_sender"] == "Release Bot"
+    assert by_first["bridge-1"]["receipt_sender"] == "Priya Shah"
+    assert by_first["hub-2"]["receipt_sender"] == "Worker 1"
+    assert "receipt_sender" not in by_first["tool:c-3"]
+
+    by_first_hidden = {seg["first_id"]: seg for seg in hidden_res["collapsed_segments"]}
+    assert "peer-0" not in by_first_hidden
+    assert by_first_hidden["bridge-1"]["receipt_sender"] == "Priya Shah"
+    assert by_first_hidden["hub-2"]["receipt_sender"] == "Worker 1"

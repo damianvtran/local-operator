@@ -9,7 +9,7 @@ import { useScrollCues } from "../lib/use-scroll-cues";
  * Auto-scroll: the view follows the tail only while the user is already at
  * the bottom. Scrolling up to read must never be yanked back by a repaint.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AssistantPart, InlineUiMessages } from "../inline-ui-parts";
 import { AssistantContent } from "./inline-ui";
 import { AskRow } from "./ask-row";
@@ -39,7 +39,14 @@ import {
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
 import type { TranscriptEntry } from "../types";
-import { rowKey } from "../lib/condense-records";
+import {
+	bridgeReceiptSenderOf,
+	cleanReceiptSender,
+	peerPrimaryNameOf,
+	peerSenderNameOf,
+	positivePidLabel,
+	rowKey,
+} from "../lib/condense-records";
 import { firstHistoryCursor, projectionHeadPinned } from "../lib/history-cursor";
 import { UserText } from "./user-text";
 import {
@@ -47,7 +54,7 @@ import {
 	composeCondensedEntries,
 	type CondenseEntry,
 } from "../lib/condense-view";
-import { TurnBar } from "./condense-rows";
+import { CalmReceiptBar, InlineChevron, TurnBar } from "./condense-rows";
 import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
 
 const PAGE = 120;
@@ -125,11 +132,56 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 	);
 }
 
-function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
+const JOB_RESULT_LINE_BREAK = /\r?\n/;
+const JOB_RESULT_LABEL_RE =
+	/^(?:background job|subagent)\s+(['"])([^\n]+?)\1(?:\s+(?:completed|failed|cancelled|paused|finished)\b|\s*[:.\u2014-]|$)/i;
+
+/** Extract a clean job/subagent label from a `job_result` notice (`details.label`
+    or first line `background job '<label>' ...`), handling CRLF and apostrophes. */
+function jobResultLabelOf(entry: TranscriptEntry): string | null {
+	const detailLabel = cleanReceiptSender(entry.details?.label);
+	if (detailLabel) return detailLabel;
+	const trimmed = entry.text.trim();
+	if (!trimmed) return null;
+	const firstLine = trimmed.split(JOB_RESULT_LINE_BREAK, 1)[0] ?? "";
+	const match = JOB_RESULT_LABEL_RE.exec(firstLine);
+	if (!match) return null;
+	const parsed = cleanReceiptSender(match[2]);
+	return parsed || null;
+}
+
+function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	if (customType !== "job_result") return false;
+	if (
+		entry.details?.severity === "error" ||
+		entry.details?.severity === "warning" ||
+		entry.terminal === true
+	) {
+		return false;
+	}
+	if (entry.details?.material === "music") return false;
+	return true;
+}
+
+/** Return an explicit advisory sender name for a hub receipt matching
+    `singleReceiptSenderOf` (`label` -> `peerPrimaryNameOf(sender)` -> `job_id`),
+    or null when unnamed (never inventing hardcoded English "Parent" / "Subagent"). */
+function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
+	const label = cleanReceiptSender(entry.details?.label);
+	if (label) return label;
+	const senderName = peerPrimaryNameOf(entry.details?.sender);
+	if (senderName) return senderName;
+	const jobId = cleanReceiptSender(entry.details?.job_id);
+	return jobId || null;
+}
+
+function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
 	entry: TranscriptEntry;
 	pid: string;
 	condensed?: boolean;
 	liveText?: boolean;
+	insideGroup?: boolean;
 	overlay?: readonly AssistantPart[];
 }) {
 	/* A CHIP NEEDS A SCREEN THAT OWNS ITS ASKS. The context is that screen's
@@ -209,30 +261,96 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 			) : (
 				<div className="min-w-0 rounded-sm border-s-2 border-s-hairline ps-3"><span className="block text-meta text-ink-dim">Subagent</span><p className="text-body-sm text-ink whitespace-pre-wrap break-words">{entry.text}</p>{media}</div>
 			);
-			// A receipt is internal traffic, not a end-aligned human turn. Reuse
-			// the existing disclosure so the full body remains reachable on demand.
+			// A receipt is internal traffic, not an end-aligned human turn.
 			const label = hubReceiptLabel(entry);
 			const intent = [entry.details?.expects_reply === true ? "Reply requested" : "", entry.details?.steer === true ? "Steered" : ""].filter(Boolean);
+			const bodyText = typeof entry.details?.body === "string" ? entry.details.body : entry.text;
+			const isOperatorHub =
+				typeof entry.details?.actor === "string" && entry.details.actor.trim() === "operator";
+			if (!insideGroup && !isOperatorHub) {
+				const explicitSender = hubReceiptExplicitSender(entry);
+				const barLabel = explicitSender
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: explicitSender })
+					: messageRuntime.t("relay.transcript.label.peer");
+				const cleanedLabel = cleanReceiptSender(entry.details?.label);
+				const cleanedJobId = cleanReceiptSender(entry.details?.job_id);
+				const metaParts = [
+					explicitSender ?? "",
+					entry.details?.direction ? `${entry.details.direction}` : "",
+					cleanedJobId && cleanedLabel ? `Job ${cleanedJobId}` : "",
+					...intent,
+				].filter(Boolean);
+				const hasBody = bodyText.trim().length > 0;
+				const hasDetails = metaParts.length > 0 || hasBody || media.length > 0;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="hub">
+						{hasDetails ? (
+							<div className="flex flex-col gap-2">
+								{metaParts.length > 0 ? (
+									<p className="text-meta text-ink-muted">
+										<bdi dir="auto">{metaParts.join(" · ")}</bdi>
+									</p>
+								) : null}
+								{hasBody ? (
+									<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+										<bdi dir="auto">{bodyText}</bdi>
+									</p>
+								) : null}
+								{media.length > 0 ? (
+									<div className="flex flex-wrap gap-1.5">{media}</div>
+								) : null}
+							</div>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			return <Disclosure header={<span className="text-meta text-ink-dim">Hub · From {label}{intent.length ? ` · ${intent.join(" · ")}` : ""}</span>}>
 				<div className="flex flex-col gap-2 ps-3">
 					<p className="text-meta text-ink-muted">{label}{entry.details?.direction ? ` · ${entry.details.direction}` : ""}{entry.details?.job_id && entry.details?.label ? ` · Job ${entry.details.job_id}` : ""}</p>
-					<p className="text-body-sm text-ink whitespace-pre-wrap break-words">{typeof entry.details?.body === "string" ? entry.details.body : entry.text}</p>
+					<p className="text-body-sm text-ink whitespace-pre-wrap break-words">{bodyText}</p>
 					{media}
 				</div>
 			</Disclosure>;
 		}
 		case "peer_message": {
 			/* An inbound message from another local lop session (`lop send`).
-			   It must read as cross-session (not the user's own turn and not a
-			   hub parent): a ↔ glyph and a sender label name who reached in.
-			   The sender fields are advisory, so the label degrades to a bare
-			   "Peer session" when the sender omitted them. */
+			   Standalone receipts use the calm one-line disclosure; inside an
+			   expanded tool/quiet group they keep the technical `↔` row. */
 			const sender = entry.details?.sender ?? {};
+			const primaryName = peerPrimaryNameOf(sender);
+			const pidLabel = positivePidLabel(sender.pid);
+			const modelLabel = cleanReceiptSender(sender.model_label);
 			const parts: string[] = [];
-			if (sender.conversation_name) parts.push(sender.conversation_name);
-			if (sender.pid != null) parts.push(`pid ${sender.pid}`);
-			if (sender.model_label) parts.push(sender.model_label);
+			if (primaryName) parts.push(primaryName);
+			if (pidLabel) parts.push(pidLabel);
+			if (modelLabel) parts.push(modelLabel);
 			const label = parts.length > 0 ? parts.join(" · ") : "Peer session";
+			if (!insideGroup) {
+				const senderName = peerSenderNameOf(sender);
+				const barLabel = senderName
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: senderName })
+					: messageRuntime.t("relay.transcript.label.peer");
+				const hasBody = entry.text.trim().length > 0;
+				const hasDetails = parts.length > 0 || hasBody;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="peer">
+						{hasDetails ? (
+							<>
+								{parts.length > 0 ? (
+									<span className="block text-meta text-ink-dim">
+										<bdi dir="auto">{parts.join(" · ")}</bdi>
+									</span>
+								) : null}
+								{hasBody ? (
+									<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+										<bdi dir="auto">{entry.text}</bdi>
+									</p>
+								) : null}
+							</>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			return (
 				<div className="min-w-0 rounded-md bg-surface px-3 py-1.5">
 					<span className="block text-meta text-ink-dim">↔ {label}</span>
@@ -279,14 +397,44 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 			);
 		case "notice":
 			/* An inbound Team Bridge card keeps its receipt line and, on a relay
-			   that can answer bodies, gains the body panel under it. The panel
-			   renders nothing on an older relay, so that card is unchanged. */
+			   that can answer bodies, gains the body panel under it. Standalone
+			   cards sit behind the calm one-line disclosure so one tap expands
+			   both metadata and the body panel; inside an expanded group they
+			   keep the flat technical notice row. */
 			if (isBridgeCardNotice(entry)) {
-				return (
+				const bridgeContent = (
 					<div className="flex min-w-0 flex-col">
 						<NoticeRow entry={entry} />
 						<BridgeCardBodyPanel pid={pid} entryId={entry.id} />
 					</div>
+				);
+				if (!insideGroup) {
+					const sender = bridgeReceiptSenderOf(entry.details);
+					const barLabel = sender
+						? messageRuntime.t("relay.transcript.tool_group.message_from", { name: sender })
+						: messageRuntime.t("relay.transcript.label.peer");
+					return (
+						<CalmReceiptBar label={barLabel} dataKind="bridge">
+							{bridgeContent}
+						</CalmReceiptBar>
+					);
+				}
+				return bridgeContent;
+			}
+			if (!insideGroup && isCalmJobResultNotice(entry)) {
+				const jobLabel = jobResultLabelOf(entry);
+				const barLabel = jobLabel
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: jobLabel })
+					: messageRuntime.t("relay.transcript.label.job");
+				const hasBody = entry.text.trim().length > 0;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="job">
+						{hasBody ? (
+							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+								<bdi dir="auto">{entry.text}</bdi>
+							</p>
+						) : undefined}
+					</CalmReceiptBar>
 				);
 			}
 			return <NoticeRow entry={entry} />;
@@ -327,7 +475,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
  * competing-patterns defect that rule exists for — so the pending state is said
  * in words and ink, not in motion. */
 function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS,
+	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, insideGroup = false,
 }: {
 	items: readonly CondenseEntry[];
 	liveTextIds: ReadonlySet<string>;
@@ -338,6 +486,7 @@ function CondensedRows({
 	openRuns: ReadonlySet<string>;
 	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => void;
 	activeFallbackElapsedS?: number | null;
+	insideGroup?: boolean;
 }) {
 	return items.map((item) => {
 		if (item.kind === "row") {
@@ -345,13 +494,13 @@ function CondensedRows({
 			const showBeat = beat && item.entry.kind === "assistant" && !item.condensed;
 			return <RowBoundary key={item.key}>
 				<div data-completion-anchor={item.entry.id} data-completion-complete={item.entry.final && item.entry.text_complete === true ? "true" : "false"}>
-					<Entry entry={item.entry} pid={pid} condensed={item.condensed} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
+					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
 				</div>
 				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
-			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} />;
+			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} insideGroup />;
 		return (
 			<TurnBar
 				key={item.key}
@@ -440,35 +589,68 @@ function QuietGroupRow({
 	partial: boolean;
 	children: ReactNode;
 }) {
+	const [open, setOpen] = useState(false);
+	const bodyId = useId();
 	const countTitle = partial
 		? `At least ${group.count} messages — earlier rows are not loaded`
 		: undefined;
+	const clauses = quietGroupClauseFacts(group, { partial }).filter(
+		(fact) => !fact.startsWith("count:"),
+	);
+	const label = quietGroupLabel(group.family);
+	const countText = partial ? `${group.count}+` : `${group.count}`;
+	const summaryText = [label, countText, ...clauses.map(clauseText)].join(" · ");
+	const buttonTitle = countTitle ? `${summaryText} — ${countTitle}` : summaryText;
 	return (
-		<Disclosure
-			header={
-				<span className="flex min-w-0 items-center gap-1 text-meta text-ink-dim">
-					<span className="shrink-0">{quietGroupLabel(group.family)}</span>
-					<span aria-hidden className="shrink-0">·</span>
-					<span className="shrink-0" title={countTitle} aria-label={countTitle}>
-						{partial ? `${group.count}+` : `${group.count}`}
-					</span>
-					{/* The clause set (presence AND order) comes from the SHARED
-					    derivation, never from inline conditions here: the desktop and
-					    the phone disagreed for exactly as long as each decided its own
-					    gate, so the one place that decides is `quietGroupClauseFacts`
-					    - the same function the parity fixture pins. `count:` is the
-					    line's leading number and is not rendered as a clause, so it is
-					    filtered out rather than duplicated. */}
-					{quietGroupClauseFacts(group, { partial })
-						.filter((fact) => !fact.startsWith("count:"))
-						.map((fact) => (
-							<span key={fact}>· {clauseText(fact)}</span>
+		<div data-quiet-group={group.key}>
+			<button
+				type="button"
+				aria-expanded={open}
+				aria-controls={bodyId}
+				title={buttonTitle}
+				onClick={() => setOpen((was) => !was)}
+				className="group lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim transition-colors select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
+			>
+				{/* Block-level `truncate` (never `flex`) restores real CSS
+				    `text-overflow: ellipsis` on narrow viewports; `<bdi dir="auto">`
+				    keeps the English summary clause order natural under RTL locales. */}
+				<span className="block min-w-0 truncate">
+					<bdi dir="auto">
+						<span>{label}</span>
+						<span aria-hidden> · </span>
+						<span title={countTitle} aria-label={countTitle}>
+							{countText}
+						</span>
+						{/* The clause set (presence AND order) comes from the SHARED
+						    derivation, never from inline conditions here: the desktop and
+						    the phone disagreed for exactly as long as each decided its own
+						    gate, so the one place that decides is `quietGroupClauseFacts`
+						    - the same function the parity fixture pins. `count:` is the
+						    line's leading number and is not rendered as a clause, so it is
+						    filtered out rather than duplicated. */}
+						{clauses.map((fact) => (
+							<span key={fact}>
+								{" "}
+								<span>· {clauseText(fact)}</span>
+							</span>
 						))}
+					</bdi>
 				</span>
-			}
-		>
-			{children}
-		</Disclosure>
+				<InlineChevron
+					open={open}
+					className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"
+				/>
+			</button>
+			{open ? (
+				<div
+					id={bodyId}
+					data-tool-group-rail=""
+					className="mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3 py-1"
+				>
+					{children}
+				</div>
+			) : null}
+		</div>
 	);
 }
 
@@ -1055,10 +1237,10 @@ export function Transcript({
 	   the row renderer, so a grouped row and a plain row carry it by
 	   construction — the fold (origin/main) and the quiet groups (S4) cannot
 	   drift on where a beat paints. */
-	const transcriptRow = (entry: TranscriptEntry) => (
+	const transcriptRow = (entry: TranscriptEntry, insideGroup = false) => (
 		<RowBoundary key={entry.id}>
 			<div data-completion-anchor={entry.id} data-completion-complete={entry.final && entry.text_complete === true}>
-				<Entry entry={entry} pid={pid} overlay={overlayFor(entry)} liveText={motion.liveTextIds.has(rowKey(entry))} />
+				<Entry entry={entry} pid={pid} insideGroup={insideGroup} overlay={overlayFor(entry)} liveText={motion.liveTextIds.has(rowKey(entry))} />
 			</div>
 			{(() => {
 				/* The supplement block's seat: under the FINAL answer, outside
@@ -1583,7 +1765,7 @@ export function Transcript({
 							<QuietGroupRow group={item.group} partial={headCut && item.group.rowIds[0] === (merged[0] ? rowKey(merged[0]) : undefined)}>
 								{item.group.rowIds.map((id) => {
 									const member = merged.find((entry) => rowKey(entry) === id);
-									return member ? transcriptRow(member) : null;
+									return member ? transcriptRow(member, true) : null;
 								})}
 							</QuietGroupRow>
 						</RowBoundary>;
