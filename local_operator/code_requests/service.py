@@ -994,6 +994,7 @@ async def refresh_keys(
     *,
     force: bool = False,
     on_changed: Callable[[str], Awaitable[None]] | None = None,
+    session_id: str | None = None,
 ) -> RefreshReport:
     """Fetch ``refs`` under the key locks, writing entries; never raises for a ref.
 
@@ -1042,7 +1043,7 @@ async def refresh_keys(
                     continue
             report.attempted.append(ref.key)
             try:
-                changed = await _fetch_one(config_dir, ref, force=force)
+                changed = await _fetch_one(config_dir, ref, force=force, session_id=session_id)
             except Exception:  # noqa: BLE001 - one ref never fails the pass
                 logger.warning("code-request refresh failed for %s", ref.key, exc_info=True)
                 report.failed[ref.key] = "refresh failed"
@@ -1098,7 +1099,13 @@ async def refresh_session(
 
         report = _merge_reports(
             report,
-            await refresh_keys(config_dir, planned.refs, force=force, on_changed=_touch_index),
+            await refresh_keys(
+                config_dir,
+                planned.refs,
+                force=force,
+                on_changed=_touch_index,
+                session_id=session_id or None,
+            ),
         )
     if session_id:
         attempted_keys = [ref.key for ref in planned.refs]
@@ -1222,7 +1229,9 @@ def schedule_session_refresh(
     return True
 
 
-async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
+async def _fetch_one(
+    config_dir: Any, ref: Ref, *, force: bool = False, session_id: str | None = None
+) -> bool:
     """Fetch one ref under the design's failure policy. Returns whether the row changed.
 
     Never raises for an expected condition: every branch here either writes a
@@ -1251,7 +1260,7 @@ async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
             stored=(prior or {}).get("pieces") or {},
         )
     except ForgeHTTPError as exc:
-        return await _handle_fetch_error(config_dir, ref, prior, exc, token)
+        return await _handle_fetch_error(config_dir, ref, prior, exc, token, session_id=session_id)
     fetch_cache.clear_key_backoff(ref.key)
     fetch_cache.note_host_success(ref.host)
     entry = _build_entry(ref, prior, outcome, adapter)
@@ -1259,7 +1268,11 @@ async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
     try:
         from local_operator.guard.work_runtime import record_attributed_review_cycle
 
-        record_attributed_review_cycle(entry)
+        record_attributed_review_cycle(
+            entry,
+            config_dir=config_dir if session_id else None,
+            session_id=session_id,
+        )
     except Exception:  # noqa: BLE001 -- Guard telemetry never fails forge refreshes
         pass
     return bool(outcome.pieces)
@@ -1271,6 +1284,8 @@ async def _handle_fetch_error(
     prior: Mapping[str, Any] | None,
     exc: ForgeHTTPError,
     token: Token,
+    *,
+    session_id: str | None = None,
 ) -> bool:
     """The failure policy, one branch per ``kind`` (design §D.4)."""
     if exc.kind == "unauthorized":
@@ -1312,7 +1327,9 @@ async def _handle_fetch_error(
                 )
                 fetch_cache.note_key_failure(ref.key)
                 return changed
-            return await _handle_fetch_error(config_dir, ref, prior, second, fresh)
+            return await _handle_fetch_error(
+                config_dir, ref, prior, second, fresh, session_id=session_id
+            )
         fetch_cache.clear_key_backoff(ref.key)
         fetch_cache.note_host_success(ref.host)
         entry = _build_entry(ref, prior, outcome, adapter)
@@ -1320,7 +1337,11 @@ async def _handle_fetch_error(
         try:
             from local_operator.guard.work_runtime import record_attributed_review_cycle
 
-            record_attributed_review_cycle(entry)
+            record_attributed_review_cycle(
+                entry,
+                config_dir=config_dir if session_id else None,
+                session_id=session_id,
+            )
         except Exception:  # noqa: BLE001 -- Guard telemetry never fails forge refreshes
             pass
         return bool(outcome.pieces)

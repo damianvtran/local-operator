@@ -558,7 +558,6 @@ def send_report(
 ) -> dict[str, Any]:
     """``POST /v1/desktop/guard/reports/send``: deliberate settings-only one-shot signed send."""
 
-    from local_operator.guard.consent import default_transport
     from local_operator.guard.reports import GuardReportRefused, send_settings_report
 
     _require_available(root)
@@ -571,7 +570,7 @@ def send_report(
             capability=can_answer,
             signature=None,
             surface=surface_name,
-            transport=lambda: default_transport(root),
+            transport=None,
         )
     except GuardReportRefused as exc:
         raise _engine(exc) from None
@@ -669,24 +668,28 @@ def mark_session_private(root: Path, session_id: str) -> dict[str, Any]:
         raise GuardRefusal(status_code, exc.code, str(exc)) from None
 
 
-def finish_session(root: Path, session_id: str) -> dict[str, Any]:
+def finish_session(root: Path, session_id: str, *, can_answer: bool) -> dict[str, Any]:
     """``POST /v1/desktop/guard/sessions/{session_id}/finish``: seal, check, promote & upload."""
 
-    from local_operator.guard.consent import default_transport
     from local_operator.guard.session_scope import SessionScopeError
     from local_operator.guard.work_runtime import finish_work_session
 
-    def _transport_factory():
-        client = default_transport(root)
-        if client is None:
-            return None
-        return (client, _resolved_account_id(root))
+    _require_available(root)
+    if not can_answer:
+        raise GuardRefusal(
+            409,
+            "guard_answer_not_admitted",
+            "Finishing a Guard work session is answered by a person, not an agent-driven backend.",
+        )
 
     try:
+        # Leave transport_factory=None so WorkV2Uploader derives the live bearer
+        # account strictly from eligibility.person_client(root) — never from
+        # cached org_catalogue.json (S-3 / MAJOR-3).
         return finish_work_session(
             root,
             session_id,
-            transport_factory=_transport_factory,
+            transport_factory=None,
         )
     except SessionScopeError as exc:
         status_code = 404 if exc.code == "session_not_found" else 409

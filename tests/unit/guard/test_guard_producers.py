@@ -295,6 +295,7 @@ def _seeded(
     store = MemoryKeyStore()
     host = _grant(root, fx, store, ["decisions"], tenant=tenant)
     team_id, policy_gen, install_id = _make_team_and_session(root, host, tenant=tenant)
+    assert SS.seal_work_session(root, "sess_1")
     Q.GuardV2Queue(root).promote(
         account_id=ACCOUNT,
         tenant_id=tenant,
@@ -1067,6 +1068,7 @@ def test_a_tampered_v2_queue_row_is_never_signed_and_does_not_take_the_batch_wit
     store = MemoryKeyStore()
     host = _grant(root, fx, store, ["task_time"])
     team_id, policy_gen, install_id = _make_team_and_session(root, host)
+    assert SS.seal_work_session(root, "sess_1")
     t1 = act.TaskTimeRecord("coder", "done", "1m_5m", day=YESTERDAY)
     t2 = act.TaskTimeRecord("reviewer", "done", "5m_15m", day=YESTERDAY)
     queue = Q.GuardV2Queue(root)

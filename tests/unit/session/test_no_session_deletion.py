@@ -5282,6 +5282,18 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<config_dir>/wakes/goals/.indexed-v1; never under sessions/.",
     ),
     (
+        "local_operator/guard/session_scope.py::_atomic_write_binding",
+        "os.replace",
+        "Atomically publishes this call's sibling .guard-work-scope.*.tmp FILE onto "
+        "sessions/<id>/.guard-work-scope.json inside a verified dir_fd; never removes a session.",
+    ),
+    (
+        "local_operator/guard/session_scope.py::_atomic_write_binding",
+        "os.unlink",
+        "Removes only this call's own failed .guard-work-scope.*.tmp FILE after a failed "
+        "atomic write; unlink refuses directories and never removes a session.",
+    ),
+    (
         "local_operator/wakes/goals.py::backfill_goal_index",
         "os.unlink",
         "Removes only this call's failed mkstemp .indexed.*.tmp FILE under "

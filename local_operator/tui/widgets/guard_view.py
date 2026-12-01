@@ -46,6 +46,7 @@ non-Team account.
 from __future__ import annotations
 
 import asyncio
+import shlex
 import socket
 import time
 from collections.abc import Callable, Mapping
@@ -850,31 +851,59 @@ def load_trial_eligibility(config_dir: Path | str) -> Mapping[str, Any] | None:
 
 WORK_SHARE_STATUS_LABELS: Mapping[str, str] = {
     "unshared": "Unshared",
-    "eligible": "Work session active",
-    "checking": "Checking locally…",
+    "eligible": "Eligible",
+    "checking": "Finished · Checking on this device.",
     "queued": "Finished · Checked; waiting to send",
     "shared": "Usage data shared",
     "not_shared": "Not shared",
-    "private": "Private (never shared)",
+    "private": "Private · Never shared",
 }
+
+_LOCAL_CHECKER_LABELS: Mapping[str, str] = {
+    "local_llm": "Local model on this device (zero remote egress)",
+    "deterministic": "Local rules only (on this device)",
+    "unavailable": "Unavailable (sessions stay unshared)",
+}
+
+_WORK_REPORT_KINDS: tuple[tuple[str, str], ...] = (
+    ("credential_exposure", "Suspected exposed credential"),
+    ("excessive_guardrail", "Over-blocking guardrail"),
+    ("other", "Other"),
+)
 
 
 def format_work_status(status: Mapping[str, Any]) -> str:
-    """Render an honest one-line status for ``/guard work finish`` and session notices."""
+    """Render an honest one-line status for ``/guard work finish`` and status indicators."""
 
     state = str(status.get("share_state") or "unshared")
-    label = WORK_SHARE_STATUS_LABELS.get(state, state)
-    if status.get("sealed") and state == "shared":
-        return f"Finished · {label} (read-only)"
-    if status.get("sealed") and state == "not_shared":
-        return f"Finished · {label} (read-only)"
-    if status.get("sealed") and state == "queued":
-        return f"{label} (read-only)"
-    return label
+    org_name = str(status.get("org_name") or "").strip()
+    sealed = bool(status.get("sealed"))
+    if state == "eligible":
+        return f"Eligible · {org_name}" if org_name else "Eligible"
+    if state == "checking":
+        return "Finished · Checking on this device."
+    if state == "shared":
+        base = f"Usage data shared with {org_name}" if org_name else "Usage data shared"
+        return f"Finished · {base} (read-only)" if sealed else base
+    if state == "not_shared":
+        return "Finished · Not shared (read-only)" if sealed else "Not shared"
+    if state == "queued":
+        return (
+            "Finished · Checked; waiting to send (read-only)"
+            if sealed
+            else "Finished · Checked; waiting to send"
+        )
+    if state == "private":
+        return "Private · Never shared"
+    return WORK_SHARE_STATUS_LABELS.get(state, state)
 
 
 def parse_guard_work_command(arg: str) -> tuple[str, list[str]]:
     """Parse ``/guard ...`` arguments into ``(verb, rest)``.
+
+    Uses ``shlex.split`` (falling back to whitespace splitting on unclosed
+    quotes) so multi-word org and team names such as ``"Acme Corp"`` work
+    cleanly.
 
     Supported forms:
     - ``""`` -> ``("screen", [])``
@@ -888,7 +917,13 @@ def parse_guard_work_command(arg: str) -> tuple[str, list[str]]:
     - ``"work toggle <org> <team>"`` -> ``("work_toggle", [...])``
     """
 
-    tokens = [tok for tok in (arg or "").strip().split() if tok]
+    raw = (arg or "").strip()
+    if not raw:
+        return "screen", []
+    try:
+        tokens = [tok for tok in shlex.split(raw) if tok]
+    except ValueError:
+        tokens = [tok for tok in raw.split() if tok]
     if not tokens:
         return "screen", []
     if tokens[0].lower() != "work":
@@ -919,6 +954,10 @@ class GuardWorkScreen(ModalScreen[str]):
         self._clock = clock
         self._armed_at = 0.0
         self._message = ""
+        self._busy = False
+        self._focus_id = "guard-work-close"
+        self._report_step = False
+        self._report_kind = "credential_exposure"
         self._tenant: str | None = None
         self._scope: dict[str, Any] | None = None
         self._orgs: list[surface.OrgState] = []
@@ -940,9 +979,36 @@ class GuardWorkScreen(ModalScreen[str]):
             self._tenant = sharing.tenant
         self._scope = _dg.work_scope(self._config_dir, self._tenant)
 
+    def _org_label(self) -> str:
+        if self._tenant is None:
+            return ""
+        return next((o.org for o in self._orgs if o.tenant == self._tenant), self._tenant)
+
+    def _screen_title(self) -> str:
+        if self._report_step and self._tenant is not None:
+            return f"Send a report to {self._org_label()}"
+        return "Radient Guard · Work sessions"
+
+    def _footer_button_count(self) -> int:
+        if self._report_step:
+            return 2
+        count = 1  # Close
+        if len(self._orgs) > 1:
+            count += 1
+        if self._scope is not None and self._scope.get("available"):
+            if self._scope.get("paused"):
+                if self._capable:
+                    count += 1
+            else:
+                count += 1
+            if self._capable:
+                count += 1
+        return count
+
     def compose(self) -> ComposeResult:
+        busy = self._busy
         with Container(classes="guard-card"):
-            yield Static("Radient Guard · Work sessions", id="guard-title", markup=False)
+            yield Static(self._screen_title(), id="guard-title", markup=False)
             with VerticalScroll(id="guard-body", classes="gap-above"):
                 if self._message:
                     yield Static(Content(self._message), classes="guard-line", markup=False)
@@ -960,23 +1026,71 @@ class GuardWorkScreen(ModalScreen[str]):
                         classes="guard-line",
                         markup=False,
                     )
-                else:
-                    org_label = next(
-                        (o.org for o in self._orgs if o.tenant == self._tenant), self._tenant
+                elif self._report_step:
+                    org_label = self._org_label()
+                    yield Static(
+                        Content(f"Send a deliberate one-shot report directly to {org_label}."),
+                        classes="guard-line",
+                        markup=False,
                     )
+                    yield Static(
+                        Content(
+                            "No session text, prompts, files, or details are sent — "
+                            "only the selected category."
+                        ),
+                        classes="guard-line",
+                        markup=False,
+                    )
+                    yield Static(Content(""), classes="guard-line", markup=False)
+                    for kind_key, kind_label in _WORK_REPORT_KINDS:
+                        mark = "(•)" if self._report_kind == kind_key else "( )"
+                        yield Button(
+                            Content(f"{mark} {kind_label}"),
+                            id=f"guard-work-kind-{kind_key}",
+                            classes="guard-work-team",
+                            disabled=busy,
+                        )
+                else:
+                    org_label = self._org_label()
+                    available = bool(self._scope.get("available"))
                     status_label = (
                         "Paused"
                         if self._scope.get("paused")
-                        else ("Active" if self._scope.get("available") else "Unavailable")
+                        else ("Active" if available else "Unavailable")
                     )
-                    checker = str(self._scope.get("local_checker_status") or "deterministic")
+                    checker_raw = str(self._scope.get("local_checker_status") or "deterministic")
+                    checker_label = _LOCAL_CHECKER_LABELS.get(checker_raw, checker_raw)
                     yield Static(
                         Content(f"Organization: {org_label} ({status_label})"),
                         classes="guard-line",
                         markup=False,
                     )
+                    if not available:
+                        reason = str(self._scope.get("unavailable_reason") or "not_sharing")
+                        reason_copy = {
+                            "namespace_reset_pending": (
+                                "Radient Guard is resetting for this org; sharing is unavailable."
+                            ),
+                            "store_damaged": (
+                                "Local Guard state could not be read safely; sharing is disabled."
+                            ),
+                        }.get(
+                            reason,
+                            "Sharing is not currently active for this organization.",
+                        )
+                        yield Static(Content(reason_copy), classes="guard-line", markup=False)
                     yield Static(
-                        Content(f"Local checker: {checker}"),
+                        Content(f"Local checker: {checker_label}"),
+                        classes="guard-line",
+                        markup=False,
+                    )
+                    yield Static(Content(""), classes="guard-line", markup=False)
+                    yield Static(
+                        Content(
+                            "Only sessions you start for a selected work team and finish are "
+                            "checked on this device. Unshared, private, and temporary sessions "
+                            "are never shared."
+                        ),
                         classes="guard-line",
                         markup=False,
                     )
@@ -991,63 +1105,191 @@ class GuardWorkScreen(ModalScreen[str]):
                         )
                     else:
                         yield Static(
-                            Content("Work teams (only explicitly selected teams can share):"),
+                            Content(f"Work teams ({len(selected)} selected; unshared by default):"),
                             classes="guard-line",
                             markup=False,
                         )
                         for idx, team in enumerate(teams):
                             mark = "[x]" if team["id"] in selected else "[ ]"
                             suffix = " · needs re-select" if team.get("needs_reselect") else ""
-                            src = team.get("source", "local")
+                            src = "org team" if team.get("source") == "org" else "local team"
                             label = f"{mark} {team['name']} ({src}){suffix}"
                             if self._capable and not team.get("needs_reselect"):
-                                yield Button(label, id=f"guard-work-team-{idx}")
+                                yield Button(
+                                    Content(label),
+                                    id=f"guard-work-team-{idx}",
+                                    classes="guard-work-team",
+                                    disabled=busy or not available,
+                                )
                             else:
                                 yield Static(
                                     Content(f"  {label}"), classes="guard-line", markup=False
                                 )
             with Horizontal(id="guard-buttons", classes="gap-above"):
-                yield Button(_t(_keys.screen_close()), id="guard-work-close")
-                if self._scope is not None and self._scope.get("available"):
-                    if self._scope.get("paused"):
-                        if self._capable:
-                            yield Button("Resume sharing", id="guard-work-resume")
-                    else:
-                        yield Button("Pause sharing", id="guard-work-pause", classes="guard-danger")
+                if self._report_step:
+                    yield Button(
+                        Content("Cancel"),
+                        id="guard-work-report-cancel",
+                        disabled=busy,
+                    )
                     if self._capable:
-                        yield Button("Send report: credential", id="guard-work-report-cred")
-                        yield Button("Send report: guardrail", id="guard-work-report-guardrail")
+                        yield Button(
+                            Content("Send report"),
+                            id="guard-work-report-confirm",
+                            disabled=busy,
+                        )
+                else:
+                    yield Button(
+                        Content(_t(_keys.screen_close())),
+                        id="guard-work-close",
+                        disabled=busy,
+                    )
+                    if len(self._orgs) > 1 and self._tenant is not None:
+                        org_idx = next(
+                            (i for i, o in enumerate(self._orgs) if o.tenant == self._tenant),
+                            0,
+                        )
+                        yield Button(
+                            Content(f"Switch org ({org_idx + 1}/{len(self._orgs)})"),
+                            id="guard-work-next-org",
+                            disabled=busy,
+                        )
+                    if self._scope is not None and self._scope.get("available"):
+                        if self._scope.get("paused"):
+                            if self._capable:
+                                yield Button(
+                                    Content("Resume sharing"),
+                                    id="guard-work-resume",
+                                    disabled=busy,
+                                )
+                        else:
+                            yield Button(
+                                Content("Pause sharing"),
+                                id="guard-work-pause",
+                                classes="guard-danger",
+                                disabled=busy,
+                            )
+                        if self._capable:
+                            yield Button(
+                                Content("Send a report…"),
+                                id="guard-work-report-open",
+                                disabled=busy,
+                            )
+
+    def _fit(self, size: Size) -> None:
+        """Fit ``#guard-body`` and stack footer buttons on narrow terminals (T-1)."""
+
+        gutter = self.styles.gutter
+        width = max(1, size.width - gutter.width)
+        height = max(1, size.height - gutter.height)
+        inner = max(10, min(_CARD_WIDTH, int(width * 0.95)) - _CARD_PAD_X)
+        narrow = inner < 66
+        buttons = self.query("#guard-buttons")
+        if buttons:
+            buttons.first().set_class(narrow, "guard-buttons-narrow")
+        btn_rows = (self._footer_button_count() * 4) if narrow else 3
+        rows = _CARD_PAD_Y + 2 + btn_rows + len(Content(self._screen_title()).wrap(inner))
+        budget = max(3, int(height * _CARD_SHARE) - rows)
+        found = self.query("#guard-body")
+        if found:
+            found.first().styles.max_height = budget
+
+    def _restore_focus(self) -> None:
+        fallback = "guard-work-report-cancel" if self._report_step else "guard-work-close"
+        for target_id in (self._focus_id, fallback, "guard-work-close"):
+            found = self.query(f"#{target_id}")
+            if found:
+                btn = found.first(Button)
+                if not btn.disabled:
+                    btn.focus()
+                    return
 
     def on_mount(self) -> None:
+        self._fit(self.app.size)
         self._armed_at = self._clock() + DEBOUNCE_S
-        found = self.query("#guard-work-close")
-        if found:
-            found.first(Button).focus()
+        self._restore_focus()
+
+    def on_resize(self, event: Resize) -> None:
+        self._fit(event.size)
 
     def action_close(self) -> None:
+        if self._busy:
+            return
+        if self._report_step:
+            self._report_step = False
+            self._focus_id = "guard-work-report-open"
+            self.run_worker(self._rerender(), exclusive=True, group="guard-work-ui")
+            return
         self.dismiss("close")
+
+    def _show_working(self, status_text: str) -> None:
+        for button in self.query(Button):
+            button.disabled = True
+        found = self.query("#guard-body")
+        if found:
+            found.first().mount(
+                Static(Content(status_text), classes="guard-line", markup=False),
+                before=0,
+            )
 
     async def _rerender(self) -> None:
         self._load_work()
         await self.recompose()
+        self._fit(self.app.size)
         self._armed_at = self._clock() + DEBOUNCE_S
+        self._restore_focus()
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
-        if self._clock() < self._armed_at:
+        if self._busy or self._clock() < self._armed_at:
             return
         bid = event.button.id or ""
         if bid == "guard-work-close":
             self.action_close()
             return
+        if bid == "guard-work-next-org" and len(self._orgs) > 1:
+            idx = next((i for i, o in enumerate(self._orgs) if o.tenant == self._tenant), 0)
+            self._tenant = self._orgs[(idx + 1) % len(self._orgs)].tenant
+            self._message = ""
+            self._focus_id = "guard-work-next-org"
+            await self._rerender()
+            return
+        if bid == "guard-work-report-open":
+            self._report_step = True
+            self._message = ""
+            self._focus_id = "guard-work-report-cancel"
+            await self._rerender()
+            return
+        if bid == "guard-work-report-cancel":
+            self._report_step = False
+            self._message = ""
+            self._focus_id = "guard-work-report-open"
+            await self._rerender()
+            return
+        if bid.startswith("guard-work-kind-"):
+            kind_key = bid.removeprefix("guard-work-kind-")
+            if any(k == kind_key for k, _ in _WORK_REPORT_KINDS):
+                self._report_kind = kind_key
+                self._focus_id = bid
+                await self._rerender()
+            return
         if self._tenant is None or self._scope is None:
             return
         from local_operator.server.utils import desktop_guard as _dg
 
+        self._focus_id = bid
+        self._busy = True
+        working_msg = {
+            "guard-work-pause": "Pausing… · Confirming that the host has stopped new sends",
+            "guard-work-resume": "Resuming sharing for future work sessions…",
+            "guard-work-report-confirm": "Sending report…",
+        }.get(bid, "Saving work-team selection…")
+        self._show_working(working_msg)
         try:
             if bid == "guard-work-pause":
                 await asyncio.to_thread(_dg.pause_work_scope, self._config_dir, self._tenant)
                 self._message = "Work-session sharing paused; pending queue discarded."
+                self._focus_id = "guard-work-resume" if self._capable else "guard-work-close"
             elif bid == "guard-work-resume":
                 await asyncio.to_thread(
                     _dg.resume_work_scope,
@@ -1056,6 +1298,7 @@ class GuardWorkScreen(ModalScreen[str]):
                     can_answer=self._capable,
                 )
                 self._message = "Work-session sharing resumed for new work sessions."
+                self._focus_id = "guard-work-pause"
             elif bid.startswith("guard-work-team-"):
                 idx = int(bid.rsplit("-", 1)[1])
                 teams = list(self._scope.get("teams") or [])
@@ -1063,7 +1306,7 @@ class GuardWorkScreen(ModalScreen[str]):
                     tid = str(teams[idx]["id"])
                     selected = list(self._scope.get("selected_team_ids") or [])
                     if tid in selected:
-                        selected.remove(tid)
+                        selected = [item for item in selected if item != tid]
                     else:
                         selected.append(tid)
                     await asyncio.to_thread(
@@ -1074,25 +1317,28 @@ class GuardWorkScreen(ModalScreen[str]):
                         can_answer=self._capable,
                     )
                     self._message = f"Updated work team selection ({len(selected)} selected)."
-            elif bid in ("guard-work-report-cred", "guard-work-report-guardrail"):
-                kind = (
-                    "credential_exposure"
-                    if bid == "guard-work-report-cred"
-                    else "excessive_guardrail"
-                )
+            elif bid == "guard-work-report-confirm":
                 receipt = await asyncio.to_thread(
                     _dg.send_report,
                     self._config_dir,
                     self._tenant,
-                    kind,
+                    self._report_kind,
                     can_answer=self._capable,
                     surface_name="tui",
                 )
-                self._message = f"Report sent ({kind}, receipt {receipt['receipt_id']})."
+                kind_label = next(
+                    (lbl for k, lbl in _WORK_REPORT_KINDS if k == self._report_kind),
+                    self._report_kind,
+                )
+                self._report_step = False
+                self._focus_id = "guard-work-close"
+                self._message = f"Report sent ({kind_label}, receipt {receipt['receipt_id']})."
         except _dg.GuardRefusal as exc:
             self._message = exc.message
         except Exception:  # noqa: BLE001
             self._message = _t(_keys.screen_failed())
+        finally:
+            self._busy = False
         await self._rerender()
 
 

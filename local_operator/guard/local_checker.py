@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,7 +44,12 @@ import httpx
 
 from local_operator.session import temporary as _temp
 
-from .session_scope import WorkSessionBinding, read_work_binding
+from ._sqlite import GuardStoreRefused
+from .session_scope import (
+    WorkSessionBinding,
+    _extract_block_text_and_binary,
+    read_work_binding,
+)
 from .work_scope import WorkScopeRefused, WorkScopeStore, validate_loopback_ollama_url
 
 logger = logging.getLogger(__name__)
@@ -211,31 +217,44 @@ def _extract_message_texts(
 
     texts: list[str] = []
     has_binary = False
-    for msg in messages:
-        if not isinstance(msg, Mapping):
+    for raw_msg in messages:
+        if not isinstance(raw_msg, Mapping):
             has_binary = True
             continue
-        if msg.get("has_binary") or msg.get("images") or msg.get("audio") or msg.get("documents"):
+        msg = raw_msg["payload"] if isinstance(raw_msg.get("payload"), Mapping) else raw_msg
+        if (
+            msg.get("has_binary")
+            or msg.get("images")
+            or msg.get("audio")
+            or msg.get("documents")
+            or msg.get("attachments")
+        ):
             has_binary = True
         if isinstance(msg.get("text"), str):
             texts.append(msg["text"])
             continue
+        parts: list[str] = []
         content = msg.get("content")
         if isinstance(content, str):
-            texts.append(content)
+            parts.append(content)
         elif isinstance(content, list):
-            parts: list[str] = []
             for part in content:
                 if not isinstance(part, Mapping):
-                    continue
-                ptype = str(part.get("type") or "")
-                if ptype in ("text", "output_text", "input_text"):
-                    txt = part.get("text")
-                    if isinstance(txt, str):
-                        parts.append(txt)
-                elif ptype in ("image", "image_url", "audio", "file", "document", "binary"):
                     has_binary = True
-            texts.append("\n".join(parts))
+                    continue
+                part_texts, part_binary = _extract_block_text_and_binary(part)
+                parts.extend(part_texts)
+                if part_binary:
+                    has_binary = True
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if isinstance(tc, Mapping):
+                    tc_texts, tc_binary = _extract_block_text_and_binary(tc)
+                    parts.extend(tc_texts)
+                    if tc_binary:
+                        has_binary = True
+        texts.append("\n".join(parts))
     return texts, has_binary
 
 
@@ -251,14 +270,15 @@ def _loopback_client(timeout_s: float) -> httpx.Client:
         timeout=timeout_s,
         follow_redirects=False,
         trust_env=False,
+        mounts={},
     )
 
 
 def _probe_loopback_ollama(base_url: str, preferred_model: str = "") -> str | None:
     """Return a usable local model name from a loopback Ollama server, or ``None``.
 
-    Validates ``base_url`` strictly to ``http://127.0.0.1:<port>`` or
-    ``http://localhost:<port>`` before opening any socket.
+    Validates ``base_url`` strictly to a pinned loopback IP before opening any
+    socket, and verifies ``preferred_model`` actually exists in ``/api/tags``.
     """
 
     safe_url = validate_loopback_ollama_url(base_url)
@@ -289,7 +309,8 @@ def _probe_loopback_ollama(base_url: str, preferred_model: str = "") -> str | No
         for name in names:
             if name.split(":", 1)[0] == preferred_model:
                 return name
-        return preferred_model
+        # Configured model is NOT present on this loopback server: fail closed.
+        return None
     # Pick smallest local model by reported size when available.
     sized = [
         (int(m.get("size") or 0), str(m["name"]))
@@ -300,13 +321,17 @@ def _probe_loopback_ollama(base_url: str, preferred_model: str = "") -> str | No
     return sized[0][1] if sized else names[0]
 
 
-def _redact_for_local_llm(texts: Sequence[str]) -> str:
-    """Build a bounded excerpt for the loopback-only classifier."""
+def _redact_for_local_llm(texts: Sequence[str]) -> str | None:
+    """Join session text for the loopback classifier, returning ``None`` if over budget.
+
+    Never truncates the middle: omitting text could hide personal content from
+    Stage 2 and let a session pass as ``work_only``. Over-budget sessions fail
+    closed as ``uncertain`` (MAJOR-5).
+    """
 
     joined = "\n---\n".join(t for t in texts if t)
     if len(joined) > MAX_LLM_EXCERPT_CHARS:
-        half = MAX_LLM_EXCERPT_CHARS // 2
-        joined = joined[:half] + "\n...[truncated]...\n" + joined[-half:]
+        return None
     return joined
 
 
@@ -319,6 +344,8 @@ def _classify_with_loopback_llm(
     if not safe_url:
         return LocalCheckResult(VERDICT_UNCERTAIN, "local_llm_invalid_url", "local_llm")
     excerpt = _redact_for_local_llm(texts)
+    if excerpt is None:
+        return LocalCheckResult(VERDICT_UNCERTAIN, "local_llm_exceeds_budget", "local_llm")
     body = {
         "model": model,
         "stream": False,
@@ -432,12 +459,15 @@ def check_session(
         return LocalCheckResult(VERDICT_EXCLUDED, "binding_mismatch", "deterministic")
 
     store = WorkScopeStore(root)
-    eligible, _gen, _name = store.is_team_eligible(
-        binding.account_id,
-        binding.tenant_id,
-        binding.team_id,
-        expected_policy_gen=binding.policy_gen,
-    )
+    try:
+        eligible, _gen, _name = store.is_team_eligible(
+            binding.account_id,
+            binding.tenant_id,
+            binding.team_id,
+            expected_policy_gen=binding.policy_gen,
+        )
+    except (WorkScopeRefused, GuardStoreRefused, sqlite3.Error, OSError):
+        return LocalCheckResult(VERDICT_UNCERTAIN, "store_unreadable", "deterministic")
     if not eligible:
         return LocalCheckResult(VERDICT_EXCLUDED, "authority_revoked_or_paused", "deterministic")
 
@@ -465,7 +495,10 @@ def check_session(
     if not enable_loopback_llm:
         return LocalCheckResult(VERDICT_WORK_ONLY, "ok", "deterministic")
 
-    cfg = store.local_checker_config()
+    try:
+        cfg = store.local_checker_config()
+    except (WorkScopeRefused, GuardStoreRefused, sqlite3.Error, OSError):
+        return LocalCheckResult(VERDICT_UNCERTAIN, "store_unreadable", "deterministic")
     try:
         configured_url = validate_loopback_ollama_url(cfg.ollama_url) if cfg.ollama_url else ""
     except WorkScopeRefused:

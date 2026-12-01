@@ -71,7 +71,7 @@ BATCH_SIGNING_DOMAIN: Final = b"radient-guard-batch-v2\x00"
 
 TRACE_SCHEMA: Final = "guard_trace_v2"
 TRACE_SIGNING_DOMAIN: Final = b"radient-guard-trace-v2\x00"
-MAX_TRACES_PER_BATCH: Final = 64
+MAX_TRACES_PER_BATCH: Final = 16
 
 REPORT_ACTION_SCHEMA: Final = "guard_report_action_v2"
 REPORT_ACTION_SIGNING_DOMAIN: Final = b"radient-guard-report-action-v2\x00"
@@ -471,7 +471,9 @@ def build_trace_payload(
     """Build a signed ``guard_trace_v2`` payload for ``POST /v1/guard/traces``."""
 
     if not traces or len(traces) > MAX_TRACES_PER_BATCH:
-        raise ValueError("guard trace batch must contain between 1 and 64 traces")
+        raise ValueError(
+            f"guard trace batch must contain between 1 and {MAX_TRACES_PER_BATCH} traces"
+        )
     clean: list[dict[str, Any]] = []
     for trace in traces:
         if not validate_trace_record(trace):
@@ -572,7 +574,6 @@ def sign_report_action(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
 
 def build_report_consume_payload(
     *,
-    tenant: str,
     install_id: str,
     action_id: str,
     digest: str,
@@ -581,7 +582,12 @@ def build_report_consume_payload(
     namespace_epoch: int | None = None,
     nonce: str | None = None,
 ) -> dict[str, Any]:
-    """Build ``guard_report_consume_v2`` payload for ``POST /v1/guard/report-actions/consume``."""
+    """Build ``guard_report_consume_v2`` payload for ``POST /v1/guard/report-actions/consume``.
+
+    Matches ``agent-server`` ``ConsumePayloadV2`` (``DecodeStrict``): carries no
+    ``tenant`` field because ``action_id`` + ``digest`` already bind the tenant
+    server-side.
+    """
 
     if not isinstance(action_id, str) or not action_id:
         raise ValueError("report consume requires action_id")
@@ -589,7 +595,6 @@ def build_report_consume_payload(
         raise ValueError("report consume requires digest")
     payload: dict[str, Any] = {
         "schema": REPORT_CONSUME_SCHEMA,
-        "tenant": tenant,
         "install_id": install_id,
         "action_id": action_id,
         "digest": digest,

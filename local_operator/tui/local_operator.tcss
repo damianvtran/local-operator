@@ -3850,12 +3850,12 @@ AskPickerScreen .ask-picker {
  * beyond that, so the title and the buttons are always on screen. Opened only
  * by `/guard`, never by a prompt's arrival, so it can never sit inside a
  * running turn. */
-GuardScreen {
+GuardScreen, GuardWorkScreen {
     align: center middle;
     background: $lo-sunken;
 }
 
-GuardScreen .guard-card {
+GuardScreen .guard-card, GuardWorkScreen .guard-card {
     width: 86;
     max-width: 95%;
     height: auto;
@@ -3863,6 +3863,34 @@ GuardScreen .guard-card {
     background: $lo-overlay;
     padding: 1 2;
     layout: vertical;
+}
+
+.guard-work-team {
+    width: 100%;
+    margin-top: 1;
+    background: $lo-raised;
+    color: $lo-fg;
+    border: tall $lo-edge;
+    content-align: left middle;
+}
+
+.guard-work-team:focus {
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+    border: tall $lo-fg;
+}
+
+#guard-buttons.guard-buttons-narrow {
+    layout: vertical;
+    align-horizontal: left;
+}
+
+#guard-buttons.guard-buttons-narrow Button {
+    margin-left: 0;
+    margin-top: 1;
+    width: 100%;
 }
 
 #guard-title {

@@ -136,7 +136,10 @@ class _GuardV2Server:
         self.revokes: list[dict[str, Any]] = []
         self.pending_actions: dict[str, dict[str, Any]] = {}
         self.trace_replies: list[tuple[int, dict[str, Any]]] = []
-        self.report_deadline_override: float | None = None
+        self.report_deadline_override: Any = None
+        self.report_epoch_override: Any = None
+        self.insights_url_override: str | None = None
+        self.on_report_action_created: Any = None
         self._action_seq = 0
 
         owner = self
@@ -182,6 +185,9 @@ class _GuardV2Server:
                 body = self._read_json()
                 if parsed.path == "/v1/guard/consents":
                     payload = body["payload"]
+                    # BLOCKER-3: agent-server GrantPayload rejects unknown fields
+                    # (no namespace_epoch).
+                    assert "namespace_epoch" not in payload
                     with owner.lock:
                         if "enroll" in payload:
                             pub_raw = _b64_decode(payload["enroll"]["public_key"])
@@ -259,7 +265,14 @@ class _GuardV2Server:
                             "digest": digest,
                             "kind": payload["kind"],
                         }
-                        epoch = owner.namespace_epoch
+                        epoch = (
+                            owner.report_epoch_override
+                            if owner.report_epoch_override is not None
+                            else owner.namespace_epoch
+                        )
+                        hook = owner.on_report_action_created
+                    if callable(hook):
+                        hook()
                     resp: dict[str, Any] = {
                         "action_id": aid,
                         "digest": digest,
@@ -273,13 +286,15 @@ class _GuardV2Server:
                 if parsed.path == "/v1/guard/report-actions/consume":
                     payload = body["payload"]
                     assert payload["schema"] == "guard_report_consume_v2"
+                    # BLOCKER-2: agent-server ConsumePayloadV2 uses DecodeStrict
+                    # and has NO tenant key.
+                    assert "tenant" not in payload
                     with owner.lock:
                         pub = owner.enrolled_keys[payload["install_id"]]
                         _verify_envelope(pub, ingest.REPORT_CONSUME_SIGNING_DOMAIN, body)
                         pending = owner.pending_actions.pop(payload["action_id"], None)
                         assert pending is not None
                         assert pending["digest"] == payload["digest"]
-                        assert pending["tenant"] == payload["tenant"]
                         owner.report_consumes.append(body)
                     self._send(
                         200,
@@ -298,13 +313,15 @@ class _GuardV2Server:
                     tenant_id = body["tenant_id"]
                     with owner.lock:
                         owner.insights_requests.append(body)
+                        url_override = owner.insights_url_override
                     rid = f"ins_{tenant_id}"
                     self._send(
                         200,
                         {
                             "result": {
                                 "receipt_id": rid,
-                                "url": f"https://console.radienthq.com/guard/open/{rid}",
+                                "url": url_override
+                                or f"https://console.radienthq.com/guard/open/{rid}",
                                 "expires_at": "2026-12-01T12:05:00Z",
                             }
                         },
@@ -1511,7 +1528,12 @@ def test_ws6_all_9_desktop_routes_and_9_mobile_relay_twins_end_to_end(
         "Org Alpha",
         ["decisions", "reports", "trace_detail"],
     )
+    from local_operator.hub_org import eligibility
+
     monkeypatch.setattr(C, "default_transport", lambda _r: guard_server.client())
+    monkeypatch.setattr(
+        eligibility, "person_client", lambda _r, _b=None: (guard_server.client(), ACCOUNT)
+    )
     monkeypatch.setattr("local_operator.guard.install_key.default_store", lambda _r: key_store)
 
     team_id = _create_team(tmp_path, "desktop-team")
@@ -1634,6 +1656,13 @@ def test_ws6_all_9_desktop_routes_and_9_mobile_relay_twins_end_to_end(
                     "/v1/desktop/guard/reports/send",
                     headers=headers,
                     json={"tenant_id": ORG_A, "kind": "other"},
+                )
+            ).status_code == 409
+            # S-3: finish_session ALSO enforces can_answer=False -> 409!
+            assert (
+                await cli.post(
+                    "/v1/desktop/guard/sessions/sess_desk_2/finish",
+                    headers=headers,
                 )
             ).status_code == 409
             assert (
@@ -1763,9 +1792,11 @@ def test_g6_namespace_epoch_end_to_end_and_reset_cleans_v2_queue_and_bumps_polic
     )
     assert host.observed_namespace_epoch() == 2
 
-    # Accept grant in epoch 2 -> wire grant carries namespace_epoch=2.
+    # Accept grant in epoch 2 -> wire grant omits namespace_epoch (BLOCKER-3),
+    # while local live consent records epoch 2 and propagates it to v2 ingest/traces/reports.
     assert host.accept(ORG_A, 1, capability=True, signature=None, source="tui").status == "granted"
-    assert guard_server.grants[-1]["payload"]["namespace_epoch"] == 2
+    assert "namespace_epoch" not in guard_server.grants[-1]["payload"]
+    assert host.live_consents()[0]["namespace_epoch"] == 2
     install_id = host.enrolled_install_id()
     assert install_id is not None
 
@@ -1850,3 +1881,558 @@ def test_g6_namespace_epoch_end_to_end_and_reset_cleans_v2_queue_and_bumps_polic
     assert store.policy(ACCOUNT, ORG_A).policy_gen > pol_e2.policy_gen
     # Posture memo survives namespace reset untouched!
     assert memo.path.read_bytes() == memo_bytes
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Remediation Regression Tests (BLOCKER-1..3, S-1..S-9, MAJOR-1..7, T-1..T-8)
+# ---------------------------------------------------------------------------
+
+
+def test_wave1_blocker1_real_transcript_append_message_archives_and_dangling_symlinks(
+    tmp_path: Path, guard_server: _GuardV2Server
+) -> None:
+    """BLOCKER-1 / S-1: real Transcript.append_message rows (exclude_defaults=True),
+    ImageContent, tool outputs, compressed .gz archives, and dangling symlinks."""
+
+    import gzip
+
+    from local_operator.harness.types import ImageContent, Message, TextContent
+    from local_operator.session.transcript import Transcript
+
+    _write_org_hub_record(tmp_path, [(ORG_A, "Org Alpha", "member")])
+    key_store = MemoryKeyStore()
+    host = _grant_org(tmp_path, guard_server, key_store, ORG_A, "Org Alpha", ["decisions"])
+    install_id = host.enrolled_install_id()
+    assert install_id is not None
+    team_id = _create_team(tmp_path, "real-transcript-team")
+    pol = WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
+
+    cases = [
+        (
+            "sess_real_ssn",
+            Message(role="user", content=[TextContent(text="My SSN is 123-45-6789")]),
+            "pii_ssn_detected",
+        ),
+        (
+            "sess_real_aws",
+            Message(role="user", content=[TextContent(text="AKIAIOSFODNN7EXAMPLE")]),
+            "credential_detected",
+        ),
+        (
+            "sess_real_private",
+            Message(role="user", content=[TextContent(text="Keep this private! Do not share.")]),
+            "explicit_private_marker",
+        ),
+        (
+            "sess_real_image",
+            Message(
+                role="user",
+                content=[
+                    TextContent(text="Look at this screenshot"),
+                    ImageContent(
+                        data=base64.b64encode(b"fake-png").decode(), mime_type="image/png"
+                    ),
+                ],
+            ),
+            "uninspected_binary_attachment",
+        ),
+        (
+            "sess_real_tool_token",
+            Message(
+                role="tool",
+                tool_call_id="tc_1",
+                tool_name="shell",
+                content=[TextContent(text="GITHUB_TOKEN=github_pat_1234567890abcdefghijklmnop")],
+            ),
+            "credential_detected",
+        ),
+    ]
+
+    for sid, msg, expected_reason in cases:
+        sdir = _create_session_dir(tmp_path, sid)
+        SS.bind_work_session(
+            tmp_path,
+            sid,
+            account_id=ACCOUNT,
+            install_id=install_id,
+            tenant_id=ORG_A,
+            team_id=team_id,
+            policy_gen=pol.policy_gen,
+        )
+        # Write via REAL Transcript.append_message (uses exclude_defaults=True -> omits "type").
+        asyncio.run(Transcript(sdir).append_message(msg))
+        WR.ensure_work_runtime_sinks()
+        with WR.active_work_session(tmp_path, sid):
+            _emit_sample_decision()
+        fin = WR.finish_work_session(
+            tmp_path,
+            sid,
+            transport_factory=lambda: (guard_server.client(), ACCOUNT),
+            key_store=key_store,
+            enable_loopback_llm=False,
+        )
+        assert fin["share_state"] == "not_shared", (sid, fin)
+        binding_after = SS.read_work_binding(tmp_path, sid)
+        assert binding_after is not None and binding_after.reason_code == expected_reason, (
+            sid,
+            binding_after,
+        )
+    assert guard_server.ingests == []
+
+    # Compressed .jsonl.gz archive must also be read and caught fail-closed.
+    sdir_gz = _create_session_dir(tmp_path, "sess_real_gz")
+    SS.bind_work_session(
+        tmp_path,
+        "sess_real_gz",
+        account_id=ACCOUNT,
+        install_id=install_id,
+        tenant_id=ORG_A,
+        team_id=team_id,
+        policy_gen=pol.policy_gen,
+    )
+    asyncio.run(
+        Transcript(sdir_gz).append_message(
+            Message(role="user", content=[TextContent(text="Keep this private!")])
+        )
+    )
+    plain_bytes = (sdir_gz / "transcript.jsonl").read_bytes()
+    (sdir_gz / "transcript.jsonl").unlink()
+    (sdir_gz / "transcript.jsonl.gz").write_bytes(gzip.compress(plain_bytes))
+    fin_gz = WR.finish_work_session(
+        tmp_path,
+        "sess_real_gz",
+        transport_factory=lambda: (guard_server.client(), ACCOUNT),
+        key_store=key_store,
+        enable_loopback_llm=False,
+    )
+    assert fin_gz["share_state"] == "not_shared"
+    binding_gz = SS.read_work_binding(tmp_path, "sess_real_gz")
+    assert binding_gz is not None and binding_gz.reason_code == "explicit_private_marker"
+
+    # Dangling transcript symlink MUST fail closed (never treated as empty/work_only).
+    sdir_sym = _create_session_dir(tmp_path, "sess_dangling_sym")
+    SS.bind_work_session(
+        tmp_path,
+        "sess_dangling_sym",
+        account_id=ACCOUNT,
+        install_id=install_id,
+        tenant_id=ORG_A,
+        team_id=team_id,
+        policy_gen=pol.policy_gen,
+    )
+    (sdir_sym / "transcript.jsonl").symlink_to(tmp_path / "does_not_exist.jsonl")
+    msgs, _bin = SS.load_bounded_session_messages(tmp_path, "sess_dangling_sym")
+    assert msgs is None
+    fin_sym = WR.finish_work_session(
+        tmp_path,
+        "sess_dangling_sym",
+        transport_factory=lambda: (guard_server.client(), ACCOUNT),
+        key_store=key_store,
+        enable_loopback_llm=False,
+    )
+    assert fin_sym["share_state"] == "not_shared"
+    binding_sym = SS.read_work_binding(tmp_path, "sess_dangling_sym")
+    assert binding_sym is not None and binding_sym.reason_code == "messages_unreadable"
+
+
+def test_wave1_wire_limits_and_stage2_loopback_hardening(
+    tmp_path: Path, guard_server: _GuardV2Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1 (MAX_TRACES_PER_BATCH == 16), MAJOR-5 / S-6 (no silent Stage 2 truncation,
+    verified preferred_model in /api/tags, IP-pinned localhost validation)."""
+
+    import socket
+
+    assert ingest.MAX_TRACES_PER_BATCH == 16
+
+    # Localhost pinning + poisoned non-loopback resolution refusal.
+    pinned = WS.validate_loopback_ollama_url("http://localhost:11434")
+    assert pinned in ("http://127.0.0.1:11434", "http://[::1]:11434")
+    assert WS.validate_loopback_ollama_url("http://[::1]:11434") == "http://[::1]:11434"
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 11434))],
+    )
+    with pytest.raises(WS.WorkScopeRefused) as exc_dns:
+        WS.validate_loopback_ollama_url("http://localhost:11434")
+    assert exc_dns.value.code == "invalid_local_checker_url"
+    monkeypatch.undo()
+
+    _write_org_hub_record(tmp_path, [(ORG_A, "Org Alpha", "member")])
+    key_store = MemoryKeyStore()
+    host = _grant_org(tmp_path, guard_server, key_store, ORG_A, "Org Alpha", ["decisions"])
+    install_id = host.enrolled_install_id()
+    assert install_id is not None
+    team_id = _create_team(tmp_path, "stage2-team")
+    store = WS.WorkScopeStore(tmp_path)
+    pol = store.set_selected_teams(ACCOUNT, ORG_A, [team_id])
+    _create_session_dir(tmp_path, "sess_stage2")
+    binding = SS.bind_work_session(
+        tmp_path,
+        "sess_stage2",
+        account_id=ACCOUNT,
+        install_id=install_id,
+        tenant_id=ORG_A,
+        team_id=team_id,
+        policy_gen=pol.policy_gen,
+    )
+
+    ollama = _LoopbackOllamaServer()
+    try:
+        # Unknown preferred_model NOT in /api/tags fails closed (never sent unchecked).
+        store.set_local_checker_config(ollama_url=ollama.url, model="nonexistent-model:latest")
+        res_missing = LC.check_session(
+            tmp_path,
+            "sess_stage2",
+            messages=[{"role": "user", "content": "Fix unit test"}],
+            expected_binding=binding,
+        )
+        assert res_missing.verdict == LC.VERDICT_UNCERTAIN
+        assert res_missing.reason_code == "local_llm_unavailable"
+        assert ollama.chat_requests == []
+
+        # Text exceeding MAX_LLM_EXCERPT_CHARS fails closed without silent middle truncation.
+        store.set_local_checker_config(ollama_url=ollama.url, model="qwen2.5:1.5b")
+        oversized = "a" * (LC.MAX_LLM_EXCERPT_CHARS + 500)
+        res_over = LC.check_session(
+            tmp_path,
+            "sess_stage2",
+            messages=[{"role": "user", "content": oversized}],
+            expected_binding=binding,
+        )
+        assert res_over.verdict == LC.VERDICT_UNCERTAIN
+        assert res_over.reason_code == "local_llm_exceeds_budget"
+        assert ollama.chat_requests == []
+    finally:
+        ollama.close()
+
+
+def test_wave1_security_hardening_symlinks_seals_uploader_reports_insights_provenance(
+    tmp_path: Path, guard_server: _GuardV2Server
+) -> None:
+    """S-2, MINOR-2, S-3, S-4, S-7, S-8, S-9, MAJOR-1, MAJOR-2, MAJOR-4, MAJOR-6."""
+
+    from local_operator import fork as fork_mod
+    from local_operator.mobile import peer_send
+    from local_operator.tools import guard_tool
+
+    _write_org_hub_record(tmp_path, [(ORG_A, "Org Alpha", "admin")])
+    key_store = MemoryKeyStore()
+    guard_server.namespace_epoch = 2
+    guard_server.offers[ORG_A] = _offer_dict(
+        ORG_A, "Org Alpha", ["decisions", "reports", "review_cycles"]
+    )
+    C.check_point(
+        tmp_path,
+        boundary="wave1_sec",
+        transport_factory=guard_server.client,
+        key_store=key_store,
+    )
+    host = C.GuardConsentHost(
+        tmp_path, transport=guard_server.client(), key_store=key_store, mirror=False
+    )
+    assert host.accept(ORG_A, 1, capability=True, signature=None, source="tui").status == "granted"
+    install_id = host.enrolled_install_id()
+    assert install_id is not None
+
+    # S-4 / MAJOR-6: GuardReports.confirm_and_send removed.
+    assert not hasattr(reports.GuardReports, "confirm_and_send")
+
+    # S-2: Symlinked session directory fails closed (is_session_sealed == True, binding None).
+    real_target = tmp_path / "external_dir"
+    real_target.mkdir()
+    (tmp_path / "sessions").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "sessions" / "sess_sym_dir").symlink_to(real_target)
+    assert SS.is_session_sealed(tmp_path, "sess_sym_dir") is True
+    assert SS.read_work_binding(tmp_path, "sess_sym_dir") is None
+
+    # MINOR-2: Finishing an UNSHARED session does NOT create .guard-sealed.
+    _create_session_dir(tmp_path, "sess_unshared_fin")
+    fin_unshared = WR.finish_work_session(tmp_path, "sess_unshared_fin", enable_loopback_llm=False)
+    assert fin_unshared["sealed"] is False
+    assert fin_unshared["share_state"] == "unshared"
+    assert not (tmp_path / "sessions" / "sess_unshared_fin" / ".guard-sealed").exists()
+
+    # S-9: Active running turn refuses Finish without sealing.
+    team_id = _create_team(tmp_path, "sec-team")
+    store = WS.WorkScopeStore(tmp_path)
+    pol = store.set_selected_teams(ACCOUNT, ORG_A, [team_id])
+    _create_session_dir(tmp_path, "sess_running")
+    SS.bind_work_session(
+        tmp_path,
+        "sess_running",
+        account_id=ACCOUNT,
+        install_id=install_id,
+        tenant_id=ORG_A,
+        team_id=team_id,
+        policy_gen=pol.policy_gen,
+    )
+    WR.enter_work_turn(tmp_path, "sess_running")
+    try:
+        with pytest.raises(SS.SessionScopeError) as exc_run:
+            WR.finish_work_session(tmp_path, "sess_running", enable_loopback_llm=False)
+        assert exc_run.value.code == "session_turn_in_progress"
+        assert SS.is_session_sealed(tmp_path, "sess_running") is False
+    finally:
+        WR.exit_work_turn(tmp_path, "sess_running")
+
+    # MAJOR-4: Pre-existing review rounds on first observation are skipped, never emitted.
+    with WR.active_work_session(tmp_path, "sess_running"):
+        WR.record_attributed_review_cycle(
+            {
+                "key": "pr#preexisting",
+                "state": "open",
+                "convention": {"pieces": {"c1": [{"lane": "agent", "kind": "review", "round": 1}]}},
+            }
+        )
+        emitted = WR.record_attributed_review_cycle(
+            {
+                "key": "pr#preexisting",
+                "state": "merged",
+                "convention": {
+                    "pieces": {
+                        "c1": [{"lane": "agent", "kind": "review", "round": 1}],
+                        "c2": [{"lane": "agent", "kind": "review", "round": 2}],
+                    }
+                },
+            }
+        )
+        assert emitted is None
+
+    # MAJOR-6: report_draft refused inside active unshared/private session.
+    orig_guard_cfg = guard_tool._config_dir
+    guard_tool._config_dir = lambda: tmp_path  # type: ignore[assignment]
+    try:
+        with WR.active_work_session(tmp_path, "sess_unshared_fin"):
+            res_unshared_draft = asyncio.run(
+                guard_tool.execute_guard("tc_draft", {"action": "report_draft", "kind": "other"})
+            )
+            assert res_unshared_draft.is_error is True
+            assert res_unshared_draft.details is not None
+            assert res_unshared_draft.details.get("code") == "guard_report_unshared_session"
+            assert reports.GuardReports(tmp_path).drafts() == []
+    finally:
+        guard_tool._config_dir = orig_guard_cfg
+
+    # S-3 / MAJOR-3: WorkV2Uploader fails closed when bearer_account is None.
+    assert SS.seal_work_session(tmp_path, "sess_running")
+    V2Q.GuardV2Queue(tmp_path).promote(
+        account_id=ACCOUNT,
+        tenant_id=ORG_A,
+        install_id=install_id,
+        team_id=team_id,
+        policy_gen=pol.policy_gen,
+        session_id="sess_running",
+        decisions=[
+            {
+                "record_id": _sample_decision().record_id,
+                "schema": gd.DECISION_SCHEMA,
+                "day": "2026-12-01",
+                "outcome": "allow",
+                "rule_class": gd.RULE_CLASS_DANGEROUS_DELETE,
+                "tool_class": "shell",
+            }
+        ],
+    )
+    up_none = WR.WorkV2Uploader(
+        tmp_path,
+        transport_factory=lambda: (guard_server.client(), None),
+        key_store=key_store,
+    )
+    rep_none = up_none.flush_destination(ACCOUNT, ORG_A, install_id)
+    assert rep_none.skipped == "account_mismatch"
+    assert guard_server.ingests == []
+
+    # MAJOR-2: peer_send._spool_quiet_note refuses sealed sessions; fork preserves .guard-private.
+    monkeypatch_orig_cfg = peer_send.config_dir
+    peer_send.config_dir = lambda: tmp_path  # type: ignore[assignment]
+    try:
+        with pytest.raises(RuntimeError, match="read-only"):
+            asyncio.run(
+                peer_send._spool_quiet_note(
+                    "sess_running", text="hi", mode="mailbox", sender={"name": "peer"}
+                )
+            )
+    finally:
+        peer_send.config_dir = monkeypatch_orig_cfg
+
+    parent_priv = _create_session_dir(
+        tmp_path, "sess_priv_parent", [{"id": "m1", "role": "user", "content": "secret"}]
+    )
+    assert temp_mod.mark_guard_private(
+        tmp_path, "sess_priv_parent", expected_session_dir=parent_priv
+    )
+    fork_id = fork_mod.fork_session(tmp_path, "sess_priv_parent")
+    assert not temp_mod.guard_privacy_markers_absent(
+        tmp_path, fork_id, expected_session_dir=tmp_path / "sessions" / fork_id
+    )
+
+    # S-7: Insights receipt rejects non-Console, http, or query-bearing URLs.
+    for bad_url in (
+        "https://evil.example/guard/open/ins_1",
+        "http://console.radienthq.com/guard/open/ins_1",
+        "https://console.radienthq.com/guard/open/ins_1?next=https://evil.example",
+        "https://console.radienthq.com/guard/open/ins_1\nInjected",
+    ):
+        guard_server.insights_url_override = bad_url
+        with pytest.raises(surface.GuardInsightsRefused) as exc_url:
+            surface.request_insights_receipt(tmp_path, ORG_A, transport=guard_server.client())
+        assert exc_url.value.code == "guard_insights_invalid", bad_url
+    guard_server.insights_url_override = None
+
+    # S-4: Reports reject mismatched server epoch, bad confirm_deadline, and mid-send revoke.
+    guard_server.report_epoch_override = 99
+    with pytest.raises(reports.GuardReportRefused) as exc_ep:
+        reports.send_settings_report(
+            tmp_path,
+            ORG_A,
+            "other",
+            capability=True,
+            signature=None,
+            surface="tui",
+            transport=guard_server.client(),
+            key_store=key_store,
+        )
+    assert exc_ep.value.code == "guard_namespace_epoch_mismatch"
+    assert guard_server.report_consumes == []
+    guard_server.report_epoch_override = None
+
+    guard_server.report_deadline_override = "not-a-timestamp"
+    with pytest.raises(reports.GuardReportRefused) as exc_dl:
+        reports.send_settings_report(
+            tmp_path,
+            ORG_A,
+            "other",
+            capability=True,
+            signature=None,
+            surface="tui",
+            transport=guard_server.client(),
+            key_store=key_store,
+        )
+    assert exc_dl.value.code == "guard_report_action_expired"
+    assert guard_server.report_consumes == []
+    guard_server.report_deadline_override = None
+
+    # Revoke consent between Step 1 and Step 2 -> stops before consume.
+    guard_server.on_report_action_created = lambda: host.observe_console_revoke(
+        ORG_A, namespace_epoch=2
+    )
+    try:
+        with pytest.raises(reports.GuardReportRefused) as exc_rev:
+            reports.send_settings_report(
+                tmp_path,
+                ORG_A,
+                "other",
+                capability=True,
+                signature=None,
+                surface="tui",
+                transport=guard_server.client(),
+                key_store=key_store,
+            )
+        assert exc_rev.value.code == "guard_not_sharing"
+        assert guard_server.report_consumes == []
+    finally:
+        guard_server.on_report_action_created = None
+
+    # S-8 / MAJOR-1: Corrupt hub provenance baseline fails closed (never downgraded to local).
+    corrupt_team = _create_team(tmp_path, "corrupt-org-team")
+    bdir = hub_prov.baselines_dir(tmp_path)
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / f"team-{corrupt_team}.json").write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(WS.WorkScopeRefused) as exc_prov:
+        store.set_selected_teams(ACCOUNT, ORG_A, [corrupt_team])
+    assert exc_prov.value.code == "guard_team_provenance_unverified"
+    assert not any(t.id == corrupt_team for t in store.resolve_teams(ACCOUNT, ORG_A))
+
+
+def test_wave1_tui_guard_work_screen_narrow_markup_focus_multiorg_and_report_modal(
+    tmp_path: Path, guard_server: _GuardV2Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-1..T-8: 60x20 & 80x24 narrow fit, bracketed team names, focus restore,
+    multi-org switching, quoted /guard work parsing, and explicit 2-step report modal."""
+
+    from textual.app import App
+    from textual.widgets import Button
+
+    from local_operator.hub_org import eligibility
+
+    # T-6: Quoted multi-word org and team names parse via shlex.
+    assert parse_guard_work_command('work start "Acme Corp" "Platform Team"') == (
+        "work_start",
+        ["Acme Corp", "Platform Team"],
+    )
+
+    _write_org_hub_record(tmp_path, [(ORG_A, "Org Alpha", "member"), (ORG_B, "Org Beta", "member")])
+    key_store = MemoryKeyStore()
+    _grant_org(tmp_path, guard_server, key_store, ORG_A, "Org Alpha", ["decisions", "reports"])
+    _grant_org(tmp_path, guard_server, key_store, ORG_B, "Org Beta", ["decisions", "reports"])
+    monkeypatch.setattr(C, "default_transport", lambda _r: guard_server.client())
+    monkeypatch.setattr(
+        eligibility, "person_client", lambda _r, _b=None: (guard_server.client(), ACCOUNT)
+    )
+    monkeypatch.setattr("local_operator.guard.install_key.default_store", lambda _r: key_store)
+
+    # T-2: Team with Rich-markup brackets in its display label renders cleanly with [ ]/[x].
+    bracket_team = TeamRegistry(tmp_path).create_team(
+        TeamEditFields(name="alpha-team", label="[alpha]", description="Team alpha")
+    )
+    assert bracket_team.id
+
+    clock_val = [100.0]
+
+    class _HostApp(App[None]):
+        def on_mount(self) -> None:
+            self.push_screen(GuardWorkScreen(tmp_path, can_answer=True, clock=lambda: clock_val[0]))
+
+    async def _drive() -> None:
+        app = _HostApp()
+        async with app.run_test(size=(60, 20)) as pilot:
+            await pilot.pause()
+            scr = app.screen
+            assert isinstance(scr, GuardWorkScreen)
+            # T-1: Narrow layout stacks #guard-buttons vertically at 60x20.
+            assert scr.query_one("#guard-buttons").has_class("guard-buttons-narrow")
+            # T-2: Team button label preserves [ ] and [alpha] literally without MarkupError.
+            team_btn = scr.query_one("#guard-work-team-0", Button)
+            assert "[ ] [alpha]" in str(team_btn.label)
+
+            # T-3: Toggle team -> updates to [x] and restores focus to #guard-work-team-0.
+            clock_val[0] += 1.0
+            team_btn.press()
+            for _ in range(5):
+                await pilot.pause()
+            assert "[x] [alpha]" in str(scr.query_one("#guard-work-team-0", Button).label)
+            assert app.focused is not None and app.focused.id == "guard-work-team-0"
+
+            # T-7: Switch org button moves to ORG_B.
+            clock_val[0] += 1.0
+            scr.query_one("#guard-work-next-org", Button).press()
+            for _ in range(5):
+                await pilot.pause()
+            assert scr._tenant == ORG_B
+
+            # T-5: Explicit two-step report modal with all 3 kinds and safe default focus.
+            clock_val[0] += 1.0
+            scr.query_one("#guard-work-report-open", Button).press()
+            for _ in range(5):
+                await pilot.pause()
+            assert scr._report_step is True
+            assert app.focused is not None and app.focused.id == "guard-work-report-cancel"
+            for kind_key in ("credential_exposure", "excessive_guardrail", "other"):
+                assert scr.query_one(f"#guard-work-kind-{kind_key}", Button)
+            # Select "other" and confirm send -> real signed 2-step report hits server!
+            clock_val[0] += 1.0
+            scr.query_one("#guard-work-kind-other", Button).press()
+            for _ in range(5):
+                await pilot.pause()
+            clock_val[0] += 1.0
+            scr.query_one("#guard-work-report-confirm", Button).press()
+            for _ in range(6):
+                await pilot.pause()
+            assert scr._report_step is False
+            assert len(guard_server.report_consumes) == 1
+            assert guard_server.report_actions[-1]["payload"]["kind"] == "other"
+            assert guard_server.report_actions[-1]["payload"]["tenant"] == ORG_B
+
+    asyncio.run(_drive())

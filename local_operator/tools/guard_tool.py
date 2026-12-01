@@ -260,10 +260,11 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
         try:
             receipt = surface.request_insights_receipt(root, tenant)
         except surface.GuardInsightsRefused as exc:
+            # S-7: never interpolate raw exception text; exc.message is closed.
             return _error(
                 tool_call_id,
                 TOOL_NAME,
-                f"Could not open Guard insights for {_org_label(name)} right now: {exc}",
+                f"Could not open Guard insights for {_org_label(name)} right now " f"({exc.code}).",
                 details={"action": "open_insights", "tenant": tenant, "code": exc.code},
             )
         url = receipt["url"]
@@ -300,6 +301,31 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
         )
 
     # report_draft
+    # MAJOR-6: block agent-created report drafts from unshared, private, or
+    # temporary sessions. (Deliberate settings-only reports in `/guard work`
+    # remain independently available to the user.)
+    from local_operator.guard import session_scope as _ss
+    from local_operator.guard import work_runtime as _wr
+
+    active_session = _wr.current_work_session()
+    if active_session is not None:
+        try:
+            sess_status = _ss.get_session_guard_status(active_session[0], active_session[1])
+        except _ss.SessionScopeError:
+            sess_status = None
+        if (
+            sess_status is None
+            or not sess_status.get("bound")
+            or sess_status.get("private")
+            or sess_status.get("temporary")
+        ):
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "Cannot draft a Guard report inside an unshared or private session. "
+                "The user can still send a deliberate one-shot report directly from /guard work.",
+                details={"action": "report_draft", "code": "guard_report_unshared_session"},
+            )
     if params.kind is None:
         return _error(
             tool_call_id,

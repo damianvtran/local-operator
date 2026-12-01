@@ -588,11 +588,25 @@ class GuardConsentHost:
     def _reconcile_namespace(self, epoch: int) -> bool:
         from local_operator.guard.producers import GuardProducers
 
+        # S-5 lock order: never acquire ``handoff_lock`` while holding a
+        # ``consent.sqlite3`` write transaction. ``reset_pending = 1`` is
+        # already durably committed, so no uploader or Finish can promote
+        # records while we purge v2 state and bump work-scope policy_gen first.
+        try:
+            from local_operator.guard.v2_queue import GuardV2Queue
+            from local_operator.guard.work_runtime import discard_all_buffers
+            from local_operator.guard.work_scope import WorkScopeStore
+
+            discard_all_buffers(self._config_dir)
+            GuardV2Queue(self._config_dir).purge()
+            WorkScopeStore(self._config_dir).bump_all_policy_gens()
+        except ImportError:
+            pass
+
         conn = self._store.connect()
         try:
             # Serialize reconciliation across processes without holding a lock
-            # through any HTTP or key-store operation. In particular, an older
-            # cleaner cannot purge after another has admitted new offers.
+            # through any HTTP, key-store, or handoff-lock operation.
             conn.execute("BEGIN IMMEDIATE")
             state = self._store._namespace(conn)
             if state is None or state.epoch != epoch:
@@ -601,18 +615,6 @@ class GuardConsentHost:
                 return True
             denied = self._retire_namespace_mirrors(conn)
             GuardProducers(self._config_dir, install_sinks=False).namespace_reset()
-            # Purge C4 work-only v2 queue and bump policy_gen so no pre-reset
-            # session permit or queued v2 batch can survive a namespace reset.
-            try:
-                from local_operator.guard.v2_queue import GuardV2Queue
-                from local_operator.guard.work_runtime import discard_all_buffers
-                from local_operator.guard.work_scope import WorkScopeStore
-
-                discard_all_buffers(self._config_dir)
-                GuardV2Queue(self._config_dir).purge()
-                WorkScopeStore(self._config_dir).bump_all_policy_gens()
-            except ImportError:
-                pass
             for row in denied:
                 if row.widening:
                     conn.executemany(
@@ -1525,8 +1527,10 @@ class GuardConsentHost:
             "nonce": secrets.token_hex(16),
             "ts": int(self._clock()),
         }
-        if row.namespace_epoch is not None:
-            payload["namespace_epoch"] = row.namespace_epoch
+        # NOTE (BLOCKER-3): Do NOT emit ``namespace_epoch`` on ``POST /v1/guard/consents``.
+        # ``agent-server``'s ``GrantPayload`` decodes with ``DisallowUnknownFields`` and
+        # carries no ``namespace_epoch`` field; epoch tracking stays local on ``prompts``
+        # and is sent on v2 ingest, traces, report actions, and stop headers.
         if created or not enrolled:
             payload["enroll"] = {"public_key": _b64(public)}
         envelope = {

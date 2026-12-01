@@ -2300,12 +2300,17 @@ SLASH_COMMANDS: list[SlashCommand] = [
     # Keep the default no-argument picker behavior: the optional setup grammar
     # is parsed after submission, not offered as provider picker completions.
     SlashCommand("mobile", **_desc(wire_slash.mobile())),
-    # Radient Guard (RFC v0.9 slice L2b): the one TUI place a person answers the
-    # org's consent prompt, sends or discards an agent-drafted report, sees the
-    # passive indicator, stops sharing, or (non-Team) sees the Team card. A
-    # screen, not a receipt, so no echo and no argument. No
-    # `desktop_destination`: the desktop's entry is the approvals panel (U1).
-    SlashCommand("guard", **_desc(tui_guard.slash_description())),
+    # Radient Guard (RFC v0.9 slice L2b + C4 work-only): opens the Guard
+    # screen or runs ``/guard work ...`` subcommands (work, work start, work
+    # finish, work private, work pause/resume/toggle/report). ``ANY`` ensures
+    # trailing ``/guard work ...`` controls are owned by ``/guard`` rather than
+    # forwarded as paid model prose.
+    SlashCommand(
+        "guard",
+        **_desc(tui_guard.slash_description()),
+        arguments=ArgumentMode.OPTIONAL,
+        argument_shape=ArgumentShape.ANY,
+    ),
     # THE SECOND "this machine's connectivity" command, and the reason it sits
     # beside `/mobile`. One grouped command with a declared vocabulary rather
     # than a word per verb: a mesh has several verbs that are variations of one

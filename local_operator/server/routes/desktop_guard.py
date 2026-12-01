@@ -304,4 +304,11 @@ async def guard_mark_session_private(request: Request, session_id: str = _SESSIO
 )
 async def guard_finish_session(request: Request, session_id: str = _SESSION_ID):
     """Durably seal ``.guard-sealed``, run local checker, promote & upload if ``work_only``."""
-    return reply(await _local(request, lambda: guard.finish_session(_root(request), session_id)))
+    return reply(
+        await _local(
+            request,
+            lambda: guard.finish_session(
+                _root(request), session_id, can_answer=_can_answer(request)
+            ),
+        )
+    )

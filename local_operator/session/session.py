@@ -12363,6 +12363,9 @@ class Session:
         The idle arm is :meth:`steer`'s, for the same reason: this method is
         the composer's other spelling.
         """
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         self._steering_queue.put_nowait(message)
         # This Message-shaped seam also carries parent-agent steers. Only the
         # in-process TUI composer stamps its own input with this capability.
@@ -13619,6 +13622,10 @@ class Session:
             # The durable spool survives cancellation while a live turn settles.
             self.queue_profile_save_result(message_id or "")
             return PeerReceiveDetail("profile receipt queued for verification", {})
+        # Durable one-way Guard work seal (MAJOR-2): refuse peer deliveries into sealed sessions.
+        from local_operator.guard.session_scope import require_session_writable
+
+        require_session_writable(self._config_dir, self._session_id)
         from local_operator.mobile.peer_send import valid_peer_message_id
 
         incoming = message_id if valid_peer_message_id(message_id) else None
@@ -25715,6 +25722,7 @@ class Session:
             from local_operator.guard import work_runtime as _guard_rt
 
             _guard_rt.ensure_work_runtime_sinks()
+            _guard_rt.enter_work_turn(self._config_dir, self._session_id)
             _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
             _guard_rt.begin_active_trace(
                 workflow_class=_guard_rt._act.workflow_class_of(
@@ -25967,6 +25975,7 @@ class Session:
                     )
                     _guard_rt.end_active_trace(outcome=_outcome)
                     _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
+                    _guard_rt.exit_work_turn(self._config_dir, self._session_id)
             except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
                 pass
             runtime = getattr(self, "bridge_runtime", None)

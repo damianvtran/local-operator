@@ -27,12 +27,16 @@ only when they already exist.
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+_INSIGHTS_RECEIPT_ID_RE: Final = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_INSIGHTS_OPEN_PATH_RE: Final = re.compile(r"^/guard/open/[A-Za-z0-9_.-]{1,128}$")
 
 #: Console pages this client links to. First-party and non-bearer: opening one
 #: asks the browser to sign in; no token or figure travels in the URL.
@@ -412,9 +416,10 @@ def request_insights_receipt(
         raw = client.guard_create_insights_receipt(tenant_id)
     except Exception as exc:  # noqa: BLE001
         code = str(getattr(exc, "code", "") or "guard_insights_unavailable")
+        # S-7: never interpolate raw exception text into model/UI output.
         raise GuardInsightsRefused(
             code,
-            str(exc) or "Could not mint a Guard insights link right now.",
+            "Could not mint a Guard insights handoff link right now.",
         ) from None
     if not isinstance(raw, Mapping):
         raise GuardInsightsRefused(
@@ -426,19 +431,43 @@ def request_insights_receipt(
     expires_at = raw.get("expires_at")
     if (
         not isinstance(receipt_id, str)
-        or not receipt_id
+        or not _INSIGHTS_RECEIPT_ID_RE.fullmatch(receipt_id)
         or not isinstance(url, str)
-        or not (url.startswith("https://") or url.startswith("http://"))
+        or not _valid_insights_handoff_url(url)
     ):
         raise GuardInsightsRefused(
             "guard_insights_invalid",
-            "Radient returned an incomplete Guard insights handoff link.",
+            "Radient returned an invalid Guard insights handoff URL.",
         )
+    clean_expires = ""
+    if isinstance(expires_at, str) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in expires_at):
+        clean_expires = expires_at.strip()[:64]
     return {
         "receipt_id": receipt_id,
         "url": url,
-        "expires_at": str(expires_at or ""),
+        "expires_at": clean_expires,
     }
+
+
+def _valid_insights_handoff_url(url: str) -> bool:
+    """Strictly validate a first-party Console ``/guard/open/<id>`` handoff URL (S-7)."""
+
+    if not url or len(url) > 512:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        return False
+    parsed = urlsplit(url)
+    expected = urlsplit(CONSOLE_ORIGIN)
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.netloc.lower() != expected.netloc.lower()
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    return _INSIGHTS_OPEN_PATH_RE.fullmatch(parsed.path) is not None
 
 
 def team_url() -> str:

@@ -24,8 +24,10 @@ generations rather than overwriting data.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
 import os
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -167,12 +169,15 @@ def handoff_lock(config_dir: Path | str) -> Iterator[None]:
 
 
 def validate_loopback_ollama_url(url: str) -> str:
-    """Strictly validate an optional local-checker URL to loopback HTTP only.
+    """Strictly validate an optional local-checker URL to pinned loopback HTTP only.
 
     Accepts empty string (auto-detect loopback Ollama) or strictly
-    ``http://127.0.0.1:<port>`` / ``http://localhost:<port>`` with no userinfo,
-    no path beyond ``/``, no query, and no fragment. Hard-refuses every remote
-    host or non-HTTP scheme so the local content checker can never egress.
+    ``http://127.0.0.1:<port>``, ``http://[::1]:<port>``, or
+    ``http://localhost:<port>`` with no userinfo, no path beyond ``/``, no
+    query, and no fragment. When ``localhost`` is supplied, resolves it via the
+    OS resolver, verifies EVERY returned address is loopback, and returns a
+    pinned IP-literal URL so a poisoned ``/etc/hosts`` entry or DNS rebinding
+    cannot cause egress.
     """
 
     raw = (url or "").strip()
@@ -182,7 +187,8 @@ def validate_loopback_ollama_url(url: str) -> str:
     if parsed.scheme.lower() != "http":
         raise WorkScopeRefused(
             "invalid_local_checker_url",
-            "local checker URL must use http://127.0.0.1:<port> or http://localhost:<port>",
+            "local checker URL must use http://127.0.0.1:<port>, "
+            "http://[::1]:<port>, or http://localhost:<port>",
         )
     if parsed.username is not None or parsed.password is not None:
         raise WorkScopeRefused(
@@ -190,10 +196,10 @@ def validate_loopback_ollama_url(url: str) -> str:
             "local checker URL must not include credentials",
         )
     host = (parsed.hostname or "").lower()
-    if host not in ("127.0.0.1", "localhost"):
+    if host not in ("127.0.0.1", "::1", "localhost"):
         raise WorkScopeRefused(
             "invalid_local_checker_url",
-            "local checker URL must target 127.0.0.1 or localhost only",
+            "local checker URL must target 127.0.0.1, ::1, or localhost only",
         )
     try:
         port = parsed.port
@@ -212,7 +218,46 @@ def validate_loopback_ollama_url(url: str) -> str:
             "invalid_local_checker_url",
             "local checker URL must not include a path, query, or fragment",
         )
-    return f"http://{host}:{port}"
+    if host == "127.0.0.1":
+        return f"http://127.0.0.1:{port}"
+    if host == "::1":
+        return f"http://[::1]:{port}"
+    # Resolve localhost and require EVERY address to be strictly loopback.
+    try:
+        infos = socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise WorkScopeRefused(
+            "invalid_local_checker_url",
+            "localhost could not be resolved to a loopback address",
+        ) from exc
+    resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for _family, _socktype, _proto, _canon, sockaddr in infos:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise WorkScopeRefused(
+                "invalid_local_checker_url",
+                "localhost resolved to an invalid address",
+            ) from exc
+        if not addr.is_loopback:
+            raise WorkScopeRefused(
+                "invalid_local_checker_url",
+                "localhost resolved to a non-loopback address; refusing egress",
+            )
+        resolved_ips.append(addr)
+    if not resolved_ips:
+        raise WorkScopeRefused(
+            "invalid_local_checker_url",
+            "localhost resolved to no addresses",
+        )
+    # Prefer IPv4 loopback when both 127.0.0.1 and ::1 are present.
+    chosen = next(
+        (a for a in resolved_ips if isinstance(a, ipaddress.IPv4Address)), resolved_ips[0]
+    )
+    if isinstance(chosen, ipaddress.IPv6Address):
+        return f"http://[{chosen}]:{port}"
+    return f"http://{chosen}:{port}"
 
 
 def account_id_for_config(config_dir: Path | str) -> str:
@@ -228,30 +273,68 @@ def account_id_for_config(config_dir: Path | str) -> str:
     return account.strip() if isinstance(account, str) and account.strip() else ""
 
 
-def _verified_team_org_owners(config_dir: Path) -> dict[str, str]:
-    """Return ``{local_team_id: owning_tenant_id}`` from durable hub baselines.
+def _load_verified_team_org_owners(
+    config_dir: Path,
+) -> tuple[dict[str, str], set[str], bool]:
+    """Inspect durable hub baselines fail-closed.
 
-    A team is org-managed ONLY when its durable hub baseline records explicit
-    org visibility (``identity.visibility == "org"`` with a non-empty
-    ``tenant_id``). Local-only teams and public hub pulls are NOT in this map.
+    Returns ``(owners, unreadable_team_ids, damaged)``:
+    - ``owners``: ``{local_team_id: owning_tenant_id}`` for org-managed teams
+      whose baseline parsed cleanly with ``identity.visibility == "org"``.
+    - ``unreadable_team_ids``: team IDs whose ``team-<id>.json`` baseline
+      exists on disk (including symlinks) but failed validation/parsing. Those
+      teams MUST fail closed and NEVER degrade to ``TEAM_SOURCE_LOCAL``.
+    - ``damaged``: ``True`` if the baselines directory itself is a symlink or
+      cannot be scanned safely; every team provenance check must fail closed.
     """
 
     from local_operator.hub_sync import provenance as prov
 
     owners: dict[str, str] = {}
+    unreadable_ids: set[str] = set()
+    directory = prov.baselines_dir(config_dir)
+    if directory.is_symlink():
+        return owners, unreadable_ids, True
+    if not directory.exists():
+        return owners, unreadable_ids, False
+    if not directory.is_dir():
+        return owners, unreadable_ids, True
     try:
-        baselines = list(prov.iter_baselines(config_dir))
-    except Exception:  # noqa: BLE001 -- fail closed: treat unreadable baselines as unverified
-        return owners
-    for record in baselines:
-        if record.kind != "team" or not record.local_id:
+        entries = list(directory.iterdir())
+    except OSError:
+        return owners, unreadable_ids, True
+
+    for path in entries:
+        name = path.name
+        if not (name.startswith("team-") and name.endswith(".json")):
+            continue
+        local_id = name[len("team-") : -len(".json")]
+        if not local_id:
+            continue
+        if path.is_symlink() or not path.is_file():
+            unreadable_ids.add(local_id)
+            continue
+        try:
+            record = prov.read_baseline(config_dir, "team", local_id)
+        except Exception:  # noqa: BLE001 -- corrupt/unreadable baseline fails closed
+            unreadable_ids.add(local_id)
+            continue
+        if record is None or record.kind != "team" or record.local_id != local_id:
+            unreadable_ids.add(local_id)
             continue
         ident = record.identity
         if ident is not None:
             if ident.visibility == "org" and ident.tenant_id:
-                owners[record.local_id] = ident.tenant_id
+                owners[local_id] = ident.tenant_id
         elif record.tenant_id:
-            owners[record.local_id] = record.tenant_id
+            owners[local_id] = record.tenant_id
+    return owners, unreadable_ids, False
+
+
+def _verified_team_org_owners(config_dir: Path) -> dict[str, str]:
+    """Return ``{local_team_id: owning_tenant_id}`` from durable hub baselines."""
+
+    owners, _unreadable, _damaged = _load_verified_team_org_owners(config_dir)
     return owners
 
 
@@ -375,7 +458,7 @@ class WorkScopeStore:
           cannot silently share under an unrelated team that reused the name.
         """
 
-        owners = _verified_team_org_owners(self._config_dir)
+        owners, unreadable_ids, damaged = _load_verified_team_org_owners(self._config_dir)
         local_assignments = self.local_team_assignments(account_id)
         live_teams = _local_teams(self._config_dir)
         live_by_id = {t.id: t for t in live_teams}
@@ -383,32 +466,36 @@ class WorkScopeStore:
         choices: list[TeamChoice] = []
         seen_ids: set[str] = set()
 
-        for team in sorted(live_teams, key=lambda t: (t.name.casefold(), t.id)):
-            owner = owners.get(team.id)
-            if owner is not None:
-                if owner != tenant_id:
-                    # Org-managed team owned by a DIFFERENT org: never selectable here.
+        if not damaged:
+            for team in sorted(live_teams, key=lambda t: (t.name.casefold(), t.id)):
+                if team.id in unreadable_ids:
+                    # Corrupt/unreadable provenance baseline fails closed: never treat as local.
                     continue
-                choices.append(
-                    TeamChoice(
-                        id=team.id,
-                        name=team.label or team.name,
-                        source=TEAM_SOURCE_ORG,
-                        assigned_tenant_id=owner,
-                        needs_reselect=False,
+                owner = owners.get(team.id)
+                if owner is not None:
+                    if owner != tenant_id:
+                        # Org-managed team owned by a DIFFERENT org: never selectable here.
+                        continue
+                    choices.append(
+                        TeamChoice(
+                            id=team.id,
+                            name=team.label or team.name,
+                            source=TEAM_SOURCE_ORG,
+                            assigned_tenant_id=owner,
+                            needs_reselect=False,
+                        )
                     )
-                )
-            else:
-                choices.append(
-                    TeamChoice(
-                        id=team.id,
-                        name=team.label or team.name,
-                        source=TEAM_SOURCE_LOCAL,
-                        assigned_tenant_id=local_assignments.get(team.id),
-                        needs_reselect=False,
+                else:
+                    choices.append(
+                        TeamChoice(
+                            id=team.id,
+                            name=team.label or team.name,
+                            source=TEAM_SOURCE_LOCAL,
+                            assigned_tenant_id=local_assignments.get(team.id),
+                            needs_reselect=False,
+                        )
                     )
-                )
-            seen_ids.add(team.id)
+                seen_ids.add(team.id)
 
         # Surface any previously selected team that no longer resolves cleanly.
         for saved in self.all_selections(account_id).get(tenant_id, ()):
@@ -452,8 +539,9 @@ class WorkScopeStore:
 
         Returns ``(eligible, current_policy_gen, team_name)``.
         Verifies: not paused, ``team_id`` selected for this org, exists in
-        ``TeamRegistry``, verified org provenance matches (not moved/missing),
-        and ``policy_gen`` matches ``expected_policy_gen`` when supplied.
+        ``TeamRegistry``, verified org provenance matches the saved source
+        (neither moved nor degraded on corrupt baseline), and ``policy_gen``
+        matches ``expected_policy_gen`` when supplied.
         """
 
         if not account_id or not tenant_id or not team_id:
@@ -465,14 +553,37 @@ class WorkScopeStore:
             return False, pol.policy_gen, ""
         if team_id not in pol.selected_team_ids:
             return False, pol.policy_gen, ""
+
+        saved_source: str | None = None
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT team_source FROM org_team_selections"
+                " WHERE account_id = ? AND tenant_id = ? AND team_id = ?",
+                (account_id, tenant_id, team_id),
+            ).fetchone()
+            if row is not None:
+                saved_source = str(row["team_source"])
+        finally:
+            conn.close()
+        if saved_source not in TEAM_SOURCES:
+            return False, pol.policy_gen, ""
+
         live_by_id = {t.id: t for t in _local_teams(self._config_dir)}
         team = live_by_id.get(team_id)
         if team is None:
             return False, pol.policy_gen, ""
-        owners = _verified_team_org_owners(self._config_dir)
-        owner = owners.get(team_id)
-        if owner is not None and owner != tenant_id:
+        owners, unreadable_ids, damaged = _load_verified_team_org_owners(self._config_dir)
+        if damaged or team_id in unreadable_ids:
             return False, pol.policy_gen, ""
+        owner = owners.get(team_id)
+        if saved_source == TEAM_SOURCE_ORG:
+            if owner != tenant_id:
+                return False, pol.policy_gen, ""
+        else:
+            # Local-only selection must not silently remain bound if an org claimed it.
+            if owner is not None:
+                return False, pol.policy_gen, ""
         return True, pol.policy_gen, (team.label or team.name)
 
     def local_checker_config(self) -> LocalCheckerConfig:
@@ -564,33 +675,43 @@ class WorkScopeStore:
             seen.add(tid)
             requested.append(tid)
 
-        live_by_id = {t.id: t for t in _local_teams(self._config_dir)}
-        owners = _verified_team_org_owners(self._config_dir)
-
-        resolved: list[tuple[str, str, str]] = []  # (team_id, source, name_snapshot)
-        for tid in requested:
-            team = live_by_id.get(tid)
-            if team is None:
-                raise WorkScopeRefused(
-                    "guard_team_unknown", f"No local team exists with id {tid!r}."
-                )
-            owner = owners.get(tid)
-            if owner is not None:
-                if owner != tenant_id:
-                    raise WorkScopeRefused(
-                        "guard_team_wrong_org",
-                        "That org-managed team belongs to a different organization.",
-                    )
-                source = TEAM_SOURCE_ORG
-            else:
-                source = TEAM_SOURCE_LOCAL
-            resolved.append((tid, source, (team.label or team.name)[:128]))
-
         now = self._clock()
         detached: list[tuple[str, str]] = []  # (old_tenant, team_id)
         removed_from_this_org: list[str] = []
 
         with handoff_lock(self._config_dir):
+            resolved: list[tuple[str, str, str]] = []  # (team_id, source, name_snapshot)
+            if requested:
+                live_by_id = {t.id: t for t in _local_teams(self._config_dir)}
+                owners, unreadable_ids, damaged = _load_verified_team_org_owners(self._config_dir)
+                if damaged:
+                    raise WorkScopeRefused(
+                        "guard_team_provenance_unverified",
+                        "Team provenance baselines could not be verified.",
+                    )
+                for tid in requested:
+                    team = live_by_id.get(tid)
+                    if team is None:
+                        raise WorkScopeRefused(
+                            "guard_team_unknown", f"No local team exists with id {tid!r}."
+                        )
+                    if tid in unreadable_ids:
+                        raise WorkScopeRefused(
+                            "guard_team_provenance_unverified",
+                            "Team provenance baseline could not be verified; selection refused.",
+                        )
+                    owner = owners.get(tid)
+                    if owner is not None:
+                        if owner != tenant_id:
+                            raise WorkScopeRefused(
+                                "guard_team_wrong_org",
+                                "That org-managed team belongs to a different organization.",
+                            )
+                        source = TEAM_SOURCE_ORG
+                    else:
+                        source = TEAM_SOURCE_LOCAL
+                    resolved.append((tid, source, (team.label or team.name)[:128]))
+
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")

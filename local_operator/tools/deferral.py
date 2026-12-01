@@ -207,10 +207,7 @@ DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
     "tags": "list/create/assign session tag categories",
     "harness_import": "import Claude Code/Codex/omp sessions and memory",
     "integrations": "Team apps/tokens",
-    "guard": (
-        "draft a member report (leaked credential / over-blocking guardrail) "
-        "or mint an org-admin Console insights link"
-    ),
+    "guard": "draft a Guard report or open admin Console insights",
 }
 
 #: ``tools.defer`` — the kill switch. On by default; off publishes every

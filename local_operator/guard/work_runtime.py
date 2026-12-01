@@ -28,6 +28,7 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -51,6 +52,7 @@ from .session_scope import (
     SHARE_STATE_PRIVATE,
     SHARE_STATE_QUEUED,
     SHARE_STATE_SHARED,
+    WORK_SCOPE_FILENAME,
     get_session_guard_status,
     is_session_sealed,
     load_bounded_session_messages,
@@ -84,11 +86,43 @@ _ACTIVE_SESSION: contextvars.ContextVar[tuple[Path, str] | None] = contextvars.C
     "guard_active_work_session", default=None
 )
 
+# Process-local refcount of sessions currently executing a live turn pipeline (S-9).
+_RUNNING_TURNS_LOCK = threading.Lock()
+_RUNNING_TURNS: dict[tuple[str, str], int] = {}
+
 
 def current_work_session() -> tuple[Path, str] | None:
     """Return ``(config_dir, session_id)`` of the active work turn, or ``None``."""
 
     return _ACTIVE_SESSION.get()
+
+
+def enter_work_turn(config_dir: Path | str, session_id: str) -> None:
+    """Mark ``session_id`` as executing an active turn so Finish refuses to seal mid-turn."""
+
+    key = _buffer_key(config_dir, session_id)
+    with _RUNNING_TURNS_LOCK:
+        _RUNNING_TURNS[key] = _RUNNING_TURNS.get(key, 0) + 1
+
+
+def exit_work_turn(config_dir: Path | str, session_id: str) -> None:
+    """Decrement the active-turn refcount for ``session_id``."""
+
+    key = _buffer_key(config_dir, session_id)
+    with _RUNNING_TURNS_LOCK:
+        cur = _RUNNING_TURNS.get(key, 0)
+        if cur <= 1:
+            _RUNNING_TURNS.pop(key, None)
+        else:
+            _RUNNING_TURNS[key] = cur - 1
+
+
+def is_work_turn_running(config_dir: Path | str, session_id: str) -> bool:
+    """Return ``True`` while a turn pipeline is actively running for ``session_id``."""
+
+    key = _buffer_key(config_dir, session_id)
+    with _RUNNING_TURNS_LOCK:
+        return _RUNNING_TURNS.get(key, 0) > 0
 
 
 @contextlib.contextmanager
@@ -288,7 +322,13 @@ class WorkSessionBuffer:
         hashed = hashlib.sha256(f"{self._review_salt}:{raw_key}".encode()).hexdigest()
         prior = self._review_seen.get(hashed)
         if prior is None:
-            self._review_seen[hashed] = "tracking" if state in _OPEN_REVIEW_STATES else "skipped"
+            # Only track changes that are open AND have zero pre-existing agent review rounds
+            # when first observed by this bound work session (MAJOR-4: never attribute
+            # pre-existing/partial review history predating this session).
+            if state in _OPEN_REVIEW_STATES and not _act.agent_rounds(entry):
+                self._review_seen[hashed] = "tracking"
+            else:
+                self._review_seen[hashed] = "skipped"
             return None
         if prior != "tracking" or state not in _act.REVIEW_OUTCOMES:
             return None
@@ -344,6 +384,14 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
     root = Path(config_dir)
     key = _buffer_key(root, session_id)
     session_dir = root / "sessions" / session_id
+    # Fast-path O(1) bailout for non-Team and unshared sessions (MAJOR-7):
+    # avoid opening SQLite stores or scanning TeamRegistry when no buffer and
+    # no work-scope binding file exist. Uses ``lexists`` so symlink attacks
+    # still proceed to the fail-closed verifier below.
+    with _BUFFERS_LOCK:
+        has_existing_buf = key in _BUFFERS
+    if not has_existing_buf and not os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        return None
     if not session_dir.is_dir():
         discard_session_buffer(root, session_id)
         return None
@@ -688,7 +736,13 @@ class WorkV2Uploader:
         tenant_id: str,
         install_id: str,
     ) -> V2FlushReport:
-        """Drain pending v2 batches/traces strictly for ``(account_id, tenant_id, install_id)``."""
+        """Drain pending v2 batches/traces strictly for ``(account_id, tenant_id, install_id)``.
+
+        Lock discipline (S-5 / MINOR-4): ``handoff_lock`` is held ONLY for short
+        local authority verification, queue filtering, signing, and queue state
+        updates — NEVER across HTTP requests and NEVER across ``consent.sqlite3``
+        writes (preventing AB-BA deadlock with ``_reconcile_namespace``).
+        """
 
         report = V2FlushReport()
         queue = GuardV2Queue(self._config_dir, clock=self._clock)
@@ -708,52 +762,221 @@ class WorkV2Uploader:
             report.skipped = "signed_out"
             return report
         client, bearer_account = transport
-        if bearer_account is not None and bearer_account != account_id:
+        # Fail closed when live bearer account identity is missing or differs (S-3 / MAJOR-3).
+        if not bearer_account or bearer_account != account_id:
             report.skipped = "account_mismatch"
             return report
 
         today = _dt.datetime.fromtimestamp(self._clock(), _dt.UTC).date()
         min_day = (today - _dt.timedelta(days=V2_TTL_DAYS)).isoformat()
 
-        # Pre-transport authority + privacy gate serialized under handoff_lock.
+        # 1. Event families batches (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
+        event_ceiling: int | None = None
+        event_resigns_left = 1
+        any_work_found = False
+        for _ in range(16):
+            prep = self._prepare_event_chunk(
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                install_id=install_id,
+                min_day=min_day,
+                ceiling=event_ceiling,
+            )
+            if prep["status"] != "ready":
+                if not any_work_found and prep["status"] != "empty":
+                    report.skipped = prep["status"]
+                    return report
+                if prep["status"] not in ("empty", "ready"):
+                    return report
+                break
+            any_work_found = True
+            chunk: dict[str, list[QueuedV2Row]] = prep["chunk"]
+            all_rows: list[QueuedV2Row] = prep["all_rows"]
+            envelope: dict[str, Any] = prep["envelope"]
+            namespace_epoch: int | None = prep["namespace_epoch"]
+
+            # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
+            res = ingest.send(client, envelope)
+            if res.kind == "resign":
+                if event_resigns_left > 0:
+                    event_resigns_left -= 1
+                    continue
+                res = ingest.IngestResult("retry", res.code)
+            event_resigns_left = 1
+            report.results.append(res.kind)
+
+            if res.kind == "split":
+                largest = max(len(r) for r in chunk.values())
+                if largest <= 1:
+                    self._apply_send_result(
+                        result=ingest.IngestResult("drop", res.code),
+                        rows=all_rows,
+                        host=host,
+                        queue=queue,
+                        account_id=account_id,
+                        tenant_id=tenant_id,
+                        namespace_epoch=namespace_epoch,
+                    )
+                    break
+                event_ceiling = largest // 2
+                continue
+
+            self._apply_send_result(
+                result=res,
+                rows=all_rows,
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                namespace_epoch=namespace_epoch,
+            )
+            if res.kind == "accepted":
+                report.sent_batches += 1
+                for fam, rows in chunk.items():
+                    report.sent_records[fam] = report.sent_records.get(fam, 0) + len(rows)
+                continue
+            if res.kind in ("revoked", "device_revoked", "paused"):
+                return report
+            break
+
+        # 2. Trace detail batches (`POST /v1/guard/traces`, guard_trace_v2).
+        trace_ceiling: int | None = None
+        trace_resigns_left = 1
+        for _ in range(16):
+            prep = self._prepare_trace_chunk(
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                install_id=install_id,
+                min_day=min_day,
+                ceiling=trace_ceiling,
+            )
+            if prep["status"] != "ready":
+                if not any_work_found and prep["status"] != "empty":
+                    report.skipped = prep["status"]
+                    return report
+                if prep["status"] not in ("empty", "ready"):
+                    return report
+                break
+            any_work_found = True
+            chunk_traces: list[QueuedV2Row] = prep["rows"]
+            envelope = prep["envelope"]
+            namespace_epoch = prep["namespace_epoch"]
+
+            # HTTP send runs strictly OUTSIDE handoff_lock (S-5 / MINOR-4).
+            tres = ingest.send_traces(client, envelope)
+            if tres.kind == "resign":
+                if trace_resigns_left > 0:
+                    trace_resigns_left -= 1
+                    continue
+                tres = ingest.IngestResult("retry", tres.code)
+            trace_resigns_left = 1
+            report.results.append(tres.kind)
+
+            if tres.kind == "split":
+                if len(chunk_traces) <= 1:
+                    self._apply_send_result(
+                        result=ingest.IngestResult("drop", tres.code),
+                        rows=chunk_traces,
+                        host=host,
+                        queue=queue,
+                        account_id=account_id,
+                        tenant_id=tenant_id,
+                        namespace_epoch=namespace_epoch,
+                    )
+                    break
+                trace_ceiling = len(chunk_traces) // 2
+                continue
+
+            self._apply_send_result(
+                result=tres,
+                rows=chunk_traces,
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                namespace_epoch=namespace_epoch,
+            )
+            if tres.kind == "accepted":
+                report.sent_traces += len(chunk_traces)
+                report.sent_records[FAMILY_TRACES] = report.sent_records.get(
+                    FAMILY_TRACES, 0
+                ) + len(chunk_traces)
+                continue
+            if tres.kind in ("revoked", "device_revoked", "paused"):
+                return report
+            break
+
+        if not any_work_found and not report.skipped:
+            report.skipped = "nothing_to_send"
+        return report
+
+    def _gate_destination_locked(
+        self,
+        *,
+        host: GuardConsentHost,
+        queue: GuardV2Queue,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+    ) -> tuple[str | None, dict[str, Any] | None, WorkScopeStore | None, int, Any]:
+        """Re-verify live consent, pause, enrollment, and signing key under ``handoff_lock``."""
+
+        if host.namespace_reset_pending():
+            return "namespace_reset_pending", None, None, 0, None
+        consent = self._live_consent(host, tenant_id)
+        if consent is None:
+            queue.purge_tenant(tenant_id)
+            return "no_live_consent", None, None, 0, None
+        scope_store = WorkScopeStore(self._config_dir)
+        pol = scope_store.policy(account_id, tenant_id)
+        if pol.paused:
+            queue.purge_destination(account_id, tenant_id)
+            return "work_paused", None, None, 0, None
+        enrolled_id = host.enrolled_install_id()
+        if enrolled_id is None or enrolled_id != install_id:
+            return "install_mismatch", None, None, 0, None
+        store = self._key_store or install_key.default_store(self._config_dir)
+        try:
+            key = install_key.load(store, install_id)
+        except install_key.GuardKeyStoreError:
+            key = None
+        if key is None:
+            return "key_unavailable", None, None, 0, None
+        return None, consent, scope_store, pol.policy_gen, key
+
+    def _prepare_event_chunk(
+        self,
+        *,
+        host: GuardConsentHost,
+        queue: GuardV2Queue,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+        min_day: str,
+        ceiling: int | None,
+    ) -> dict[str, Any]:
         with handoff_lock(self._config_dir):
-            consent = self._live_consent(host, tenant_id)
-            if consent is None:
-                queue.purge_tenant(tenant_id)
-                report.skipped = "no_live_consent"
-                return report
-
-            scope_store = WorkScopeStore(self._config_dir)
-            pol = scope_store.policy(account_id, tenant_id)
-            if pol.paused:
-                queue.purge_destination(account_id, tenant_id)
-                report.skipped = "work_paused"
-                return report
-
-            enrolled_id = host.enrolled_install_id()
-            if enrolled_id is None or enrolled_id != install_id:
-                report.skipped = "install_mismatch"
-                return report
-
-            store = self._key_store or install_key.default_store(self._config_dir)
-            try:
-                key = install_key.load(store, install_id)
-            except install_key.GuardKeyStoreError:
-                key = None
-            if key is None:
-                report.skipped = "key_unavailable"
-                return report
+            skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                install_id=install_id,
+            )
+            if skip is not None or consent is None or scope_store is None:
+                return {"status": skip or "no_live_consent"}
 
             scopes = set(consent["scopes"])
-            collection_rev = int(consent["collection_rev"])
-            revocation_gen = int(consent["revocation_gen"])
-            namespace_epoch = consent.get("namespace_epoch")
-
-            # 1. Event families batch (`POST /v1/guard/ingest`, guard_batch_v2, NO posture).
-            batch_rows: dict[str, list[QueuedV2Row]] = {}
+            chunk: dict[str, list[QueuedV2Row]] = {}
             discard_ids: list[int] = []
             for family in V2_BATCH_FAMILIES:
                 cap = ingest.FAMILY_CAPS.get(family, ingest.MAX_RECORDS_PER_FAMILY)
+                if ceiling is not None:
+                    cap = min(cap, max(1, ceiling))
                 candidates = queue.pending_for_destination(
                     account_id, tenant_id, install_id, family, min_day=min_day, limit=cap
                 )
@@ -761,155 +984,105 @@ class WorkV2Uploader:
                     discard_ids.extend(r.id for r in candidates)
                     continue
                 valid_rows, dropped = self._filter_authorized_rows(
-                    candidates, pol.policy_gen, set(pol.selected_team_ids)
+                    candidates,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    scope_store=scope_store,
+                    live_policy_gen=live_gen,
                 )
                 discard_ids.extend(dropped)
                 if valid_rows:
-                    batch_rows[family] = valid_rows
-
-            # 2. Trace detail batch (`POST /v1/guard/traces`, guard_trace_v2).
-            trace_rows: list[QueuedV2Row] = []
-            trace_candidates = queue.pending_for_destination(
-                account_id,
-                tenant_id,
-                install_id,
-                FAMILY_TRACES,
-                min_day=min_day,
-                limit=ingest.MAX_TRACES_PER_BATCH,
-            )
-            if "trace_detail" not in scopes:
-                discard_ids.extend(r.id for r in trace_candidates)
-            else:
-                valid_traces, dropped_traces = self._filter_authorized_rows(
-                    trace_candidates, pol.policy_gen, set(pol.selected_team_ids)
-                )
-                discard_ids.extend(dropped_traces)
-                trace_rows = valid_traces
-
+                    chunk[family] = valid_rows
             if discard_ids:
                 queue.delete_rows(discard_ids)
+            if not chunk:
+                return {"status": "empty"}
 
-            if not batch_rows and not trace_rows:
-                report.skipped = "nothing_to_send"
-                return report
+            families = {fam: [r.body for r in rows] for fam, rows in chunk.items()}
+            all_rows = [r for rows in chunk.values() for r in rows]
+            namespace_epoch = consent.get("namespace_epoch")
+            payload = ingest.build_payload(
+                tenant=tenant_id,
+                install_id=install_id,
+                collection_rev=int(consent["collection_rev"]),
+                revocation_gen=int(consent["revocation_gen"]),
+                namespace_epoch=namespace_epoch,
+                families=families,
+                ts=int(self._clock()),
+            )
+            envelope = ingest.sign(key, payload)
+            return {
+                "status": "ready",
+                "chunk": chunk,
+                "all_rows": all_rows,
+                "envelope": envelope,
+                "namespace_epoch": namespace_epoch,
+            }
 
-            # Send event batch if present (handling 413 split cleanly).
-            if batch_rows:
-                remaining: dict[str, list[QueuedV2Row]] = {
-                    fam: list(rows) for fam, rows in batch_rows.items()
-                }
-                ceiling: int | None = None
-                for _ in range(16):
-                    if not remaining:
-                        break
-                    chunk = {
-                        fam: rows[:ceiling] if ceiling is not None else rows
-                        for fam, rows in remaining.items()
-                        if rows
-                    }
-                    if not chunk:
-                        break
-                    res = self._send_event_batch(
-                        client=client,
-                        key=key,
-                        host=host,
-                        queue=queue,
-                        account_id=account_id,
-                        tenant_id=tenant_id,
-                        install_id=install_id,
-                        collection_rev=collection_rev,
-                        revocation_gen=revocation_gen,
-                        namespace_epoch=namespace_epoch,
-                        batch_rows=chunk,
-                    )
-                    report.results.append(res.kind)
-                    if res.kind == "split":
-                        largest = max(len(r) for r in chunk.values())
-                        if largest <= 1:
-                            # Size 1 still too large: drop rather than loop forever.
-                            all_chunk_rows = [r for rlist in chunk.values() for r in rlist]
-                            self._apply_send_result(
-                                result=ingest.IngestResult("drop", res.code),
-                                rows=all_chunk_rows,
-                                host=host,
-                                queue=queue,
-                                account_id=account_id,
-                                tenant_id=tenant_id,
-                                namespace_epoch=namespace_epoch,
-                            )
-                            break
-                        ceiling = largest // 2
-                        continue
-                    if res.kind == "accepted":
-                        report.sent_batches += 1
-                        for fam, rows in chunk.items():
-                            report.sent_records[fam] = report.sent_records.get(fam, 0) + len(rows)
-                            sent_ids = {r.id for r in rows}
-                            leftover = [r for r in remaining[fam] if r.id not in sent_ids]
-                            if leftover:
-                                remaining[fam] = leftover
-                            else:
-                                remaining.pop(fam, None)
-                        continue
-                    if res.kind in ("revoked", "device_revoked", "paused"):
-                        return report
-                    break
+    def _prepare_trace_chunk(
+        self,
+        *,
+        host: GuardConsentHost,
+        queue: GuardV2Queue,
+        account_id: str,
+        tenant_id: str,
+        install_id: str,
+        min_day: str,
+        ceiling: int | None,
+    ) -> dict[str, Any]:
+        with handoff_lock(self._config_dir):
+            skip, consent, scope_store, live_gen, key = self._gate_destination_locked(
+                host=host,
+                queue=queue,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                install_id=install_id,
+            )
+            if skip is not None or consent is None or scope_store is None:
+                return {"status": skip or "no_live_consent"}
 
-            # Send trace batch if present (handling 413 split cleanly).
-            if trace_rows:
-                remaining_traces = list(trace_rows)
-                trace_ceiling: int | None = None
-                for _ in range(16):
-                    if not remaining_traces:
-                        break
-                    chunk_traces = (
-                        remaining_traces[:trace_ceiling]
-                        if trace_ceiling is not None
-                        else remaining_traces
-                    )
-                    if not chunk_traces:
-                        break
-                    tres = self._send_trace_batch(
-                        client=client,
-                        key=key,
-                        host=host,
-                        queue=queue,
-                        account_id=account_id,
-                        tenant_id=tenant_id,
-                        install_id=install_id,
-                        collection_rev=collection_rev,
-                        revocation_gen=revocation_gen,
-                        namespace_epoch=namespace_epoch,
-                        trace_rows=chunk_traces,
-                    )
-                    report.results.append(tres.kind)
-                    if tres.kind == "split":
-                        if len(chunk_traces) <= 1:
-                            self._apply_send_result(
-                                result=ingest.IngestResult("drop", tres.code),
-                                rows=chunk_traces,
-                                host=host,
-                                queue=queue,
-                                account_id=account_id,
-                                tenant_id=tenant_id,
-                                namespace_epoch=namespace_epoch,
-                            )
-                            break
-                        trace_ceiling = len(chunk_traces) // 2
-                        continue
-                    if tres.kind == "accepted":
-                        report.sent_traces += len(chunk_traces)
-                        report.sent_records[FAMILY_TRACES] = report.sent_records.get(
-                            FAMILY_TRACES, 0
-                        ) + len(chunk_traces)
-                        sent_ids = {r.id for r in chunk_traces}
-                        remaining_traces = [r for r in remaining_traces if r.id not in sent_ids]
-                        continue
-                    if tres.kind in ("revoked", "device_revoked", "paused"):
-                        return report
-                    break
+            scopes = set(consent["scopes"])
+            cap = ingest.MAX_TRACES_PER_BATCH
+            if ceiling is not None:
+                cap = min(cap, max(1, ceiling))
+            candidates = queue.pending_for_destination(
+                account_id, tenant_id, install_id, FAMILY_TRACES, min_day=min_day, limit=cap
+            )
+            discard_ids: list[int] = []
+            valid_traces: list[QueuedV2Row] = []
+            if "trace_detail" not in scopes:
+                discard_ids.extend(r.id for r in candidates)
+            else:
+                valid_traces, dropped = self._filter_authorized_rows(
+                    candidates,
+                    account_id=account_id,
+                    tenant_id=tenant_id,
+                    scope_store=scope_store,
+                    live_policy_gen=live_gen,
+                )
+                discard_ids.extend(dropped)
+            if discard_ids:
+                queue.delete_rows(discard_ids)
+            if not valid_traces:
+                return {"status": "empty"}
 
-        return report
+            namespace_epoch = consent.get("namespace_epoch")
+            payload = ingest.build_trace_payload(
+                tenant=tenant_id,
+                install_id=install_id,
+                collection_rev=int(consent["collection_rev"]),
+                revocation_gen=int(consent["revocation_gen"]),
+                namespace_epoch=namespace_epoch,
+                traces=[r.body for r in valid_traces],
+                ts=int(self._clock()),
+            )
+            envelope = ingest.sign_trace(key, payload)
+            return {
+                "status": "ready",
+                "rows": valid_traces,
+                "envelope": envelope,
+                "namespace_epoch": namespace_epoch,
+            }
 
     @staticmethod
     def _live_consent(host: GuardConsentHost, tenant_id: str) -> dict[str, Any] | None:
@@ -921,16 +1094,32 @@ class WorkV2Uploader:
     def _filter_authorized_rows(
         self,
         rows: Sequence[QueuedV2Row],
+        *,
+        account_id: str,
+        tenant_id: str,
+        scope_store: WorkScopeStore,
         live_policy_gen: int,
-        selected_team_ids: set[str],
     ) -> tuple[list[QueuedV2Row], list[int]]:
-        """Keep ONLY rows whose policy_gen, team selection, and session privacy still hold."""
+        """Keep ONLY rows whose live team provenance, seal, privacy, and grammar still hold."""
 
         valid: list[QueuedV2Row] = []
         discard: list[int] = []
-        privacy_cache: dict[str, bool] = {}
+        team_ok_cache: dict[str, bool] = {}
+        session_ok_cache: dict[str, bool] = {}
         for row in rows:
-            if row.policy_gen != live_policy_gen or row.team_id not in selected_team_ids:
+            if row.policy_gen != live_policy_gen:
+                discard.append(row.id)
+                continue
+            ok_team = team_ok_cache.get(row.team_id)
+            if ok_team is None:
+                ok_team, _gen, _name = scope_store.is_team_eligible(
+                    account_id,
+                    tenant_id,
+                    row.team_id,
+                    expected_policy_gen=live_policy_gen,
+                )
+                team_ok_cache[row.team_id] = ok_team
+            if not ok_team:
                 discard.append(row.id)
                 continue
             # Re-validate every stored JSON body against its closed grammar before signing
@@ -942,107 +1131,20 @@ class WorkV2Uploader:
             elif not ingest.validate_record(row.family, row.body):
                 discard.append(row.id)
                 continue
-            ok_privacy = privacy_cache.get(row.session_id)
-            if ok_privacy is None:
+            ok_session = session_ok_cache.get(row.session_id)
+            if ok_session is None:
                 sdir = self._config_dir / "sessions" / row.session_id
                 ok_privacy = _temp.guard_privacy_markers_absent(
                     self._config_dir, row.session_id, expected_session_dir=sdir
                 )
-                privacy_cache[row.session_id] = ok_privacy
-            if not ok_privacy:
+                ok_sealed = is_session_sealed(self._config_dir, row.session_id)
+                ok_session = bool(ok_privacy and ok_sealed)
+                session_ok_cache[row.session_id] = ok_session
+            if not ok_session:
                 discard.append(row.id)
                 continue
             valid.append(row)
         return valid, discard
-
-    def _send_event_batch(
-        self,
-        *,
-        client: Any,
-        key: Any,
-        host: GuardConsentHost,
-        queue: GuardV2Queue,
-        account_id: str,
-        tenant_id: str,
-        install_id: str,
-        collection_rev: int,
-        revocation_gen: int,
-        namespace_epoch: int | None,
-        batch_rows: Mapping[str, list[QueuedV2Row]],
-    ) -> ingest.IngestResult:
-        families = {fam: [r.body for r in rows] for fam, rows in batch_rows.items()}
-        all_rows = [r for rows in batch_rows.values() for r in rows]
-        for attempt in range(2):
-            payload = ingest.build_payload(
-                tenant=tenant_id,
-                install_id=install_id,
-                collection_rev=collection_rev,
-                revocation_gen=revocation_gen,
-                namespace_epoch=namespace_epoch,
-                families=families,
-                ts=int(self._clock()),
-            )
-            envelope = ingest.sign(key, payload)
-            result = ingest.send(client, envelope)
-            if result.kind == "resign":
-                if attempt == 0:
-                    continue
-                result = ingest.IngestResult("retry", result.code)
-            self._apply_send_result(
-                result=result,
-                rows=all_rows,
-                host=host,
-                queue=queue,
-                account_id=account_id,
-                tenant_id=tenant_id,
-                namespace_epoch=namespace_epoch,
-            )
-            return result
-        return ingest.IngestResult("retry", "guard_request_expired")
-
-    def _send_trace_batch(
-        self,
-        *,
-        client: Any,
-        key: Any,
-        host: GuardConsentHost,
-        queue: GuardV2Queue,
-        account_id: str,
-        tenant_id: str,
-        install_id: str,
-        collection_rev: int,
-        revocation_gen: int,
-        namespace_epoch: int | None,
-        trace_rows: Sequence[QueuedV2Row],
-    ) -> ingest.IngestResult:
-        traces = [r.body for r in trace_rows]
-        for attempt in range(2):
-            payload = ingest.build_trace_payload(
-                tenant=tenant_id,
-                install_id=install_id,
-                collection_rev=collection_rev,
-                revocation_gen=revocation_gen,
-                namespace_epoch=namespace_epoch,
-                traces=traces,
-                ts=int(self._clock()),
-            )
-            envelope = ingest.sign_trace(key, payload)
-            result = ingest.send_traces(client, envelope)
-            if result.kind == "resign":
-                if attempt == 0:
-                    continue
-                result = ingest.IngestResult("retry", result.code)
-            self._apply_send_result(
-                result=result,
-                rows=trace_rows,
-                host=host,
-                queue=queue,
-                account_id=account_id,
-                tenant_id=tenant_id,
-                namespace_epoch=namespace_epoch,
-            )
-            return result
-        return ingest.IngestResult("retry", "guard_request_expired")
 
     def _apply_send_result(
         self,
@@ -1058,40 +1160,48 @@ class WorkV2Uploader:
         row_ids = [r.id for r in rows]
         session_ids = sorted({r.session_id for r in rows})
         if result.kind == "accepted":
-            queue.mark_sent(row_ids)
-            for sid in session_ids:
-                if queue.pending_count_for_session(sid) == 0:
-                    with contextlib.suppress(OSError):
-                        update_binding_state(self._config_dir, sid, share_state=SHARE_STATE_SHARED)
+            with handoff_lock(self._config_dir):
+                queue.mark_sent(row_ids)
+                for sid in session_ids:
+                    if queue.pending_count_for_session(sid) == 0:
+                        with contextlib.suppress(OSError):
+                            update_binding_state(
+                                self._config_dir, sid, share_state=SHARE_STATE_SHARED
+                            )
             return
         if result.kind == "drop":
-            queue.delete_rows(row_ids)
-            for sid in session_ids:
-                if (
-                    queue.pending_count_for_session(sid) == 0
-                    and queue.sent_count_for_session(sid) == 0
-                ):
-                    with contextlib.suppress(OSError):
-                        update_binding_state(
-                            self._config_dir,
-                            sid,
-                            share_state=SHARE_STATE_NOT_SHARED,
-                            reason_code=result.code[:64],
-                        )
+            with handoff_lock(self._config_dir):
+                queue.delete_rows(row_ids)
+                for sid in session_ids:
+                    if (
+                        queue.pending_count_for_session(sid) == 0
+                        and queue.sent_count_for_session(sid) == 0
+                    ):
+                        with contextlib.suppress(OSError):
+                            update_binding_state(
+                                self._config_dir,
+                                sid,
+                                share_state=SHARE_STATE_NOT_SHARED,
+                                reason_code=result.code[:64],
+                            )
             return
         if result.kind == "revoked":
+            # Update consent.sqlite3 OUTSIDE handoff_lock to prevent AB-BA lock inversion (S-5).
             host.observe_console_revoke(tenant_id, namespace_epoch=namespace_epoch)
-            queue.purge_tenant(tenant_id)
-            discard_buffers_for_org(self._config_dir, account_id, tenant_id)
+            with handoff_lock(self._config_dir):
+                queue.purge_tenant(tenant_id)
+                discard_buffers_for_org(self._config_dir, account_id, tenant_id)
             return
         if result.kind == "device_revoked":
             host.observe_device_revoked(namespace_epoch=namespace_epoch)
-            queue.purge()
-            discard_all_buffers(self._config_dir)
+            with handoff_lock(self._config_dir):
+                queue.purge()
+                discard_all_buffers(self._config_dir)
             return
         if result.kind == "paused":
-            queue.purge_destination(account_id, tenant_id)
-            discard_buffers_for_org(self._config_dir, account_id, tenant_id)
+            with handoff_lock(self._config_dir):
+                queue.purge_destination(account_id, tenant_id)
+                discard_buffers_for_org(self._config_dir, account_id, tenant_id)
             return
 
 
@@ -1133,17 +1243,26 @@ def finish_work_session(
 
         raise SessionScopeError("session_not_found", "Session does not exist.")
 
-    # Step 1: Durable one-way seal FIRST.
-    if not seal_work_session(root, session_id):
+    # Refuse sealing while a turn is actively running in this process (S-9).
+    if is_work_turn_running(root, session_id):
         from .session_scope import SessionScopeError
 
-        raise SessionScopeError("session_seal_failed", "Could not seal work session durably.")
+        raise SessionScopeError(
+            "session_turn_in_progress",
+            "Wait for the current turn to finish before finishing this work session.",
+        )
 
-    # Step 2: Check privacy / binding.
+    # Step 1: Check binding BEFORE sealing so unshared sessions are never sealed (MINOR-2).
     binding = read_work_binding(root, session_id)
     if binding is None:
         discard_session_buffer(root, session_id)
         return get_session_guard_status(root, session_id)
+
+    # Step 2: Durable one-way seal FIRST for bound work sessions (S-2).
+    if not seal_work_session(root, session_id):
+        from .session_scope import SessionScopeError
+
+        raise SessionScopeError("session_seal_failed", "Could not seal work session durably.")
 
     if not _temp.guard_privacy_markers_absent(root, session_id, expected_session_dir=session_dir):
         discard_session_buffer(root, session_id)
@@ -1306,8 +1425,11 @@ __all__ = [
     "discard_session_buffer",
     "end_active_trace",
     "ensure_work_runtime_sinks",
+    "enter_work_turn",
+    "exit_work_turn",
     "finish_work_session",
     "get_session_buffer",
+    "is_work_turn_running",
     "record_attributed_review_cycle",
     "trace_span",
 ]

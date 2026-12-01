@@ -1564,9 +1564,15 @@ async def _spool_quiet_note(
     NO history is refused by the caller, so nothing here can become the opening
     row of a conversation nobody started.
     """
+    from local_operator.guard.session_scope import is_session_sealed
     from local_operator.session.runtime.inbox import InboxLine, append_inbox
 
-    directory = config_dir() / "sessions" / session_id
+    root = config_dir()
+    if is_session_sealed(root, session_id):
+        raise RuntimeError(
+            "this Guard work session is finished and read-only; no further messages may be spooled"
+        )
+    directory = root / "sessions" / session_id
     written = await asyncio.to_thread(
         append_inbox,
         directory,
@@ -1799,6 +1805,14 @@ async def deliver_peer_message_outcome(
         message_id = mint_peer_message_id()
     elif not valid_peer_message_id(message_id):
         raise ValueError("invalid peer message id")
+    # Durable one-way Guard work seal (MAJOR-2): refuse peer delivery (live or cold)
+    # to any session sealed read-only after Finish.
+    from local_operator.guard.session_scope import is_session_sealed
+
+    if is_session_sealed(config_dir(), session_id):
+        raise RuntimeError(
+            "this Guard work session is finished and read-only; start a new session to continue"
+        )
     if record is not None:
         # The unengaged gate, at this layer as well as in resolution: a caller
         # can bypass resolution (a hand-built record, a future entry point).

@@ -41,7 +41,9 @@ Guard on for this member (``guard.surface.guard_available``).
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -49,6 +51,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+
+_ACTION_ID_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_DIGEST_RE: Final = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 
 GUARD_REPORTS_SCHEMA_VERSION: Final = 1
 
@@ -238,40 +243,6 @@ class GuardReports:
             )
         return self._settle(draft_id, CONFIRMED, surface)
 
-    def confirm_and_send(
-        self,
-        draft_id: str,
-        *,
-        capability: bool,
-        signature: bool | None,
-        surface: str,
-        config_dir: Path | str | None = None,
-        transport: Any = None,
-        key_store: Any = None,
-        clock: Callable[[], float] = time.time,
-    ) -> tuple[ReportDraft, ReportReceipt]:
-        """Admit, send live via v2 report-actions + consume, and mark the draft confirmed."""
-
-        draft = self.get(draft_id)
-        if draft is None:
-            raise GuardReportRefused("report_not_found", "no such Guard report draft")
-        if draft.state != DRAFTED:
-            raise GuardReportRefused("report_already_answered", "this report was already answered")
-        root = Path(config_dir) if config_dir is not None else self._path.parent.parent
-        receipt = send_settings_report(
-            root,
-            draft.tenant,
-            draft.kind,
-            capability=capability,
-            signature=signature,
-            surface=surface,
-            transport=transport,
-            key_store=key_store,
-            clock=clock,
-        )
-        settled = self._settle(draft_id, CONFIRMED, surface)
-        return settled, receipt
-
     def discard(self, draft_id: str, *, surface: str) -> ReportDraft:
         """Discard is the safe direction, so it is ordinary (no admission)."""
 
@@ -298,19 +269,23 @@ class GuardReports:
 
 
 def _deadline_expired(raw_deadline: Any, now: float) -> bool:
-    if raw_deadline is None:
-        return False
-    if isinstance(raw_deadline, (int, float)) and not isinstance(raw_deadline, bool):
-        return float(raw_deadline) < now
+    """Fail CLOSED on missing, unparseable, non-finite, or elapsed confirm deadlines (S-4)."""
+
+    if raw_deadline is None or isinstance(raw_deadline, bool):
+        return True
+    if isinstance(raw_deadline, (int, float)):
+        val = float(raw_deadline)
+        return not math.isfinite(val) or val < now
     if isinstance(raw_deadline, str) and raw_deadline.strip():
         try:
-            parsed = _dt.datetime.fromisoformat(raw_deadline.replace("Z", "+00:00"))
+            parsed = _dt.datetime.fromisoformat(raw_deadline.strip().replace("Z", "+00:00"))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=_dt.UTC)
-            return parsed.timestamp() < now
+            ts = parsed.timestamp()
+            return not math.isfinite(ts) or ts < now
         except ValueError:
-            return False
-    return False
+            return True
+    return True
 
 
 def send_settings_report(
@@ -395,8 +370,17 @@ def send_settings_report(
         if callable(transport) and not hasattr(transport, "guard_create_report_action_v2")
         else transport
     )
+    step1_account: str | None = None
+    used_person_client = False
     if client is None:
-        client = _consent.default_transport(root)
+        from local_operator.hub_org import eligibility
+
+        resolved = eligibility.person_client(root)
+        if resolved is not None:
+            client, step1_account = resolved
+            used_person_client = True
+        else:
+            client = _consent.default_transport(root)
     if client is None:
         raise GuardReportRefused("guard_signed_out", "Sign in to Radient to send a Guard report.")
 
@@ -417,8 +401,7 @@ def send_settings_report(
         action_res = client.guard_create_report_action_v2(action_envelope)
     except Exception as exc:  # noqa: BLE001
         code = str(getattr(exc, "code", "") or "guard_report_action_failed")
-        msg = str(exc) or "Could not create Guard report action."
-        raise GuardReportRefused(code, msg) from None
+        raise GuardReportRefused(code, "Could not create Guard report action.") from None
 
     if not isinstance(action_res, Mapping):
         raise GuardReportRefused(
@@ -426,25 +409,69 @@ def send_settings_report(
         )
     action_id = action_res.get("action_id")
     digest = action_res.get("digest")
-    if not isinstance(action_id, str) or not action_id or not isinstance(digest, str) or not digest:
+    if (
+        not isinstance(action_id, str)
+        or not _ACTION_ID_RE.fullmatch(action_id)
+        or not isinstance(digest, str)
+        or not _DIGEST_RE.fullmatch(digest)
+    ):
         raise GuardReportRefused(
-            "guard_report_action_invalid", "Server response missed action_id or digest."
+            "guard_report_action_invalid", "Server response had an invalid action_id or digest."
         )
     if _deadline_expired(action_res.get("confirm_deadline"), float(clock())):
         raise GuardReportRefused(
             "guard_report_action_expired", "Report confirmation window expired; try again."
         )
 
+    # S-4: Never blindly adopt a server-supplied namespace_epoch that disagrees
+    # with our locally observed clean namespace epoch.
     resp_epoch = action_res.get("namespace_epoch")
-    consume_epoch = resp_epoch if type(resp_epoch) is int and resp_epoch >= 1 else observed_epoch
+    if resp_epoch is not None:
+        if type(resp_epoch) is not int or resp_epoch < 1:
+            raise GuardReportRefused(
+                "guard_namespace_epoch_invalid",
+                "Server returned an invalid Guard namespace epoch.",
+            )
+        if observed_epoch is not None and resp_epoch != observed_epoch:
+            raise GuardReportRefused(
+                "guard_namespace_epoch_mismatch",
+                "Guard namespace epoch changed while sending report; try again.",
+            )
+
+    # S-4: Re-check live consent, namespace_reset_pending, and signed-in account
+    # immediately before signing and submitting Step 2 (consume).
+    if host.namespace_reset_pending():
+        raise GuardReportRefused(
+            "guard_namespace_reset_pending",
+            "Radient Guard is resetting; report was not sent.",
+        )
+    live_step2 = next((c for c in host.live_consents() if c["tenant"] == tenant), None)
+    if (
+        live_step2 is None
+        or int(live_step2["revocation_gen"]) != revocation_gen
+        or live_step2.get("namespace_epoch") != observed_epoch
+        or "reports" not in set(live_step2["scopes"])
+    ):
+        raise GuardReportRefused(
+            "guard_not_sharing",
+            "Guard sharing stopped before the report could be sent.",
+        )
+    if used_person_client:
+        from local_operator.hub_org import eligibility
+
+        resolved2 = eligibility.person_client(root)
+        if resolved2 is None or (step1_account is not None and resolved2[1] != step1_account):
+            raise GuardReportRefused(
+                "guard_account_changed",
+                "Signed-in Radient account changed; report was not sent.",
+            )
 
     consume_payload = ingest.build_report_consume_payload(
-        tenant=tenant,
         install_id=install_id,
         action_id=action_id,
         digest=digest,
         revocation_gen=revocation_gen,
-        namespace_epoch=consume_epoch,
+        namespace_epoch=observed_epoch,
         ts=int(clock()),
     )
     consume_envelope = ingest.sign_report_consume(key, consume_payload)
@@ -452,7 +479,7 @@ def send_settings_report(
         consume_res = client.guard_consume_report_action_v2(consume_envelope)
     except Exception as exc:  # noqa: BLE001
         code = str(getattr(exc, "code", "") or "guard_report_consume_failed")
-        raise GuardReportRefused(code, str(exc) or "Could not send Guard report.") from None
+        raise GuardReportRefused(code, "Could not send Guard report.") from None
 
     if not isinstance(consume_res, Mapping) or not isinstance(consume_res.get("receipt_id"), str):
         raise GuardReportRefused(

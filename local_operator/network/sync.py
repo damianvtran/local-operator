@@ -630,6 +630,22 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # that used the approvals feature refused with `unlisted_content` and told
     # the user to delete the record (round-4 review, blocker).
     OVERRIDE_FILENAME: "the conversation's own approval choice; a copy must start without it",
+    # Radient Guard C4 work-only per-session files (``guard/session_scope.py``,
+    # ``session/temporary.py``): strictly host-bound. Moving or copying a
+    # session to another device must never carry this host's work-scope binding,
+    # durable read-only seal, or host-only private marker (a copied session
+    # already has transcript history so it cannot be bound fresh on destination).
+    ".guard-private": (
+        "host-local Radient Guard irreversible private veto; never copied onto another device"
+    ),
+    ".guard-sealed": (
+        "host-local Radient Guard one-way seal for a finished work session; "
+        "never copied onto another device"
+    ),
+    ".guard-work-scope.json": (
+        "host-local Radient Guard work-session binding tied to this install's key and policy_gen; "
+        "never copied onto another device"
+    ),
     # OPERATING-SYSTEM FOLDER METADATA (``OS_METADATA_NAMES`` below). Finder writes
     # ``.DS_Store`` into every folder a user opens, so before this entry a deleting move
     # of any Mac session someone had browsed refused with ``unlisted_content`` and told

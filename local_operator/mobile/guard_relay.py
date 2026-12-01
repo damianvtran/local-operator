@@ -468,13 +468,13 @@ def mark_session_private(root: Path, session_id: str) -> dict[str, Any]:
     return GuardSessionScope.model_validate(body).model_dump(mode="json")
 
 
-def finish_session(root: Path, session_id: str) -> dict[str, Any]:
+def finish_session(root: Path, session_id: str, *, can_answer: bool) -> dict[str, Any]:
     from local_operator.server.models.desktop_guard import GuardSessionScope
     from local_operator.server.utils import desktop_guard as engine
 
     if not _ID.fullmatch(session_id):
         raise _refusal(404, "session_not_found", "Session does not exist.")
-    body = engine.finish_session(root, session_id)
+    body = engine.finish_session(root, session_id, can_answer=can_answer)
     return GuardSessionScope.model_validate(body).model_dump(mode="json")
 
 
@@ -707,7 +707,7 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
         if denied is not None:
             return denied
         session_id = str(request.path_params["session_id"])
-        return await answer(lambda: finish_session(config_dir(), session_id))
+        return await answer(lambda: finish_session(config_dir(), session_id, can_answer=can_answer))
 
     return [
         Route("/api/guard", api_guard),

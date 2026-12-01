@@ -315,10 +315,12 @@ def guard_privacy_markers_absent(
 
 
 def _valid_guard_private_marker(info: os.stat_result) -> bool:
+    geteuid = getattr(os, "geteuid", None)
     return (
-        stat.S_ISREG(info.st_mode)
+        geteuid is not None
+        and stat.S_ISREG(info.st_mode)
         and stat.S_IMODE(info.st_mode) == 0o600
-        and info.st_uid == os.geteuid()
+        and info.st_uid == geteuid()
         and info.st_nlink == 1
         and info.st_size == 0
     )

@@ -322,7 +322,8 @@ def test_higher_epoch_clears_old_work_but_keeps_decisions_memo_and_unverified_st
     )
     accepted = grant_host.accept("mirrored", 1, capability=True, signature=None, source="tui")
     assert accepted.status == "granted"
-    assert granted_envelopes[0]["payload"]["namespace_epoch"] == 2
+    # BLOCKER-3: GrantPayload on agent-server uses DisallowUnknownFields and has no namespace_epoch.
+    assert "namespace_epoch" not in granted_envelopes[0]["payload"]
     assert [(c["tenant"], c["namespace_epoch"]) for c in host.live_consents()] == [("mirrored", 2)]
     # Advancing to epoch 3 resets the epoch-2 grant while preserving memo & sticky stops.
     assert _observe(host, 3) is not None
