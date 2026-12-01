@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "2d79bf10b760d17d552fe111c7897894cf65dbce",
-		"revisionNote": "Pinned to damianvtran/local-operator-ui#2201 merged on main (2d79bf10b760): unified single-tier tool-group condensing, prose split, image-read rollup, and failed/compaction/hub_message rollup.",
-		"sha256": "8d54888c611162c0b6a4935eccec01dfafc4f7034c9e4a42241832aa90d6dc79",
-		"sourceHash": "ff15725f4fa8725430cf8b421502de88111b0de25cb00a888938d4e2a9d71d1f"
+		"revision": "3333de816e4ef3b514017095ed456261bcedacfd",
+		"revisionNote": "Pinned to Desktop main (3333de816e4e) after damianvtran/local-operator-ui#2200 changed queued-send delivery order and timestamps in the transcript reducer. The model source hash changed; condense inputs and expected outputs did not.",
+		"sha256": "3f4bb42fe8dc40ebcc4998a7622c5cf7d68d57be85f5b5001cd4753ed8e4a8dc",
+		"sourceHash": "1a79f2b15ee3751d92333da4a091e204c131d7cd748e505572ca34c070c797f2"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
