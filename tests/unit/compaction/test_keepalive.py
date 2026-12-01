@@ -145,6 +145,24 @@ def test_prefix_digest_tracks_system_tools_and_history_ids() -> None:
     assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], ["m1"])
 
 
+def test_prefix_digest_ignores_journal_order_of_the_same_rows() -> None:
+    """A resume orders rows by journal time, the live context by append time.
+
+    A turn's ``session_state`` record is journalled before the reply it follows
+    in memory, so the relaunched runtime the fire runs in sees the same ids
+    permuted at the tail; the in-order hash refused every such fire.
+    """
+    live = ["m0", "state-1", "reply", "state-2", "reply-2"]
+    replayed = ["m0", "state-1", "state-2", "reply", "reply-2"]
+    tools = [_tool("bash")]
+    assert keepalive.prefix_digest(["a"], tools, live) == keepalive.prefix_digest(
+        ["a"], tools, replayed
+    )
+    assert keepalive.prefix_digest(["a"], tools, live) != keepalive.prefix_digest(
+        ["a"], tools, [*replayed[:-1], "other"]
+    )
+
+
 def test_the_ping_is_marked_at_the_main_threads_ttl() -> None:
     assert cache_role("cache_keepalive", delegated=False) == "main"
     assert cache_role("compaction_advisor", delegated=False) == "auxiliary"

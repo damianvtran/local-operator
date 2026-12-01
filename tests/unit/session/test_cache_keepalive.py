@@ -283,8 +283,10 @@ async def test_the_ping_re_reads_the_prefix_the_next_turn_sends(
         new_entries = session._transcript.entries()[len(entries_before) :]
         assert all(getattr(e, "type", "") == "custom" for e in new_entries)
         assert [e.payload.get("custom_type") for e in new_entries] == [
-            "wake_schedules"
-        ], "only the re-armed wake row is persisted"
+            keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE,
+            "wake_schedules",
+        ], "only the fire's outcome and the re-armed wake row are persisted"
+        assert new_entries[0].payload["details"]["outcome"] == "sent"
         (rearmed,) = _keepalive_rows(session)
         assert rearmed.attempt == 1 and rearmed.id != row.id
         assert rearmed.cache_anchor_ms >= row.cache_anchor_ms
@@ -374,7 +376,67 @@ async def test_a_changed_prefix_sends_nothing(tmp_path) -> None:
         await session._run_cache_keepalive(row.model_copy(update={"prefix_digest": "stale"}))
         await _drain(session)
         assert len(wire.bodies) == 2
+        # Durable: the refusal and its reason outlive the rotating runtime log.
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None
+        assert (record["outcome"], record["reason"]) == ("not_sent", "prefix_changed")
+        assert record["row_id"] == row.id
     finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relaunch", [False, True])
+async def test_a_turn_ending_on_a_todo_reminder_still_pings(tmp_path, relaunch: bool) -> None:
+    """The production failure: the chief of staff almost always has open todos.
+
+    Her turns end on the todo guardrail's reminder, which lives only in memory,
+    and its continuation's ``session_state`` row is journalled ahead of the
+    reply it follows in memory. The arm hashed that live list; the relaunched
+    runtime the supervisor boots for the row rebuilds the context from the
+    transcript, so every overnight fire refused ``prefix_changed`` (three of
+    three on 2026-12-01, reproduced on a copy of her transcript).
+    """
+    from local_operator.harness.message_types import TODO_REMINDER_MESSAGE_TYPE
+    from local_operator.tools import builtin
+
+    session_id = "keepalive-todo"
+    nudged = _signed(4, read=CONTEXT_READ + TAIL_WRITE, write_1h=40, tool=False)
+    wire = Wire([*TURN, nudged, PING])
+    state = {"goal": "g"}
+
+    def build() -> Session:
+        return Session(
+            model=THINKING_SPEC,
+            stream_fn=wire,
+            tools=[_bash()],
+            transcript=Transcript(tmp_path / "sess"),
+            system_blocks_provider=_provider(state),
+            session_id=session_id,
+        )
+
+    builtin.TODO_STORE[session_id] = [{"text": "check the deploy", "status": "pending"}]
+    session = build()
+    try:
+        await session.prompt("go")
+        await _drain(session)
+        assert any(
+            getattr(m, "custom_type", "") == TODO_REMINDER_MESSAGE_TYPE
+            for m in session._context.messages
+        ), "the turn ended on a todo reminder, as hers do"
+        (row,) = _keepalive_rows(session)
+        if relaunch:
+            await session.dispose()
+            session = build()
+            (row,) = _keepalive_rows(session)
+        await session._run_cache_keepalive(row)
+        await _drain(session)
+        assert len(wire.bodies) == 4, "the ping was sent"
+        assert wire.requests[3].purpose == "cache_keepalive"
+        record = session._transcript.latest_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE)
+        assert record is not None and record["outcome"] == "sent", record
+    finally:
+        builtin.TODO_STORE.pop(session_id, None)
         await session.dispose()
 
 

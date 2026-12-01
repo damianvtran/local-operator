@@ -918,6 +918,21 @@ async def test_detached_background_work_is_busy_until_done() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_in_flight_cache_keepalive_fire_is_busy_until_done() -> None:
+    """The fire runs as a SESSION background task after the wake pump returns.
+
+    Uncounted, the relaunched runtime idle-exited 3 s later and cancelled any
+    ping slower than that (15% of ping-shaped requests on the chief of staff).
+    """
+    handle, session = make_handle()
+    fire: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    session._keepalive_fire_task = fire
+    assert handle.is_busy() is True
+    fire.set_result(None)
+    assert handle.is_busy() is False
+
+
+@pytest.mark.asyncio
 async def test_ask_gate_projects_serializable_options_with_descriptions() -> None:
     """An owned ask WITH options must project a JSON-serializable card that
     carries each option's consequence line (U3).
