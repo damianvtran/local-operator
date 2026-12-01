@@ -33,6 +33,7 @@ from local_operator.harness.approval import (
     ACCOUNT_PROFILE_GATE,
     COMMUNITY_POST_GATE,
     GUARD_CONSENT_GATE,
+    VAULT_SHARE_GATE,
     ApprovalUnavailableError,
     ask_approval,
 )
@@ -45,7 +46,9 @@ from local_operator.session.session import Session
 
 # GUARD_CONSENT_GATE (Guard RFC v0.9 §5.2.4, slice L2a): belt-and-braces -- the
 # consent prompt is not a tool call, but no auto path may answer its name either.
-PERSON_ONLY = [ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE]
+# VAULT_SHARE_GATE (Vault C4 S-10): sharing a persistent lop secret into a team
+# Vault always requires explicit human confirmation, even under --yolo / auto.
+PERSON_ONLY = [ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE, VAULT_SHARE_GATE]
 
 
 @pytest.mark.asyncio

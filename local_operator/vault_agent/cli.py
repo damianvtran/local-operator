@@ -221,10 +221,33 @@ def _print_key_block(
     print(file=out)
 
 
-def _print_connected(expires_at: str, *, out: Any) -> None:
+def _print_connected(grant: Any, *, out: Any, grants: list[Any] | None = None) -> None:
     # The state and the one fact that matters later lead the line.
+    expires_at = grant if isinstance(grant, str) else grant.expires_at
     print(_t(_v.connected_until(until=_local_time(expires_at))), file=out)
-    print(_t(_v.connected_scope()), file=out)
+    candidates = grants if grants is not None else ([] if isinstance(grant, str) else [grant])
+    write_grant = next(
+        (
+            g
+            for g in candidates
+            if getattr(g, "write", False) and not getattr(g, "tenant_wide", False)
+        ),
+        None,
+    )
+    if write_grant is not None:
+        from local_operator.vault_agent.share import format_ttl_short
+
+        if write_grant.max_share_ttl_seconds > 0:
+            cap = format_ttl_short(write_grant.max_share_ttl_seconds)
+            print(  # i18n: ignore vault grant scope badge matching Console label
+                f"Access: Read & share (max TTL: {cap})", file=out
+            )
+        else:
+            print(  # i18n: ignore vault grant scope badge matching Console label
+                "Access: Read & share", file=out
+            )
+    else:
+        print(_t(_v.connected_scope()), file=out)
 
 
 def _waiting(timeout: int) -> str:
@@ -254,7 +277,7 @@ def connect(
     the tunnel CLI do; the key block, the link and success go to ``out``."""
 
     from local_operator.vault_agent import eligibility, keys, wire
-    from local_operator.vault_agent.resolve import default_client_factory, pick_up
+    from local_operator.vault_agent.resolve import default_client_factory, pick_up_all
 
     out = out or sys.stdout
     err = err or sys.stderr
@@ -308,12 +331,13 @@ def connect(
     try:
         while True:
             try:
-                grant = pick_up(
+                grants = pick_up_all(
                     client,
                     tenant_id=gate.tenant_id,
                     endpoint_id=gate.endpoint_id,
                     fingerprint=fingerprint,
                 )
+                grant = grants[0] if grants else None
                 errors = 0
             except Exception as exc:  # noqa: BLE001 - classified
                 status = getattr(exc, "status_code", None)
@@ -335,10 +359,11 @@ def connect(
                 if errors >= MAX_POLL_ERRORS:
                     print(_t(_v.error()), file=err)
                     return EXIT_NOT_CONNECTED
+                grants = []
                 grant = None
             if grant is not None:
-                eligibility.write_grant(root, grant)
-                _print_connected(grant.expires_at, out=out)
+                eligibility.write_grant(root, grant, grants=grants)
+                _print_connected(grant, grants=grants, out=out)
                 return EXIT_OK
             if clock() >= deadline:
                 print(_t(_v.timed_out()), file=err)
@@ -385,6 +410,16 @@ def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = Non
         if gate is not None and owner is not None and fingerprint is not None
         else None
     )
+    grants = (
+        eligibility.read_grants(
+            root,
+            tenant_id=owner.tenant_id,
+            endpoint_id=owner.endpoint_id,
+            fingerprint=fingerprint,
+        )
+        if gate is not None and owner is not None and fingerprint is not None
+        else []
+    )
     org = getattr(gate, "tenant_name", None) or observation.tenant_name
     if as_json:
         print(
@@ -398,6 +433,13 @@ def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = Non
                     "key_fingerprint": fingerprint,
                     "delegation_id": grant.delegation_id if grant else None,
                     "expires_at": grant.expires_at if grant else None,
+                    "write": grant.write if grant else None,
+                    "vault_ids": list(grant.vault_ids) if grant else None,
+                    "tenant_wide": grant.tenant_wide if grant else None,
+                    "max_share_ttl_seconds": grant.max_share_ttl_seconds if grant else None,
+                    "can_share": any(
+                        g.write and not g.tenant_wide and bool(g.vault_ids) for g in grants
+                    ),
                 },
                 indent=2,
             ),
@@ -422,7 +464,7 @@ def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = Non
         org=org, endpoint_id=gate.endpoint_id, fingerprint=fingerprint, out=out, compare=False
     )
     if grant is not None:
-        _print_connected(grant.expires_at, out=out)
+        _print_connected(grant, grants=grants, out=out)
     else:
         print(_t(_v.status_not_connected()), file=out)
     return EXIT_OK

@@ -199,3 +199,103 @@ def test_hub_boundaries_refresh_the_vault_gate_only_for_a_team_account(
     )
     enrol.run_boundary(config_dir, "sign-in", force=True)
     assert calls == ([("sign-in", True)] if orgs else [])
+
+
+# -- extended Grant scope & write-grant selection (S-10) ------------------------
+
+
+def test_legacy_agent_access_json_loads_with_safe_read_only_defaults(config_dir) -> None:
+    fp = "a" * 64
+    eligibility._write_json(
+        eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME,
+        {
+            "delegation_id": "vdl_legacy",
+            "expires_at": "2999-01-01T00:00:00Z",
+            "tenant_id": TENANT,
+            "endpoint_id": ENDPOINT,
+            "key_fingerprint": fp,
+        },
+    )
+    grant = eligibility.read_grant(
+        config_dir, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+    )
+    assert grant is not None
+    assert grant.delegation_id == "vdl_legacy"
+    assert grant.write is False
+    assert grant.tenant_wide is False
+    assert grant.vault_ids == ()
+    assert grant.max_share_ttl_seconds == 0
+    assert eligibility.has_cached_scope(config_dir) is False
+
+
+def test_write_grant_selection_enforces_write_explicit_vault_and_ttl_cap(config_dir) -> None:
+    fp = "b" * 64
+    vlt_a = "vlt_" + "a" * 24
+    vlt_b = "vlt_" + "b" * 24
+    read_only = eligibility.Grant(
+        delegation_id="vdl_ro",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_a,),
+        tenant_wide=False,
+        write=False,
+    )
+    tenant_wide_write = eligibility.Grant(
+        delegation_id="vdl_tw",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(),
+        tenant_wide=True,
+        write=True,
+    )
+    capped_write = eligibility.Grant(
+        delegation_id="vdl_cap",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_a,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=3600,
+    )
+    uncapped_write = eligibility.Grant(
+        delegation_id="vdl_uncap",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_b,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=0,
+    )
+    eligibility.write_grant(
+        config_dir,
+        read_only,
+        grants=[read_only, tenant_wide_write, capped_write, uncapped_write],
+    )
+    assert eligibility.has_cached_scope(config_dir) is True
+    cached = eligibility.read_grants(
+        config_dir, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+    )
+    assert len(cached) == 4
+
+    # Capped vault A: 3600 allowed, 3601 and durable (0) refused, <60 refused.
+    picked = eligibility.select_write_grant(cached, vault_id=vlt_a, ttl_seconds=3600)
+    assert picked is not None and picked.delegation_id == "vdl_cap"
+    assert eligibility.select_write_grant(cached, vault_id=vlt_a, ttl_seconds=3601) is None
+    assert eligibility.select_write_grant(cached, vault_id=vlt_a, ttl_seconds=0) is None
+    assert eligibility.select_write_grant(cached, vault_id=vlt_a, ttl_seconds=59) is None
+
+    # Uncapped vault B: durable (0) and ephemeral (86400) both allowed.
+    durable = eligibility.select_write_grant(cached, vault_id=vlt_b, ttl_seconds=0)
+    assert durable is not None and durable.delegation_id == "vdl_uncap"
+
+    # Unlisted vault C: tenant-wide write grant must NOT match.
+    vlt_c = "vlt_" + "c" * 24
+    assert eligibility.select_write_grant(cached, vault_id=vlt_c, ttl_seconds=3600) is None

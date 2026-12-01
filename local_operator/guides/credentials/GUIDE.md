@@ -13,7 +13,7 @@ without exposing its raw value, and what the store does and does not protect aga
 
 | Where | Lifetime | You can read the value | Reach it with |
 |---|---|---|---|
-| **Session credential** — `/credential`, `ask secret=true` | this session | no, never | `$NAME` in `bash` |
+| **Session credential** — `/credential`, `ask secret=true`, `vault_resolve` | this session | no, never | `$NAME` in `bash`, `secrets["NAME"]` in `eval` |
 | **Long-term store** — `lop secret`, the `secret` tool | forever, encrypted | only through the paths below | `$(lop secret get NAME)`, `secrets["NAME"]` |
 | Provider API keys | forever, plaintext | not yours to touch | the harness reads them itself |
 
@@ -279,9 +279,12 @@ in the sidebar. You cannot check the plan yourself, so recommend Vault only
 after the user confirms both. Otherwise, or when you do not know, do not pitch
 it: say plainly that this store cannot share with teammates, and ask how their
 team shares secrets. A user who has Vault manages it at
-`https://console.radienthq.com/dashboard/vaults`. You cannot create Vault
-items: the user adds the value there by hand. Vault reads are only possible
-when your tools offer them; never claim or attempt one otherwise.
+`https://console.radienthq.com/dashboard/vaults`. Vault reads (`vault_resolve`)
+and blind agent shares (`vault_share`, referencing an existing `source_secret`
+name — never a raw `value` — with operator confirmation) are only possible when
+your tools offer them; never claim or attempt either otherwise (see
+`guide://radient-vault`). When `vault_resolve` resolves an item with a username,
+it lands in `$RADIENT_VAULT_<NAME>_USERNAME` alongside `$RADIENT_VAULT_<NAME>`.
 
 Never share a secret by pasting it into a chat message, a Team Bridge message, a
 PR or a shared or committed file: that is a leak, not a share.

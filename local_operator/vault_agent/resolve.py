@@ -194,7 +194,24 @@ def refusal_for(config_dir: Path, exc: BaseException) -> VaultAgentRefusal:
         )
     if code == "rate_limited" or status == 429:
         return VaultAgentRefusal(
-            "rate_limited", "Radient Vault is rate limiting reads; wait a minute."
+            "rate_limited", "Radient Vault is rate limiting requests; wait a minute."
+        )
+    if code == "vault_quota_exceeded" or status == 409:
+        return VaultAgentRefusal(
+            code or "vault_quota_exceeded",
+            "That Radient Vault has reached its item limit or conflicted with an existing "
+            "operation. Ask the user to clear old items or try a different vault.",
+        )
+    if code == "payload_too_large" or status == 413:
+        return VaultAgentRefusal(
+            "payload_too_large",
+            "That secret is too large for Radient Vault (max 16 KiB value, 1 KiB username).",
+        )
+    if code in ("vault_frozen", "vault_disabled"):
+        return VaultAgentRefusal(
+            code,
+            "That organization's Radient Vaults are currently frozen or disabled. "
+            "Ask the user to check their organization's Vault status in the console.",
         )
     label = code or (f"HTTP {status}" if status else "no response")
     return VaultAgentRefusal(
@@ -336,12 +353,23 @@ def resolve_item(
     )
 
 
+def pick_up_all(
+    client: VaultClient, *, tenant_id: str, endpoint_id: str, fingerprint: str
+) -> list[eligibility.Grant]:
+    """One route-29 read (every page) returning all matching live grants."""
+
+    rows = client.list_delegations(tenant_id)
+    return eligibility.select_grants(
+        rows, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
+    )
+
+
 def pick_up(
     client: VaultClient, *, tenant_id: str, endpoint_id: str, fingerprint: str
 ) -> eligibility.Grant | None:
     """One route-29 read (every page) and the §6.20 selection."""
 
-    rows = client.list_delegations(tenant_id)
-    return eligibility.select_grant(
-        rows, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
+    grants = pick_up_all(
+        client, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
     )
+    return grants[0] if grants else None

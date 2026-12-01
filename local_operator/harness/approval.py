@@ -279,9 +279,19 @@ COMMUNITY_POST_GATE = "community post"
 #: answer it: a member's agreement to share stats with their org is theirs.
 GUARD_CONSENT_GATE = "guard consent"
 
+#: The gate "tool name" for exporting a credential from the local encrypted
+#: store (``lop secret``) into a shared Radient Vault via ``secret(op="vault_share")``
+#: (C4 Addendum S-10). Contains a space so no registered tool can carry it.
+#:
+#: WHY IT IS NEVER AUTO-APPROVED. Exporting a persistent local secret into a
+#: shared team vault moves a credential off this machine; ``--yolo``,
+#: ``/approvals auto`` and approve-all must never answer it automatically so a
+#: prompt-injected agent cannot silently exfiltrate local secrets.
+VAULT_SHARE_GATE = "vault share"
+
 #: Gates no auto mode may answer. A frozenset so a new member is one line.
 _PERSON_ONLY_GATES: frozenset[str] = frozenset(
-    {ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE}
+    {ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE, VAULT_SHARE_GATE}
 )
 
 
@@ -1846,6 +1856,7 @@ __all__ = [
     "OPERATOR_FD_FLAG",
     "REARM_KEPT_BY_AUTO_NOTICE",
     "SUPERVISOR_FD_FLAG",
+    "VAULT_SHARE_GATE",
     "SupervisorCapChannel",
     "deliver_operator_cap_to",
     "open_supervisor_cap_channel",

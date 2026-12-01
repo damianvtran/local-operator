@@ -876,6 +876,10 @@ class _StreamingTextIO(_CappedTextIO):
 
 def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     """Execute one request and build its response mapping."""
+    # S-6: immediately pop ephemeral session credentials out of the request dict
+    # BEFORE any dispatch or user code runs so they cannot linger on ``request``
+    # or leak into a variables-list call or traceback.
+    raw_session_creds = request.pop("session_credentials", None)
     if request.get("op") == "variables":
         # Dispatched BEFORE the display/tool rebinding, the argv-ledger record and
         # the ``_ACTIVE_BRIDGE`` assignment below, and it must stay that way:
@@ -895,6 +899,15 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
     namespace["tool"] = _call_tool
     global _ACTIVE_BRIDGE
     _ACTIVE_BRIDGE = (str(request.get("id", "")), bool(request.get("tool_bridge")))
+
+    # Bind ephemeral session credentials to ``_LazySecrets`` for THIS cell only
+    # (cleared unconditionally in ``finally:`` below). Hold a local reference so
+    # even if user code rebinds or deletes ``secrets`` in ``namespace``, the
+    # overlay is still wiped.
+    lazy_secrets = namespace.get("secrets")
+    bound_secrets = lazy_secrets if isinstance(lazy_secrets, _LazySecrets) else None
+    if bound_secrets is not None:
+        bound_secrets._bind_overlay(raw_session_creds)
 
     request_id = request.get("id", "")
     # Record the source BEFORE running it: a failure in this very cell can
@@ -938,6 +951,8 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         # Background threads left behind by arbitrary Python code cannot issue
         # tool calls between cells using an expired turn's authority.
         _ACTIVE_BRIDGE = ("", False)
+        if bound_secrets is not None:
+            bound_secrets._clear_overlay()
     # RELEASE WHAT THE WINDOW HELD BACK, before the response is assembled. A
     # streamed frame is masked through a bounded hold-back window (see
     # _StreamingTextIO), so the bytes inside the window are not yet published at
@@ -1250,30 +1265,71 @@ class _LazySecrets:
     ``AttributeError``: a different message for code that was already broken.
     """
 
-    __slots__ = ()
+    __slots__ = ("_overlay",)
+
+    def __init__(self) -> None:
+        # Per-cell ephemeral overlay of session credentials (S-6). Populated for
+        # one cell from the IPC request and cleared unconditionally in
+        # ``_handle``'s ``finally:`` block. Never persisted to disk or exposed
+        # as plain globals.
+        self._overlay: dict[str, str] = {}
+
+    def _bind_overlay(self, raw: Any) -> None:
+        self._overlay.clear()
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    self._overlay[key] = value
+
+    def _clear_overlay(self) -> None:
+        self._overlay.clear()
+
+    def _wrap_overlay_value(self, name: str, value: str) -> Any:
+        # S-6: register in the kernel-lifetime runtime _LEDGER BEFORE returning
+        # a SecretValue so repr(), tracebacks, Desktop Code Memory
+        # (_variables_list), streaming frames, and the crash-stderr pipe ALL
+        # mask this secret for the remainder of the kernel's life.
+        import local_operator.secrets.runtime as runtime
+
+        runtime._LEDGER.register(value)
+        return runtime.SecretValue(value, name=name)
 
     def _target(self) -> Any:
         from local_operator.secrets.runtime import secrets as target
 
         return target
 
+    def _merged_keys(self) -> dict[str, None]:
+        merged: dict[str, None] = {key: None for key in self._overlay}
+        for key in self._target():
+            merged.setdefault(key, None)
+        return merged
+
     def __getitem__(self, name: str) -> Any:
+        key = str(name)
+        if key in self._overlay:
+            return self._wrap_overlay_value(key, self._overlay[key])
         return self._target()[name]
 
     def get(self, name: str, default: Any = None) -> Any:
+        key = str(name)
+        if key in self._overlay:
+            return self._wrap_overlay_value(key, self._overlay[key])
         return self._target().get(name, default)
 
     def __contains__(self, name: object) -> bool:
+        if isinstance(name, str) and name in self._overlay:
+            return True
         return name in self._target()
 
     def __iter__(self) -> Any:
-        return iter(self._target())
+        return iter(self._merged_keys())
 
     def __len__(self) -> int:
-        return len(self._target())
+        return len(self._merged_keys())
 
     def keys(self) -> Any:
-        return self._target().keys()
+        return self._merged_keys().keys()
 
     def __repr__(self) -> str:
         # Does not resolve the target: a repr must not import the crypto stack

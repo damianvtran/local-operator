@@ -61,10 +61,17 @@ class SecretParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["store", "retrieve", "list", "describe", "update", "delete", "vault_resolve"] = (
-        Field(description="retrieve makes a secret usable without returning its value.")
-    )
-    name: str | None = Field(default=None, description="Secret name; required except for list.")
+    op: Literal[
+        "store",
+        "retrieve",
+        "list",
+        "describe",
+        "update",
+        "delete",
+        "vault_resolve",
+        "vault_share",
+    ] = Field(description="retrieve makes a secret usable without returning its value.")
+    name: str | None = Field(default=None, description="Secret name (required except for list).")
     value: str | None = Field(
         default=None, description="The secret (store/update). Only a value you already hold."
     )
@@ -72,10 +79,43 @@ class SecretParams(BaseModel):
         default=None, description="What it is for; shown in list. Not secret."
     )
     vault_id: str | None = Field(
-        default=None, description="vault_resolve: the vlt_ id the user gave (or a console link)."
+        default=None,
+        description=(
+            "vault_resolve/vault_share: the vlt_ id the user gave "
+            "(or a console link for resolve)."
+        ),
     )
     item_id: str | None = Field(
         default=None, description="vault_resolve: the vit_ id the user gave (or a console link)."
+    )
+    source_secret: str | None = Field(
+        default=None,
+        description=(
+            "vault_share: name of an existing session or local store credential to share "
+            "blindly (never pass a raw value)."
+        ),
+    )
+    kind: Literal["login", "api_key", "token", "note", "other"] | None = Field(
+        default=None,
+        description="vault_share: Vault item kind (default 'other').",
+    )
+    ttl_seconds: int | None = Field(
+        default=None,
+        description="vault_share: optional item expiry in seconds (0 = durable, or 60..2592000).",
+    )
+    source_username_secret: str | None = Field(
+        default=None,
+        description=(
+            "vault_share: existing secret/credential name for the username "
+            "(mutually exclusive with username)."
+        ),
+    )
+    username: str | None = Field(
+        default=None,
+        description=(
+            "vault_share: optional non-secret username (mutually exclusive with "
+            "source_username_secret)."
+        ),
     )
 
 
@@ -85,8 +125,16 @@ class SecretParams(BaseModel):
 #: is never shown it (operator constraint: advertised only with access). The
 #: precedent is ``agent_tool._org_schema``; this is the same convention, not a
 #: second one.
-_VAULT_OPS = ("vault_resolve",)
-_VAULT_PROPERTIES = ("vault_id", "item_id")
+_VAULT_OPS = ("vault_resolve", "vault_share")
+_VAULT_PROPERTIES = (
+    "vault_id",
+    "item_id",
+    "source_secret",
+    "kind",
+    "ttl_seconds",
+    "source_username_secret",
+    "username",
+)
 
 #: The one description clause the open gate adds. It scopes Vault to what a
 #: TEAMMATE shared, so the local store stays visibly the default for the agent's
@@ -94,8 +142,13 @@ _VAULT_PROPERTIES = ("vault_id", "item_id")
 _VAULT_CLAUSE = (
     " vault_resolve: only for a credential a teammate shared in Radient Vault, or one "
     "the user keeps there for other machines; the value becomes session credential "
-    "$RADIENT_VAULT_<NAME> for bash (map a well-known name in the command, e.g. "
-    'GH_TOKEN="$RADIENT_VAULT_GH_TOKEN"), never shown. Everything else: store/retrieve.'
+    "$RADIENT_VAULT_<NAME> (and $RADIENT_VAULT_<NAME>_USERNAME when present) for bash and "
+    'eval secrets["RADIENT_VAULT_<NAME>"] (map a well-known name in bash, e.g. '
+    'GH_TOKEN="$RADIENT_VAULT_GH_TOKEN"), never shown. '
+    "vault_share: blindly upload an existing session or local credential (source_secret, "
+    "NEVER raw value) into a Vault your delegation may write to, returning only "
+    "{vault_id, item_id, expires_at} to pass via bridge vault_items. "
+    "Everything else: store/retrieve."
 )
 
 
@@ -141,6 +194,36 @@ _DESCRIPTION = (
 )
 
 
+def _describe_secret_approval(args: dict[str, Any], _cwd: str) -> str:
+    """Metadata-only approval summary — never echoes a secret ``value``."""
+
+    op = str(args.get("op") or "")
+    if op == "vault_share":
+        src = str(args.get("source_secret") or "").strip() or "?"
+        vid = str(args.get("vault_id") or "").strip() or "?"
+        label = str(args.get("name") or "").strip() or "?"
+        ttl = args.get("ttl_seconds")
+        ttl_text = "durable" if ttl in (None, 0) else f"{ttl}s"
+        return f"secret vault_share: {src} -> {vid} ({label}, ttl={ttl_text})"
+    name = str(args.get("name") or "").strip()
+    return f"secret {op}: {name}" if name else f"secret {op}"
+
+
+def _secret_call_approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
+    """Per-call tier: ``vault_share`` owns its own metadata-only confirmation gate.
+
+    Returning ``"read"`` for ``vault_share`` prevents the outer loop from
+    double-prompting with a generic card before ``_op_vault_share`` resolves
+    ``source_store`` and runs its own confirmation gate (mandatory person-only
+    ``VAULT_SHARE_GATE`` for persistent ``lop secret`` credentials; default-on
+    write-tier confirmation for session credentials). Mirrors
+    ``team_bridge.tool``'s ``community_post`` pattern.
+    """
+    if str(args.get("op") or "") == "vault_share":
+        return "read"
+    return "write"
+
+
 def build_secret_tool(context: ToolContext) -> AgentTool | None:
     """CreateIf builder: exists only where a secret store is actually reachable.
 
@@ -176,6 +259,8 @@ def build_secret_tool(context: ToolContext) -> AgentTool | None:
         # nowhere else. `retrieve` is a read, but the approval tier is per tool
         # rather than per verb and the safe direction is to prompt.
         approval_tier="write",
+        call_approval_tier=_secret_call_approval_tier,
+        describe_approval=_describe_secret_approval,
         # Exclusive: the verbs open the same SQLite store and `rotate` (through
         # the CLI) re-seals every record. WAL handles concurrent readers, but
         # two writes racing from one session is a self-inflicted conflict with
@@ -227,6 +312,8 @@ async def execute_secret(
 
     if params.op == "vault_resolve":
         return await _op_vault_resolve(tool_call_id, params, context)
+    if params.op == "vault_share":
+        return await _op_vault_share(tool_call_id, params, context)
 
     from local_operator.secrets.access import open_store, session_id
     from local_operator.secrets.errors import SecretStoreError
@@ -503,30 +590,34 @@ async def _op_vault_resolve(
     key = vault_credential_key(params.name, item_id)
     if key is None:  # pragma: no cover - the default always normalizes
         return _error(tool_call_id, "secret", "Could not derive a credential name.")
+    user_key = f"{key}_USERNAME"
     import os
 
-    if key in os.environ:
-        # The prefix makes this rare, not impossible (the operator may export a
-        # RADIENT_VAULT_* name themselves). Injections override what bash
-        # children inherit, so a resolved value under an inherited name would
-        # silently replace the operator's own. Refused before the mint.
-        return _error(
-            tool_call_id,
-            "secret",
-            f"{key} is already set in this machine's environment; it was not replaced. "
-            "Pass a different name.",
-        )
-    previous = next((c for c in _list_credentials(store) if c.key == key), None)
-    if previous is not None and previous.source != "vault":
-        # Never displace what the operator typed or stored: a teammate-chosen
-        # value silently replacing the operator's own credential is a token swap
-        # nobody would notice. Checked before the mint, so nothing is spent.
-        return _error(
-            tool_call_id,
-            "secret",
-            f"Session credential {key} already holds a value the user provided; it was "
-            "not replaced. Pass a different name.",
-        )
+    for candidate in (key, user_key):
+        if candidate in os.environ:
+            # The prefix makes this rare, not impossible (the operator may export a
+            # RADIENT_VAULT_* name themselves). Injections override what bash
+            # children inherit, so a resolved value under an inherited name would
+            # silently replace the operator's own. Refused before the mint.
+            return _error(
+                tool_call_id,
+                "secret",
+                f"{candidate} is already set in this machine's environment; it was not replaced. "
+                "Pass a different name.",
+            )
+    existing_credentials = _list_credentials(store)
+    for candidate in (key, user_key):
+        previous = next((c for c in existing_credentials if c.key == candidate), None)
+        if previous is not None and previous.source != "vault":
+            # Never displace what the operator typed or stored: a teammate-chosen
+            # value silently replacing the operator's own credential is a token swap
+            # nobody would notice. Checked before the mint, so nothing is spent.
+            return _error(
+                tool_call_id,
+                "secret",
+                f"Session credential {candidate} already holds a value the user provided; it was "
+                "not replaced. Pass a different name.",
+            )
 
     from local_operator.paths import config_dir
     from local_operator.vault_agent.resolve import resolve_item
@@ -543,21 +634,236 @@ async def _op_vault_resolve(
     result = store.store_credential(key, resolved.value, "vault", trim=False)
     if not getattr(result, "ok", False):
         return _error(tool_call_id, "secret", "Radient Vault returned an empty value.")
+    stored_username = False
+    if resolved.username:
+        user_result = store.store_credential(user_key, resolved.username, "vault", trim=False)
+        stored_username = bool(getattr(user_result, "ok", False))
     verb = "replacing the earlier Vault value" if getattr(result, "replaced", False) else ""
     lines = [
         f"Resolved {item_id} from Radient Vault into session credential {key}"
         + (f", {verb}." if verb else "."),
         "The value is NOT shown here and never will be. Use it without reading it:",
         f'  bash:  interpolate ${key}, e.g. curl -H "Authorization: Bearer ${key}" ...',
+        f'  eval:  secrets["{key}"] returns the value inside the worker process.',
         "It lasts for this session only and is not saved to the local store.",
     ]
-    if resolved.username:
-        lines.append("The item also carries a username; ask the user for it if you need it.")
+    if stored_username:
+        lines.append(
+            f"The item's username is stored in session credential {user_key} "
+            f'(use ${user_key} in bash or secrets["{user_key}"] in eval).'
+        )
     if resolved.expires_at:
         lines.append(f"The shared item expires at {resolved.expires_at}.")
+    details: dict[str, Any] = {
+        "op": "vault_resolve",
+        "name": key,
+        "vault_id": vault_id,
+        "item_id": item_id,
+    }
+    if stored_username:
+        details["username_name"] = user_key
     return _text(
         tool_call_id,
         "secret",
         "\n".join(lines),
-        details={"op": "vault_resolve", "name": key, "vault_id": vault_id, "item_id": item_id},
+        details=details,
+    )
+
+
+def _vault_share_confirmation_card(prepared: Any) -> str:
+    """Metadata-only confirmation card for ``vault_share`` (S-10). Never includes secret bytes."""
+
+    from local_operator.vault_agent.share import format_ttl_short
+
+    store_label = "lop secret" if prepared.source_store == "lop_secret" else "session"
+    lines = [
+        (
+            "Share an existing credential into Radient Vault "
+            "(blind upload — secret bytes are never shown):"
+        ),
+        f"  source_secret: {prepared.source_secret}",
+        f"  source_store:  {store_label}",
+        f"  vault_id:      {prepared.vault_id}",
+        f"  name:          {prepared.name}",
+        f"  kind:          {prepared.kind}",
+        f"  ttl_seconds:   {prepared.ttl_seconds} ({format_ttl_short(prepared.ttl_seconds)})",
+    ]
+    if prepared.source_username_secret:
+        user_store = "lop secret" if prepared.username_source_store == "lop_secret" else "session"
+        lines.append(
+            f"  source_username_secret: {prepared.source_username_secret} (from {user_store})"
+        )
+    elif prepared.literal_username:
+        lines.append(f"  username:      {prepared.literal_username}")
+    return "\n".join(lines)
+
+
+async def _op_vault_share(
+    tool_call_id: str, params: SecretParams, context: ToolContext | None
+) -> ToolResult:
+    """Blindly share an existing credential into a manual Radient Vault (S-10).
+
+    Refuses any raw ``value`` before touching any secret store or network route.
+    Validates gate, seed, and write-capable grant before asking operator
+    confirmation; enforces mandatory person-only confirmation
+    (``VAULT_SHARE_GATE``) whenever a persistent ``lop secret`` credential is
+    being shared, and default-on write-tier confirmation for session credentials.
+    """
+    import asyncio
+
+    from local_operator.harness.approval import (
+        VAULT_SHARE_GATE,
+        ApprovalUnavailableError,
+        ask_approval,
+    )
+    from local_operator.paths import config_dir
+    from local_operator.tools.builtin import _error, _text
+    from local_operator.vault_agent.resolve import VaultAgentRefusal
+    from local_operator.vault_agent.share import execute_prepared_share, prepare_share
+
+    # S-10: NEVER accept raw secret values on vault_share — refuse before any
+    # secret store read or network call so the LLM is never incentivised to
+    # pull plaintext into context.
+    if params.value is not None:
+        return _error(
+            tool_call_id,
+            "secret",
+            "vault_share refuses raw 'value'. Pass 'source_secret' naming an existing "
+            "session or local store credential so plaintext bytes never enter model context.",
+            details={"op": "vault_share", "code": "raw_value_refused"},
+        )
+
+    store = getattr(context, "variables", None) if context is not None else None
+    credential_env = getattr(store, "credential_env", None)
+    session_credentials: dict[str, str] = {}
+    if callable(credential_env):
+        try:
+            fetched = credential_env()
+            if isinstance(fetched, dict):
+                session_credentials = dict(fetched)
+        except Exception:  # noqa: BLE001 - unreadable session store falls back cleanly
+            logger.debug("vault_share: could not read session credential store", exc_info=True)
+    register_fn = getattr(store, "register_redaction", None)
+
+    def _register_redaction(secret_value: str) -> None:
+        if callable(register_fn):
+            register_fn(secret_value)
+
+    register_redaction = _register_redaction if callable(register_fn) else None
+
+    try:
+        prepared = await asyncio.to_thread(
+            prepare_share,
+            config_dir(),
+            source_secret=params.source_secret or "",
+            vault_id=params.vault_id or "",
+            name=params.name or "",
+            kind=params.kind or "other",
+            ttl_seconds=params.ttl_seconds,
+            source_username_secret=params.source_username_secret,
+            username=params.username,
+            session_credentials=session_credentials,
+        )
+    except VaultAgentRefusal as exc:
+        return _error(
+            tool_call_id,
+            "secret",
+            str(exc),
+            details={"op": "vault_share", "code": exc.code},
+        )
+
+    card = _vault_share_confirmation_card(prepared)
+    job_id = getattr(context, "job_id", None) if context is not None else None
+    if prepared.uses_persistent_store:
+        # S-10: exporting from persistent `lop secret` MUST always confirm with
+        # a person through the never-auto-approved VAULT_SHARE_GATE; fail closed
+        # if no approval gate is attached or nobody can answer.
+        gate = (
+            getattr(context, "person_approval", None) or getattr(context, "request_approval", None)
+            if context is not None
+            else None
+        )
+        if gate is None:
+            return _error(
+                tool_call_id,
+                "secret",
+                "vault_share from the local secret store requires explicit operator "
+                "confirmation, and no approval gate is available on this run. Nothing was "
+                "read or uploaded.",
+                details={"op": "vault_share", "code": "approval_required"},
+            )
+        try:
+            approved = await ask_approval(gate, VAULT_SHARE_GATE, card, job_id)
+        except ApprovalUnavailableError as exc:
+            return _error(
+                tool_call_id,
+                "secret",
+                f"vault_share requires explicit operator confirmation ({exc.reason}). "
+                "Nothing was read or uploaded.",
+                details={"op": "vault_share", "code": "approval_unavailable"},
+            )
+        if not approved:
+            return _error(
+                tool_call_id,
+                "secret",
+                "Operator declined vault_share confirmation. Nothing was read or uploaded.",
+                details={"op": "vault_share", "code": "user_denied"},
+            )
+    else:
+        # Default-on confirmation for session credentials whenever an approval
+        # gate is installed (surfaces the exact metadata-only card).
+        gate = getattr(context, "request_approval", None) if context is not None else None
+        if gate is not None:
+            try:
+                approved = await ask_approval(gate, "secret", card, job_id)
+            except ApprovalUnavailableError as exc:
+                return _error(
+                    tool_call_id,
+                    "secret",
+                    f"vault_share confirmation unavailable ({exc.reason}). Nothing was uploaded.",
+                    details={"op": "vault_share", "code": "approval_unavailable"},
+                )
+            if not approved:
+                return _error(
+                    tool_call_id,
+                    "secret",
+                    "Operator declined vault_share confirmation. Nothing was uploaded.",
+                    details={"op": "vault_share", "code": "user_denied"},
+                )
+
+    try:
+        shared = await asyncio.to_thread(
+            execute_prepared_share,
+            config_dir(),
+            prepared,
+            session_credentials=session_credentials,
+            register_redaction=register_redaction,
+        )
+    except VaultAgentRefusal as exc:
+        return _error(
+            tool_call_id,
+            "secret",
+            str(exc),
+            details={"op": "vault_share", "code": exc.code},
+        )
+
+    expiry_line = (
+        f"Expires at: {shared.expires_at}." if shared.expires_at else "Does not expire (durable)."
+    )
+    body_lines = [
+        f"Shared credential into Radient Vault {shared.vault_id} as item {shared.item_id}.",
+        expiry_line,
+        "No secret bytes were exposed. To reference this item in a Team Bridge message, pass:",
+        f'  vault_items=[{{"vault_id": "{shared.vault_id}", "item_id": "{shared.item_id}"}}]',
+    ]
+    return _text(
+        tool_call_id,
+        "secret",
+        "\n".join(body_lines),
+        details={
+            "op": "vault_share",
+            "vault_id": shared.vault_id,
+            "item_id": shared.item_id,
+            "expires_at": shared.expires_at,
+        },
     )
