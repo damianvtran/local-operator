@@ -448,7 +448,12 @@ async def test_a_state_delta_journalled_ahead_of_its_reply_still_pings(tmp_path)
     it follows in memory is journalled, so the live list and the transcript's
     replay hold the same rows in different orders (the chief of staff's 1,119
     ids, two adjacent swapped). Both ends hash the replay, so the relaunched
-    runtime the fire runs in still matches without an order-free hash.
+    runtime the fire runs in still matches without an order-free hash — but the
+    match only proves the journal projection did not change, not that the ping
+    re-sends the bytes the previous request cached. The swap sits inside the
+    cached span from the turn after the one that made it, so the first ping
+    after a relaunch pays one cache write for the span after the swap and the
+    chain ends on ``low_read`` if the read falls below half the context.
     """
     from local_operator.tools import builtin
 

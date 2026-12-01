@@ -145,8 +145,15 @@ def prefix_digest(
     are reduced to their wire fields; ``execute`` and other callables never
     reach the provider and are not stable across processes.
 
-    The ids are hashed IN ORDER: both ends read the same journal-ordered
-    projection, so a reorder is a real change to the prefix and refuses.
+    The ids are hashed IN ORDER, so the digest compares the persisted replay at
+    arm against the persisted replay at fire: it refuses a row added, removed or
+    replaced at or before the recorded span. It is not proof that the ping
+    re-sends the bytes the cached request held. A live-vs-journal order
+    difference made in an earlier turn of the same runtime sits inside the
+    cached span from the next turn on, so the first ping after a relaunch pays
+    one cache write for the span after that swap, and the chain ends on
+    ``low_read`` when the read falls below half the context — bounded at one
+    write per chain. See ``Session._keepalive_prefix_digest``.
     """
     wire_tools = [
         {

@@ -33004,10 +33004,23 @@ class Session:
         three overnight fires, all ``prefix_changed``. One projection on both
         sides covers every such row without enumerating kinds, and keeps the
         ids ordered.
+
+        WHAT A MATCH PROVES: that the persisted replay holds the same rows in
+        the same order at arm and at fire, which is what refuses a row added,
+        removed or replaced at or before the recorded span (compaction, a
+        rewritten turn). It does NOT prove the ping re-sends the bytes the
+        cached request held: a live-vs-journal order difference made in an
+        earlier turn of the SAME runtime sits inside the cached span from the
+        next turn on, so the first ping after a relaunch pays one cache write
+        for the span after that swap, and the chain then ends on ``low_read``
+        if the read falls below half the context. Bounded at one write per
+        chain.
         """
         from local_operator.compaction import keepalive
 
         _desired, blocks = await self._read_only_system_blocks()
+        # TODO(follow-up): place the continuation's session_state in memory where
+        # it is journalled, so the live order equals the replay order.
         messages = self._transcript.build_llm_history()
         if count is None:
             count = len(messages)
