@@ -2770,6 +2770,14 @@ class ServingSessionHandle(SessionHandle):
         # reminder the operator is still due.
         if getattr(session, "_parked_wakes", None):
             return True
+        # A FIRED CACHE KEEP-ALIVE is owed work too: the supervisor relaunched
+        # this runtime for it, and the ping runs as a SESSION background task
+        # after the pump returns, so without this the drain saw nothing and
+        # idle-exited 3 s later, cancelling a request whose median is 2.1 s and
+        # p90 3.5 s. Bounded by the fire itself (``Session._run_cache_keepalive``).
+        fire = getattr(session, "_keepalive_fire_task", None)
+        if fire is not None and not fire.done():
+            return True
         if any(not task.done() and task is not _exclude_task for task in self._background_tasks):
             return True
         return False

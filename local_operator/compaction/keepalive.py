@@ -34,9 +34,11 @@ __all__ = [
     "DEFAULT_KEEPALIVE_DAILY_MAX",
     "DEFAULT_KEEPALIVE_MAX_CONSECUTIVE",
     "DEFAULT_KEEPALIVE_MODE",
+    "KEEPALIVE_FIRE_CUSTOM_TYPE",
     "KEEPALIVE_KIND",
     "KEEPALIVE_LEAD_S",
     "KEEPALIVE_MAX_TOKENS",
+    "KEEPALIVE_PING_TIMEOUT_S",
     "KEEPALIVE_PING_INTERVAL_S",
     "KEEPALIVE_PURPOSE",
     "KEEPALIVE_ROW_PREFIX",
@@ -72,6 +74,11 @@ DEFAULT_KEEPALIVE_DAILY_MAX = 24
 KEEPALIVE_KIND = "cache_keepalive"
 KEEPALIVE_PURPOSE = "cache_keepalive"
 
+#: The transcript custom row recording each fire's outcome (``sent``,
+#: ``not_sent``, ``failed``, ``cancelled``) with its reason; written by
+#: ``Session._record_keepalive_fire``. Never part of the context.
+KEEPALIVE_FIRE_CUSTOM_TYPE = "cache_keepalive_fire"
+
 #: Row ids are ``cache-keepalive:<anchor_ms>`` — a FRESH id per write, so the
 #: pump retiring the row that just fired can never remove the re-armed one.
 KEEPALIVE_ROW_PREFIX = "cache-keepalive:"
@@ -99,6 +106,16 @@ KEEPALIVE_TURN_TEXT = "Reply OK."
 #: thinking can stop on its own rather than every ping ending on ``length``.
 KEEPALIVE_MAX_TOKENS = 64
 
+#: The ping's own bound once its gates passed. The relaunched runtime counts an
+#: in-flight fire as work (it would otherwise idle-exit 3 s after the pump and
+#: cancel the request), so a hung stream must not hold it resident forever.
+#: Measured on the chief-of-staff session (``analytics.db``, 14 days to
+#: 2026-12-01, requests reading >100k cached tokens with <=64 output tokens, the
+#: ping's shape): n=229, median 2.1 s, p90 3.5 s, max 10.3 s. 60 s is ~6x that
+#: max and still inside the lead's 80 s left after the supervisor (190 s) and
+#: MCP (30 s) budgets above.
+KEEPALIVE_PING_TIMEOUT_S = 60.0
+
 
 def row_id(anchor_ms: int) -> str:
     return f"{KEEPALIVE_ROW_PREFIX}{int(anchor_ms)}"
@@ -109,8 +126,10 @@ def prefix_digest(
 ) -> str:
     """sha256 over what the cached prefix is made of: system, tools, history ids.
 
-    ``message_ids`` is the id of every message the arm saw, in order (``""`` for
-    one without an id, so positions still count). The row stores the digest AND
+    ``message_ids`` is the id of every message the arm saw that a resume
+    replays (``""`` for one without an id, so it still counts; the caller drops
+    rows that are never journalled, see ``Session._keepalive_prefix_digest``),
+    in context order. The row stores the digest AND
     that count; the fire hashes only its context's FIRST ``count`` ids. A
     message appended since (a quiet peer message, which never runs a turn) is
     therefore not part of the comparison: the ping sends it as uncached tail
@@ -125,6 +144,18 @@ def prefix_digest(
     write a new prefix rather than read the old one, so it is not sent. Tools
     are reduced to their wire fields; ``execute`` and other callables never
     reach the provider and are not stable across processes.
+
+    The ids are hashed as a SORTED multiset, not in order. The arm reads the
+    live context, and the fire (in a relaunched runtime) reads the context a
+    resume rebuilds from the transcript, which orders rows by when they were
+    JOURNALLED: a turn's ``session_state`` record is journalled before the
+    assistant reply it follows in memory, so the two orders differ at the tail
+    (measured on a copy of the chief-of-staff transcript, 2026-12-01: same 1,119
+    ids, two adjacent rows swapped, every fire refused ``prefix_changed``).
+    Removing, replacing or adding an id inside the span still changes the
+    digest; only a permutation of the same rows does not, and the ping's own
+    ``read * 2 < context`` check bounds what a real reorder could cost to one
+    write.
     """
     wire_tools = [
         {
@@ -140,7 +171,7 @@ def prefix_digest(
             "tools": wire_tools,
             # A key the pre-split digest never used, so a row armed by that
             # build can never compare equal here: it refuses once and clears.
-            "message_ids": list(message_ids),
+            "message_ids": sorted(message_ids),
         },
         sort_keys=True,
         default=str,

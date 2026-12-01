@@ -2677,6 +2677,30 @@ def _is_persistable_message(message: AgentMessage) -> bool:
     return not message.id.startswith(PRESERVED_TURN_ELISION_ID_PREFIX)
 
 
+def _replayed_on_resume(message: AgentMessage) -> bool:
+    """Whether a resumed runtime's context holds ``message`` again.
+
+    The cache keep-alive's question, and narrower than
+    :func:`_is_persistable_message`: peer, bridge and wake rows are journalled
+    by their own writers, and the compaction marker, elision and carried tier
+    are re-synthesized from the marker, so all of those come back. What never
+    comes back are the rows that live only in memory by design: the todo and
+    project continuation reminders and a transient fallback's model-switch
+    record. The chief of staff almost always has open todos, so her turns end
+    with a reminder in the live context; an arm that hashed it could never be
+    matched by the relaunched runtime the fire runs in (measured 2026-12-01:
+    three overnight fires, all ``prefix_changed``).
+    """
+    if not isinstance(message, CustomMessage):
+        return True
+    if message.custom_type in (TODO_REMINDER_MESSAGE_TYPE, PROJECT_REMINDER_MESSAGE_TYPE):
+        return False
+    return not (
+        message.custom_type == SESSION_MODEL_SWITCH_MESSAGE_TYPE
+        and bool(message.details.get("transient"))
+    )
+
+
 def _stamped_todo_fingerprint(details: Mapping[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
     """The todo fingerprint a reminder was built from, normalized for compare.
 
@@ -5982,6 +6006,11 @@ class Session:
         # mode is resolved once per session, not per turn end (review R1-4).
         self._keepalive_turn_ends = 0
         self._keepalive_bridge_covered: bool | None = None
+        # The fired row's gate-and-ping task. The runtime reaper reads it as
+        # work (``ServingSessionHandle.is_busy``): it is a session background
+        # task, not one of the host's, and a relaunched runtime otherwise
+        # idle-exits 3 s after the pump and cancels the ping mid-request.
+        self._keepalive_fire_task: asyncio.Task[Any] | None = None
         # Kill switch. An advisor-triggered pass that fails to clear the
         # recovery band proved the advice was not merely early but wrong about
         # there being headroom to reclaim, and repeating it is a compaction
@@ -32987,11 +33016,15 @@ class Session:
         the row's count so messages appended since are left out (see
         ``keepalive.prefix_digest``). A context now SHORTER than that count
         lost part of the cached span: ``None``, which refuses.
+
+        Both ends hash only the rows a resume replays (:func:`_replayed_on_resume`),
+        and ``count`` counts those: the fire almost always runs in a relaunched
+        runtime, which never holds the arm's in-memory-only rows.
         """
         from local_operator.compaction import keepalive
 
         _desired, blocks = await self._read_only_system_blocks()
-        messages = list(self._context.messages)
+        messages = [m for m in self._context.messages if _replayed_on_resume(m)]
         if count is None:
             count = len(messages)
         elif len(messages) < count:
@@ -33169,12 +33202,37 @@ class Session:
         the re-arm needs it, so the work is spawned. The pump's own advance has
         already retired the fired one-shot by the time the re-arm lands.
         """
-        self._spawn_background(self._run_cache_keepalive(due.schedule))
+        self._keepalive_fire_task = self._spawn_background(self._run_cache_keepalive(due.schedule))
 
     async def _run_cache_keepalive(self, row: WakeSchedule) -> None:
-        """Gate, ping, re-arm. Total: any refusal or failure ends the chain."""
+        """Gate, ping, re-arm. Total: any refusal or failure ends the chain.
+
+        Bounded by the MCP wait plus :data:`keepalive.KEEPALIVE_PING_TIMEOUT_S`,
+        because the runtime stays resident while this runs.
+        """
+        from local_operator.compaction import keepalive
+        from local_operator.session.declared_mcp_ready import DECLARED_MCP_READY_TIMEOUT_S
+
         epoch = self._keepalive_turn_ends
-        if await self._cache_keepalive_fire(row, epoch=epoch):
+        mcp_s = (
+            DECLARED_MCP_READY_TIMEOUT_S
+            if self._first_turn_mcp_timeout_s is None
+            else float(self._first_turn_mcp_timeout_s)
+        )
+        try:
+            async with asyncio.timeout(mcp_s + keepalive.KEEPALIVE_PING_TIMEOUT_S):
+                rearmed = await self._cache_keepalive_fire(row, epoch=epoch)
+        except TimeoutError:
+            logger.warning("cache keep-alive %s: timed out; chain ended", row.id)
+            await self._record_keepalive_fire(row, "failed", "timeout")
+            rearmed = False
+        except asyncio.CancelledError:
+            # Disposal mid-fire. Shielded so the record is not itself cancelled
+            # by the cancellation it reports.
+            logger.info("cache keep-alive %s: cancelled", row.id)
+            await asyncio.shield(self._record_keepalive_fire(row, "cancelled", "cancelled"))
+            raise
+        if rearmed:
             # Re-armed, or cleared by the re-arm's own refusal (a spent chain).
             return
         # Every stop reason ends in an explicit clear (review R1-5).
@@ -33194,7 +33252,8 @@ class Session:
         try:
             settings = self._keepalive_settings()
             if settings is None:
-                logger.debug("cache keep-alive %s: mode no longer covers this session", row.id)
+                logger.info("cache keep-alive %s: mode no longer covers this session", row.id)
+                await self._record_keepalive_fire(row, "not_sent", "not_covered")
                 return False
             # The next turn waits for its declared MCP tools before publishing
             # its array; hashing before they connect would compare a smaller
@@ -33217,14 +33276,17 @@ class Session:
             )
             if not decision.ok:
                 logger.info("cache keep-alive %s: not sent (%s)", row.id, decision.reason)
+                await self._record_keepalive_fire(row, "not_sent", decision.reason)
                 return False
             started_ms = int(time.time() * 1000)
             usage = await self._cache_keepalive_ping()
-        except Exception:  # noqa: BLE001 - a 429/provider error retires the chain
+        except Exception as exc:  # noqa: BLE001 - a 429/provider error retires the chain
             logger.warning("cache keep-alive %s: ping failed; chain ended", row.id, exc_info=True)
+            await self._record_keepalive_fire(row, "failed", type(exc).__name__)
             return False
         if usage is None:
             logger.warning("cache keep-alive %s: no usage reported; chain ended", row.id)
+            await self._record_keepalive_fire(row, "failed", "no_usage")
             return False
         context = int(getattr(self._last_usage, "context_tokens", 0) or 0)
         read = int(usage.cache_read_tokens or 0)
@@ -33235,6 +33297,14 @@ class Session:
             read,
             int(usage.cache_write_tokens or 0),
             context,
+        )
+        await self._record_keepalive_fire(
+            row,
+            "sent",
+            "low_read" if read * 2 < context else "ping",
+            cache_read=read,
+            cache_write=int(usage.cache_write_tokens or 0),
+            context=context,
         )
         if read * 2 < context:
             # The prefix was not reused, so every further ping would write it
@@ -33258,6 +33328,33 @@ class Session:
             turn_epoch=epoch,
         )
         return True
+
+    async def _record_keepalive_fire(
+        self, row: WakeSchedule, outcome: str, reason: str, **extra: int
+    ) -> None:
+        """Journal one fire's outcome (``sent``/``not_sent``/``failed``/``cancelled``). Total.
+
+        The runtime log rotates within a day and the analytics ledger only sees
+        requests that went out, so a chain that never sent left no record:
+        three overnight fires on 2026-12-01 were findable only in a rotated
+        log. A transcript custom row (the store ``wake_schedules`` rows already
+        use) survives both, is never part of the context, and is not a ledger
+        call that would count against ``keepalive_daily_max``.
+        """
+        from local_operator.compaction import keepalive
+
+        payload: dict[str, Any] = {
+            "row_id": row.id,
+            "attempt": int(row.attempt),
+            "outcome": outcome,
+            "reason": reason,
+            "at_ms": int(time.time() * 1000),
+            **extra,
+        }
+        try:
+            await self._transcript.append_custom(keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE, payload)
+        except Exception:  # noqa: BLE001 - a record must never change the fire's outcome
+            logger.warning("cache keep-alive %s: could not record the outcome", row.id)
 
     def _keepalive_daily_count(self) -> int | None:
         """This session's keep-alive requests in the trailing 24 h, or ``None``.
