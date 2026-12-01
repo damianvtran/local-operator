@@ -2216,3 +2216,845 @@ def test_condensed_segment_intents_indexed_streaming_and_hide_cross_session(tmp_
     )
     assert wire_legacy is not None
     assert wire_legacy["intents"] == []
+
+
+# ---------------------------------------------------------------------------
+# Wire-byte page budget, mid-unsettled-run before_id, bounded pread, append-prefix
+# ---------------------------------------------------------------------------
+
+
+def _wire_history_page_dict(
+    res: condensed_reader.CondensedPageResult,
+    *,
+    open_frame: bool = True,
+    journal_order: bool = False,
+) -> dict[str, Any]:
+    """Build the exact ``HistoryPage`` wire dict emitted by DesktopSessionBridge."""
+    page: dict[str, Any] = {
+        "entries": res.entries,
+        "has_more": res.has_more,
+        "cursor_missing": res.cursor_missing,
+        "has_newer": res.has_newer,
+        "condensed": True,
+        "condensed_state": res.condensed_state,
+        "collapsed_segments": res.collapsed_segments,
+        "next_before_id": res.next_before_id,
+    }
+    if open_frame:
+        page["runs"] = []
+        page["runs_state"] = "ready" if res.condensed_state == "indexed" else "building"
+        page["head_cut"] = False
+    if journal_order:
+        page["journal_order_state"] = res.journal_order_state or "building"
+        if res.journal_generation is not None:
+            page["journal_generation"] = res.journal_generation
+        if res.journal_ordinals is not None:
+            page["journal_ordinals"] = res.journal_ordinals
+        if res.journal_missing_ids is not None:
+            page["journal_missing_ids"] = res.journal_missing_ids
+    if res.inline_ui is not None:
+        page["inline_ui"] = res.inline_ui
+    return page
+
+
+def _build_unsettled_giant_lines(
+    *,
+    num_tool_pairs: int,
+    payload_chars: int,
+    older_settled_turns: int = 0,
+    fill_char: str = "x",
+    base_ts: float = 1_700_100_000.0,
+) -> tuple[list[bytes], list[str]]:
+    """Build optional settled turns followed by one large unsettled tail run.
+
+    Returns ``(journal_lines, expected_unsettled_paintable_ids)``.
+    """
+    lines: list[bytes] = []
+    for t_idx in range(older_settled_turns):
+        lines.extend(_build_turn_lines(t_idx, num_tools=2, settled=True, base_ts=base_ts))
+
+    tail_ts = base_ts + (older_settled_turns + 1) * 1000.0
+    unsettled_ids: list[str] = []
+    lines.append(
+        _entry_line(
+            "u-giant",
+            tail_ts,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Run giant live turn"}]},
+        )
+    )
+    unsettled_ids.append("u-giant")
+    lines.append(
+        _entry_line(
+            "att-giant-start",
+            tail_ts + 0.1,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-giant"}},
+        )
+    )
+    body_pad = fill_char * payload_chars
+    for k in range(num_tool_pairs):
+        cid = f"gcall-{k}"
+        ac_id = f"gac-{k}"
+        tr_id = f"gtr-{k}"
+        lines.append(
+            _entry_line(
+                ac_id,
+                tail_ts + 1.0 + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"Step {k}"}],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": {"cmd": f"run {k}"}}],
+                },
+            )
+        )
+        lines.append(
+            _entry_line(
+                tr_id,
+                tail_ts + 2.0 + k * 2.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"out-{k}:{body_pad}"}],
+                    "is_error": False,
+                    "provider_payload": {"duration_s": 0.25},
+                },
+            )
+        )
+        unsettled_ids.extend([ac_id, tr_id])
+    return lines, unsettled_ids
+
+
+def test_oversized_unsettled_tail_bounded_across_all_readers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A >8.5 MiB unsettled tail run stays <= 1.5 MiB on snapshot and <= 4 MiB on /history
+    across SQLite companion, resident index, and cold streaming, with bounded pread."""
+    from local_operator.session.row_clip import wire_size
+
+    # 1,100 tool pairs (~2,201 paintable rows, ~7.8 KiB per tool result) -> ~8.9 MiB raw,
+    # well past Electron's 8 MiB per-record SSE IPC cap if left unbounded.
+    lines, expected_ids = _build_unsettled_giant_lines(
+        num_tool_pairs=1100,
+        payload_chars=7800,
+        older_settled_turns=1,
+    )
+    raw_bytes = sum(len(ln) for ln in lines)
+    assert raw_bytes > 8_500_000, f"fixture should exceed Electron 8 MiB cap, got {raw_bytes}"
+
+    sid = "sess-giant-unsettled"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    # 1. Cold streaming fallback (before index exists): snapshot & history wire budgets.
+    stream_snap = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert stream_snap.condensed_state == "streaming"
+    assert stream_snap.has_more is True
+    assert stream_snap.entries
+    assert stream_snap.entries[-1]["id"] == expected_ids[-1]
+    assert stream_snap.next_before_id == stream_snap.entries[0]["id"]
+    stream_snap_wire = wire_size(_wire_history_page_dict(stream_snap, journal_order=True))
+    assert stream_snap_wire <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+
+    # 2. Build v9 index + SQLite companion; clear resident index to test SQLite path.
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    pread_row_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_row_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+
+    # Request an extra order_id from the dropped older turn to verify requested order_ids survive
+    # while unrequested dropped rows are pruned from journal_ordinals.
+    sql_snap = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        order_ids=["u-0", "nonexistent-id"],
+        snapshot_budget=True,
+    )
+    assert sql_snap.condensed_state == "indexed"
+    assert sql_snap.has_more is True
+    assert sql_snap.entries
+    assert sql_snap.entries[-1]["id"] == expected_ids[-1]
+    assert sql_snap.next_before_id == sql_snap.entries[0]["id"]
+    assert sql_snap.next_before_id != "u-0"
+    assert sql_snap.next_before_id != "u-giant"
+    sql_snap_wire = wire_size(_wire_history_page_dict(sql_snap, journal_order=True))
+    assert sql_snap_wire <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    # Bounded pread: stopped well before reading all 2,200+ rows of the unsettled run!
+    assert sum(pread_row_counts) < 800, f"pread was unbounded: {sum(pread_row_counts)} rows"
+
+    # Journal ordinals must hold ONLY surviving items + explicitly requested order_ids.
+    assert sql_snap.journal_ordinals is not None
+    surviving_ids = {row["id"] for row in sql_snap.entries} | {
+        seg["span_start_id"] for seg in sql_snap.collapsed_segments
+    }
+    assert set(sql_snap.journal_ordinals) == surviving_ids | {"u-0"}
+    assert "u-giant" not in sql_snap.journal_ordinals
+    assert "gtr-0" not in sql_snap.journal_ordinals
+    assert sql_snap.journal_missing_ids == ["nonexistent-id"]
+
+    # Explicit /history budget (4 MiB) admits more rows than 1.5 MiB snapshot
+    # while staying <= 4 MiB.
+    sql_hist = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=False,
+    )
+    assert sql_hist.condensed_state == "indexed"
+    assert sql_hist.has_more is True
+    assert len(sql_hist.entries) > len(sql_snap.entries)
+    sql_hist_wire = wire_size(_wire_history_page_dict(sql_hist, journal_order=True))
+    assert sql_hist_wire <= condensed_reader.CONDENSED_HISTORY_MAX_WIRE_BYTES
+
+    # 3. Resident in-memory TranscriptIndex path (SQLite companion bypassed).
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None
+    ti._remember(ti._key(tmp_path, sid), idx, None)
+    assert ti.resident(tmp_path, sid) is idx
+    monkeypatch.setattr(
+        index_read_model,
+        "condensed_window",
+        lambda *_a, **_kw: index_read_model.Result("missing"),
+    )
+    res_snap = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert res_snap.condensed_state == "indexed"
+    assert res_snap.has_more is True
+    assert [e["id"] for e in res_snap.entries] == [e["id"] for e in sql_snap.entries]
+    assert res_snap.next_before_id == sql_snap.next_before_id
+    assert (
+        wire_size(_wire_history_page_dict(res_snap, journal_order=True))
+        <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    )
+
+
+def test_backward_pagination_inside_unsettled_run_sqlite_resident_and_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """before_id pagination inside an oversized unsettled run is strictly < cursor_seq,
+    emits zero duplicates / zero gaps across settled+unsettled runs, and terminates cleanly."""
+    from local_operator.session.row_clip import wire_size
+
+    lines, unsettled_ids = _build_unsettled_giant_lines(
+        num_tool_pairs=60,
+        payload_chars=900,
+        older_settled_turns=2,
+    )
+    sid = "sess-paginate-unsettled"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    budget = 28_000  # forces ~5-6 pages across the unsettled run + older settled turns
+
+    def _walk_all_pages(mode: str) -> tuple[list[str], set[str], int]:
+        collected_entry_ids: list[str] = []
+        collected_seg_run_keys: set[str] = set()
+        before_id: str | None = None
+        seen_cursors: set[str] = set()
+        pages = 0
+        seq_by_id: dict[str, int] = {}
+
+        while True:
+            pages += 1
+            assert pages <= 40, f"{mode}: pagination failed to terminate (loop?)"
+            res = condensed_reader.read_condensed_page(
+                sdir,
+                before_id=before_id,
+                limit_turns=12,
+                live=True,
+                session_id=sid,
+                journal_order=(mode != "streaming"),
+                max_wire_bytes=budget,
+            )
+            if mode == "streaming":
+                assert res.condensed_state == "streaming"
+            else:
+                assert res.condensed_state == "indexed"
+
+            item_count = len(res.entries) + len(res.collapsed_segments)
+            if item_count > 1:
+                assert (
+                    wire_size(_wire_history_page_dict(res, journal_order=(mode != "streaming")))
+                    <= budget
+                )
+
+            if mode != "streaming":
+                for row in res.entries:
+                    seq_by_id[row["id"]] = row["journal_seq"]
+                for seg in res.collapsed_segments:
+                    seq_by_id[seg["span_start_id"]] = seg["first_seq"]
+                if before_id is not None:
+                    cur_seq = seq_by_id[before_id]
+                    for row in res.entries:
+                        assert (
+                            row["journal_seq"] < cur_seq
+                        ), f"{mode}: emitted row >= cursor_seq ({row['journal_seq']} >= {cur_seq})"
+                    for seg in res.collapsed_segments:
+                        assert seg["last_seq"] < cur_seq
+
+            page_ids = [row["id"] for row in res.entries]
+            # Newest pages come first; prepend to reconstruct chronological order.
+            collected_entry_ids = page_ids + collected_entry_ids
+            for seg in res.collapsed_segments:
+                collected_seg_run_keys.add(seg["run_key"])
+
+            if not res.has_more:
+                break
+            assert res.next_before_id is not None
+            assert res.next_before_id not in seen_cursors, f"{mode}: repeated cursor"
+            seen_cursors.add(res.next_before_id)
+            before_id = res.next_before_id
+
+        return collected_entry_ids, collected_seg_run_keys, pages
+
+    # 1. Cold streaming path (no index yet).
+    stream_ids, stream_segs, stream_pages = _walk_all_pages("streaming")
+    assert stream_pages >= 3
+    assert len(stream_ids) == len(set(stream_ids)), "streaming had duplicate entry IDs"
+    assert "u-0" in stream_ids and "ans-0" in stream_ids
+    assert "u-1" in stream_ids and "ans-1" in stream_ids
+    assert "u-giant" in stream_ids and unsettled_ids[-1] in stream_ids
+    assert {"ans-0", "ans-1"}.issubset(stream_segs)
+
+    # 2. SQLite companion path (resident cleared).
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    sql_ids, sql_segs, sql_pages = _walk_all_pages("sqlite")
+    assert sql_pages >= 4
+    assert len(sql_ids) == len(set(sql_ids)), "sqlite had duplicate entry IDs"
+    # Every single paintable row of the unsettled run was recovered in exact order!
+    unsettled_recovered = [
+        eid for eid in sql_ids if eid == "u-giant" or eid.startswith(("gac-", "gtr-"))
+    ]
+    assert unsettled_recovered == unsettled_ids
+    assert "u-0" in sql_ids and "ans-0" in sql_ids
+    assert "u-1" in sql_ids and "ans-1" in sql_ids
+    assert sql_segs == {"ans-0", "ans-1"}
+
+    # 3. Resident in-memory TranscriptIndex path.
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None
+    ti._remember(ti._key(tmp_path, sid), idx, None)
+    assert ti.resident(tmp_path, sid) is idx
+    monkeypatch.setattr(
+        index_read_model,
+        "condensed_window",
+        lambda *_a, **_kw: index_read_model.Result("missing"),
+    )
+    res_ids, res_segs, res_pages = _walk_all_pages("resident")
+    assert res_pages == sql_pages
+    assert res_ids == sql_ids
+    assert res_segs == sql_segs
+
+
+def test_around_id_bounded_in_unsettled_run_and_large_collapsed_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """around_id retains its anchor, expands outward within max_wire_bytes, and sets
+    honest has_more/has_newer in both a giant unsettled run and a large pre-expanded segment."""
+    from local_operator.session.row_clip import wire_size
+
+    # Part A: Giant unsettled run (400 tool pairs = 801 paintable rows).
+    lines, unsettled_ids = _build_unsettled_giant_lines(
+        num_tool_pairs=400,
+        payload_chars=600,
+        older_settled_turns=1,
+    )
+    sid_a = "sess-around-unsettled"
+    sdir_a = _write_session_journal(tmp_path, sid_a, lines)
+    anchor_mid = "gtr-200"
+    budget = 24_000
+
+    # Streaming around_id inside unsettled run
+    stream_mid = condensed_reader.read_condensed_page(
+        sdir_a,
+        around_id=anchor_mid,
+        limit_turns=6,
+        live=True,
+        session_id=sid_a,
+        max_wire_bytes=budget,
+    )
+    assert stream_mid.condensed_state == "streaming"
+    assert anchor_mid in [e["id"] for e in stream_mid.entries]
+    assert stream_mid.has_more is True
+    assert stream_mid.has_newer is True
+    assert wire_size(_wire_history_page_dict(stream_mid)) <= budget
+
+    # Indexed SQLite companion around_id inside unsettled run + bounded pread check
+    _build_index_and_companion(tmp_path, sid_a)
+    ti._reset_for_tests()
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+
+    idx_mid = condensed_reader.read_condensed_page(
+        sdir_a,
+        around_id=anchor_mid,
+        limit_turns=6,
+        live=True,
+        session_id=sid_a,
+        journal_order=True,
+        max_wire_bytes=budget,
+    )
+    assert idx_mid.condensed_state == "indexed"
+    mid_ids = [e["id"] for e in idx_mid.entries]
+    assert anchor_mid in mid_ids
+    assert idx_mid.has_more is True
+    assert idx_mid.has_newer is True
+    assert idx_mid.next_before_id == mid_ids[0]
+    assert wire_size(_wire_history_page_dict(idx_mid, journal_order=True)) <= budget
+    # Outward batch loader stopped around the center instead of preading all 800+ rows!
+    assert sum(pread_counts) <= 300, f"around_id pread too many rows: {sum(pread_counts)}"
+
+    # Anchor at the newest end -> has_newer=False, has_more=True.
+    idx_end = condensed_reader.read_condensed_page(
+        sdir_a,
+        around_id=unsettled_ids[-1],
+        limit_turns=6,
+        live=True,
+        session_id=sid_a,
+        max_wire_bytes=budget,
+    )
+    assert unsettled_ids[-1] in [e["id"] for e in idx_end.entries]
+    assert idx_end.has_more is True
+    assert idx_end.has_newer is False
+
+    # Part B: Large settled collapsed segment (350 tool pairs = 700 rows inside 1 segment).
+    seg_lines: list[bytes] = []
+    seg_lines.extend(_build_turn_lines(0, num_tools=2, settled=True))
+    t1 = 1_700_200_000.0
+    seg_lines.append(
+        _entry_line(
+            "u-bigseg",
+            t1,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Big settled turn"}]},
+        )
+    )
+    seg_pad = "z" * 600
+    for k in range(350):
+        cid = f"sc-{k}"
+        seg_lines.append(
+            _entry_line(
+                f"sac-{k}",
+                t1 + 1.0 + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": {"cmd": f"c {k}"}}],
+                },
+            )
+        )
+        seg_lines.append(
+            _entry_line(
+                f"str-{k}",
+                t1 + 2.0 + k * 2.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"segout-{k}:{seg_pad}"}],
+                    "is_error": False,
+                    "provider_payload": {"duration_s": 0.1},
+                },
+            )
+        )
+    seg_lines.append(
+        _entry_line(
+            "ans-bigseg",
+            t1 + 900.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Done big seg"}]},
+        )
+    )
+    seg_lines.append(
+        _entry_line(
+            "att-bigseg-end",
+            t1 + 901.0,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"anchor": "ans-bigseg", "kind": "closed"},
+            },
+        )
+    )
+    seg_lines.extend(_build_turn_lines(2, num_tools=2, settled=True, base_ts=t1 + 2000.0))
+
+    sid_b = "sess-around-bigseg"
+    sdir_b = _write_session_journal(tmp_path, sid_b, seg_lines)
+    _build_index_and_companion(tmp_path, sid_b)
+    ti._reset_for_tests()
+    pread_counts.clear()
+
+    seg_mid = condensed_reader.read_condensed_page(
+        sdir_b,
+        around_id="str-175",
+        limit_turns=6,
+        live=False,
+        session_id=sid_b,
+        journal_order=True,
+        max_wire_bytes=budget,
+    )
+    assert seg_mid.condensed_state == "indexed"
+    assert "str-175" in [e["id"] for e in seg_mid.entries]
+    assert seg_mid.has_more is True
+    assert seg_mid.has_newer is True
+    assert seg_mid.next_before_id == seg_mid.entries[0]["id"]
+    assert wire_size(_wire_history_page_dict(seg_mid, journal_order=True)) <= budget
+    # Verify contiguous window with zero holes across the pre-expanded segment!
+    seqs = [e["journal_seq"] for e in seg_mid.entries]
+    assert seqs == sorted(seqs)
+    assert "u-bigseg" not in [e["id"] for e in seg_mid.entries]
+    assert "ans-bigseg" not in [e["id"] for e in seg_mid.entries]
+    assert sum(pread_counts) <= 300
+
+
+def test_wire_budget_measures_escaped_ascii_not_utf8_bytes(tmp_path: Path) -> None:
+    """Non-ASCII (emoji/Cyrillic) \\uXXXX expansion is counted in SSE wire bytes, not UTF-8."""
+    from local_operator.session.row_clip import wire_size
+
+    # 30 tool pairs with 200 emojis each: each emoji is 4 UTF-8 bytes -> 12 wire bytes (3x)!
+    # Total UTF-8 payload across rows ~30 KiB, while ASCII wire payload is ~90 KiB.
+    lines, _ = _build_unsettled_giant_lines(
+        num_tool_pairs=30,
+        payload_chars=200,
+        fill_char="\U0001f600",
+    )
+    sid = "sess-nonascii-wire"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    budget = 40_000  # larger than UTF-8 size (~30 KiB) but smaller than wire size (~90 KiB)!
+
+    # Cold streaming path
+    stream_res = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, max_wire_bytes=budget
+    )
+    assert stream_res.condensed_state == "streaming"
+    assert stream_res.has_more is True
+    assert wire_size(_wire_history_page_dict(stream_res)) <= budget
+
+    # Indexed SQLite companion path
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    idx_res = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        max_wire_bytes=budget,
+    )
+    assert idx_res.condensed_state == "indexed"
+    assert idx_res.has_more is True
+    assert wire_size(_wire_history_page_dict(idx_res, journal_order=True)) <= budget
+    assert [e["id"] for e in idx_res.entries] == [e["id"] for e in stream_res.entries]
+
+
+def test_single_oversized_newest_entry_always_admitted(tmp_path: Path) -> None:
+    """Even when the newest entry is clipped to 1.5 MiB (exceeding max_wire_bytes with envelope),
+    it is always admitted so a condensed page is never empty when paintable rows exist."""
+    t = 1_700_300_000.0
+    lines = [
+        _entry_line(
+            "u-huge",
+            t,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Read big blob"}]},
+        ),
+        _entry_line(
+            "ac-huge",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-huge", "name": "bash", "arguments": {"cmd": "cat"}}],
+            },
+        ),
+        _entry_line(
+            "tr-huge",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-huge",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "A" * 2_500_000}],
+                "is_error": False,
+            },
+        ),
+    ]
+    sid = "sess-single-huge"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    for indexed in (False, True):
+        if indexed:
+            _build_index_and_companion(tmp_path, sid)
+            ti._reset_for_tests()
+        page1 = condensed_reader.read_condensed_page(
+            sdir,
+            limit_turns=12,
+            live=True,
+            session_id=sid,
+            journal_order=indexed,
+            snapshot_budget=True,
+        )
+        assert [e["id"] for e in page1.entries] == ["tr-huge"]
+        assert page1.entries[0]["truncated"]["reason"] == "open_frame_cap"
+        assert page1.has_more is True
+        assert page1.next_before_id == "tr-huge"
+
+        # Next backward page recovers the older rows cleanly.
+        page2 = condensed_reader.read_condensed_page(
+            sdir,
+            before_id=page1.next_before_id,
+            limit_turns=12,
+            live=True,
+            session_id=sid,
+            journal_order=indexed,
+            snapshot_budget=False,
+        )
+        assert "u-huge" in [e["id"] for e in page2.entries]
+        assert "tr-huge" not in [e["id"] for e in page2.entries]
+        assert page2.has_more is False
+
+
+def test_inline_ui_surviving_only_and_trims_when_pushing_over_budget(tmp_path: Path) -> None:
+    """inline_ui is attached strictly for surviving entries and trims older items if it
+    pushes a multi-item condensed page past max_wire_bytes."""
+    from local_operator.session.row_clip import wire_size
+
+    t = 1_700_400_000.0
+    widget_old = (
+        "Old chart.\n\n```lop-ui\n"
+        '{"type":"bar","title":"OldMetric","data":[["A",1],["B",2]]}\n'
+        "```\nDone."
+    )
+    # Build a larger valid widget (32 rows = inline_ui_text._MAX_ROWS) on the newest row
+    # so the sidecar alone pushes a multi-item page past tight_budget.
+    big_rows = ",".join(f'["Metric-Label-{i:02d}-{"Z" * 40}",{i}]' for i in range(32))
+    widget_new = (
+        "New chart.\n\n```lop-ui\n"
+        f'{{"type":"bar","title":"NewMetric","data":[{big_rows}]}}\n'
+        "```\nEnd."
+    )
+
+    def _marked_line(eid: str, ts: float, text: str, raw_src: str) -> bytes:
+        entry = TranscriptEntry(
+            id=eid,
+            ts=ts,
+            type="message",
+            payload={"role": "assistant", "content": [{"type": "text", "text": text}]},
+            inline_ui_source_version=1,
+            inline_ui_source_blocks=((0, raw_src),),
+        )
+        return entry.to_json().encode("utf-8") + b"\n"
+
+    lines = [
+        _entry_line(
+            "u-ui",
+            t,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Show charts " + "q" * 1500}]},
+        ),
+        _marked_line("a-old", t + 1.0, "Old chart.\n\n\nDone." + "p" * 1500, widget_old),
+        _entry_line(
+            "a-mid",
+            t + 2.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Middle " + "m" * 1500}]},
+        ),
+        _marked_line("a-new", t + 3.0, "New chart.\n\n\nEnd.", widget_new),
+    ]
+    sid = "sess-inline-ui-budget"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    # Measure total with inline_ui vs without: pick a tight budget that fits 2 entries + envelope
+    # (~4.5 KiB) WITHOUT the ~3.5 KiB inline_ui sidecar, forcing inline_ui trimming of older items.
+    unbounded = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, inline_ui=True, max_wire_bytes=200_000
+    )
+    assert unbounded.inline_ui is not None
+    assert set(unbounded.inline_ui["messages"]) == {"a-old", "a-new"}
+
+    full_wire = wire_size(_wire_history_page_dict(unbounded))
+    # Budget smaller than full page, large enough for [a-mid, a-new] + a-new's sidecar (or [a-new]).
+    tight_budget = full_wire - 2000
+    trimmed = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        inline_ui=True,
+        max_wire_bytes=tight_budget,
+    )
+    assert trimmed.has_more is True
+    assert "a-new" in [e["id"] for e in trimmed.entries]
+    assert "a-old" not in [e["id"] for e in trimmed.entries]
+    assert trimmed.inline_ui is not None
+    # Dropped a-old must NEVER linger in inline_ui sidecar!
+    assert set(trimmed.inline_ui["messages"]).issubset({e["id"] for e in trimmed.entries})
+    assert "a-old" not in trimmed.inline_ui["messages"]
+    assert "a-new" in trimmed.inline_ui["messages"]
+    if len(trimmed.entries) > 1:
+        assert wire_size(_wire_history_page_dict(trimmed, journal_order=True)) <= tight_budget
+
+
+def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Append-prefix hybrid extends an unsettled live tail without preading historical rows,
+    and falls back to full re-partitioning when a starts_run user row appends."""
+    from local_operator.session.row_clip import wire_size
+
+    lines, _ = _build_unsettled_giant_lines(num_tool_pairs=600, payload_chars=2500)
+    sid = "sess-append-fastpath"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    journal = sdir / TRANSCRIPT_FILENAME
+    t_app = 1_700_900_000.0
+    # 1. Append non-user tool rows to the unsettled tail on the same inode.
+    appended_tools = [
+        _entry_line(
+            "gac-app-0",
+            t_app,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Appended step"}],
+                "tool_calls": [{"id": "c-app-0", "name": "bash", "arguments": {"cmd": "ls"}}],
+            },
+        ),
+        _entry_line(
+            "gtr-app-0",
+            t_app + 1.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-app-0",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "appended tool result"}],
+                "is_error": False,
+            },
+        ),
+    ]
+    with journal.open("ab") as fh:
+        fh.write(b"".join(appended_tools))
+
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+
+    fast_page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        max_wire_bytes=200_000,
+    )
+    assert fast_page.condensed_state == "indexed"
+    assert fast_page.needs_index_refresh is True
+    assert fast_page.has_more is True
+    assert fast_page.entries[-2]["id"] == "gac-app-0"
+    assert fast_page.entries[-1]["id"] == "gtr-app-0"
+    assert fast_page.next_before_id == fast_page.entries[0]["id"]
+    assert wire_size(_wire_history_page_dict(fast_page, journal_order=True)) <= 200_000
+    # Fast-path MUST NOT re-read all 1,200+ historical rows of the unsettled run!
+    assert sum(pread_counts) <= 300, f"append-prefix fast-path pread {sum(pread_counts)} rows"
+
+    # 2. Now append a closing answer + new user turn -> must take full re-partition path,
+    # settling the old run into collapsed_segments while keeping the new turn raw!
+    pread_counts.clear()
+    appended_new_turn = [
+        _entry_line(
+            "ans-giant",
+            t_app + 10.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "Finished giant run"}]},
+        ),
+        _entry_line(
+            "u-next",
+            t_app + 20.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Start fresh turn"}]},
+        ),
+        _entry_line(
+            "ac-next",
+            t_app + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Working on fresh turn"}],
+                "tool_calls": [{"id": "c-next", "name": "bash", "arguments": {"cmd": "pwd"}}],
+            },
+        ),
+    ]
+    with journal.open("ab") as fh:
+        fh.write(b"".join(appended_new_turn))
+
+    split_page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert split_page.condensed_state == "indexed"
+    assert split_page.needs_index_refresh is True
+    split_ids = [e["id"] for e in split_page.entries]
+    assert "ans-giant" in split_ids
+    assert "u-next" in split_ids
+    assert "ac-next" in split_ids
+    # Old giant run settled & collapsed (not dumped raw!), keeping total wire bytes tiny!
+    assert any(seg["run_key"] == "ans-giant" for seg in split_page.collapsed_segments)
+    assert "gtr-0" not in split_ids
+    assert (
+        wire_size(_wire_history_page_dict(split_page, journal_order=True))
+        <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    )
