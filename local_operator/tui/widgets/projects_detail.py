@@ -347,8 +347,6 @@ class DetailAttachmentRow(DetailRow):
             target = max(1, width - gutter_w)
         else:
             return
-        if target <= 0:
-            return
         if self._width == target:
             # If a pre-fit layout pass left the Static stuck at a multi-line
             # box height even after fitting to `target`, re-request layout so
@@ -517,8 +515,6 @@ class DetailAttachmentPathRow(DetailRow):
         elif width > 0:
             target = max(1, width - gutter_w)
         else:
-            return
-        if target <= 0:
             return
         if target == self._width:
             if self.size.height > 1:

@@ -2994,7 +2994,6 @@ class DesktopSessionBridge:
                 await self.attention_refresh
             self.attention_refresh = None
         self.attention_served_stale = False
-        self._attention_applied_seq = 0
 
     async def close(self) -> None:
         self._closing = True
@@ -3939,24 +3938,22 @@ class DesktopSessionBridge:
         # the read that lands afterwards must publish its confirmation even if
         # ``self.attention`` already held the same value from an earlier poll.
         stale, self.attention_served_stale = self.attention_served_stale, False
+        previous = self.attention
         if changed or stale:
-            previous = self.attention
             self.attention = state
-            self._attention_applied_seq += 1
-            if previous or stale:
-                # The frame carries the attach projection; ``self.attention`` and
-                # the notification edge below keep the full store state (R3-2).
-                self.publish("attention", attach_frame_attention(state))
-                if changed:
-                    # THE NOTIFICATION EDGE, published AFTER the attention frame so
-                    # a reader that toasts already holds the receipt state that
-                    # explains the toast. The same `previous` baseline rule governs
-                    # both: a bridge's FIRST read is the session's history, not
-                    # news, and opening a conversation must not announce the
-                    # completion it ended on last week.
-                    await self._maybe_publish_notification(previous, state)
-        else:
-            self._attention_applied_seq += 1
+        self._attention_applied_seq += 1
+        if (changed or stale) and (previous or stale):
+            # The frame carries the attach projection; ``self.attention`` and
+            # the notification edge below keep the full store state (R3-2).
+            self.publish("attention", attach_frame_attention(state))
+            if changed:
+                # THE NOTIFICATION EDGE, published AFTER the attention frame so
+                # a reader that toasts already holds the receipt state that
+                # explains the toast. The same `previous` baseline rule governs
+                # both: a bridge's FIRST read is the session's history, not
+                # news, and opening a conversation must not announce the
+                # completion it ended on last week.
+                await self._maybe_publish_notification(previous, state)
         return state
 
     async def _read_attention(self) -> dict[str, Any]:

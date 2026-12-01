@@ -4561,6 +4561,13 @@ class TranscriptScreen(Screen[None]):
     def action_copy_text(self) -> None:
         raise SkipAction()
 
+    def on_screen_resume(self) -> None:
+        # Flush any splash info updates that were deferred while a modal covered
+        # this screen so the splash catches up immediately on modal dismiss
+        # without having triggered background repaints through the modal.
+        for welcome in self.query(WelcomeView):
+            welcome.flush_deferred_info()
+
     #: How many cells LEFT of the 1-cell scrollbar still count as "grabbing the
     #: bar". The bar is deliberately 1 cell (D4/D21/D27) so it never reads as a
     #: right border, but a 1-cell mouse target is easy to miss by a column — and

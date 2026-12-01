@@ -2470,8 +2470,9 @@ async def test_a_boundary_length_name_keeps_the_row_on_one_line(
         await _settle_preview(pilot)
         again = await _settled_selected_row(pilot, page)
         assert again.size.height == 1, "the row wrapped once the picture was mounted"
+        prev_width = again.content_region.width
         await pilot.resize_terminal(*other)
-        again = await _settled_selected_row(pilot, page)
+        again = await _settled_selected_row(pilot, page, prev_width=prev_width)
         assert again.size.height == 1, "the row wrapped after the terminal resized"
         assert cell_len(str(again.content.plain)) <= again.content_region.width
 
@@ -2482,7 +2483,9 @@ async def _settle_preview(pilot: Any) -> None:
         await pilot.pause()
 
 
-async def _settled_selected_row(pilot: Any, page: Any, *, frames: int = 40) -> Any:
+async def _settled_selected_row(
+    pilot: Any, page: Any, *, frames: int = 40, prev_width: int | None = None
+) -> Any:
     """The selected row, once its box has been re-measured at its fit.
 
     WHY THIS EXISTS. ``_settle_preview``'s fixed ten pauses bet that the picture
@@ -2494,14 +2497,21 @@ async def _settled_selected_row(pilot: Any, page: Any, *, frames: int = 40) -> A
     60-column frame is four rows before the fit, one after; reproduced
     deterministically by deferring the refit behind the pause budget). CI job
     116820540042 hit exactly that read: ``assert 4 == 1`` at this file's :2451.
-    Wait on the fact the assertion reads — the row back on one line — with the
-    frame count kept only as a deadlock backstop, the shape ``_boot`` and the
-    archive suite's ``_await_notice`` already use. The row is re-read every turn
-    because a late re-show replaces the selectables it holds.
+    Wait on the fact the assertion reads — the row back on one line AND fitted
+    to its (resized) content width — with the frame count kept only as a
+    deadlock backstop, the shape ``_boot`` and the archive suite's
+    ``_await_notice`` already use. The row is re-read every turn because a late
+    re-show replaces the selectables it holds.
     """
     row = page._selectables[page.selected_index]
     for _ in range(frames):
-        if row.size.height == 1:
+        width = row.content_region.width
+        if (
+            row.size.height == 1
+            and width > 0
+            and (prev_width is None or width != prev_width)
+            and cell_len(str(row.content.plain)) <= width
+        ):
             return row
         await pilot.pause()
         row = page._selectables[page.selected_index]

@@ -1813,6 +1813,7 @@ class WelcomeView(Static):
         self._info_source = info_source
         self._info = WelcomeInfo()
         self._timer: Any | None = None
+        self._deferred_poll = False
         self._pulse_timer: Any | None = None
         self._pulse_origin = 0.0
         # The mark's tint for the CURRENT frame, or None for its resting `dim`.
@@ -1993,7 +1994,33 @@ class WelcomeView(Static):
         """
         self._poll()
 
+    def _is_active_screen(self) -> bool:
+        """True only when mounted on the top-of-stack active screen.
+
+        Uses ``Screen.is_active`` inside a guard so calling ticks on a detached
+        or empty-screen-stack widget returns ``False`` instead of raising
+        ``ScreenStackError`` / ``NoActiveAppError``.
+        """
+        if not self.is_mounted:
+            return False
+        try:
+            return bool(self.screen.is_active)
+        except Exception:
+            return False
+
+    def flush_deferred_info(self) -> None:
+        """Apply any splash info update deferred while covered by a modal."""
+        if self._deferred_poll and self._is_active_screen():
+            self._poll()
+
     def _poll(self) -> None:
+        # Defer splash info/layout updates while covered by a modal screen:
+        # ``refresh(layout=True)`` and ``BlockResized`` on a background screen
+        # forward full-screen repaints onto the active modal.
+        if self.is_mounted and not self._is_active_screen():
+            self._deferred_poll = True
+            return
+        self._deferred_poll = False
         info = self._info_source()
         if info != self._info:
             self._info = info
@@ -2115,7 +2142,7 @@ class WelcomeView(Static):
         # top: dirtying a background screen makes Textual forward a full-screen
         # refresh onto the active modal (`Screen._compositor_refresh`), burning
         # CPU and repainting the modal at 12.5 FPS for an invisible glow.
-        if not self.is_mounted or self.screen is not self.app.screen:
+        if not self._is_active_screen():
             return
         color = mark_pulse_color(mark_pulse_phase(time.monotonic() - self._pulse_origin))
         if color == self._mark_color:
@@ -2210,7 +2237,7 @@ class WelcomeView(Static):
         whole splash.
         """
         # Never rotate or repaint while covered by a modal/overlay screen.
-        if not self.is_mounted or self.screen is not self.app.screen:
+        if not self._is_active_screen():
             return
         # The pinned first tip hands off to the drawn resume point once; every
         # tick after that is a plain step round the ring.

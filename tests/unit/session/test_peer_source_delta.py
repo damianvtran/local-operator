@@ -38,7 +38,11 @@ from local_operator.session.attached import (
 )
 from local_operator.session.owner import LocalOwner
 from tests.unit.session.test_attached_entry_times import _frontend, _window
-from tests.unit.session.test_cold_bind_gap import _never_take_over, _owner_clients, _serve_owner
+from tests.unit.session.test_cold_bind_gap import (
+    _never_take_over,
+    _owner_clients,
+    _serve_owner,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -416,7 +420,7 @@ async def test_real_owner_wakes_seed_only_a_declaring_attachment(
     finally:
         if not viewer._disposed:
             await viewer.dispose()
-        server.close()
+        await server.aclose()
 
 
 async def test_the_real_local_path_stays_inert(
@@ -439,7 +443,7 @@ async def test_the_real_local_path_stays_inert(
     finally:
         if not viewer._disposed:
             await viewer.dispose()
-        server.close()
+        await server.aclose()
 
 
 async def test_the_bootstrap_delta_carries_the_exact_ordinals(tmp_path: Path) -> None:

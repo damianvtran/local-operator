@@ -1049,6 +1049,14 @@ async def test_snapshot_does_not_publish_redundant_attention_when_refresh_lands_
     from local_operator.server.utils import desktop_sessions as desktop_sessions_util
 
     monkeypatch.setattr(desktop_sessions_util, "ATTENTION_SNAPSHOT_WAIT_S", 0.005)
+
+    # Disable the background AttentionCoordinator poll so both arms drive the
+    # bridge's own snapshot attention-refresh path deterministically rather
+    # than racing with coordinator pushes that bypass `_read_attention`.
+    async def _noop_poll(self: DesktopSessionBridge) -> None:
+        return
+
+    monkeypatch.setattr(DesktopSessionBridge, "_poll_attention", _noop_poll)
     pool = DesktopSessions(tmp_path)
     sid = await pool.create(str(tmp_path))
     _publish(tmp_path, sid, "result-1")
@@ -1060,10 +1068,14 @@ async def test_snapshot_does_not_publish_redundant_attention_when_refresh_lands_
             orig_read = bridge._read_attention
             orig_history = bridge.history
             refresh_landed = asyncio.Event()
+            slow_read_completed = False
 
             async def slow_then_land() -> dict[str, object]:
+                nonlocal slow_read_completed
                 await asyncio.sleep(0.03)
-                return await orig_read()
+                state = await orig_read()
+                slow_read_completed = True
+                return state
 
             orig_apply = bridge._apply_attention_state
 
@@ -1081,6 +1093,7 @@ async def test_snapshot_does_not_publish_redundant_attention_when_refresh_lands_
             monkeypatch.setattr(bridge, "history", history_after_refresh)
 
             frame = await bridge.snapshot()
+            assert slow_read_completed is True
             assert frame["seq"] == 0
             assert bridge.sequence == 0
             assert bridge.attention_served_stale is False
