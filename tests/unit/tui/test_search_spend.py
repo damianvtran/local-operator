@@ -29,6 +29,7 @@ from local_operator.tui.widgets.session_panel import SessionScreen
 from local_operator.web_search.cost import SEARCH_SPEND
 from local_operator.web_search.models import SearchCost
 from tests.unit.analytics.test_store import _snap
+from tests.unit.tui.conftest import await_booted
 from tests.unit.tui.test_app_pilot import FakeSession, _factory
 from tests.unit.tui.test_band_panels import _async_factory
 from tests.unit.tui.test_cost_aggregation import (
@@ -275,10 +276,17 @@ async def test_session_panel_omits_the_section_when_nothing_was_searched(
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(110, 40)) as pilot:
-        await pilot.pause()
+        # A message-pump pause cannot wait for the boot worker's thread hop.
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
+        screen = app.screen
+        assert isinstance(screen, SessionScreen)
         await app.workers.wait_for_complete()
         await pilot.pause()
+        # A loading or failed report also has no search section; require real data.
+        assert app.screen is screen
+        assert screen.report is not None
+        assert screen.report.aggregate.calls == 1
         text = _panel_text(app)
 
     assert "Search spend" not in text
