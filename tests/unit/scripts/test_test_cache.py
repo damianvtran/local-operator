@@ -1170,13 +1170,22 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     test_steps = jobs["test"]["steps"]
     step_by_name = {s.get("name"): s for s in test_steps}
 
-    # 1. Prep extracts trusted HEAD^1 scripts (all 3 modules) on pull_request,
-    #    and only enables lookup on tiered PRs or 6-hourly main rolling batches.
+    # 1. Precondition pins immutable shared main test-cache keys before matrix fan-out.
+    prec_steps = {s.get("name"): s for s in jobs["precondition"]["steps"]}
+    pin_step = prec_steps["Pin shared main test-cache keys"]
+    assert "pinned_test_cache_keys" in jobs["precondition"]["outputs"]
+    assert "sort=created_at&direction=desc" in str(pin_step["run"])
+
+    # 2. Prep extracts trusted HEAD^1 scripts (all 3 modules) on pull_request,
+    #    enables lookup on tiered PRs, automatic unplaced/unmapped Tier 3B PRs
+    #    (never explicit `run-full-suite`), and 6-hourly main rolling batches.
     prep = step_by_name["Prepare cross-branch test cache"]
     assert prep["if"] == "matrix.python-version == '3.13'"
     prep_run = str(prep["run"])
     for token in (
         'if [ "$EVENT" = "pull_request" ] && [ "$LANE" = "tiered" ]',
+        'elif [ "$EVENT" = "pull_request" ] && [ "$TIER" = "3b" ]',
+        '[ "$HAS_FULL_SUITE_LABEL" != "true" ]',
         'elif [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "41 */6 * * *" ]',
         "for f in test_cache affected_tests ci_scope",
         'git show "$base:scripts/$f.py"',
@@ -1184,10 +1193,15 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     ):
         assert token in prep_run, token
 
-    # 2. Read-only restore in `test` (NEVER actions/cache@v4 or cache/save in test).
+    # 3. Read-only restore in `test` (NEVER actions/cache@v4 or cache/save in test).
     restore = step_by_name["Restore shared main test cache (read-only)"]
     assert restore["uses"] == "actions/cache/restore@v4"
     assert restore.get("continue-on-error") is True
+    assert restore["with"]["key"] == "${{ steps.test_cache_prep.outputs.restore_key }}"
+    assert (
+        restore["with"]["restore-keys"]
+        == "${{ steps.test_cache_prep.outputs.restore_fallback_keys }}"
+    )
     for s in test_steps:
         uses = str(s.get("uses", ""))
         assert not uses.startswith("actions/cache@"), f"test job must never write cache: {s}"
@@ -1264,6 +1278,136 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     assert (work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
         "tests/unit/test_first.py",
         "tests/unit/test_second.py",
+    ]
+
+    # 4b. Live test of multi-shard pinned filter-then-shard rebalancing:
+    #     run all 3 shards against a synthetic plan with skewed cached vs remaining weights,
+    #     and prove union == 100% of remaining with zero duplicates, zero gaps, balanced loads,
+    #     fail-closed on missing pinned cache, and smoke-file fallback on empty buckets.
+    rebal_work = tmp_path / "rebal_work"
+    (rebal_work / "scripts").mkdir(parents=True)
+    (rebal_work / "tests").mkdir(parents=True)
+    (rebal_work / "scripts" / "shard_tests.py").write_text(
+        (REPO_ROOT / "scripts" / "shard_tests.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    # 6 tests: a,b,c are heavy remaining tests all placed on shard 0 pre-cache;
+    # d,e,f are cached hits. Rebalance must spread a,b,c evenly 1 per shard across 3 shards.
+    (rebal_work / "tests" / "durations.json").write_text(
+        json.dumps(
+            {
+                "durations": {
+                    "tests/unit/test_a.py": 100.0,
+                    "tests/unit/test_b.py": 95.0,
+                    "tests/unit/test_c.py": 90.0,
+                    "tests/unit/test_d.py": 10.0,
+                    "tests/unit/test_e.py": 10.0,
+                    "tests/unit/test_f.py": 10.0,
+                },
+                "fallback_seconds": 5.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan_file = rtemp / "plan.json"
+    plan_file.write_text(
+        json.dumps(
+            {
+                "unit_shards": [
+                    ["tests/unit/test_a.py", "tests/unit/test_b.py", "tests/unit/test_c.py"],
+                    ["tests/unit/test_d.py", "tests/unit/test_e.py"],
+                    ["tests/unit/test_f.py"],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    stub_partial = tmp_path / "stub_partial.py"
+    stub_partial.write_text(
+        "import pathlib, sys\n"
+        "out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "pathlib.Path(out).write_text("
+        "'tests/unit/test_a.py\\ntests/unit/test_b.py\\ntests/unit/test_c.py\\n', "
+        "encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    shard_outputs: list[list[str]] = []
+    for idx in range(3):
+        proc_r = subprocess.run(
+            ["bash", "-e", "-c", filter_run],
+            cwd=rebal_work,
+            env={
+                **base_env,
+                "GITHUB_WORKSPACE": str(rebal_work),
+                "CACHE_SCRIPT": str(stub_partial),
+                "REBALANCE": "true",
+                "PINNED_KEY": "test-cache-v1-linux-py3.13-0123456789abcdef-1-1",
+                "LANE": "tiered",
+                "PLAN_PATH": str(plan_file),
+                "SHARD_INDEX": str(idx),
+                "SHARDS_JSON": "[0, 1, 2]",
+                "RUN_SERIAL_CONTROLS": "false",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert proc_r.returncode == 0, proc_r.stderr
+        shard_outputs.append(
+            (rebal_work / "shard_tests.txt").read_text(encoding="utf-8").splitlines()
+        )
+    # Each of the 3 heavy remaining files lands on its own shard (1 per shard, union == 100%).
+    assert [len(b) for b in shard_outputs] == [1, 1, 1], shard_outputs
+    assert sorted(t for b in shard_outputs for t in b) == [
+        "tests/unit/test_a.py",
+        "tests/unit/test_b.py",
+        "tests/unit/test_c.py",
+    ]
+
+    # Fail-closed when REBALANCE=true and pinned cache is missing on a shard.
+    proc_missing_pinned = subprocess.run(
+        ["bash", "-e", "-c", filter_run],
+        cwd=rebal_work,
+        env={
+            **base_env,
+            "GITHUB_WORKSPACE": str(rebal_work),
+            "CACHE_SCRIPT": str(stub_partial),
+            "CACHE_PATH": str(rtemp / "missing.json.gz"),
+            "REBALANCE": "true",
+            "PINNED_KEY": "test-cache-v1-linux-py3.13-0123456789abcdef-1-1",
+            "LANE": "tiered",
+            "PLAN_PATH": str(plan_file),
+            "SHARD_INDEX": "1",
+            "SHARDS_JSON": "[0, 1, 2]",
+            "RUN_SERIAL_CONTROLS": "false",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_missing_pinned.returncode != 0
+    assert "failing closed" in proc_missing_pinned.stdout
+
+    # Empty rebalanced bucket falls back cleanly to 1 deterministic smoke file.
+    proc_empty_bucket = subprocess.run(
+        ["bash", "-e", "-c", filter_run],
+        cwd=rebal_work,
+        env={
+            **base_env,
+            "GITHUB_WORKSPACE": str(rebal_work),
+            "CACHE_SCRIPT": str(stub_hit),
+            "REBALANCE": "true",
+            "PINNED_KEY": "test-cache-v1-linux-py3.13-0123456789abcdef-1-1",
+            "LANE": "tiered",
+            "PLAN_PATH": str(plan_file),
+            "SHARD_INDEX": "2",
+            "SHARDS_JSON": "[0, 1, 2]",
+            "RUN_SERIAL_CONTROLS": "false",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc_empty_bucket.returncode == 0, proc_empty_bucket.stderr
+    assert (rebal_work / "shard_tests.txt").read_text(encoding="utf-8").splitlines() == [
+        "tests/unit/test_a.py"
     ]
 
     # 5. `update-test-cache` job invariants & live env-key agreement check.
