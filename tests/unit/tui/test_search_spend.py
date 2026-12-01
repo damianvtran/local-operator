@@ -246,7 +246,7 @@ async def test_session_panel_prints_search_spend_and_each_provider(tmp_path, mon
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(110, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -309,7 +309,7 @@ async def test_analytics_prints_process_search_spend_and_session_share(
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(110, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/analytics /usage")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -382,7 +382,7 @@ async def test_a_read_row_is_labelled_as_a_read(tmp_path, monkeypatch) -> None:
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(110, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -413,7 +413,7 @@ async def test_the_search_block_carries_the_cost_legend(tmp_path, monkeypatch) -
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(110, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -441,7 +441,7 @@ async def test_a_narrow_frame_keeps_the_search_count(tmp_path, monkeypatch) -> N
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(60, 24)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -507,7 +507,7 @@ async def test_a_read_only_conversation_still_gets_its_section(tmp_path, monkeyp
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(110, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -557,7 +557,7 @@ async def test_the_legend_is_printed_once_per_screen(tmp_path, monkeypatch) -> N
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/analytics")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -590,7 +590,7 @@ async def test_a_read_only_session_still_shows_its_share(tmp_path, monkeypatch) 
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/analytics")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -625,7 +625,7 @@ async def test_a_mixed_sessions_share_row_names_both_kinds(tmp_path, monkeypatch
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/analytics")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -714,7 +714,7 @@ async def test_the_session_headline_includes_search_and_names_it(tmp_path, monke
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -742,7 +742,7 @@ async def test_a_session_that_never_searched_claims_no_search_spend(tmp_path, mo
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -770,7 +770,7 @@ async def test_the_headline_names_its_search_component_at_every_width(
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(width, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -853,7 +853,7 @@ async def test_a_narrow_frame_drops_the_note_column_rather_than_cropping_it(
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(60, 40)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/session")
         await app.workers.wait_for_complete()
         await pilot.pause()
@@ -961,7 +961,7 @@ async def test_analytics_never_paints_a_cropped_money_fragment(tmp_path, monkeyp
 
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(60, 44)) as pilot:
-        await pilot.pause()
+        await await_booted(app, pilot)
         await _submit(pilot, app, "/analytics")
         await app.workers.wait_for_complete()
         await pilot.pause()
