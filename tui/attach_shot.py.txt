@@ -1,0 +1,276 @@
+"""Owner + attached (`lop attach` path) TUI frames of the live subagent composer.
+
+Real path: a real owner ``Session`` (scripted provider stream), the production
+``ServingSessionHandle`` behind the production ``RuntimeServer`` on a loopback
+socket, the production ``AttachedSession`` client, and the real ``OperatorApp``
+on both sides. The child is launched through ``Session._launch_subagent`` (the
+``task`` tool's own path) and parks on a slow bash call so it is LIVE while the
+frames are taken. The follower's composer sends "focus on the retry loop" to
+the child through ``AttachedSession.child_input`` over the socket.
+
+Usage:
+  env -u NO_COLOR TERM=xterm-256color .venv/bin/python attach_shot.py <repo> <out-prefix>
+Writes <out-prefix>-owner.svg and <out-prefix>-attached.svg plus a JSON of facts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = sys.argv[1]
+OUT = sys.argv[2]
+sys.path.insert(0, ROOT)
+
+from scripts.visual_capture import isolate_capture, save_capture  # noqa: E402
+
+isolate_capture()
+os.environ["LOCAL_OPERATOR_NO_SHIMMER"] = "1"
+
+from local_operator.harness.types import (  # noqa: E402
+    ModelSpec,
+    StreamEndEvent,
+    StreamTextDelta,
+    StreamToolCallDelta,
+)
+from local_operator.session.attached import AttachedSession  # noqa: E402
+from local_operator.session.runtime import registry  # noqa: E402
+from local_operator.session.runtime.server import RuntimeServer  # noqa: E402
+from local_operator.session.runtime.serving import ServingSessionHandle  # noqa: E402
+from local_operator.session.session import Session  # noqa: E402
+from local_operator.tools.builtin import build_bash_tool  # noqa: E402
+from local_operator.session.transcript import Transcript  # noqa: E402
+from local_operator.tui.app import OperatorApp  # noqa: E402
+from local_operator.tui.widgets.subagent_view import SubagentView  # noqa: E402
+
+CONFIG = Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"])
+WORK = Path(tempfile.mkdtemp(prefix="composer-work-"))
+FACTS: dict[str, object] = {}
+
+
+async def _wait_for_record(session_id: str, timeout: float = 10.0):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        for record, _state in registry.scan(CONFIG):
+            if getattr(record, "session_id", "") == session_id:
+                return record
+        await asyncio.sleep(0.05)
+    raise AssertionError("no runtime record")
+
+
+async def _never_take_over():
+    raise AssertionError("never")
+
+
+async def main() -> None:
+    directory = CONFIG / "sessions" / "composersess1"
+    child_calls = 0
+    seen_operator: list[str] = []
+    hold = asyncio.Event()
+
+    async def stream(request, signal=None):
+        nonlocal child_calls
+        texts = [getattr(m, "text", "") for m in request.messages]
+        if any("<operator-message>" in t for t in texts):
+            seen_operator.append(texts[-1])
+        is_child = any("REVIEW_CHILD" in t for t in texts)
+        FACTS.setdefault("stream_calls", []).append(
+            [is_child, [(getattr(m, "role", "?"), (t or "")[:40]) for m, t in zip(request.messages, texts)][-3:]]
+        )
+        if not is_child:
+            yield StreamTextDelta(delta="Delegated the review.")
+            yield StreamEndEvent(stop_reason="stop")
+            return
+        child_calls += 1
+        if child_calls == 1:
+            yield StreamTextDelta(delta="Reading the ingest path.")
+            yield StreamToolCallDelta(
+                index=0,
+                id="slow-1",
+                name="bash",
+                argument_delta=json.dumps({"command": "true", "i": "Running the suite"}),
+            )
+            yield StreamEndEvent(stop_reason="toolUse")
+        else:
+            # The child's second model call HANGS until the frames are taken,
+            # so the child is mid-stream (live, not at a boundary) throughout
+            # and a queued steer stays recallable.
+            await hold.wait()
+            yield StreamTextDelta(delta="Done.")
+            yield StreamEndEvent(stop_reason="stop")
+
+    async def approve(*_a, **_k):
+        return True
+
+    owner = Session(
+        model=ModelSpec(
+            provider="test",
+            model_id="claude-sonnet-5",
+            context_window=100000,
+            reasoning_efforts=["low", "medium", "high"],
+            reasoning_effort="medium",
+        ),
+        stream_fn=stream,
+        tools=[build_bash_tool()],
+        transcript=Transcript(directory),
+        system_blocks_provider=lambda *_: [],
+        yolo=True,
+        cwd=str(WORK),
+        request_approval=approve,
+    )
+    handle = ServingSessionHandle(owner, asyncio.get_running_loop(), cwd=str(WORK), auto_approve=True)
+    server = RuntimeServer(handle, kind="daemon")
+    await server.start_in_process()
+    viewer = None
+    try:
+        record = await _wait_for_record(owner.session_id)
+        job_id = owner._launch_subagent("reviewer", "REVIEW_CHILD: review the ingest path")
+        FACTS["job_id"] = job_id
+        # Let the child attach and park on its tool.
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            status = owner._subagent_comms.classify_target(job_id)[1]
+            if status == "live":
+                break
+        FACTS["child_state_before"] = owner._subagent_comms.classify_target(job_id)[1]
+        rec = owner._subagent_comms._record(job_id)
+        FACTS["child_session_dir"] = str(rec.session_dir)
+
+        # ---- attached frame ----------------------------------------------
+        # `queue` delivery: the steer waits for the running tool instead of
+        # interrupting it, which is what keeps it RECALLABLE for the Esc proof.
+        (CONFIG / "config.yml").write_text("delivery:\n  busy_default: queue\n")
+        viewer = await AttachedSession.connect(
+            record, owner.session_id, config_dir=CONFIG, takeover_factory=_never_take_over
+        )
+
+        async def viewer_factory():
+            return viewer
+
+        app2 = OperatorApp(viewer_factory)
+        async with app2.run_test(size=(120, 36)) as pilot:
+            for _ in range(200):
+                if app2._session is not None and app2._subagent_panel is not None:
+                    break
+                await pilot.pause()
+            for _ in range(20):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            app2._open_subagent_view(job_id)
+            for _ in range(10):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            view = app2.query_one(SubagentView)
+            editor = app2._editor()
+            FACTS["attached_child_state"] = owner._subagent_comms.classify_target(job_id)[1]
+            FACTS["attached_placeholder"] = editor.placeholder
+            FACTS["attached_state_note"] = view.composer_state()
+            editor.focus()
+            editor.load_text("focus on the retry loop")
+            await pilot.pause()
+            await pilot.press("enter")
+            for _ in range(10):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            workers = [w for w in app2.workers if w.group == "child-composer"]
+            if workers:
+                await app2.workers.wait_for_complete(workers)
+            for _ in range(10):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            FACTS["attached_rows"] = [r for r in view.rendered_rows() if r.strip()][-6:]
+            FACTS["attached_echo_keys"] = view.operator_echo_keys()
+            child = owner._subagent_comms._record(job_id).child
+            queued = child.queued_steering() if child is not None else []
+            FACTS["owner_child_queued_steers"] = [
+                (m.text[:60], (m.provider_payload or {}).get("hub_receipt", {}).get("actor"))
+                for m in queued
+            ]
+            save_capture(app2, OUT + "-attached.svg")
+            # Esc recalls it through the socket.
+            await pilot.press("escape")
+            for _ in range(10):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            workers = [w for w in app2.workers if w.group == "child-composer"]
+            if workers:
+                await app2.workers.wait_for_complete(workers)
+            queued = child.queued_steering() if child is not None else []
+            FACTS["owner_child_queued_after_esc"] = len(queued)
+            FACTS["attached_editor_after_esc"] = editor.text
+            FACTS["attached_rows_after_esc"] = [r for r in view.rendered_rows() if r.strip()][-5:]
+            editor.clear_content()
+            FACTS["attached_echo_after_esc"] = view.operator_echo_keys()
+            # /effort through the socket
+            FACTS["child_effort_before"] = str(getattr(child.model, "reasoning_effort", ""))
+            editor.load_text("/effort low")
+            await pilot.pause()
+            await pilot.press("enter")
+            for _ in range(10):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            workers = [w for w in app2.workers if w.group == "child-composer"]
+            if workers:
+                await app2.workers.wait_for_complete(workers)
+            FACTS["owner_child_effort_after"] = str(
+                getattr(child.model, "reasoning_effort", "") if child is not None else ""
+            )
+            FACTS["attached_band"] = app2._status.command_facts() if app2._status else None
+            FACTS["attached_band_row"] = str(app2.query_one("#status-band").render())
+            FACTS["attached_band_after_effort"] = str(app2.query_one("#status-band").render())
+            FACTS["child_live_at_effort"] = owner._subagent_comms.classify_target(job_id)[1]
+            FACTS["attached_status_snapshot"] = app2._child_composer_status.get(job_id)
+            FACTS["attached_editor_after_effort"] = editor.text
+            FACTS["attached_all_rows"] = [r for r in view.rendered_rows() if r.strip()]
+            FACTS["attached_main_notices"] = [
+                b.text() for b in app2._transcript_view().blocks() if hasattr(b, "text")
+            ][-3:]
+            FACTS["attached_rows_after_effort"] = [r for r in view.rendered_rows() if r.strip()][-4:]
+            save_capture(app2, OUT + "-attached-effort.svg")
+        # ---- owner frame -------------------------------------------------
+        async def owner_factory():
+            return owner
+
+        app = OperatorApp(owner_factory)
+        async with app.run_test(size=(120, 36)) as pilot:
+            for _ in range(100):
+                if app._session is not None:
+                    break
+                await pilot.pause()
+            app._refresh_band()
+            await pilot.pause()
+            app._open_subagent_view(job_id)
+            for _ in range(6):
+                await pilot.pause()
+            view = app.query_one(SubagentView)
+            FACTS["owner_state_note"] = view.composer_state()
+            FACTS["owner_placeholder"] = app._editor().placeholder
+            FACTS["owner_focus"] = type(app.focused).__name__
+            FACTS["owner_rows"] = [r for r in view.rendered_rows() if r.strip()]
+            save_capture(app, OUT + "-owner.svg")
+            app._close_subagent_view()
+            await pilot.pause()
+        hold.set()
+        await asyncio.sleep(0.5)
+
+    finally:
+        if viewer is not None:
+            await viewer.dispose()
+        server.close()
+        await owner.dispose()
+    FACTS["operator_envelopes_seen_by_model"] = len(seen_operator)
+    try:
+        tp = Path(str(FACTS.get("child_session_dir"))) / "transcript.jsonl"
+        FACTS["child_transcript_tail"] = tp.read_text()[-1500:] if tp.exists() else "absent"
+    except Exception as exc:  # noqa: BLE001
+        FACTS["child_transcript_tail"] = repr(exc)
+    Path(OUT + "-facts.json").write_text(json.dumps(FACTS, indent=2, ensure_ascii=False))
+    print(json.dumps(FACTS, indent=2, ensure_ascii=False))
+
+
+asyncio.run(main())

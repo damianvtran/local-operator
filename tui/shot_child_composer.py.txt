@@ -1,0 +1,111 @@
+"""Subagent page frames for PR #4722 §4 (TUI composer retarget).
+
+Usage: env -u NO_COLOR TERM=xterm-256color .venv/bin/python shot_child_composer.py <repo-root> <out-prefix> [state]
+
+state: live (default) | settled | typed
+Writes <out-prefix>.svg (+ .geometry.json) via scripts.visual_capture.save_capture.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+
+ROOT = sys.argv[1]
+OUT = sys.argv[2]
+STATE = sys.argv[3] if len(sys.argv) > 3 else "live"
+sys.path.insert(0, ROOT)
+
+from scripts.visual_capture import isolate_capture, save_capture  # noqa: E402
+
+isolate_capture()
+
+from local_operator.tui.app import OperatorApp  # noqa: E402
+from local_operator.tui.widgets.transcript import UserBlock  # noqa: E402
+from tests.unit.tui.test_band_panels import FakeSession, _async_factory, _fake_jobs  # noqa: E402
+from tests.unit.tui.test_subagent_view import TRAJECTORY, _job_with  # noqa: E402
+
+
+class _Node:
+    def __init__(self, job_id: str, status: str) -> None:
+        self.job_id = job_id
+        self.status = status
+        self.label = "reviewer"
+        self.session_id = "child-1"
+        self.session_dir = None
+
+
+class _Comms:
+    def __init__(self, job_id: str, status: str) -> None:
+        self._node = _Node(job_id, status)
+
+    def node(self, job_id: str):
+        return self._node if job_id == self._node.job_id else None
+
+    def parent(self, job_id: str):
+        return None
+
+    def ancestors(self, job_id: str):
+        return []
+
+    def session_dir_of(self, job_id: str):
+        return None
+
+    def children(self, job_id: str):
+        return []
+
+    def descendants(self, job_id: str):
+        return []
+
+    def roots(self):
+        return [self._node]
+
+
+async def main() -> None:
+    status = "completed" if STATE == "settled" else "running"
+    job = _job_with(TRAJECTORY, status=status)
+    job.label = "reviewer"
+    job.model_label = "anthropic/claude-sonnet-5"
+    job.effort = "high"
+    session = FakeSession()
+    session.jobs = _fake_jobs(job)
+    session._subagent_comms = _Comms(job.id, "paused" if STATE == "settled" else status)
+    app = OperatorApp(_async_factory(session))
+    async with app.run_test(size=(120, 36)) as pilot:
+        workers = [w for w in app.workers if w.group == "session"]
+        if workers:
+            await app.workers.wait_for_complete(workers)
+        app._append_block(UserBlock("review the ingest path"))
+        app._refresh_band()
+        await pilot.pause()
+        app._open_subagent_view(str(job.id))
+        await pilot.pause()
+        await pilot.pause()
+        if STATE in ("typed", "sent"):
+            editor = app._editor()
+            editor.load_text("Focus on the retry loop first")
+            await pilot.pause()
+        if STATE == "sent":
+            # A live send: the echo row ("You") and its receipt on the page.
+            async def child_input(job_id, message, *, delivery=None, resume=False, model=None):
+                return {"detail": "steer injected", "job_id": job_id, "outcome": "injected"}
+            async def child_status(job_id):
+                return {"model": {"label": "anthropic/claude-sonnet-5"}, "effort": "high",
+                        "effort_choices": ["low", "medium", "high"]}
+            session.child_input = child_input
+            session.child_status = child_status
+            app._editor().focus()
+            await pilot.pause()
+            await pilot.press("enter")
+            for _ in range(4):
+                await pilot.pause()
+            workers = [w for w in app.workers if w.group == "child-composer"]
+            if workers:
+                await app.workers.wait_for_complete(workers)
+            await pilot.pause()
+        for _ in range(3):
+            await pilot.pause()
+        save_capture(app, OUT + ".svg")
+
+
+asyncio.run(main())

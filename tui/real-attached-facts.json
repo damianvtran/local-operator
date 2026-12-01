@@ -1,0 +1,133 @@
+{
+  "job_id": "22f89f05991a",
+  "child_state_before": "live",
+  "child_session_dir": "/var/folders/qd/1q2xkcls0tg60vh97jjngxc40000gn/T/lop-visual-evo750he/config/sessions/e9dccd67c06b",
+  "stream_calls": [
+    [
+      true,
+      [
+        [
+          "user",
+          "REVIEW_CHILD: review the ingest path"
+        ]
+      ]
+    ],
+    [
+      true,
+      [
+        [
+          "user",
+          "REVIEW_CHILD: review the ingest path"
+        ],
+        [
+          "assistant",
+          "Reading the ingest path."
+        ],
+        [
+          "tool",
+          "exit code: 0\n--- stdout ---\n(empty)\n--- "
+        ]
+      ]
+    ]
+  ],
+  "attached_child_state": "live",
+  "attached_placeholder": "Message reviewer…",
+  "attached_state_note": "live",
+  "attached_rows": [
+    "Reading the ingest path.",
+    "  $ bash     true                                                                                        ✓  0.4s",
+    "focus on the retry loop",
+    "steer sent to reviewer — delivered at its next step",
+    "  ⣾ thinking  2s",
+    "↑↓ scroll · esc back to conversation · start of transcript · message this subagent · esc recalls a queued steer"
+  ],
+  "attached_echo_keys": [
+    "a1a3dc052dc24fc294c374affe7aa928"
+  ],
+  "owner_child_queued_steers": [
+    [
+      "<operator-message>\nThe operator — the human this session ult",
+      "operator"
+    ]
+  ],
+  "owner_child_queued_after_esc": 0,
+  "attached_editor_after_esc": "focus on the retry loop",
+  "attached_rows_after_esc": [
+    "REVIEW_CHILD: review the ingest path",
+    "Reading the ingest path.",
+    "  $ bash     true                                                                                        ✓  0.4s",
+    "  ⣾ thinking  4s",
+    "↑↓ scroll · esc back to conversation · start of transcript · message this subagent · esc recalls a queued steer"
+  ],
+  "attached_echo_after_esc": [],
+  "child_effort_before": "medium",
+  "owner_child_effort_after": "low",
+  "attached_band": {
+    "model_label": "test/claude-sonnet-5",
+    "model_name": "",
+    "cwd": "/var/folders/qd/1q2xkcls0tg60vh97jjngxc40000gn/T/composer-work-vpfhh5ea",
+    "context_tokens": 0,
+    "context_window": 100000,
+    "cost": ""
+  },
+  "attached_band_row": "◆ ⇢ test/claude-sonnet-5 › ▴ ⇢ low › ⌂ composer-work-vpfhh5ea                                            ◍ reviewer",
+  "attached_band_after_effort": "◆ ⇢ test/claude-sonnet-5 › ▴ ⇢ low › ⌂ composer-work-vpfhh5ea                                            ◍ reviewer",
+  "child_live_at_effort": "live",
+  "attached_status_snapshot": {
+    "job_id": "22f89f05991a",
+    "status": "running",
+    "live": true,
+    "paused": false,
+    "resumable": false,
+    "streaming": false,
+    "queued_steers": 0,
+    "input_ready": true,
+    "model": {
+      "provider": "test",
+      "model_id": "claude-sonnet-5",
+      "label": "test/claude-sonnet-5",
+      "requested_label": ""
+    },
+    "effort": "low",
+    "effort_choices": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "audio_capable": false,
+    "session_id": "e9dccd67c06b",
+    "label": "reviewer"
+  },
+  "attached_editor_after_effort": "",
+  "attached_all_rows": [
+    "Subagent · reviewer  ⢿ running · 8s · 1 tool",
+    "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "REVIEW_CHILD: review the ingest path",
+    "Reading the ingest path.",
+    "  $ bash     true                                                                                        ✓  0.4s",
+    "reviewer reasoning effort: low",
+    "  ⣾ thinking  5s",
+    "↑↓ scroll · esc back to conversation · start of transcript · message this subagent · esc recalls a queued steer"
+  ],
+  "attached_main_notices": [],
+  "attached_rows_after_effort": [
+    "  $ bash     true                                                                                        ✓  0.4s",
+    "reviewer reasoning effort: low",
+    "  ⣾ thinking  5s",
+    "↑↓ scroll · esc back to conversation · start of transcript · message this subagent · esc recalls a queued steer"
+  ],
+  "owner_state_note": "live",
+  "owner_placeholder": "Message reviewer…",
+  "owner_focus": "Editor",
+  "owner_rows": [
+    "Subagent · reviewer  ⢿ running · 9s · 1 tool",
+    "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    "REVIEW_CHILD: review the ingest path",
+    "Reading the ingest path.",
+    "  $ bash     true                                                                                        ✓  0.4s",
+    "  ⣾ thinking  0s",
+    "↑↓ scroll · esc back to conversation · start of transcript · message this subagent · esc recalls a queued steer"
+  ],
+  "operator_envelopes_seen_by_model": 0,
+  "child_transcript_tail": "message\",\"payload\":{\"kind\":\"message\",\"role\":\"tool\",\"content\":[{\"text\":\"exit code: 0\\n--- stdout ---\\n(empty)\\n--- stderr ---\\n(empty)\"}],\"tool_call_id\":\"slow-1\",\"tool_name\":\"bash\",\"provider_payload\":{\"details\":{\"exit_code\":0,\"no_output\":true},\"useless\":false,\"duration_s\":0.37002166599268094}}}\n{\"id\":\"24cb12c7ae474bdfb21c5c83ddcdd177\",\"ts\":1796091400.47789,\"type\":\"custom\",\"payload\":{\"custom_type\":\"hub_communication\",\"details\":{\"direction\":\"to_child\",\"job_id\":\"22f89f05991a\",\"label\":\"reviewer\",\"body\":\"focus on the retry loop\",\"communication_id\":\"a1a3dc052dc24fc294c374affe7aa928\",\"reply_to\":null,\"kind\":\"steer\",\"actor\":\"operator\",\"surface\":\"tui\"}}}\n{\"id\":\"91635c1c4dfb4ebdb1ab66daa041e1b8\",\"ts\":1796091402.768756,\"type\":\"custom\",\"payload\":{\"custom_type\":\"hub_communication\",\"details\":{\"direction\":\"to_child\",\"job_id\":\"22f89f05991a\",\"label\":\"reviewer\",\"body\":\"focus on the retry loop\",\"communication_id\":\"a1a3dc052dc24fc294c374affe7aa928\",\"reply_to\":null,\"kind\":\"recalled\",\"actor\":\"operator\",\"surface\":\"tui\"}}}\n{\"id\":\"b07ab3946b384f2b9766a57130eb85a0\",\"ts\":1796091403.733262,\"type\":\"custom\",\"payload\":{\"custom_type\":\"selected_model\",\"details\":{\"version\":2,\"selector\":\"test/claude-sonnet-5\",\"effort\":\"low\",\"fast\":false,\"boot\":\"test/claude-sonnet-5\"}}}\n{\"id\":\"8d684f873c4945818b9dd81323346f5c\",\"ts\":1796091406.094669,\"type\":\"custom\",\"payload\":{\"custom_type\":\"completion_attention\",\"details\":{\"conversation_id\":\"session/e9dccd67c06b\",\"token\":\"6f33516c-28f5-46df-b45c-3ec0fc9e5f12\",\"eligible\":false}}}\n"
+}
