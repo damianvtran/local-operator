@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "Tú",
+  "tui.subagent_composer.note.live": "escribe a este subagente · esc recupera una guía en cola",
+  "tui.subagent_composer.note.paused": "en pausa — enviar reanudará este subagente",
+  "tui.subagent_composer.note.pending": "en cola hasta que arranque",
+  "tui.subagent_composer.note.settled": "enviar reanudará este subagente",
+  "tui.subagent_composer.note.unsupported": "este runtime es anterior a la mensajería con subagentes",
+  "tui.subagent_composer.placeholder": "Escribe a {label}…",
+  "tui.subagent_composer.receipt.injected": "guía enviada a {label} — se entrega en su próximo paso",
+  "tui.subagent_composer.receipt.paused": "{label} en pausa — envía un mensaje para reanudarlo",
+  "tui.subagent_composer.receipt.queued": "en cola para {label} hasta que arranque",
+  "tui.subagent_composer.receipt.resumed": "{label} se reanudó con tu mensaje",
+  "tui.subagent_composer.refused.child_not_live": "{label} no está en ejecución — pulsa intro de nuevo para reanudarlo",
+  "tui.subagent_composer.refused.generic": "{label} rechazó el mensaje: {detail}",
+  "tui.subagent_composer.refused.model": "{label} rechazó el cambio de modelo: {detail}",
+  "tui.subagent_composer.model.effort_set": "esfuerzo de razonamiento de {label}: {effort}",
+  "tui.subagent_composer.model.effort_listing": "esfuerzo de razonamiento de {label}: {current} — niveles: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} no admite niveles de esfuerzo de razonamiento",
+  "tui.subagent_composer.model.switched": "modelo de {label}: {model}"
+}

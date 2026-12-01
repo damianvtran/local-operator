@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "Bạn",
+  "tui.subagent_composer.note.live": "nhắn cho tác nhân con này · esc lấy lại tin định hướng đang chờ",
+  "tui.subagent_composer.note.paused": "đã tạm dừng — gửi sẽ tiếp tục tác nhân con này",
+  "tui.subagent_composer.note.pending": "đang xếp hàng cho đến khi nó khởi động",
+  "tui.subagent_composer.note.settled": "gửi sẽ tiếp tục tác nhân con này",
+  "tui.subagent_composer.note.unsupported": "runtime này chưa hỗ trợ nhắn tin cho tác nhân con",
+  "tui.subagent_composer.placeholder": "Nhắn tin cho {label}…",
+  "tui.subagent_composer.receipt.injected": "đã gửi tin định hướng tới {label} — sẽ đến ở bước kế tiếp",
+  "tui.subagent_composer.receipt.paused": "{label} đã tạm dừng — gửi một tin để tiếp tục",
+  "tui.subagent_composer.receipt.queued": "đã xếp hàng cho {label} đến khi nó khởi động",
+  "tui.subagent_composer.receipt.resumed": "{label} đã tiếp tục với tin của bạn",
+  "tui.subagent_composer.refused.child_not_live": "{label} không đang chạy — nhấn enter lần nữa để tiếp tục",
+  "tui.subagent_composer.refused.generic": "{label} đã từ chối tin nhắn: {detail}",
+  "tui.subagent_composer.refused.model": "{label} đã từ chối đổi mô hình: {detail}",
+  "tui.subagent_composer.model.effort_set": "mức suy luận của {label}: {effort}",
+  "tui.subagent_composer.model.effort_listing": "mức suy luận của {label}: {current} — các mức: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} không có các mức suy luận",
+  "tui.subagent_composer.model.switched": "mô hình của {label}: {model}"
+}

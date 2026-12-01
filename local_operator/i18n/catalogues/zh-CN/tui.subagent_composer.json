@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "你",
+  "tui.subagent_composer.note.live": "给这个子智能体发消息 · esc取回排队中的引导",
+  "tui.subagent_composer.note.paused": "已暂停——发送将恢复这个子智能体",
+  "tui.subagent_composer.note.pending": "已排队，等待它启动",
+  "tui.subagent_composer.note.settled": "发送将恢复这个子智能体",
+  "tui.subagent_composer.note.unsupported": "此运行时尚不支持给子智能体发消息",
+  "tui.subagent_composer.placeholder": "给{label}发消息……",
+  "tui.subagent_composer.receipt.injected": "引导已发给{label}——将在其下一步送达",
+  "tui.subagent_composer.receipt.paused": "{label}已暂停——发送消息即可恢复",
+  "tui.subagent_composer.receipt.queued": "已为{label}排队，等待它启动",
+  "tui.subagent_composer.receipt.resumed": "{label}已带着你的消息恢复",
+  "tui.subagent_composer.refused.child_not_live": "{label}未在运行——再按一次回车即可恢复",
+  "tui.subagent_composer.refused.generic": "{label}拒绝了该消息：{detail}",
+  "tui.subagent_composer.refused.model": "{label}拒绝了模型更改：{detail}",
+  "tui.subagent_composer.model.effort_set": "{label}的推理强度：{effort}",
+  "tui.subagent_composer.model.effort_listing": "{label}的推理强度：{current}——可选级别：{levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label}不支持推理强度级别",
+  "tui.subagent_composer.model.switched": "{label}的模型：{model}"
+}
