@@ -1144,39 +1144,82 @@ def test_the_scan_is_linear_in_the_text():
     Every input carries a RESOLVABLE id, because ``decorate_source`` returns
     before doing any work when none can be found — the round-5 form of this
     test timed the early return and would have passed the quadratic scanner.
-    The bound is deliberately loose: it catches a return to quadratic
-    behaviour, it does not time the box.
+
+    Uses ``time.thread_time`` (per-thread CPU, excluding OS preemption from
+    sibling xdist workers and CPU spent by lingering daemon threads in the same
+    worker process) with equal-work alternating rounds taking the minimum:
+    running the small input ``factor`` times per sample matches the large
+    input's character count and sample window, so linear work reads ~1x while a
+    quadratic regression reads ~``factor``x (4x), without single-sample wall or
+    GC spikes (CI run 46630743523 saw ``(0.0028s, 1.770s)`` on a single
+    ``perf_counter`` read).
     """
     import time
 
     states = {"a-745e": "open"}
+    rounds = 5
 
-    def cost(text: str) -> float:
-        started = time.perf_counter()
-        assert NBSP in decorate_source(text, states), "the input never reached the scanner"
-        return time.perf_counter() - started
+    def min_cpu(text: str, *, samples: int = 3) -> float:
+        best = float("inf")
+        for _ in range(samples):
+            started = time.thread_time()
+            assert NBSP in decorate_source(text, states), "the input never reached the scanner"
+            best = min(best, time.thread_time() - started)
+        return best
 
-    def grow(base: int, factor: int) -> tuple[float, float]:
-        return cost(("[" * base) + " a-745e"), cost(("[" * (base * factor)) + " a-745e")
+    def equal_work_cpu(small: str, large: str, factor: int) -> tuple[float, float]:
+        small_best = large_best = float("inf")
+        for round_index in range(rounds):
+            order = (True, False) if round_index % 2 == 0 else (False, True)
+            for is_small in order:
+                if is_small:
+                    started = time.thread_time()
+                    for _ in range(factor):
+                        assert NBSP in decorate_source(
+                            small, states
+                        ), "the input never reached the scanner"
+                    small_best = min(small_best, time.thread_time() - started)
+                else:
+                    started = time.thread_time()
+                    assert NBSP in decorate_source(
+                        large, states
+                    ), "the input never reached the scanner"
+                    large_best = min(large_best, time.thread_time() - started)
+        return small_best, large_best
 
-    small, large = grow(4000, 4)
-    # 4x the input must not cost more than ~8x the time; a quadratic walk is 16x.
-    assert large < max(small * 8, 0.05), (small, large)
-    assert cost(("[" * 50000) + " a-745e") < 2.0
+    # R5-1: 4x unmatched brackets with equal total characters per sample.
+    # Linear reads ~1x (large ≈ small); quadratic reads ~4x (4*n^2 vs (4n)^2).
+    small_cpu, large_cpu = equal_work_cpu(("[" * 4000) + " a-745e", ("[" * 16000) + " a-745e", 4)
+    assert large_cpu < max(small_cpu * 2.0, 0.05), (small_cpu, large_cpu)
+    long_brackets_cpu = min_cpu(("[" * 50000) + " a-745e")
+    assert long_brackets_cpu < 2.0, long_brackets_cpu
+
     # Balanced nesting of the same size is linear too.
-    nested = ("[a [" * 10000) + ("]" * 10000) + " a-745e"
-    assert cost(nested) < 2.0
-    # R6-1's shape: many fences. The segment walk is a cursor over one span
-    # list, so 2,000 fences cost milliseconds, not the 214 ms a per-line scan
-    # of every span did.
-    for count in (100, 500, 1000, 2000):
-        fenced = ("```\nx\n```\n" * count) + "a-745e"
-        assert cost(fenced) < 0.05, (count, cost(fenced))
-    quarter, full = (
-        cost(("```\nx\n```\n" * 500) + "a-745e"),
-        cost(("```\nx\n```\n" * 2000) + "a-745e"),
+    small_nested_cpu, large_nested_cpu = equal_work_cpu(
+        ("[a [" * 2500) + ("]" * 2500) + " a-745e",
+        ("[a [" * 10000) + ("]" * 10000) + " a-745e",
+        4,
     )
-    assert full < max(quarter * 8, 0.02), (quarter, full)
+    assert large_nested_cpu < max(small_nested_cpu * 2.0, 0.05), (
+        small_nested_cpu,
+        large_nested_cpu,
+    )
+    assert large_nested_cpu < 2.0, large_nested_cpu
+
+    # R6-1's shape: many fences. The segment walk is a cursor over one span
+    # list, so 2,000 fences scale linearly (~1x equal-work) rather than ~4x
+    # equal-work (214 ms) from a per-line scan of every span.
+    for count in (100, 1000):
+        fenced = ("```\nx\n```\n" * count) + "a-745e"
+        fenced_cpu = min_cpu(fenced)
+        assert fenced_cpu < 0.5, (count, fenced_cpu)
+    quarter_cpu, full_cpu = equal_work_cpu(
+        ("```\nx\n```\n" * 500) + "a-745e",
+        ("```\nx\n```\n" * 2000) + "a-745e",
+        4,
+    )
+    assert full_cpu < max(quarter_cpu * 2.0, 0.05), (quarter_cpu, full_cpu)
+    assert full_cpu < 0.5, full_cpu
 
 
 def test_ask_is_a_registered_frontend_local_slash_command() -> None:
