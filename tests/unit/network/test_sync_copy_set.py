@@ -331,6 +331,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "of the public system trust store, rewritten by ``prepare_home`` for every run, "
         "so it must not travel with a session.",
     ),
+    "local_operator/providers/clients.py": (
+        1,
+        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') is a key in the "
+        "provider's native replay JSON embedded in the transcript, not a separate "
+        "session path. Copying the transcript already carries it.",
+    ),
     "local_operator/session/row_clip.py": (
         1,
         "``_REF_PREFIX`` ('r1') is the version tag of an opaque history-row ref "

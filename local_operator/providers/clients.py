@@ -50,6 +50,7 @@ from local_operator.compaction.tokens import (
     document_render_excess,
     estimate_messages_tokens,
 )
+from local_operator.env import DEFAULT_RADIENT_API_BASE_URL
 from local_operator.harness.types import (
     AgentTool,
     AudioContent,
@@ -2386,10 +2387,40 @@ def _log_once(message: str, *args: object) -> None:
     logger.warning(message, *args)
 
 
-_GOOGLE_CONTINUATION = (
+_HARNESS_CONTINUATION = (
     "[harness continuation — not an operator message]\n"
     "Continue the pending turn from the existing conversation and tool results."
 )
+
+
+def _continuation_tokens() -> int:
+    return estimate_messages_tokens([Message.user(_HARNESS_CONTINUATION)])
+
+
+def _claude_rejects_assistant_prefill(model_id: str) -> bool:
+    """Claude 4.6+ rejects a final assistant turn; keep legacy prefill intact.
+
+    See Claude's prompting best practices, “Migrating away from prefilled
+    responses”. Callers must first project hosted ids to their Claude ids.
+    """
+    from local_operator.model.registry import _anthropic_family
+
+    slug = model_id.partition(":")[0].replace(".", "-")
+    if not slug.startswith("claude-"):
+        return False
+    family = _anthropic_family(slug)
+    return family is not None and family[1] >= (4, 6)
+
+
+_CLAUDE_RELAY_ENDPOINTS = {
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
+    "radient-key": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
+}
+
+
+def _anthropic_continuation_row() -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": "text", "text": _HARNESS_CONTINUATION}]}
 
 
 def _google_user_boundary(turns: list[dict[str, Any]], *, native: bool = False) -> int:
@@ -2408,11 +2439,11 @@ def _google_user_boundary(turns: list[dict[str, Any]], *, native: bool = False) 
         return 0
     turn: dict[str, Any] = {"role": "user"}
     if native:
-        turn["parts"] = [{"text": _GOOGLE_CONTINUATION}]
+        turn["parts"] = [{"text": _HARNESS_CONTINUATION}]
     else:
-        turn["content"] = _GOOGLE_CONTINUATION
+        turn["content"] = _HARNESS_CONTINUATION
     turns.append(turn)
-    return estimate_messages_tokens([Message.user(_GOOGLE_CONTINUATION)])
+    return _continuation_tokens()
 
 
 def _without_unrenderable_tool_calls(messages: Sequence[Message]) -> Sequence[Message]:
@@ -3542,7 +3573,9 @@ class OpenAICompatClient:
 
         return _correlation_headers(request.prompt_cache_key, new_correlation_id())
 
-    def _build_body(self, request: ChatRequest, *, scope: str | None = None) -> dict[str, Any]:
+    def _build_body(
+        self, request: ChatRequest, *, scope: str | None = None, wire_endpoint: str | None = None
+    ) -> dict[str, Any]:
         endpoint = f"{self._base_url}/chat/completions"
         direct_deepseek = request.model.provider == "deepseek"
         # ONE budget for the whole request: the provider ceilings are per
@@ -3597,6 +3630,15 @@ class OpenAICompatClient:
             request.model.provider == "openrouter" and request.model.model_id.startswith("google/")
         ):
             google_boundary_tokens = _google_user_boundary(messages)
+        # These chat relays forward the explicitly selected Claude family. A
+        # Chat Completions tool row already translates to a user tool_result.
+        relay_continuation = (
+            (wire_endpoint or endpoint) == _CLAUDE_RELAY_ENDPOINTS.get(request.model.provider)
+            and request.model.model_id.startswith("anthropic/")
+            and _claude_rejects_assistant_prefill(request.model.model_id.split("/", 1)[1])
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
         # Admission is finalized AFTER the render, so the placeholders the body
         # just added are counted as the input they are -- the model reads the
         # echo and the provider bills it. ``_effective_max_tokens`` below reads
@@ -3609,7 +3651,8 @@ class OpenAICompatClient:
             scope,
             _estimate_slope(request.model),
             extra_native_tokens=echo_turns * reasoning_echo_placeholder_tokens()
-            + google_boundary_tokens,
+            + google_boundary_tokens
+            + (_continuation_tokens() if relay_continuation else 0),
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
@@ -3626,10 +3669,10 @@ class OpenAICompatClient:
                 frozen_entry=epoch_entry,
                 ephemeral_indices=ephemeral_indices,
             )
-        # Chat Completions is a wire format, not a downstream template
-        # contract. A suffix row can violate strict role alternation; changing
-        # an existing row can rewrite the cached prefix or a tool pair. Keep
-        # this entire route transparent and leave discovery to native inputs.
+        if relay_continuation:
+            messages.append({"role": "user", "content": _HARNESS_CONTINUATION})
+        # No generic discovery suffix: changing a row can rewrite the cached
+        # prefix or a tool pair, and compatible chat templates vary by model.
         body: dict[str, Any] = {
             "model": request.model.model_id,
             "stream": True,
@@ -4238,7 +4281,7 @@ class OpenAICompatClient:
         headers = self._headers(api_key, oauth_access)
         headers.update(self._grok_conv_headers(request, url))
         headers.update(self._radient_correlation_headers(request, url))
-        body = self._build_body(request, scope=scope)
+        body = self._build_body(request, scope=scope, wire_endpoint=url)
         # The body as POSTED, so a refusal's JSON path is walked over exactly
         # what the provider indexed (see ``stream_with_rejected_image_retry``).
         sent["body"] = body
@@ -5374,6 +5417,45 @@ def _anthropic_cache_marker_ttl_ms(body: dict[str, Any]) -> int:
 #:   Anthropic keeps that calibration across user turns; unlike Responses,
 #:   its thinking replay has no latest-user-turn invalidation boundary.
 _ANTHROPIC_NATIVE_PROTOCOL = "anthropic-messages"
+_CONTINUATION_AFTER = "continuation_after_v1"
+_CONTINUATION_PREFIX = "continuation_prefix_sha256_v1"
+
+
+class _AnthropicWirePrefix:
+    """Digest of rendered content, advancing once across verified checkpoints."""
+
+    def __init__(self, system: Sequence[dict[str, Any]]) -> None:
+        self._digest = hashlib.sha256()
+        self._offset = 0
+        self._add("system", system)
+
+    def _add(self, role: str, blocks: Sequence[dict[str, Any]]) -> None:
+        # Cache annotations belong to the renderer, not the signed content.
+        # Do not strip keys inside tool arguments or other nested content.
+        content = [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
+        self._digest.update(
+            json.dumps([role, content], sort_keys=True, separators=(",", ":")).encode("ascii")
+        )
+
+    def through(self, rows: Sequence[dict[str, Any]], stop: int) -> str:
+        for index in range(self._offset, stop):
+            row = rows[index]
+            self._add(row["role"], row["content"])
+        self._offset = stop
+        return self._digest.hexdigest()
+
+
+class _AnthropicRenderedMessages(NamedTuple):
+    rows: list[dict[str, Any]]
+    continuation_ids: list[str]
+    # (wire row offset, source message position, saved digest)
+    checkpoints: list[tuple[int, int, str]]
+    last_assistant_id: str | None
+    epoch_block: dict[str, Any] | None
+    static_prefix_block: dict[str, Any] | None
+    ephemeral_indices: set[int]
+    native: dict[str, list[dict[str, Any]]]
+    prefix_mismatch: bool
 
 
 def _anthropic_native_payload(
@@ -5383,6 +5465,8 @@ def _anthropic_native_payload(
     tool_json: dict[int, list[str]],
     text: str,
     scope: str | None,
+    continuation_ids: Sequence[str] = (),
+    continuation_body: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The ``native_replay`` payload for one streamed response, or ``None``.
 
@@ -5417,7 +5501,18 @@ def _anthropic_native_payload(
             items.append({"type": "tool_use", "id": block["id"], "name": block["name"]})
         else:
             items.append(block)
-    return native_payload(model, endpoint, _ANTHROPIC_NATIVE_PROTOCOL, items, text, calls, scope)
+    payload = native_payload(model, endpoint, _ANTHROPIC_NATIVE_PROTOCOL, items, text, calls, scope)
+    if continuation_ids and continuation_body is not None:
+        # Anchor IDs locate synthetic rows; the provider signs the contents
+        # (including any reconstructed rows), not those IDs. No prompt bytes
+        # or transport-only user text need to be persisted in the payload.
+        rows = continuation_body["messages"]
+        replay = payload["native_replay"]
+        replay[_CONTINUATION_AFTER] = list(continuation_ids)
+        replay[_CONTINUATION_PREFIX] = _AnthropicWirePrefix(
+            continuation_body.get("system", [])
+        ).through(rows, len(rows))
+    return payload
 
 
 def _anthropic_native_blocks(
@@ -6111,14 +6206,21 @@ class AnthropicClient:
     ) -> str | None:
         return "anthropic:messages" if self._base_url == ANTHROPIC_API_URL else None
 
-    def _build_body(
+    def _rejects_assistant_prefill(self, model: ModelSpec) -> bool:
+        return (
+            self._base_url == ANTHROPIC_API_URL
+            and model.provider in ("anthropic", "anthropic-key")
+            and _claude_rejects_assistant_prefill(model.model_id)
+        )
+
+    def _render_message_rows(
         self,
         request: ChatRequest,
+        scope: str | None,
         *,
-        oauth: bool = False,
-        account: str = "",
-        scope: str | None = None,
-    ) -> dict[str, Any]:
+        can_continue: bool,
+        unsafe_from: int | None = None,
+    ) -> _AnthropicRenderedMessages:
         # Request-time document policy for THIS wire (contract amendment 6).
         # The row is the Anthropic document-input form; a model reached through
         # this client on another provider id gets no row and therefore the
@@ -6144,7 +6246,12 @@ class AnthropicClient:
         ephemeral_indices: set[int] = set()
         seen_first_persistent_user = False
         static_prefix_block: dict[str, Any] | None = None
-        for message in _without_unrenderable_tool_calls(wire_messages):
+        continuation_ids: list[str] = []
+        checkpoints: list[tuple[int, int, str]] = []
+        last_assistant_id: str | None = None
+        rendered_native: dict[str, list[dict[str, Any]]] = {}
+        prefix_mismatch = False
+        for position, message in enumerate(_without_unrenderable_tool_calls(wire_messages)):
             # Anthropic 400s on an assistant message whose content array is
             # empty, which is exactly what an errored/aborted model turn
             # replays as. Same drop as the OpenAI paths; see
@@ -6163,6 +6270,33 @@ class AnthropicClient:
                 seen_first_persistent_user = True
             native = _anthropic_native_blocks(message, request.model, self._base_url, scope)
             if native is not None:
+                replay = (message.provider_payload or {}).get("native_replay", {})
+                if _CONTINUATION_AFTER in replay or _CONTINUATION_PREFIX in replay:
+                    expected = replay.get(_CONTINUATION_AFTER)
+                    digest = replay.get(_CONTINUATION_PREFIX)
+                    if (
+                        not can_continue
+                        or not isinstance(digest, str)
+                        or (unsafe_from is not None and position >= unsafe_from)
+                    ):
+                        native = None
+                    elif expected == continuation_ids and continuation_ids:
+                        checkpoints.append((len(messages), position, digest))
+                    elif last_assistant_id and expected == [*continuation_ids, last_assistant_id]:
+                        # Reconstruct provisionally; only the rendered prefix
+                        # after result grouping/ID aliasing can validate it.
+                        ephemeral_indices.add(len(messages))
+                        messages.append(_anthropic_continuation_row())
+                        continuation_ids.append(last_assistant_id)
+                        checkpoints.append((len(messages), position, digest))
+                    else:
+                        native = None
+                elif continuation_ids:
+                    # A legacy block was not generated with these extra rows.
+                    native = None
+                prefix_mismatch |= native is None
+            if native is not None:
+                rendered_native[message.id] = native
                 # The model's own content array, thinking first and in its
                 # original order. Per-block copies because the cache-breakpoint
                 # pass below writes ``cache_control`` into rendered blocks IN
@@ -6234,8 +6368,75 @@ class AnthropicClient:
                     ephemeral_indices.add(len(messages) - 1)
             if message.id in epoch_ids:
                 epoch_block = _last_block(messages)
+            last_assistant_id = message.id if message.role == "assistant" else None
 
         _alias_anthropic_tool_ids(messages, foreign_calls)
+        return _AnthropicRenderedMessages(
+            messages,
+            continuation_ids,
+            checkpoints,
+            last_assistant_id,
+            epoch_block,
+            static_prefix_block,
+            ephemeral_indices,
+            rendered_native,
+            prefix_mismatch,
+        )
+
+    def _build_body(
+        self,
+        request: ChatRequest,
+        *,
+        oauth: bool = False,
+        account: str = "",
+        scope: str | None = None,
+        continuation_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        blocks = list(request.system_blocks)
+        if oauth:
+            # The API requires the Claude Code identity first. It is constant
+            # and therefore also the first section of the signed/cache head.
+            blocks.insert(0, self.CLAUDE_CODE_IDENTITY)
+        system = [{"type": "text", "text": block} for block in blocks]
+        hint_row = (
+            {"role": "user", "content": [{"type": "text", "text": request.inline_ui_hint}]}
+            if request.inline_ui_hint is not None
+            else None
+        )
+        hint_at_head = hint_row is not None and thinking_binds_prefix(request.model)
+        can_continue = self._rejects_assistant_prefill(request.model)
+        rendered = self._render_message_rows(request, scope, can_continue=can_continue)
+        if rendered.checkpoints:
+            # Verify only after native blocks, grouped results and aliased IDs
+            # are final. A rejected block or its marker changes later prefixes,
+            # so rebuild once from the first failure, keeping visible tool pairs.
+            rows = (
+                [hint_row, *rendered.rows]
+                if hint_at_head and hint_row is not None
+                else rendered.rows
+            )
+            prefix = _AnthropicWirePrefix(system)
+            for offset, position, expected in rendered.checkpoints:
+                if prefix.through(rows, offset + int(hint_at_head)) != expected:
+                    rendered = self._render_message_rows(
+                        request, scope, can_continue=can_continue, unsafe_from=position
+                    )
+                    break
+        messages = rendered.rows
+        # Inspect the final rendered role, not the saved tail: blank assistants
+        # and invalid tool pairs may already be gone. Valid results are user
+        # rows on this wire; a tail discovery hint is already a user row too.
+        tail_anchor = (
+            rendered.last_assistant_id
+            if rendered.last_assistant_id is not None
+            and (hint_row is None or hint_at_head)
+            and can_continue
+            else None
+        )
+        if tail_anchor is not None:
+            rendered.continuation_ids.append(tail_anchor)
+        if continuation_ids is not None:
+            continuation_ids.extend(rendered.continuation_ids)
 
         # Bind after credentials/replay gates are known, before output sizing.
         # The tracker includes only the appended native suffix over its already
@@ -6247,7 +6448,17 @@ class AnthropicClient:
             _ANTHROPIC_NATIVE_PROTOCOL,
             scope,
             _estimate_slope(request.model),
-            extra_native_tokens=_inline_ui_hint_tokens(request),
+            extra_native_tokens=_inline_ui_hint_tokens(request)
+            + (
+                len(rendered.continuation_ids) * _continuation_tokens()
+                if rendered.continuation_ids
+                else 0
+            ),
+            selected_native=(
+                [rendered.native.get(message.id) for message in request.messages]
+                if rendered.prefix_mismatch
+                else None
+            ),
         )
         body: dict[str, Any] = {
             "model": request.model.model_id,
@@ -6255,20 +6466,12 @@ class AnthropicClient:
             "messages": messages,
             "max_tokens": _effective_max_tokens(request),
         }
-        # The identity block is PREPENDED, not appended, because Anthropic checks
-        # the first block specifically. It is a constant, so it makes ideal
-        # cache-prefix material and keeps the prefix byte-stable across turns —
-        # and because it is added on every OAuth request, the breakpoint policy
-        # below sees the same block count each time rather than shifting.
-        blocks = list(request.system_blocks)
-        if oauth:
-            blocks.insert(0, self.CLAUDE_CODE_IDENTITY)
         # Rendered marker-free first: the TTL every marker will carry is
         # decided once messages, tools and system text are ALL in the body, so
         # the byte-estimate fallback sees everything the provider will count.
         # See ``_cache_ttl_for`` for why one value applies to every marker.
-        if blocks:
-            body["system"] = [{"type": "text", "text": block} for block in blocks]
+        if system:
+            body["system"] = system
         if request.tools:
             body["tools"] = [
                 {
@@ -6317,20 +6520,20 @@ class AnthropicClient:
                 messages,
                 body,
                 ttl=ttl,
-                frozen_block=epoch_block,
-                static_prefix_block=static_prefix_block,
-                ephemeral_indices=ephemeral_indices,
+                frozen_block=rendered.epoch_block,
+                static_prefix_block=rendered.static_prefix_block,
+                ephemeral_indices=rendered.ephemeral_indices,
                 system_head_marker=head_marker,
             )
+        if tail_anchor is not None:
+            # New suffix, after all cache breakpoints: the existing prefix is
+            # still the one to warm, not this transport-only context.
+            messages.append(_anthropic_continuation_row())
         # The discovery hint is request-only: it is never stored, so the next
         # request's history cannot contain it where this one put it. WHERE it
         # rides therefore decides whether earlier turns stay byte-stable.
-        if request.inline_ui_hint is not None:
-            hint_row = {
-                "role": "user",
-                "content": [{"type": "text", "text": request.inline_ui_hint}],
-            }
-            if thinking_binds_prefix(request.model):
+        if hint_row is not None:
+            if hint_at_head:
                 # Thinking is on (same rule as ``_reasoning_effort``, which
                 # writes ``body["thinking"]`` below), so signed thinking blocks
                 # get replayed. Sonnet/Opus/Haiku 5.5 bind each block to ALL
@@ -6473,7 +6676,7 @@ class AnthropicClient:
 
     # -- Transport hooks -------------------------------------------------
     #
-    # The three methods below are the ONLY seams a Messages-shaped transport
+    # The methods below are the HTTP seams a Messages-shaped transport
     # that is not ``api.anthropic.com`` needs to override (Amazon Bedrock's
     # ``InvokeModelWithResponseStream`` is the one today, see
     # ``providers/bedrock/client.py``). Everything else — body building,
@@ -6607,7 +6810,14 @@ class AnthropicClient:
         # the scope is the opaque identity both the capture below and the
         # replay gate in ``_build_body`` compare.
         scope = credential_scope(api_key, oauth_access)
-        body = self._build_body(request, oauth=oauth, account=overage_account, scope=scope)
+        continuation_ids: list[str] = []
+        body = self._build_body(
+            request,
+            oauth=oauth,
+            account=overage_account,
+            scope=scope,
+            continuation_ids=continuation_ids,
+        )
         # As posted, for the per-image refusal retry (see the OpenAI client).
         sent["body"] = body
         # The response's content array, by block index, for native replay (see
@@ -6829,6 +7039,8 @@ class AnthropicClient:
                 tool_json,
                 "".join(visible_text),
                 scope,
+                continuation_ids,
+                body,
             ),
         )
 
