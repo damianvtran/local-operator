@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "3333de816e4ef3b514017095ed456261bcedacfd",
-		"revisionNote": "Pinned to Desktop main (3333de816e4e) after damianvtran/local-operator-ui#2200 changed queued-send delivery order and timestamps in the transcript reducer. The model source hash changed; condense inputs and expected outputs did not.",
-		"sha256": "3f4bb42fe8dc40ebcc4998a7622c5cf7d68d57be85f5b5001cd4753ed8e4a8dc",
-		"sourceHash": "1a79f2b15ee3751d92333da4a091e204c131d7cd748e505572ca34c070c797f2"
+		"revision": "1bb82ea12b885ff4640775fb0f3cb55d9cba2d19",
+		"revisionNote": "Pinned to Desktop main (1bb82ea12b88) after damianvtran/local-operator-ui#2208 added inline Ask placement and unified the activity shimmer. The model source hash changed; condense cases and expected outputs did not.",
+		"sha256": "9805a493d649ab64ac20021898e3b1be4b8b012473f01eeab5ce624b024795f9",
+		"sourceHash": "c75e0c468ad97c80cf850696c2dc0c1afda49043c61c2221a562653be457f0b3"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",
