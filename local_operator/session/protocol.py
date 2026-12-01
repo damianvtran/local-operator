@@ -926,10 +926,11 @@ class ViewerSessionProtocol(SessionProtocol, Protocol):
     Bridge card's decision would be signed, i.e. a Touch ID sheet, 159 once a
     terminal viewer needed ``rehome_to_auth_default`` to request a guarded
     automatic model switch on its owner, 165 once the subagent composer landed
-    (the SUBAGENT_COMPOSER contract): five members both kinds of session implement — ``child_input``,
-    ``child_set_model``, ``child_recall``, ``child_pause``, ``child_status`` —
-    plus the facade-only ``admit_child_input`` the desktop child-reader route
-    admits a wire body through), so
+    (the SUBAGENT_COMPOSER contract): five members both kinds of session
+    implement — ``child_input``, ``child_set_model``, ``child_recall``,
+    ``child_pause``, ``child_status`` — plus the facade-only
+    ``admit_child_input`` the desktop child-reader route admits a wire body
+    through), so
     recompute it
     rather
     than adjusting it by the size of your own change.
