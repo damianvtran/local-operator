@@ -720,6 +720,8 @@ _DAEMON_PLIST_LABELS = (
     # it stopped being macOS-optional; it is listed here so the upgrade finds it
     # without importing an install module it may not have loaded.
     "com.local-operator.bridge-connector",
+    # Opt-in VPN keep-alive supervisor; cheap not-installed no-op when disabled.
+    "com.local-operator.vpn",
 )
 
 #: Whether this host's supervised daemons are launchd AGENTS, i.e. whether the
@@ -9324,6 +9326,7 @@ def _refresh_steps() -> tuple[tuple[str, str, Callable[[], launchd.PlistRefresh]
     from local_operator.network import relay as relay_install
     from local_operator.team_bridge.connector import install as connector_install
     from local_operator.tunnels import install as tunnel_install
+    from local_operator.vpn import install as vpn_install
     from local_operator.wakes import install as wakes_install
 
     return (
@@ -9340,6 +9343,11 @@ def _refresh_steps() -> tuple[tuple[str, str, Callable[[], launchd.PlistRefresh]
             "bridge connector",
             "lop team-bridge receiver install",
             connector_install.refresh_plist_if_stale,
+        ),
+        (
+            "vpn supervisor",
+            "lop vpn install",
+            vpn_install.refresh_plist_if_stale,
         ),
         _SECRET_BROKER_STEP,
     )
@@ -9404,6 +9412,12 @@ _LINUX_RESTART_UNITS: tuple[tuple[str, str, str, bool], ...] = (
         "local-operator-bridge-connector.service",
         "lop team-bridge receiver install",
         True,
+    ),
+    (
+        "vpn supervisor",
+        "local-operator-vpn.service",
+        "lop vpn install",
+        False,
     ),
 )
 

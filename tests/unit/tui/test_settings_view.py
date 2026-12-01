@@ -5435,6 +5435,105 @@ async def test_master_on_detail_says_no_limits_or_the_would_remove_count(
 
 
 @pytest.mark.asyncio
+async def test_vpn_profiles_detail_keeps_discovery_and_active_intent_at_80_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch is stored independently; separators alone do not enroll a profile."""
+    from local_operator.vpn.settings import VpnSettings
+
+    async def no_host_service(_app: OperatorApp) -> None:
+        pass
+
+    monkeypatch.setattr(OperatorApp, "_vpn_service_sync", no_host_service)
+    ConfigManager(tmp_path).update_config({"language": "en", "vpn": {"profiles": " , , "}})
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        view = await _open_page(pilot, app)
+        _select(view, "vpn.profiles")
+        detail = view.render_lines_for_test()[-1]
+        assert detail.startswith("lop vpn discover · ")
+        assert "off (manual VPN only)" not in detail
+        assert "Comma-separated VPN profile names" in detail
+
+        _select(view, "vpn.enabled")
+        await pilot.press("space")
+        assert VpnSettings.from_config_dir(tmp_path) == VpnSettings(enabled=True, profiles=", ,")
+        for key in ("vpn.enabled", "vpn.profiles"):
+            _select(view, key)
+            await pilot.pause()
+            detail = view.render_lines_for_test()[-1]
+            assert detail == "lop vpn discover · VPN profiles to watch: 0 · off (manual VPN only)"
+            assert cell_len(detail) <= view._detail_width()
+
+        await pilot.press("r")
+        assert VpnSettings.from_config_dir(tmp_path) == VpnSettings(enabled=True)
+        assert "VPN profiles to watch: 0" in view.render_lines_for_test()[-1]
+        await pilot.press("enter", "s", "y", "n", "enter")
+        configured = VpnSettings.from_config_dir(tmp_path)
+        assert configured.is_active() and configured.profile_list() == ("syn",)
+        assert view.render_lines_for_test()[-1].startswith("lop vpn discover · default:")
+
+        _select(view, "vpn.enabled")
+        assert view.render_lines_for_test()[-1] == "default: off   vpn.enabled"
+        await pilot.press("r")
+        assert VpnSettings.from_config_dir(tmp_path) == VpnSettings(profiles="syn")
+        assert "off (manual VPN only)" not in view.render_lines_for_test()[-1]
+
+
+@pytest.mark.asyncio
+async def test_vpn_inactive_detail_keeps_long_localized_facts_at_80_columns(tmp_path: Path) -> None:
+    from local_operator.i18n import text
+
+    ConfigManager(tmp_path).update_config({"language": "fr", "vpn": {"enabled": True}})
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert text.active_locale() == "fr"
+            view = await _open_page(pilot, app)
+            for key in ("vpn.enabled", "vpn.profiles"):
+                _select(view, key)
+                await pilot.pause()
+                detail = view.render_lines_for_test()[-1]
+                assert detail.splitlines() == [
+                    "lop vpn discover",
+                    "Profils VPN à surveiller: 0 · désactivé (VPN manuel uniquement)",
+                ]
+                assert all(cell_len(line) <= view._detail_width() for line in detail.splitlines())
+                assert view._detail.size.height == 2
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
+async def test_vpn_inactive_detail_keeps_urdu_direction_at_80_columns(tmp_path: Path) -> None:
+    from local_operator.i18n import text
+
+    ConfigManager(tmp_path).update_config({"language": "ur", "vpn": {"enabled": True}})
+    previous = text.active_locale()
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            assert text.active_locale() == "ur"
+            view = await _open_page(pilot, app)
+            for key in ("vpn.enabled", "vpn.profiles"):
+                _select(view, key)
+                await pilot.pause()
+                detail = view.render_lines_for_test()[-1]
+                # Keep both translated facts isolated around the count, with the
+                # technical command independently isolated left-to-right.
+                assert "\u2066lop vpn discover\u2069" in detail
+                assert "\u2069: 0 · \u2067" in detail
+                assert detail.count("\u2067") == 2
+                assert detail.count("\u2069") == 3
+    finally:
+        text.set_active_locale(previous)
+
+
+@pytest.mark.asyncio
 async def test_a_bool_that_declares_choices_shows_their_descriptions(tmp_path: Path) -> None:
     """Design round 1, D2 / UX U8: ``_bool_choices(...)`` descriptions were
     dead text because every BOOL expanded into the synthesised on/off pair."""

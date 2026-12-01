@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "locale": "hi",
+  "namespace": "wire.vpn",
+  "history_sha256": "3631d0dbc6a477310a16c13a85721a1b8aeb4d3d8d4d9d622c7bd991a011dc4f",
+  "entries": [
+    {
+      "locale": "hi",
+      "namespace": "wire.vpn",
+      "source_sha256": "a0c98ee9faa5d1e7cdf64e4e75b843a4e0fc1b94c1111273d56cdf9a19922589",
+      "target_sha256": "232885fbf1971a6cd66640ba728845e6544b00c54f749aac6384b559e242b99b",
+      "translator": {
+        "agent": "i18n-translator (session f7728e42-d430-4f08-9769-b18d26b501f5)",
+        "session": "f7728e42-d430-4f08-9769-b18d26b501f5",
+        "model": null,
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent subagent, session 359c5715-868f-425e-8131-cd1fa8750413)",
+        "session": "359c5715-868f-425e-8131-cd1fa8750413",
+        "model": "google/gemini (exact served id undeclared in subagent runtime)",
+        "date": "2026-11-30",
+        "independent_from_translator_session": "f7728e42-d430-4f08-9769-b18d26b501f5",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of all 15 wire.vpn keys (hi): 0 BLOCKER, 0 MAJOR, 0 MINOR. Tokens, widths <=29, safety facts, glossary (सत्र/निगरानी/डिवाइस), nukta and danda verified. No edits made by auditor."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.vpn",
+      "source_sha256": "22b82b8ae9f946a98882b8097446a6edee1183342d0d48a0e0d80313922c9959",
+      "target_sha256": "b78d2af9fb2c9c2a1b59d5766c2ceb466e0c89518b1543a755c2faa3a9c08481",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (4 alert keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "19/19 keys audited; placeholders {profile}/{minutes} and VPN/SSO/MFA/macOS/caffeinate/lop vpn discover/AWS VPN Client/0/600 intact; labels <=29 cells; safety boundaries preserved. Clean."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.vpn",
+      "source_sha256": "ef44a4a47426e48992738699478ae7c39a06cb7c8f51979c9d855e05c455098c",
+      "target_sha256": "9c8336c4068b7ff85334d3c741155fdf77146090d61f6f2b019f3958a695f1e5",
+      "translator": {
+        "agent": "i18n-translator (gpt-6.2-sol + prior f7728e42)",
+        "model": "openai/gpt-6.2-sol (11 alert/error keys); google/gemini-4-neon (15 settings keys)",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (independent lop exec)",
+        "model": "anthropic/claude-sonnet-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "26/26 keys; 19 prior keys unchanged vs HEAD; 7 error keys audited: {value}/{min}/{max}/{detail} and --cidr/--dns/--defer-while-active/--timeout-hours/10.0.0.0/16/VPN/IP/CIDR/launchctl verbatim; bounds >0, <={max} accurate; no bidi chars."
+    }
+  ]
+}

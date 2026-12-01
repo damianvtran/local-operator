@@ -1267,6 +1267,13 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_tunnel_parser(subparsers, help_locale=help_locale)
 
+    # Opt-in VPN keep-alive & connection-readiness supervisor (`lop vpn`).
+    # Same stdlib-only registration rule: settings_io, YAML, and supervisor
+    # helpers load only when a `vpn` verb is dispatched.
+    from local_operator.vpn.arguments import add_parser as add_vpn_parser
+
+    add_vpn_parser(subparsers, parent_parser=parent_parser)
+
     # Encrypted secret store. Same discipline: argument registration is
     # stdlib-only, so `--version` and `--help` never load the crypto stack that
     # the handlers import at the point of use.
@@ -3243,6 +3250,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             # the automatic one — the state `reset_setting` exists to avoid, and the
             # reason the flag is on the rows that carry it (review round 1, M4).
             settings_io.reset_setting(config_manager, setting)
+            if setting.key.startswith("vpn."):
+                from local_operator.vpn.install import sync_vpn_service
+
+                sync_vpn_service(config_manager.config_dir)
             print(_cct(_cc.cleared(key=args.key)))
             return 0
         # An ENUM's displayed LABEL is not always its stored VALUE (D11).
@@ -3329,6 +3340,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             )
 
             sync_connector_service(config_manager.config_dir)
+        if setting.key.startswith("vpn."):
+            from local_operator.vpn.install import sync_vpn_service
+
+            sync_vpn_service(config_manager.config_dir)
 
         # Report what was STORED, not what was typed. `write_setting` may
         # normalize (a hotkey's `CTRL+G` is stored as `ctrl+g`), and echoing
@@ -19251,11 +19266,11 @@ def _install_headless_locale(args: argparse.Namespace) -> None:
     French ``--help``.
 
     WHERE IT RUNS. :func:`main` calls this after the config store this process
-    will read is final (``config_dir()`` plus the startup migrations) and
-    before the first dispatch branch, so every command below, the headless
-    REPL and the local ``exec`` run inherit the one move. It is deliberately
-    not per-command: one move per process is the contract ``set_active_locale``
-    documents, and a second call would only pay another config read.
+    will read is final and before dispatch, so every command, the headless
+    REPL and the local ``exec`` run inherit the one move. Most commands run
+    startup migrations first; VPN resolves locale read-only so it can also
+    localize a refusal before permitting any migration. One move per process
+    is the contract ``set_active_locale`` documents.
 
     THE TWO EXCLUSIONS, both of them reasoned in ``i18n.boot``:
 
@@ -19717,22 +19732,31 @@ def main() -> int:
         # own env config and the session factory does the same lazily — a
         # dead local would only invite drift.
         base_dir = config_dir()
-        # THE ONE place config migrations run: the `lop` entry point, for the
-        # config dir this command is about to use. Never from ConfigManager
-        # construction — see ``local_operator.config_migrations``.
-        from local_operator.config_migrations import run_startup_migrations
 
-        # ``surface``/``command`` feed the startup seam's seed-update arm only:
-        # the surface picks its notice channel and the command spelling skips
-        # the arm for `agents sync`, whose own body owns read-only/apply work.
-        # The surface comes from the SAME helper the ``use_tui`` decision below
-        # reads, so a launch the app runs as a TUI can never be tagged "cli"
-        # here (see ``_startup_surface`` for the one accepted drift).
-        run_startup_migrations(
-            base_dir,
-            surface=_startup_surface(args),
-            command=_seed_sync_command(args),
-        )
+        def prepare_config_write() -> None:
+            # THE ONE place config migrations run: the `lop` entry point, for
+            # the config dir this command will use, never ConfigManager construction.
+            from local_operator.config_migrations import run_startup_migrations
+
+            # Share the same surface decision as `use_tui`; the command spelling
+            # lets `agents sync` own its own read-only/apply work.
+            run_startup_migrations(
+                base_dir,
+                surface=_startup_surface(args),
+                command=_seed_sync_command(args),
+            )
+
+        if args.subcommand == "vpn":
+            # Inspection, the foreground supervisor, and rejected commands are
+            # not config writers. Even recording the startup key inventory here
+            # would leave a sidecar behind for a command that never made a change.
+            # Locale activation is read-only (and leaves --json in English).
+            _install_headless_locale(args)
+            from local_operator.vpn.cli import main as vpn_main
+
+            return vpn_main(args, config_dir=base_dir, before_config_write=prepare_config_write)
+
+        prepare_config_write()
         # THE HEADLESS COMMAND'S LANGUAGE, ONCE, BEFORE THE FIRST BRANCH BELOW.
         # Every dispatch branch below renders keyed copy, and until this call
         # nothing had moved the process off the renderer's `en` default — so a

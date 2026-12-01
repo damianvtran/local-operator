@@ -1,0 +1,106 @@
+---
+name: vpn
+description: Opt-in VPN keep-alive for AWS VPN Client — diagnose disconnects, SAML/SSO timeouts, concurrent DNS shadowing, and enable supervision via chat approval card or /settings.
+---
+
+# Opt-in VPN keep-alive (`lop vpn`)
+
+Local Operator's VPN keep-alive supervisor is **off by default** and strictly
+opt-in. When enabled, a user-level background daemon
+(`com.local-operator.vpn` on macOS, `local-operator-vpn.service` on Linux)
+keeps selected split-tunnel VPN profiles connected while the device is awake
+and running, defers browser SSO reconnects while the user is actively typing,
+and trips a persistent circuit breaker (notifying the user once) whenever
+manual MFA or IdP sign-in is needed. It **never** bypasses MFA, automates
+browser logins, caches SAML assertions, or disconnects live human tunnels.
+
+## Enabling VPN keep-alive from chat (recommended opt-in flow)
+
+Do not hand non-technical users raw shell instructions when they ask to keep
+their VPN connected for agents. Walk them through an interactive, clickable
+opt-in right in chat:
+
+1. **Discover installed profiles (read-only).** Run `lop vpn discover --json`
+   to list installed AWS VPN Client profiles and their current status.
+   AWS VPN Client 6.3.3 `list-profiles` does not expose split-tunnel vs
+   full-tunnel configuration, so `lop vpn discover` reports
+   `tunnel_mode: "unknown"` for AWS profiles (observe-only providers like
+   Tailscale are reported separately under `observe_only_providers` and must
+   not be mixed into AWS enrollment choices). **Always ask the user to confirm
+   which discovered profiles are split-tunnel**, and avoid supervising a
+   full-tunnel profile concurrently with another VPN unless the user explicitly
+   wants that.
+2. **Present a clickable approval card via `ask`.** Call the **`ask`** tool
+   naming the exact discovered profile(s) so the user gets a one-click card in
+   chat:
+   - Question: e.g. *"Confirm these split-tunnel profiles and enable Local Operator VPN keep-alive for Corp Prod and Eng Staging?"*
+   - Explain in one plain sentence what it does: keeps those split-tunnel
+     profiles connected while this device is awake, waits until you pause
+     typing before triggering a browser SSO reconnect, and pauses + alerts you
+     once if MFA/login is required (never bypasses MFA). Mention that
+     full-tunnel profiles should not be supervised concurrently with another
+     VPN.
+   - Clickable options:
+     - `Yes — enable VPN keep-alive (Recommended)`
+     - `Choose specific profiles`
+     - `No — keep it off`
+3. **Apply live via the `setting` tool once approved.**
+   - Call `setting(op="set", key="vpn.profiles", value="Profile A, Profile B")`
+     and then `setting(op="set", key="vpn.enabled", value=true)`.
+   - Writing `vpn.*` through `setting` triggers Local Operator's write-approval
+     card if write approvals are active, persists `config.yml`, and immediately
+     installs and starts the supervised `com.local-operator.vpn` background
+     daemon — no restart required.
+   - If you also need per-profile CIDR route checks, private VPC DNS checks, or
+     custom session timeout warnings (saved in `<config_dir>/vpn/profiles.json`),
+     run `lop vpn enable <profiles...> --timeout-hours <N> --dns <IP> --cidr <CIDR>`.
+4. **Tell the user how to turn it off anytime.** They can toggle **Keep VPN
+   profiles connected** off in **Settings → VPN keep-alive** (`/settings` in
+   the TUI or Desktop Settings) or run `lop vpn disable`. Turning it off stops
+   the background supervisor cleanly without dropping any active VPN tunnel.
+
+## Diagnostics, concurrent DNS shadowing, and operator controls
+
+- **Deep check:** `lop vpn doctor` (or `lop vpn doctor --json`) inspects AWS
+  VPN Client version (`>= 6.3.3` recommended; `6.0.3` is unsupported and lacks
+  `6.1.1+` auto-update and `6.2.2+` post-network-change DNS fixes),
+  screen lock & keyboard/mouse idle posture, vendor tunnel state, `utun` CIDR
+  routes, direct VPC DNS reachability, and macOS concurrent DNS shadowing.
+- **Concurrent DNS shadowing (macOS):** When two split-tunnel VPNs run
+  concurrently, macOS `scutil --dns` primary `resolver #1` typically points at
+  only one VPN's VPC DNS server, even though the second VPN's VPC DNS is
+  directly reachable over its `utun` interface. `lop vpn doctor` flags this
+  explicitly. Fix by adding a scoped resolver file at
+  `/etc/resolver/<private-domain>` pointing `nameserver <vpc-dns-ip>` for the
+  shadowed private zone.
+- **Persistent circuit breaker (`NeedsPerson`):** If SAML/SSO cannot complete
+  within the auth timeout (for example, expired IdP cookie, MFA prompt, or
+  locked screen), the coordinator opens a persistent per-profile circuit
+  breaker, raises one high-priority Local Operator notification, and stops
+  prompt-storming. Reconnecting once manually in AWS VPN Client auto-clears the
+  breaker on the next probe, or run `lop vpn reset-breaker <profile>`.
+- **Kill-switch per profile:** `lop vpn pause <profile>` stops automation for
+  that profile while leaving its live tunnel untouched; `lop vpn resume
+  <profile>` re-enables automation and clears the breaker.
+- **Manual one-shot check/reconnect:** `lop vpn ensure [profiles...] [--force]`
+  honors the single-flight host lock, native `Reconnecting` settle window, and
+  focus deferral (`--force` clears the breaker and ignores focus deferral for
+  that run).
+
+## Honest boundaries
+
+- **AWS VPN Client 6.3.3+ recommended for reliable supervision.** Older `6.0.x`
+  builds are unsupported and lack `6.1.1+` auto-update and `6.2.2+` macOS DNS
+  recovery fixes; `lop vpn doctor` flags them. Tailscale is observe-only
+  (`tailscale status --json`).
+- **Warm IdP browser session vs MFA/passkey.** Silent browser SSO reconnect
+  succeeds only while the user's browser still holds a warm IdP session cookie
+  (including while awake with the screen locked on macOS when policy permits).
+  When the IdP requires interactive MFA, passkey touch, or Keychain/MDM
+  unlock, `lop vpn` trips the breaker and alerts the user once instead of
+  looping.
+- **Awake laptop vs guaranteed overnight runs.** Optional
+  `vpn.prevent_idle_sleep` holds a process-scoped `caffeinate -i -w <pid>` on
+  macOS to prevent idle sleep while plugged in, but it never overrides closing
+  the laptop lid. For guaranteed unattended overnight runs independent of
+  laptop sleep or VPN expiry, use Radient Cloud remote runners.

@@ -293,6 +293,50 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Unlinks the task record under the config dir's supervisor/ dir, never a session path.",
     ),
+    # The VPN supervisor's registration files and config-dir sidecars: every
+    # path is FIXED by module constants under ``Path.home()`` (LaunchAgent /
+    # systemd --user unit) or ``<config_dir>/vpn/`` (``profiles.json``,
+    # ``state.json``, and mkstemp ``.profiles.*.tmp`` / ``.state.*.tmp`` files).
+    # None can name a session directory or a transcript.
+    (
+        "local_operator/vpn/install.py::_remove_launchd",
+        "<path>.unlink",
+        "Unlinks the LaunchAgent plist at the fixed per-user label path, never a session path.",
+    ),
+    (
+        "local_operator/vpn/install.py::_remove_systemd",
+        "<path>.unlink",
+        "Unlinks the fixed systemd --user unit file, never a session path.",
+    ),
+    (
+        "local_operator/vpn/settings.py::save_profile_metadata",
+        "os.replace",
+        (
+            "Atomic swap of a mkstemp .profiles.*.tmp FILE onto "
+            "<config_dir>/vpn/profiles.json; never a session path."
+        ),
+    ),
+    (
+        "local_operator/vpn/settings.py::save_profile_metadata",
+        "<path>.unlink",
+        (
+            "Cleans only this call's mkstemp .profiles.*.tmp FILE on error; "
+            "unlink rejects directories."
+        ),
+    ),
+    (
+        "local_operator/vpn/state.py::StateStore.save",
+        "os.replace",
+        (
+            "Atomic swap of a mkstemp .state.*.tmp FILE onto "
+            "<config_dir>/vpn/state.json; never a session path."
+        ),
+    ),
+    (
+        "local_operator/vpn/state.py::StateStore.save",
+        "<path>.unlink",
+        "Cleans only this call's mkstemp .state.*.tmp FILE on error; unlink rejects directories.",
+    ),
     # The receiver's wake-diagnostics counter: a config-dir sidecar published by
     # atomic replace. ``diagnostics_path()`` is ``<config_dir>/team_bridge/
     # wake_diagnostics.json`` and its temp sibling is that same FIXED name plus

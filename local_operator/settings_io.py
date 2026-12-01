@@ -80,6 +80,7 @@ from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
 from local_operator.i18n.keys import wire_settings_transcript_display as _td
 from local_operator.i18n.keys import wire_voice as _wv
+from local_operator.i18n.keys import wire_vpn as _vpn
 from local_operator.i18n.messages import Msg as _Msg
 from local_operator.memory import DEFAULT_EXCLUDED_DEVICES, SCOPES
 from local_operator.memory_capture import (
@@ -151,6 +152,9 @@ _CHILD_SETTINGS_NAMESPACES = (
     # The per-runtime memory guard (``session.runtime_memory.*``): its own child
     # namespace so its rows never move the audited ``wire.settings`` hash.
     "wire.runtime_memory",
+    # Opt-in VPN keep-alive (``vpn.*``): its own child namespace so its rows
+    # never move the audited ``wire.settings`` hash.
+    "wire.vpn",
 )
 
 
@@ -1001,6 +1005,11 @@ SECTIONS: tuple[Section, ...] = (
     # LIVE: the one key here is read by the credential-write hook at the moment
     # a sign-in lands (`tunnels.install.auto_setup_enabled`), never cached.
     Section("phone_access", _t(_pa.title()), Scope.LIVE, _t(_pa.description())),
+    # LIVE: every settings write/reset reconciles the opt-in background VPN
+    # supervisor (`vpn.install.sync_vpn_service`), and the running supervisor
+    # re-reads `config.yml` on every cycle (retiring cleanly when turned off
+    # without dropping active human VPN tunnels).
+    Section("vpn", _t(_vpn.section_title()), Scope.LIVE, _t(_vpn.section_description())),
     # The static file routes' served roots (``server/utils/static_roots.py``).
     # LIVE: the roots are rebuilt from the config on every request, so an edit
     # lands on the next thumbnail or preview with no restart.
@@ -6981,6 +6990,65 @@ SETTINGS: tuple[Setting, ...] = (
             Choice(600, _t(_pa.away_after_choice_10m_label())),
         ),
         synonyms=("idle", "push", "mobile", "presence"),
+    ),
+    # -- opt-in VPN keep-alive ------------------------------------------------
+    # OFF by default. Literals mirror ``local_operator.vpn.settings`` (pinned
+    # by ``tests/unit/test_settings_io.py::_vpn_consumer_defaults``) so this
+    # module keeps ``local_operator.vpn`` off its import path.
+    Setting(
+        key="vpn.enabled",
+        path=("vpn", "enabled"),
+        section="vpn",
+        label=_t(_vpn.enabled_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_vpn.enabled_help()),
+        choices=_bool_choices(
+            _t(_vpn.enabled_choice_true_description()),
+            _t(_vpn.enabled_choice_false_description()),
+        ),
+        synonyms=("aws", "saml", "sso", "reconnect"),
+    ),
+    Setting(
+        key="vpn.profiles",
+        path=("vpn", "profiles"),
+        section="vpn",
+        label=_t(_vpn.profiles_label()),
+        kind=Kind.TEXT,
+        default="",
+        help=_t(_vpn.profiles_help()),
+        placeholder=_t(_vpn.profiles_placeholder()),
+        empty_unsets=True,
+        synonyms=("saml", "sso", "split"),
+    ),
+    Setting(
+        key="vpn.defer_while_active_s",
+        path=("vpn", "defer_while_active_s"),
+        section="vpn",
+        label=_t(_vpn.defer_while_active_s_label()),
+        kind=Kind.INT,
+        default=20,
+        help=_t(_vpn.defer_while_active_s_help()),
+        minimum=0,
+        maximum=600,
+        unit="seconds",
+        gated_by="vpn.enabled",
+        synonyms=("delay", "interrupt", "busy"),
+    ),
+    Setting(
+        key="vpn.prevent_idle_sleep",
+        path=("vpn", "prevent_idle_sleep"),
+        section="vpn",
+        label=_t(_vpn.prevent_idle_sleep_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_vpn.prevent_idle_sleep_help()),
+        choices=_bool_choices(
+            _t(_vpn.prevent_idle_sleep_choice_true_description()),
+            _t(_vpn.prevent_idle_sleep_choice_false_description()),
+        ),
+        gated_by="vpn.enabled",
+        synonyms=("power", "overnight"),
     ),
 )
 

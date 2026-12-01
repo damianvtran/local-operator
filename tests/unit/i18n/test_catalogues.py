@@ -233,6 +233,10 @@ def test_shipped_wire_namespaces_exist() -> None:
         # settings section. Its own namespace so no audited catalogue's hash
         # moves; all seven locales carry it, each with its own audit ledger rows.
         "wire.voice",
+        # Opt-in VPN keep-alive settings section and rows. Its own namespace so
+        # no audited catalogue's hash moves; all seven locales carry it with
+        # independent audit ledger receipts.
+        "wire.vpn",
     }
     for namespace in _PENDING_EXTRACTION:
         assert catalogues.load_catalogue("en", namespace) == {}

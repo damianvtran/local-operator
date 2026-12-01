@@ -86,6 +86,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "teams",
         "tunnel",
         "video-generation",
+        "vpn",
     ]
     assert all(guide.resource_type == "guide" for guide in guides)
     assert all(40 <= len(guide.description) <= 180 for guide in guides)
@@ -197,6 +198,7 @@ def test_guide_listing_never_contains_guide_body() -> None:
         ("add three clips to my video editor timeline", "app-files"),
         ("build an image-editor document with two layers", "app-files"),
         ("hand-write the slide deck's office XML", "app-files"),
+        ("my AWS VPN Client keeps disconnecting on SAML SSO timeout", "vpn"),
     ],
 )
 async def test_each_guide_routes_from_representative_task(

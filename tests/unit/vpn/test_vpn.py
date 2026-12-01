@@ -1,0 +1,1882 @@
+"""Unit tests for productized ``lop vpn`` (settings, probes, coordinator, service, CLI)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import logging
+import os
+import plistlib
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator import cli as root_cli
+from local_operator import launchd, procname, settings_io, supervisors
+from local_operator.config import ConfigManager
+from local_operator.notifications.store import VPN_SESSION_ID, NotificationStore
+from local_operator.vpn import arguments as vpn_arguments
+from local_operator.vpn import cli as vpn_cli
+from local_operator.vpn import install as vpn_install
+from local_operator.vpn import probes as vpn_probes
+from local_operator.vpn import providers as vpn_providers
+from local_operator.vpn import service as vpn_service
+from local_operator.vpn import state as vpn_state
+from local_operator.vpn.coordinator import VpnCoordinator
+from local_operator.vpn.settings import (
+    DEFAULT_VPN_DEFER_WHILE_ACTIVE_S,
+    DEFAULT_VPN_ENABLED,
+    DEFAULT_VPN_PREVENT_IDLE_SLEEP,
+    DEFAULT_VPN_PROFILES,
+    ProfileMetadata,
+    ProfileRequirement,
+    VpnSettings,
+    build_requirements,
+    load_profile_metadata,
+    save_profile_metadata,
+)
+from local_operator.vpn.state import StateStore, sanitize_detail
+
+_REAL_DEFAULT_TXN_LOCK_PATH = vpn_state.default_transaction_lock_path
+
+
+@pytest.fixture(autouse=True)
+def _isolate_vpn_transaction_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests off the host-wide per-user lock unless explicitly testing it."""
+    monkeypatch.setattr(
+        vpn_state,
+        "default_transaction_lock_path",
+        lambda: tmp_path / "isolated-vpn-txn.lock",
+    )
+
+
+class FakeAdapter:
+    """Scriptable VPN provider adapter for deterministic coordinator tests."""
+
+    provider_name = "aws-vpn-client"
+
+    def __init__(
+        self,
+        statuses: list[dict[str, Any]],
+        *,
+        connect_result: dict[str, Any] | None = None,
+    ) -> None:
+        self._statuses = list(statuses)
+        self._connect_result = connect_result or {"ok": True, "status": "WaitingForIdentity"}
+        self.observe_calls: list[str] = []
+        self.connect_calls: list[str] = []
+
+    def observe(self, profile_name: str) -> dict[str, Any]:
+        self.observe_calls.append(profile_name)
+        if len(self._statuses) > 1:
+            return self._statuses.pop(0)
+        return self._statuses[0]
+
+    def request_connect(self, profile_name: str) -> dict[str, Any]:
+        self.connect_calls.append(profile_name)
+        return dict(self._connect_result)
+
+    def discover_profiles(self) -> list[dict[str, Any]]:
+        return [{"name": "Corp Prod", "provider": self.provider_name, "status": "Connected"}]
+
+
+# ---------------------------------------------------------------------------
+# 1. Settings & Metadata
+# ---------------------------------------------------------------------------
+
+
+def test_vpn_settings_defaults_are_strictly_off() -> None:
+    settings = VpnSettings.from_values({})
+    assert settings.enabled is False
+    assert DEFAULT_VPN_ENABLED is False
+    assert settings.profiles == DEFAULT_VPN_PROFILES == ""
+    assert settings.defer_while_active_s == DEFAULT_VPN_DEFER_WHILE_ACTIVE_S == 20
+    assert settings.prevent_idle_sleep is DEFAULT_VPN_PREVENT_IDLE_SLEEP is False
+    assert settings.profile_list() == ()
+    assert settings.is_active() is False
+
+
+@pytest.mark.parametrize(
+    "corrupt_enabled",
+    [None, "garbage", "enabled", 2, -1, [], {}, object()],
+)
+def test_vpn_settings_enabled_fails_closed_on_corrupt_values(corrupt_enabled: Any) -> None:
+    settings = VpnSettings.from_values(
+        {"vpn": {"enabled": corrupt_enabled, "profiles": "Corp Prod"}}
+    )
+    assert settings.enabled is False
+    assert settings.is_active() is False
+
+
+def test_vpn_settings_parses_profiles_and_bounds() -> None:
+    settings = VpnSettings.from_values(
+        {
+            "vpn": {
+                "enabled": "yes",
+                "profiles": " Corp Prod , Eng Staging , Corp Prod , ",
+                "defer_while_active_s": 45,
+                "prevent_idle_sleep": "on",
+            }
+        }
+    )
+    assert settings.enabled is True
+    assert settings.profile_list() == ("Corp Prod", "Eng Staging")
+    assert settings.defer_while_active_s == 45
+    assert settings.prevent_idle_sleep is True
+    assert settings.is_active() is True
+
+    out_of_bounds = VpnSettings.from_values(
+        {"vpn": {"defer_while_active_s": 9999, "enabled": True}}
+    )
+    assert out_of_bounds.defer_while_active_s == DEFAULT_VPN_DEFER_WHILE_ACTIVE_S
+
+    bool_as_int = VpnSettings.from_values({"vpn": {"defer_while_active_s": True}})
+    assert bool_as_int.defer_while_active_s == DEFAULT_VPN_DEFER_WHILE_ACTIVE_S
+
+
+def test_profiles_work_out_of_the_box_and_merge_profiles_json(tmp_path: Path) -> None:
+    settings = VpnSettings(enabled=True, profiles="Corp Prod, Eng Staging")
+    # Without profiles.json: sensible defaults work immediately.
+    reqs = build_requirements(tmp_path, settings)
+    assert [r.name for r in reqs] == ["Corp Prod", "Eng Staging"]
+    assert reqs[0].provider == "aws-vpn-client"
+    assert reqs[0].session_timeout_hours == 24.0
+    assert reqs[0].expected_cidrs == ()
+
+    # With profiles.json: overrides merge cleanly (even by slug/case-insensitive key).
+    save_profile_metadata(
+        tmp_path,
+        {
+            "Corp Prod": ProfileMetadata(
+                expected_cidrs=("10.100.0.0/16",),
+                expected_dns_server="10.100.0.2",
+                session_timeout_hours=12.0,
+            ),
+            "eng-staging": ProfileMetadata(
+                expected_cidrs=("10.20.0.0/16",),
+                expected_dns_server="10.200.0.2",
+                warn_before_expiry_minutes=45.0,
+            ),
+        },
+    )
+    loaded = load_profile_metadata(tmp_path)
+    assert "Corp Prod" in loaded
+    merged = build_requirements(tmp_path, settings)
+    assert merged[0].expected_cidrs == ("10.100.0.0/16",)
+    assert merged[0].expected_dns_server == "10.100.0.2"
+    assert merged[0].session_timeout_hours == 12.0
+    assert merged[1].expected_dns_server == "10.200.0.2"
+    assert merged[1].warn_before_expiry_minutes == 45.0
+
+
+# ---------------------------------------------------------------------------
+# 2. StateStore, Redaction & Single-Flight Lock
+# ---------------------------------------------------------------------------
+
+
+def test_state_store_redacts_secrets_and_bounds_events(tmp_path: Path) -> None:
+    store = StateStore(tmp_path)
+    data = store.load()
+    assert not store.state_dir.exists(), "read-only load must not create vpn/"
+
+    sanitized = sanitize_detail(
+        "url=https://sso.example.com/auth?SAMLResponse=AAA&token=BBB "
+        "Cookie=secretcookie Bearer eyJhbGciOi test"
+    )
+    assert "SAMLResponse" not in sanitized
+    assert "secretcookie" not in sanitized
+    assert "eyJhbGciOi" not in sanitized
+    assert "<redacted" in sanitized
+
+    for idx in range(130):
+        store.record_event(data, "tick", "Corp Prod", f"event {idx}")
+    store.save(data)
+
+    reloaded = store.load()
+    assert len(reloaded["events"]) == 100
+    assert reloaded["events"][0]["detail"] == "event 30"
+    assert reloaded["events"][-1]["detail"] == "event 129"
+
+
+def test_state_store_single_flight_lock(tmp_path: Path) -> None:
+    store = StateStore(tmp_path)
+    fh1 = store.acquire_lock(non_blocking=True)
+    assert fh1 is not None
+    try:
+        fh2 = store.acquire_lock(non_blocking=True)
+        assert fh2 is None
+    finally:
+        store.release_lock(fh1)
+
+    fh3 = store.acquire_lock(non_blocking=True)
+    assert fh3 is not None
+    store.release_lock(fh3)
+
+
+# ---------------------------------------------------------------------------
+# 3. Host Posture & Probes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ioreg_text", "expected"),
+    [
+        ('"IOConsoleLocked" = Yes', True),
+        ('"CGSSessionScreenIsLocked"=Yes', True),
+        ('"CGSSessionScreenIsLocked" = 1', True),
+        ('"IOConsoleLocked" = No\n"CGSSessionScreenIsLocked"=No', False),
+        ("", False),
+    ],
+)
+def test_parse_ioreg_screen_locked_macos_27_formats(ioreg_text: str, expected: bool) -> None:
+    assert vpn_probes.parse_ioreg_screen_locked(ioreg_text) is expected
+
+
+def test_scutil_dns_parsing_cidr_normalization_and_version_check() -> None:
+    sample = """
+DNS configuration
+resolver #1
+  nameserver[0] : 10.200.0.2
+  nameserver[1] : 1.1.1.1
+resolver #2
+  domain : internal.example
+  nameserver[0] : 10.100.0.2
+"""
+    assert vpn_probes.parse_scutil_primary_resolvers(sample) == ["10.200.0.2", "1.1.1.1"]
+    assert "10.20/16" in vpn_probes.normalize_cidr_for_netstat("10.20.0.0/16")
+    assert "10/8" in vpn_probes.normalize_cidr_for_netstat("10.0.0.0/8")
+    assert vpn_probes.aws_client_upgrade_recommended("6.0.3") is True
+    assert vpn_probes.aws_client_upgrade_recommended("6.3.2") is True
+    assert vpn_probes.aws_client_upgrade_recommended("6.3.3") is False
+    assert vpn_probes.aws_client_upgrade_recommended("6.4.0") is False
+    assert vpn_probes.aws_client_upgrade_recommended(None) is False
+
+
+def test_notify_vpn_incident_writes_notification_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        vpn_probes,
+        "send_desktop_notification",
+        lambda title, msg, subtitle="lop vpn": desktop_calls.append((title, msg)) or True,
+    )
+    ok = vpn_probes.notify_vpn_incident(
+        tmp_path,
+        "VPN sign-in needed: Corp Prod",
+        "MFA required",
+        "vpn:needs-person:corp-prod",
+    )
+    assert ok is True
+    assert len(desktop_calls) == 1
+
+    store = NotificationStore(tmp_path)
+    items, _cursor = store.list_items(state="unread", session_id=VPN_SESSION_ID)
+    assert len(items) == 1
+    assert items[0]["priority"] == "high"
+    assert items[0]["key"] == "vpn:needs-person:corp-prod"
+    assert items[0]["title"] == "VPN sign-in needed: Corp Prod"
+
+
+# ---------------------------------------------------------------------------
+# 4. Provider Adapters
+# ---------------------------------------------------------------------------
+
+
+def test_aws_adapter_fixed_argv_and_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_argv: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_argv.append(list(argv))
+        assert "--auth-user-pass" not in argv
+        cmd = argv[1]
+        if cmd == "list-profiles":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps([{"profile-name": "Corp Prod"}, {"profile-name": "Eng Staging"}]),
+                stderr="",
+            )
+        if cmd == "list-connections":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    [{"profile-name": "Corp Prod", "connection-status": "Connected"}]
+                ),
+                stderr="",
+            )
+        if cmd == "get-connection-status":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "connection-status": "Connected",
+                        "latest-connection-attempt": {
+                            "updated-at": "2026-11-30T10:00:00+00:00",
+                            "initiated-by": "User",
+                            "details": {},
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if cmd == "connect":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"status": "WaitingForIdentity"}), stderr=""
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+
+    discovered = adapter.discover_profiles()
+    assert [p["name"] for p in discovered] == ["Corp Prod", "Eng Staging"]
+    assert discovered[0]["status"] == "Connected"
+    assert discovered[1]["status"] == "NotConnected"
+
+    obs = adapter.observe("Corp Prod")
+    assert obs["status"] == "Connected"
+    assert obs["updated_at"] == "2026-11-30T10:00:00+00:00"
+
+    conn = adapter.request_connect("Corp Prod")
+    assert conn == {"ok": True, "status": "WaitingForIdentity"}
+    assert seen_argv[-1] == [
+        str(tmp_path / "aws-vpn-client"),
+        "connect",
+        "--profile-name",
+        "Corp Prod",
+    ]
+
+
+def test_tailscale_adapter_is_observe_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"BackendState": "Running"}), stderr=""
+        )
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    ts = vpn_providers.TailscaleAdapter()
+    assert ts.observe("tailscale")["status"] == "Connected"
+    res = ts.request_connect("tailscale")
+    assert res["ok"] is False
+    assert "observe-only" in res["error"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Coordinator State Machine & Safety Invariants
+# ---------------------------------------------------------------------------
+
+
+def _make_req(**overrides: Any) -> ProfileRequirement:
+    base: dict[str, Any] = {
+        "name": "Corp Prod",
+        "profile_name": "Corp Prod",
+        "provider": "aws-vpn-client",
+        "expected_cidrs": ("10.100.0.0/16",),
+        "expected_dns_server": "10.100.0.2",
+        "session_timeout_hours": 12.0,
+        "warn_before_expiry_minutes": 60.0,
+    }
+    base.update(overrides)
+    return ProfileRequirement(**base)
+
+
+def test_coordinator_detects_dns_shadowing_and_preserves_degraded_tunnel(tmp_path: Path) -> None:
+    now = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.timezone.utc)
+    adapter = FakeAdapter([{"status": "Connected", "updated_at": "2026-11-30T10:00:00+00:00"}])
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.200.0.2"],  # Staging primary shadows Corp Prod's 10.100.0.2
+        scoped_resolvers_fn=lambda: [],
+        dns_probe_fn=lambda ip, host: ip == "10.100.0.2",
+        now_fn=lambda: now,
+    )
+    rep = coord.probe(_make_req())
+    assert rep.verdict == "ready"
+    assert rep.dns_direct_ok is True
+    assert rep.dns_shadowed is True
+    assert any("/etc/resolver/" in w for w in rep.warnings)
+
+    # Degraded (missing CIDR): ensure NEVER tears down or calls connect.
+    degraded_coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        routes_fn=lambda: [],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+        now_fn=lambda: now,
+    )
+    rep_deg = degraded_coord.ensure(_make_req())
+    assert rep_deg.verdict == "degraded"
+    assert adapter.connect_calls == []
+
+
+def test_coordinator_focus_deferral_and_force_override(tmp_path: Path) -> None:
+    clock = [0.0]
+
+    def advance(s: float) -> None:
+        clock[0] += s
+
+    adapter = FakeAdapter(
+        [
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "Connected", "updated_at": "2026-11-30T12:00:00+00:00"},
+        ]
+    )
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        idle_fn=lambda: 3.5,  # user actively typing
+        lock_screen_fn=lambda: False,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    deferred = coord.ensure(_make_req(), defer_while_active_s=20.0)
+    assert deferred.verdict == "disconnected"
+    assert "Deferred reconnect" in deferred.detail
+    assert adapter.connect_calls == []
+
+    # force=True ignores active-user deferral.
+    forced = coord.ensure(_make_req(), defer_while_active_s=20.0, force=True, auth_timeout_s=5.0)
+    assert forced.verdict == "ready"
+    assert adapter.connect_calls == ["Corp Prod"]
+
+
+def test_coordinator_native_settle_and_single_saml_transaction(tmp_path: Path) -> None:
+    clock = [0.0]
+
+    def advance(s: float) -> None:
+        clock[0] += s
+
+    # Case 1: Native Reconnecting settles to Connected — NEVER calls connect.
+    recovering_adapter = FakeAdapter(
+        [
+            {"status": "Reconnecting"},
+            {"status": "Reconnecting"},
+            {"status": "Connected", "updated_at": "2026-11-30T12:00:00+00:00"},
+        ]
+    )
+    coord1 = VpnCoordinator(
+        store=StateStore(tmp_path / "c1"),
+        adapters={"aws-vpn-client": recovering_adapter},
+        notify_fn=lambda *_: True,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    rep1 = coord1.ensure(_make_req(), native_settle_s=5.0)
+    assert rep1.verdict == "ready"
+    assert recovering_adapter.connect_calls == []
+
+    # Case 2: WaitingForIdentity already in flight — waits without spawning second SAML request.
+    waiting_adapter = FakeAdapter(
+        [
+            {"status": "WaitingForIdentity"},
+            {"status": "WaitingForIdentity"},
+            {"status": "Connected", "updated_at": "2026-11-30T12:00:00+00:00"},
+        ]
+    )
+    coord2 = VpnCoordinator(
+        store=StateStore(tmp_path / "c2"),
+        adapters={"aws-vpn-client": waiting_adapter},
+        notify_fn=lambda *_: True,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    rep2 = coord2.ensure(_make_req(), auth_timeout_s=5.0)
+    assert rep2.verdict == "ready"
+    assert waiting_adapter.connect_calls == []
+
+
+def test_coordinator_breaker_persistence_single_alert_and_autoclear(tmp_path: Path) -> None:
+    clock = [0.0]
+
+    def advance(s: float) -> None:
+        clock[0] += s
+
+    alerts: list[tuple[str, str, str]] = []
+    req = _make_req()
+
+    # Auth times out while screen is locked -> trips breaker & alerts once.
+    failing_adapter = FakeAdapter(
+        [
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "WaitingForIdentity"},
+        ]
+    )
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": failing_adapter},
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: True,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    rep = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep.verdict == "needs_person"
+    assert rep.breaker_open is True
+    assert len(alerts) == 1
+    assert len(failing_adapter.connect_calls) == 1
+
+    # Fresh coordinator instance (simulates daemon restart): breaker persists, no repeat alert.
+    restart_adapter = FakeAdapter([{"status": "NotConnected"}])
+    coord_after_restart = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": restart_adapter},
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        idle_fn=lambda: 120.0,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    rep2 = coord_after_restart.ensure(req, auth_timeout_s=2.0)
+    assert rep2.verdict == "needs_person"
+    assert restart_adapter.connect_calls == []
+    assert len(alerts) == 1
+
+    # Manual reconnect observed -> breaker auto-clears!
+    restored_adapter = FakeAdapter(
+        [{"status": "Connected", "updated_at": "2026-11-30T12:00:00+00:00"}]
+    )
+    coord_restored = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": restored_adapter},
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+    )
+    rep3 = coord_restored.probe(req)
+    assert rep3.verdict == "ready"
+    assert rep3.breaker_open is False
+    saved = StateStore(tmp_path).load()
+    assert saved["profiles"]["Corp Prod"]["breaker_open"] is False
+    assert saved["profiles"]["Corp Prod"]["notified_incident"] is False
+
+
+def test_coordinator_pre_expiry_warning_fires_once_per_session(tmp_path: Path) -> None:
+    alerts: list[tuple[str, str, str]] = []
+    connected_at = "2026-11-30T00:30:00+00:00"
+    now = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.timezone.utc)  # 11h30m elapsed of 12h cap
+    req = _make_req(session_timeout_hours=12.0, warn_before_expiry_minutes=60.0)
+    adapter = FakeAdapter([{"status": "Connected", "updated_at": connected_at}])
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+        now_fn=lambda: now,
+    )
+    rep = coord.probe(req)
+    assert rep.verdict == "ready"
+    assert coord.check_pre_expiry_warning(req, rep) is True
+    assert coord.check_pre_expiry_warning(req, rep) is False
+    assert len(alerts) == 1
+    assert alerts[0][2] == "vpn:expiring:corp-prod"
+
+
+def test_coordinator_pause_never_reconnects_and_single_flight_skips(tmp_path: Path) -> None:
+    adapter = FakeAdapter([{"status": "NotConnected"}])
+    store = StateStore(tmp_path)
+    coord = VpnCoordinator(store=store, adapters={"aws-vpn-client": adapter})
+    req = _make_req()
+
+    coord.set_paused("Corp Prod", True)
+    rep_paused = coord.ensure(req)
+    assert rep_paused.verdict == "paused"
+    assert adapter.connect_calls == []
+
+    coord.set_paused("Corp Prod", False)
+    held = store.acquire_lock(non_blocking=True)
+    assert held is not None
+    try:
+        rep_locked = coord.ensure(req)
+        assert "already in flight" in rep_locked.detail
+        assert adapter.connect_calls == []
+    finally:
+        store.release_lock(held)
+
+
+# ---------------------------------------------------------------------------
+# 6. Service Loop & Self-Retirement
+# ---------------------------------------------------------------------------
+
+
+def test_service_retires_cleanly_when_disabled_and_manages_caffeinate(tmp_path: Path) -> None:
+    manager = ConfigManager(tmp_path)
+    # Disabled by default -> immediate clean exit 0.
+    assert vpn_service.run_service(tmp_path, iterations=5, sleep_fn=lambda _: None) == 0
+
+    # Enable with prevent_idle_sleep=True and run 1 iteration, verify caffeinate started & reaped.
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.prevent_idle_sleep"], True)
+
+    class FakeCaff:
+        def __init__(self) -> None:
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return 0 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def kill(self) -> None:
+            self.terminated = True
+
+    caffs: list[FakeCaff] = []
+    adapter = FakeAdapter([{"status": "Connected", "updated_at": "2026-11-30T11:00:00+00:00"}])
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        routes_fn=lambda: [],
+        resolvers_fn=lambda: [],
+    )
+    rc = vpn_service.run_service(
+        tmp_path,
+        iterations=1,
+        coordinator=coord,
+        sleep_fn=lambda _: None,
+        caffeinate_factory=lambda: (
+            caffs.append(FakeCaff()) or caffs[-1]  # type: ignore[return-value]
+        ),
+    )
+    assert rc == 0
+    assert len(caffs) == 1
+    assert caffs[0].terminated is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Install, Isolation & Plist Refresh (Strict Isolated tmp_path)
+# ---------------------------------------------------------------------------
+
+
+def test_render_plist_and_systemd_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher = (
+        tmp_path
+        / "lop"
+        / "bin"
+        / "Local Operator.lopruntime"
+        / "Contents"
+        / "MacOS"
+        / "Local Operator"
+    )
+    monkeypatch.setattr(procname, "supervised_image", lambda: launcher)
+
+    plist = vpn_install.render_plist(tmp_path)
+    assert plist["Label"] == "com.local-operator.vpn"
+    assert plist["RunAtLoad"] is True
+    assert plist["KeepAlive"] == {"SuccessfulExit": False}
+    assert plist["ThrottleInterval"] == 10
+    assert plist["Program"] == str(launcher)
+    assert plist["AssociatedBundleIdentifiers"] == ["com.local-operator"]
+    assert plist["StandardOutPath"] == str(tmp_path / "vpn" / "service.log")
+    # Must round-trip through plistlib cleanly.
+    assert plistlib.loads(plistlib.dumps(plist))["Label"] == "com.local-operator.vpn"
+
+    unit = vpn_install.render_systemd(tmp_path)
+    assert "local_operator.vpn.service" in unit
+    assert "Restart=on-failure" in unit
+    assert "UMask=0077" in unit
+
+
+def test_sync_vpn_service_refuses_isolated_store_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.LAUNCHCTL)
+    # Real shared_label_refusal blocks tmp_path from ever touching ~/Library/LaunchAgents.
+    outcome = vpn_install.sync_vpn_service(tmp_path)
+    assert outcome.code == vpn_install.CODE_ISOLATED
+
+
+def test_sync_vpn_service_and_refresh_lifecycle_in_isolated_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plist_file = tmp_path / "LaunchAgents" / f"{vpn_install.LABEL}.plist"
+    launcher = tmp_path / "bin" / "Local Operator"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.LAUNCHCTL)
+    monkeypatch.setattr(vpn_install, "plist_path", lambda: plist_file)
+    monkeypatch.setattr(vpn_install, "_ownership_refusal", lambda _cfg: None)
+    monkeypatch.setattr(vpn_install, "_source_checkout_refusal", lambda: None)
+    monkeypatch.setattr(procname, "supervised_image", lambda: launcher)
+    monkeypatch.setattr(launchd, "is_own_plist", lambda path, label: path == plist_file)
+    monkeypatch.setattr(launchd, "_sleep", lambda _s: None)
+
+    loaded = [False]
+    calls: list[tuple[str, ...]] = []
+
+    def fake_launchctl(*args: str) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        verb = args[0]
+        if verb == "print":
+            return subprocess.CompletedProcess(
+                list(args),
+                0 if loaded[0] else 1,
+                stdout="\tpid = 4242\n" if loaded[0] else "",
+                stderr="",
+            )
+        if verb == "bootout":
+            loaded[0] = False
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        if verb == "bootstrap":
+            loaded[0] = True
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(vpn_install, "_launchctl", fake_launchctl)
+
+    # Off by default -> cheap absent no-op, refresh returns not-installed.
+    assert vpn_install.sync_vpn_service(tmp_path).code == vpn_install.CODE_ABSENT
+    assert not plist_file.exists()
+    assert vpn_install.refresh_plist_if_stale().kind == "not-installed"
+    assert calls == []
+
+    # Enable vpn in config.yml -> installs and loads LaunchAgent.
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+
+    installed = vpn_install.sync_vpn_service(tmp_path)
+    assert installed.code == vpn_install.CODE_INSTALLED
+    assert plist_file.is_file()
+    assert loaded[0] is True
+
+    # Idempotent repeat -> current.
+    monkeypatch.setattr(
+        launchd,
+        "restart_if_build_moved",
+        lambda **kwargs: launchd.PlistRefresh(name=kwargs["name"], kind="current"),
+    )
+    assert vpn_install.sync_vpn_service(tmp_path).code == vpn_install.CODE_CURRENT
+    assert vpn_install.refresh_plist_if_stale().kind == "current"
+
+    # Disable vpn -> boots out and unlinks plist cleanly.
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], False)
+    removed = vpn_install.sync_vpn_service(tmp_path)
+    assert removed.code == vpn_install.CODE_REMOVED
+    assert not plist_file.exists()
+    assert loaded[0] is False
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI Subcommands & Live Sync via `setting` Tool
+# ---------------------------------------------------------------------------
+
+
+def _parse_vpn_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="lop")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+    vpn_arguments.add_parser(sub)
+    return parser.parse_args(["vpn", *argv])
+
+
+def test_cli_discover_enable_status_doctor_pause_resume_disable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sync_calls: list[Path] = []
+    monkeypatch.setattr(
+        vpn_install,
+        "sync_vpn_service",
+        lambda cfg: sync_calls.append(Path(cfg)) or vpn_install.ServiceOutcome("installed"),
+    )
+    monkeypatch.setattr(vpn_install, "service_state", lambda _cfg: "loaded")
+    monkeypatch.setattr(vpn_cli, "get_aws_client_version", lambda: "6.3.3")
+    monkeypatch.setattr(vpn_cli, "get_hid_idle_seconds", lambda: 42.0)
+    monkeypatch.setattr(vpn_cli, "is_screen_locked", lambda: False)
+    monkeypatch.setattr(vpn_cli, "get_scutil_primary_resolvers", lambda: ["10.100.0.2"])
+
+    # 1. Discover
+    monkeypatch.setattr(
+        vpn_cli.AwsVpnClientAdapter,
+        "discover_profiles",
+        lambda self: [{"name": "Corp Prod", "provider": "aws-vpn-client", "status": "Connected"}],
+    )
+    monkeypatch.setattr(vpn_cli.AwsVpnClientAdapter, "is_installed", lambda self: True)
+    monkeypatch.setattr(vpn_cli.TailscaleAdapter, "discover_profiles", lambda self: [])
+    assert vpn_cli.main(_parse_vpn_args(["discover", "--json"]), config_dir=tmp_path) == 0
+    disc = json.loads(capsys.readouterr().out)
+    assert disc["enabled"] is False
+    assert disc["profiles"][0]["name"] == "Corp Prod"
+    assert disc["profiles"][0]["configured"] is False
+
+    # 2. Enable with metadata flags
+    rc = vpn_cli.main(
+        _parse_vpn_args(
+            [
+                "enable",
+                "Corp Prod",
+                "--timeout-hours",
+                "12",
+                "--dns",
+                "10.100.0.2",
+                "--cidr",
+                "10.100.0.0/16",
+                "--defer-while-active",
+                "30",
+                "--prevent-idle-sleep",
+                "--json",
+            ]
+        ),
+        config_dir=tmp_path,
+    )
+    assert rc == 0
+    en = json.loads(capsys.readouterr().out)
+    assert en["enabled"] is True
+    assert en["profiles"] == ["Corp Prod"]
+    assert len(sync_calls) == 1
+
+    saved = VpnSettings.from_config_dir(tmp_path)
+    assert saved.enabled is True
+    assert saved.profile_list() == ("Corp Prod",)
+    assert saved.defer_while_active_s == 30
+    assert saved.prevent_idle_sleep is True
+    meta = load_profile_metadata(tmp_path)["Corp Prod"]
+    assert meta.session_timeout_hours == 12.0
+    assert meta.expected_dns_server == "10.100.0.2"
+    assert meta.expected_cidrs == ("10.100.0.0/16",)
+
+    # 3. Status & doctor
+    fake_coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={
+            "aws-vpn-client": FakeAdapter(
+                [{"status": "Connected", "updated_at": "2026-11-30T11:00:00+00:00"}]
+            )
+        },
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        dns_probe_fn=lambda *_: True,
+    )
+    monkeypatch.setattr(vpn_cli, "build_coordinator", lambda _root: fake_coord)
+    assert vpn_cli.main(_parse_vpn_args(["doctor", "--json"]), config_dir=tmp_path) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["requirements"][0]["verdict"] == "ready"
+
+    # 4. Pause -> status shows paused -> Resume
+    assert vpn_cli.main(_parse_vpn_args(["pause", "corp-prod", "--json"]), config_dir=tmp_path) == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "Corp Prod"
+    assert vpn_cli.main(_parse_vpn_args(["status", "--json"]), config_dir=tmp_path) == 2
+    assert json.loads(capsys.readouterr().out)["requirements"][0]["verdict"] == "paused"
+
+    assert (
+        vpn_cli.main(_parse_vpn_args(["resume", "corp-prod", "--json"]), config_dir=tmp_path) == 0
+    )
+    capsys.readouterr()
+
+    # 5. Disable
+    assert vpn_cli.main(_parse_vpn_args(["disable", "--json"]), config_dir=tmp_path) == 0
+    dis = json.loads(capsys.readouterr().out)
+    assert dis["enabled"] is False
+    assert len(sync_calls) == 2
+    assert VpnSettings.from_config_dir(tmp_path).enabled is False
+
+
+@pytest.mark.asyncio
+async def test_setting_tool_triggers_vpn_service_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.tools import builtin as builtin_tools
+
+    synced: list[Path] = []
+    monkeypatch.setattr(builtin_tools, "config_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        vpn_install,
+        "sync_vpn_service",
+        lambda cfg: synced.append(Path(cfg)) or vpn_install.ServiceOutcome("installed"),
+    )
+
+    res1 = await builtin_tools.execute_setting(
+        "tc-1", {"op": "set", "key": "vpn.profiles", "value": "Corp Prod"}, None
+    )
+    assert res1.details is not None
+    assert res1.details["key"] == "vpn.profiles"
+    res2 = await builtin_tools.execute_setting(
+        "tc-2", {"op": "set", "key": "vpn.enabled", "value": True}, None
+    )
+    assert res2.details is not None
+    assert res2.details["key"] == "vpn.enabled"
+    assert len(synced) == 2
+    assert VpnSettings.from_config_dir(tmp_path).is_active() is True
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 1 Remediation Regressions (B1, B2, M1-M7, Minors 1-3)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_vendor_stderr_secrets_discarded_at_adapter_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_marker = "SECRET_TOKEN_XYZ"
+    raw_stderr_known = (
+        f"AuthTimeout: https://sso.example.com/callback?SAMLResponse={secret_marker}&Cookie=abc"
+    )
+    raw_stderr_unknown = (
+        f"Unexpected failure https://sso.example.com/callback?SAMLResponse={secret_marker}"
+    )
+
+    calls = [0]
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls[0] += 1
+        cmd = argv[1]
+        if cmd == "connect":
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr=raw_stderr_known)
+        if cmd == "get-connection-status":
+            if calls[0] <= 2:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"connection-status": "NotConnected"}), stderr=""
+                )
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr=raw_stderr_unknown)
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr=raw_stderr_unknown)
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+
+    # Direct adapter contract: static messages only, zero raw stderr leakage.
+    conn = adapter.request_connect("Corp Prod")
+    assert conn["ok"] is False
+    assert conn["error_code"] == "AuthTimeout"
+    assert conn["error"] == vpn_providers.AWS_ERROR_MESSAGES["AuthTimeout"]
+    assert secret_marker not in json.dumps(conn)
+
+    # Full coordinator + daemon log + state.json + CLI JSON verification.
+    calls[0] = 0
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+    with caplog.at_level(logging.DEBUG, logger="local_operator.vpn"):
+        rep = coord.ensure(_make_req(), auth_timeout_s=1.0)
+        assert rep.verdict == "needs_person"
+        assert secret_marker not in rep.detail
+        assert secret_marker not in json.dumps(rep.to_dict())
+
+        # Service cycle and CLI JSON doctor output must also stay free of raw stderr.
+        vpn_service.run_service(
+            tmp_path,
+            iterations=1,
+            coordinator=coord,
+            sleep_fn=lambda _: None,
+        )
+        monkeypatch.setattr(vpn_cli, "build_coordinator", lambda _root: coord)
+        monkeypatch.setattr(vpn_install, "service_state", lambda _cfg: "loaded")
+        monkeypatch.setattr(vpn_cli, "get_aws_client_version", lambda: "6.3.3")
+        monkeypatch.setattr(vpn_cli, "get_hid_idle_seconds", lambda: 60.0)
+        monkeypatch.setattr(vpn_cli, "is_screen_locked", lambda: False)
+        monkeypatch.setattr(vpn_cli, "get_scutil_primary_resolvers", lambda: [])
+        vpn_cli.main(_parse_vpn_args(["doctor", "--json"]), config_dir=tmp_path)
+
+    cli_out = capsys.readouterr().out
+    state_raw = (tmp_path / "vpn" / "state.json").read_text(encoding="utf-8")
+    assert secret_marker not in state_raw
+    assert "SAMLResponse" not in state_raw
+    assert secret_marker not in cli_out
+    assert secret_marker not in caplog.text
+
+
+def test_b2_concurrent_pause_before_request_connect_aborts_and_persists(tmp_path: Path) -> None:
+    adapter = FakeAdapter([{"status": "NotConnected"}, {"status": "NotConnected"}])
+    store = StateStore(tmp_path)
+    coord_holder: list[VpnCoordinator] = []
+
+    def idle_with_concurrent_pause() -> float:
+        # Simulates `lop vpn pause` running right before `request_connect`.
+        coord_holder[0].set_paused("Corp Prod", True)
+        return 120.0
+
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        idle_fn=idle_with_concurrent_pause,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+    coord_holder.append(coord)
+
+    rep = coord.ensure(_make_req(), defer_while_active_s=20.0)
+    assert rep.verdict == "paused"
+    assert adapter.connect_calls == []
+    persisted = store.load()["profiles"]["Corp Prod"]
+    assert persisted["paused"] is True
+
+
+def test_b2_breaker_open_with_reconnecting_to_not_connected_never_connects(
+    tmp_path: Path,
+) -> None:
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    store = StateStore(tmp_path)
+    store.update(
+        lambda data: data.setdefault("profiles", {}).setdefault(
+            "Corp Prod",
+            {"breaker_open": True, "breaker_reason": "Prior auth timeout", "paused": False},
+        )
+    )
+    adapter = FakeAdapter(
+        [
+            {"status": "Reconnecting"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+        ]
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    rep = coord.ensure(_make_req(), native_settle_s=5.0)
+    assert rep.verdict == "needs_person"
+    assert rep.breaker_open is True
+    assert adapter.connect_calls == []
+
+
+def test_b2_cross_root_transaction_lock_excludes_second_config_dir(tmp_path: Path) -> None:
+    if hasattr(os, "getuid"):
+        expected_default = Path("/tmp") / f"local-operator-vpn-{os.getuid()}.lock"
+        assert _REAL_DEFAULT_TXN_LOCK_PATH() == expected_default
+
+    shared_lock = tmp_path / "shared-user-vpn.lock"
+    store_a = StateStore(tmp_path / "root_a", transaction_lock_path=shared_lock)
+    store_b = StateStore(tmp_path / "root_b", transaction_lock_path=shared_lock)
+    adapter_b = FakeAdapter([{"status": "NotConnected"}])
+    coord_b = VpnCoordinator(
+        store=store_b,
+        adapters={"aws-vpn-client": adapter_b},
+        notify_fn=lambda *_: True,
+    )
+
+    held = store_a.acquire_lock(non_blocking=True)
+    assert held is not None
+    try:
+        assert store_b.acquire_lock(non_blocking=True) is None
+        rep = coord_b.ensure(_make_req())
+        assert "already in flight" in rep.detail
+        assert adapter_b.connect_calls == []
+    finally:
+        store_a.release_lock(held)
+
+    reacquired = store_b.acquire_lock(non_blocking=True)
+    assert reacquired is not None
+    store_b.release_lock(reacquired)
+
+
+@pytest.mark.parametrize(
+    "bad_argv",
+    [
+        ["enable", "Corp Prod", "--defer-while-active", "-1", "--json"],
+        ["enable", "Corp Prod", "--defer-while-active", "601", "--json"],
+        ["enable", "Corp Prod", "--timeout-hours", "0", "--json"],
+        ["enable", "Corp Prod", "--timeout-hours", "-5", "--json"],
+        ["enable", "Corp Prod", "--timeout-hours", "169", "--json"],
+        ["enable", "Corp Prod", "--timeout-hours", "nan", "--json"],
+        ["enable", "Corp Prod", "--timeout-hours", "inf", "--json"],
+        ["enable", "Corp Prod", "--dns", "not-an-ip", "--json"],
+        ["enable", "Corp Prod", "--cidr", "not-a-cidr", "--json"],
+        ["enable", "Corp Prod", "--cidr", "10.64.0.0", "--json"],
+    ],
+)
+def test_m1_enable_rejects_invalid_flags_without_mutating_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_argv: list[str],
+) -> None:
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Existing")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], False)
+    profiles_file = save_profile_metadata(
+        tmp_path, {"Existing": ProfileMetadata(expected_dns_server="10.1.0.2")}
+    )
+    config_file = tmp_path / "config.yml"
+    before_config = config_file.read_bytes()
+    before_profiles = profiles_file.read_bytes()
+
+    sync_calls: list[Path] = []
+    monkeypatch.setattr(
+        vpn_install,
+        "sync_vpn_service",
+        lambda cfg: sync_calls.append(Path(cfg)) or vpn_install.ServiceOutcome("installed"),
+    )
+
+    rc = vpn_cli.main(_parse_vpn_args(bad_argv), config_dir=tmp_path)
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["error"]
+    assert sync_calls == []
+    assert config_file.read_bytes() == before_config
+    assert profiles_file.read_bytes() == before_profiles
+
+
+def test_m2_cli_config_edit_clear_reconciles_vpn_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+
+    synced: list[Path] = []
+    monkeypatch.setattr(root_cli, "config_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        vpn_install,
+        "sync_vpn_service",
+        lambda cfg: synced.append(Path(cfg)) or vpn_install.ServiceOutcome("removed"),
+    )
+
+    rc = root_cli.config_edit_command(argparse.Namespace(key="vpn.profiles", value=""))
+    assert rc == 0
+    assert synced == [tmp_path]
+    assert VpnSettings.from_config_dir(tmp_path).profiles == ""
+
+
+@pytest.mark.asyncio
+async def test_m2_setting_tool_runs_sync_off_event_loop_and_surfaces_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.tools import builtin as builtin_tools
+
+    loop_tid = threading.get_ident()
+    sync_tids: list[int] = []
+
+    def fake_sync(cfg: Path | str) -> vpn_install.ServiceOutcome:
+        del cfg
+        sync_tids.append(threading.get_ident())
+        return vpn_install.ServiceOutcome(vpn_install.CODE_ISOLATED, "sandbox refusal")
+
+    monkeypatch.setattr(builtin_tools, "config_dir", lambda: tmp_path)
+    monkeypatch.setattr(vpn_install, "sync_vpn_service", fake_sync)
+
+    res = await builtin_tools.execute_setting(
+        "tc-sync-1", {"op": "set", "key": "vpn.enabled", "value": True}, None
+    )
+    assert len(sync_tids) == 1
+    assert sync_tids[0] != loop_tid
+    first_block = res.content[0]
+    assert first_block.type == "text"
+    body = json.loads(first_block.text)
+    assert body["key"] == "vpn.enabled"
+    assert body["value"] is True
+    assert body["service_sync"] == {"code": "isolated", "detail": "sandbox refusal"}
+    assert VpnSettings.from_config_dir(tmp_path).enabled is True
+
+    # Sync raising an exception still preserves the saved setting and reports failed sync.
+    def raising_sync(cfg: Path | str) -> vpn_install.ServiceOutcome:
+        del cfg
+        raise RuntimeError("launchctl unavailable")
+
+    monkeypatch.setattr(vpn_install, "sync_vpn_service", raising_sync)
+    res_err = await builtin_tools.execute_setting(
+        "tc-sync-2", {"op": "set", "key": "vpn.profiles", "value": "Corp Prod"}, None
+    )
+    err_block = res_err.content[0]
+    assert err_block.type == "text"
+    err_body = json.loads(err_block.text)
+    assert err_body["value"] == "Corp Prod"
+    assert err_body["service_sync"] == {"code": "failed", "detail": "launchctl unavailable"}
+    assert VpnSettings.from_config_dir(tmp_path).profiles == "Corp Prod"
+
+
+def test_m3_refresh_plist_if_stale_removes_stale_plist_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plist_file = tmp_path / "LaunchAgents" / f"{vpn_install.LABEL}.plist"
+    plist_file.parent.mkdir(parents=True)
+    plist_file.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": vpn_install.LABEL,
+                "ProgramArguments": [
+                    "/usr/bin/python3",
+                    "-m",
+                    "local_operator.vpn.service",
+                    "--config-dir",
+                    str(tmp_path),
+                ],
+            }
+        )
+    )
+
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.LAUNCHCTL)
+    monkeypatch.setattr(vpn_install, "plist_path", lambda: plist_file)
+    monkeypatch.setattr(vpn_install, "_ownership_refusal", lambda _cfg: None)
+    monkeypatch.setattr(launchd, "is_own_plist", lambda path, label: path == plist_file)
+    monkeypatch.setattr(launchd, "_sleep", lambda _s: None)
+
+    loaded = [True]
+    calls: list[tuple[str, ...]] = []
+
+    def fake_launchctl(*args: str) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        verb = args[0]
+        if verb == "print":
+            return subprocess.CompletedProcess(
+                list(args),
+                0 if loaded[0] else 1,
+                stdout="\tpid = 9001\n" if loaded[0] else "",
+                stderr="",
+            )
+        if verb == "bootout":
+            loaded[0] = False
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(vpn_install, "_launchctl", fake_launchctl)
+
+    # vpn.enabled is False by default -> must NOT repair/bootstrap/kickstart; removes stale plist.
+    outcome = vpn_install.refresh_plist_if_stale()
+    assert outcome.kind == "not-installed"
+    assert not plist_file.exists()
+    verbs = [c[0] for c in calls]
+    assert "bootstrap" not in verbs
+    assert "kickstart" not in verbs
+
+
+def test_m3_sync_vpn_service_revives_registered_but_stopped_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plist_file = tmp_path / "LaunchAgents" / f"{vpn_install.LABEL}.plist"
+    launcher = tmp_path / "bin" / "Local Operator"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.LAUNCHCTL)
+    monkeypatch.setattr(vpn_install, "plist_path", lambda: plist_file)
+    monkeypatch.setattr(vpn_install, "_ownership_refusal", lambda _cfg: None)
+    monkeypatch.setattr(vpn_install, "_source_checkout_refusal", lambda: None)
+    monkeypatch.setattr(procname, "supervised_image", lambda: launcher)
+    monkeypatch.setattr(launchd, "is_own_plist", lambda path, label: path == plist_file)
+
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(launchd, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(launchd, "_sleep", fake_sleep)
+
+    plist_file.parent.mkdir(parents=True, exist_ok=True)
+    plist_file.write_bytes(plistlib.dumps(vpn_install.render_plist(tmp_path)))
+
+    # Delayed PID publication: after kickstart, the FIRST print still reports no PID,
+    # and the SECOND print reports pid = 5150 -> bounded poll must succeed (M3).
+    prints_after_kick = [0]
+    kickstart_delay = [1]  # number of post-kick prints without PID before PID appears
+    kickstart_revives = [True]
+    kickstart_fails = [False]
+    kicked = [False]
+    calls: list[tuple[str, ...]] = []
+
+    def fake_launchctl(*args: str) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        verb = args[0]
+        if verb == "print":
+            if kicked[0]:
+                prints_after_kick[0] += 1
+                if kickstart_revives[0] and prints_after_kick[0] > kickstart_delay[0]:
+                    return subprocess.CompletedProcess(
+                        list(args), 0, stdout="\tpid = 5150\n\tstate = running\n", stderr=""
+                    )
+            return subprocess.CompletedProcess(
+                list(args), 0, stdout="\tstate = not running\n", stderr=""
+            )
+        if verb == "kickstart":
+            if kickstart_fails[0]:
+                return subprocess.CompletedProcess(
+                    list(args), 1, stdout="", stderr="Could not find service"
+                )
+            kicked[0] = True
+            prints_after_kick[0] = 0
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(vpn_install, "_launchctl", fake_launchctl)
+
+    revived = vpn_install.sync_vpn_service(tmp_path)
+    assert revived.code == vpn_install.CODE_REGISTERED
+    assert any(c[0] == "kickstart" for c in calls)
+    assert prints_after_kick[0] == 2
+
+    # If kickstart leaves job stopped past deadline, report localized failure honestly.
+    kicked[0] = False
+    kickstart_revives[0] = False
+    failed = vpn_install.sync_vpn_service(tmp_path)
+    assert failed.code == vpn_install.CODE_FAILED
+    assert (
+        failed.detail
+        == "launchctl kickstarted the VPN supervisor, but no running process appeared."
+    )
+
+    # If kickstart itself returns non-zero, report localized error detail.
+    kicked[0] = False
+    kickstart_fails[0] = True
+    errored = vpn_install.sync_vpn_service(tmp_path)
+    assert errored.code == vpn_install.CODE_FAILED
+    assert errored.detail == "launchctl could not start the VPN supervisor: Could not find service"
+
+
+def test_m4_connected_with_zero_probes_is_connected_unverified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = ProfileRequirement(name="Corp Prod", profile_name="Corp Prod")
+    adapter = FakeAdapter([{"status": "Connected", "updated_at": "2026-11-30T11:00:00+00:00"}])
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+    )
+    rep = coord.probe(req)
+    assert rep.verdict == "connected_unverified"
+    assert "no route, DNS, or canary probes configured" in rep.detail
+
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+    monkeypatch.setattr(vpn_cli, "build_coordinator", lambda _root: coord)
+    monkeypatch.setattr(vpn_install, "service_state", lambda _cfg: "loaded")
+    monkeypatch.setattr(vpn_cli, "get_aws_client_version", lambda: "6.3.3")
+    monkeypatch.setattr(vpn_cli, "get_hid_idle_seconds", lambda: 60.0)
+    monkeypatch.setattr(vpn_cli, "is_screen_locked", lambda: False)
+    monkeypatch.setattr(vpn_cli, "get_scutil_primary_resolvers", lambda: [])
+
+    assert vpn_cli.main(_parse_vpn_args(["status", "--json"]), config_dir=tmp_path) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["requirements"][0]["verdict"] == "connected_unverified"
+
+
+def test_m4_unreachable_dns_not_shadowed_and_etc_resolver_clears_shadow(tmp_path: Path) -> None:
+    adapter = FakeAdapter([{"status": "Connected", "updated_at": "2026-11-30T11:00:00+00:00"}])
+    req = _make_req()
+
+    # Unreachable DNS server -> degraded, NOT dns_shadowed.
+    coord_down = VpnCoordinator(
+        store=StateStore(tmp_path / "down"),
+        adapters={"aws-vpn-client": adapter},
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["1.1.1.1"],
+        scoped_resolvers_fn=lambda: [],
+        dns_probe_fn=lambda _ip, _host: False,
+    )
+    rep_down = coord_down.probe(req)
+    assert rep_down.verdict == "degraded"
+    assert rep_down.dns_direct_ok is False
+    assert rep_down.dns_shadowed is False
+
+    # Scoped /etc/resolver/* entry satisfies system resolution -> NOT shadowed.
+    resolver_dir = tmp_path / "etc-resolver"
+    resolver_dir.mkdir()
+    (resolver_dir / "corp.internal").write_text(
+        "# split DNS\nnameserver 10.100.0.2\nnameserver 10.100.0.3\n",
+        encoding="utf-8",
+    )
+    scoped = vpn_probes.get_scoped_etc_resolvers(resolver_dir)
+    assert scoped == ["10.100.0.2", "10.100.0.3"]
+
+    coord_scoped = VpnCoordinator(
+        store=StateStore(tmp_path / "scoped"),
+        adapters={"aws-vpn-client": adapter},
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["1.1.1.1"],
+        scoped_resolvers_fn=lambda: scoped,
+        dns_probe_fn=lambda _ip, _host: True,
+    )
+    rep_scoped = coord_scoped.probe(req)
+    assert rep_scoped.verdict == "ready"
+    assert rep_scoped.dns_direct_ok is True
+    assert rep_scoped.dns_shadowed is False
+    assert not any("/etc/resolver/" in w for w in rep_scoped.warnings)
+
+
+def test_m5_discover_reports_unknown_tunnel_mode_and_separates_observe_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = argv[1]
+        if cmd == "list-profiles":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    [
+                        {"profile-name": "Corp Prod"},
+                        {"profile-name": "Split One", "split-tunnel": True},
+                        {"profile-name": "Full One", "split-tunnel": False},
+                    ]
+                ),
+                stderr="",
+            )
+        if cmd == "list-connections":
+            return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+    discovered = adapter.discover_profiles()
+    modes = {p["name"]: p["tunnel_mode"] for p in discovered}
+    assert modes == {
+        "Corp Prod": "unknown",
+        "Split One": "split",
+        "Full One": "full",
+    }
+
+    monkeypatch.setattr(vpn_cli.AwsVpnClientAdapter, "discover_profiles", lambda self: discovered)
+    monkeypatch.setattr(vpn_cli.AwsVpnClientAdapter, "is_installed", lambda self: True)
+    monkeypatch.setattr(
+        vpn_cli.TailscaleAdapter,
+        "discover_profiles",
+        lambda self: [
+            {
+                "name": "tailscale",
+                "provider": "tailscale",
+                "status": "Connected",
+                "observe_only": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(vpn_cli, "get_aws_client_version", lambda: "6.3.3")
+
+    assert vpn_cli.main(_parse_vpn_args(["discover", "--json"]), config_dir=tmp_path) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [p["name"] for p in payload["profiles"]] == ["Corp Prod", "Split One", "Full One"]
+    assert all(p["provider"] == "aws-vpn-client" for p in payload["profiles"])
+    assert payload["observe_only_providers"][0]["name"] == "tailscale"
+    assert payload["observe_only_providers"][0]["observe_only"] is True
+
+
+def test_m6_desktop_notification_gated_on_ownership_while_inbox_still_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.tui import notify as tui_notify
+
+    monkeypatch.setattr(tui_notify, "desktop_belongs_to_this_process", lambda report=False: False)
+    osascript_calls: list[list[str]] = []
+
+    def fail_if_called(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        osascript_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(vpn_probes.subprocess, "run", fail_if_called)
+
+    assert vpn_probes.send_desktop_notification("Title", "Body") is False
+    assert osascript_calls == []
+
+    ok = vpn_probes.notify_vpn_incident(tmp_path, "Title", "Body", "vpn:m6-test")
+    assert ok is True
+    assert osascript_calls == []
+    items, _ = NotificationStore(tmp_path).list_items(state="unread", session_id=VPN_SESSION_ID)
+    assert len(items) == 1
+    assert items[0]["key"] == "vpn:m6-test"
+
+
+def test_m7_coordinator_alerts_use_wire_vpn_catalogue(tmp_path: Path) -> None:
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    alerts: list[tuple[str, str, str]] = []
+    req = _make_req(session_timeout_hours=12.0, warn_before_expiry_minutes=60.0)
+
+    # needs_person alert uses wire.vpn.alert.needs_person.{title,body}
+    coord_fail = VpnCoordinator(
+        store=StateStore(tmp_path / "fail"),
+        adapters={
+            "aws-vpn-client": FakeAdapter(
+                [
+                    {"status": "NotConnected"},
+                    {"status": "NotConnected"},
+                    {"status": "WaitingForIdentity"},
+                ]
+            )
+        },
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: True,
+        sleep_fn=advance,
+        monotonic_fn=lambda: clock[0],
+    )
+    coord_fail.ensure(req, auth_timeout_s=1.0)
+    assert alerts[0] == (
+        "VPN sign-in needed: Corp Prod",
+        "Automatic SSO reconnect paused (MFA or sign-in required). Reconnect once to resume.",
+        "vpn:needs-person:corp-prod",
+    )
+
+    # expiring alert uses wire.vpn.alert.expiring.{title,body}
+    now = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.timezone.utc)
+    coord_exp = VpnCoordinator(
+        store=StateStore(tmp_path / "exp"),
+        adapters={
+            "aws-vpn-client": FakeAdapter(
+                [{"status": "Connected", "updated_at": "2026-11-30T00:30:00+00:00"}]
+            )
+        },
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        routes_fn=lambda: [("10.100/16", "utun5")],
+        resolvers_fn=lambda: ["10.100.0.2"],
+        scoped_resolvers_fn=lambda: [],
+        dns_probe_fn=lambda *_: True,
+        now_fn=lambda: now,
+    )
+    rep = coord_exp.probe(req)
+    assert coord_exp.check_pre_expiry_warning(req, rep) is True
+    assert alerts[1] == (
+        "VPN expiring soon: Corp Prod",
+        "About 30 minutes left before the server session timeout.",
+        "vpn:expiring:corp-prod",
+    )
+
+
+@pytest.mark.parametrize("subcmd", ["pause", "resume", "reset-breaker"])
+def test_minor1_control_commands_reject_unknown_profile(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    subcmd: str,
+) -> None:
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+
+    rc = vpn_cli.main(_parse_vpn_args([subcmd, "Unknown Profile", "--json"]), config_dir=tmp_path)
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "Unknown Profile" in payload["error"]
+    assert not (tmp_path / "vpn" / "state.json").exists()
+
+
+def test_minor2_stop_caffeinate_waits_after_kill() -> None:
+    events: list[str] = []
+
+    class StubbornCaff:
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            events.append("wait")
+            if events.count("wait") == 1:
+                raise subprocess.TimeoutExpired(cmd="caffeinate", timeout=2)
+            return -9
+
+        def kill(self) -> None:
+            events.append("kill")
+
+    vpn_service._stop_caffeinate(StubbornCaff())  # type: ignore[arg-type]
+    assert events == ["terminate", "wait", "kill", "wait"]
+
+
+def test_minor3_ownership_refusal_mentions_vpn_serve_not_wakes(tmp_path: Path) -> None:
+    refusal = vpn_install._ownership_refusal(tmp_path)
+    assert refusal is not None
+    assert "lop vpn serve" in refusal
+    assert "wakes" not in refusal.lower()
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 2 Delta Regressions (B1 timestamp, B2a lock-screen pause, B2b
+#     cross-process TMPDIR exclusion, M1 unmigrated config, M7 localized errors)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_malformed_updated_at_url_dropped_at_adapter_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    injected = "https://sso.example.com/callback?SAMLResponse=LEAK_TS_999"
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = argv[1]
+        if cmd == "get-connection-status":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "connection-status": "Connected",
+                        "latest-connection-attempt": {
+                            "updated-at": injected,
+                            "initiated-by": "User",
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if cmd == "list-connections":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "profile-name": "Corp Prod",
+                            "connection-status": "Connected",
+                            "latest-connection-attempt": {"updated-at": injected},
+                        },
+                        {
+                            "profile-name": "Eng Staging",
+                            "connection-status": "Connected",
+                            "last-updated-at": "2026-11-30T10:00:00Z",
+                        },
+                    ]
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+
+    obs = adapter.observe("Corp Prod")
+    assert obs["status"] == "Connected"
+    assert obs["updated_at"] is None
+
+    conns = adapter.list_connections()
+    assert conns[0]["updated-at"] is None
+    assert conns[1]["updated-at"] == "2026-11-30T10:00:00+00:00"
+
+    # End-to-end through doctor --json: connected_since is None and callback URL never leaks.
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.profiles"], "Corp Prod")
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+    )
+    monkeypatch.setattr(vpn_cli, "build_coordinator", lambda _root: coord)
+    monkeypatch.setattr(vpn_install, "service_state", lambda _cfg: "loaded")
+    monkeypatch.setattr(vpn_cli, "get_aws_client_version", lambda: "6.3.3")
+    monkeypatch.setattr(vpn_cli, "get_hid_idle_seconds", lambda: 60.0)
+    monkeypatch.setattr(vpn_cli, "is_screen_locked", lambda: False)
+    monkeypatch.setattr(vpn_cli, "get_scutil_primary_resolvers", lambda: [])
+
+    rc = vpn_cli.main(_parse_vpn_args(["doctor", "--json"]), config_dir=tmp_path)
+    assert rc == 0
+    raw_out = capsys.readouterr().out
+    assert "LEAK_TS_999" not in raw_out
+    assert "SAMLResponse" not in raw_out
+    payload = json.loads(raw_out)
+    assert payload["requirements"][0]["connected_since"] is None
+
+
+def test_b2a_pause_during_lock_screen_fn_blocks_request_connect(tmp_path: Path) -> None:
+    adapter = FakeAdapter([{"status": "NotConnected"}, {"status": "NotConnected"}])
+    store = StateStore(tmp_path)
+    coord_holder: list[VpnCoordinator] = []
+
+    def lock_screen_with_concurrent_pause() -> bool:
+        # Simulates `lop vpn pause` landing while lock_screen_fn is executing,
+        # BEFORE the serialized state-lock admission block enters.
+        coord_holder[0].set_paused("Corp Prod", True)
+        return False
+
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda *_: True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lock_screen_with_concurrent_pause,
+        sleep_fn=lambda _: None,
+    )
+    coord_holder.append(coord)
+
+    rep = coord.ensure(_make_req(), defer_while_active_s=20.0)
+    assert rep.verdict == "paused"
+    assert adapter.connect_calls == []
+    assert store.load()["profiles"]["Corp Prod"]["paused"] is True
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX /tmp per-user lock check")
+def test_b2b_cross_process_default_lock_excludes_across_different_tmpdirs(
+    tmp_path: Path,
+) -> None:
+    """Two subprocesses with distinct TMPDIR and config_dir contend on the default user lock."""
+    tmp_a = tmp_path / "tmp_a"
+    tmp_b = tmp_path / "tmp_b"
+    cfg_a = tmp_path / "cfg_a"
+    cfg_b = tmp_path / "cfg_b"
+    for d in (tmp_a, tmp_b, cfg_a, cfg_b):
+        d.mkdir(parents=True, exist_ok=True)
+
+    holder_code = (
+        "import sys; from pathlib import Path; "
+        "from local_operator.vpn.state import StateStore; "
+        "s = StateStore(Path(sys.argv[1])); "
+        "fh = s.acquire_lock(non_blocking=True); "
+        "print('ACQUIRED' if fh is not None else 'CONTENDED', flush=True); "
+        "sys.stdin.read(); "
+        "s.release_lock(fh)"
+    )
+    prober_code = (
+        "import sys; from pathlib import Path; "
+        "from local_operator.vpn.state import StateStore; "
+        "s = StateStore(Path(sys.argv[1])); "
+        "fh = s.acquire_lock(non_blocking=True); "
+        "print('ACQUIRED' if fh is not None else 'CONTENDED', flush=True); "
+        "s.release_lock(fh)"
+    )
+
+    env_a = dict(os.environ, TMPDIR=str(tmp_a), HOME=str(tmp_path / "home_a"))
+    env_b = dict(os.environ, TMPDIR=str(tmp_b), HOME=str(tmp_path / "home_b"))
+
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(cfg_a)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env_a,
+    )
+    try:
+        assert holder.stdout is not None
+        first_line = holder.stdout.readline().strip()
+        assert first_line == "ACQUIRED", f"unexpected holder output: {first_line!r}"
+
+        probe = subprocess.run(
+            [sys.executable, "-c", prober_code, str(cfg_b)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env_b,
+            check=True,
+        )
+        assert probe.stdout.strip() == "CONTENDED"
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.close()
+        try:
+            holder.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait(timeout=5)
+
+    # After holder releases the lock, process B with its own TMPDIR can acquire it.
+    after = subprocess.run(
+        [sys.executable, "-c", prober_code, str(cfg_b)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env_b,
+        check=True,
+    )
+    assert after.stdout.strip() == "ACQUIRED"
+
+
+def test_m1_enable_invalid_flags_does_not_migrate_unmigrated_config_yml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid flags or missing profiles must exit 2 BEFORE ConfigManager startup migration."""
+    # Unmigrated raw config.yml without `version:` or `values:` wrapper that
+    # ConfigManager(root) would rewrite if constructed prematurely.
+    config_file = tmp_path / "config.yml"
+    raw_unmigrated = "hosting: radient\nmodel_name: example\n"
+    config_file.write_text(raw_unmigrated, encoding="utf-8")
+    profiles_file = save_profile_metadata(
+        tmp_path, {"Existing": ProfileMetadata(expected_dns_server="10.1.0.2")}
+    )
+    before_config = config_file.read_bytes()
+    before_profiles = profiles_file.read_bytes()
+
+    monkeypatch.setattr(
+        vpn_cli,
+        "ConfigManager",
+        lambda _root: (_ for _ in ()).throw(AssertionError("ConfigManager must not be called")),
+    )
+
+    # 1. Invalid --cidr format uses generic RFC 1918 example (10.0.0.0/16) from wire.vpn.
+    rc1 = vpn_cli.main(
+        _parse_vpn_args(["enable", "Corp Prod", "--cidr", "10.0.0.0", "--json"]),
+        config_dir=tmp_path,
+    )
+    assert rc1 == 2
+    p1 = json.loads(capsys.readouterr().out)
+    assert p1["ok"] is False
+    assert "10.0.0.0/16" in p1["error"]
+    assert "10.64.0.0/16" not in p1["error"]
+
+    # 2. Invalid --timeout-hours rejected before ConfigManager.
+    rc2 = vpn_cli.main(
+        _parse_vpn_args(["enable", "Corp Prod", "--timeout-hours", "0", "--json"]),
+        config_dir=tmp_path,
+    )
+    assert rc2 == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 3. Missing profiles rejected before ConfigManager.
+    rc3 = vpn_cli.main(_parse_vpn_args(["enable", "--json"]), config_dir=tmp_path)
+    assert rc3 == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    assert config_file.read_bytes() == before_config
+    assert profiles_file.read_bytes() == before_profiles
