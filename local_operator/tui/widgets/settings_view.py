@@ -62,7 +62,6 @@ from local_operator.i18n.keys import tui_settings_view as _sv
 from local_operator.i18n.keys import tui_settings_view_chrome as _svc
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.keys import tui_sound as _sound_keys
-from local_operator.i18n.keys import wire_vpn as _vpn_keys
 from local_operator.i18n.messages import Msg, _namespace_for
 from local_operator.i18n.text import active_locale, register_refresh, tr, tr_record
 from local_operator.settings_io import Kind, Scope, Section, Setting
@@ -86,7 +85,6 @@ from local_operator.tui.widgets.transcript import wrap_cells
 
 _t = display_tr("tui.small")
 _t_sound = display_tr("tui.sound")
-_t_vpn = display_tr("wire.vpn")
 _raw_t = tr("tui.small")
 _record_t = tr_record("tui.small")
 # This view's residual chrome (too-short notice, section scope tag, cascade add
@@ -5915,10 +5913,12 @@ class SettingsView(Vertical):
 
             vpn = VpnSettings.from_values(self._manager.get_config().values)
             if vpn.enabled and not vpn.profile_list():
-                # Two localized facts, not a new sentence or a replacement for
-                # the persisted switch. Both rows remain editable in any order.
-                profiles = _t_vpn(_vpn_keys.profiles_label())
-                inactive = _t_vpn(_vpn_keys.enabled_choice_false_description())
+                # Paint the registry's live copy, keeping its two localized
+                # facts without replacing the persisted switch or owning its keys.
+                profiles = _paint(settings_io.BY_KEY["vpn.profiles"].label, source_locale="en")
+                enabled = settings_io.BY_KEY["vpn.enabled"]
+                off = next(choice for choice in enabled.choices if choice.value is False)
+                inactive = _paint(off.description, source_locale="en")
                 return f"{profiles}: 0 · {inactive}"
             return ""
         if setting.key != "session.cleanup.enabled":
