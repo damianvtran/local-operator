@@ -215,7 +215,9 @@ describe("a user message inside a condensed turn", () => {
 describe("a user message that is not condensed", () => {
 	it("is full text with no clamp and no control while its turn is live", () => {
 		const { container } = render(<Transcript pid="s" entries={settledTurn(LONG)} streaming />);
-		expect(container.querySelector("[data-condensed-turn]")).toBeNull();
+		// Single-tier condensing condenses tool #1 immediately even while live,
+		// but the user's own prompt stays full-text and unclamped during a live turn.
+		expect(container.querySelector("[data-condensed-turn]")).not.toBeNull();
 		expect(clampOf(userText(container))).toBe(0);
 		expect(showMore()).toBeNull();
 		expect(showLess()).toBeNull();

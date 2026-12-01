@@ -37,7 +37,6 @@ import {
 	type SegmentSpan,
 	type TriggerKind,
 	type TurnCycle,
-	boundaryKindOf,
 	isQuietTurnCall,
 	isQuietTurnClose,
 	isTerminalMarker,
@@ -53,19 +52,22 @@ import {
 	type HubReceipt,
 	EMPTY_SENDER,
 	isImageGenTool,
+	isMusicGenTool,
+	musicJobIdOf,
 	peerIdentity,
+	peerName,
 } from "./condense-predicates";
 import type { FoldableAction, FoldCountSegment } from "./condense-fold";
-import { bridgeOpOf, foldCountSegments, foldSummary, workedSeconds, workedSecondsOf } from "./condense-fold";
+import { actionClass, bridgeOpOf, foldCountSegments, foldSummary, workedSeconds, workedSecondsOf } from "./condense-fold";
 export function staysVisibleWhileCollapsed(record: CondenseRecord): boolean {
 	/*
-	 * THE PIN LIST IS THE BOUNDARY VOCABULARY (`boundaryKindOf`): the same
-	 * predicate the classifier reads to decide a turn is over, so a marker that
-	 * ends a turn is always also a marker that stays on screen - the two rules
-	 * used to be copies, and the `closed`/`retired` receipts were the case that
-	 * could have drifted between them.
+	 * Terminal markers stay visible while collapsed; mid-turn context compaction
+	 * rolls cleanly inside its enclosing tool group instead of splitting
+	 * `[tool 1, compaction, tool 2]` into two bars. Standalone post-answer
+	 * compaction stays visible via `isStatementRow`, and expanded tool groups
+	 * still show the compaction row in flat chronological order.
 	 */
-	return boundaryKindOf(record) !== null;
+	return isTerminalMarker(record);
 }
 
 /**
@@ -101,6 +103,7 @@ export function runIsCondensed(
 		return run.segments.some(
 			(s) =>
 				s.collapsed &&
+				!s.focusHeld &&
 				!s.facts.partial &&
 				s.stampTs !== null &&
 				s.stampTs === run.stampTs &&
@@ -108,7 +111,8 @@ export function runIsCondensed(
 		);
 	}
 	return run.segments.some(
-		(segment) => segment.collapsed && !openRuns?.has(segment.key),
+		(segment) =>
+			segment.collapsed && !segment.focusHeld && !openRuns?.has(segment.key),
 	);
 }
 
@@ -269,7 +273,9 @@ function quietFamilyOf(trigger: TriggerKind): QuietGroupFamily | null {
  */
 function groupSplitterOf(record: CondenseRecord): boolean {
 	if (record.kind === "user") return true;
+	if (record.kind === "compaction") return true;
 	if (staysVisibleWhileCollapsed(record)) return true;
+	if (ownsDetachedMusicJob(record)) return true;
 	return record.kind === "assistant" && paintsSomething(record);
 }
 
@@ -315,13 +321,35 @@ function isInternalEpisodeOrigin(record: CondenseRecord): boolean {
 
 /** Both turn and action folds must retain actual material owners inline. */
 export function ownsMaterialArtifact(record: CondenseRecord): boolean {
-	// Existing wire media owns its surface independently of receipt metadata.
-	// In particular, an incoming card's attachment_count cannot absorb a
-	// channel_history screenshot into a closed internal-action disclosure.
-	if ((record.kind === "tool" || record.kind === "custom") && (record.images?.length || record.videos?.length)) return true;
+	if (record.kind === "custom" && (record.images?.length || record.videos?.length)) {
+		return true;
+	}
+	if (record.kind !== "tool") return false;
 	// Before output bytes exist, the generating card already owns loading/error
 	// and cancellation UI; keep ALL phases, not only successful picture rows.
-	return record.kind === "tool" && isImageGenTool(record.toolName);
+	if (isImageGenTool(record.toolName)) return true;
+	if (ownsDetachedMusicJob(record)) return true;
+	// Non-picture media (video/audio) stays pinned inline because collapsed
+	// tool-group thumbnail strips preview pictures only. Picture-only tool calls
+	// (e.g. `read` inspecting an image) roll cleanly into their tool group.
+	if (record.videos?.length) return true;
+	return false;
+}
+
+/** A music call that registered a detached job stays inline in every run. */
+export function ownsDetachedMusicJob(record: CondenseRecord): boolean {
+	return (
+		record.kind === "tool" &&
+		isMusicGenTool(record.toolName) &&
+		musicJobIdOf(record.details) !== null
+	);
+}
+
+/** Whether a record may join an action fold (`foldRuns` parity contract). */
+export function isTraceFoldable(record: CondenseRecord): boolean {
+	if (record.kind !== "tool") return false;
+	if (isMusicGenTool(record.toolName) && record.phase !== "done") return false;
+	return !isQuietTurnCall(record) && !ownsDetachedMusicJob(record);
 }
 
 function internalEpisodeBoundary(record: CondenseRecord): boolean {
@@ -347,16 +375,21 @@ function internalEpisodeBoundary(record: CondenseRecord): boolean {
 	// FoldMedia is picture-only. Retain the actual artifact row/player inline,
 	// including videos, rather than substitute a thumbnail or hide its payload.
 	if (ownsMaterialArtifact(record)) return true;
-	if (record.kind === "notice" || record.kind === "custom")
+	if (record.kind === "custom") {
+		if (record.level === "error") return true;
+		// Non-error `hub_message` rows (including `expectsReply: true`,
+		// `steer: true`, or legacy rows without `receipt`) roll up inside their
+		// tool group instead of splitting a continuous tool run into alternating
+		// bars and hub notices. Error-level session incidents remain pinned above.
+		if (record.customType === "hub_message") return false;
 		return !isInternalEpisodeOrigin(record);
-	if (record.kind === "tool")
-		return (
-			record.toolName === "ask" ||
-			isFailedCall(record) ||
-			record.stopped === true ||
-			record.neverSent === true ||
-			(record.notRunReason !== undefined && record.notRunReason !== null)
-		);
+	}
+	if (record.kind === "notice") return !isInternalEpisodeOrigin(record);
+	// Failed, stopped, or never-sent tool calls roll up cleanly inside their
+	// tool group (staying visibly marked in red when expanded) rather than
+	// popping out and splitting the group; only interactive `ask` tools stay
+	// pinned as boundaries (material artifacts are already handled above).
+	if (record.kind === "tool") return record.toolName === "ask";
 	return staysVisibleWhileCollapsed(record);
 }
 
@@ -799,6 +832,36 @@ export type TurnSummaryFacts = {
 	 */
 	countUnits: FoldCountSegment[];
 	/**
+	 * Raw summed tool durations (seconds) even when `< 1s` or head-cut, used
+	 * to seed the live elapsed timer on rejoin without fabricating a settled
+	 * `durationS` claim.
+	 */
+	rawWorkedS: number | null;
+	/** Chronological, case-insensitively deduplicated normalized tool intents. */
+	intents: string[];
+	/** Latest in-flight tool in this span (running > composing > queued), or null. */
+	activeTool: ActiveToolFacts | null;
+	/** Number of tool rows currently composing in this span. */
+	inFlightComposingCount: number;
+	/**
+	 * When every action in this span shares one known class (`files`, `commands`,
+	 * `edits`, `web`, `searches`, `delegated`), its family and count so the
+	 * settled header can render localized past-tense prose.
+	 */
+	singleFamily: {
+		family: "files" | "searches" | "commands" | "edits" | "web" | "delegated";
+		count: number;
+	} | null;
+	/** Display name for a single incoming peer/hub receipt span, or null. */
+	receiptSender: string | null;
+	/**
+	 * Honest epoch-ms start anchor for the active tool-group elapsed clock:
+	 * unified `Math.min` across every non-quiet tool's best start (`startedAt`
+	 * -> `endedAt - durationS` -> `ts - durationS` -> `ts`), falling back to
+	 * earliest row `ts`; `null` when head-cut (`!headLoaded`) or undated.
+	 */
+	activeStartedAtMs: number | null;
+	/**
 	 * The quiet group this span IS, when it is one (design §5, rev 2): the bar over
 	 * a run of delivery receipts states the family's plural word, the count and the
 	 * receipt span instead of the ordinary duration/action clauses — see
@@ -812,6 +875,14 @@ export type TurnSummaryFacts = {
 	 * arithmetic; the group's facts live on the segment the bar stands for.
 	 */
 	group: QuietGroup | null;
+};
+
+export type ActiveToolFacts = {
+	toolName: string;
+	intent: string | null;
+	phase: "composing" | "queued" | "running";
+	summary: string;
+	op: string;
 };
 
 /**
@@ -1021,10 +1092,28 @@ export type SegmentPlan = {
 	/** Receipt-origin presentation facts; separate from shared QuietGroup >=2. */
 	internal?: InternalEpisodeFacts | null;
 	/**
-	 * Whether this bar renders (the run condenses AND the focus hold did not stand
-	 * this span open). False means its rows are simply drawn in place.
+	 * Whether this bar renders. False means its rows are simply drawn in place.
 	 */
 	collapsed: boolean;
+	/**
+	 * Whether this specific bar is the live, pulsing tail of an executing turn
+	 * (`segmentActive`: shimmer + live elapsed timer after 10s).
+	 */
+	active: boolean;
+	/**
+	 * Whether the enclosing turn is still in-flight (not yet finished with a
+	 * settled closing answer or stopped). An earlier settled bar inside a still-
+	 * running turn (`active === false && turnActive === true`) renders dimmed
+	 * with no shimmer/timer while keeping its present-tense latest intent until
+	 * the turn finishes.
+	 */
+	turnActive: boolean;
+	/**
+	 * True when keyboard focus sits inside this segment while not explicitly
+	 * opened in `openRuns`: the bar stays mounted in its open state rather than
+	 * tearing down its chrome.
+	 */
+	focusHeld?: boolean;
 	/**
 	 * The turn's ONE stamp, when this bar is the one that carries it: the answer's
 	 * instant, on the run's SOLE pre-answer bar (a bar that states the turn's whole
@@ -1293,6 +1382,25 @@ export function collapsePlan(
 		 * the loaded edge (`!headLoaded`), never for a span inside the page.
 		 */
 		olderRowsExist?: boolean;
+		/**
+		 * Whether the pane is actively executing a live turn right now — distinct
+		 * from `live` (which stays true while parked on a reader gate) and from
+		 * `watchedRunId` (which latches across transient streaming dips). When
+		 * omitted, defaults to `live`.
+		 */
+		activeTurn?: boolean;
+		/**
+		 * Whether active shimmer presentation is suppressed because the pane is
+		 * parked on a reader gate (`blocking !== null`) or disconnected.
+		 */
+		activeBlocked?: boolean;
+		/**
+		 * Optional surface-specific inline pin hook (mirrors Python's `pin_extra`).
+		 * Relay Web uses this to keep media-generating cards (`ownsMaterialArtifact`,
+		 * since Relay Web carries no thumbnail strip) and bang-mode `user_run` rows
+		 * inline. Defaults to undefined so Desktop parity stays exact.
+		 */
+		pinExtra?: (record: CondenseRecord) => boolean;
 	},
 ): CollapsePlan {
 	dbgCollapsePlanCalls.count += 1;
@@ -1309,6 +1417,8 @@ export function collapsePlan(
 	const focusHold = options.focusHold ?? null;
 	const openRuns = options.openRuns ?? NO_OPEN_RUNS;
 	const watchedRunId = options.watchedRunId ?? null;
+	const activeTurnOption = options.activeTurn ?? options.live;
+	const activeBlockedOption = options.activeBlocked === true;
 	return {
 		runs: runs.map((run, index) =>
 			planRun(
@@ -1332,6 +1442,9 @@ export function collapsePlan(
 				index === runs.length - 1 &&
 					watchedRunId !== null &&
 					runHoldsRowId(rows, run, watchedRunId),
+				index === runs.length - 1 && activeTurnOption,
+				index === runs.length - 1 && activeBlockedOption,
+				options.pinExtra,
 			),
 		),
 	};
@@ -1375,6 +1488,79 @@ function segmentGap(first: Row, precededByVisibleRow: boolean): Row["gap"] {
 	return precededByVisibleRow && first.gap === "trace" ? "item" : first.gap;
 }
 
+const INTENT_WHITESPACE_RUN = /\s+/g;
+const INTENT_TRAILING_PUNCTUATION = /[.…:]+$/;
+
+/**
+ * Normalizes a model intent phrase without altering tense or breaking locales:
+ * collapses internal whitespace, trims, and strips trailing `.`, `…`, or `:`.
+ */
+export function normalizeIntent(raw: string | null | undefined): string | null {
+	if (typeof raw !== "string") return null;
+	const collapsed = raw.replace(INTENT_WHITESPACE_RUN, " ").trim();
+	if (!collapsed) return null;
+	const stripped = collapsed.replace(INTENT_TRAILING_PUNCTUATION, "").trim();
+	return stripped.length > 0 ? stripped : null;
+}
+
+/**
+ * Chronologically ordered, case-insensitively deduplicated normalized intents.
+ */
+export function dedupeIntents(
+	rawIntents: readonly (string | null | undefined)[],
+): string[] {
+	const seen = new Set<string>();
+	const unique: string[] = [];
+	for (const raw of rawIntents) {
+		const normalized = normalizeIntent(raw);
+		if (!normalized) continue;
+		const folded = normalized.toLowerCase();
+		if (seen.has(folded)) continue;
+		seen.add(folded);
+		unique.push(normalized);
+	}
+	return unique;
+}
+
+function isInFlightToolPhase(
+	phase: string | undefined,
+): phase is "composing" | "queued" | "running" {
+	return phase === "running" || phase === "composing" || phase === "queued";
+}
+
+function singleReceiptSenderOf(rows: readonly Row[]): string | null {
+	let found: string | null = null;
+	let receiptCount = 0;
+	for (const row of rows) {
+		const rec = row.record;
+		if (rec.kind === "peer") {
+			receiptCount += 1;
+			if (receiptCount > 1) return null;
+			const { name } = peerName({ ...EMPTY_SENDER, ...(rec.sender ?? {}) });
+			found = name || null;
+		} else if (
+			rec.kind === "custom" &&
+			(rec.customType === "hub_message" ||
+				rec.customType === "team_bridge_message")
+		) {
+			receiptCount += 1;
+			if (receiptCount > 1) return null;
+			const label =
+				typeof rec.receipt?.label === "string" ? rec.receipt.label.trim() : "";
+			const senderName = peerName({
+				...EMPTY_SENDER,
+				...(rec.receipt?.sender ?? {}),
+			}).name;
+			found = label || senderName || null;
+		} else if (isInternalEpisodeOrigin(rec) || isQuietGroupTrigger(rec)) {
+			receiptCount += 1;
+			if (receiptCount > 1) return null;
+			found = null;
+		}
+	}
+	return receiptCount === 1 ? found : null;
+}
+
 function factsOf(
 	rows: readonly Row[],
 	options: {
@@ -1397,21 +1583,123 @@ function factsOf(
 		(row) => !(row.record.kind === "tool" && isQuietTurnCall(row.record)),
 	);
 	const actions: FoldableAction[] = [];
+	const rawIntents: (string | null | undefined)[] = [];
+	let latestRunning: Extract<CondenseRecord, { kind: "tool" }> | null = null;
+	let latestComposing: Extract<CondenseRecord, { kind: "tool" }> | null = null;
+	let latestQueued: Extract<CondenseRecord, { kind: "tool" }> | null = null;
+	let inFlightComposingCount = 0;
 	let failed = 0;
 	let firstFailedId: string | null = null;
+	let family: "files" | "searches" | "commands" | "edits" | "web" | "delegated" | null = null;
+	let familyMixed = false;
+	let earliestToolStart: number | null = null;
+	let earliestRowTs: number | null = null;
 	for (const row of workRows) {
+		if (
+			typeof row.record.ts === "number" &&
+			Number.isFinite(row.record.ts) &&
+			row.record.ts > 0
+		) {
+			earliestRowTs =
+				earliestRowTs === null
+					? row.record.ts
+					: Math.min(earliestRowTs, row.record.ts);
+		}
 		if (row.record.kind !== "tool") continue;
+		/*
+		 * Compute ONE earliest tool start across every non-quiet tool row via
+		 * `Math.min` so Tool #2's live `startedAt` never shadows Tool #1's
+		 * finished start. Per tool, prefer explicit `startedAt`, else derived
+		 * `endedAt - durationS`, else `ts - durationS`, else `ts`.
+		 */
+		let toolStart: number | null = null;
+		if (
+			typeof row.record.startedAt === "number" &&
+			Number.isFinite(row.record.startedAt) &&
+			row.record.startedAt > 0
+		) {
+			toolStart = row.record.startedAt;
+		} else if (
+			typeof row.record.endedAt === "number" &&
+			Number.isFinite(row.record.endedAt) &&
+			row.record.endedAt > 0 &&
+			typeof row.record.durationS === "number" &&
+			Number.isFinite(row.record.durationS) &&
+			row.record.durationS >= 0
+		) {
+			const derivedStart =
+				row.record.endedAt - Math.round(row.record.durationS * 1000);
+			if (derivedStart > 0) toolStart = derivedStart;
+		} else if (
+			typeof row.record.ts === "number" &&
+			Number.isFinite(row.record.ts) &&
+			row.record.ts > 0
+		) {
+			if (
+				typeof row.record.durationS === "number" &&
+				Number.isFinite(row.record.durationS) &&
+				row.record.durationS >= 0
+			) {
+				const derivedFromTs =
+					row.record.ts - Math.round(row.record.durationS * 1000);
+				toolStart = derivedFromTs > 0 ? derivedFromTs : row.record.ts;
+			} else {
+				toolStart = row.record.ts;
+			}
+		}
+		if (toolStart !== null) {
+			earliestToolStart =
+				earliestToolStart === null
+					? toolStart
+					: Math.min(earliestToolStart, toolStart);
+		}
+		rawIntents.push(row.record.intent);
+		if (row.record.phase === "running") {
+			latestRunning = row.record;
+		} else if (row.record.phase === "composing") {
+			latestComposing = row.record;
+			inFlightComposingCount += 1;
+		} else if (row.record.phase === "queued") {
+			latestQueued = row.record;
+		}
 		const failedHere = isFailedCall(row.record);
+		const name = ledgerName(row.record);
+		const cls = actionClass(name);
+		if (cls === null) {
+			familyMixed = true;
+		} else if (family === null) {
+			family = cls;
+		} else if (family !== cls) {
+			familyMixed = true;
+		}
 		/* The op rides along so the turn bar splits `bridge` the way the fold
 		   group beside it does (the desktop's `toolOp` at the same site; the
 		   condense parity fixture's `Bp` cases pin it). */
-		actions.push({ name: ledgerName(row.record), failed: failedHere, op: bridgeOpOf(row) });
+		actions.push({ name, failed: failedHere, op: bridgeOpOf(row) });
 		if (failedHere) {
 			failed += 1;
 			firstFailedId ??= row.record.id;
 		}
 	}
 	const worked = workedSeconds(workRows);
+	const chosenActive = latestRunning ?? latestComposing ?? latestQueued;
+	const activeTool: ActiveToolFacts | null =
+		chosenActive !== null && isInFlightToolPhase(chosenActive.phase)
+			? {
+					toolName: chosenActive.toolName,
+					intent: chosenActive.intent ?? null,
+					phase: chosenActive.phase,
+					summary:
+						chosenActive.phase === "running"
+							? (chosenActive.summary ?? "")
+							: "",
+					op: bridgeOpOf({ record: chosenActive, gap: "trace", closesTurn: false }),
+				}
+			: null;
+	const singleFamily =
+		actions.length > 0 && !familyMixed && family !== null
+			? { family, count: actions.length }
+			: null;
 	return {
 		/*
 		 * Shown iff the span's calls reported at least a second - never a `0s`
@@ -1422,6 +1710,7 @@ function factsOf(
 		 */
 		durationS:
 			options.headLoaded && worked !== null && worked >= 1 ? worked : null,
+		rawWorkedS: worked,
 		actions: actions.length,
 		/*
 		 * The count is a MINIMUM for exactly the reason the duration is absent: the
@@ -1433,6 +1722,17 @@ function factsOf(
 		firstFailedId,
 		title: actions.length > 0 ? foldSummary(actions) : null,
 		countUnits: actions.length > 0 ? foldCountSegments(actions) : [],
+		intents: dedupeIntents(rawIntents),
+		activeTool,
+		inFlightComposingCount,
+		singleFamily,
+		receiptSender:
+			actions.length === 0 && (options.group ?? null) === null
+				? singleReceiptSenderOf(workRows)
+				: null,
+		activeStartedAtMs: options.headLoaded
+			? (earliestToolStart ?? earliestRowTs)
+			: null,
 		group: options.group ?? null,
 	};
 }
@@ -1783,6 +2083,9 @@ function planRun(
 	 * liveness dip or re-entry cannot move its hide set.
 	 */
 	watched = false,
+	activeTurn = live,
+	activeBlocked = false,
+	pinExtra?: (record: CondenseRecord) => boolean,
 ): RunCollapsePlan {
 	const runRows = rows.slice(run.openingIndex, run.endIndex + 1);
 	const records = runRows.map((row) => row.record);
@@ -1872,6 +2175,38 @@ function planRun(
 				fact?.openingUserId != null &&
 				rows[run.openingIndex]?.record.id === fact.openingUserId;
 	const internalContext = internalEpisodePins(records);
+	// Lone opening receipt safety rule (R1-B2): when a run opens directly on an
+	// internal-origin receipt (no user row, no older rows above the window, no
+	// settled closing answer, and strictly < 2 receipts before the first
+	// boundary), pin that opening receipt inline so a failed job verdict or
+	// opening peer request stays visible while any following tools condense
+	// cleanly beneath it.
+	let openingReceiptPin: CondenseRecord | null = null;
+	if (
+		!run.opensWithUserRow &&
+		!olderRowsExist &&
+		run.closingAnswerId === null &&
+		run.quietCloseId === null &&
+		records.length > 0 &&
+		isInternalEpisodeOrigin(records[0])
+	) {
+		let openingReceipts = 0;
+		for (let i = 0; i < records.length; i += 1) {
+			const rec = records[i];
+			if (
+				staysVisibleWhileCollapsed(rec) ||
+				internalEpisodeBoundary(rec) ||
+				rec.kind === "user" ||
+				(rec.kind === "assistant" && rec.streaming !== true)
+			) {
+				break;
+			}
+			if (isInternalEpisodeOrigin(rec)) openingReceipts += 1;
+		}
+		if (openingReceipts < 2) {
+			openingReceiptPin = records[0];
+		}
+	}
 	const partition = partitionRun(records, {
 		from,
 		paints: paintsSomething,
@@ -1881,10 +2216,19 @@ function planRun(
 		 * (`internalEpisodeBoundary`), never for every run: an ordinary human turn
 		 * still folds its pictures under its own bar with the strip, which is the
 		 * base behaviour six ruled design/UX tests pin. Pinning them globally
-		 * stopped those runs collapsing at all.
+		 * stopped those runs collapsing at all. The one exception is a detached
+		 * music job (`ownsDetachedMusicJob`) and an in-flight music generation
+		 * call before its `job_id` arrives: neither has a strip to fall back on.
 		 */
 		pinned: (record) =>
-			staysVisibleWhileCollapsed(record) || internalContext.pins.has(record),
+			staysVisibleWhileCollapsed(record) ||
+			internalContext.pins.has(record) ||
+			openingReceiptPin === record ||
+			ownsDetachedMusicJob(record) ||
+			(record.kind === "tool" &&
+				isMusicGenTool(record.toolName) &&
+				record.phase !== "done") ||
+			(pinExtra !== undefined && pinExtra(record)),
 		mode,
 	});
 	// Reuse authoritative RESPONSE closes for old-core rows without a V4 stop
@@ -1946,92 +2290,35 @@ function planRun(
 	const preAnswerCount = partition.segments.filter(
 		(span) => answerAt === null || span.to < answerAt,
 	).length;
-	const collapsible =
-		partition.segments.length > 0 &&
-		(run.opensWithUserRow ||
-			run.closingAnswerId !== null ||
-			/*
-			 * The quiet close is the third closing anchor (design §5(b)): a run that
-			 * handed nothing over still ended, and the gate exists precisely so a run
-			 * with its closing anchor in the list may condense from the loaded span.
-			 * It rides its OWN field, never `closingAnswerId` - see `TurnRun`.
-			 */
-			run.quietCloseId !== null);
 	/*
-	 * Rows at or after this index belong to the cycle still being written; -1
-	 * means nothing is in flight (the pane is not live), so every span may condense.
-	 * `settledAt` is the same reading BEFORE the +1 (the run's last settled row,
-	 * -1 when there is none), kept beside it because the group exemption below
-	 * reads it directly.
-	 *
-	 * THE SETTLE LATCH ANCHORS THE READING FOR A WATCHED RUN. `live` here is the
-	 * pane's instantaneous flag, and it dips mid-turn at tool-segment boundaries
-	 * (see `collapsePlan`'s `watchedRunId` option): a dip read as "the turn is
-	 * over" condensed every span, and the return expanded the in-flight ones
-	 * again - the fold/unfold alternation the operator reported when steering.
-	 * A run this pane has watched being written keeps its settledness reading in
-	 * BOTH directions of the flag, so `live: true` and `live: false` produce the
-	 * same plan for it; the flag still decides for every run the pane has NOT
-	 * watched (a fresh open, a finished transcript), which is what keeps the
-	 * idle-residual shape (R2) exactly as it was.
+	 * Single-tier immediate condensing: every run with at least one hidden
+	 * segment is eligible to condense, even on a head-cut run whose closing
+	 * answer has been superseded by new live work. Head-cut duration honesty is
+	 * still enforced per segment via `headLoaded` / `partial: !headLoaded`.
 	 */
-	const anchored = live || watched || runStatesItsOwnLiveness(records);
+	const collapsible = partition.segments.length > 0;
+	const anchored =
+		live || activeTurn || watched || runStatesItsOwnLiveness(records);
 	const settledAt = anchored ? settledCloseOf(records, partition.cycles) : -1;
 	const liveFrom = anchored ? settledAt + 1 : -1;
-
 	/*
-	 * THE ONE SPAN THE FACTS CAN COMPLETE. Only a span that OPENS at the loaded
-	 * edge is a fragment: its rows above are off-page, while every other span
-	 * begins and ends inside the loaded page and is therefore exact already.
-	 * Recorded during the map rather than searched for afterwards, so the flag the
-	 * segment was built with and the span this block patches cannot drift apart.
+	 * Distinguish segmentActive (`activeHere`) from enclosing `turnActive`
+	 * (`runTurnActive`): while the enclosing tail turn is still in flight
+	 * (including across mid-turn commentary, a pinned artifact, or a paused
+	 * approval gate where `activeBlocked` suppresses the shimmer/timer), tool
+	 * groups in that open cycle render dimmed without shimmer/timer while
+	 * retaining their present-tense intent until the turn finishes and
+	 * transitions strictly to past tense.
 	 */
+	const runTurnActive =
+		run.endIndex === rows.length - 1 &&
+		(activeTurn || runStatesItsOwnLiveness(records));
 
-	// Ordinary presentation slots survive a focus hold: otherwise the reader's
-	// focus makes its bar temporarily loose and incorrectly grants the live
-	// episode a second slot. Record pre-focus eligibility, not every loose tail.
-	const ordinarySlots = new Set<number>();
 	const segments: SegmentPlan[] = partition.segments.map(
 		(span: SegmentSpan, i): SegmentPlan => {
 			const segRows = runRows.slice(span.from, span.to + 1);
 			const afterAnswer = answerAt !== null && span.from > answerAt;
-			/*
-			 * A span whose head is the LOADED EDGE - the run's first span - states no
-			 * duration, and it is the one the facts complete; every other span states the
-			 * worked time of ITS OWN rows, so the pre-answer bars add up to the foot's
-			 * figure.
-			 *
-			 * THE EDGE IS `from`, NOT 0. `from` is where the run's hidden rows start - 0
-			 * for a run whose head is off-page, 1 for one whose opening user row is on
-			 * hand - and the two agree only while `headLoadedIsTheRunsOwn` is true. A
-			 * page that begins at a STEER (clarity 2) opens with a user row the model
-			 * excludes, so the span that needs the facts starts at 1: testing for 0 there
-			 * would leave the fragment looking whole, which is the defect this rule was
-			 * added for.
-			 */
 			const headLoaded = !(span.from === from && !headLoadedIsTheRunsOwn);
-			/*
-			 * THE GROUP, when this span is one (design §5): >= 2 delivery receipts
-			 * with nothing the reader can see between them. `spanHeadLoaded` is the
-			 * span's own head-cut verdict just computed, and `open` states whether a
-			 * LATER visible row exists anywhere in the load: only the conversation's
-			 * last run can grow from its tail, so only there can the group still grow.
-			 */
-			/*
-			 * THE SETTLE LATCH REACHES THE EPISODE FACTS (settle-latch convergence
-			 * round, 2026-10-17). These arguments were the pane's raw flag, and a
-			 * dip mid-cycle flipped both facts: the one-bar gate below stopped
-			 * suppressing (a SECOND bar flashed in and the re-entry took it back)
-			 * and `live`/`unsettled` moved on the plan - a painted change for the
-			 * run the latch protects. `anchored` is the reading the settledness
-			 * lines above already take (`live || watched`): for the watched run
-			 * the facts stop reading the flag, so any number of liveness
-			 * transitions reach the same plan; for every OTHER run `anchored ===
-			 * live` and a dip does what it always did (the R2 residual). The
-			 * `span.to >= liveFrom` half stays because settlement moves it: once
-			 * a settled close lands beyond the episode it reads false in EVERY
-			 * pass, which is what lets the gate stop and the bar arrive.
-			 */
 			const internal = internalEpisodeOf(
 				records,
 				span,
@@ -2049,22 +2336,8 @@ function planRun(
 				open:
 					span.to === records.length - 1 && run.endIndex === rows.length - 1,
 			});
-			/*
-			 * The key's rule (and the aliasing it prevents) is `SegmentPlan.key`'s. ONE
-			 * span can receive APPENDED rows - the one ending at the newest run's end,
-			 * because live rows land at the bottom - and it is named for its FIRST row
-			 * (`qg:<that row>`), the same row `quietGroupOfSegment` names a group for
-			 * (design round F3): the below-minimum span and the group it grows into
-			 * then share the key, so the reader's expansion survives the transition
-			 * and the settle announcement does not fire a second time for one bar. A
-			 * span that can grow UPWARD (a page landing above the loaded head) keeps
-			 * the visible-anchor rule: its first row is exactly what moves.
-			 */
 			const appendable =
 				span.to === runRows.length - 1 && run.endIndex === rows.length - 1;
-			// Initially bounded spans keep the visible anchor contract. A live episode
-			// already opened by the reader keeps its old qg key through the transcript's
-			// bounded overlap transfer; don't rename every settled span to solve that.
 			const key = appendable
 				? `qg:${segRows[0].record.id}`
 				: `seg:${
@@ -2073,63 +2346,85 @@ function planRun(
 							: (runRows[span.to + 1] ?? segRows[segRows.length - 1]).record.id
 					}`;
 
-			/*
-			 * THE LABEL'S DECISION, THEN ITS WORD (`SegmentLabelKind`). A span the
-			 * model leaves nameless but which is a receipt episode opening on a notice
-			 * still reads `Job result` - the arm is the episode's own origin, so it
-			 * belongs beside the other kinds rather than in the renderer.
-			 */
 			const labelKind: SegmentLabelKind | null =
 				segmentLabelKind(records, partition.cycles, span, group) ??
 				(internal !== null && records[span.from].kind === "notice"
 					? { kind: "job" }
 					: null);
 			const label = labelWordOf(labelKind);
-			/*
-			 * Only positive receipt-origin spans may compact while live. Settlement
-			 * is a lifecycle fact, not permission to show private work loosely.
-			 * A peer landing in unanswered human work does not change that work's
-			 * presentation, and arbitrary tool-only suffixes never earn this rule.
-			 */
-			const groupKeepsItsBar =
-				internal !== null && group !== null && settledAt >= span.from;
-			const foldEligible =
-				(collapsible || internal !== null) &&
-				(liveFrom < 0 ||
-					span.to < liveFrom ||
-					groupKeepsItsBar ||
-					internal !== null);
 			const facts = factsOf(segRows, {
 				partial: !headLoaded,
 				headLoaded,
 				group,
 			});
 			/*
-			 * A SPAN WITH NOTHING TO SHOW IS NOT A BAR. `factsOf` excludes the quiet
-			 * call from the count, so a span that holds only a settled `no_reply`
-			 * (a peer-triggered turn that ended silently, whose opener record has
-			 * not - or not yet, on the live path - landed ahead of it) states no
-			 * label, no duration and no actions: a bare check and chevron over rows
-			 * that paint nothing. It stays loose, where those rows are invisible, and
-			 * it does so the same way live and on reload because it reads only the
-			 * span's own facts. A labelled bar, a group and an episode are untouched.
+			 * Lone opening receipt safety rule: if a span holds ZERO tool rows, has
+			 * NO preceding settled answer in the run, and has only 1 receipt
+			 * (`receipts < 2`), keep it uncondensed inline so a session opening with
+			 * a lone failed `job_result` or peer request still paints its content.
+			 * As soon as >=1 tool row, a preceding settled answer, or >=2 receipts
+			 * exist, it condenses immediately.
 			 */
+			let hasSettledAnswerBefore = false;
+			for (let idx = 0; idx < span.from; idx += 1) {
+				const before = records[idx];
+				if (before.kind === "assistant" && before.streaming !== true) {
+					hasSettledAnswerBefore = true;
+					break;
+				}
+			}
+			const receiptCount = segRows.reduce(
+				(sum, row) =>
+					sum +
+					(isInternalEpisodeOrigin(row.record) ||
+					isQuietGroupTrigger(row.record)
+						? 1
+						: 0),
+				0,
+			);
+			const hasToolRow = segRows.some(
+				(row) => row.record.kind === "tool" && !isQuietTurnCall(row.record),
+			);
+			const isLoneOpeningReceipt =
+				!hasToolRow &&
+				!hasSettledAnswerBefore &&
+				receiptCount > 0 &&
+				receiptCount < 2 &&
+				internal === null &&
+				group === null;
+			const foldEligible =
+				(collapsible || internal !== null) && !isLoneOpeningReceipt;
 			const hasNothingToShow =
 				label === null &&
 				internal === null &&
 				group === null &&
 				facts.actions === 0 &&
-				facts.durationS === null;
-			if (internal === null && foldEligible && !hasNothingToShow)
-				ordinarySlots.add(i);
-			const collapsedHere =
-				foldEligible &&
-				!hasNothingToShow &&
-				!(
-					focusHold !== null &&
-					!openRuns.has(key) &&
-					segRows.some((row) => row.record.id === focusHold)
-				);
+				facts.durationS === null &&
+				facts.intents.length === 0 &&
+				facts.receiptSender === null;
+			const collapsedHere = foldEligible && !hasNothingToShow;
+			const focusHeldHere =
+				collapsedHere &&
+				focusHold !== null &&
+				!openRuns.has(key) &&
+				segRows.some((row) => row.record.id === focusHold);
+			const hasInFlightTool = segRows.some(
+				(row) =>
+					row.record.kind === "tool" &&
+					isInFlightToolPhase(row.record.phase) &&
+					!isQuietTurnCall(row.record),
+			);
+			const isTailRun = run.endIndex === rows.length - 1;
+			const isActiveTailSpan =
+				activeTurn &&
+				span.to >= liveFrom &&
+				span.to === runRows.length - 1 &&
+				isTailRun;
+			const activeHere =
+				!activeBlocked &&
+				((anchored && span.to >= liveFrom && isTailRun && hasInFlightTool) ||
+					(isActiveTailSpan &&
+						(hasToolRow || receiptCount > 0 || internal !== null)));
 			return {
 				key,
 				rows: segRows,
@@ -2140,7 +2435,7 @@ function planRun(
 				label,
 				labelKind,
 				internal,
-				completed: internal?.live
+				completed: activeHere
 					? false
 					: segmentIsCompleted(
 							records,
@@ -2151,68 +2446,18 @@ function planRun(
 							quietCloseAt,
 						),
 				collapsed: collapsedHere,
-				stampTs:
-					i === nearest && answerAt !== null && preAnswerCount === 1
+				active: activeHere,
+				turnActive: runTurnActive && liveFrom >= 0 && span.to >= liveFrom,
+				...(focusHeldHere ? { focusHeld: true } : {}),
+				stampTs: activeHere
+					? null
+					: i === nearest && answerAt !== null && preAnswerCount === 1
 						? (records[answerAt].ts ?? null)
 						: null,
 				facts,
 			};
 		},
 	);
-
-	/*
-	 * ONE BAR WHILE THE TURN THINKS. A LIVE internal episode must not add a
-	 * SECOND bar to a run that already has one standing: PR-4 #2 measures
-	 * `barsOf() === 1` while the settled turn's bar is on screen, and the
-	 * operator's contract is that that bar stays the same element and stays
-	 * condensed. An episode arriving when nothing else in the run has condensed
-	 * IS that one bar, so it still compacts - the live tests' fixture is exactly
-	 * that shape (its run has no other collapsed segment), which is what keeps
-	 * its single live group, its appends and its footer clock intact.
-	 *
-	 * THE BOUND IS THE OTHER BAR, NOT THE EPISODE. The live boundary does not
-	 * separate these cases and neither does phase: measured on both fixtures,
-	 *   F1 (live tests): settledAt=1 (active-final), liveFrom=2, episode span
-	 *     [active-p,active-t] -> span.from 2 >= liveFrom 2, at the boundary;
-	 *   F2 (PR-4 #2):     settledAt=2 (answer:1),     liveFrom=3, episode span
-	 *     [wake:1,tool:2]      -> span.from 3 >= liveFrom 3, at the boundary;
-	 * and both report afterAnswer=false, completed=false, group=null,
-	 * receipts=1, live=true - identical in every field describing the episode.
-	 * So the predicate has to read what ELSE the run is already hiding: F1's
-	 * only collapsed segment is the episode itself, while F2's already has
-	 * `tool:1` standing before the wake episode arrives.
-	 *
-	 * Settled spans, real receipt groups and `groupKeepsItsBar` are untouched by
-	 * construction: only a segment that is BOTH unsettled and already collapsed is
-	 * suppressed, and only while a sibling ordinary fold slot exists in the SAME
-	 * run (including its focus-held/open state). At settlement `internal.unsettled` reads false, the gate stops applying,
-	 * and the second bar plus its one announcement appear as PR-4 #2 expects.
-	 */
-	for (let gateIndex = 0; gateIndex < segments.length; gateIndex += 1) {
-		const gateSegment = segments[gateIndex];
-		if (!gateSegment.collapsed || gateSegment.internal?.unsettled !== true)
-			continue;
-		/*
-		 * THE READER'S OWN EXPANSION OUTRANKS THE BAR COUNT. Suppressing a live
-		 * episode makes it paint loose, which closes the disclosure that reader
-		 * opened - and because the key is unchanged the re-collapse patch in the
-		 * transcript never runs, so it closes SILENTLY. A segment this reader has
-		 * open is therefore left collapsed: `openRuns` is the store's own answer,
-		 * and honouring it costs nothing when it is absent.
-		 */
-		if (openRuns?.has(gateSegment.key)) continue;
-		/*
-		 * ONLY AN ORDINARY BAR CLAIMS THE ONE-BAR QUOTA. A sibling live episode
-		 * is not the pre-existing bar the operator's contract protects - that bar
-		 * is the settled turn's own, non-episode fold. Yielding to a fellow
-		 * episode left the second receipt episode of an episode-carrying run loose
-		 * (the media regression: `asset-j` stayed painted), so `internal == null`
-		 * is what distinguishes the bar that must stay the same element.
-		 */
-		if ([...ordinarySlots].some((i) => i !== gateIndex)) {
-			segments[gateIndex] = { ...gateSegment, collapsed: false };
-		}
-	}
 
 	/*
 	 * Disclosure figures describe the rows THIS bar expands, not an indexed

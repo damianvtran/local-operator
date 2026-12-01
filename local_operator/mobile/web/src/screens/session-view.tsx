@@ -1033,6 +1033,8 @@ export function SessionScreen({
 						hasOlder={projection.transcript_has_older}
 						pending={pendingEchoes}
 						streaming={projection.streaming}
+						activeBlocked={!connected || Boolean(blocking)}
+						activeFallbackElapsedS={projection.activity_started_s}
 						revealEpoch={projectionRevealEpoch(projection, connected)}
 						topInset={0}
 						supplements={projection.supplements}
@@ -1048,21 +1050,21 @@ export function SessionScreen({
 						   row lands on the bottom edge, so a top-stacked skeleton here would
 						   swap top → bottom at the first row, the same jump D1 removed. */
 						emptyContent={projection.streaming ? <TranscriptSkeleton /> : undefined}
+						/* Stay a fixed-height sibling of the scroller: the turn's Stop
+						   must remain reachable above the composer while reading history. */
+						renderAfterScroller={(activeToolGroup) => projection.streaming ? (
+							<div className="shrink-0">
+								<WorkingLine
+									activity={projection.activity}
+									startedS={projection.activity_started_s}
+									stopPid={sessionId}
+									yieldActivity={activeToolGroup}
+								/>
+							</div>
+						) : null}
 					/>
 				</AskChipHostProvider>
 			)}
-
-			{/* THE WORKING LINE LIVES HERE, NOT IN THE TRANSCRIPT'S SCROLLING TAIL. It
-			    carries the turn's Stop, and a control inside the scroller is out of
-			    reach whenever the reader has scrolled up or the keyboard has shrunk
-			    the column. As a `shrink-0` sibling at a fixed 44 px it is always on
-			    screen while a turn is alive; the transcript above takes whatever
-			    height is left. */}
-			{projection.streaming ? (
-				<div className="shrink-0">
-					<WorkingLine activity={projection.activity} startedS={projection.activity_started_s} stopPid={sessionId} />
-				</div>
-			) : null}
 
 			{/* EVERYTHING BETWEEN THE TRANSCRIPT AND THE COMPOSER sits in ONE slot
 			    with one gap and one inset (`components/above-composer.tsx`), never

@@ -165,6 +165,58 @@ def session_unread_refused() -> Msg:
     return Msg("relay.transcript.session.unread_refused", {})
 
 
+def tool_group_message_from(*, name: str) -> Msg:
+    return Msg("relay.transcript.tool_group.message_from", {"name": name})
+
+
+def tool_group_past_commands(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_commands", {"count": count})
+
+
+def tool_group_past_edits(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_edits", {"count": count})
+
+
+def tool_group_past_files(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_files", {"count": count})
+
+
+def tool_group_past_searches(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_searches", {"count": count})
+
+
+def tool_group_past_tasks(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_tasks", {"count": count})
+
+
+def tool_group_past_web(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.past_web", {"count": count})
+
+
+def tool_group_thinking() -> Msg:
+    return Msg("relay.transcript.tool_group.thinking", {})
+
+
+def tool_group_waiting_for_jobs() -> Msg:
+    return Msg("relay.transcript.tool_group.waiting_for_jobs", {})
+
+
+def tool_group_worked_for(*, duration: str) -> Msg:
+    return Msg("relay.transcript.tool_group.worked_for", {"duration": duration})
+
+
+def tool_group_worked_steps(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.worked_steps", {"count": count})
+
+
+def tool_group_worked_steps_partial(*, count: int | float) -> Msg:
+    return Msg("relay.transcript.tool_group.worked_steps_partial", {"count": count})
+
+
+def tool_group_working() -> Msg:
+    return Msg("relay.transcript.tool_group.working", {})
+
+
 def turn_actions(*, label: str, count: int | float) -> Msg:
     return Msg("relay.transcript.turn.actions", {"label": label, "count": count})
 

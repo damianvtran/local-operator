@@ -227,7 +227,7 @@ describe("tool rows", () => {
 		// D10: `–` is the interrupted glyph, `✓` the success one. A call that
 		// never returned wearing a ✓ is the phone asserting an outcome nobody
 		// observed.
-		render(
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[
@@ -243,6 +243,7 @@ describe("tool rows", () => {
 			/>,
 		);
 
+		fireEvent.click(container.querySelector("[data-condense-header]")!);
 		expect(screen.getByText("–")).toBeTruthy();
 		expect(screen.queryByText("✓")).toBeNull();
 	});

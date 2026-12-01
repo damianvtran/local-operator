@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -642,16 +643,16 @@ def test_cold_tail_facts_deferred_proof_exact_and_prefix_with_shrink(tmp_path: P
 
 
 def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
-    """Discarding a v8 index cache preserves ``naming`` into the rebuilt v10 index."""
+    """Discarding a v8 index cache preserves ``naming`` into the rebuilt current index."""
     sid = "sess-v8-upgrade"
     _write_session_journal(tmp_path, sid, _build_turn_lines(0, num_tools=2))
-    # First build a real v10 index so we have the exact on-disk shape, then
+    # First build a real current-version index so we have the exact on-disk shape, then
     # downgrade its version to 8 with custom naming items and strip v9+ fields.
     idx = ti.refresh_index(tmp_path, sid)
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 10
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 11
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -667,21 +668,21 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     raw_doc.pop("tail_facts", None)
     idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
 
-    # Reset resident cache and rebuild — v8 is discarded, v10 is built with naming preserved!
+    # Reset resident cache and rebuild — v8 is discarded and current version preserves naming!
     ti._reset_for_tests()
     rebuilt = ti.refresh_index(tmp_path, sid)
     assert rebuilt is not None
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved Checkpoint Title"
     assert len(rebuilt.condensed_runs) == 1
     rebuilt_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert rebuilt_doc["version"] == 10
+    assert rebuilt_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION
     assert rebuilt_doc["naming"]["items"]["u-0"]["title"] == "Preserved Checkpoint Title"
 
 
 def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     tmp_path: Path,
 ) -> None:
-    """A v9 cache degrades cleanly to streaming, then rebuilds to v10 preserving naming."""
+    """A v9 cache degrades cleanly to streaming, then rebuilds preserving naming."""
     sid = "sess-v9-upgrade"
     lines = [
         _entry_line(
@@ -735,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == 10
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 11
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -763,10 +764,12 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     assert len(degraded.collapsed_segments) == 1
     assert degraded.collapsed_segments[0]["intents"] == ["Checking git status"]
 
-    # After refresh + companion publish: v10 index preserves naming and serves indexed intents!
+    # After refresh + companion publish: rebuilt index preserves naming and serves indexed intents!
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V9 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 10
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == (
+        ti.TRANSCRIPT_INDEX_VERSION
+    )
 
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
@@ -774,6 +777,149 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     assert indexed.condensed_state == "indexed"
     assert len(indexed.collapsed_segments) == 1
     assert indexed.collapsed_segments[0]["intents"] == ["Checking git status"]
+
+
+def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A persisted v10 cache triggers refresh and reprojects under v11 single-tier rules."""
+    sid = "sess-v10-upgrade"
+    lines = [
+        _entry_line(
+            "u-0",
+            1_700_000_000.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Inspect and fix"}]},
+        ),
+        _entry_line(
+            "ac-0",
+            1_700_000_001.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-v10-1",
+                        "name": "bash",
+                        "arguments": {"cmd": "pytest", "i": "Running tests"},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-0",
+            1_700_000_002.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-v10-1",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "failed"}],
+                "is_error": True,
+                "provider_payload": {"duration_s": 1.0},
+            },
+        ),
+        _entry_line(
+            "narr-0",
+            1_700_000_003.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Found the bug; applying fix now."}],
+                "tool_calls": [
+                    {
+                        "id": "call-v10-2",
+                        "name": "edit",
+                        "arguments": {"path": "app.py", "i": "Editing app.py"},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-1",
+            1_700_000_004.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-v10-2",
+                "tool_name": "edit",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 0.5},
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            1_700_000_005.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Fixed."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    assert ti.TRANSCRIPT_INDEX_VERSION == 11
+    project_run = ti.project_run
+
+    def project_without_between_call_prose(*args, **kwargs):
+        # Stand in for the obsolete by-turn visibility decision. The real
+        # publisher still writes both versioned caches from this summary.
+        run = project_run(*args, **kwargs)
+        assert run is not None
+        return replace(
+            run,
+            visible_seqs_by_turn=(run.first_seq, run.last_seq),
+            has_narration_rows=False,
+        )
+
+    with monkeypatch.context() as v10:
+        v10.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 10)
+        v10.setattr(ti, "project_run", project_without_between_call_prose)
+        _build_index_and_companion(tmp_path, sid)
+        stale = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+        assert stale.condensed_state == "indexed"
+        assert [e["id"] for e in stale.entries] == ["u-0", "ans-0"]
+
+    idx_file = ti.index_path(tmp_path, sid)
+    raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert raw_doc["version"] == 10
+    raw_doc["naming"] = {
+        "prompt_version": ti.NAMING_PROMPT_VERSION,
+        "items": {
+            "u-0": {
+                "title": "Preserved V10 Title",
+                "state": "ready",
+                "fingerprint": "fp-v10",
+            }
+        },
+    }
+    idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    # Both old caches remain on disk; v11 must decline them before serving the new projection.
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    degraded = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert degraded.condensed_state == "streaming"
+    assert degraded.needs_index_refresh is True
+    assert [e["id"] for e in degraded.entries] == ["u-0", "narr-0", "ans-0"]
+    assert len(degraded.collapsed_segments) == 2
+
+    # After refresh + companion publish: v11 index preserves naming and serves indexed v11 segments.
+    rebuilt = _build_index_and_companion(tmp_path, sid)
+    assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 11
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert indexed.condensed_state == "indexed"
+    assert indexed.needs_index_refresh is False
+    assert [e["id"] for e in indexed.entries] == ["u-0", "narr-0", "ans-0"]
+    assert len(indexed.collapsed_segments) == 2
+    assert indexed.collapsed_segments[0]["failed_count"] == 1
+    assert indexed.collapsed_segments[0]["intents"] == ["Running tests"]
+    assert indexed.collapsed_segments[1]["intents"] == ["Editing app.py"]
 
 
 def test_cold_tail_facts_35_model_switches_resolves_newest(tmp_path: Path) -> None:
@@ -1843,7 +1989,8 @@ def test_wire_collapsed_segments_emit_internal_origin_and_receipt_context_flags(
     for res in (stream_res, indexed_res):
         entry_ids = {e["id"] for e in res.entries}
         assert "t-gen-img" in entry_ids
-        assert "t-fail-chain" in entry_ids
+        # Failed tool calls roll up cleanly inside their tool group instead of splitting it.
+        assert "t-fail-chain" not in entry_ids
         assert len(res.collapsed_segments) == 3
 
         models = [CollapsedSegment.model_validate(s) for s in res.collapsed_segments]
@@ -1857,6 +2004,8 @@ def test_wire_collapsed_segments_emit_internal_origin_and_receipt_context_flags(
         assert seg_peer_tail.exits_receipt_context is False
 
         assert seg_chained.internal is None
+        assert seg_chained.action_count == 2
+        assert seg_chained.failed_count == 1
         assert seg_chained.has_internal_origin is True
         assert seg_chained.exits_receipt_context is True
 

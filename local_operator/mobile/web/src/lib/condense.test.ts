@@ -249,7 +249,11 @@ const RECORDS: Record<string, (id: string, i: number) => CondenseRecord> = {
 };
 
 /** A settled tool record, as the desktop's token grammar builds them. */
-const foldTool = (id: string, i: number, toolName: string): CondenseRecord => ({
+const foldTool = (
+	id: string,
+	i: number,
+	toolName: string,
+): Extract<CondenseRecord, { kind: "tool" }> => ({
 	kind: "tool",
 	id,
 	ts: TS + i,
@@ -712,9 +716,219 @@ describe("incoming Bridge receipt wire mapping", () => {
 	});
 });
 
-it("keeps admitted history media as a visible source row while incoming Bridge work folds", () => {
+it("rolls picture-only non-generator tool calls into the tool group while keeping videos and image-gen cards pinned", () => {
 	const incoming = (id: string) => wireEntry({ id, kind: "notice", custom_type: "team_bridge_message", text: "Metadata only" });
-	const history = wireTool("bridge", { id: "history-image", images: [{ index: 0, mime_type: "image/png" }], details: { args: { op: "channel_history" } } });
-	const view = composeCondensedEntries([incoming("receipt-1"), history, incoming("receipt-2"), wireTool("bridge", { id: "post", details: { args: { op: "channel_post" } } }), wireTool("send", { id: "send" })], { live: true });
-	expect(view.entries.some(item => item.kind === "row" && item.entry.id === "history-image")).toBe(true);
+	const historyPic = wireTool("bridge", { id: "history-image", images: [{ index: 0, mime_type: "image/png" }], details: { args: { op: "channel_history" } } });
+	const view = composeCondensedEntries([incoming("receipt-1"), historyPic, incoming("receipt-2"), wireTool("bridge", { id: "post", details: { args: { op: "channel_post" } } }), wireTool("send", { id: "send" })], { live: true });
+	// Picture-only non-generator tool rolls cleanly into the single tool group (previewed via thumbnail strip).
+	expect(view.entries.some(item => item.kind === "row" && item.entry.id === "history-image")).toBe(false);
+	expect(view.entries.some(item => item.kind === "turn" && item.children.some(c => c.kind === "row" && c.entry.id === "history-image"))).toBe(true);
+
+	// Non-picture media (video) and image-gen tools stay pinned inline.
+	const historyVideo = wireTool("bridge", { id: "history-video", videos: [{ index: 0, mime_type: "video/mp4" }], details: { args: { op: "channel_history" } } });
+	const videoView = composeCondensedEntries([incoming("receipt-1"), historyVideo, incoming("receipt-2")], { live: true });
+	expect(videoView.entries.some(item => item.kind === "row" && item.entry.id === "history-video")).toBe(true);
+});
+
+describe("single-tier tool-group rollup and intent preservation", () => {
+	it("preserves tool intent in toCondenseRecords for active/settled header synthesis", () => {
+		const records = toCondenseRecords([
+			wireTool("bash", { id: "t1", intent: "Running unit tests", elapsed_s: 3 }),
+		]);
+		expect(records[0]?.kind).toBe("tool");
+		if (records[0]?.kind === "tool") {
+			expect(records[0].intent).toBe("Running unit tests");
+		}
+	});
+
+	it("rolls failed, stopped, and never-sent tools inside an internal episode into one single group without splitting", () => {
+		const records = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "hi" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "ready" }),
+			wireEntry({ id: "p1", kind: "peer_message", text: "ping", details: { sender: { conversation_name: "Scout" } } }),
+			wireTool("read", { id: "t1" }),
+			wireTool("bash", { id: "t2", tool_state: "failed", error: "boom" }),
+			wireTool("bash", { id: "t3", tool_state: "interrupted" }),
+			wireTool("read", { id: "t4" }),
+		]);
+		const plan = collapsePlan(buildRows(records, []), {
+			live: false,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(1);
+		expect(plan.runs[0].segments[0].rows.map((r) => r.record.id)).toEqual([
+			"p1",
+			"call:t1",
+			"call:t2",
+			"call:t3",
+			"call:t4",
+		]);
+		expect(plan.runs[0].segments[0].facts.actions).toBe(4);
+		expect(plan.runs[0].segments[0].facts.failed).toBe(1);
+	});
+
+	it("rolls mid-turn context compaction into one tool group while keeping post-answer compaction visible", () => {
+		const records = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "audit" }),
+			wireTool("read", { id: "t1" }),
+			wireEntry({ id: "cx1", kind: "compaction", text: "Compacted earlier context" }),
+			wireTool("bash", { id: "t2" }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Done." }),
+			wireEntry({ id: "cx2", kind: "compaction", text: "Post-answer compaction" }),
+		]);
+		const plan = collapsePlan(buildRows(records, []), {
+			live: false,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(1);
+		expect(plan.runs[0].segments[0].rows.map((r) => r.record.id)).toEqual([
+			"call:t1",
+			"cx1",
+			"call:t2",
+		]);
+		expect(plan.runs[0].segments[0].facts.actions).toBe(2);
+	});
+
+	it("scopes turnActive to the open cycle so post-answer peer work does not revert settled pre-answer bars to present tense", () => {
+		const records = toCondenseRecords([
+			wireEntry({ id: "u1", kind: "user", text: "Deploy service" }),
+			wireTool("read", { id: "t1", intent: "Reading deploy config", elapsed_s: 5 }),
+			wireEntry({ id: "a1", kind: "assistant", text: "Deployed cleanly." }),
+			wireEntry({
+				id: "p1",
+				kind: "peer_message",
+				text: "Check metrics",
+				details: { sender: { conversation_name: "Monitor" } },
+			}),
+			wireTool("bash", {
+				id: "t2",
+				tool_state: "running",
+				intent: "Checking cluster metrics",
+			}),
+		]);
+		const plan = collapsePlan(buildRows(records, []), {
+			live: true,
+			activeTurn: true,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(2);
+		const [preAnswer, postAnswer] = plan.runs[0].segments;
+		expect(preAnswer.active).toBe(false);
+		expect(preAnswer.turnActive).toBe(false);
+		expect(postAnswer.active).toBe(true);
+		expect(postAnswer.turnActive).toBe(true);
+	});
+
+	it("rolls non-error hub_message rows (expectsReply, steer, legacy) into one tool group while keeping error incidents pinned", () => {
+		const records: CondenseRecord[] = [
+			{ kind: "user", id: "u1", ts: TS, text: "coordinate" },
+			{ kind: "assistant", id: "a1", ts: TS + 1, text: "Ready.", streaming: false },
+			{
+				kind: "peer",
+				id: "p1",
+				ts: TS + 2,
+				body: "ping",
+				sender: { pid: "1", conversationName: "Scout", cwd: "", sessionId: "", modelLabel: "" },
+			},
+			foldTool("t1", 3, "read"),
+			{
+				kind: "custom",
+				id: "hub-reply",
+				ts: TS + 4,
+				customType: "hub_message",
+				text: "please reply",
+				level: "info",
+				receipt: { direction: "to_child", expectsReply: true, steer: false },
+			},
+			{
+				kind: "custom",
+				id: "hub-steer",
+				ts: TS + 5,
+				customType: "hub_message",
+				text: "steer here",
+				level: "info",
+				receipt: { direction: "to_child", expectsReply: false, steer: true },
+			},
+			{
+				kind: "custom",
+				id: "hub-legacy",
+				ts: TS + 6,
+				customType: "hub_message",
+				text: "legacy hub message",
+				level: "info",
+			},
+			foldTool("t2", 7, "bash"),
+			{
+				kind: "custom",
+				id: "inc1",
+				ts: TS + 8,
+				customType: "session_incident",
+				text: "Fatal error",
+				level: "error",
+			},
+			foldTool("t3", 9, "read"),
+		];
+		const plan = collapsePlan(buildRows(records, []), {
+			live: false,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		expect(plan.runs).toHaveLength(1);
+		expect(plan.runs[0].segments).toHaveLength(2);
+		expect(plan.runs[0].segments[0].rows.map((r) => r.record.id)).toEqual([
+			"p1",
+			"t1",
+			"hub-reply",
+			"hub-steer",
+			"hub-legacy",
+			"t2",
+		]);
+		expect(plan.runs[0].segments[1].rows.map((r) => r.record.id)).toEqual(["t3"]);
+	});
+
+	it("computes unified activeStartedAtMs across finished Tool #1 and running Tool #2 without resetting, and returns null when head-cut", () => {
+		const t0 = 1_700_000_000_000;
+		const records: CondenseRecord[] = [
+			{ kind: "user", id: "u1", ts: t0 - 1_000, text: "run checks" },
+			{
+				...foldTool("t1", 1, "read"),
+				ts: t0 + 12_000,
+				startedAt: null,
+				endedAt: t0 + 12_000,
+				durationS: 12,
+			},
+			{
+				...foldTool("t2", 2, "bash"),
+				ts: t0 + 13_000,
+				phase: "running",
+				startedAt: t0 + 13_000,
+				endedAt: null,
+				durationS: null,
+			},
+		];
+		const fullPlan = collapsePlan(buildRows(records, []), {
+			live: true,
+			activeTurn: true,
+			mode: "by-turn",
+			olderRowsExist: false,
+		});
+		// Tool #1 finished with endedAt=t0+12s, durationS=12 -> start=t0; Tool #2 live
+		// startedAt=t0+13s MUST NOT shadow Tool #1's earlier start!
+		expect(fullPlan.runs[0].segments[0].facts.activeStartedAtMs).toBe(t0);
+
+		// Head-cut span (no opening user row + olderRowsExist) MUST return null.
+		const headCutPlan = collapsePlan(buildRows(records.slice(1), []), {
+			live: true,
+			activeTurn: true,
+			mode: "by-turn",
+			olderRowsExist: true,
+		});
+		expect(headCutPlan.runs[0].segments[0].facts.activeStartedAtMs).toBeNull();
+	});
 });

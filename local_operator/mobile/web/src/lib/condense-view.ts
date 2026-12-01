@@ -1,29 +1,17 @@
 /**
- * Render composition for the relay's condensed transcript.
+ * Single-tier render composition for the relay's condensed transcript.
  *
- * The C1 modules own every condensation decision. This module only joins their
- * two partitions (turn segments and tool folds) into paintable entries, and
- * keeps identity stable across live/replay row ids. Keeping this join pure is
- * important: the first frame and every streamed frame must use exactly the same
- * path, with no effect that first paints flat rows and folds them afterwards.
+ * The C1 modules own every condensation decision (`condense-plan.ts`,
+ * `condense-segments.ts`, `condense-rows.ts`). This module maps each planned
+ * run into paintable entries with ZERO nested `FoldBar` tier: expanding a
+ * condensed tool-group bar renders flat tool/receipt rows directly inside a
+ * quiet inline-start rail. Tool #1 condenses immediately without flip-flopping.
  */
 import type { TranscriptEntry } from "../types";
 import { rowKey, toCondenseRecords } from "./condense-records";
-import {
-	buildRows,
-	ledgerName,
-	type Row,
-} from "./condense-rows";
-import {
-	bridgeOpOf,
-	foldRuns,
-	latchFoldedRuns,
-	receiptFoldUnits,
-	workedSecondsOf,
-	type FoldGroup,
-} from "./condense-fold";
-import { isFailedResult, isInternalReceipt } from "./condense-predicates";
-import { isQuietTurnCall } from "./condense-segments";
+import { buildRows, type Row } from "./condense-rows";
+import { contextualQuietGroupsOf } from "./peer-cycles";
+import type { QuietGroup } from "./quiet-groups";
 import {
 	collapsePlan,
 	ownsMaterialArtifact,
@@ -32,9 +20,29 @@ import {
 	type SegmentPlan,
 } from "./condense-plan";
 
+/**
+ * Quiet grouping speaks wire IDs, but tool-group planning speaks canonical
+ * `rowKey` identities (`call:<tool_call_id>`). Normalize once so the fold
+ * exclusions and the separate quiet disclosure own exactly the same rows.
+ */
+export function canonicalQuietGroupsOf(
+	entries: readonly TranscriptEntry[],
+	pid: string,
+	peerCycles: boolean,
+): { groups: QuietGroup[]; quietRowIds: ReadonlySet<string> } {
+	const canonicalIds = new Map(entries.map((entry) => [entry.id, rowKey(entry)]));
+	const groups = contextualQuietGroupsOf(entries, pid, peerCycles).map((group) => ({
+		...group,
+		rowIds: group.rowIds.map((id) => canonicalIds.get(id) ?? id),
+	}));
+	return {
+		groups,
+		quietRowIds: new Set(groups.flatMap((group) => group.rowIds)),
+	};
+}
+
 export type CondenseEntry =
 	| { kind: "row"; key: string; entry: TranscriptEntry; condensed: boolean }
-	| { kind: "fold"; key: string; group: Extract<FoldGroup, { kind: "run" }>; children: CondenseEntry[] }
 	| {
 			kind: "turn";
 			key: string;
@@ -47,77 +55,54 @@ export type CondenseView = {
 	entries: CondenseEntry[];
 	rows: Row[];
 	runs: RunCollapsePlan[];
-	foldIds: Set<string>;
 	watchedRunId: string | null;
+	/** True when at least one rendered tool-group bar is actively pulsing. */
+	hasActiveToolGroup: boolean;
 };
 
-/** Production inputs, matching the desktop's fold call site and C1's replay. */
-export function relayFoldOptions(liveTurn: boolean, latchedFoldIds: ReadonlySet<string>) {
-	return {
-		nameOf: (row: Row) => ledgerName(row.record),
-		durationOf: workedSecondsOf,
-		summaryOf: (row: Row) => row.record.kind === "tool" ? (row.record.summary ?? "") : "",
-		// The relay wire can omit args under frame pressure. An absent op is the
-		// model's documented generic-label fallback, never an invented operation.
-		opOf: bridgeOpOf,
-		failedOf: (row: Row) =>
-			row.record.kind === "tool" && isFailedResult(row.record.isError, undefined),
-		runningOf: (row: Row) => row.record.kind === "tool" && row.record.phase !== "done",
-		executingOf: (row: Row) => row.record.kind === "tool" && row.record.phase === "running",
-		startedAtOf: () => null,
-		endedAtOf: () => null,
-		isFoldable: (row: Row) => row.record.kind === "tool" && !isQuietTurnCall(row.record) && !ownsMaterialArtifact(row.record),
-		isReceipt: (row: Row) => isInternalReceipt(row.record),
-		receiptSummaryOf: (rows: Row[]) => receiptFoldUnits(rows),
-		liveTurn,
-		latchedFoldIds,
-	};
-}
+export type ComposeCondensedOptions = {
+	live: boolean;
+	activeTurn?: boolean;
+	activeBlocked?: boolean;
+	openRuns?: ReadonlySet<string>;
+	focusHold?: string | null;
+	watchedRunId?: string | null;
+	olderRowsExist?: boolean;
+	previousRows?: Row[];
+	/** Legacy quiet-group ids: these spans stay on `QuietGroupRow`. */
+	quietRowIds?: ReadonlySet<string>;
+};
 
 /**
- * Join runs and folds without allowing a row to be claimed twice. A mixed fold
- * straddling a segment boundary renders in place, preserving visible rows; this
- * is the desktop's R1-5 guard rather than a relay-specific shortcut.
+ * Compose planned runs into flat top-level rows and single-tier tool-group
+ * bars. Every row in a collapsed segment becomes a direct flat child of its
+ * single bar (never nested inside a second fold tier).
  */
 export function composeCondensedEntries(
 	entries: readonly TranscriptEntry[],
-	options: {
-		live: boolean;
-		openRuns?: ReadonlySet<string>;
-		focusHold?: string | null;
-		watchedRunId?: string | null;
-		olderRowsExist?: boolean;
-		previousRows?: Row[];
-		latchedFoldIds?: ReadonlySet<string>;
-		/** Legacy quiet-group ids: these rows keep the existing Q renderer. */
-		quietRowIds?: ReadonlySet<string>;
-		/** Runs this pane has already painted condensed; a live newest run may
-		   retain those bars, but must not condense for the first time. */
-		condensedRunIds?: ReadonlySet<string>;
-	},
+	options: ComposeCondensedOptions,
 ): CondenseView {
 	const records = toCondenseRecords(entries);
 	const rows = buildRows(records, options.previousRows ?? []);
 	const byId = new Map(entries.map((entry) => [rowKey(entry), entry]));
 	const openRuns = new Set(options.openRuns ?? []);
 	const quietRowIds = options.quietRowIds ?? new Set<string>();
-	const folds = foldRuns(rows, {
-		...relayFoldOptions(options.live, options.latchedFoldIds ?? new Set()),
-		isFoldable: (row: Row) => !quietRowIds.has(row.record.id) && row.record.kind === "tool" && !isQuietTurnCall(row.record) && !ownsMaterialArtifact(row.record),
-		isReceipt: (row: Row) => !quietRowIds.has(row.record.id) && isInternalReceipt(row.record),
-	});
-	const foldIds = latchFoldedRuns(
-		options.latchedFoldIds ?? new Set(),
-		{ has: (id: string) => byId.has(id) },
-		folds,
-	);
-	const planOptions = {
+	const plan = collapsePlan(rows, {
 		live: options.live,
+		activeTurn: options.activeTurn ?? options.live,
+		activeBlocked: options.activeBlocked === true,
 		focusHold: options.focusHold ?? null,
 		watchedRunId: options.watchedRunId ?? null,
 		olderRowsExist: options.olderRowsExist === true,
-	};
-	const plan = collapsePlan(rows, { ...planOptions, openRuns });
+		openRuns,
+		/* Mobile Relay Web carries no FoldMedia thumbnail strip, so media-generating
+		   cards (`generate_image`/`generate_video`/attached media) stay pinned inline
+		   beside any tool groups. Bang-mode (`! cmd`, `details.user_run`) calls also
+		   stay inline so the user's own command output opens immediately. */
+		pinExtra: (record) =>
+			ownsMaterialArtifact(record) ||
+			(record.kind === "tool" && record.details?.user_run === true),
+	});
 
 	const rowFor = (row: Row, condensed = false): CondenseEntry => ({
 		kind: "row",
@@ -125,28 +110,15 @@ export function composeCondensedEntries(
 		entry: byId.get(row.record.id) as TranscriptEntry,
 		condensed,
 	});
-	const foldFor = (group: Extract<FoldGroup, { kind: "run" }>, condensed: boolean): CondenseEntry => ({
-		kind: "fold",
-		key: `fold:${group.id}`,
-		group,
-		children: group.rows.map((row) => rowFor(row, condensed)),
-	});
 	const output: CondenseEntry[] = [];
-	let nextFold = 0;
+	let hasActiveToolGroup = false;
 
 	for (const [runIndex, run] of plan.runs.entries()) {
-		const groups: FoldGroup[] = [];
-		while (nextFold < folds.length) {
-			const group = folds[nextFold];
-			const firstRow = group.kind === "run" ? group.rows[0] : group.row;
-			const index = rows.indexOf(firstRow);
-			if (index < 0 || index > run.run.endIndex) break;
-			groups.push(group);
-			nextFold += 1;
-		}
+		const runRows = rows.slice(run.run.openingIndex, run.run.endIndex + 1);
 		if (!run.collapses) {
-			for (const group of groups) {
-				output.push(group.kind === "run" ? foldFor(group, false) : rowFor(group.row));
+			for (const row of runRows) {
+				if (!byId.has(row.record.id)) continue;
+				output.push(rowFor(row, false));
 			}
 			continue;
 		}
@@ -157,54 +129,66 @@ export function composeCondensedEntries(
 		});
 		/* A legacy quiet group owns its whole span. Exempt that span here,
 		   not through openRuns: `collapsed` is reader-independent by design,
-		   so an open key alone would still paint a T1 around the Q bar. */
-		const holdNewestOpen = runIndex === plan.runs.length - 1 && options.live &&
-			!(options.condensedRunIds?.has(run.key) ?? false);
-		const renderRun = quietRowIds.size === 0 && !holdNewestOpen ? run : {
-			...run,
-			segments: run.segments.map((segment) =>
-				holdNewestOpen || (segment.rows.length > 0 && segment.rows.every((row) => quietRowIds.has(row.record.id)))
-					? { ...segment, collapsed: false }
-					: segment),
-		};
+		   so an open key alone would still paint a turn bar around the Q bar. */
+		const renderRun =
+			quietRowIds.size === 0
+				? run
+				: {
+						...run,
+						segments: run.segments.map((segment) =>
+							segment.rows.length > 0 &&
+							segment.rows.every((row) => quietRowIds.has(row.record.id))
+								? { ...segment, collapsed: false, active: false }
+								: segment,
+						),
+					};
 		const bars = new Map<number, Extract<CondenseEntry, { kind: "turn" }>>();
-		const activeRun = renderRun;
-		/* The prompt may shrink only when a visible bar can restore it. Live
-		   and quiet-ownership overrides remove bars after the base plan, so
-		   derive prompt presentation from that effective plan too. */
-		const condensed = runIsCondensed(activeRun, openRuns);
-		for (const group of groups) {
-			const members = group.kind === "run" ? group.rows : [group.row];
-			const first = segmentOf.get(members[0].record.id);
-			const segmentIndex = members.every((row) => segmentOf.get(row.record.id) === first)
-				? first
-				: undefined;
-			const segment = segmentIndex === undefined ? null : activeRun.segments[segmentIndex];
+		const condensed = runIsCondensed(renderRun, openRuns);
+		// Never fold the user's own prompt while the tail turn is actively streaming.
+		const foldUserPrompt =
+			condensed && !(options.live && runIndex === plan.runs.length - 1);
+
+		for (const row of runRows) {
+			if (!byId.has(row.record.id)) continue;
+			const segmentIndex = segmentOf.get(row.record.id);
+			const segment =
+				segmentIndex === undefined ? null : renderRun.segments[segmentIndex];
 			if (segment && segmentIndex !== undefined && segment.collapsed) {
 				let bar = bars.get(segmentIndex);
 				if (!bar) {
+					/* Key the rendered bar on its stable first member ID (`firstId`) rather
+					   than `segment.key`: when an appendable live bar (`qg:<firstId>`) settles
+					   to `seg:<nextId>`, keeping the same React key preserves the mounted
+					   `TurnBar`/`IntentShimmer` node so the 200ms exit cross-fade runs smoothly
+					   and click-anchor scroll restoration stays attached across the settle. */
 					bar = {
 						kind: "turn",
-						key: `turn:${segment.key}`,
-						run,
+						key: `turn:${segment.firstId}`,
+						run: renderRun,
 						segment,
 						children: [],
 					};
 					bars.set(segmentIndex, bar);
 					output.push(bar);
+					if (segment.active) hasActiveToolGroup = true;
 				}
-				bar.children.push(group.kind === "run" ? foldFor(group, true) : rowFor(group.row, true));
+				bar.children.push(rowFor(row, true));
 				continue;
 			}
-			output.push(group.kind === "run"
-				? foldFor(group, false)
-				: rowFor(group.row, condensed && group.row.record.kind === "user"));
+			output.push(rowFor(row, foldUserPrompt && row.record.kind === "user"));
 		}
 	}
 
 	const newest = plan.runs.at(-1);
-	const watchedRunId = options.live && newest
-		? rows[newest.run.openingIndex]?.record.id ?? null
-		: options.watchedRunId ?? null;
-	return { entries: output, rows, runs: plan.runs, foldIds, watchedRunId };
+	const watchedRunId =
+		options.live && newest
+			? (rows[newest.run.openingIndex]?.record.id ?? null)
+			: (options.watchedRunId ?? null);
+	return {
+		entries: output,
+		rows,
+		runs: plan.runs,
+		watchedRunId,
+		hasActiveToolGroup,
+	};
 }

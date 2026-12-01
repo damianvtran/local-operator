@@ -66,6 +66,8 @@ export type CondenseReceipt = {
 	direction?: string;
 	expectsReply?: boolean;
 	steer?: boolean;
+	label?: string;
+	sender?: Partial<CondenseSender>;
 };
 
 export type CondenseSender = {
@@ -110,8 +112,12 @@ export type CondenseRecord =
 			neverSent: boolean;
 			notRunReason: null;
 			durationS: number | null;
+			startedAt?: number | null;
+			endedAt?: number | null;
+			intent?: string | null;
 			summary?: string;
 			args?: Record<string, unknown>;
+			details?: Record<string, unknown>;
 	  })
 	| (Base & { kind: "notice"; text: string; level: string; complete: boolean })
 	| (Base & {
@@ -221,8 +227,10 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 				// `0.0` means UNKNOWN on this wire, never "instant": the desktop
 				// never claims `0s` (`factsOf`), so a zero becomes null here.
 				durationS: entry.elapsed_s > 0 ? entry.elapsed_s : null,
+				intent: entry.intent?.trim() ? entry.intent.trim() : null,
 				summary: entry.summary,
 				args: entry.details?.args as Record<string, unknown> | undefined,
+				details: entry.details as Record<string, unknown> | undefined,
 			};
 		case "notice": {
 			/* Bookkeeping customs can project a text-less notice. It has no
@@ -240,8 +248,15 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 				return { kind: "wake", id, ts, text: entry.text };
 			if (customType === "session_incident")
 				return { kind: "custom", id, ts, text: entry.text, customType, level: "error" };
-			if (customType && RECEIPT_CUSTOM_TYPES.has(customType))
-				return { kind: "custom", id, ts, text: entry.text, customType, level: "info" };
+			if (customType && RECEIPT_CUSTOM_TYPES.has(customType)) {
+				const label = typeof entry.details?.label === "string" ? entry.details.label.trim() : "";
+				const sender = entry.details?.sender ? senderOf(entry.details.sender) : undefined;
+				const receipt =
+					customType === "team_bridge_message" && (label || sender)
+						? { ...(label ? { label } : {}), ...(sender ? { sender } : {}) }
+						: undefined;
+				return { kind: "custom", id, ts, text: entry.text, customType, level: "info", ...(receipt ? { receipt } : {}) };
+			}
 			return {
 				kind: "notice",
 				id,
@@ -281,6 +296,9 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 				direction,
 				expectsReply: entry.details?.expects_reply === true,
 				steer: entry.details?.steer === true,
+				...(typeof entry.details?.label === "string" && entry.details.label.trim()
+					? { label: entry.details.label.trim() }
+					: {}),
 			};
 			if (direction)
 				return {
@@ -325,7 +343,7 @@ function senderOf(value: unknown): CondenseSender {
 	const read = (key: string): string =>
 		typeof raw[key] === "string" ? (raw[key] as string) : "";
 	return {
-		pid: read("pid"),
+		pid: typeof raw.pid === "number" ? String(raw.pid) : read("pid"),
 		conversationName: read("conversation_name") || read("conversationName"),
 		cwd: read("cwd"),
 		sessionId: read("session_id") || read("sessionId"),

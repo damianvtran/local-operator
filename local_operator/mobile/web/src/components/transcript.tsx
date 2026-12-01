@@ -36,15 +36,18 @@ import {
 	quietGroupLabel,
 	type QuietGroup,
 } from "../lib/quiet-groups";
-import { contextualQuietGroupsOf } from "../lib/peer-cycles";
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
 import type { TranscriptEntry } from "../types";
 import { rowKey } from "../lib/condense-records";
 import { firstHistoryCursor, projectionHeadPinned } from "../lib/history-cursor";
 import { UserText } from "./user-text";
-import { composeCondensedEntries, type CondenseEntry } from "../lib/condense-view";
-import { FoldBar, TurnBar } from "./condense-rows";
+import {
+	canonicalQuietGroupsOf,
+	composeCondensedEntries,
+	type CondenseEntry,
+} from "../lib/condense-view";
+import { TurnBar } from "./condense-rows";
 import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
 
 const PAGE = 120;
@@ -252,15 +255,27 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 			);
 		case "tool":
 			/* Image-generation calls get the progress card; every other tool
-			   keeps the plain one-line row. The detection constant
-			   (`lib/image-gen.ts`) is the ONE place the tool name lives —
-			   normalised at the lookup the way `tool-row.tsx` normalises its
-			   own set — so this branch and the card's tests cannot disagree
-			   about what an image-gen tool is. */
+			   keeps the plain one-line row. Picture-bearing `read` (or other
+			   non-generator) calls render their full attachment images directly
+			   beneath the row when expanded so the reader sees them inline with
+			   tap-to-enlarge lightbox support. */
 			return IMAGE_GEN_TOOLS.has(entry.tool_name.toLowerCase()) ? (
 				<ImageGenCard entry={entry} pid={pid} />
 			) : (
-				<ToolRow entry={entry} />
+				<ToolRow entry={entry}>
+					{(entry.images ?? []).length > 0 ? (
+						<div className="flex flex-wrap gap-1.5 pb-1 ps-6" data-tool-images="">
+							{(entry.images ?? []).map((img) => (
+								<AttachmentImage
+									key={img.index}
+									pid={pid}
+									entryId={entry.id}
+									index={img.index}
+								/>
+							))}
+						</div>
+					) : null}
+				</ToolRow>
 			);
 		case "notice":
 			/* An inbound Team Bridge card keeps its receipt line and, on a relay
@@ -312,7 +327,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
  * competing-patterns defect that rule exists for — so the pending state is said
  * in words and ink, not in motion. */
 function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle,
+	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS,
 }: {
 	items: readonly CondenseEntry[];
 	liveTextIds: ReadonlySet<string>;
@@ -321,7 +336,8 @@ function CondensedRows({
 	supplements: Record<string, SupplementBeat>;
 	supplementLive: (beat: SupplementBeat) => boolean;
 	openRuns: ReadonlySet<string>;
-	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" | "fold" }>, open: boolean) => void;
+	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => void;
+	activeFallbackElapsedS?: number | null;
 }) {
 	return items.map((item) => {
 		if (item.kind === "row") {
@@ -335,13 +351,18 @@ function CondensedRows({
 			</RowBoundary>;
 		}
 		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
-			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} />;
-		return item.kind === "turn" ? (
-			<TurnBar key={item.key} entry={item} open={openRuns.has(item.segment.key)}
-				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}>{children}</TurnBar>
-		) : (
-			<FoldBar key={item.key} entry={item} open={openRuns.has(item.key)}
-				onToggle={() => onToggle(item, !openRuns.has(item.key))}>{children}</FoldBar>
+			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} />;
+		return (
+			<TurnBar
+				key={item.key}
+				entry={item}
+				pid={pid}
+				open={openRuns.has(item.segment.key)}
+				activeFallbackElapsedS={activeFallbackElapsedS}
+				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
+			>
+				{children}
+			</TurnBar>
 		);
 	});
 }
@@ -581,6 +602,9 @@ export function Transcript({
 	scrollKey = `${pid}:${jobId ?? "root"}`,
 	pending = [],
 	streaming = false,
+	activeTurn,
+	activeBlocked = false,
+	activeFallbackElapsedS = null,
 	revealEpoch,
 	journalArrivals,
 	topInset = 0,
@@ -590,7 +614,8 @@ export function Transcript({
 	peerCycles = false,
 	headPinned,
 	hasOlder,
-	tailContent,
+	renderTailContent,
+	renderAfterScroller,
 	emptyContent,
 }: {
 	pid: string;
@@ -633,6 +658,12 @@ export function Transcript({
 	 *  message rather than for the step running now. Defaults to false, which is
 	 *  what the subagent transcript (no pending rows) means by it. */
 	streaming?: boolean;
+	/** Whether the enclosing turn is still open (defaults to `streaming`); a gate or outage only pauses activity. */
+	activeTurn?: boolean;
+	/** Whether active shimmer/timer is suppressed (e.g. waiting on a pending approval/ask or disconnected). */
+	activeBlocked?: boolean;
+	/** Optional live activity age (seconds) from the projection for rejoin timer seeding. */
+	activeFallbackElapsedS?: number | null;
 	/** Present only for accepted live transport frames, never a history page. */
 	revealEpoch?: object;
 	/** Finalized arrivals proven by the selected child's newest journal poll. */
@@ -648,9 +679,10 @@ export function Transcript({
 	 *  height here; zero (the default) means nothing overlays this scroller and
 	 *  the spacer is not rendered at all. */
 	topInset?: number;
-	/** Lifecycle outcomes belong in the conversation's one discoverable scroll
-	 * surface, not in a clipped nested footer beneath it. */
-	tailContent?: ReactNode;
+	/** Lifecycle outcomes belong in the conversation's one discoverable scroll surface. */
+	renderTailContent?: (hasActiveToolGroup: boolean) => ReactNode;
+	/** Controls such as the main session's Stop stay reachable outside the scroller. */
+	renderAfterScroller?: (hasActiveToolGroup: boolean) => ReactNode;
 	emptyContent?: ReactNode;
 }) {
 	const [windowSize, setWindowSize] = useState(PAGE);
@@ -680,10 +712,10 @@ export function Transcript({
 	const [hasMore, setHasMore] = useState(true);
 	const [loadingOlder, setLoadingOlder] = useState(false);
 	const [olderError, setOlderError] = useState(false);
-	const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(new Set());
+	const [openRunsMap, setOpenRunsMap] = useState<ReadonlyMap<string, readonly string[]>>(
+		() => new Map(),
+	);
 	const heldRowsRef = useRef<import("../lib/condense-rows").Row[]>([]);
-	const foldLatchRef = useRef<Set<string>>(new Set());
-	const condensedRunsRef = useRef<Set<string>>(new Set());
 	const watchedRunRef = useRef<string | null>(null);
 	const [watchedRunId, setWatchedRunId] = useState<string | null>(null);
 	const latchSeenRef = useRef<{ seen: boolean; tailId: string | null }>({ seen: false, tailId: null });
@@ -764,9 +796,7 @@ export function Transcript({
 	   reader to the row they left instead of the latest token. */
 	useEffect(() => {
 		setOlder([]);
-		setOpenRuns(new Set());
-		foldLatchRef.current.clear();
-		condensedRunsRef.current.clear();
+		setOpenRunsMap(new Map());
 		watchedRunRef.current = null;
 		setWatchedRunId(null);
 		latchSeenRef.current = { seen: false, tailId: null };
@@ -826,11 +856,6 @@ export function Transcript({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [scrollKey]);
 
-	/* One ordered held list, upserted by the live/replay-stable row key. Rows
-	   falling out of the daemon's sliding projection stay held: deleting them
-	   would create a hole and make a turn summary claim a shorter run. */
-	const heldMap = new Map<string, TranscriptEntry>();
-	for (const entry of [...older, ...heldLive]) heldMap.set(rowKey(entry), entry);
 	/* THE PIN COMES FROM THE WIRE WHEN THE DAEMON SAYS SO. `headPinned` is the
 	   projection's own `transcript_head_pinned`; absent on an older daemon, where
 	   the length-and-kind test is the only signal available. Any user-headed
@@ -847,8 +872,6 @@ export function Transcript({
 	   prompt at `entries[0]` is NOT the conversation's opener (QA Q1). */
 	const cappedProjection = pinnedHead || hasOlder === true;
 	const pinnedOpener = pinnedHead && entries.length > 1 && entries[0]?.kind === "user" ? entries[0] : null;
-	const liveTail = pinnedOpener ? entries.slice(1) : entries;
-	for (const entry of liveTail) heldMap.set(rowKey(entry), entry);
 	const openerJoined = pinnedOpener !== null && older.some((entry) => rowKey(entry) === rowKey(pinnedOpener));
 	/* DETACHED FROM THE FIRST PAINT, not only once a page lands. Left in the merged
 	   list the opener and the disjoint tail are ADJACENT rows, so the fold would
@@ -856,11 +879,17 @@ export function Transcript({
 	   place between them to say rows are missing. Out of it, the seam can sit
 	   exactly where the hole is. */
 	const detachedOpener = pinnedOpener && !openerJoined ? pinnedOpener : null;
-	if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
-	/* Only unsolicited live retention is capped. Explicitly fetched history
-	   must survive the join: trimming its oldest page here both hides the
-	   rows the reader requested and pins the next cursor to that same page. */
-	const merged = [...heldMap.values()];
+	const merged = useMemo(() => {
+		/* One ordered list upserted by live/replay-stable row identity. Keep
+		   rows that slide out of the wire frame and all explicit history pages;
+		   trimming either creates a hole or pins the cursor to the same page. */
+		const heldMap = new Map<string, TranscriptEntry>();
+		for (const entry of older) heldMap.set(rowKey(entry), entry);
+		for (const entry of heldLive) heldMap.set(rowKey(entry), entry);
+		for (const entry of pinnedOpener ? entries.slice(1) : entries) heldMap.set(rowKey(entry), entry);
+		if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
+		return [...heldMap.values()];
+	}, [older, heldLive, pinnedOpener, entries, detachedOpener]);
 	/* Long projections pin the opening user row ahead of a disjoint tail. It is
 	   already retained, but it is not the tail's chronological history cursor;
 	   anchor at the next row so the API can return the missing middle. The
@@ -899,35 +928,81 @@ export function Transcript({
 			? older[0].id
 			: firstHistoryCursor(merged, cursorStart === 1);
 
-	/* THE QUIET GROUPS over the rows on hand (design §5, slice S4): pure per
-	   render — rows only append, so a closed group's facts cannot move and the
-	   open tail grows in place under its stable key. The definition lives once
-	   in `lib/quiet-groups` and is pinned across clients by the shared parity
-	   fixture. */
-	/* Quiet grouping speaks wire IDs; the condense join speaks canonical tool
-	   identities (`call:<tool_call_id>`). Normalize ownership once so both the
-	   fold exclusion and disclosure children refer to the exact same rows. */
-	const canonicalIds = new Map(merged.map((entry) => [entry.id, rowKey(entry)]));
-	const groups = contextualQuietGroupsOf(merged, pid, peerCycles).map((group) => ({
-		...group,
-		rowIds: group.rowIds.map((id) => canonicalIds.get(id) ?? id),
-	}));
-	const quietRowIds = new Set(groups.flatMap((group) => group.rowIds));
+	/* The working lines read this same memoized plan below rather than
+	   replanning the wire slice. Only this scroller knows about held/replayed
+	   rows, the detached opener, and whether an older page remains. */
+	const { groups, quietRowIds } = useMemo(
+		() => canonicalQuietGroupsOf(merged, pid, peerCycles),
+		[merged, pid, peerCycles],
+	);
+	const openRunsKeys = useMemo(() => new Set(openRunsMap.keys()), [openRunsMap]);
 	const live = streaming || pending.length > 0;
+	const effectiveActiveTurn = activeTurn ?? streaming;
 	const condensed = useMemo(() => composeCondensedEntries(merged, {
-		live, openRuns, olderRowsExist: hasMore || detachedOpener !== null,
+		live,
+		activeTurn: effectiveActiveTurn,
+		activeBlocked,
+		openRuns: openRunsKeys,
+		olderRowsExist: hasMore || detachedOpener !== null,
 		watchedRunId,
 		previousRows: heldRowsRef.current,
-		latchedFoldIds: live || watchedRunId ? foldLatchRef.current : new Set(),
 		quietRowIds,
-		condensedRunIds: condensedRunsRef.current,
-	}), [merged, live, openRuns, hasMore, detachedOpener, watchedRunId]);
-	if (!live) {
-		for (const item of condensed.entries) if (item.kind === "turn") condensedRunsRef.current.add(item.run.key);
-	}
+	}), [merged, live, effectiveActiveTurn, activeBlocked, openRunsKeys, hasMore, detachedOpener, watchedRunId, quietRowIds]);
+	/* Overlap transfer for user-expanded bars (mirrors Desktop's
+	   `internalEpisodeKeys` transfer): when an appendable live tool group
+	   (`qg:<firstId>`) settles into `seg:<nextId>` (or a head-cut bar grows on
+	   prepend), transfer its open state onto the overlapping new segment key in
+	   the same render so an open bar never snaps shut, then persist the
+	   reconciled map after commit. Scoped per `scrollKey` via the reset effect. */
+	const openReconciled = useMemo(() => {
+		if (openRunsMap.size === 0) {
+			return {
+				keys: new Set<string>(),
+				nextMap: null as Map<string, readonly string[]> | null,
+			};
+		}
+		const allSegments = condensed.runs.flatMap((run) => run.segments);
+		const byKey = new Map(allSegments.map((seg) => [seg.key, seg]));
+		const keys = new Set<string>();
+		const nextMap = new Map<string, readonly string[]>();
+		let changed = false;
+		for (const [openedKey, memberIds] of openRunsMap.entries()) {
+			const direct = byKey.get(openedKey);
+			if (direct) {
+				keys.add(openedKey);
+				nextMap.set(openedKey, direct.segmentIds);
+				if (
+					direct.segmentIds.length !== memberIds.length ||
+					direct.segmentIds.some((id, idx) => id !== memberIds[idx])
+				) {
+					changed = true;
+				}
+				continue;
+			}
+			const memberSet = new Set(memberIds);
+			const matched = allSegments.filter((seg) =>
+				seg.segmentIds.some((id) => memberSet.has(id)),
+			);
+			if (matched.length > 0) {
+				changed = true;
+				for (const seg of matched) {
+					keys.add(seg.key);
+					nextMap.set(seg.key, seg.segmentIds);
+				}
+			} else {
+				keys.add(openedKey);
+				nextMap.set(openedKey, memberIds);
+			}
+		}
+		return { keys, nextMap: changed ? nextMap : null };
+	}, [openRunsMap, condensed.runs]);
+	const openRuns = openReconciled.keys;
+	useLayoutEffect(() => {
+		if (openReconciled.nextMap !== null) {
+			setOpenRunsMap(openReconciled.nextMap);
+		}
+	}, [openReconciled.nextMap]);
 	heldRowsRef.current = condensed.rows;
-	if (live) foldLatchRef.current = condensed.foldIds;
-	else foldLatchRef.current.clear();
 	const visibleItems = condensed.entries.slice(-windowSize);
 	const hiddenCount = Math.max(0, condensed.entries.length - visibleItems.length);
 	const groupsByFirstId = new Map(groups.map((group) => [group.rowIds[0], group]));
@@ -1144,17 +1219,27 @@ export function Transcript({
 		}
 	}, [entries, inlineUi]);
 
-	const toggleCondensed = (item: Extract<CondenseEntry, { kind: "turn" | "fold" }>, open: boolean) => {
-		const id = item.kind === "turn" ? item.segment.key : item.key;
+	const toggleCondensed = (item: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => {
+		const id = item.segment.key;
+		const memberSet = new Set(item.segment.segmentIds);
 		const header = scrollRef.current?.querySelector(`[data-condense-header="${CSS.escape(item.key)}"]`);
 		if (header && scrollRef.current) pressedHeaderRef.current = {
 			id: item.key,
 			top: header.getBoundingClientRect().top - scrollRef.current.getBoundingClientRect().top,
 		};
 		pinnedRef.current = false;
-		setOpenRuns((current) => {
-			const next = new Set(current);
-			if (open) next.add(id); else next.delete(id);
+		setOpenRunsMap((current) => {
+			const next = new Map(current);
+			if (open) {
+				next.set(id, item.segment.segmentIds);
+			} else {
+				next.delete(id);
+				for (const [existingKey, existingMembers] of current.entries()) {
+					if (existingMembers.some((member) => memberSet.has(member))) {
+						next.delete(existingKey);
+					}
+				}
+			}
 			return next;
 		});
 	};
@@ -1398,11 +1483,11 @@ export function Transcript({
 		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
 	};
 
-	return (
-		/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
+	return (<>
+		{/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
 		   wrapper adds no padding and no gap, so the transcript's geometry is
 		   exactly what it was, and the chip floats over the scroller's own
-		   bottom-right corner without ever entering its flow. */
+		   bottom-right corner without ever entering its flow. */}
 		<div className="relative flex min-h-0 flex-1 flex-col">
 			<div
 				ref={node => { scrollRef.current = node; return scrollCue(node); }}
@@ -1503,12 +1588,8 @@ export function Transcript({
 							</QuietGroupRow>
 						</RowBoundary>;
 					}
-					if (item.kind !== "row") {
-						return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-							supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} />;
-					}
 					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} />;
+						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} />;
 				})}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
 				{/* After the last projected row, because that is where the session will
@@ -1518,9 +1599,10 @@ export function Transcript({
 						<PendingEchoRow echo={echo} streaming={streaming} />
 					</RowBoundary>
 				))}
-				{tailContent}
+				{renderTailContent?.(condensed.hasActiveToolGroup)}
 			</div>
 			{jumpChip ? <JumpToLatest onJump={jumpToLatest} /> : null}
 		</div>
-	);
+		{renderAfterScroller?.(condensed.hasActiveToolGroup)}
+	</>);
 }

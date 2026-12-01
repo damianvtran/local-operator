@@ -84,8 +84,8 @@ def _make_dense_journal(
                 if tname == "send"
                 else {"op": "run", "cmd": f"cmd {k}"}
             )
-            # Mid-turn narration on a tool-calling assistant row collapses in
-            # ``by-turn`` mode and stays visible in ``by-response`` mode.
+            # Paintable mid-turn prose on a tool-calling assistant row stays
+            # visible and splits tool groups around it in both modes.
             narr_content: list[dict[str, Any]] = (
                 [{"type": "text", "text": f"Thinking {i}"}] if (with_narration and k == 1) else []
             )
@@ -282,7 +282,7 @@ async def test_http_snapshot_history_and_span_round_trip(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_display_mode_by_turn_vs_by_response_and_hide_cross_session(tmp_path: Path) -> None:
-    """display_mode toggles narration; hide_cross_session adjusts cross-session counts."""
+    """Paintable narration stays visible in both modes; hide_cross_session drops send work."""
     sid = "c0de00000003"
     _make_dense_journal(
         tmp_path, sid, turns=2, tools_per_turn=3, with_narration=True, with_cross_session=True
@@ -312,20 +312,30 @@ async def test_display_mode_by_turn_vs_by_response_and_hide_cross_session(tmp_pa
 
     turn_ids = {e["id"] for e in by_turn["entries"]}
     resp_ids = {e["id"] for e in by_resp["entries"]}
-    assert "narr-0" not in turn_ids and "narr-1" not in turn_ids
+    # Unified single-tier rules keep paintable between-call prose visible in both modes,
+    # splitting tool groups around it instead of swallowing narration into a turn bar.
+    assert "narr-0" in turn_ids and "narr-1" in turn_ids
     assert "narr-0" in resp_ids and "narr-1" in resp_ids
-    assert any(s["has_narration_rows"] for s in by_turn["collapsed_segments"])
+    assert not any(s["has_narration_rows"] for s in by_turn["collapsed_segments"])
+    assert not any(s["has_narration_rows"] for s in by_resp["collapsed_segments"])
 
-    # With hide_cross_session=0: 3 actions (1 send + 2 bash) and cross_session_action_count=1.
-    seg_default = [s for s in by_turn["collapsed_segments"] if s["run_key"] == "ans-1"][0]
-    assert seg_default["action_count"] == 3
-    assert seg_default["cross_session_action_count"] == 1
+    # With hide_cross_session=0: ans-1 splits around narr-1 into 1 send segment + 2 bash segment.
+    ans1_default = [s for s in by_turn["collapsed_segments"] if s["run_key"] == "ans-1"]
+    assert len(ans1_default) == 2
+    assert sum(s["action_count"] for s in ans1_default) == 3
+    assert sum(s["cross_session_action_count"] for s in ans1_default) == 1
+    assert ans1_default[0]["action_count"] == 1
+    assert ans1_default[0]["cross_session_action_count"] == 1
+    assert ans1_default[1]["action_count"] == 2
+    assert ans1_default[1]["cross_session_action_count"] == 0
 
-    # With hide_cross_session=1: action_count drops to 2 and delta zeros to avoid double-subtract.
-    seg_hidden = [s for s in hidden["collapsed_segments"] if s["run_key"] == "ans-1"][0]
-    assert seg_hidden["action_count"] == 2
-    assert seg_hidden["cross_session_action_count"] == 0
-    assert all(b["name"] != "send" for b in seg_hidden["action_buckets"])
+    # With hide_cross_session=1: the cross-session-only send segment drops, leaving 2 bash actions
+    # and zero cross-session delta to avoid double-subtraction.
+    ans1_hidden = [s for s in hidden["collapsed_segments"] if s["run_key"] == "ans-1"]
+    assert len(ans1_hidden) == 1
+    assert ans1_hidden[0]["action_count"] == 2
+    assert ans1_hidden[0]["cross_session_action_count"] == 0
+    assert all(b["name"] != "send" for b in ans1_hidden[0]["action_buckets"])
 
 
 @pytest.mark.asyncio
