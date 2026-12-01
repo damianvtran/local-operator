@@ -694,26 +694,33 @@ jobs:
         if: steps.pyright_targets.outputs.mode != 'none'
         shell: bash
         env:
-          NODE_OPTIONS: "--max-old-space-size=8192"
+          # Pyright 1.1.414 `--threads 4` runs Node worker_threads with a
+          # SharedArrayBuffer CacheManager that bounds combined cross-worker
+          # heap against `--max-old-space-size`. Single-threaded whole-tree
+          # peaked at 8255 MB RSS / 707s against 8192 MB on ~5,100 files
+          # (run 46705125955); 10240 MB on the 16 GB 4-vCPU ubuntu-latest
+          # runner restores headroom while parallelizing across all 4 vCPUs.
+          NODE_OPTIONS: "--max-old-space-size=10240"
           PYRIGHT_MODE: ${{ steps.pyright_targets.outputs.mode }}
+          PYRIGHT_THREADS: "4"
         run: |
-          heap_mb=8192
+          heap_mb=10240
           time_log="$RUNNER_TEMP/pyright-time.txt"
           start=$SECONDS
           rc=0
           run_pyright() {
             if [ "$PYRIGHT_MODE" = "changed" ]; then
-              xargs -0 pyright < "$RUNNER_TEMP/pyright_files.txt"
+              xargs -0 pyright --threads "$PYRIGHT_THREADS" < "$RUNNER_TEMP/pyright_files.txt"
             else
-              pyright
+              pyright --threads "$PYRIGHT_THREADS"
             fi
           }
-          if [ -x /usr/bin/time ]; then
+          if [ -x /usr/bin/time ] && /usr/bin/time --version >/dev/null 2>&1; then
             /usr/bin/time -v -o "$time_log" bash -c '
               if [ "$PYRIGHT_MODE" = "changed" ]; then
-                xargs -0 pyright < "$RUNNER_TEMP/pyright_files.txt"
+                xargs -0 pyright --threads "$PYRIGHT_THREADS" < "$RUNNER_TEMP/pyright_files.txt"
               else
-                pyright
+                pyright --threads "$PYRIGHT_THREADS"
               fi
             ' || rc=$?
           else
@@ -723,12 +730,12 @@ jobs:
           peak_kb=$(awk -F': ' '/Maximum resident set size/ {print $2}' "$time_log" 2>/dev/null || true)
           if [ -n "$peak_kb" ]; then
             peak_mb=$((peak_kb / 1024))
-            msg="pyright (${PYRIGHT_MODE}) peak RSS ${peak_mb} MB (heap cap ${heap_mb} MB), wall ${wall}s, exit ${rc}"
+            msg="pyright (${PYRIGHT_MODE}, threads=${PYRIGHT_THREADS}) peak RSS ${peak_mb} MB (heap cap ${heap_mb} MB), wall ${wall}s, exit ${rc}"
             if [ $((peak_mb * 100)) -gt $((heap_mb * 75)) ]; then
               echo "::warning::${msg}: above 75% of the configured heap; raise it before the next OOM"
             fi
           else
-            msg="pyright (${PYRIGHT_MODE}) peak RSS unavailable (no GNU time), wall ${wall}s, exit ${rc}"
+            msg="pyright (${PYRIGHT_MODE}, threads=${PYRIGHT_THREADS}) peak RSS unavailable (no GNU time), wall ${wall}s, exit ${rc}"
           fi
           echo "$msg"
           echo "### pyright resource use" >> "$GITHUB_STEP_SUMMARY"

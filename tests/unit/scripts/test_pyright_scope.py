@@ -133,6 +133,7 @@ def test_empty_diff_fails_open_to_full(tmp_path: Path) -> None:
 def test_exceeding_max_scoped_files_falls_back_to_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert pyright_scope.MAX_SCOPED_FILES == 1000
     repo = _make_repo(tmp_path)
     monkeypatch.setattr(pyright_scope, "MAX_SCOPED_FILES", 2)
     res = pyright_scope.select(
@@ -142,6 +143,21 @@ def test_exceeding_max_scoped_files_falls_back_to_full(
         existing_py_changed=["local_operator/alpha.py"],
     )
     assert res.mode == "full"
+
+
+def test_real_repo_session_and_transcript_stay_scoped_under_max_scoped_files() -> None:
+    """Core session/transcript edits (~680 depth-1 importers) stay on the fast scoped path."""
+    real_repo = Path(__file__).resolve().parents[3]
+    res = pyright_scope.select(
+        real_repo,
+        event="pull_request",
+        all_changed=[
+            "local_operator/session/session.py",
+            "local_operator/session/transcript.py",
+        ],
+    )
+    assert res.mode == "changed", res.reason
+    assert 300 < len(res.files) <= pyright_scope.MAX_SCOPED_FILES
 
 
 def test_real_git_diff_places_revisions_before_pathspec(tmp_path: Path) -> None:

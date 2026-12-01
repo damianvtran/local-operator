@@ -5891,8 +5891,10 @@ def test_ci_and_full_suite_use_uv_with_cache() -> None:
         ), f"{path.name} still upgrades pip serially instead of using cached uv"
 
 
-def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
-    """PR type-check runs trusted base `pyright_scope.py` and fails open to `mode=full`."""
+def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) -> None:
+    """PR type-check runs trusted base `pyright_scope.py`, parallelizes via `--threads 4`,
+    and fails open to `mode=full`.
+    """
     steps = _steps("type-check")
     selector = next((s for s in steps if s.get("id") == "pyright_targets"), None)
     assert selector is not None, "type-check missing pyright_targets selector step"
@@ -5903,8 +5905,73 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
     assert "mode=full" in run_script
     pyright_step = next((s for s in steps if s.get("name") == "Run pyright"), None)
     assert pyright_step is not None
-    assert "xargs -0 pyright <" in str(pyright_step.get("run", ""))
-    assert "pyright --" not in str(pyright_step.get("run", ""))
+    step_env = pyright_step.get("env") or {}
+    assert step_env.get("PYRIGHT_THREADS") == "4"
+    pyright_run = str(pyright_step.get("run", ""))
+    assert (
+        'xargs -0 pyright --threads "$PYRIGHT_THREADS" < "$RUNNER_TEMP/pyright_files.txt"'
+        in pyright_run
+    )
+    assert 'pyright --threads "$PYRIGHT_THREADS"' in pyright_run
+    # Pyright rejects a bare `--` end-of-options separator; valid `--threads` flags are allowed.
+    assert re.search(r"pyright\b[^\n]*\s--(?:\s|$)", pyright_run) is None
+
+    # Live execution of the `Run pyright` shell body with a stub `pyright` verifying
+    # both `changed` and `full` argv forwarding and non-zero exit propagation.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log = tmp_path / "argv.txt"
+    stub = bin_dir / "pyright"
+    stub.write_text(
+        "#!/bin/sh\n" 'printf "%s\\n" "$@" > "$ARGV_LOG"\n' 'exit "${STUB_RC:-0}"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    rtemp = tmp_path / "rtemp"
+    rtemp.mkdir()
+    (rtemp / "pyright_files.txt").write_bytes(b"local_operator/a.py\0tests/unit/test_a.py\0")
+    summary = rtemp / "summary.md"
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(rtemp),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "PYRIGHT_THREADS": "4",
+        "ARGV_LOG": str(argv_log),
+    }
+
+    proc_changed = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "changed"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_changed.returncode == 0, proc_changed.stderr
+    assert argv_log.read_text(encoding="utf-8").splitlines() == [
+        "--threads",
+        "4",
+        "local_operator/a.py",
+        "tests/unit/test_a.py",
+    ]
+
+    proc_full = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "full"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full.returncode == 0, proc_full.stderr
+    assert argv_log.read_text(encoding="utf-8").splitlines() == ["--threads", "4"]
+
+    proc_fail = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "full", "STUB_RC": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_fail.returncode == 1
 
 
 def test_release_gate_and_ci_unsuffixed_artifact_uploads_enable_overwrite() -> None:
