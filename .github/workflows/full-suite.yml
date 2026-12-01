@@ -914,8 +914,7 @@ jobs:
             python3 scripts/prune_actions_caches.py \
               --repo "$GITHUB_REPOSITORY" \
               --prune-prefix-only "test-cache-v1-linux-py3.13-" \
-              --keep-main-per-family 2 \
-              --apply
+              --keep-main-per-family 2
           fi
 
   tui-e2e:

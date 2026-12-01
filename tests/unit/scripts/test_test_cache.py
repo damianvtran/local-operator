@@ -1241,6 +1241,26 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     assert "steps.save.outcome == 'success'" in str(prune_step["if"])
     assert '--prune-prefix-only "test-cache-v1-linux-py3.13-"' in str(prune_step["run"])
     assert "--keep-main-per-family 2" in str(prune_step["run"])
+    # The prune argv must parse under the real helper's argparse (a stray flag
+    # such as `--apply` would exit 2 and, behind continue-on-error, silently
+    # leave every generation in place).
+    import shlex
+
+    from scripts import prune_actions_caches
+
+    prune_cmd = " ".join(
+        line.strip().rstrip("\\").strip()
+        for line in str(prune_step["run"]).splitlines()
+        if line.strip() and not line.strip().startswith(("if ", "fi"))
+    )
+    argv = shlex.split(prune_cmd)
+    argv = argv[argv.index("scripts/prune_actions_caches.py") + 1 :]
+    parsed = prune_actions_caches.build_parser().parse_args(
+        [a.replace("$GITHUB_REPOSITORY", "owner/repo") for a in argv]
+    )
+    assert parsed.prune_prefix_only == "test-cache-v1-linux-py3.13-"
+    assert parsed.keep_main_per_family == 2
+    assert parsed.dry_run is False
 
     # Live execution of `Resolve verified shard env key` step:
     resolve_run = str(upd_steps["Resolve verified shard env key"]["run"])
