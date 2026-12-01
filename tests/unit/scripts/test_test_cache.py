@@ -1095,6 +1095,34 @@ def test_gzip_store_roundtrip_corrupt_fail_open_and_retention_caps(tmp_path: Pat
 
 def test_ci_test_cache_coexists_with_pytest_cov_sysmon_without_tainting(tmp_path: Path) -> None:
     """Nightly `--cov` (`core = sysmon`) + `ci_order_owned_first` + `ci_test_cache` stay clean."""
+    from tests import ci_test_cache
+
+    # Per-worker coverage data files are never attributed as repo reads/writes.
+    root = str(tmp_path)
+    prefix = root + os.sep
+    assert (
+        ci_test_cache._normalize_repo_rel(
+            os.path.join(root, ".coverage.runner.pid42.XyZ"), root, root, prefix, prefix
+        )
+        is None
+    )
+    assert (
+        ci_test_cache._normalize_repo_rel(
+            os.path.join(root, "local_operator", "x.json"), root, root, prefix, prefix
+        )
+        == "local_operator/x.json"
+    )
+
+    # A fragment write failure must never raise (fail closed, never red a shard).
+    unwritable = tmp_path / "ro"
+    unwritable.mkdir()
+    unwritable.chmod(0o500)
+    try:
+        rec = ci_test_cache._DependencyRecorder(tmp_path, unwritable / "frags", "gw0")
+        rec.collected_counts["tests/unit/test_x.py"] = 1
+        rec.write_fragment(0)
+    finally:
+        unwritable.chmod(0o700)
     repo = _make_mini_repo(tmp_path)
     (repo / "tests" / "ci_order_owned_first.py").write_text(
         (REPO_ROOT / "tests" / "ci_order_owned_first.py").read_text(encoding="utf-8"),
@@ -1169,6 +1197,17 @@ def test_full_suite_ci_test_cache_wiring_invariants_and_real_shell_paths(tmp_pat
     run_shard = str(step_by_name["Run test shard"]["run"])
     assert '-p tests.ci_order_owned_first "${cache_plugin_flags[@]}"' in run_shard
     assert "cache_plugin_flags=(-p tests.ci_test_cache)" in run_shard
+    # Fragments go into a per-shard subdir so `merge-multiple` never overwrites
+    # same-named `<worker>-<pid>` fragments from different runner VMs.
+    assert 'LOP_TEST_CACHE_RECORD_DIR="$TEST_CACHE_FRAG_DIR/shard-${SHARD_INDEX}"' in run_shard
+
+    # Every best-effort cache/artifact step is time-bounded below its job timeout.
+    for s in [*test_steps, *jobs["update-test-cache"]["steps"]]:
+        if s.get("continue-on-error") is True and (
+            "cache" in str(s.get("uses", "")) or "artifact" in str(s.get("uses", ""))
+        ):
+            assert s.get("timeout-minutes") == 3, s.get("name")
+    assert jobs["update-test-cache"]["timeout-minutes"] == 20
 
     # 4. Live test of the real Filter step: 100% cache hit keeps `head -n 1 shard_tests.txt`,
     #    and a failing filter fails open keeping original `shard_tests.txt`.
