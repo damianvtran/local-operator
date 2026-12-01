@@ -145,6 +145,21 @@ def test_prefix_digest_tracks_system_tools_and_history_ids() -> None:
     assert base != keepalive.prefix_digest(["a", "b"], [_tool("bash")], ["m1"])
 
 
+def test_prefix_digest_is_order_sensitive() -> None:
+    """Review R1-2: both ends hash the same journal-ordered projection.
+
+    So a permutation of the same rows is a real change to the cached bytes and
+    refuses, rather than buying a full write the ping's ``low_read`` check
+    only notices afterwards.
+    """
+    journal = ["m0", "state-1", "state-2", "reply", "reply-2"]
+    swapped = ["m0", "state-1", "reply", "state-2", "reply-2"]
+    tools = [_tool("bash")]
+    assert keepalive.prefix_digest(["a"], tools, journal) != keepalive.prefix_digest(
+        ["a"], tools, swapped
+    )
+
+
 def test_the_ping_is_marked_at_the_main_threads_ttl() -> None:
     assert cache_role("cache_keepalive", delegated=False) == "main"
     assert cache_role("compaction_advisor", delegated=False) == "auxiliary"

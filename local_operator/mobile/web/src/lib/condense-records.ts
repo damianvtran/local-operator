@@ -67,6 +67,8 @@ export type CondenseReceipt = {
 	expectsReply?: boolean;
 	steer?: boolean;
 	label?: string;
+	jobId?: string;
+	actor?: string;
 	sender?: Partial<CondenseSender>;
 };
 
@@ -126,6 +128,7 @@ export type CondenseRecord =
 			customType: string;
 			level: string;
 			receipt?: CondenseReceipt;
+			details?: Record<string, unknown>;
 	  })
 	| (Base & { kind: "wake"; text: string })
 	| (Base & { kind: "peer"; body: string; sender: CondenseSender })
@@ -249,13 +252,29 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 			if (customType === "session_incident")
 				return { kind: "custom", id, ts, text: entry.text, customType, level: "error" };
 			if (customType && RECEIPT_CUSTOM_TYPES.has(customType)) {
-				const label = typeof entry.details?.label === "string" ? entry.details.label.trim() : "";
+				const bridgeSender =
+					customType === "team_bridge_message"
+						? bridgeReceiptSenderOf(entry.details)
+						: null;
+				const label =
+					bridgeSender ??
+					(typeof entry.details?.label === "string" ? entry.details.label.trim() : "");
 				const sender = entry.details?.sender ? senderOf(entry.details.sender) : undefined;
 				const receipt =
 					customType === "team_bridge_message" && (label || sender)
 						? { ...(label ? { label } : {}), ...(sender ? { sender } : {}) }
 						: undefined;
-				return { kind: "custom", id, ts, text: entry.text, customType, level: "info", ...(receipt ? { receipt } : {}) };
+				const details = entry.details as Record<string, unknown> | undefined;
+				return {
+					kind: "custom",
+					id,
+					ts,
+					text: entry.text,
+					customType,
+					level: "info",
+					...(receipt ? { receipt } : {}),
+					...(details ? { details } : {}),
+				};
 			}
 			return {
 				kind: "notice",
@@ -299,6 +318,13 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 				...(typeof entry.details?.label === "string" && entry.details.label.trim()
 					? { label: entry.details.label.trim() }
 					: {}),
+				...(typeof entry.details?.job_id === "string" && entry.details.job_id.trim()
+					? { jobId: entry.details.job_id.trim() }
+					: {}),
+				...(typeof entry.details?.actor === "string" && entry.details.actor.trim()
+					? { actor: entry.details.actor.trim() }
+					: {}),
+				...(entry.details?.sender ? { sender: senderOf(entry.details.sender) } : {}),
 			};
 			if (direction)
 				return {
@@ -335,6 +361,116 @@ export function toCondenseRecord(entry: TranscriptEntry): CondenseRecord | null 
 			// invent a row. The surface paints what the model does not claim.
 			return null;
 	}
+}
+
+const RECEIPT_LABEL_SPACE = /\s+/g;
+const RECEIPT_LABEL_CONTROLS =
+	/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069]/g;
+const PEER_TRAILING_SEPARATORS = /[\\/]+$/;
+const PEER_PATH_SEPARATOR = /[\\/]/;
+
+/** Sanitize a single-line receipt sender name (controls/bidi stripped, bounded). */
+export function cleanReceiptSender(value: unknown): string {
+	if (typeof value !== "string") return "";
+	return value
+		.replace(RECEIPT_LABEL_CONTROLS, "")
+		.replace(RECEIPT_LABEL_SPACE, " ")
+		.trim()
+		.slice(0, 120);
+}
+
+/** Format a positive integer PID as `"pid N"`, rejecting zero, negative, or non-numeric values. */
+export function positivePidLabel(pid: unknown): string {
+	if (typeof pid === "number") {
+		return Number.isInteger(pid) && pid > 0 ? `pid ${pid}` : "";
+	}
+	if (typeof pid === "string") {
+		const clean = cleanReceiptSender(pid);
+		if (!/^\d+$/.test(clean)) return "";
+		const parsed = Number(clean);
+		return Number.isSafeInteger(parsed) && parsed > 0 ? `pid ${parsed}` : "";
+	}
+	return "";
+}
+
+type RawPeerSenderLike = {
+	conversationName?: unknown;
+	conversation_name?: unknown;
+	sessionId?: unknown;
+	session_id?: unknown;
+	modelLabel?: unknown;
+	model_label?: unknown;
+	cwd?: unknown;
+	pid?: unknown;
+};
+
+/**
+ * Extract the primary sanitized peer identity matching Desktop `peerName` and
+ * Core `peer_name`: `conversation_name` -> `cwd` basename + `/` -> `session_id[:8]`.
+ * Sanitizing before checking truthiness prevents whitespace/bidi-only wire values
+ * from shadowing a real fallback or leaking control characters.
+ */
+export function peerPrimaryNameOf(sender?: RawPeerSenderLike | null): string {
+	if (!sender) return "";
+	const conv =
+		cleanReceiptSender(sender.conversationName) ||
+		cleanReceiptSender(sender.conversation_name);
+	if (conv) return conv;
+	const cwd = cleanReceiptSender(sender.cwd).replace(PEER_TRAILING_SEPARATORS, "");
+	if (cwd) {
+		const base = cleanReceiptSender(cwd.split(PEER_PATH_SEPARATOR).pop() ?? "");
+		if (base) return `${base}/`;
+	}
+	const sessionId =
+		cleanReceiptSender(sender.sessionId) || cleanReceiptSender(sender.session_id);
+	if (sessionId) return sessionId.slice(0, 8);
+	return "";
+}
+
+/**
+ * Full sanitized peer sender ladder shared by collapsed `TurnBar` and standalone
+ * `peer_message` disclosures:
+ * `conversation_name` -> `cwd` basename `/` -> `session_id[:8]` -> `model_label` -> `pid <N>`.
+ */
+export function peerSenderNameOf(sender?: RawPeerSenderLike | null): string {
+	if (!sender) return "";
+	const primary = peerPrimaryNameOf(sender);
+	if (primary) return primary;
+	const model =
+		cleanReceiptSender(sender.modelLabel) || cleanReceiptSender(sender.model_label);
+	if (model) return model;
+	return positivePidLabel(sender.pid);
+}
+
+/** Extract the sender display name from a `team_bridge_message` details payload. */
+export function bridgeReceiptSenderOf(details: unknown): string | null {
+	if (details === null || typeof details !== "object" || Array.isArray(details)) {
+		return null;
+	}
+	const map = details as Record<string, unknown>;
+	const bridgeReceipt = map.bridge_receipt;
+	if (
+		bridgeReceipt !== null &&
+		typeof bridgeReceipt === "object" &&
+		!Array.isArray(bridgeReceipt)
+	) {
+		const brSender = (bridgeReceipt as Record<string, unknown>).sender;
+		if (brSender !== null && typeof brSender === "object" && !Array.isArray(brSender)) {
+			const name = cleanReceiptSender((brSender as Record<string, unknown>).name);
+			if (name) return name;
+		}
+	}
+	const sender = map.sender;
+	if (sender !== null && typeof sender === "object" && !Array.isArray(sender)) {
+		const rawSender = sender as Record<string, unknown>;
+		const name =
+			cleanReceiptSender(rawSender.name) ||
+			cleanReceiptSender(rawSender.conversation_name) ||
+			cleanReceiptSender(rawSender.conversationName);
+		if (name) return name;
+	}
+	const label = cleanReceiptSender(map.label);
+	return label || null;
 }
 
 function senderOf(value: unknown): CondenseSender {

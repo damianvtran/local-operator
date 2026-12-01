@@ -355,3 +355,47 @@ def test_a_title_without_an_organization_name_never_shows_the_tenant_id(
     _rc, text, _err = _status(config_dir)
     assert text.splitlines()[0] == "Radient Vault agent access"
     assert TENANT not in text
+
+
+def test_connect_and_status_persist_and_display_write_grant_and_max_ttl(
+    config_dir, wired, monkeypatch
+) -> None:
+    import json
+
+    vlt_id = "vlt_" + "1" * 24
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            vault_ids=[vlt_id],
+                            tenant_wide=False,
+                            write=True,
+                            max_share_ttl_seconds=3600,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    rc, text, _opened, _clock = _connect(config_dir, transport)
+    assert rc == cli.EXIT_OK
+    assert "Access: Read & share (max TTL: 1h)" in text
+
+    monkeypatch.setattr(keys, "load_seed", lambda endpoint, base=None: SEED)
+    rc_st, st_text, _err = _status(config_dir)
+    assert rc_st == cli.EXIT_OK
+    assert "Access: Read & share (max TTL: 1h)" in st_text
+
+    rc_json, payload, _err = _status(config_dir, as_json=True)
+    assert rc_json == cli.EXIT_OK
+    data = json.loads(payload)
+    assert data["connected"] is True
+    assert data["write"] is True
+    assert data["can_share"] is True
+    assert data["vault_ids"] == [vlt_id]
+    assert data["tenant_wide"] is False
+    assert data["max_share_ttl_seconds"] == 3600

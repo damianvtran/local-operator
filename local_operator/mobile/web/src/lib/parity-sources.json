@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "b986d73f7de532d1900da4f6e151a53c9b8d7c7b",
-		"revisionNote": "Pinned to Desktop main (b986d73f7de5) after damianvtran/local-operator-ui#2217 kept Ask cards inline at their original request. The model source hash changed; condense cases and expected outputs did not.",
-		"sha256": "0452e18eb52eb8aafdee0eb5960a0e0b0e466d636e3a9c79e2841d2730aeff13",
-		"sourceHash": "ede559a11a6d631ee3f68579e5f2e8e6cb844c29b6ce4c903d0ad1258902c01b"
+		"revision": "f109cc6633cb6983b4c540b0cd49ccb56f31190f",
+		"revisionNote": "Pinned to Desktop main (f109cc6633cb) after damianvtran/local-operator-ui#2223 added calm standalone peer/bridge/hub disclosures and receiptSender propagation for collapsed segments.",
+		"sha256": "5d0b3b9afbc9b7ecbf2cf81f1c0f82c55b1328c34be83a2a69219ab298360bc6",
+		"sourceHash": "fd89c2814d37d76d4a24de13dff0d0a878eb73a6f0d56f0900b0a0a2a98d9da8"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

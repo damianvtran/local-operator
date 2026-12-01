@@ -133,6 +133,7 @@ def test_empty_diff_fails_open_to_full(tmp_path: Path) -> None:
 def test_exceeding_max_scoped_files_falls_back_to_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert pyright_scope.MAX_SCOPED_FILES == 1000
     repo = _make_repo(tmp_path)
     monkeypatch.setattr(pyright_scope, "MAX_SCOPED_FILES", 2)
     res = pyright_scope.select(
@@ -142,6 +143,25 @@ def test_exceeding_max_scoped_files_falls_back_to_full(
         existing_py_changed=["local_operator/alpha.py"],
     )
     assert res.mode == "full"
+
+
+def test_wide_importer_fanout_stays_scoped_up_to_max_scoped_files(tmp_path: Path) -> None:
+    """Edits with 400 depth-1 importers stay on the fast scoped path under MAX_SCOPED_FILES=1000."""
+    repo = _make_repo(tmp_path)
+    for idx in range(400):
+        _write(
+            repo,
+            f"tests/unit/test_fanout_{idx:03d}.py",
+            "from local_operator.alpha import f\n",
+        )
+    res = pyright_scope.select(
+        repo,
+        event="pull_request",
+        all_changed=["local_operator/alpha.py"],
+        existing_py_changed=["local_operator/alpha.py"],
+    )
+    assert res.mode == "changed", res.reason
+    assert len(res.files) == 403  # alpha + beta + test_alpha + 400 fanout files
 
 
 def test_real_git_diff_places_revisions_before_pathspec(tmp_path: Path) -> None:

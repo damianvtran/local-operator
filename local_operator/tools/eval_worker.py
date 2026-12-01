@@ -876,6 +876,10 @@ class _StreamingTextIO(_CappedTextIO):
 
 def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     """Execute one request and build its response mapping."""
+    # S-6: immediately pop ephemeral session credentials out of the request dict
+    # BEFORE any dispatch or user code runs so they cannot linger on ``request``
+    # or leak into a variables-list call or traceback.
+    raw_session_creds = request.pop("session_credentials", None)
     if request.get("op") == "variables":
         # Dispatched BEFORE the display/tool rebinding, the argv-ledger record and
         # the ``_ACTIVE_BRIDGE`` assignment below, and it must stay that way:
@@ -895,6 +899,21 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
     namespace["tool"] = _call_tool
     global _ACTIVE_BRIDGE
     _ACTIVE_BRIDGE = (str(request.get("id", "")), bool(request.get("tool_bridge")))
+
+    # Bind ephemeral session credentials to ``_LazySecrets`` for THIS cell only
+    # (cleared unconditionally in ``finally:`` below). Eagerly register every
+    # non-empty value in ``runtime._LEDGER`` BEFORE ``_execute`` runs so
+    # ``StreamMasker``, ``_scrub_secrets``, ``_SCRUB_FD``, and Desktop Code
+    # Memory cover every session secret even if code never reads ``secrets[k]``
+    # directly. Immediately delete ``raw_session_creds`` from ``_handle``'s
+    # stack frame so frame inspection cannot see a raw dict local (S-1 / S-6).
+    lazy_secrets = namespace.get("secrets")
+    bound_secrets = lazy_secrets if isinstance(lazy_secrets, _LazySecrets) else None
+    if bound_secrets is not None:
+        bound_secrets._bind_overlay(raw_session_creds)
+    elif isinstance(raw_session_creds, dict) and raw_session_creds:
+        _register_session_creds_in_ledger(raw_session_creds)
+    del raw_session_creds
 
     request_id = request.get("id", "")
     # Record the source BEFORE running it: a failure in this very cell can
@@ -938,6 +957,8 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         # Background threads left behind by arbitrary Python code cannot issue
         # tool calls between cells using an expired turn's authority.
         _ACTIVE_BRIDGE = ("", False)
+        if bound_secrets is not None:
+            bound_secrets._clear_overlay()
     # RELEASE WHAT THE WINDOW HELD BACK, before the response is assembled. A
     # streamed frame is masked through a bounded hold-back window (see
     # _StreamingTextIO), so the bytes inside the window are not yet published at
@@ -966,8 +987,12 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         "display": [_scrub_secrets(item) for item in display_sink.finish()],
         # The failed ``tool()`` calls this cell made, for the parent's result
         # text. Structured (not pre-rendered) so the parent owns the wording
-        # and the tests can assert on the data, not on prose.
-        "tool_failures": list(_TOOL_FAILURES),
+        # and the tests can assert on the data, not on prose. Scrubbed at the
+        # worker boundary alongside stdout/stderr/result/display (S-1).
+        "tool_failures": [
+            {k: _scrub_secrets(v) if isinstance(v, str) else v for k, v in entry.items()}
+            for entry in _TOOL_FAILURES
+        ],
         "tool_failure_count": _TOOL_FAILURE_COUNT,
     }
 
@@ -1225,6 +1250,25 @@ def _enable_cwd_imports() -> None:
         sys.path.append(cwd)
 
 
+def _register_session_creds_in_ledger(raw: dict[str, Any]) -> None:
+    """Eagerly register every non-empty session credential in ``runtime._LEDGER``.
+
+    ``local_operator.secrets.runtime`` is stdlib + ``redaction_shapes`` only
+    (no SQLite/AES import, and ``_install_scrub_channel`` already loads it on
+    spawn). Eager registration ensures ``StreamMasker``, ``_scrub_secrets``,
+    ``_SCRUB_FD``, and ``_variables_list`` protect all session secrets BEFORE
+    any user cell bytecode runs (S-1 / S-6).
+    """
+
+    values = [v for v in raw.values() if isinstance(v, str) and v]
+    if not values:
+        return
+    import local_operator.secrets.runtime as runtime
+
+    for value in values:
+        runtime._LEDGER.register(value)
+
+
 class _LazySecrets:
     """``secrets`` in the cell namespace, importing the store on FIRST USE.
 
@@ -1250,30 +1294,93 @@ class _LazySecrets:
     ``AttributeError``: a different message for code that was already broken.
     """
 
-    __slots__ = ()
+    __slots__ = ("_bind_fn", "_clear_fn", "_lookup_fn", "_keys_fn")
+
+    def __init__(self) -> None:
+        # Per-cell ephemeral overlay kept in closure-private state (no public
+        # ``_overlay`` attribute on ``secrets``) and cleared unconditionally in
+        # ``_handle``'s ``finally:`` block (S-1 / S-6).
+        overlay: dict[str, str] = {}
+
+        def _bind(raw: Any) -> None:
+            overlay.clear()
+            if isinstance(raw, dict):
+                for key, value in raw.items():
+                    if isinstance(key, str) and isinstance(value, str):
+                        overlay[key] = value
+                if overlay:
+                    _register_session_creds_in_ledger(overlay)
+
+        def _clear() -> None:
+            overlay.clear()
+
+        def _lookup(name: str) -> tuple[bool, str]:
+            if name in overlay:
+                return True, overlay[name]
+            return False, ""
+
+        def _keys() -> tuple[str, ...]:
+            return tuple(overlay.keys())
+
+        self._bind_fn = _bind
+        self._clear_fn = _clear
+        self._lookup_fn = _lookup
+        self._keys_fn = _keys
+
+    def _bind_overlay(self, raw: Any) -> None:
+        self._bind_fn(raw)
+
+    def _clear_overlay(self) -> None:
+        self._clear_fn()
+
+    def _wrap_overlay_value(self, name: str, value: str) -> Any:
+        # S-6: value is already registered in kernel-lifetime runtime _LEDGER on
+        # bind; re-register defensively and return SecretValue so repr(),
+        # tracebacks, Desktop Code Memory (_variables_list), streaming frames,
+        # and crash stderr ALL mask it.
+        import local_operator.secrets.runtime as runtime
+
+        runtime._LEDGER.register(value)
+        return runtime.SecretValue(value, name=name)
 
     def _target(self) -> Any:
         from local_operator.secrets.runtime import secrets as target
 
         return target
 
+    def _merged_keys(self) -> dict[str, None]:
+        merged: dict[str, None] = {key: None for key in self._keys_fn()}
+        for key in self._target():
+            merged.setdefault(key, None)
+        return merged
+
     def __getitem__(self, name: str) -> Any:
+        key = str(name)
+        found, value = self._lookup_fn(key)
+        if found:
+            return self._wrap_overlay_value(key, value)
         return self._target()[name]
 
     def get(self, name: str, default: Any = None) -> Any:
+        key = str(name)
+        found, value = self._lookup_fn(key)
+        if found:
+            return self._wrap_overlay_value(key, value)
         return self._target().get(name, default)
 
     def __contains__(self, name: object) -> bool:
+        if isinstance(name, str) and self._lookup_fn(name)[0]:
+            return True
         return name in self._target()
 
     def __iter__(self) -> Any:
-        return iter(self._target())
+        return iter(self._merged_keys())
 
     def __len__(self) -> int:
-        return len(self._target())
+        return len(self._merged_keys())
 
     def keys(self) -> Any:
-        return self._target().keys()
+        return self._merged_keys().keys()
 
     def __repr__(self) -> str:
         # Does not resolve the target: a repr must not import the crypto stack

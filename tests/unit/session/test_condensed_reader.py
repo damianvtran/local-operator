@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 11
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 12
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 11
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 12
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 11
+    assert ti.TRANSCRIPT_INDEX_VERSION == 12
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -906,10 +906,10 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     assert [e["id"] for e in degraded.entries] == ["u-0", "narr-0", "ans-0"]
     assert len(degraded.collapsed_segments) == 2
 
-    # After refresh + companion publish: v11 index preserves naming and serves indexed v11 segments.
+    # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 11
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 12
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -920,6 +920,376 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     assert indexed.collapsed_segments[0]["failed_count"] == 1
     assert indexed.collapsed_segments[0]["intents"] == ["Running tests"]
     assert indexed.collapsed_segments[1]["intents"] == ["Editing app.py"]
+
+
+def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persisted v11 cache refreshes to v12 and populates ``receipt_sender`` cleanly."""
+    from local_operator.server.models.desktop_sessions import CollapsedSegment
+
+    sid = "sess-v11-upgrade"
+    t = 1_700_010_000.0
+    lines = [
+        # Turn 0: single collapsed peer receipt after an answer
+        _entry_line(
+            "u-0", t, "message", {"role": "user", "content": [{"type": "text", "text": "Start"}]}
+        ),
+        _entry_line(
+            "ans-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "peer-0",
+            t + 2.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {
+                    "text": "Check staging",
+                    "sender": {"conversation_name": "Scout", "pid": "4210"},
+                },
+            },
+        ),
+        _entry_line(
+            "nr-0",
+            t + 2.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-0",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        # Turn 1: single collapsed hub_message (with expects_reply + steer) -> clean label only
+        _entry_line(
+            "u-1",
+            t + 10.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Next"}]},
+        ),
+        _entry_line(
+            "ans-1",
+            t + 11.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Ack."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "hub-1",
+            t + 12.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "hub_message",
+                "details": {
+                    "body": "Status check",
+                    "direction": "to_parent",
+                    "label": "Reviewer",
+                    "expects_reply": False,
+                    "steer": False,
+                },
+            },
+        ),
+        _entry_line(
+            "nr-1",
+            t + 12.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-1",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        # Turn 2: single collapsed team_bridge_message -> bridge_receipt.sender.name
+        _entry_line(
+            "u-2",
+            t + 20.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Bridge"}]},
+        ),
+        _entry_line(
+            "ans-2",
+            t + 21.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Listening."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "bridge-2",
+            t + 22.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "team_bridge_message",
+                "details": {
+                    "text": "Thread reply",
+                    "sender": {"source": "team_bridge_message"},
+                    "bridge_receipt": {
+                        "v": 1,
+                        "sender": {"name": "Aida (Damian)", "kind": "agent"},
+                        "conversation": {"kind": "channel", "label": "qa-coordination"},
+                    },
+                },
+            },
+        ),
+        _entry_line(
+            "nr-2",
+            t + 22.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-2",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        # Turn 3: multi-receipt + tool-bearing + non-named segments must omit receipt_sender
+        _entry_line(
+            "u-3",
+            t + 30.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Negatives"}]},
+        ),
+        _entry_line(
+            "ans-3",
+            t + 31.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Watching."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "peer-3a",
+            t + 32.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"text": "First", "sender": {"conversation_name": "Alice"}},
+            },
+        ),
+        _entry_line(
+            "peer-3b",
+            t + 33.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"text": "Second", "sender": {"conversation_name": "Bob"}},
+            },
+        ),
+        _entry_line(
+            "nr-3",
+            t + 33.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-3",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _entry_line(
+            "u-4",
+            t + 40.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Tool turn"}]},
+        ),
+        _entry_line(
+            "ans-4",
+            t + 41.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "peer-4",
+            t + 42.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"text": "Run check", "sender": {"conversation_name": "Ops"}},
+            },
+        ),
+        _entry_line(
+            "ac-4",
+            t + 43.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [{"id": "c-4", "name": "bash", "arguments": {"cmd": "echo ok"}}],
+            },
+        ),
+        _entry_line(
+            "tr-4",
+            t + 44.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-4",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        ),
+        _entry_line(
+            "nr-4",
+            t + 44.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-4",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+        _entry_line(
+            "u-5",
+            t + 50.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Anonymous"}]},
+        ),
+        _entry_line(
+            "ans-5",
+            t + 51.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Idle."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "peer-5",
+            t + 52.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "peer_message",
+                "details": {"text": "Anonymous ping", "sender": {}},
+            },
+        ),
+        _entry_line(
+            "nr-5",
+            t + 52.5,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "cnr-5",
+                "tool_name": "no_reply",
+                "content": [{"type": "text", "text": ""}],
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    assert ti.TRANSCRIPT_INDEX_VERSION == 12
+    project_run = ti.project_run
+
+    def project_without_receipt_sender(*args, **kwargs):
+        run = project_run(*args, **kwargs)
+        assert run is not None
+        return replace(
+            run,
+            segments_by_turn=tuple(
+                replace(seg, receipt_sender=None) for seg in run.segments_by_turn
+            ),
+            segments_by_response=(
+                tuple(replace(seg, receipt_sender=None) for seg in run.segments_by_response)
+                if run.segments_by_response is not None
+                else None
+            ),
+        )
+
+    with monkeypatch.context() as v11:
+        v11.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 11)
+        v11.setattr(ti, "project_run", project_without_receipt_sender)
+        _build_index_and_companion(tmp_path, sid)
+        stale = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+        assert stale.condensed_state == "indexed"
+        assert all("receipt_sender" not in s for s in stale.collapsed_segments)
+
+    idx_file = ti.index_path(tmp_path, sid)
+    raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert raw_doc["version"] == 11
+    raw_doc["naming"] = {
+        "prompt_version": ti.NAMING_PROMPT_VERSION,
+        "items": {
+            "u-0": {
+                "title": "Preserved V11 Title",
+                "state": "ready",
+                "fingerprint": "fp-v11",
+            }
+        },
+    }
+    idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    # v12 declines stale v11 cache, degrades cleanly to streaming, and flags needs_index_refresh.
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    degraded = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert degraded.condensed_state == "streaming"
+    assert degraded.needs_index_refresh is True
+
+    by_first_streaming = {seg["first_id"]: seg for seg in degraded.collapsed_segments}
+    assert by_first_streaming["peer-0"]["receipt_sender"] == "Scout"
+    assert by_first_streaming["hub-1"]["receipt_sender"] == "Reviewer"
+    assert by_first_streaming["bridge-2"]["receipt_sender"] == "Aida (Damian)"
+    assert "receipt_sender" not in by_first_streaming["peer-3a"]
+    assert "receipt_sender" not in by_first_streaming["peer-4"]
+    assert "receipt_sender" not in by_first_streaming["peer-5"]
+
+    # After refresh + companion publish: v12 preserves naming and serves indexed receipt_sender.
+    rebuilt = _build_index_and_companion(tmp_path, sid)
+    assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 12
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert indexed.condensed_state == "indexed"
+    assert indexed.needs_index_refresh is False
+
+    by_first_indexed = {seg["first_id"]: seg for seg in indexed.collapsed_segments}
+    assert by_first_indexed["peer-0"]["receipt_sender"] == "Scout"
+    assert by_first_indexed["hub-1"]["receipt_sender"] == "Reviewer"
+    assert by_first_indexed["bridge-2"]["receipt_sender"] == "Aida (Damian)"
+    assert "receipt_sender" not in by_first_indexed["peer-3a"]
+    assert "receipt_sender" not in by_first_indexed["peer-4"]
+    assert "receipt_sender" not in by_first_indexed["peer-5"]
+
+    # Pydantic wire validation preserves receipt_sender when set and omits when None.
+    validated = {
+        s["first_id"]: CollapsedSegment.model_validate(s).model_dump()
+        for s in indexed.collapsed_segments
+    }
+    assert validated["peer-0"]["receipt_sender"] == "Scout"
+    assert validated["hub-1"]["receipt_sender"] == "Reviewer"
+    assert validated["bridge-2"]["receipt_sender"] == "Aida (Damian)"
+    assert "receipt_sender" not in validated["peer-3a"]
+    assert "receipt_sender" not in validated["peer-4"]
+    assert "receipt_sender" not in validated["peer-5"]
 
 
 def test_cold_tail_facts_35_model_switches_resolves_newest(tmp_path: Path) -> None:
@@ -3058,3 +3428,77 @@ def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
         wire_size(_wire_history_page_dict(split_page, journal_order=True))
         <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
     )
+
+
+def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) -> None:
+    """R-MINOR-2: non-string values in bridge sender metadata never stringify to 'True'/'{}'."""
+    from local_operator.session.condensed_projection import _bridge_sender_name
+
+    assert (
+        _bridge_sender_name(
+            {
+                "bridge_receipt": {"sender": {"name": True}},
+                "sender": {"name": {"nested": 1}, "conversation_name": 42},
+                "label": 123,
+            }
+        )
+        == ""
+    )
+    assert (
+        _bridge_sender_name(
+            {
+                "bridge_receipt": {"sender": {"name": True}},
+                "sender": {"name": "Priya Shah"},
+            }
+        )
+        == "Priya Shah"
+    )
+
+    # Full indexed condensed reader round-trip: malformed bridge sender omits receipt_sender
+    sid = "sess-bridge-nonstring-sender"
+    lines = [
+        _entry_line("u-0", 100.0, "message", {"role": "user", "content": [{"text": "Hi"}]}),
+        _entry_line(
+            "a-0",
+            101.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"text": "Ready."}],
+                "stop_reason": "stop",
+            },
+        ),
+        _entry_line(
+            "b-0",
+            102.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "team_bridge_message",
+                "details": {
+                    "text": "Malformed sender payload",
+                    "bridge_receipt": {"v": 1, "sender": {"name": True}},
+                    "sender": {"name": {"bad": 1}},
+                    "label": 999,
+                },
+            },
+        ),
+        _entry_line(
+            "nr-0",
+            103.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "c-nr-0",
+                "tool_name": "no_reply",
+                "content": [{"text": ""}],
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    page = condensed_reader.read_condensed_page(sdir, limit_turns=12, session_id=sid)
+    assert page.condensed_state == "indexed"
+    assert len(page.collapsed_segments) == 1
+    assert "receipt_sender" not in page.collapsed_segments[0]

@@ -1,0 +1,640 @@
+"""Blind agent-delegated ``item.create`` (``secret(op="vault_share")``, S-10).
+
+Reads an existing credential directly inside Python (session ``VariableStore``
+first, falling back to the local encrypted store ``lop secret``), computes the
+ck-v1 ``ValueMAC`` and canonical scalars, mints a pinned route-27 ``item.create``
+challenge, verifies ``op_params_digest``, signs ``AgentProofMessage`` with the
+endpoint's Ed25519 delegation key, and executes a single-shot ``POST
+/v1/vaults/:vaultid/items?as=agent&endpoint_id=...``.
+
+No plaintext secret value ever enters LLM context, tool arguments, tool
+receipts, logs, or transcripts. Mutable ``bytearray`` working buffers (``r``,
+value bytes, username bytes) are overwritten with zeros in ``finally:``.
+Honest residual (S-10): immutable CPython ``str``/``bytes`` intermediates
+created during JSON/HTTP encoding cannot be deterministically erased in pure
+Python; containment relies on the process boundary, ``register_redaction``, and
+``VaultClient`` error-text scrubbing.
+"""
+
+from __future__ import annotations
+
+import hmac
+import os
+import re
+import time
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Literal, Mapping
+
+from local_operator.vault_agent import eligibility, keys, wire
+from local_operator.vault_agent.client import ITEM_ID_RE, VaultClient
+from local_operator.vault_agent.resolve import (
+    INVALID_ID,
+    KEY_UNREADABLE,
+    NOT_CONNECTED,
+    VaultAgentRefusal,
+    _validated_mint,
+    default_client_factory,
+    pick_up_all,
+    refusal_for,
+)
+
+#: Strict hex vault id shape enforced on ``vault_share`` (S-10).
+STRICT_VAULT_ID_RE = re.compile(r"^vlt_[0-9a-f]{24}$")
+
+#: Closed set of Vault item kinds accepted by UA and agent-server.
+VALID_ITEM_KINDS = ("login", "api_key", "token", "note", "other")
+
+#: Wire payload size limits matching agent-server ``custody/client.go``.
+MAX_VALUE_BYTES = 16_384
+MAX_USERNAME_BYTES = 1_024
+MAX_USERNAME_CHARS = 256
+MAX_NAME_CHARS = 120
+
+SourceStore = Literal["session", "lop_secret"]
+
+_DELEGATE_URL = "https://console.radienthq.com/dashboard/vaults/delegate"
+
+
+@dataclass(frozen=True)
+class SharedItem:
+    """Metadata-only receipt returned by :func:`share_item`. Never carries secret bytes."""
+
+    vault_id: str
+    item_id: str
+    expires_at: str | None
+
+
+@dataclass(frozen=True)
+class PreparedShare:
+    """Validated, pre-confirmation share plan (no secret bytes read yet)."""
+
+    gate: eligibility.Gate
+    grant: eligibility.Grant
+    vault_id: str
+    name: str
+    kind: str
+    ttl_seconds: int
+    source_secret: str
+    source_store: SourceStore
+    session_value_key: str | None
+    source_username_secret: str | None
+    username_source_store: SourceStore | None
+    session_username_key: str | None
+    literal_username: str | None
+
+    @property
+    def uses_persistent_store(self) -> bool:
+        """Whether any credential being shared comes from persistent ``lop secret``."""
+        return self.source_store == "lop_secret" or self.username_source_store == "lop_secret"
+
+
+def format_ttl_short(ttl_seconds: int) -> str:
+    """Concise human duration label for confirmation metadata and CLI display."""
+
+    if ttl_seconds <= 0:
+        return "no expiry (durable)"
+    if ttl_seconds % 86_400 == 0:
+        days = ttl_seconds // 86_400
+        return f"{days}d"
+    if ttl_seconds % 3_600 == 0:
+        hours = ttl_seconds // 3_600
+        return f"{hours}h"
+    if ttl_seconds % 60 == 0:
+        minutes = ttl_seconds // 60
+        return f"{minutes}m"
+    return f"{ttl_seconds}s"
+
+
+MAX_SOURCE_NAME_CHARS = 256
+
+
+def _has_forbidden_display_chars(text: str) -> bool:
+    """Reject control (Cc, including CR/LF/ESC/TAB/C1), line/paragraph separator
+    (Zl/Zp), and Unicode Cf format/BiDi characters so confirmation cards can
+    never be spoofed (S-3)."""
+
+    return any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in text)
+
+
+def _validate_item_name(raw_name: str | None) -> str:
+    text = unicodedata.normalize("NFC", (raw_name or "").strip())
+    if not text or len(text) > MAX_NAME_CHARS:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"vault_share requires a display name between 1 and {MAX_NAME_CHARS} characters.",
+        )
+    if _has_forbidden_display_chars(text):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "vault_share item name must not contain control or invisible format characters.",
+        )
+    return text
+
+
+def _validate_ttl(ttl_seconds: int | None) -> int:
+    if ttl_seconds is None:
+        return 0
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        raise VaultAgentRefusal("invalid_request", "ttl_seconds must be an integer.")
+    if ttl_seconds == 0:
+        return 0
+    if not (eligibility.MIN_ITEM_TTL_SECONDS <= ttl_seconds <= eligibility.MAX_ITEM_TTL_SECONDS):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"ttl_seconds must be 0 (durable) or between "
+            f"{eligibility.MIN_ITEM_TTL_SECONDS} and {eligibility.MAX_ITEM_TTL_SECONDS} seconds.",
+        )
+    return ttl_seconds
+
+
+def _validate_source_name(raw: str | None, *, field_name: str) -> str:
+    from local_operator.secrets.store import is_reserved_secret_name
+
+    # S-3: NFKC-normalize BEFORE checking reserved prefixes so fullwidth
+    # lookalikes (e.g. ``ＬＯＰ_ＶＡＵＬＴ_ＤＥＬＥＧＡＴＩＯＮ_...``) are
+    # rejected before any confirmation card is displayed, and reject control/Cf
+    # characters + overly long names.
+    ref = unicodedata.normalize("NFKC", (raw or "").strip())
+    if not ref:
+        raise VaultAgentRefusal("invalid_request", f"vault_share requires {field_name}.")
+    if len(ref) > MAX_SOURCE_NAME_CHARS:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"{field_name} exceeds maximum length ({MAX_SOURCE_NAME_CHARS} characters).",
+        )
+    if _has_forbidden_display_chars(ref):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"{field_name} must not contain control or invisible format characters.",
+        )
+    if is_reserved_secret_name(ref):
+        raise VaultAgentRefusal(
+            "reserved_secret",
+            f"{ref} is a harness-managed credential and cannot be shared to Radient Vault.",
+        )
+    return ref
+
+
+def classify_secret_source(
+    ref: str, session_credentials: Mapping[str, str] | None
+) -> tuple[SourceStore, str | None]:
+    """Identify whether ``ref`` lives in session credentials or persistent ``lop secret``.
+
+    Matches ``_browser_secret_ref``'s exact session-first precedence: exact key
+    first, then ``normalize_credential_key(ref)``, else ``lop_secret``.
+    """
+
+    if session_credentials:
+        if ref in session_credentials:
+            return "session", ref
+        from local_operator.variables import normalize_credential_key
+
+        normalized = normalize_credential_key(ref)
+        if normalized is not None and normalized in session_credentials:
+            return "session", normalized
+    return "lop_secret", None
+
+
+def _no_write_grant_refusal(
+    grants: list[eligibility.Grant], *, vault_id: str, ttl_seconds: int
+) -> VaultAgentRefusal:
+    """Build an actionable refusal explaining why no live grant covers this share."""
+
+    vault_write_grants = [
+        g
+        for g in grants
+        if not eligibility.grant_expired(g)
+        and g.write
+        and not g.tenant_wide
+        and vault_id in g.vault_ids
+    ]
+    if vault_write_grants:
+        caps = sorted(
+            g.max_share_ttl_seconds for g in vault_write_grants if g.max_share_ttl_seconds
+        )
+        cap_hint = (
+            f" (max allowed TTL: {format_ttl_short(caps[-1])}; durable ttl_seconds=0 is disallowed)"
+            if caps
+            else ""
+        )
+        return VaultAgentRefusal(
+            "delegation_required",
+            f"This agent's share grant for {vault_id} does not allow ttl_seconds={ttl_seconds}"
+            f"{cap_hint}. Pass a shorter ttl_seconds or ask the user to grant wider share "
+            f"access at {_DELEGATE_URL} and run `lop vault connect`.",
+        )
+    return VaultAgentRefusal(
+        "delegation_required",
+        f"This agent has no live share (write) grant covering vault {vault_id}. Ask the user "
+        f"to approve share access for that vault at {_DELEGATE_URL} and run `lop vault connect`.",
+    )
+
+
+def prepare_share(
+    config_dir: Path,
+    *,
+    source_secret: str,
+    vault_id: str,
+    name: str,
+    kind: str = "other",
+    ttl_seconds: int | None = None,
+    source_username_secret: str | None = None,
+    username: str | None = None,
+    session_credentials: Mapping[str, str] | None = None,
+    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
+) -> PreparedShare:
+    """Validate arguments, gate, seed, and write grant BEFORE operator confirmation.
+
+    Reads ZERO secret bytes from ``lop secret``. May perform one metadata-only
+    route-29 refresh if ``agent_access.json`` predates scope caching or holds no
+    cached write grant for ``(vault_id, ttl_seconds)``.
+    """
+
+    config_dir = Path(config_dir)
+    ref = _validate_source_name(source_secret, field_name="source_secret")
+    vault = (vault_id or "").strip()
+    if not STRICT_VAULT_ID_RE.fullmatch(vault):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "vault_share requires a valid vault_id (vlt_<24 lowercase hex chars>).",
+        )
+    normalized_name = _validate_item_name(name)
+    item_kind = (kind or "other").strip()
+    if item_kind not in VALID_ITEM_KINDS:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"vault_share kind must be one of {', '.join(VALID_ITEM_KINDS)}.",
+        )
+    ttl = _validate_ttl(ttl_seconds)
+
+    user_ref: str | None = None
+    literal_user: str | None = None
+    if source_username_secret is not None and username is not None:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "Pass either source_username_secret or username, not both.",
+        )
+    if source_username_secret is not None:
+        user_ref = _validate_source_name(
+            source_username_secret, field_name="source_username_secret"
+        )
+    elif username is not None:
+        if _has_forbidden_display_chars(username):
+            raise VaultAgentRefusal(
+                "invalid_request",
+                "username must not contain control or invisible format characters.",
+            )
+        if len(username) > MAX_USERNAME_CHARS or len(username.encode("utf-8")) > MAX_USERNAME_BYTES:
+            raise VaultAgentRefusal(
+                "invalid_request",
+                f"username exceeds maximum length ({MAX_USERNAME_CHARS} chars / "
+                f"{MAX_USERNAME_BYTES} UTF-8 bytes).",
+            )
+        literal_user = username if username else None
+
+    gate = eligibility.gate(config_dir)
+    if gate is None:
+        raise VaultAgentRefusal(
+            "not_available",
+            "Radient Vault agent access is not available on this machine (it needs a "
+            "signed-in Radient Team plan and Team Bridge). Use the local secret store.",
+        )
+    try:
+        seed = keys.load_seed(gate.endpoint_id, config_dir)
+    except Exception:  # noqa: BLE001 - damaged key or store failure
+        raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
+    if seed is None:
+        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+    fingerprint = keys.fingerprint_for_seed(seed)
+
+    cached = eligibility.read_grants(
+        config_dir,
+        tenant_id=gate.tenant_id,
+        endpoint_id=gate.endpoint_id,
+        fingerprint=fingerprint,
+    )
+    grant: eligibility.Grant | None = None
+    if eligibility.has_cached_scope(config_dir):
+        grant = eligibility.select_write_grant(cached, vault_id=vault, ttl_seconds=ttl)
+
+    if grant is None:
+        # Refresh route-29 delegations when the cache predates S-10 scope fields
+        # or does not carry a matching write grant yet.
+        try:
+            client = client_factory(config_dir)
+        except Exception:  # noqa: BLE001
+            client = None
+        if client is None:
+            raise VaultAgentRefusal(
+                "identity_required",
+                "The user is not signed in to Radient on this machine. Ask them to run "
+                "`lop login radient`.",
+            )
+        try:
+            refreshed = pick_up_all(
+                client,
+                tenant_id=gate.tenant_id,
+                endpoint_id=gate.endpoint_id,
+                fingerprint=fingerprint,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise refusal_for(config_dir, exc, operation="share") from None
+        if refreshed:
+            eligibility.write_grant(config_dir, refreshed[0], grants=refreshed)
+        else:
+            eligibility.clear_grant(config_dir)
+            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        grant = eligibility.select_write_grant(refreshed, vault_id=vault, ttl_seconds=ttl)
+        if grant is None:
+            raise _no_write_grant_refusal(refreshed, vault_id=vault, ttl_seconds=ttl)
+
+    ids = (gate.tenant_id, gate.endpoint_id, grant.delegation_id, vault, normalized_name)
+    if any(unicodedata.normalize("NFC", item) != item for item in ids):
+        raise VaultAgentRefusal("invalid_id", INVALID_ID)
+
+    source_store, session_value_key = classify_secret_source(ref, session_credentials)
+    username_source_store: SourceStore | None = None
+    session_username_key: str | None = None
+    if user_ref is not None:
+        username_source_store, session_username_key = classify_secret_source(
+            user_ref, session_credentials
+        )
+
+    return PreparedShare(
+        gate=gate,
+        grant=grant,
+        vault_id=vault,
+        name=normalized_name,
+        kind=item_kind,
+        ttl_seconds=ttl,
+        source_secret=ref,
+        source_store=source_store,
+        session_value_key=session_value_key,
+        source_username_secret=user_ref,
+        username_source_store=username_source_store,
+        session_username_key=session_username_key,
+        literal_username=literal_user,
+    )
+
+
+def _read_persistent_secret(
+    ref: str,
+    config_dir: Path,
+    *,
+    secret_reader: Callable[[str, Path], bytes] | None,
+) -> str:
+    from local_operator.secrets.access import retrieve_secret
+    from local_operator.secrets.errors import SecretNotFound, SecretStoreError
+
+    try:
+        raw = secret_reader(ref, config_dir) if secret_reader else retrieve_secret(ref, config_dir)
+    except SecretNotFound:
+        raise VaultAgentRefusal(
+            "secret_not_found",
+            f"No secret named {ref!r} exists in this session or the local secret store.",
+        ) from None
+    except SecretStoreError as exc:
+        raise VaultAgentRefusal("secret_store_error", str(exc)) from None
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise VaultAgentRefusal(
+                "invalid_request",
+                f"Secret {ref!r} is not valid UTF-8 text and cannot be stored in Radient Vault.",
+            ) from None
+    return str(raw)
+
+
+def execute_prepared_share(
+    config_dir: Path,
+    prepared: PreparedShare,
+    *,
+    session_credentials: Mapping[str, str] | None = None,
+    register_redaction: Callable[[str], None] | None = None,
+    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
+    clock: Callable[[], float] = time.time,
+    secret_reader: Callable[[str, Path], bytes] | None = None,
+) -> SharedItem:
+    """Execute the blind wrap + single-shot ``item.create`` AFTER confirmation."""
+
+    config_dir = Path(config_dir)
+    try:
+        seed = keys.load_seed(prepared.gate.endpoint_id, config_dir)
+    except Exception:  # noqa: BLE001
+        raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
+    if seed is None:
+        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+    try:
+        client = client_factory(config_dir)
+    except Exception:  # noqa: BLE001
+        client = None
+    if client is None:
+        raise VaultAgentRefusal(
+            "identity_required",
+            "The user is not signed in to Radient on this machine. Ask them to run "
+            "`lop login radient`.",
+        )
+
+    # Read secret value directly inside Python (never entering LLM context).
+    if prepared.source_store == "session":
+        value = (session_credentials or {}).get(prepared.session_value_key or "")
+        if value is None:
+            raise VaultAgentRefusal(
+                "secret_not_found",
+                f"Session credential {prepared.source_secret!r} is no longer available.",
+            )
+    else:
+        value = _read_persistent_secret(
+            prepared.source_secret, config_dir, secret_reader=secret_reader
+        )
+
+    if not value:
+        raise VaultAgentRefusal(
+            "invalid_request",
+            f"Secret {prepared.source_secret!r} is empty and cannot be shared to Radient Vault.",
+        )
+    if register_redaction is not None:
+        register_redaction(value)
+
+    resolved_username: str | None = prepared.literal_username
+    if prepared.source_username_secret is not None:
+        if prepared.username_source_store == "session":
+            resolved_username = (session_credentials or {}).get(prepared.session_username_key or "")
+            if resolved_username is None:
+                raise VaultAgentRefusal(
+                    "secret_not_found",
+                    f"Session credential {prepared.source_username_secret!r} is no longer "
+                    "available.",
+                )
+        else:
+            resolved_username = _read_persistent_secret(
+                prepared.source_username_secret, config_dir, secret_reader=secret_reader
+            )
+        if resolved_username and register_redaction is not None:
+            register_redaction(resolved_username)
+        if resolved_username == "":
+            resolved_username = None
+
+    value_bytes_raw = value.encode("utf-8")
+    if len(value_bytes_raw) > MAX_VALUE_BYTES:
+        raise VaultAgentRefusal(
+            "payload_too_large",
+            f"Secret {prepared.source_secret!r} exceeds Radient Vault's "
+            f"{MAX_VALUE_BYTES}-byte limit.",
+        )
+    username_bytes_raw = (resolved_username or "").encode("utf-8")
+    if resolved_username is not None and (
+        len(resolved_username) > MAX_USERNAME_CHARS or len(username_bytes_raw) > MAX_USERNAME_BYTES
+    ):
+        raise VaultAgentRefusal(
+            "payload_too_large",
+            f"Username exceeds Radient Vault's {MAX_USERNAME_CHARS}-char / "
+            f"{MAX_USERNAME_BYTES}-byte limit.",
+        )
+
+    r_buf = bytearray(os.urandom(32))
+    value_buf = bytearray(value_bytes_raw)
+    username_buf = bytearray(username_bytes_raw)
+    try:
+        mac = wire.value_mac(r_buf, value_buf, username_buf)
+        scalars = wire.item_create_scalars(
+            prepared.ttl_seconds,
+            prepared.kind,
+            bool(username_buf),
+            prepared.name,
+            mac,
+        )
+        typed_params = [wire.b64url(sc) for sc in scalars]
+        params_hash_bytes = wire.hash_params(scalars)
+        expected_digest = wire.b64url(params_hash_bytes)
+
+        try:
+            answer = client.mint_item_create(
+                tenant_id=prepared.gate.tenant_id,
+                vault_id=prepared.vault_id,
+                typed_params=typed_params,
+            )
+        except VaultAgentRefusal:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise refusal_for(config_dir, exc, operation="share") from None
+
+        challenge_id, authority_id, ledger = _validated_mint(
+            answer, tenant_id=prepared.gate.tenant_id
+        )
+        server_digest = answer.get("op_params_digest")
+        if not isinstance(server_digest, str) or not hmac.compare_digest(
+            server_digest, expected_digest
+        ):
+            raise VaultAgentRefusal(
+                "protocol_error",
+                "Radient Vault's challenge digest did not match the item parameters; "
+                "nothing was uploaded.",
+            )
+
+        timestamp = int(clock())
+        try:
+            commitment = wire.item_create_commitment(
+                tenant_id=prepared.gate.tenant_id,
+                vault_id=prepared.vault_id,
+                authority_challenge_id=authority_id,
+                ledger_version=ledger,
+                params_hash=params_hash_bytes,
+            )
+            message = wire.agent_proof_message(
+                commitment=commitment,
+                delegation_id=prepared.grant.delegation_id,
+                endpoint_id=prepared.gate.endpoint_id,
+                timestamp=timestamp,
+            )
+        except ValueError:
+            raise VaultAgentRefusal("invalid_id", INVALID_ID) from None
+
+        proof = keys.sign_proof(seed, message)
+        value_mac_key_wire = wire.b64url(bytes(r_buf))
+        try:
+            body = client.create_item_as_agent(
+                vault_id=prepared.vault_id,
+                endpoint_id=prepared.gate.endpoint_id,
+                challenge_id=challenge_id,
+                delegation_id=prepared.grant.delegation_id,
+                timestamp=timestamp,
+                proof=proof,
+                name=prepared.name,
+                kind=prepared.kind,
+                value=value,
+                value_mac_key=value_mac_key_wire,
+                username=resolved_username,
+                ttl_seconds=prepared.ttl_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 - single-shot; never auto-retried
+            raise refusal_for(config_dir, exc, operation="share") from None
+
+        item = body.get("item") if isinstance(body.get("item"), dict) else body
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(item_id, str) or not ITEM_ID_RE.fullmatch(item_id):
+            raise VaultAgentRefusal(
+                "protocol_error",
+                "Radient Vault did not return an item id for the shared credential.",
+            )
+        resp_vault = item.get("vault_id") if isinstance(item, dict) else None
+        expires_at = item.get("expires_at") if isinstance(item, dict) else None
+        return SharedItem(
+            vault_id=(
+                resp_vault if isinstance(resp_vault, str) and resp_vault else prepared.vault_id
+            ),
+            item_id=item_id,
+            expires_at=expires_at if isinstance(expires_at, str) and expires_at else None,
+        )
+    finally:
+        # Overwrite mutable working buffers in place. Note: immutable CPython
+        # str/bytes intermediates created during JSON/HTTP encoding cannot be
+        # deterministically zeroed in pure Python; process isolation,
+        # register_redaction, and VaultClient error scrubbing carry containment.
+        for buf in (r_buf, value_buf, username_buf):
+            for idx in range(len(buf)):
+                buf[idx] = 0
+
+
+def share_item(
+    config_dir: Path,
+    *,
+    source_secret: str,
+    vault_id: str,
+    name: str,
+    kind: str = "other",
+    ttl_seconds: int | None = None,
+    source_username_secret: str | None = None,
+    username: str | None = None,
+    session_credentials: Mapping[str, str] | None = None,
+    register_redaction: Callable[[str], None] | None = None,
+    client_factory: Callable[[Path], VaultClient | None] = default_client_factory,
+    clock: Callable[[], float] = time.time,
+    secret_reader: Callable[[str, Path], bytes] | None = None,
+) -> SharedItem:
+    """Convenience wrapper combining :func:`prepare_share` and :func:`execute_prepared_share`."""
+
+    prepared = prepare_share(
+        config_dir,
+        source_secret=source_secret,
+        vault_id=vault_id,
+        name=name,
+        kind=kind,
+        ttl_seconds=ttl_seconds,
+        source_username_secret=source_username_secret,
+        username=username,
+        session_credentials=session_credentials,
+        client_factory=client_factory,
+    )
+    return execute_prepared_share(
+        config_dir,
+        prepared,
+        session_credentials=session_credentials,
+        register_redaction=register_redaction,
+        client_factory=client_factory,
+        clock=clock,
+        secret_reader=secret_reader,
+    )

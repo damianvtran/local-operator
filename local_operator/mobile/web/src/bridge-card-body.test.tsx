@@ -63,8 +63,14 @@ function card(id = "m1", extra: Partial<TranscriptEntry> = {}): TranscriptEntry 
 	} as TranscriptEntry;
 }
 
-function draw(entries: TranscriptEntry[]) {
-	return render(<Transcript pid="sess_synthetic" entries={entries} streaming={false} />);
+function draw(entries: TranscriptEntry[], options: { open?: boolean } = {}) {
+	const view = render(<Transcript pid="sess_synthetic" entries={entries} streaming={false} />);
+	if (options.open !== false) {
+		for (const trigger of view.container.querySelectorAll<HTMLButtonElement>('[data-calm-receipt="bridge"] > button')) {
+			fireEvent.click(trigger);
+		}
+	}
+	return view;
 }
 
 describe("bridge card body model", () => {
@@ -145,6 +151,35 @@ describe("bridge card body model", () => {
 });
 
 describe("bridge card on the transcript", () => {
+	it("starts calmly collapsed with sender name and expands on one click to fetch the body", async () => {
+		mockedBody.mockResolvedValue({ v: 1, items: [item("admitted", { body: "Ready to ship" })], more: 0 });
+		const view = draw(
+			[
+				card("m-calm", {
+					details: {
+						bridge_receipt: {
+							v: 1,
+							sender: { name: "Ada", kind: "human" },
+							conversation: { kind: "dm" },
+						},
+					},
+				}),
+			],
+			{ open: false },
+		);
+		const trigger = view.container.querySelector<HTMLButtonElement>('[data-calm-receipt="bridge"] > button')!;
+		expect(trigger).not.toBeNull();
+		expect(trigger.textContent).toBe("Message from Ada");
+		expect(trigger.getAttribute("aria-expanded")).toBe("false");
+		expect(mockedBody).not.toHaveBeenCalled();
+
+		fireEvent.click(trigger);
+		expect(trigger.getAttribute("aria-expanded")).toBe("true");
+		await waitFor(() => expect(view.container.textContent).toContain("Ready to ship"));
+		expect(view.container.textContent).toContain("Ada · DM");
+		expect(mockedBody).toHaveBeenCalledTimes(1);
+	});
+
 	it("shows an admitted body inline under the untrusted frame", async () => {
 		mockedBody.mockResolvedValue({ v: 1, items: [item("admitted", { body: "Hello **team**", source: "local" })], more: 0 });
 		const view = draw([card()]);

@@ -247,6 +247,11 @@ BOOKKEEPING_CUSTOM_TYPES: frozenset[str] = frozenset(
         # the compaction package).
         "compaction_idle_pass",
         "compaction_idle_declined",
+        # The cache keep-alive's per-fire outcome record
+        # (``Session._record_keepalive_fire``): written overnight with the
+        # operator away. Literal pinned against
+        # ``keepalive.KEEPALIVE_FIRE_CUSTOM_TYPE`` by a unit test, as above.
+        "cache_keepalive_fire",
         # Each finite display proof has its own deterministic key. Unlike the
         # hot checkpoint this archive must survive compaction of later turns.
         "frontend_peer_cycle_display_v1",

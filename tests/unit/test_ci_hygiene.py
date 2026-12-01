@@ -5891,8 +5891,10 @@ def test_ci_and_full_suite_use_uv_with_cache() -> None:
         ), f"{path.name} still upgrades pip serially instead of using cached uv"
 
 
-def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
-    """PR type-check runs trusted base `pyright_scope.py` and fails open to `mode=full`."""
+def test_ci_type_check_scopes_pull_requests_via_pyright_scope(tmp_path: Path) -> None:
+    """PR type-check runs trusted base `pyright_scope.py`, parallelizes via `--threads 2`
+    with bounded combined heap + aggregate process-tree RSS tracking, and fails open to `mode=full`.
+    """
     steps = _steps("type-check")
     selector = next((s for s in steps if s.get("id") == "pyright_targets"), None)
     assert selector is not None, "type-check missing pyright_targets selector step"
@@ -5903,8 +5905,128 @@ def test_ci_type_check_scopes_pull_requests_via_pyright_scope() -> None:
     assert "mode=full" in run_script
     pyright_step = next((s for s in steps if s.get("name") == "Run pyright"), None)
     assert pyright_step is not None
-    assert "xargs -0 pyright <" in str(pyright_step.get("run", ""))
-    assert "pyright --" not in str(pyright_step.get("run", ""))
+    step_env = pyright_step.get("env") or {}
+    threads = int(step_env.get("PYRIGHT_THREADS", "0"))
+    assert threads == 2
+    match = re.search(r"--max-old-space-size=(\d+)", str(step_env.get("NODE_OPTIONS", "")))
+    assert match is not None
+    per_worker_mb = int(match.group(1))
+    # Pyright CLI `--threads N` spawns N separate Node processes; combined heap cap must
+    # stay bounded on the 16 GB ubuntu-latest runner (<= 12288 MB).
+    assert threads * per_worker_mb <= 12288, (threads, per_worker_mb)
+    pyright_run = str(pyright_step.get("run", ""))
+    assert '["pyright", "--threads", threads, *targets]' in pyright_run
+    assert '["pyright", "--threads", threads]' in pyright_run
+    assert "aggregate peak RSS" in pyright_run
+    # Pyright rejects a bare `--` end-of-options separator; valid `--threads` flags are allowed.
+    assert '"--"' not in pyright_run
+    assert re.search(r"pyright\b[^\n]*\s--(?:\s|$)", pyright_run) is None
+
+    # Live execution of the single unified `Run pyright` shell body with a stub `pyright`
+    # verifying: (a) `changed` & `full` argv forwarding, (b) non-zero exit propagation in
+    # BOTH modes, (c) empty target list fail-closed, and (d) aggregate multi-child RSS
+    # sampling + >warn-threshold warning emission.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log = tmp_path / "argv.txt"
+    stub = bin_dir / "pyright"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, subprocess, sys\n"
+        'pathlib.Path(os.environ["ARGV_LOG"]).write_text(\n'
+        '    "\\n".join(sys.argv[1:]), encoding="utf-8"\n'
+        ")\n"
+        'if os.environ.get("SPAWN_CHILDREN") == "1":\n'
+        '    kid_code = "import time; b = bytearray(8 * 1024 * 1024); time.sleep(0.5)"\n'
+        "    kids = [subprocess.Popen([sys.executable, '-c', kid_code]) for _ in range(2)]\n"
+        "    for k in kids:\n"
+        "        k.wait()\n"
+        'sys.exit(int(os.environ.get("STUB_RC", "0")))\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    rtemp = tmp_path / "rtemp"
+    rtemp.mkdir()
+    (rtemp / "pyright_files.txt").write_bytes(b"local_operator/a.py\0tests/unit/test_a.py\0")
+    summary = rtemp / "summary.md"
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(rtemp),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "PYRIGHT_THREADS": "2",
+        "PYRIGHT_AGG_WARN_MB": "12288",
+        "ARGV_LOG": str(argv_log),
+    }
+
+    proc_changed = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "changed"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_changed.returncode == 0, proc_changed.stderr
+    assert argv_log.read_text(encoding="utf-8").splitlines() == [
+        "--threads",
+        "2",
+        "local_operator/a.py",
+        "tests/unit/test_a.py",
+    ]
+
+    proc_changed_fail = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "changed", "STUB_RC": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_changed_fail.returncode == 1
+
+    proc_full_multi = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={
+            **base_env,
+            "PYRIGHT_MODE": "full",
+            "SPAWN_CHILDREN": "1",
+            "PYRIGHT_AGG_WARN_MB": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full_multi.returncode == 0, proc_full_multi.stderr
+    assert argv_log.read_text(encoding="utf-8").splitlines() == ["--threads", "2"]
+    rss_match = re.search(
+        r"aggregate peak RSS (\d+) MB \(max single proc (\d+) MB, max procs (\d+),",
+        proc_full_multi.stdout,
+    )
+    assert rss_match is not None, proc_full_multi.stdout
+    agg_mb, single_mb, max_procs = (int(rss_match.group(i)) for i in (1, 2, 3))
+    assert max_procs >= 3, proc_full_multi.stdout
+    assert agg_mb > single_mb, proc_full_multi.stdout
+    assert "::warning::" in proc_full_multi.stdout
+    assert "lower PYRIGHT_THREADS or per-worker --max-old-space-size" in proc_full_multi.stdout
+
+    proc_full_fail = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "PYRIGHT_MODE": "full", "STUB_RC": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full_fail.returncode == 1
+
+    empty_rtemp = tmp_path / "empty_rtemp"
+    empty_rtemp.mkdir()
+    (empty_rtemp / "pyright_files.txt").write_bytes(b"")
+    proc_empty = subprocess.run(
+        ["bash", "-c", pyright_run],
+        env={**base_env, "RUNNER_TEMP": str(empty_rtemp), "PYRIGHT_MODE": "changed"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty.returncode != 0
 
 
 def test_release_gate_and_ci_unsuffixed_artifact_uploads_enable_overwrite() -> None:

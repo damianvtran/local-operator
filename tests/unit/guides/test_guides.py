@@ -1253,11 +1253,15 @@ def test_credentials_guide_keeps_local_first_and_names_vault_only_for_teammates(
     assert "when you do not know, do not pitch it" in prose
     assert "goes in Radient Vault" not in prose
     assert "https://console.radienthq.com/dashboard/vaults" in prose
-    # Reading is conditional on the gated verb; creating stays the user's.
-    assert "You cannot create Vault items" in prose
-    # Ungated guide: the gated verb is not named to sessions without access.
-    assert "Vault reads are only possible when your tools offer them" in prose
+    # Reading and blind sharing are conditional on the gated verbs; never raw values.
+    assert (
+        "Vault reads and blind shares of existing credentials are only possible "
+        "when your tools offer them" in prose
+    )
+    assert "never via a raw value" in prose
+    # Ungated guide: gated verbs are not named to sessions without access.
     assert "vault_resolve" not in prose
+    assert "vault_share" not in prose
     assert "Team Bridge message" in prose
     assert "shared or committed file" in prose
     # Concise by requirement: a few lines, not a second guide.
@@ -1430,7 +1434,7 @@ def test_radient_vault_guide_is_gated_concise_and_keeps_local_first(monkeypatch,
     assert "stays the default" in prose
     assert "lop vault connect" in prose
     assert "session credential" in prose and "never shown to you" in prose
-    assert "cannot create or upload" in prose
+    assert "vault_share" in prose and "never pass a raw `value`" in prose
     assert len(body.splitlines()) <= 40
 
 
