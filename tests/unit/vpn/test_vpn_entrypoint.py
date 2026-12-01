@@ -14,7 +14,11 @@ import pytest
 from local_operator import cli
 from local_operator.config import read_config_values
 from local_operator.vpn import cli as vpn_cli
-from local_operator.vpn.settings import ProfileMetadata, VpnSettings, load_profile_metadata
+from local_operator.vpn.settings import (
+    ProfileMetadata,
+    VpnSettings,
+    load_profile_metadata,
+)
 
 
 @pytest.fixture
