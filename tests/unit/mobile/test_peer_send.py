@@ -2458,7 +2458,20 @@ def test_parent_pid_uses_getppid_for_self_without_spawning_ps(monkeypatch) -> No
     monkeypatch.setattr(peer_send.subprocess, "run", boom)
     assert peer_send._parent_pid(1) is None
     assert peer_send._parent_pid(0) is None
-    assert peer_send._parent_pid(os.getpid()) == os.getppid()
+    assert peer_send._parent_pid(-5) is None
+    # Live self-lookup (guarded for containers running as PID 1 or with ppid 0).
+    expected_live = os.getppid() if os.getpid() > 1 and os.getppid() > 0 else None
+    assert peer_send._parent_pid(os.getpid()) == expected_live
+
+    # Pin deterministic self-lookup edge cases: normal ppid, ppid==0, and PID 1.
+    monkeypatch.setattr(peer_send.os, "getpid", lambda: 54321)
+    monkeypatch.setattr(peer_send.os, "getppid", lambda: 12345)
+    assert peer_send._parent_pid(54321) == 12345
+    monkeypatch.setattr(peer_send.os, "getppid", lambda: 0)
+    assert peer_send._parent_pid(54321) is None
+    monkeypatch.setattr(peer_send.os, "getpid", lambda: 1)
+    monkeypatch.setattr(peer_send.os, "getppid", lambda: 99)
+    assert peer_send._parent_pid(1) is None
 
 
 def test_parent_pid_reads_linux_proc_stat_without_spawning_ps(tmp_path: Path, monkeypatch) -> None:
@@ -2467,7 +2480,8 @@ def test_parent_pid_reads_linux_proc_stat_without_spawning_ps(tmp_path: Path, mo
     (proc / "self").mkdir(parents=True)
     (proc / "self" / "stat").write_text("100 (python3) S 1 100 100\n", encoding="utf-8")
 
-    # Standard comm, plus adversarial comm containing spaces, parens, and newline.
+    # Standard comm, plus adversarial comm containing spaces, parens, newline,
+    # and invalid UTF-8 bytes.
     (proc / "4200").mkdir()
     (proc / "4200" / "stat").write_text("4200 (python3) S 4100 4200 4200 0 -1\n", encoding="utf-8")
     (proc / "4201").mkdir()
@@ -2480,6 +2494,8 @@ def test_parent_pid_reads_linux_proc_stat_without_spawning_ps(tmp_path: Path, mo
     (proc / "4203" / "stat").write_text("corrupt without parens", encoding="utf-8")
     (proc / "4204").mkdir()
     (proc / "4204" / "stat").write_text("4204 (bad) S notanint\n", encoding="utf-8")
+    (proc / "4205").mkdir()
+    (proc / "4205" / "stat").write_bytes(b"4205 (bad\xff\xfe) S 4198 4205 4205\n")
 
     def boom(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("subprocess.run must not be called when Linux /proc is mounted")
@@ -2494,7 +2510,52 @@ def test_parent_pid_reads_linux_proc_stat_without_spawning_ps(tmp_path: Path, mo
     assert peer_send._parent_pid(4202) is None  # ppid 0 ends walk
     assert peer_send._parent_pid(4203) is None  # corrupt stat degrades cleanly
     assert peer_send._parent_pid(4204) is None  # non-numeric ppid degrades cleanly
+    assert peer_send._parent_pid(4205) == 4198  # invalid UTF-8 in comm survives
     assert peer_send._parent_pid(999999) is None  # dead pid degrades without spawning ps
+
+
+def test_parent_pid_degrades_on_unreadable_proc_self_and_falls_back_to_ps(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Unreadable ``/proc/self`` (EACCES) must never raise out of ``_parent_pid``."""
+    proc = tmp_path / "proc_eacces"
+    self_dir = proc / "self"
+    self_dir.mkdir(parents=True)
+    (self_dir / "stat").write_text("100 (python3) S 1 100 100\n", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    class _FakeCompleted:
+        def __init__(self, stdout: str) -> None:
+            self.stdout = stdout
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> _FakeCompleted:
+        calls.append(argv)
+        return _FakeCompleted("8888\n")
+
+    monkeypatch.setattr(peer_send.os, "getpid", lambda: 100)
+    monkeypatch.setattr(peer_send.sys, "platform", "linux")
+    monkeypatch.setattr(peer_send, "_PROC_ROOT", proc)
+    monkeypatch.setattr(peer_send.subprocess, "run", fake_run)
+
+    # Real filesystem EACCES when non-root (restored in finally), plus deterministic
+    # stat PermissionError fallback so root CI containers exercise the same path.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        self_dir.chmod(0o000)
+        try:
+            assert peer_send._parent_pid(4200) == 8888
+            assert calls == [["ps", "-o", "ppid=", "-p", "4200"]]
+        finally:
+            self_dir.chmod(0o700)
+
+    calls.clear()
+
+    def deny_stat(*_a: Any, **_k: Any) -> Any:
+        raise PermissionError("EACCES")
+
+    monkeypatch.setattr(peer_send.os, "stat", deny_stat)
+    assert peer_send._parent_pid(4201) == 8888
+    assert calls == [["ps", "-o", "ppid=", "-p", "4201"]]
 
 
 def test_parent_pid_falls_back_to_ps_when_procfs_is_unavailable(

@@ -2335,7 +2335,10 @@ def _parent_pid(pid: int) -> "int | None":
     if pid == os.getpid():
         ppid = os.getppid()
         return ppid if ppid > 0 else None
-    if sys.platform.startswith("linux") and (_PROC_ROOT / "self" / "stat").is_file():
+    # Use `os.path.isfile` rather than `Path.is_file()` so EACCES/EPERM on a
+    # hardened procfs (`/proc/self` unreadable) degrades cleanly to the `ps`
+    # fallback instead of raising PermissionError out of `_parent_pid`.
+    if sys.platform.startswith("linux") and os.path.isfile(_PROC_ROOT / "self" / "stat"):
         return _linux_proc_parent_pid(pid, proc_root=_PROC_ROOT)
     try:
         out = subprocess.run(
