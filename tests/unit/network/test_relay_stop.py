@@ -57,6 +57,7 @@ from local_operator.network.handshake import Credential, DialerExpectation, Hand
 from tests.unit.network import conftest as net_fixtures
 from tests.unit.network.test_relay_e2e import (  # noqa: F401 — fixtures by import
     _pair,
+    _pair_settled,
     devices,
     serve_shaped_relay,
 )
@@ -251,15 +252,13 @@ def test_a_handshake_in_flight_when_stop_runs_leaves_no_live_link(
     # would a local of that name.
     pair_devices: Devices = request.getfixturevalue("devices")
     server_a, server_b, host, port = pair_devices
-    record, _host, _port = _pair(pair_devices, monkeypatch)
-    # THE PRE-CONDITION IS WAITED FOR, NOT ASSUMED. The ceremony leaves a link on A
-    # that the joiner's own socket close has to drain, and a cell that started with it
-    # live could not tell a link made by the parked handshake from one made by the
-    # ceremony — so this asserts the event, not a sleep, and fails loudly rather than
-    # silently testing nothing.
-    assert net_fixtures.wait_for(
-        lambda: not any(link.alive for link in server_a.links.values())
-    ), f"the pairing link never drained: {list(server_a.links)}"
+    # Only the background redial path on A is out of scope. Do not replace the
+    # inbound handshake or its registration fence: the raw peer below owns the
+    # one arrival this test must place across stop(). B is not started.
+    monkeypatch.setattr(server_a, "_redial_candidates", lambda _member: [])
+    # The joiner can receive its confirmation before A registers the pairing link.
+    # Observe that link's actual close, not a transient empty table before registration.
+    record, _host, _port = _pair_settled(pair_devices, monkeypatch)
 
     state = store.require_secrets(record.network_id, server_b.root)
     credential = Credential(
