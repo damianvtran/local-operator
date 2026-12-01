@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tui.subagent_composer",
-  "history_sha256": "73a20967c443a2e161ff49540dba5410d17472af4f815d4d3e5a21b070992ecd",
+  "history_sha256": "6b93d53712a26689c21ec4bdd308341fcbd7e75cee0071f9b151d86eefb31890",
   "entries": [
     {
       "locale": "es",
@@ -45,6 +45,67 @@
       ],
       "contribution_key_count": 18,
       "note": "Translator-only receipt for the new 18-key tui.subagent_composer namespace (Spanish), PR #4722 (operator composer on subagent pages, docs/SUBAGENT_COMPOSER.md §4). Authored from i18n/glossary.md (subagent) and i18n/style-guides/es.md, aligned with the locale's existing steer/queue vocabulary in tui.busy_delivery and tui.transcript. Placeholders ({label}, {detail}, {effort}, {current}, {levels}, {model}) and the key names esc/enter preserved. Independent audit NOT completed: es must not be treated as carrying an audited tui.subagent_composer until an independent i18n-auditor appends a passed receipt against source sha256 ade815fd26c2. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "es",
+      "namespace": "tui.subagent_composer",
+      "source_sha256": "ade815fd26c29ad5f9e810651b9e681346d6ceed2fcbffc8eb47fb0ce8fafc68",
+      "context_sha256": "6d9ca5663623269a0cb41e5d14a09842f0d558e31ee70aa793010ccde28454cf",
+      "target_sha256": "b6ddb8e24b9f4287d8dda3118b58f1b2099bfccc800704cde004be1c5bb2f3f4",
+      "translator": {
+        "agent": "lopdev coder (PR #4722 §4 TUI slice; translator-only brief, same agent as the English author)",
+        "session": "043a7f9ca9d5",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "reviewer (team lopdev, independent i18n audit of PR #4722 round 1; i18n-audit-core lane — roster has no i18n-auditor role); session 43689d56a2fb, different session from the translator (043a7f9ca9d5)",
+        "session": "43689d56a2fb",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 2,
+          "minor": 0,
+          "nit": 0
+        },
+        "finding_ids": [
+          "ES-M1",
+          "ES-M2"
+        ],
+        "locale_verdict": "PASSED AFTER AUDITOR CORRECTIONS",
+        "corrections": "ES-M1 note.unsupported 55 > 48: -> 'runtime anterior a la mensajería con subagentes' (47). ES-M2 refused.child_not_live translated the kept key name ('intro'; es footer hints say `enter`): -> '{label} no está en ejecución — pulsa enter de nuevo para reanudarlo' (68)."
+      },
+      "status": "passed",
+      "contribution_keys": [
+        "tui.subagent_composer.actor_you",
+        "tui.subagent_composer.model.effort_listing",
+        "tui.subagent_composer.model.effort_set",
+        "tui.subagent_composer.model.effort_unavailable",
+        "tui.subagent_composer.model.switched",
+        "tui.subagent_composer.note.live",
+        "tui.subagent_composer.note.paused",
+        "tui.subagent_composer.note.pending",
+        "tui.subagent_composer.note.settled",
+        "tui.subagent_composer.note.unsupported",
+        "tui.subagent_composer.placeholder",
+        "tui.subagent_composer.receipt.injected",
+        "tui.subagent_composer.receipt.paused",
+        "tui.subagent_composer.receipt.queued",
+        "tui.subagent_composer.receipt.resumed",
+        "tui.subagent_composer.refused.child_not_live",
+        "tui.subagent_composer.refused.generic",
+        "tui.subagent_composer.refused.model"
+      ],
+      "contribution_key_count": 18,
+      "round": "pr4722-r1",
+      "keys_audited": 18,
+      "note": "PR #4722 (subagent composer, worktree head 134ef057701e) i18n audit round 1, all seven locales in one pass. Audited all 18 tui.subagent_composer keys against en ade815fd26c2 and its .context.json 6d9ca5663623 (roles, tones, maxCells, notes) plus the render call sites (widgets/subagent_view.py composer_note footer ladder, app.py composer notices/receipts, transcript.py actor_you). Checks: key set and order equal en; ICU placeholder parity per key ({label} {detail} {effort} {current} {levels} {model}); kept key names esc/enter; glossary terms (subagent, model, runtime) and the locale's shipped steer/queue/recall vocabulary in tui.busy_delivery and tui.transcript.queued; register per i18n/style-guides/<locale>.md; cell width per key (rich cell_len, {label}=8 cells) against maxCells and the footer ladder at 120 columns ('↑↓ scroll · esc back to conversation' = 39 cells). Width was the main defect class: translator values exceeded the declared footer budgets in fr/ru/vi/ur (note.live) and fr/es/ru/vi/ur (note.unsupported), and fr/es/zh-CN translated the kept key name `enter`. Blocker/major findings were corrected in this catalogue by the auditor (listed in auditor.corrections) and re-measured: all 18 values now within maxCells; target_sha256 is the corrected file. Minors/nits recorded only. Translator identity carried from the preceding translated receipt (coder lane, same model family as the auditor — disclosed). No native-speaker review, rendered-frame or terminal-bidi certification claimed."
     }
   ]
 }

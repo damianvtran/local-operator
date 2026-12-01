@@ -10,7 +10,7 @@
   "tui.subagent_composer.receipt.paused": "{label}已暂停——发送消息即可恢复",
   "tui.subagent_composer.receipt.queued": "已为{label}排队，等待它启动",
   "tui.subagent_composer.receipt.resumed": "{label}已带着你的消息恢复",
-  "tui.subagent_composer.refused.child_not_live": "{label}未在运行——再按一次回车即可恢复",
+  "tui.subagent_composer.refused.child_not_live": "{label}未在运行——再按一次enter即可恢复",
   "tui.subagent_composer.refused.generic": "{label}拒绝了该消息：{detail}",
   "tui.subagent_composer.refused.model": "{label}拒绝了模型更改：{detail}",
   "tui.subagent_composer.model.effort_set": "{label}的推理强度：{effort}",

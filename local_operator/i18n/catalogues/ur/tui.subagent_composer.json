@@ -1,10 +1,10 @@
 {
   "tui.subagent_composer.actor_you": "آپ",
-  "tui.subagent_composer.note.live": "اس ذیلی ایجنٹ کو پیغام لکھیں · esc قطار میں موجود ہدایت واپس لیتا ہے",
+  "tui.subagent_composer.note.live": "اس ذیلی ایجنٹ کو لکھیں · esc قطار کی ہدایت واپس لیتا ہے",
   "tui.subagent_composer.note.paused": "رکا ہوا — بھیجنے سے یہ ذیلی ایجنٹ دوبارہ چلے گا",
   "tui.subagent_composer.note.pending": "شروع ہونے تک قطار میں",
   "tui.subagent_composer.note.settled": "بھیجنے سے یہ ذیلی ایجنٹ دوبارہ چلے گا",
-  "tui.subagent_composer.note.unsupported": "یہ رن ٹائم ذیلی ایجنٹوں کو پیغام بھیجنے سے پہلے کا ہے",
+  "tui.subagent_composer.note.unsupported": "یہ رن ٹائم ذیلی ایجنٹ پیغام رسانی سے پرانا ہے",
   "tui.subagent_composer.placeholder": "{label} کو پیغام لکھیں…",
   "tui.subagent_composer.receipt.injected": "{label} کو ہدایت بھیج دی گئی — اگلے قدم پر پہنچے گی",
   "tui.subagent_composer.receipt.paused": "{label} رک گیا — دوبارہ چلانے کے لیے پیغام بھیجیں",

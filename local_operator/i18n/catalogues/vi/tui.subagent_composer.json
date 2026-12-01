@@ -1,10 +1,10 @@
 {
   "tui.subagent_composer.actor_you": "Bạn",
-  "tui.subagent_composer.note.live": "nhắn cho tác nhân con này · esc lấy lại tin định hướng đang chờ",
+  "tui.subagent_composer.note.live": "nhắn tác nhân con · esc lấy lại tin định hướng đang chờ",
   "tui.subagent_composer.note.paused": "đã tạm dừng — gửi sẽ tiếp tục tác nhân con này",
   "tui.subagent_composer.note.pending": "đang xếp hàng cho đến khi nó khởi động",
   "tui.subagent_composer.note.settled": "gửi sẽ tiếp tục tác nhân con này",
-  "tui.subagent_composer.note.unsupported": "runtime này chưa hỗ trợ nhắn tin cho tác nhân con",
+  "tui.subagent_composer.note.unsupported": "runtime này chưa hỗ trợ nhắn cho tác nhân con",
   "tui.subagent_composer.placeholder": "Nhắn tin cho {label}…",
   "tui.subagent_composer.receipt.injected": "đã gửi tin định hướng tới {label} — sẽ đến ở bước kế tiếp",
   "tui.subagent_composer.receipt.paused": "{label} đã tạm dừng — gửi một tin để tiếp tục",

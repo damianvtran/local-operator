@@ -1,10 +1,10 @@
 {
   "tui.subagent_composer.actor_you": "Вы",
-  "tui.subagent_composer.note.live": "напишите этому субагенту · esc вернёт сообщение из очереди",
+  "tui.subagent_composer.note.live": "напишите субагенту · esc вернёт сообщение из очереди",
   "tui.subagent_composer.note.paused": "на паузе — отправка возобновит этого субагента",
   "tui.subagent_composer.note.pending": "в очереди до его запуска",
   "tui.subagent_composer.note.settled": "отправка возобновит этого субагента",
-  "tui.subagent_composer.note.unsupported": "этот рантайм старше обмена сообщениями с субагентами",
+  "tui.subagent_composer.note.unsupported": "этот рантайм старше сообщений субагентам",
   "tui.subagent_composer.placeholder": "Напишите {label}…",
   "tui.subagent_composer.receipt.injected": "сообщение направлено {label} — дойдёт на следующем шаге",
   "tui.subagent_composer.receipt.paused": "{label} на паузе — отправьте сообщение, чтобы возобновить",
