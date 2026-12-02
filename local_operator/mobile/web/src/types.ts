@@ -106,6 +106,8 @@ export interface TranscriptEntryDetails {
 	   the phone can tell a wake receipt from an arbitrary notice rather
 	   than flattening both into the same grey line. */
 	notice_kind?: "wake";
+	/** Length of the Wake headline in Unicode code points in the legacy notice text. */
+	wake_headline_chars?: number;
 	/* Bang-mode (`! cmd`): the user ran this command themselves, so its card
 	   opens EXPANDED — they are waiting to read the output, not to be told a
 	   command they typed has finished. Mirrors the TUI's ToolCard user_run. */
@@ -116,7 +118,9 @@ export interface TranscriptEntryDetails {
 	   holds a secret answer as the KEY the runtime stored, never a value. */
 	ask_id?: string;
 	status?: "answered" | "late" | "declined" | "timed_out";
-	questions?: AskQuestion[];
+	/* A timeout needs only display-safe prose; a response still carries the
+	   full question for answer pairing. PendingAsk has its own full contract. */
+	questions?: (Pick<AskQuestion, "question"> & Partial<AskQuestion>)[];
 	answers?: Record<string, string[]>;
 	at?: number;
 	/* The row's own text, as the producer wrote it. For an `ask_timeout` this is
@@ -124,11 +128,13 @@ export interface TranscriptEntryDetails {
 	   ask's key and never its prompt); for an `ask_response` it is the injected
 	   response text. The phone shows it as such rather than paraphrasing it. */
 	text?: string;
-	/* The `ask_timeout` row's own facts: how long the ask waited, and whether it
+	/* The `ask_timeout` row's own facts: how long the ask waited, whether it
 	   was urgent (which changes what the model was told to do, not what the user
-	   reads). `text` is the notice verbatim for both kinds. */
+	   reads), and whether the deadline elapsed while the runtime was stopped.
+	   `text` is the notice verbatim for both kinds. */
 	waited_s?: number;
 	urgent?: boolean;
+	lapsed_while_stopped?: boolean;
 	/* A `bridge` (Team Bridge) tool row's facts, composed server-side by the
 	   shared `harness/rows.py::bridge_row` so the phone, desktop and TUI say the
 	   same thing about one call. Absent on a frame whose details were shed;
@@ -203,6 +209,8 @@ export interface TranscriptEntry {
 	tool_state: ToolState;
 	/** The one-line args summary (compacted path etc.). */
 	summary: string;
+	/** Ask caption classified by Core before arguments were compacted. */
+	ask_caption_safe?: boolean;
 	/** The model's own narration, when it gave one. */
 	intent: string;
 	diff_added: number;

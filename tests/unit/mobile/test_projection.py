@@ -2854,6 +2854,53 @@ def test_summarize_args_priority_and_compaction() -> None:
     assert _summarize_args("noop", {}) == "noop"
 
 
+def test_summarize_args_ask_extracts_first_question_and_avoids_raw_dump() -> None:
+    assert (
+        _summarize_args(
+            "ask",
+            {
+                "timeout": "45m",
+                "questions": [
+                    {"id": "q1", "question": "Which region should we deploy to?"},
+                    {"id": "q2", "question": "Enable canary?"},
+                ],
+            },
+        )
+        == "Which region should we deploy to?"
+    )
+    # Legacy string arrays are structured; a scalar collection is ambiguous.
+    assert _summarize_args("ask", {"timeout": "45m", "questions": ["Deploy?"]}) == "Deploy?"
+    assert _summarize_args("ask", {"questions": "[{'question': 'Confirm rollback?'}]"}) == "ask"
+    assert _summarize_args("ask", {"questions": [None, "Confirm rollback?"]}) == "ask"
+    # Blank leading prompts do not hide the first readable question.
+    assert (
+        _summarize_args(
+            "ask",
+            {
+                "questions": [
+                    "   ",
+                    {"id": "q1", "question": "   "},
+                    {"id": "q2", "question": "Proceed with migration?"},
+                ]
+            },
+        )
+        == "Proceed with migration?"
+    )
+    # Legacy single-question shape (`args.question`).
+    assert _summarize_args("ask", {"question": "Approve release?", "timeout": "10m"}) == (
+        "Approve release?"
+    )
+    # Compacts long questions to the uniform 80-char row cap.
+    bounded = _summarize_args("ask", {"questions": [{"question": "Q" * 160}]})
+    assert len(bounded) <= 80 and bounded.endswith("…")
+    # Never leaks `timeout=45m`, `questions=[...]`, or object reprs when unreadable.
+    assert _summarize_args("ask", {"timeout": "45m", "questions": []}) == "ask"
+    assert _summarize_args("ask", {"questions": [{"question": {"nested": 1}}]}) == "ask"
+    assert _summarize_args("ask", {"question": {"nested": 1}, "timeout": "45m"}) == "ask"
+    assert _summarize_args("ask", {"relay": "sess-1/a-1234", "timeout": "45m"}) == "ask"
+    assert _summarize_args("ask", {}) == "ask"
+
+
 def test_summarize_args_sessions_rows_are_the_shared_decision() -> None:
     """PR C: the phone's sessions summary comes from ``harness/rows.py``.
 

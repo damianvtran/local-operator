@@ -66,12 +66,16 @@ import type { FoldableAction, FoldCountSegment } from "./condense-fold";
 import { actionClass, bridgeOpOf, foldCountSegments, foldSummary, workedSeconds, workedSecondsOf } from "./condense-fold";
 export function staysVisibleWhileCollapsed(record: CondenseRecord): boolean {
 	/*
-	 * Terminal markers stay visible while collapsed; mid-turn context compaction
-	 * rolls cleanly inside its enclosing tool group instead of splitting
-	 * `[tool 1, compaction, tool 2]` into two bars. Standalone post-answer
-	 * compaction stays visible via `isStatementRow`, and expanded tool groups
-	 * still show the compaction row in flat chronological order.
+	 * Ask answers and deadline notices stay visible outside collapsed tool
+	 * groups so the user always sees settled/timed-out ask cards (matching
+	 * Desktop `turn-collapse-model.ts`). Terminal markers stay visible while
+	 * collapsed; mid-turn context compaction rolls cleanly inside its enclosing
+	 * tool group instead of splitting `[tool 1, compaction, tool 2]` into two
+	 * bars. Standalone post-answer compaction stays visible via `isStatementRow`,
+	 * and expanded tool groups still show the compaction row in flat
+	 * chronological order.
 	 */
+	if (record.kind === "ask_response" || record.kind === "ask_timeout") return true;
 	return isTerminalMarker(record);
 }
 

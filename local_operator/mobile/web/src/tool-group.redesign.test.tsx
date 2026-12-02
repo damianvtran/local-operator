@@ -1648,4 +1648,353 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		expect(turnChevron.className).toContain("group-hover:text-ink-muted");
 		expect(turnChevron.className).toContain("group-focus-visible:text-ink-muted");
 	});
+
+	const projectedAsk = () => tool("ask-call", "ask", {
+		// Actual Core /history shape, also asserted by the real deadline wire test.
+		summary: "Which QA region?",
+		ask_caption_safe: true,
+		details: {
+			args: { questions: "[{'id': 'q0', 'question': 'Which QA region?'}]" },
+			output: "Queued QA ask.",
+		},
+	});
+
+	it("renders the ordinary singleton Ask and deadline directly on history reload, without a peer pin", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"),
+			projectedAsk(),
+			row({ id: "timeout", kind: "ask_timeout", text: "a-0001 — Timed out after 2m" }),
+			answer("a1", "Moving on.", { stop_reason: "stop" }),
+		]} />);
+		expect(container.querySelector("[data-condense-header]")).toBeNull();
+		expect(container.querySelector("[data-ask-timeout-card]")).not.toBeNull();
+		const ask = container.querySelector('[data-calm-receipt="ask"]')!;
+		const trigger = screen.getByRole("button", { name: "Ask · Which QA region?" });
+		expect(ask.contains(trigger)).toBe(true);
+		expect(trigger.querySelector('bdi[dir="auto"]')?.textContent).toBe("Which QA region?");
+		fireEvent.click(trigger);
+		const body = ask.querySelector("[data-calm-receipt-body]")!;
+		expect(body.textContent).toContain("Queued QA ask.");
+		expect(body.querySelector("button")).toBeNull();
+	});
+
+	it("renders an eligible live singleton Ask without a competing active work bar", () => {
+		const renderTailContent = vi.fn(() => null);
+		const { container } = render(<Transcript pid="s1" streaming activeTurn
+			renderTailContent={renderTailContent} entries={[
+				user("u1"), { ...projectedAsk(), tool_state: "running", details: {} },
+			]} />);
+		expect(container.querySelector('[data-calm-receipt="ask"]')?.textContent).toBe("Ask · Which QA region?");
+		expect(container.querySelector("[data-condense-header], .lo-pulse")).toBeNull();
+		expect(renderTailContent).toHaveBeenLastCalledWith(false);
+	});
+
+	it("keeps the same genuine work bar and technical Ask from active to settled", () => {
+		const entries = [user("u1"), tool("read1", "read"), projectedAsk()];
+		const { container, rerender } = render(<Transcript pid="s1" streaming activeTurn entries={[
+			...entries.slice(0, 2), { ...entries[2], tool_state: "running" },
+		]} />);
+		const bar = container.querySelector("[data-condensed-turn]")!;
+		expect(bar.getAttribute("data-tool-group-active")).toBe("true");
+		fireEvent.click(bar.querySelector("[data-condense-header]")!);
+		rerender(<Transcript pid="s1" entries={[...entries, answer("a1")]} />);
+		expect(container.querySelector("[data-condensed-turn]")).toBe(bar);
+		expect(bar.getAttribute("data-tool-group-active")).toBeNull();
+		expect(bar.querySelector('[data-completion-anchor="ask-call"] button')).not.toBeNull();
+		expect(bar.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+	});
+
+	it("does not extract the only tool from a quiet receipt group", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			peer("p1", "First request", "Reviewer"), projectedAsk(),
+			peer("p2", "Follow-up", "Reviewer"),
+		]} />);
+		const group = container.querySelector("[data-quiet-group]")!;
+		expect(group).not.toBeNull();
+		expect(container.querySelector('[data-completion-anchor="ask-call"]')).toBeNull();
+		fireEvent.click(group.querySelector("button")!);
+		expect(group.textContent).toContain("Which QA region?");
+		expect(group.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+	});
+
+	it("prefers Core's canonical Ask summary even when a peer already pins the repr-backed row", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), answer("a1"), peer("p1", "Ping", "Reviewer"), projectedAsk(),
+		]} />);
+		expect(container.querySelector('[data-calm-receipt="ask"] > button')?.textContent).toBe("Ask · Which QA region?");
+	});
+
+	it.each([
+		{ summary: "45m", args: { timeout: "45m" }, expected: "Ask" },
+		{ summary: "1h 30m", args: { questions: "[object Object]" }, expected: "Ask" },
+		{ summary: "questions=[…]", args: { questions: "[{'id': 'q0', 'question': 'trunc…" }, expected: "Ask" },
+		{ summary: "{'question': 'Not prose'}", args: { questions: "[1, 2]" }, expected: "Ask" },
+		{ summary: "Unclassified prompt?", args: { questions: "[QA] Which region?" }, expected: "Ask" },
+		{ summary: "timeout=45m", args: { questions: ["[QA] Which region?"] }, expected: "Ask · [QA] Which region?" },
+		{ summary: "ask", args: { question: "45m from now or later?" }, expected: "Ask · 45m from now or later?" },
+	])("uses only human question text for legacy Ask ($summary)", ({ summary, args, expected }) => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), answer("a1"), peer("p1", "Ping", "Reviewer"),
+			tool("legacy", "ask", { summary, details: { args } }),
+		]} />);
+		expect(container.querySelector('[data-calm-receipt="ask"]')?.textContent).toBe(expected);
+	});
+
+	const first = { question: "First synthetic prompt?" };
+	const secret = { question: "Synthetic credential prompt?", secret: true };
+	const bridge = { question: "Synthetic external prompt?", question_id: "bridge-test-id" };
+	it.each([
+		{ label: "secret first", summary: secret.question, args: { questions: [secret, first] } },
+		{ label: "secret later", summary: first.question, args: { questions: [first, secret] } },
+		{ label: "external later overrides explicit summary", safe: true, summary: first.question, args: { questions: [first, bridge] } },
+		{ label: "singular secret", summary: secret.question, args: secret },
+		{ label: "ambiguous old repr", summary: secret.question, args: { questions: "[{'secret': True,…" } },
+		{ label: "incomplete legacy questions", summary: secret.question, args: { questions: [first, {}] } },
+		{ label: "Core opts out", safe: false, summary: "ask", args: { questions: [first] } },
+		{ label: "canonical generic has no fallback", safe: true, summary: "ask", args: { question: first.question } },
+	])("renders a generic Ask at rest ($label)", ({ safe, summary, args }) => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), tool("ask-call", "ask", { summary, ask_caption_safe: safe, details: { args } }),
+			answer("a1"),
+		]} />);
+		const trigger = screen.getByRole("button", { name: /^Ask$/ });
+		expect(trigger.textContent).toBe("Ask");
+		expect(trigger.getAttribute("title") ?? "").not.toContain("prompt");
+		expect(container.querySelector("[data-calm-receipt-body]")).toBeNull();
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-calm-receipt-body]")).not.toBeNull();
+	});
+
+	it("keeps structured site Ask prose and details one tap away", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), tool("ask-site", "ask", { summary: "Unclassified summary", details: {
+				args: { questions: [{ question: "Allow fixture.example?", question_id: "site:v1:fixture" }] },
+				output: "Queued site Ask.",
+			} }), answer("a1"),
+		]} />);
+		const trigger = screen.getByRole("button", { name: "Ask · Allow fixture.example?" });
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-calm-receipt-body]")?.textContent).toContain("Queued site Ask.");
+	});
+
+	it.each([
+		{ tool_state: "interrupted", error: "", marker: "–", peerPin: true },
+		{ tool_state: "interrupted", error: "", marker: "–", peerPin: false },
+		{ tool_state: "failed", error: "Synthetic validation refused", marker: "✗", peerPin: false },
+	] as const)("keeps $tool_state Ask technical (peer pin: $peerPin)", ({ tool_state, error, marker, peerPin }) => {
+		const ask = tool("ask-call", "ask", { tool_state, error, summary: "Which region?" });
+		const entries = peerPin
+			? [user("u1"), answer("a1"), peer("p1", "Ping", "Reviewer"), ask]
+			: [user("u1"), ask, answer("a1")];
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		const askRow = () => container.querySelector('[data-completion-anchor="ask-call"]');
+		if (!peerPin) {
+			expect(askRow()).toBeNull();
+			fireEvent.click(container.querySelector("[data-condense-header]")!);
+		}
+		expect(askRow()?.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+		const technical = askRow()!.querySelector("button")!;
+		expect(technical.firstElementChild?.textContent).toBe(marker);
+		if (error) {
+			fireEvent.click(technical);
+			expect(screen.getByText(error)).toBeTruthy();
+		}
+	});
+
+	it("renders standalone non-error ask tools and standalone wake notices via CalmReceiptBar, keeps technical rows inside groups or on error, and keeps ask_timeout cards visible outside collapsed tool groups", () => {
+		// 1. Standalone pinned ask tool (even with legacy `timeout=45m` summary) -> CalmReceiptBar expanding directly to tool details.
+		const { container: askView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					answer("a1", "Checking first."),
+					peer("p1", "Need sign-off", "Reviewer"),
+					tool("ask-1", "ask", {
+						summary: "timeout=45m",
+						intent: "Asking for deploy region",
+						details: {
+							args: {
+								timeout: "45m",
+								questions: [{ id: "q1", question: "Which region should we deploy to?" }],
+							},
+							output: "Queued ask a-745e",
+						},
+					}),
+				]}
+			/>,
+		);
+		const calmAskBtn = askView.querySelector<HTMLButtonElement>('[data-calm-receipt="ask"] > button')!;
+		expect(calmAskBtn).not.toBeNull();
+		expect(calmAskBtn.textContent).toBe("Ask · Which region should we deploy to?");
+		expect(calmAskBtn.textContent).not.toMatch(/[✓✗⟳]/);
+		expect(calmAskBtn.textContent).not.toContain("timeout=45m");
+		expect(calmAskBtn.querySelector("[data-tool-group-chevron] svg")).not.toBeNull();
+		expect(askView.querySelector("[data-calm-receipt-body]")).toBeNull();
+
+		// Single tap expands directly to tool details (no nested collapsed ToolRow).
+		fireEvent.click(calmAskBtn);
+		const askBody = askView.querySelector("[data-calm-receipt-body]")!;
+		expect(askBody.textContent).toContain("Asking for deploy region");
+		expect(askBody.textContent).toContain("Queued ask a-745e");
+		expect(askBody.querySelector("button")).toBeNull();
+
+		// 2. Standalone failed ask tool keeps technical ToolRow (red ✗ + error visible).
+		cleanup();
+		const { container: failedAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					answer("a1", "Checking first."),
+					peer("p1", "Ping", "Reviewer"),
+					tool("ask-err", "ask", {
+						tool_state: "failed",
+						summary: "Which region?",
+						error: "timeout must be >= 120s",
+					}),
+				]}
+			/>,
+		);
+		expect(failedAskView.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+		expect(failedAskView.textContent).toContain("✗");
+		expect(failedAskView.textContent).toContain("ask");
+
+		// 3. Inside an expanded tool group, ask tool keeps technical ToolRow.
+		cleanup();
+		const { container: groupedAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					tool("t1", "read", { summary: "deploy.yaml", elapsed_s: 1 }),
+					tool("t2", "ask", { summary: "Which region?", elapsed_s: 1 }),
+					answer("a1", "All set."),
+				]}
+			/>,
+		);
+		fireEvent.click(groupedAskView.querySelector("[data-condense-header]")!);
+		expect(groupedAskView.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+		expect(groupedAskView.textContent).toContain("✓");
+		expect(groupedAskView.textContent).toContain("Which region?");
+		expect(Array.from(groupedAskView.querySelectorAll('[data-completion-anchor="t1"], [data-completion-anchor="t2"]'),
+			(anchor) => anchor.getAttribute("data-completion-anchor"))).toEqual(["t1", "t2"]);
+
+		// 4. Standalone wake notice without distinct body (bare "wake" / bidi-only) and empty-detail standalone ask
+		//    render non-interactive dimmed text with NO dead chevron button!
+		cleanup();
+		const { container: bareWakeView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "w-bare",
+						kind: "notice",
+						text: "wake",
+						details: { notice_kind: "wake" },
+					}),
+				]}
+			/>,
+		);
+		const bareWakeRow = bareWakeView.querySelector<HTMLElement>('[data-calm-receipt="wake"]')!;
+		expect(bareWakeRow.textContent).toBe("Wake");
+		expect(bareWakeRow.textContent).not.toContain("○");
+		expect(bareWakeRow.querySelector("button")).toBeNull();
+		expect(bareWakeRow.querySelector("[data-tool-group-chevron]")).toBeNull();
+
+		// Plain string array in standalone ask args extracts cleanly, and empty-detail ask (`args: {}`) has NO dead chevron.
+		cleanup();
+		const { container: emptyAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Check"),
+					answer("a1", "Sure."),
+					peer("p1", "Ping", "Scout"),
+					tool("ask-empty", "ask", {
+						summary: "Deploy?",
+						ask_caption_safe: true,
+						intent: "   ",
+						details: { args: {}, output: "   " },
+					}),
+				]}
+			/>,
+		);
+		const emptyAskRow = emptyAskView.querySelector<HTMLElement>('[data-calm-receipt="ask"]')!;
+		expect(emptyAskRow.textContent).toBe("Ask · Deploy?");
+		expect(emptyAskRow.querySelector("button")).toBeNull();
+		expect(emptyAskRow.querySelector("[data-tool-group-chevron]")).toBeNull();
+
+		cleanup();
+		const { container: stringArrAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Check"),
+					answer("a1", "Sure."),
+					peer("p1", "Ping", "Scout"),
+					tool("ask-str-arr", "ask", {
+						summary: "timeout=45m",
+						details: { args: { timeout: "45m", questions: ["Deploy now?"] } },
+					}),
+				]}
+			/>,
+		);
+		const strArrBtn = stringArrAskView.querySelector<HTMLButtonElement>('[data-calm-receipt="ask"] > button')!;
+		expect(strArrBtn.textContent).toBe("Ask · Deploy now?");
+		expect(strArrBtn.textContent).not.toContain("timeout=45m");
+		expect(strArrBtn.textContent).not.toContain("[object Object]");
+
+		// 5. ask_timeout and ask_response stay pinned outside collapsed tool groups and render bordered timed-out ask card.
+		cleanup();
+		const { container: pinnedAsksView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Ship it"),
+					tool("t1", "read", { summary: "app.ts", elapsed_s: 2 }),
+					row({
+						id: "at-1",
+						kind: "ask_timeout",
+						text: 'a-745e · "Deploy region?" — Timed out after 15m',
+						details: {
+							ask_id: "a-745e",
+							status: "timed_out",
+							severity: "warning",
+							questions: [
+								{
+									id: "q1",
+									question: "Deploy region?",
+									options: [],
+									multi: false,
+									secret: false,
+									persist: false,
+								},
+							],
+							text: "Proceeding with default region.",
+						},
+					}),
+					tool("t2", "bash", { summary: "deploy.sh", elapsed_s: 3 }),
+					row({
+						id: "ar-1",
+						kind: "ask_response",
+						text: 'a-8888 · "Run smoke?" — Answered',
+						details: {
+							ask_id: "a-8888",
+							status: "answered",
+							questions: [],
+							answers: {},
+						},
+					}),
+					answer("a1", "Shipped."),
+				]}
+			/>,
+		);
+		expect(pinnedAsksView.querySelector("[data-ask-timeout-card]")).not.toBeNull();
+		expect(pinnedAsksView.textContent).toContain("Deploy region?");
+		expect(pinnedAsksView.textContent).toContain("Timed out");
+		expect(pinnedAsksView.textContent).toContain('a-8888 · "Run smoke?" — Answered');
+		// Surrounding tools collapsed cleanly into tool-group bars without swallowing the ask rows.
+		expect(pinnedAsksView.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
+	});
 });

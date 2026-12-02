@@ -2654,6 +2654,7 @@ class AskQueue:
             dismissed=dismissed,
         )
         waited_s = max(0, now_ms - int(record.get("created_at") or now_ms)) // 1000
+        tool_call_id = str(record.get("tool_call_id") or "").strip()
         details: dict[str, Any] = {
             "ask_id": record["ask_id"],
             "status": store.STATUS_TIMED_OUT,
@@ -2669,6 +2670,11 @@ class AskQueue:
             "questions": [dict(q) for q in (record.get("questions") or ())],
             "text": text,
         }
+        if tool_call_id:
+            # Additive correlation with the originating `ask` tool call,
+            # matching `ask_response` so surfaces can tie timeout rows back to
+            # their call while keeping legacy rows without a tool_call_id intact.
+            details["tool_call_id"] = tool_call_id
         if dismissed:
             details["dismissed"] = True
         return CustomMessage(

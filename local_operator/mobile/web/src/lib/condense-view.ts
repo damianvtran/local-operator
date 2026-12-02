@@ -5,7 +5,8 @@
  * `condense-segments.ts`, `condense-rows.ts`). This module maps each planned
  * run into paintable entries with ZERO nested `FoldBar` tier: expanding a
  * condensed tool-group bar renders flat tool/receipt rows directly inside a
- * quiet inline-start rail. Tool #1 condenses immediately without flip-flopping.
+ * quiet inline-start rail. A solitary Ask can be its own disclosure instead
+ * of putting the same interaction behind a second bar.
  */
 import type { TranscriptEntry } from "../types";
 import { rowKey, toCondenseRecords } from "./condense-records";
@@ -39,6 +40,15 @@ export function canonicalQuietGroupsOf(
 		groups,
 		quietRowIds: new Set(groups.flatMap((group) => group.rowIds)),
 	};
+}
+
+/** Shared by the adapter's singleton decision and the flat row renderer. */
+export function isCalmAskTool(entry: TranscriptEntry | undefined): boolean {
+	return entry?.kind === "tool" &&
+		typeof entry.tool_name === "string" && entry.tool_name.toLowerCase() === "ask" &&
+		entry.tool_state !== "failed" &&
+		entry.tool_state !== "interrupted" &&
+		!entry.error;
 }
 
 export type CondenseEntry =
@@ -127,21 +137,22 @@ export function composeCondensedEntries(
 		run.segments.forEach((segment, index) => {
 			for (const id of segment.segmentIds) segmentOf.set(id, index);
 		});
-		/* A legacy quiet group owns its whole span. Exempt that span here,
-		   not through openRuns: `collapsed` is reader-independent by design,
-		   so an open key alone would still paint a turn bar around the Q bar. */
-		const renderRun =
-			quietRowIds.size === 0
-				? run
-				: {
-						...run,
-						segments: run.segments.map((segment) =>
-							segment.rows.length > 0 &&
-							segment.rows.every((row) => quietRowIds.has(row.record.id))
-								? { ...segment, collapsed: false, active: false }
-								: segment,
-						),
-					};
+		const renderRun = {
+			...run,
+			segments: run.segments.map((segment) => {
+				if (!segment.collapsed) return segment;
+				// A legacy quiet bar still owns its whole span. Separately, Relay
+				// needs no work bar around a complete segment containing only an
+				// eligible Ask: that row already opens its details in one tap.
+				// Use the plan's membership, not raw neighbours or a tool count,
+				// so partial pages and genuine groups retain their disclosure.
+				const quiet = quietRowIds.size > 0 &&
+					segment.rows.every((row) => quietRowIds.has(row.record.id));
+				const loneAsk = segment.rows.length === 1 && !segment.facts.partial &&
+					segment.facts.group === null && !segment.internal && isCalmAskTool(byId.get(segment.firstId));
+				return quiet || loneAsk ? { ...segment, collapsed: false, active: false } : segment;
+			}),
+		};
 		const bars = new Map<number, Extract<CondenseEntry, { kind: "turn" }>>();
 		const condensed = runIsCondensed(renderRun, openRuns);
 		// Never fold the user's own prompt while the tail turn is actively streaming.

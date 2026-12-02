@@ -1139,10 +1139,15 @@ def visible_records(
 
 
 def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
-    # Mid-turn context compaction rolls cleanly into its enclosing tool group
-    # instead of splitting `[tool 1, compaction, tool 2]` into two groups.
-    # Standalone post-answer compaction stays visible via `is_statement_row`,
-    # and quiet groups explicitly keep compaction as a splitter below.
+    # Settled ask answers and deadline notices stay visible outside collapsed
+    # tool groups so the user always sees their ask outcomes and timed-out cards
+    # (matching Desktop `turn-collapse-model.ts`). Mid-turn context compaction
+    # rolls cleanly into its enclosing tool group instead of splitting
+    # `[tool 1, compaction, tool 2]` into two groups. Standalone post-answer
+    # compaction stays visible via `is_statement_row`, and quiet groups
+    # explicitly keep compaction as a splitter below.
+    if record.kind in ("ask_response", "ask_timeout"):
+        return True
     return is_terminal_marker(record)
 
 

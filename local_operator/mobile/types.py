@@ -960,6 +960,10 @@ class TranscriptEntry:
     calls_tools: bool = False
     custom_type: str = ""
     terminal: bool = False
+    # An Ask summary selected from the whole uncompressed argument list.
+    # False opts out of question captions; absent means an older/unknown row.
+    # Like summary, this must survive a frame cap dropping expansion details.
+    ask_caption_safe: bool | None = None
     # Durable replay keeps the marked source beside the display row. It is
     # never an ordinary row field on the wire; only negotiated overlays use it.
     _inline_ui_source: str | None = field(default=None, repr=False, compare=False)
@@ -982,6 +986,8 @@ class TranscriptEntry:
             data.pop("custom_type", None)
         if not self.terminal:
             data.pop("terminal", None)
+        if self.ask_caption_safe is None:
+            data.pop("ask_caption_safe", None)
         return data
 
 

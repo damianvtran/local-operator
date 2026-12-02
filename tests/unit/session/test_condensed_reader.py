@@ -652,7 +652,7 @@ def test_v8_to_v10_index_upgrade_preserves_naming(tmp_path: Path) -> None:
     assert idx is not None
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 12
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 13
     raw_doc["version"] = 8
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -736,7 +736,7 @@ def test_v9_to_v10_index_upgrade_gracefully_streams_and_rebuilds_with_intents(
     # Simulate an existing v9 cache on disk (missing "intents" in condensed_runs, custom naming).
     idx_file = ti.index_path(tmp_path, sid)
     raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
-    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 12
+    assert raw_doc["version"] == ti.TRANSCRIPT_INDEX_VERSION == 13
     raw_doc["version"] = 9
     raw_doc["naming"] = {
         "prompt_version": ti.NAMING_PROMPT_VERSION,
@@ -860,7 +860,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 12
+    assert ti.TRANSCRIPT_INDEX_VERSION == 13
     project_run = ti.project_run
 
     def project_without_between_call_prose(*args, **kwargs):
@@ -909,7 +909,7 @@ def test_v10_to_v11_index_upgrade_reprojects_and_preserves_naming(
     # After refresh + companion publish: current index preserves naming and serves indexed segments.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V10 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 12
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1205,7 +1205,7 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert ti.TRANSCRIPT_INDEX_VERSION == 12
+    assert ti.TRANSCRIPT_INDEX_VERSION == 13
     project_run = ti.project_run
 
     def project_without_receipt_sender(*args, **kwargs):
@@ -1261,10 +1261,11 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     assert "receipt_sender" not in by_first_streaming["peer-4"]
     assert "receipt_sender" not in by_first_streaming["peer-5"]
 
-    # After refresh + companion publish: v12 preserves naming and serves indexed receipt_sender.
+    # After refresh + companion publish: current index preserves naming and serves
+    # indexed receipt_sender.
     rebuilt = _build_index_and_companion(tmp_path, sid)
     assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V11 Title"
-    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 12
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
     ti._reset_for_tests()
     index_read_model.reset_for_tests()
     indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
@@ -1290,6 +1291,195 @@ def test_v11_to_v12_index_upgrade_populates_receipt_sender_and_preserves_naming(
     assert "receipt_sender" not in validated["peer-3a"]
     assert "receipt_sender" not in validated["peer-4"]
     assert "receipt_sender" not in validated["peer-5"]
+
+
+def test_v12_to_v13_index_upgrade_keeps_ask_response_and_ask_timeout_visible_while_collapsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v13 declines stale v12 caches, preserves naming, and keeps ask rows visible."""
+    from local_operator.session import condensed_projection as cp
+
+    sid = "sess-v12-to-v13-asks"
+    t = 1_700_000_000.0
+    lines = [
+        _entry_line(
+            "u-0",
+            t,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Deploy staging"}]},
+        ),
+        _entry_line(
+            "ac-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-t1",
+                        "name": "read",
+                        "arguments": {"path": "deploy.yaml", "i": "Reading deploy config"},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-0",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-t1",
+                "tool_name": "read",
+                "content": [{"type": "text", "text": "env: staging"}],
+                "provider_payload": {"duration_s": 1.0},
+            },
+        ),
+        _entry_line(
+            "at-0",
+            t + 3.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "ask_timeout",
+                "details": {
+                    "ask_id": "a-1001",
+                    "status": "timed_out",
+                    "waited_s": 600,
+                    "urgent": False,
+                    "lapsed_while_stopped": False,
+                    "tool_call_id": "tc-ask-1",
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "question": "Which region should we deploy to?",
+                            "options": [],
+                            "multi": False,
+                            "secret": False,
+                            "persist": False,
+                        }
+                    ],
+                    "text": "Proceed with default region.",
+                },
+            },
+        ),
+        _entry_line(
+            "ac-1",
+            t + 4.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {
+                        "id": "call-t2",
+                        "name": "bash",
+                        "arguments": {"command": "deploy.sh", "i": "Running deploy"},
+                    }
+                ],
+            },
+        ),
+        _entry_line(
+            "tr-1",
+            t + 5.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-t2",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "provider_payload": {"duration_s": 2.0},
+            },
+        ),
+        _entry_line(
+            "ar-0",
+            t + 6.0,
+            "message",
+            {
+                "kind": "custom",
+                "custom_type": "ask_response",
+                "details": {
+                    "ask_id": "a-1002",
+                    "status": "answered",
+                    "questions": [
+                        {
+                            "id": "q2",
+                            "question": "Run smoke tests?",
+                            "options": [],
+                            "multi": False,
+                            "secret": False,
+                            "persist": False,
+                        }
+                    ],
+                    "answers": {"q2": ["yes"]},
+                    "text": "User answered yes.",
+                },
+            },
+        ),
+        _entry_line(
+            "ans-0",
+            t + 7.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Deployment complete."}],
+                "stop_reason": "stop",
+            },
+        ),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    assert ti.TRANSCRIPT_INDEX_VERSION == 13
+
+    with monkeypatch.context() as v12:
+        v12.setattr(ti, "TRANSCRIPT_INDEX_VERSION", 12)
+        v12.setattr(cp, "stays_visible_while_collapsed", cp.is_terminal_marker)
+        _build_index_and_companion(tmp_path, sid)
+        stale = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+        assert stale.condensed_state == "indexed"
+        stale_ids = [e["id"] for e in stale.entries]
+        assert "at-0" not in stale_ids
+        assert "ar-0" not in stale_ids
+
+    idx_file = ti.index_path(tmp_path, sid)
+    raw_doc = json.loads(idx_file.read_text(encoding="utf-8"))
+    assert raw_doc["version"] == 12
+    raw_doc["naming"] = {
+        "prompt_version": ti.NAMING_PROMPT_VERSION,
+        "items": {
+            "u-0": {
+                "title": "Preserved V12 Title",
+                "state": "ready",
+                "fingerprint": "fp-v12",
+            }
+        },
+    }
+    idx_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    # v13 declines stale v12 cache, degrades cleanly to streaming, and pins ask rows.
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    degraded = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert degraded.condensed_state == "streaming"
+    assert degraded.needs_index_refresh is True
+    degraded_ids = [e["id"] for e in degraded.entries]
+    assert "at-0" in degraded_ids
+    assert "ar-0" in degraded_ids
+
+    # After refresh + companion publish: v13 preserves naming and serves indexed pinned ask rows.
+    rebuilt = _build_index_and_companion(tmp_path, sid)
+    assert rebuilt.naming["items"]["u-0"]["title"] == "Preserved V12 Title"
+    assert json.loads(idx_file.read_text(encoding="utf-8"))["version"] == 13
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(sdir, session_id=sid, limit_turns=12)
+    assert indexed.condensed_state == "indexed"
+    assert indexed.needs_index_refresh is False
+    indexed_ids = [e["id"] for e in indexed.entries]
+    assert "at-0" in indexed_ids
+    assert "ar-0" in indexed_ids
+    assert "tr-0" not in indexed_ids
+    assert "tr-1" not in indexed_ids
 
 
 def test_cold_tail_facts_35_model_switches_resolves_newest(tmp_path: Path) -> None:

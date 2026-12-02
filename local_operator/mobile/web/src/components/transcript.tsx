@@ -18,7 +18,7 @@ import { BridgeCardBodyPanel, isBridgeCardNotice } from "./bridge-card-body";
 import { AttachmentImage } from "./attachment-image";
 import { ImageGenCard } from "./image-gen-card";
 import { SupplementBlock } from "./supplement-block";
-import { ToolRow } from "./tool-row"
+import { hasToolRowDetails, ToolRow, ToolRowDetails } from "./tool-row";
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
@@ -28,6 +28,7 @@ import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follo
 import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
+import { isPrivateAskQuestion } from "../lib/asks";
 import { IMAGE_GEN_TOOLS } from "../lib/image-gen";
 import {
 	hubReceiptLabel,
@@ -52,6 +53,7 @@ import { UserText } from "./user-text";
 import {
 	canonicalQuietGroupsOf,
 	composeCondensedEntries,
+	isCalmAskTool,
 	type CondenseEntry,
 } from "../lib/condense-view";
 import { CalmReceiptBar, InlineChevron, TurnBar } from "./condense-rows";
@@ -162,6 +164,101 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 	}
 	if (entry.details?.material === "music") return false;
 	return true;
+}
+
+const RAW_ASK_ARG_RE = /^(?:questions?|timeout|relay)\s*=/i;
+const RAW_COLLECTION_RE = /^(?:\[\s*[\[{'"]|\{\s*(?:['"]|[\w-]+\s*:)|\[\s*(?:object object|\.{3}|…)?\s*\]$|\{\s*\}$)/i;
+const RAW_SCALAR_LIST_RE = /^\[\s*(?:[+-]?\d+(?:\.\d+)?|true|false|null|none)\s*(?:,|\]$)/i;
+const BARE_ASK_WAIT_RE = /^(?:\d+(?:[.,]\d+)?\s*(?:ms|[smhdw]|secs?(?:onds?)?|mins?(?:utes?)?|hrs?|hours?|days?|weeks?)\s*)+$/i;
+
+const isRawCollection = (text: string) => RAW_COLLECTION_RE.test(text) || RAW_SCALAR_LIST_RE.test(text);
+
+function readableAskQuestion(value: unknown): string {
+	const text = cleanReceiptSender(value);
+	// Reject serialized arguments, not bracketed or duration-led human prose.
+	return text.toLowerCase() === "ask" || RAW_ASK_ARG_RE.test(text) ||
+		isRawCollection(text) || BARE_ASK_WAIT_RE.test(text)
+		? "" : text;
+}
+
+function askToolQuestionSummary(entry: TranscriptEntry): string {
+	if (entry.ask_caption_safe === false) return "";
+	const raw = entry.details?.args;
+	const args = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : undefined;
+	const questions: unknown = args?.questions;
+	// An explicitly protected member wins even on mixed-version rows that also
+	// carry a summary. Only Core can attest to compacted prose; a neutral
+	// canonical summary must never fall through to the expansion arguments.
+	if (args?.relay || isPrivateAskQuestion(args) ||
+		(Array.isArray(questions) ? questions.some(isPrivateAskQuestion) : isPrivateAskQuestion(questions))) {
+		return "";
+	}
+	if (entry.ask_caption_safe === true) return readableAskQuestion(entry.summary);
+	// Older summaries have unknown provenance. Use only the legacy structured
+	// form, never scalar `questions` (it may be a compacted collection).
+	if (questions == null) return readableAskQuestion(args?.question);
+	if (!Array.isArray(questions)) return "";
+	let caption = "";
+	for (const item of questions) {
+		const prompt = item && typeof item === "object" && !Array.isArray(item)
+			? (item as Record<string, unknown>).question : item;
+		if (typeof prompt !== "string") return "";
+		caption ||= readableAskQuestion(prompt);
+	}
+	return caption;
+}
+
+function isCalmWakeNotice(entry: TranscriptEntry): boolean {
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	if (entry.details?.notice_kind !== "wake" && customType !== "wake_prompt") return false;
+	if (
+		entry.details?.severity === "error" ||
+		entry.details?.severity === "warning" ||
+		entry.terminal === true
+	) {
+		return false;
+	}
+	return true;
+}
+
+const WAKE_DIVIDER = " — ";
+const WAKE_ALIAS_RE = /^(?:wake(?:[_ -]prompt)?|scheduled wake|\(alarm\))[.!]?$/i;
+// Older Relay joins the schedule headline and the delivered prompt on one
+// line. Only split a recognizable schedule headline, not an em dash in prose.
+const LEGACY_WAKE_HEADLINE_RE = /^(?:[\w-]+|.+ \(\d+(?:\/\d+)?(?:, every [^)]+)?\)\.?)$/;
+
+function wakeReceiptContent(entry: TranscriptEntry, label: string): { headline?: string; body?: string } {
+	const text = typeof entry.text === "string" ? entry.text.trim() : "";
+	const visibleHeadline = (value: string) => {
+		const line = cleanReceiptSender(value);
+		return WAKE_ALIAS_RE.test(line) || line.toLowerCase() === label.toLowerCase() ||
+			isRawCollection(line) || /^\(alarm\)\s/i.test(line) ? "" : line;
+	};
+	if (!visibleHeadline(text)) return {};
+
+	const split = entry.details?.wake_headline_chars;
+	let head: string;
+	let rest: string;
+	if (split !== undefined) {
+		// Core counts code points on the already-capped legacy line, so no
+		// copy of the body is needed and astral characters do not move the cut.
+		const chars = Array.from(text);
+		if (!Number.isInteger(split) || split < 0 || split > chars.length) return {};
+		head = chars.slice(0, split).join("");
+		rest = chars.slice(split).join("");
+	} else {
+		const divider = text.indexOf(WAKE_DIVIDER);
+		head = divider === -1 ? text : text.slice(0, divider);
+		if (!LEGACY_WAKE_HEADLINE_RE.test(head)) return { body: text };
+		if (divider === -1) return visibleHeadline(head) === head ? { headline: head } : { body: text };
+		rest = text.slice(divider);
+	}
+	const headline = visibleHeadline(head);
+	const body = rest.startsWith(WAKE_DIVIDER) ? rest.slice(WAKE_DIVIDER.length).trim() : "";
+	return {
+		headline,
+		body: cleanReceiptSender(body) && body.replace(/\s+/g, " ") !== head.trim() ? body : undefined,
+	};
 }
 
 /** Return an explicit advisory sender name for a hub receipt matching
@@ -371,7 +468,38 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					<AssistantContent text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
 				</div>
 			);
-		case "tool":
+		case "tool": {
+			/* A flat Ask opens directly to tool details. Keep the technical
+			   state cues for failed/interrupted calls and for every grouped row. */
+			if (!insideGroup && isCalmAskTool(entry)) {
+				const askLabel = messageRuntime.t("relay.transcript.label.ask");
+				const question = askToolQuestionSummary(entry);
+				const labelDetail = question.toLowerCase() === askLabel.toLowerCase() ? undefined : question;
+				const images = entry.images ?? [];
+				const showDetails = hasToolRowDetails(entry);
+				const hasBody = showDetails || images.length > 0;
+				return (
+					<CalmReceiptBar label={askLabel} labelDetail={labelDetail} dataKind="ask">
+						{hasBody ? (
+							<div className="flex flex-col gap-1.5">
+								{showDetails ? <ToolRowDetails entry={entry} /> : null}
+								{images.length > 0 ? (
+									<div className="flex flex-wrap gap-1.5" data-tool-images="">
+										{images.map((img) => (
+											<AttachmentImage
+												key={img.index}
+												pid={pid}
+												entryId={entry.id}
+												index={img.index}
+											/>
+										))}
+									</div>
+								) : null}
+							</div>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			/* Image-generation calls get the progress card; every other tool
 			   keeps the plain one-line row. Picture-bearing `read` (or other
 			   non-generator) calls render their full attachment images directly
@@ -395,6 +523,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					) : null}
 				</ToolRow>
 			);
+		}
 		case "notice":
 			/* An inbound Team Bridge card keeps its receipt line and, on a relay
 			   that can answer bodies, gains the body panel under it. Standalone
@@ -432,6 +561,19 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 						{hasBody ? (
 							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
 								<bdi dir="auto">{entry.text}</bdi>
+							</p>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
+			if (!insideGroup && isCalmWakeNotice(entry)) {
+				const wakeLabel = messageRuntime.t("relay.transcript.label.wake");
+				const { headline, body } = wakeReceiptContent(entry, wakeLabel);
+				return (
+					<CalmReceiptBar label={wakeLabel} labelDetail={headline} dataKind="wake">
+						{body ? (
+							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+								<bdi dir="auto">{body}</bdi>
 							</p>
 						) : undefined}
 					</CalmReceiptBar>
