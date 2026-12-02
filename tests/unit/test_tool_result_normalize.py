@@ -1168,3 +1168,19 @@ def test_page_content_is_never_section_elided(case: str, tool_name: str) -> None
     for line in payload["content"].split("\n"):
         if "](" not in line:
             assert line in stripped["content"].split("\n")
+
+
+def test_table_cell_preserves_row_identifier_only_in_prose_mode() -> None:
+    page = (
+        "[source](https://example.org)\n"
+        "  | entry | [view](/record?id=17) [top](#id) [menu](javascript:void(0)) "
+        "[ ](/empty) [external](//example.org) |\n"
+        "See [view](/elsewhere)."
+    )
+    kept = normalize_tool_text(page)
+    assert "  | entry | [view](/record?id=17) top menu   external |" in kept
+    assert "See view." in kept
+    stripped = normalize_tool_text(page, "strip-links")
+    assert "/record" not in stripped
+    assert normalize_tool_text(kept) == kept
+    assert normalize_tool_text(stripped, "strip-links") == stripped

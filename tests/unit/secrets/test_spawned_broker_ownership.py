@@ -476,3 +476,58 @@ asyncio.run(run())
         check=True,
         timeout=30,
     )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+@pytest.mark.parametrize("case", ["no-writable-temp", "deep-temp", "runtime-dir-denied"])
+def test_long_path_refusal_under_seatbelt(base: Path, case: str) -> None:
+    # Force relocation, then distinguish failure to select a writable temp root,
+    # an overlong fallback, and a permission denial creating the private dir.
+    unit = (base / ("x" * 110)).resolve()
+    unit.mkdir()
+    profile = (
+        "(version 1)(allow default)(deny network*)(deny file-write*)"
+        f'(allow file-write* (subpath "{unit}") (literal "/dev/null"))'
+    )
+    if case == "runtime-dir-denied":
+        profile += '(deny file-write* (regex #"/lop-secrets-[^/]+"))'
+    probe = """
+import subprocess, sys, time
+from local_operator.secrets import client
+child = subprocess.run([sys.executable, '-m', 'local_operator.secrets.brokerd'], timeout=5)
+assert child.returncode == client.BROKER_BIND_REFUSED_EXIT_CODE, child.returncode
+start = time.monotonic()
+assert not client.ensure_broker()
+elapsed = time.monotonic() - start
+print(f'long path exit={child.returncode}, ensure_broker={elapsed:.3f}s', flush=True)
+assert elapsed < 0.5, elapsed
+"""
+    subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", profile, sys.executable, "-c", probe],
+        cwd=base,
+        env={
+            "TMPDIR": str(base if case == "no-writable-temp" else unit),
+            "HOME": str(unit),
+            "LOCAL_OPERATOR_CONFIG_DIR": str(unit),
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+        },
+        check=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("denied", [True, False], ids=["socket-denied", "unrelated-io"])
+def test_socket_creation_refusal_is_narrow(
+    base: Path, monkeypatch: pytest.MonkeyPatch, denied: bool
+) -> None:
+    from local_operator.secrets import broker
+
+    error = PermissionError() if denied else OSError("descriptor exhaustion")
+    monkeypatch.setattr(broker, "PEER_AUTHENTICATION_SUPPORTED", True)
+    monkeypatch.setattr(broker.socket, "socket", Mock(side_effect=error))
+    if denied:
+        assert broker.run_broker(base) == client.BROKER_BIND_REFUSED_EXIT_CODE
+    else:
+        with pytest.raises(OSError, match="descriptor exhaustion"):
+            broker.run_broker(base)

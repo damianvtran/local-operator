@@ -557,6 +557,7 @@ def _normalize_line(original: str, line: str, keep_prose_links: bool, drop_nav: 
     if drop_nav and _nav_item(line):
         return None
 
+    table = keep_prose_links and line.lstrip().startswith("|") and line.count("|") >= 2
     targets: list[str] = []
 
     def as_text(match: re.Match[str]) -> str:
@@ -584,6 +585,9 @@ def _normalize_line(original: str, line: str, keep_prose_links: bool, drop_nav: 
                 return f"[{anchor}]({target})"
             return anchor
         if _ON_SITE.match(target):
+            # A link in a directory cell can be the only identifier for its row.
+            if table and target.startswith("/") and anchor.strip():
+                return f"[{anchor}]({target})"
             return anchor
         if _is_file_relative(target):
             # The path names the file holding the content, so it survives in
