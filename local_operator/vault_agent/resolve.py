@@ -328,7 +328,13 @@ def resolve_item(
     )
     grant: eligibility.Grant | None = None
     if eligibility.has_cached_scope(config_dir):
-        grant = eligibility.select_read_grant(cached, vault_id=vault_id)
+        grant = eligibility.select_read_grant(
+            cached,
+            vault_id=vault_id,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
 
     client: VaultClient | None = None
     if grant is None:
@@ -358,7 +364,13 @@ def resolve_item(
         else:
             eligibility.clear_grant(config_dir)
             raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
-        grant = eligibility.select_read_grant(refreshed, vault_id=vault_id)
+        grant = eligibility.select_read_grant(
+            refreshed,
+            vault_id=vault_id,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
         if grant is None:
             raise VaultAgentRefusal(
                 "no_access",

@@ -207,6 +207,8 @@ def _describe_secret_approval(args: dict[str, Any], _cwd: str) -> str:
         ttl = args.get("ttl_seconds")
         if ttl is None:
             ttl_text = "grant default"
+        elif isinstance(ttl, bool):
+            ttl_text = "?"
         elif ttl == 0:
             ttl_text = "durable"
         else:

@@ -34,6 +34,7 @@ only with access), with the hide idiom ``hub_org.cli`` uses. Copy is keyed
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
@@ -231,26 +232,33 @@ def _print_key_block(
 def _format_grant_line(grant: Any) -> str:
     """One scannable summary line per live grant: scope, vaults, max TTL, expiry."""
 
+    from local_operator.ansi import sanitize_prompt_line
     from local_operator.vault_agent.share import format_ttl_short
 
+    raw_vault_ids = tuple(
+        clean
+        for v in (getattr(grant, "vault_ids", ()) or ())
+        if (clean := sanitize_prompt_line(str(v), limit=160))
+    )
     write_enabled = (
         bool(getattr(grant, "write", False))
         and not bool(getattr(grant, "tenant_wide", False))
-        and bool(getattr(grant, "vault_ids", ()))
+        and bool(raw_vault_ids)
     )
     scope = "read+write" if write_enabled else "read"
     if getattr(grant, "tenant_wide", False):
         vaults = "all console vaults"
-    elif getattr(grant, "vault_ids", ()):
-        vaults = f"vaults: {', '.join(grant.vault_ids)}"
+    elif raw_vault_ids:
+        vaults = f"vaults: {', '.join(raw_vault_ids)}"
     else:
-        vaults = "shared vaults"
+        vaults = "no vaults"
     parts = [scope, vaults]
     if write_enabled:
         cap = format_ttl_short(getattr(grant, "max_share_ttl_seconds", 0))
         parts = [*parts, f"max share TTL: {cap}"]
-    parts = [*parts, f"expires {_local_time(grant.expires_at)}"]
-    return "  - " + " | ".join(parts)
+    expiry = sanitize_prompt_line(_local_time(str(getattr(grant, "expires_at", ""))), limit=64)
+    parts = [*parts, f"expires {expiry}"]
+    return "  - " + sanitize_prompt_line(" | ".join(parts), limit=2000)
 
 
 def _print_connected(grant: Any, *, out: Any, grants: list[Any] | None = None) -> None:
@@ -541,7 +549,8 @@ def status(
                 refreshed = None
         if refreshed is not None:
             if refreshed:
-                eligibility.write_grant(root, refreshed[0], grants=refreshed)
+                with contextlib.suppress(OSError):
+                    eligibility.write_grant(root, refreshed[0], grants=refreshed)
             else:
                 eligibility.clear_grant(root)
             grants = refreshed

@@ -588,3 +588,77 @@ def test_status_displays_all_live_grants_and_refreshes_from_route_29(
         fingerprint=keys.fingerprint_for_seed(SEED),
     )
     assert {g.delegation_id for g in cached} == {"vdl_write", "vdl_read_tw", "vdl_read_scoped"}
+
+
+def test_format_grant_line_sanitizes_ansi_and_labels_empty_scope_as_no_vaults() -> None:
+    """S-2 & reviewer minor regression: ANSI/OSC/newline/BiDi sequences are stripped
+    from rendered grant lines, and unscoped empty vault_ids render as ``no vaults``."""
+
+    fp = keys.fingerprint_for_seed(SEED)
+    poisoned = eligibility.Grant(
+        delegation_id="vdl_p",
+        expires_at="2027-01-01\x1b[2J\x1b]0;pwn\x07\nForged",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=("\x1b[31mvlt_abc\x1b[0m\nNextLine\u202e",),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=3600,
+    )
+    rendered = cli._format_grant_line(poisoned)
+    assert "\x1b" not in rendered
+    assert "\n" not in rendered
+    assert "\u202e" not in rendered
+    assert "pwn" not in rendered
+
+    empty_scope = eligibility.Grant(
+        delegation_id="vdl_empty",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(),
+        tenant_wide=False,
+        write=False,
+    )
+    empty_line = cli._format_grant_line(empty_scope)
+    assert "no vaults" in empty_line
+    assert "shared vaults" not in empty_line
+
+
+def test_status_suppresses_oserror_when_cache_dir_is_unwritable(
+    config_dir, wired, monkeypatch
+) -> None:
+    """Reviewer minor regression: ``lop vault status`` still exits 0 and prints live
+    grants if caching the refreshed grants raises OSError (e.g. read-only config dir)."""
+
+    monkeypatch.setattr(keys, "load_seed", lambda endpoint, base=None: SEED)
+
+    def read_only(*_args, **_kwargs):
+        raise PermissionError("read-only filesystem")
+
+    monkeypatch.setattr(eligibility, "write_grant", read_only)
+    vlt_w = "vlt_" + "7" * 24
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_ro_fs",
+                            vault_ids=[vlt_w],
+                            tenant_wide=False,
+                            write=True,
+                            max_share_ttl_seconds=3600,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    rc, text, err = _status(config_dir, client_factory=lambda _root: make_client(transport))
+    assert rc == cli.EXIT_OK and err == ""
+    assert vlt_w in text and "read+write" in text

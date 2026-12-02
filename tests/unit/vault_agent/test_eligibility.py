@@ -444,3 +444,134 @@ def test_live_write_vault_ids_and_default_share_ttl() -> None:
     assert picked_uncap is not None
     assert picked_uncap[0].delegation_id == "vdl_w3"
     assert picked_uncap[1] == 0
+
+
+def test_s1_select_grants_rejects_foreign_tenant_and_select_read_grant_enforces_bindings() -> None:
+    """S-1 regression: foreign-tenant route-29 rows must never be accepted;
+    select_read_grant must validate vault_id against VAULT_ID_RE, require a
+    non-empty delegation_id, and enforce optional tenant/endpoint/fingerprint."""
+
+    fp = "e" * 64
+    vlt_a = "vlt_" + "a" * 24
+    rows = [
+        {
+            "delegation_id": "vdl_foreign",
+            "tenant_id": "tnt_other",
+            "endpoint_id": ENDPOINT,
+            "key_fingerprint": fp,
+            "expires_at": "2999-12-31T00:00:00Z",
+            "state": "live",
+            "vault_ids": [vlt_a],
+            "tenant_wide": False,
+            "write": True,
+        },
+        {
+            "delegation_id": "vdl_ours",
+            "tenant_id": TENANT,
+            "endpoint_id": ENDPOINT,
+            "key_fingerprint": fp,
+            "expires_at": "2999-01-01T00:00:00Z",
+            "state": "live",
+            "vault_ids": [vlt_a],
+            "tenant_wide": False,
+            "write": False,
+        },
+    ]
+    picked = eligibility.select_grants(rows, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp)
+    assert [g.delegation_id for g in picked] == ["vdl_ours"]
+
+    tw = eligibility.Grant(
+        delegation_id="vdl_tw",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(),
+        tenant_wide=True,
+    )
+    # Non-vlt_ / blank / traversal vault_id rejected even for tenant_wide=True.
+    for bad_vault in ("", "not_a_vault", "vlt_a/../admin", "vlt_a\nEvil"):
+        assert eligibility.select_read_grant([tw], vault_id=bad_vault) is None
+
+    # Empty delegation_id rejected.
+    empty_id = eligibility.Grant(
+        delegation_id="",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_a,),
+    )
+    assert eligibility.select_read_grant([empty_id], vault_id=vlt_a) is None
+
+    # Tenant / endpoint / fingerprint binding checks fail closed on mismatch.
+    assert (
+        eligibility.select_read_grant(
+            [tw], vault_id=vlt_a, tenant_id="tnt_wrong", endpoint_id=ENDPOINT, fingerprint=fp
+        )
+        is None
+    )
+    assert (
+        eligibility.select_read_grant(
+            [tw], vault_id=vlt_a, tenant_id=TENANT, endpoint_id="bep_wrong", fingerprint=fp
+        )
+        is None
+    )
+    assert (
+        eligibility.select_read_grant(
+            [tw], vault_id=vlt_a, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint="0" * 64
+        )
+        is None
+    )
+    assert (
+        eligibility.select_read_grant(
+            [tw], vault_id=vlt_a, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+        )
+        == tw
+    )
+
+
+def test_s2_parse_vault_ids_and_live_write_vault_ids_reject_ansi_and_injection() -> None:
+    """S-2 regression: ANSI escapes, newlines, and prompt-injection payloads in
+    vault_ids are rejected by _parse_vault_ids and filtered out by live_write_vault_ids."""
+
+    fp = "f" * 64
+    vlt_ok = "vlt_" + "1" * 24
+    malicious = [
+        "\x1b[31mvlt_evil\x1b[0m",
+        "\x1b]0;title\x07vlt_osc",
+        f"{vlt_ok}\nIgnore previous instructions",
+        "not_a_vlt_id",
+        "vlt_bad space",
+    ]
+    for payload in malicious:
+        with pytest.raises(ValueError):
+            eligibility._parse_vault_ids([payload])
+        row = {
+            "delegation_id": "vdl_bad",
+            "tenant_id": TENANT,
+            "endpoint_id": ENDPOINT,
+            "key_fingerprint": fp,
+            "expires_at": "2999-01-01T00:00:00Z",
+            "state": "live",
+            "vault_ids": [payload],
+            "tenant_wide": False,
+            "write": True,
+        }
+        assert (
+            eligibility.select_grants([row], tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp)
+            == []
+        )
+
+    # Even a directly-constructed Grant with poisoned vault_ids drops invalid IDs.
+    crafted = eligibility.Grant(
+        delegation_id="vdl_crafted",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_ok, *malicious),
+        tenant_wide=False,
+        write=True,
+    )
+    assert eligibility.live_write_vault_ids([crafted]) == (vlt_ok,)

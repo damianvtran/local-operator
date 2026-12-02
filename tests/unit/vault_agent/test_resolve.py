@@ -472,6 +472,37 @@ def test_resolve_refuses_no_access_after_refresh_without_clearing_other_grants(
     assert [g.delegation_id for g in remaining] == ["vdl_a"]
 
 
+def test_resolve_rejects_foreign_tenant_row_during_route_29_refresh(config_dir, open_gate) -> None:
+    """S-1 regression: a foreign-tenant row returned on route 29 is dropped and
+    cannot poison the cache or be used to resolve."""
+
+    eligibility.clear_grant(config_dir)
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_foreign",
+                            tenant_id="tnt_foreign",
+                            expires_at="2999-12-31T00:00:00Z",
+                            vault_ids=[VAULT],
+                            tenant_wide=False,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    with pytest.raises(VaultAgentRefusal) as info:
+        _resolve(config_dir, transport)
+    assert info.value.code == "not_connected"
+    assert [c["method"] for c in transport.calls] == ["GET"]
+    assert not (eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME).exists()
+
+
 def test_a_closed_gate_refuses_before_any_call(config_dir, monkeypatch) -> None:
     monkeypatch.setattr(eligibility, "gate", lambda _root: None)
     transport = Transport()
