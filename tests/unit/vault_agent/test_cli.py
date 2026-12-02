@@ -97,6 +97,7 @@ def test_connect_prints_the_4x4_grid_opens_the_link_and_caches_the_pickup(
 ) -> None:
     transport = Transport(
         answers=[
+            (200, {"delegations": [], "next_cursor": None}),  # pre-browser snapshot
             (200, {"delegations": [], "next_cursor": None}),  # not approved yet
             (200, {"delegations": [_row()], "next_cursor": None}),
         ]
@@ -131,7 +132,8 @@ def test_connect_prints_the_4x4_grid_opens_the_link_and_caches_the_pickup(
     }
     assert SEED.hex() not in url
     assert any(line.startswith("Connected until ") for line in lines)
-    assert lines[-1] == "This agent can read the vaults you shared with it."
+    assert "This agent can read the vaults you shared with it." in lines
+    assert "Grants:" in lines
     assert _connect.err == ""  # type: ignore[attr-defined]
     assert clock.now == cli.POLL_SECONDS  # one wait between the two reads
     grant = eligibility.read_grant(
@@ -194,7 +196,7 @@ def test_the_link_is_hyperlinked_only_on_a_capable_tty(monkeypatch) -> None:
 
 
 def test_connect_times_out_with_a_next_step(config_dir, wired) -> None:
-    transport = Transport(answers=[(200, {"delegations": [], "next_cursor": None})] * 3)
+    transport = Transport(answers=[(200, {"delegations": [], "next_cursor": None})] * 4)
     rc, text, _opened, _clock = _connect(config_dir, transport, timeout=10)
     assert rc == cli.EXIT_NOT_CONNECTED
     assert "lop vault connect" in text.splitlines()[-1]
@@ -250,7 +252,8 @@ def test_status_shows_the_grid_and_the_grant(config_dir, wired, monkeypatch) -> 
     assert lines[0] == "Radient Vault agent access · Acme"
     assert text.count("Acme") == 1  # the org is printed once
     assert f"  {wire.fingerprint_grid(keys.fingerprint_for_seed(SEED))[3]}" in lines
-    assert lines[-2].startswith("Connected until ")
+    assert any(line.startswith("Connected until ") for line in lines)
+    assert "Grants:" in lines
 
 
 @pytest.mark.parametrize(
@@ -365,6 +368,7 @@ def test_connect_and_status_persist_and_display_write_grant_and_max_ttl(
     vlt_id = "vlt_" + "1" * 24
     transport = Transport(
         answers=[
+            (200, {"delegations": [], "next_cursor": None}),  # pre-browser snapshot
             (
                 200,
                 {
@@ -378,17 +382,19 @@ def test_connect_and_status_persist_and_display_write_grant_and_max_ttl(
                     ],
                     "next_cursor": None,
                 },
-            )
+            ),
         ]
     )
     rc, text, _opened, _clock = _connect(config_dir, transport)
     assert rc == cli.EXIT_OK
     assert "Access: Read & share (max TTL: 1h)" in text
+    assert f"read+write | vaults: {vlt_id} | max share TTL: 1h | expires " in text
 
     monkeypatch.setattr(keys, "load_seed", lambda endpoint, base=None: SEED)
     rc_st, st_text, _err = _status(config_dir)
     assert rc_st == cli.EXIT_OK
     assert "Access: Read & share (max TTL: 1h)" in st_text
+    assert f"read+write | vaults: {vlt_id} | max share TTL: 1h | expires " in st_text
 
     rc_json, payload, _err = _status(config_dir, as_json=True)
     assert rc_json == cli.EXIT_OK
@@ -399,3 +405,186 @@ def test_connect_and_status_persist_and_display_write_grant_and_max_ttl(
     assert data["vault_ids"] == [vlt_id]
     assert data["tenant_wide"] is False
     assert data["max_share_ttl_seconds"] == 3600
+    assert len(data["grants"]) == 1 and data["grants"][0]["vault_ids"] == [vlt_id]
+
+
+def test_connect_waits_for_new_grant_when_existing_grant_is_already_live(config_dir, wired) -> None:
+    """P0 fix 1: an already-live grant must NOT cause ``lop vault connect`` to
+    exit immediately before the user approves a new grant in the browser."""
+
+    vlt_rw = "vlt_" + "2" * 24
+    existing_ro = _row(
+        delegation_id="vdl_existing_ro",
+        expires_at=_live_expiry(days=30),
+        tenant_wide=True,
+        vault_ids=[],
+        write=False,
+    )
+    newly_approved_rw = _row(
+        delegation_id="vdl_new_rw",
+        expires_at=_live_expiry(days=7),
+        tenant_wide=False,
+        vault_ids=[vlt_rw],
+        write=True,
+        max_share_ttl_seconds=86_400,
+    )
+    transport = Transport(
+        answers=[
+            # Snapshot before browser opens sees existing_ro.
+            (200, {"delegations": [existing_ro], "next_cursor": None}),
+            # Poll 1 still sees only existing_ro -> MUST keep waiting!
+            (200, {"delegations": [existing_ro], "next_cursor": None}),
+            # Poll 2 sees both existing_ro and newly_approved_rw -> succeeds and caches both!
+            (200, {"delegations": [existing_ro, newly_approved_rw], "next_cursor": None}),
+        ]
+    )
+    rc, text, opened, clock = _connect(config_dir, transport)
+    assert rc == cli.EXIT_OK
+    assert len(opened) == 1
+    assert clock.now == cli.POLL_SECONDS  # slept past poll 1 instead of exiting immediately
+    assert "read+write" in text and vlt_rw in text and "max share TTL: 1d" in text
+    assert "read | all console vaults" in text
+
+    fp = keys.fingerprint_for_seed(SEED)
+    cached = eligibility.read_grants(
+        config_dir, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+    )
+    assert {g.delegation_id for g in cached} == {"vdl_existing_ro", "vdl_new_rw"}
+    primary = eligibility.read_grant(
+        config_dir, tenant_id=TENANT, endpoint_id=ENDPOINT, fingerprint=fp
+    )
+    assert primary is not None and primary.delegation_id == "vdl_new_rw"
+
+
+def test_connect_tolerates_transient_snapshot_error_and_recovers(config_dir, wired) -> None:
+    """Transient network/5xx error during pre-browser snapshot is caught cleanly."""
+
+    fp = keys.fingerprint_for_seed(SEED)
+    # Seed a previously cached grant so transient snapshot fallback still skips it.
+    eligibility.write_grant(
+        config_dir,
+        eligibility.Grant(
+            delegation_id="vdl_cached_old",
+            expires_at=_live_expiry(days=10),
+            tenant_id=TENANT,
+            endpoint_id=ENDPOINT,
+            key_fingerprint=fp,
+            tenant_wide=True,
+        ),
+    )
+    old_row = _row(delegation_id="vdl_cached_old", tenant_wide=True)
+    new_row = _row(delegation_id="vdl_brand_new", vault_ids=["vlt_" + "3" * 24], write=True)
+    transport = Transport(
+        answers=[
+            (500, {"code": "internal_error"}),  # transient snapshot error -> falls back to cache
+            (200, {"delegations": [old_row], "next_cursor": None}),  # skipped (in cached ids)
+            (200, {"delegations": [old_row, new_row], "next_cursor": None}),  # new grant arrives
+        ]
+    )
+    rc, _text, opened, clock = _connect(config_dir, transport)
+    assert rc == cli.EXIT_OK
+    assert len(opened) == 1
+    assert clock.now == cli.POLL_SECONDS
+
+
+def test_connect_sync_refreshes_existing_grants_without_opening_browser(
+    config_dir, wired, monkeypatch
+) -> None:
+    monkeypatch.setattr(keys, "load_seed", lambda endpoint, base=None: SEED)
+    vlt_id = "vlt_" + "4" * 24
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_synced",
+                            vault_ids=[vlt_id],
+                            tenant_wide=False,
+                            write=True,
+                            max_share_ttl_seconds=86_400,
+                        )
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    rc, text, opened, clock = _connect(config_dir, transport, sync=True)
+    assert rc == cli.EXIT_OK
+    assert opened == []
+    assert clock.now == 0.0
+    assert vlt_id in text and "read+write" in text and "max share TTL: 1d" in text
+    grant = eligibility.read_grant(
+        config_dir,
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        fingerprint=keys.fingerprint_for_seed(SEED),
+    )
+    assert grant is not None and grant.delegation_id == "vdl_synced"
+
+    # Empty live delegations on --sync clears stale cache and exits non-zero.
+    empty_transport = Transport(answers=[(200, {"delegations": [], "next_cursor": None})])
+    rc_empty, _text_empty, opened_empty, _clock_empty = _connect(
+        config_dir, empty_transport, sync=True
+    )
+    assert rc_empty == cli.EXIT_NOT_CONNECTED
+    assert opened_empty == []
+    assert not (eligibility.vault_dir(config_dir) / eligibility.GRANT_NAME).exists()
+
+
+def test_status_displays_all_live_grants_and_refreshes_from_route_29(
+    config_dir, wired, monkeypatch
+) -> None:
+    monkeypatch.setattr(keys, "load_seed", lambda endpoint, base=None: SEED)
+    vlt_w = "vlt_" + "5" * 24
+    vlt_r = "vlt_" + "6" * 24
+    transport = Transport(
+        answers=[
+            (
+                200,
+                {
+                    "delegations": [
+                        _row(
+                            delegation_id="vdl_write",
+                            expires_at=_live_expiry(days=14),
+                            vault_ids=[vlt_w],
+                            tenant_wide=False,
+                            write=True,
+                            max_share_ttl_seconds=86_400,
+                        ),
+                        _row(
+                            delegation_id="vdl_read_tw",
+                            expires_at=_live_expiry(days=7),
+                            vault_ids=[],
+                            tenant_wide=True,
+                            write=False,
+                        ),
+                        _row(
+                            delegation_id="vdl_read_scoped",
+                            expires_at=_live_expiry(days=3),
+                            vault_ids=[vlt_r],
+                            tenant_wide=False,
+                            write=False,
+                        ),
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        ]
+    )
+    rc, text, err = _status(config_dir, client_factory=lambda _root: make_client(transport))
+    assert rc == cli.EXIT_OK and err == ""
+    assert "Grants:" in text
+    assert f"read+write | vaults: {vlt_w} | max share TTL: 1d | expires " in text
+    assert "read | all console vaults | expires " in text
+    assert f"read | vaults: {vlt_r} | expires " in text
+    # All 3 live grants were cached to disk by status refresh.
+    cached = eligibility.read_grants(
+        config_dir,
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        fingerprint=keys.fingerprint_for_seed(SEED),
+    )
+    assert {g.delegation_id for g in cached} == {"vdl_write", "vdl_read_tw", "vdl_read_scoped"}

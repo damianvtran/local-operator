@@ -855,3 +855,307 @@ async def test_vault_share_refusals_use_share_specific_wording(
         )
         assert res.is_error
         assert must_not_have not in res.text
+
+
+@pytest.mark.asyncio
+async def test_vault_share_default_ttl_uses_grant_cap_while_explicit_zero_still_refuses(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """P0 fix 3: omitting ttl_seconds on a capped write grant (e.g. console 24h default)
+    defaults to the grant's max_share_ttl_seconds instead of colliding with 0 (durable).
+    Explicit ttl_seconds=0 is still strictly refused without emitting a bare delegate URL."""
+
+    _write_grant(config_dir, max_share_ttl_seconds=86_400)
+    transport = DynamicShareTransport(
+        delegations_rows=[
+            {
+                "delegation_id": "vdl_write_1",
+                "tenant_id": TENANT,
+                "endpoint_id": ENDPOINT,
+                "key_fingerprint": keys.fingerprint_for_seed(SEED),
+                "expires_at": "2999-01-01T00:00:00Z",
+                "state": "live",
+                "vault_ids": [VLT],
+                "tenant_wide": False,
+                "write": True,
+                "max_share_ttl_seconds": 86_400,
+            }
+        ]
+    )
+    _wire_share_client(monkeypatch, transport)
+
+    prompts: list[tuple[str, str]] = []
+
+    async def confirm(title: str, desc: str) -> bool:
+        prompts.append((title, desc))
+        return True
+
+    vstore = VariableStore()
+    vstore.store_credential("TOK", SECRET_CANARY, "command")
+    ctx = ToolContext(variables=vstore, request_approval=confirm)
+
+    # 1. Omitted ttl_seconds defaults to 86_400 (1d) and succeeds on first try.
+    ok = await execute_secret(
+        "c-def-ttl",
+        {"op": "vault_share", "source_secret": "TOK", "vault_id": VLT, "name": "Capped Share"},
+        AbortSignal(),
+        None,
+        ctx,
+    )
+    assert not ok.is_error, ok.text
+    assert len(prompts) == 1
+    assert VLT in prompts[0][1]
+    assert "86400 (1d)" in prompts[0][1]
+    assert transport.calls[-1]["json"]["ttl_seconds"] == 86_400
+
+    # 2. Explicit ttl_seconds=0 on the same capped grant is strictly refused, with no bare URL.
+    refused = await execute_secret(
+        "c-explicit-0",
+        {
+            "op": "vault_share",
+            "source_secret": "TOK",
+            "vault_id": VLT,
+            "name": "Capped Share",
+            "ttl_seconds": 0,
+        },
+        AbortSignal(),
+        None,
+        ctx,
+    )
+    assert refused.is_error
+    assert refused.details is not None and refused.details.get("code") == "delegation_required"
+    assert "lop vault connect" in refused.text
+    assert "dashboard/vaults/delegate" not in refused.text
+
+
+@pytest.mark.asyncio
+async def test_vault_share_omitted_vault_id_defaults_to_single_write_vault(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """P0 fix 3: omitting vault_id defaults to the sole write vault (even alongside
+    read-only grants or duplicate write grants for the same vault) and displays it
+    explicitly on the confirmation card."""
+
+    vlt_ro = "vlt_" + "9" * 24
+    fp = keys.fingerprint_for_seed(SEED)
+    ro_grant = eligibility.Grant(
+        delegation_id="vdl_ro",
+        expires_at="2999-12-31T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_ro,),
+        tenant_wide=False,
+        write=False,
+    )
+    w_early = eligibility.Grant(
+        delegation_id="vdl_w_early",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(VLT,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=3600,
+    )
+    w_late = eligibility.Grant(
+        delegation_id="vdl_w_late",
+        expires_at="2999-06-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(VLT,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=86_400,
+    )
+    eligibility.write_grant(config_dir, ro_grant, grants=[ro_grant, w_early, w_late])
+
+    transport = DynamicShareTransport()
+    _wire_share_client(monkeypatch, transport)
+
+    prompts: list[tuple[str, str]] = []
+
+    async def confirm(title: str, desc: str) -> bool:
+        prompts.append((title, desc))
+        return True
+
+    vstore = VariableStore()
+    vstore.store_credential("TOK", SECRET_CANARY, "command")
+    ctx = ToolContext(variables=vstore, request_approval=confirm)
+
+    for call_id, extra in (("c-none", {}), ("c-blank", {"vault_id": "   "})):
+        res = await execute_secret(
+            call_id,
+            {"op": "vault_share", "source_secret": "TOK", "name": "Auto Vault", **extra},
+            AbortSignal(),
+            None,
+            ctx,
+        )
+        assert not res.is_error, res.text
+        assert res.details is not None and res.details["vault_id"] == VLT
+        assert f"vault_id:      {VLT}" in prompts[-1][1]
+        assert "86400 (1d)" in prompts[-1][1]
+        assert transport.calls[-1]["headers"]["X-Vault-Delegation"] == "vdl_w_late"
+        assert transport.calls[-1]["json"]["ttl_seconds"] == 86_400
+
+
+@pytest.mark.asyncio
+async def test_vault_share_omitted_vault_id_lists_multiple_write_vaults_and_refuses_zero_writes(
+    config_dir, open_gate, monkeypatch
+) -> None:
+    """P0 fix 1 & 3: multi-vault write grants list all granted vault_ids when vault_id
+    is omitted; zero write grants refuse cleanly pointing to `lop vault connect` with
+    no broken bare delegate URL."""
+
+    vlt_b = "vlt_" + "b" * 24
+    fp = keys.fingerprint_for_seed(SEED)
+    w_a = eligibility.Grant(
+        delegation_id="vdl_wa",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(VLT,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=86_400,
+    )
+    w_b = eligibility.Grant(
+        delegation_id="vdl_wb",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_b,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=86_400,
+    )
+    eligibility.write_grant(config_dir, w_a, grants=[w_a, w_b])
+
+    transport = DynamicShareTransport()
+    _wire_share_client(monkeypatch, transport)
+
+    asked: list[tuple[str, str]] = []
+
+    async def confirm(title: str, desc: str) -> bool:
+        asked.append((title, desc))
+        return True
+
+    vstore = VariableStore()
+    vstore.store_credential("TOK", SECRET_CANARY, "command")
+    ctx = ToolContext(variables=vstore, request_approval=confirm)
+
+    # 1. Multiple write vaults + omitted vault_id -> lists both vault_ids, zero HTTP/prompt.
+    multi = await execute_secret(
+        "c-multi",
+        {"op": "vault_share", "source_secret": "TOK", "name": "Ambiguous"},
+        AbortSignal(),
+        None,
+        ctx,
+    )
+    assert multi.is_error
+    assert multi.details is not None and multi.details.get("code") == "ambiguous_vault"
+    assert VLT in multi.text and vlt_b in multi.text
+    assert "dashboard/vaults/delegate" not in multi.text
+    assert asked == [] and transport.calls == []
+
+    # 2. Explicit unknown vault_id refuses with no bare delegate URL and hints granted vaults.
+    vlt_c = "vlt_" + "c" * 24
+    transport_ref = DynamicShareTransport(
+        delegations_rows=[
+            {
+                "delegation_id": "vdl_wa",
+                "tenant_id": TENANT,
+                "endpoint_id": ENDPOINT,
+                "key_fingerprint": fp,
+                "expires_at": "2999-01-01T00:00:00Z",
+                "state": "live",
+                "vault_ids": [VLT],
+                "tenant_wide": False,
+                "write": True,
+                "max_share_ttl_seconds": 86_400,
+            }
+        ]
+    )
+    _wire_share_client(monkeypatch, transport_ref)
+    missing = await execute_secret(
+        "c-missing",
+        {"op": "vault_share", "source_secret": "TOK", "vault_id": vlt_c, "name": "Missing"},
+        AbortSignal(),
+        None,
+        ctx,
+    )
+    assert missing.is_error
+    assert missing.details is not None and missing.details.get("code") == "delegation_required"
+    assert "lop vault connect" in missing.text
+    assert "dashboard/vaults/delegate" not in missing.text
+    assert VLT in missing.text
+
+    # 3. Zero write grants (read-only grant only) + omitted vault_id -> clean connect refusal.
+    ro_only_transport = DynamicShareTransport(
+        delegations_rows=[
+            {
+                "delegation_id": "vdl_ro_only",
+                "tenant_id": TENANT,
+                "endpoint_id": ENDPOINT,
+                "key_fingerprint": fp,
+                "expires_at": "2999-01-01T00:00:00Z",
+                "state": "live",
+                "vault_ids": [VLT],
+                "tenant_wide": False,
+                "write": False,
+            }
+        ]
+    )
+    eligibility.write_grant(
+        config_dir,
+        eligibility.Grant(
+            delegation_id="vdl_ro_only",
+            expires_at="2999-01-01T00:00:00Z",
+            tenant_id=TENANT,
+            endpoint_id=ENDPOINT,
+            key_fingerprint=fp,
+            vault_ids=(VLT,),
+            tenant_wide=False,
+            write=False,
+        ),
+    )
+    _wire_share_client(monkeypatch, ro_only_transport)
+    no_write = await execute_secret(
+        "c-no-write",
+        {"op": "vault_share", "source_secret": "TOK", "name": "No Write"},
+        AbortSignal(),
+        None,
+        ctx,
+    )
+    assert no_write.is_error
+    assert no_write.details is not None and no_write.details.get("code") == "delegation_required"
+    assert "lop vault connect" in no_write.text
+    assert "dashboard/vaults/delegate" not in no_write.text
+
+
+def test_describe_secret_approval_handles_omitted_vault_and_default_ttl(monkeypatch) -> None:
+    monkeypatch.setattr(eligibility, "is_open", lambda _root: True)
+    tool = build_secret_tool(ToolContext())
+    assert tool is not None and tool.describe_approval is not None
+    summary = tool.describe_approval(
+        {"op": "vault_share", "source_secret": "TOK", "name": "Tok"},
+        ".",
+    )
+    assert "default" in summary
+    assert "grant default" in summary
+    assert "durable" not in summary
+    explicit_zero = tool.describe_approval(
+        {
+            "op": "vault_share",
+            "source_secret": "TOK",
+            "vault_id": VLT,
+            "name": "Tok",
+            "ttl_seconds": 0,
+        },
+        ".",
+    )
+    assert "ttl=durable" in explicit_zero

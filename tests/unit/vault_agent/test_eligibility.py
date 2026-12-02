@@ -309,3 +309,138 @@ def test_write_grant_selection_enforces_write_explicit_vault_and_ttl_cap(config_
         eligibility._parse_max_share_ttl("\u0663\u0666\u0660\u0660")  # Arabic-Indic 3600
     assert eligibility._parse_max_share_ttl("3600") == 3600
     assert eligibility._parse_max_share_ttl("0") == 0
+
+
+def test_select_read_grant_prefers_exact_vault_then_latest_expiry_with_tie_break() -> None:
+    fp = "c" * 64
+    vlt_a = "vlt_" + "a" * 24
+    vlt_b = "vlt_" + "b" * 24
+    vlt_c = "vlt_" + "c" * 24
+
+    exact_early = eligibility.Grant(
+        delegation_id="vdl_exact_1",
+        expires_at="2999-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_a,),
+        tenant_wide=False,
+        write=False,
+    )
+    exact_late = eligibility.Grant(
+        delegation_id="vdl_exact_2",
+        expires_at="2999-06-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_a,),
+        tenant_wide=False,
+        write=True,
+        max_share_ttl_seconds=86_400,
+    )
+    exact_tie_high = eligibility.Grant(
+        delegation_id="vdl_exact_9",
+        expires_at="2999-06-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_a,),
+        tenant_wide=False,
+        write=False,
+    )
+    tenant_wide_later = eligibility.Grant(
+        delegation_id="vdl_tw",
+        expires_at="2999-12-31T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(),
+        tenant_wide=True,
+        write=False,
+    )
+    expired_exact = eligibility.Grant(
+        delegation_id="vdl_expired",
+        expires_at="2000-01-01T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(vlt_b,),
+        tenant_wide=False,
+        write=False,
+    )
+    empty_unscoped = eligibility.Grant(
+        delegation_id="vdl_empty",
+        expires_at="2999-12-31T00:00:00Z",
+        tenant_id=TENANT,
+        endpoint_id=ENDPOINT,
+        key_fingerprint=fp,
+        vault_ids=(),
+        tenant_wide=False,
+        write=False,
+    )
+
+    grants = [tenant_wide_later, exact_early, exact_late, exact_tie_high, expired_exact]
+
+    # Exact vault match beats a later-expiring tenant-wide grant; deterministic tie-break on id.
+    picked_a = eligibility.select_read_grant(grants, vault_id=vlt_a)
+    assert picked_a is not None and picked_a.delegation_id == "vdl_exact_9"
+    # Order-independent deterministic tie-break.
+    picked_a_rev = eligibility.select_read_grant(list(reversed(grants)), vault_id=vlt_a)
+    assert picked_a_rev is not None and picked_a_rev.delegation_id == "vdl_exact_9"
+
+    # Expired exact match is ignored; tenant-wide covers vlt_b.
+    picked_b = eligibility.select_read_grant(grants, vault_id=vlt_b)
+    assert picked_b is not None and picked_b.delegation_id == "vdl_tw"
+
+    # Without tenant-wide, unlisted vault and empty unscoped grant fail closed.
+    assert eligibility.select_read_grant([exact_early, empty_unscoped], vault_id=vlt_c) is None
+    assert eligibility.select_read_grant([empty_unscoped], vault_id=vlt_a) is None
+    assert eligibility.select_read_grant(grants, vault_id="") is None
+
+
+def test_live_write_vault_ids_and_default_share_ttl() -> None:
+    fp = "d" * 64
+    vlt_a = "vlt_" + "a" * 24
+    vlt_b = "vlt_" + "b" * 24
+
+    ro = eligibility.Grant(
+        "vdl_ro", "2999-01-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_a,), False, False
+    )
+    tw_w = eligibility.Grant("vdl_tw", "2999-01-01T00:00:00Z", TENANT, ENDPOINT, fp, (), True, True)
+    exp_w = eligibility.Grant(
+        "vdl_exp", "2000-01-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_b,), False, True
+    )
+    cap_early = eligibility.Grant(
+        "vdl_w1", "2999-01-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_a,), False, True, 3600
+    )
+    cap_late = eligibility.Grant(
+        "vdl_w2", "2999-06-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_a,), False, True, 86_400
+    )
+    uncapped = eligibility.Grant(
+        "vdl_w3", "2999-06-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_b,), False, True, 0
+    )
+    sub_min = eligibility.Grant(
+        "vdl_bad", "2999-12-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_a,), False, True, 30
+    )
+    huge_cap = eligibility.Grant(
+        "vdl_huge", "2999-12-01T00:00:00Z", TENANT, ENDPOINT, fp, (vlt_b,), False, True, 99_999_999
+    )
+
+    assert eligibility.live_write_vault_ids([ro, tw_w, exp_w, cap_early, cap_late]) == (vlt_a,)
+    assert eligibility.live_write_vault_ids([cap_early, uncapped]) == (vlt_a, vlt_b)
+
+    assert eligibility.default_share_ttl(uncapped) == 0
+    assert eligibility.default_share_ttl(cap_late) == 86_400
+    assert eligibility.default_share_ttl(sub_min) is None
+    assert eligibility.default_share_ttl(huge_cap) == eligibility.MAX_ITEM_TTL_SECONDS
+
+    # Latest-expiring valid grant wins; sub_min cap is skipped.
+    picked = eligibility.select_default_write_grant([cap_early, cap_late, sub_min], vault_id=vlt_a)
+    assert picked is not None
+    assert picked[0].delegation_id == "vdl_w2"
+    assert picked[1] == 86_400
+
+    picked_uncap = eligibility.select_default_write_grant([uncapped], vault_id=vlt_b)
+    assert picked_uncap is not None
+    assert picked_uncap[0].delegation_id == "vdl_w3"
+    assert picked_uncap[1] == 0

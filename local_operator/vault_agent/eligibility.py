@@ -561,6 +561,82 @@ def select_grant(
     return grants[0] if grants else None
 
 
+def grant_allows_read(grant: Grant, *, vault_id: str, now: float | None = None) -> bool:
+    """Whether ``grant`` permits an agent-delegated ``resolve`` for ``vault_id``.
+
+    Both read-only and read+write delegations permit reads, provided the grant
+    is live and covers ``vault_id`` either explicitly or via ``tenant_wide``.
+    Empty ``vault_ids`` with ``tenant_wide=False`` fails closed.
+    """
+
+    if not vault_id:
+        return False
+    if grant_expired(grant, now=now):
+        return False
+    return vault_id in grant.vault_ids or grant.tenant_wide
+
+
+def select_read_grant(
+    grants: Sequence[Grant], *, vault_id: str, now: float | None = None
+) -> Grant | None:
+    """Select the best live grant covering ``vault_id`` for reads.
+
+    Prefers an explicit ``vault_id in grant.vault_ids`` match over a
+    ``tenant_wide`` fallback (least privilege), then latest ``expires_at``,
+    with ``delegation_id`` as a deterministic tie-breaker.
+    """
+
+    best_key: tuple[int, float, str] | None = None
+    best_grant: Grant | None = None
+    for grant in grants:
+        if not grant_allows_read(grant, vault_id=vault_id, now=now):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        exact = 1 if vault_id in grant.vault_ids else 0
+        rank = (exact, when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def live_write_vault_ids(grants: Sequence[Grant], *, now: float | None = None) -> tuple[str, ...]:
+    """Sorted unique vault IDs covered by live, explicit-vault write grants.
+
+    Tenant-wide grants are excluded because write grants are never tenant-wide.
+    """
+
+    seen: set[str] = set()
+    for grant in grants:
+        if grant_expired(grant, now=now):
+            continue
+        if not grant.write or grant.tenant_wide:
+            continue
+        for vid in grant.vault_ids:
+            if vid:
+                seen.add(vid)
+    return tuple(sorted(seen))
+
+
+def default_share_ttl(grant: Grant) -> int | None:
+    """Default ``ttl_seconds`` for ``grant`` when the caller omits ``ttl_seconds``.
+
+    Returns ``0`` (durable) when ``max_share_ttl_seconds == 0``. When the grant
+    caps item lifetime (e.g. the console's 24h default ``86_400``), defaults to
+    that cap (clamped to ``MAX_ITEM_TTL_SECONDS``) rather than colliding with
+    ``0`` (durable). Returns ``None`` if a malformed cap is below
+    ``MIN_ITEM_TTL_SECONDS`` and cannot permit any item.
+    """
+
+    if grant.max_share_ttl_seconds == 0:
+        return 0
+    if grant.max_share_ttl_seconds < MIN_ITEM_TTL_SECONDS:
+        return None
+    return min(grant.max_share_ttl_seconds, MAX_ITEM_TTL_SECONDS)
+
+
 def grant_allows_share(
     grant: Grant, *, vault_id: str, ttl_seconds: int, now: float | None = None
 ) -> bool:
@@ -594,17 +670,43 @@ def select_write_grant(
     """Select the live write-capable grant matching ``(vault_id, ttl_seconds)``
     with the latest ``expires_at``, or ``None`` if none qualifies (S-10)."""
 
-    best: tuple[float, Grant] | None = None
+    best_key: tuple[float, str] | None = None
+    best_grant: Grant | None = None
     for grant in grants:
         if not grant_allows_share(grant, vault_id=vault_id, ttl_seconds=ttl_seconds, now=now):
             continue
         when = parse_instant(grant.expires_at)
         if when is None:
             continue
-        stamp = when.timestamp()
-        if best is None or stamp > best[0]:
-            best = (stamp, grant)
-    return best[1] if best else None
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def select_default_write_grant(
+    grants: Sequence[Grant], *, vault_id: str, now: float | None = None
+) -> tuple[Grant, int] | None:
+    """Select the live write grant for ``vault_id`` with the latest ``expires_at``
+    and return ``(grant, default_ttl_seconds)`` for omitted-TTL shares."""
+
+    best_key: tuple[float, str] | None = None
+    best_pair: tuple[Grant, int] | None = None
+    for grant in grants:
+        ttl = default_share_ttl(grant)
+        if ttl is None:
+            continue
+        if not grant_allows_share(grant, vault_id=vault_id, ttl_seconds=ttl, now=now):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_pair = (grant, ttl)
+    return best_pair
 
 
 def select_write_grant_from_rows(

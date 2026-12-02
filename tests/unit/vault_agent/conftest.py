@@ -88,6 +88,7 @@ def open_gate(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> eligibility.
             tenant_id=TENANT,
             endpoint_id=ENDPOINT,
             key_fingerprint=keys.fingerprint_for_seed(SEED),
+            vault_ids=(VAULT,),
         ),
     )
     return gate

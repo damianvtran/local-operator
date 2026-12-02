@@ -81,8 +81,8 @@ class SecretParams(BaseModel):
     vault_id: str | None = Field(
         default=None,
         description=(
-            "vault_resolve/vault_share: the vlt_ id the user gave "
-            "(or a console link for resolve)."
+            "vault_resolve: vlt_ id or console link. "
+            "vault_share: target vlt_ id (optional if 1 write vault)."
         ),
     )
     item_id: str | None = Field(
@@ -101,7 +101,9 @@ class SecretParams(BaseModel):
     )
     ttl_seconds: int | None = Field(
         default=None,
-        description="vault_share: optional item expiry in seconds (0 = durable, or 60..2592000).",
+        description=(
+            "vault_share: expiry seconds (0 = durable, 60..2592000; defaults to grant cap)."
+        ),
     )
     source_username_secret: str | None = Field(
         default=None,
@@ -200,10 +202,15 @@ def _describe_secret_approval(args: dict[str, Any], _cwd: str) -> str:
     op = str(args.get("op") or "")
     if op == "vault_share":
         src = str(args.get("source_secret") or "").strip() or "?"
-        vid = str(args.get("vault_id") or "").strip() or "?"
+        vid = str(args.get("vault_id") or "").strip() or "default"
         label = str(args.get("name") or "").strip() or "?"
         ttl = args.get("ttl_seconds")
-        ttl_text = "durable" if ttl in (None, 0) else f"{ttl}s"
+        if ttl is None:
+            ttl_text = "grant default"
+        elif ttl == 0:
+            ttl_text = "durable"
+        else:
+            ttl_text = f"{ttl}s"
         return f"secret vault_share: {src} -> {vid} ({label}, ttl={ttl_text})"
     name = str(args.get("name") or "").strip()
     return f"secret {op}: {name}" if name else f"secret {op}"
@@ -767,7 +774,7 @@ async def _op_vault_share(
             prepare_share,
             config_dir(),
             source_secret=params.source_secret or "",
-            vault_id=params.vault_id or "",
+            vault_id=params.vault_id,
             name=params.name or "",
             kind=params.kind or "other",
             ttl_seconds=params.ttl_seconds,
