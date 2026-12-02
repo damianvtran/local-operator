@@ -1207,6 +1207,17 @@ def is_bridge_ask_question(question: Mapping[str, Any]) -> bool:
     return not is_site_question_id(question_id)
 
 
+def ask_question_privacy(
+    questions: Sequence[Mapping[str, Any]],
+) -> Literal["secret", "bridge"] | None:
+    """A private member protects the whole Ask; secret wins for receipt copy."""
+    if any(q.get("secret") for q in questions):
+        return "secret"
+    if any(is_bridge_ask_question(q) for q in questions):
+        return "bridge"
+    return None
+
+
 def ask_name(
     details: Mapping[str, Any] | None, *, secret_label: str = _SECRET_ASK_NAME
 ) -> str | None:
@@ -1241,9 +1252,10 @@ def ask_name(
     if not questions:
         return None
     further = f" +{len(questions) - 1}" if len(questions) > 1 else ""
-    if any(q.get("secret") for q in questions):
+    privacy = ask_question_privacy(questions)
+    if privacy == "secret":
         return f"{secret_label}{further}"
-    if any(is_bridge_ask_question(q) for q in questions):
+    if privacy == "bridge":
         return None
     text = _name_line(str(questions[0].get("question") or ""))
     if not text:

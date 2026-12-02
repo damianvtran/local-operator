@@ -70,6 +70,7 @@ from local_operator.harness.message_types import (
 # did not (docs/design/history-fold-convergence.md §3).
 from local_operator.harness.rows import (
     ask_gate_diverted_call_ids,
+    ask_question_privacy,
     ask_response_notice,
     ask_timeout_notice,
     ask_withdrawn_notice,
@@ -80,7 +81,6 @@ from local_operator.harness.rows import (
     gate_timeout_notice,
     held_delivery_notice,
     is_ask_gate_divert_details,
-    is_bridge_ask_question,
     is_harness_chrome,
     is_harness_injection,
     is_harness_notice_row,
@@ -615,6 +615,42 @@ def _bridge_copy(
     }
 
 
+def _ask_tool_question(args: dict[str, Any]) -> str | None:
+    """Choose collapsed prose only from complete, display-safe Ask arguments."""
+    # Singular legacy arguments can carry privacy metadata at the top level.
+    # A relay reference has no original questions to classify here.
+    if args.get("relay") or ask_question_privacy([args]):
+        return None
+    raw = args.get("questions")
+    if raw is None:
+        prompt = args.get("question")
+        return _compact(prompt, 80) if isinstance(prompt, str) and prompt.strip() else None
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(q, (str, Mapping)) for q in raw):
+        # A scalar collection may already be a compacted repr. Do not parse it
+        # or fall back to `question` when we cannot classify the whole Ask.
+        return None
+    if ask_question_privacy([q for q in raw if isinstance(q, Mapping)]):
+        return None
+    caption = None
+    for item in raw:
+        prompt = item.get("question") if isinstance(item, Mapping) else item
+        if not isinstance(prompt, str):
+            return None
+        if caption is None and prompt.strip():
+            caption = _compact(prompt, 80)
+    return caption
+
+
+def _set_tool_summary(entry: TranscriptEntry, tool_name: str, args: dict[str, Any]) -> None:
+    if tool_name == "ask":
+        caption = _ask_tool_question(args)
+        entry.summary = caption or tool_name
+        entry.ask_caption_safe = caption is not None
+    else:
+        entry.summary = _summarize_args(tool_name, args)
+        entry.ask_caption_safe = None
+
+
 def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
     """The one-line summary the collapsed row shows.
 
@@ -642,28 +678,7 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
         # from the result's details (`_settled_bridge_summary`).
         return _bridge_summary(args, None) or tool_name
     if tool_name == "ask":
-        # Extract the first non-empty question prompt from object arrays
-        # (`[{"question": ...}]`), plain string arrays (`["Deploy?"]`), or a
-        # scalar `questions`/`question` so Relay/Mobile rows show what was
-        # asked instead of raw `questions=[...]`, `timeout=45m`, or object
-        # reprs.
-        raw_questions = args.get("questions")
-        if isinstance(raw_questions, (list, tuple)):
-            for item in raw_questions:
-                if isinstance(item, str) and item.strip():
-                    return _compact(item, 80)
-                if isinstance(item, Mapping):
-                    q_text = item.get("question")
-                    if isinstance(q_text, str) and q_text.strip():
-                        return _compact(q_text, 80)
-        elif isinstance(raw_questions, str) and raw_questions.strip():
-            return _compact(raw_questions, 80)
-        direct_q = args.get("question")
-        if isinstance(direct_q, str) and direct_q.strip():
-            return _compact(direct_q, 80)
-        # Never leak raw `timeout=45m` or `questions=[...]` through the generic
-        # first-key fallback when no readable question is present.
-        return tool_name
+        return _ask_tool_question(args) or tool_name
     for key in ("path", "file_path", "file", "command", "pattern", "query", "url"):
         value = args.get(key)
         if isinstance(value, str) and value:
@@ -2104,7 +2119,7 @@ def fold_messages_to_entries(
                 # stay in its own framing. For public asks the timeout card
                 # only needs prose, never options, routing or command data.
                 projected_questions = []
-                if not any(q.get("secret") or is_bridge_ask_question(q) for q in questions):
+                if ask_question_privacy(questions) is None:
                     for question in questions:
                         prompt = question.get("question")
                         if isinstance(prompt, str) and prompt.strip():
@@ -2451,9 +2466,9 @@ def fold_messages_to_entries(
                     # shipped duration bugs. The tool-role branch below settles
                     # it; anything this fold never pairs stays interrupted.
                     tool_state="interrupted",
-                    summary=_summarize_args(call.name, call.arguments or {}),
                     details={"user_run": True} if user_run else {},
                 )
+                _set_tool_summary(entry, call.name, call.arguments or {})
                 entries.append(entry)
                 tool_rows[call.id] = entry
                 tool_args[call.id] = call.arguments or {}
@@ -3301,7 +3316,7 @@ class ProjectionFold:
             # keep `Duplicate call id '…' skipped.` over a row that succeeded,
             # and `hasDetails` true because of it.
             row.error = ""
-            row.summary = _summarize_args(event.tool_name, event.args)
+            _set_tool_summary(row, event.tool_name, event.args)
             row.intent = event.intent or row.intent
             # The call's OWN start instant where the producer stated one. A
             # start event this fold sees LATE — the fold was built at attach, the
@@ -3381,7 +3396,7 @@ class ProjectionFold:
             # no stash and keeps the documented no-summary residual.
             stashed_args = self._tool_args.get(event.tool_call_id)
             if stashed_args is not None:
-                row.summary = _summarize_args(event.tool_name, stashed_args)
+                _set_tool_summary(row, event.tool_name, stashed_args)
             # An end is where a settle-only ask's ONE row is created: the
             # `settle=True` above admits the mint for a RAISE (a divert
             # returned before it), so the receipt row appears at settle on the

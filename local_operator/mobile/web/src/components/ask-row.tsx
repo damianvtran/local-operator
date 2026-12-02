@@ -24,6 +24,7 @@
  * as advice to themselves.
  */
 import { useId, useState } from "react";
+import { isPrivateAskQuestion } from "../lib/asks";
 import { cn } from "../lib/cn";
 import { messageRuntime } from "../store";
 import type { TranscriptEntry } from "../types";
@@ -72,15 +73,6 @@ function normalizeCopy(value: string): string {
 	return value.replace(/\s+/g, " ").trim();
 }
 
-function isPrivateTimeoutQuestion(item: unknown): boolean {
-	if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-	const { secret, question_id: questionId } = item as Record<string, unknown>;
-	// Match Core's case-sensitive site-id predicate; these prompts are ours.
-	// A populated non-site id (including a malformed one) stays private.
-	const site = typeof questionId === "string" && questionId.startsWith("site:v1:");
-	return Boolean(secret || (questionId && !site));
-}
-
 function timeoutQuestionTexts(raw: unknown): string[] {
 	if (!Array.isArray(raw)) {
 		const question = typeof raw === "string" ? raw.trim() : "";
@@ -88,7 +80,7 @@ function timeoutQuestionTexts(raw: unknown): string[] {
 	}
 	// Some Relay versions sent entire question mappings. A private member
 	// protects the entire ask; filtering only that member would still leak it.
-	return raw.some(isPrivateTimeoutQuestion) ? [] : raw.map(extractQuestionText).filter(Boolean);
+	return raw.some(isPrivateAskQuestion) ? [] : raw.map(extractQuestionText).filter(Boolean);
 }
 
 export function AskRow({ entry }: { entry: TranscriptEntry }) {

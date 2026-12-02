@@ -1652,6 +1652,7 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 	const projectedAsk = () => tool("ask-call", "ask", {
 		// Actual Core /history shape, also asserted by the real deadline wire test.
 		summary: "Which QA region?",
+		ask_caption_safe: true,
 		details: {
 			args: { questions: "[{'id': 'q0', 'question': 'Which QA region?'}]" },
 			output: "Queued QA ask.",
@@ -1728,7 +1729,8 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		{ summary: "1h 30m", args: { questions: "[object Object]" }, expected: "Ask" },
 		{ summary: "questions=[…]", args: { questions: "[{'id': 'q0', 'question': 'trunc…" }, expected: "Ask" },
 		{ summary: "{'question': 'Not prose'}", args: { questions: "[1, 2]" }, expected: "Ask" },
-		{ summary: "timeout=45m", args: { questions: "[QA] Which region?" }, expected: "Ask · [QA] Which region?" },
+		{ summary: "Unclassified prompt?", args: { questions: "[QA] Which region?" }, expected: "Ask" },
+		{ summary: "timeout=45m", args: { questions: ["[QA] Which region?"] }, expected: "Ask · [QA] Which region?" },
 		{ summary: "ask", args: { question: "45m from now or later?" }, expected: "Ask · 45m from now or later?" },
 	])("uses only human question text for legacy Ask ($summary)", ({ summary, args, expected }) => {
 		const { container } = render(<Transcript pid="s1" entries={[
@@ -1736,6 +1738,43 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 			tool("legacy", "ask", { summary, details: { args } }),
 		]} />);
 		expect(container.querySelector('[data-calm-receipt="ask"]')?.textContent).toBe(expected);
+	});
+
+	const first = { question: "First synthetic prompt?" };
+	const secret = { question: "Synthetic credential prompt?", secret: true };
+	const bridge = { question: "Synthetic external prompt?", question_id: "bridge-test-id" };
+	it.each([
+		{ label: "secret first", summary: secret.question, args: { questions: [secret, first] } },
+		{ label: "secret later", summary: first.question, args: { questions: [first, secret] } },
+		{ label: "external later overrides explicit summary", safe: true, summary: first.question, args: { questions: [first, bridge] } },
+		{ label: "singular secret", summary: secret.question, args: secret },
+		{ label: "ambiguous old repr", summary: secret.question, args: { questions: "[{'secret': True,…" } },
+		{ label: "incomplete legacy questions", summary: secret.question, args: { questions: [first, {}] } },
+		{ label: "Core opts out", safe: false, summary: "ask", args: { questions: [first] } },
+		{ label: "canonical generic has no fallback", safe: true, summary: "ask", args: { question: first.question } },
+	])("renders a generic Ask at rest ($label)", ({ safe, summary, args }) => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), tool("ask-call", "ask", { summary, ask_caption_safe: safe, details: { args } }),
+			answer("a1"),
+		]} />);
+		const trigger = screen.getByRole("button", { name: /^Ask$/ });
+		expect(trigger.textContent).toBe("Ask");
+		expect(trigger.getAttribute("title") ?? "").not.toContain("prompt");
+		expect(container.querySelector("[data-calm-receipt-body]")).toBeNull();
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-calm-receipt-body]")).not.toBeNull();
+	});
+
+	it("keeps structured site Ask prose and details one tap away", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), tool("ask-site", "ask", { summary: "Unclassified summary", details: {
+				args: { questions: [{ question: "Allow fixture.example?", question_id: "site:v1:fixture" }] },
+				output: "Queued site Ask.",
+			} }), answer("a1"),
+		]} />);
+		const trigger = screen.getByRole("button", { name: "Ask · Allow fixture.example?" });
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-calm-receipt-body]")?.textContent).toContain("Queued site Ask.");
 	});
 
 	it.each([
@@ -1874,6 +1913,7 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 					peer("p1", "Ping", "Scout"),
 					tool("ask-empty", "ask", {
 						summary: "Deploy?",
+						ask_caption_safe: true,
 						intent: "   ",
 						details: { args: {}, output: "   " },
 					}),

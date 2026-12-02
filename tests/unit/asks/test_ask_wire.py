@@ -721,11 +721,18 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
     assert legacy_rows[0].details["lapsed_while_stopped"] is False
 
 
-@pytest.mark.parametrize("case", ["public", "mixed", "bridge", "site"])
+@pytest.mark.parametrize("case", ["public", "secret-first", "secret-last", "bridge", "site"])
 def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> None:
     from local_operator.browser_bridge.site_approval import site_ask_question
     from local_operator.harness.rows import is_bridge_ask_question
-    from local_operator.harness.types import Message, TextContent, ToolCall
+    from local_operator.harness.types import (
+        Message,
+        TextContent,
+        ToolCall,
+        ToolExecutionEndEvent,
+        ToolExecutionStartEvent,
+        ToolResult,
+    )
     from local_operator.mobile.daemon import MobileDaemon, build_app
     from local_operator.paths import config_dir
     from local_operator.session.transcript import TRANSCRIPT_FILENAME, Transcript
@@ -750,9 +757,9 @@ def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> No
         )
     else:
         questions = [public]
-        if case == "mixed":
+        if case.startswith("secret-"):
             secret = _questions(text="Synthetic secret prompt", secret=True)[0]
-            questions.append(secret)
+            questions.insert(0 if case == "secret-first" else 1, secret)
             hidden_markers = [public["question"], secret["question"]]
         elif case == "site":
             questions = [
@@ -773,30 +780,30 @@ def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> No
 
     directory = root / "sessions" / "s1"
     transcript = Transcript(directory)
+    # Exercise the matching receipt projection too, including when an older
+    # producer put a structured Bridge or site question on an Ask tool call.
+    call_args = {
+        "questions": [
+            {key: q[key] for key in ("id", "question", "secret", "question_id") if q.get(key)}
+            for q in record["questions"]
+        ]
+    }
+    output = [TextContent(text="Queued QA ask.")]
 
     async def persist() -> None:
         assert await queue.reconcile() == [store.timeout_row_id(ask_id)]
         assert await queue.reconcile() == []
         (batch,) = session.batches
-        await transcript.append_message(Message.user("Synthetic request"))
-        if case == "public":
-            call_args = {"id": public["id"], "question": public["question"]}
-            await transcript.append_messages(
-                [
-                    Message.assistant(
-                        tool_calls=[
-                            ToolCall(id=call_id, name="ask", arguments={"questions": [call_args]})
-                        ],
-                        stop_reason="toolUse",
-                    ),
-                    Message(
-                        role="tool",
-                        tool_call_id=call_id,
-                        tool_name="ask",
-                        content=[TextContent(text="Queued QA ask.")],
-                    ),
-                ]
-            )
+        await transcript.append_messages(
+            [
+                Message.user("Synthetic request"),
+                Message.assistant(
+                    tool_calls=[ToolCall(id=call_id, name="ask", arguments=call_args)],
+                    stop_reason="toolUse",
+                ),
+                Message(role="tool", tool_call_id=call_id, tool_name="ask", content=output),
+            ]
+        )
         await transcript.append_messages(batch)
         await transcript.append_message(Message.assistant("Moving on.", stop_reason="stop"))
 
@@ -836,15 +843,40 @@ def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> No
     fold = ProjectionFold(SessionProjection(session_id="s1", pid=1))
     fold.fold_history([timeout])
     assert fold.projection.transcript[0].to_json() == wire
+    assert [entry["kind"] for entry in entries] == ["user", "tool", "ask_timeout", "assistant"]
+    call = entries[1]
+    assert call["tool_state"] == "done"
+    summary = "ask" if hidden_markers else "Which QA region?"
+    if case == "site":
+        summary = "Allow https://fixture.example on Synthetic runner? An agent there asked to open…"
+    assert call["summary"] == summary
+    assert call["ask_caption_safe"] is (not hidden_markers)
     if case == "public":
-        assert [entry["kind"] for entry in entries] == ["user", "tool", "ask_timeout", "assistant"]
-        call = entries[1]
-        assert call["tool_state"] == "done"
-        # This is the producer shape the direct Transcript regression consumes.
-        assert call["summary"] == "Which QA region?"
         assert (
             call["details"]["args"]["questions"] == "[{'id': 'q0', 'question': 'Which QA region?'}]"
         )
+    for queued in (False, True):
+        live = ProjectionFold(SessionProjection(session_id="s1", pid=1), queued_engine=queued)
+        live.fold_event(
+            ToolExecutionStartEvent(tool_call_id=call_id, tool_name="ask", args=call_args)
+        )
+        if queued:
+            assert live.projection.transcript == []
+        else:
+            (running,) = live.projection.transcript
+            assert running.summary == summary
+            assert running.ask_caption_safe is (not hidden_markers)
+        live.fold_event(
+            ToolExecutionEndEvent(
+                tool_call_id=call_id,
+                tool_name="ask",
+                result=ToolResult(tool_call_id=call_id, tool_name="ask", content=output),
+            )
+        )
+        (settled,) = live.projection.transcript
+        assert settled.summary == summary
+        assert settled.ask_caption_safe is (not hidden_markers)
+        assert settled.details["args"] == call["details"]["args"]
 
 
 def test_the_response_row_carries_the_answer_payload() -> None:

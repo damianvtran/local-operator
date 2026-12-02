@@ -209,6 +209,8 @@ export interface TranscriptEntry {
 	tool_state: ToolState;
 	/** The one-line args summary (compacted path etc.). */
 	summary: string;
+	/** Ask caption classified by Core before arguments were compacted. */
+	ask_caption_safe?: boolean;
 	/** The model's own narration, when it gave one. */
 	intent: string;
 	diff_added: number;

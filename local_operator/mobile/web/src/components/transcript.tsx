@@ -28,6 +28,7 @@ import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follo
 import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
+import { isPrivateAskQuestion } from "../lib/asks";
 import { IMAGE_GEN_TOOLS } from "../lib/image-gen";
 import {
 	hubReceiptLabel,
@@ -181,21 +182,30 @@ function readableAskQuestion(value: unknown): string {
 }
 
 function askToolQuestionSummary(entry: TranscriptEntry): string {
-	// The producer selects the question for summary. Its detail args are
-	// display-compacted reprs, not necessarily the original structured input.
-	const summary = readableAskQuestion(entry.summary);
-	if (summary) return summary;
-	const args = entry.details?.args;
-	if (!args || typeof args !== "object" || Array.isArray(args)) return "";
-	const questions = Array.isArray(args.questions) ? args.questions : [args.questions];
-	for (const item of questions) {
-		const value = item && typeof item === "object" && !Array.isArray(item)
-			? (item as Record<string, unknown>).question
-			: item;
-		const question = readableAskQuestion(value);
-		if (question) return question;
+	if (entry.ask_caption_safe === false) return "";
+	const raw = entry.details?.args;
+	const args = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : undefined;
+	const questions: unknown = args?.questions;
+	// An explicitly protected member wins even on mixed-version rows that also
+	// carry a summary. Only Core can attest to compacted prose; a neutral
+	// canonical summary must never fall through to the expansion arguments.
+	if (args?.relay || isPrivateAskQuestion(args) ||
+		(Array.isArray(questions) ? questions.some(isPrivateAskQuestion) : isPrivateAskQuestion(questions))) {
+		return "";
 	}
-	return readableAskQuestion(args.question);
+	if (entry.ask_caption_safe === true) return readableAskQuestion(entry.summary);
+	// Older summaries have unknown provenance. Use only the legacy structured
+	// form, never scalar `questions` (it may be a compacted collection).
+	if (questions == null) return readableAskQuestion(args?.question);
+	if (!Array.isArray(questions)) return "";
+	let caption = "";
+	for (const item of questions) {
+		const prompt = item && typeof item === "object" && !Array.isArray(item)
+			? (item as Record<string, unknown>).question : item;
+		if (typeof prompt !== "string") return "";
+		caption ||= readableAskQuestion(prompt);
+	}
+	return caption;
 }
 
 function isCalmWakeNotice(entry: TranscriptEntry): boolean {

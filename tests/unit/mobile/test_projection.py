@@ -2868,19 +2868,17 @@ def test_summarize_args_ask_extracts_first_question_and_avoids_raw_dump() -> Non
         )
         == "Which region should we deploy to?"
     )
-    # Plain string arrays (`["Deploy?"]`) and scalar `questions` extract cleanly.
+    # Legacy string arrays are structured; a scalar collection is ambiguous.
     assert _summarize_args("ask", {"timeout": "45m", "questions": ["Deploy?"]}) == "Deploy?"
-    assert _summarize_args("ask", {"questions": "Confirm rollback?"}) == "Confirm rollback?"
-    # Skips non-string/non-mapping or blank leading items to find the first non-empty question.
+    assert _summarize_args("ask", {"questions": "[{'question': 'Confirm rollback?'}]"}) == "ask"
+    assert _summarize_args("ask", {"questions": [None, "Confirm rollback?"]}) == "ask"
+    # Blank leading prompts do not hide the first readable question.
     assert (
         _summarize_args(
             "ask",
             {
                 "questions": [
-                    123,
-                    None,
                     "   ",
-                    {"id": "q0", "question": {"nested": True}},
                     {"id": "q1", "question": "   "},
                     {"id": "q2", "question": "Proceed with migration?"},
                 ]
