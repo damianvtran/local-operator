@@ -759,6 +759,21 @@ def test_reconcile_writes_only_the_timeout_row_for_a_deadline(tmp_path: Path):
     assert written == [store.timeout_row_id(ask_id)]
     assert session.batches[0][0].custom_type == "ask_timeout"
     assert session.batches[0][0].attribution == "system"
+    assert "tool_call_id" not in session.batches[0][0].details
+
+
+def test_timeout_row_includes_tool_call_id_when_non_empty(tmp_path: Path):
+    session = FakeSession()
+    queue = _queue(tmp_path, session, now=BASE)
+    ask_id = queue.enqueue(_questions(text="Deploy now?"), 120, tool_call_id="tc-ask-42")[
+        "details"
+    ]["ask_id"]
+    queue._now = lambda: BASE + 200_000
+    written = _run(queue.reconcile())
+    assert written == [store.timeout_row_id(ask_id)]
+    details = session.batches[0][0].details
+    assert details["tool_call_id"] == "tc-ask-42"
+    assert details["questions"][0]["question"] == "Deploy now?"
 
 
 def test_a_declined_ask_writes_the_response_row(tmp_path: Path):

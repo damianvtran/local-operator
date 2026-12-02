@@ -685,6 +685,8 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
             "status": "timed_out",
             "waited_s": 600,
             "urgent": True,
+            "lapsed_while_stopped": True,
+            "questions": _questions(text="Which region?"),
             "text": "the model's own notice",
         },
     )
@@ -695,7 +697,26 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
     assert rows[0].details["status"] == "timed_out"
     assert rows[0].details["waited_s"] == 600
     assert rows[0].details["urgent"] is True
+    assert rows[0].details["lapsed_while_stopped"] is True
+    assert rows[0].details["questions"] == _questions(text="Which region?")
     assert rows[0].details["text"] == "the model's own notice"
+
+    # Legacy timeout rows without `questions` or `lapsed_while_stopped` default cleanly.
+    legacy = CustomMessage(
+        custom_type=ASK_TIMEOUT_MESSAGE_TYPE,
+        id="ask-timeout-a-2",
+        details={
+            "ask_id": "a-2",
+            "status": "timed_out",
+            "waited_s": 300,
+            "urgent": False,
+            "text": "legacy timeout",
+        },
+    )
+    legacy_rows = fold_messages_to_entries([legacy])
+    assert len(legacy_rows) == 1
+    assert legacy_rows[0].details["questions"] == []
+    assert legacy_rows[0].details["lapsed_while_stopped"] is False
 
 
 def test_the_response_row_carries_the_answer_payload() -> None:

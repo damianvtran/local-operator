@@ -48,7 +48,7 @@ import {
 	receiptFoldUnits,
 	workedSecondsOf,
 } from "./condense-fold";
-import { collapsePlan } from "./condense-plan";
+import { collapsePlan, staysVisibleWhileCollapsed } from "./condense-plan";
 import { composeCondensedEntries } from "./condense-view";
 import { isQuietTurnCall } from "./condense-segments";
 import { isFailedResult, isInternalReceipt } from "./condense-predicates";
@@ -1112,5 +1112,55 @@ describe("single-tier tool-group rollup and intent preservation", () => {
 			wireEntry({ id: "a2", kind: "assistant", text: "pong" }),
 		]);
 		expect(bidiCwdPeer.runs[0].segments[0].facts.receiptSender).toBe("billing-svc/");
+	});
+
+	it("keeps ask_response and ask_timeout visible outside collapsed segments via staysVisibleWhileCollapsed", () => {
+		const askTimeoutRecord: CondenseRecord = {
+			kind: "ask_timeout",
+			id: "at1",
+			text: "Timed out after 15m",
+			level: "warning",
+		};
+		const askResponseRecord: CondenseRecord = {
+			kind: "ask_response",
+			id: "ar1",
+			text: "Answered — the agent was told",
+			level: "info",
+		};
+		expect(staysVisibleWhileCollapsed(askTimeoutRecord)).toBe(true);
+		expect(staysVisibleWhileCollapsed(askResponseRecord)).toBe(true);
+
+		const entries: TranscriptEntry[] = [
+			wireEntry({ id: "u1", kind: "user", text: "Deploy" }),
+			wireEntry({ id: "t1", kind: "tool", tool_call_id: "c1", tool_name: "read", summary: "a.ts" }),
+			wireEntry({
+				id: "at1",
+				kind: "ask_timeout",
+				text: "a-1 — Timed out after 15m",
+				details: { ask_id: "a-1", status: "timed_out", severity: "warning" },
+			}),
+			wireEntry({ id: "t2", kind: "tool", tool_call_id: "c2", tool_name: "bash", summary: "deploy" }),
+			wireEntry({
+				id: "ar1",
+				kind: "ask_response",
+				text: "a-2 — Answered",
+				details: { ask_id: "a-2", status: "answered" },
+			}),
+			wireEntry({ id: "a1", kind: "assistant", text: "Done.", stop_reason: "stop" }),
+		];
+		const records = toCondenseRecords(entries);
+		const rows = buildRows(records, []);
+		const plan = collapsePlan(rows, { live: false, mode: "by-turn" });
+		const hidden = new Set(
+			plan.runs.flatMap((run) =>
+				run.segments
+					.filter((seg) => seg.collapsed)
+					.flatMap((seg) => seg.rows.map((r) => r.record.id)),
+			),
+		);
+		expect(hidden.has("at1")).toBe(false);
+		expect(hidden.has("ar1")).toBe(false);
+		expect(hidden.has("call:c1")).toBe(true);
+		expect(hidden.has("call:c2")).toBe(true);
 	});
 });

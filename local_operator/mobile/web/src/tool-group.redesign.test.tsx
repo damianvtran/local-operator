@@ -1648,4 +1648,153 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		expect(turnChevron.className).toContain("group-hover:text-ink-muted");
 		expect(turnChevron.className).toContain("group-focus-visible:text-ink-muted");
 	});
+
+	it("renders standalone non-error ask tools and standalone wake notices via CalmReceiptBar, keeps technical rows inside groups or on error, and keeps ask_timeout cards visible outside collapsed tool groups", () => {
+		// 1. Standalone pinned ask tool (even with legacy `timeout=45m` summary) -> CalmReceiptBar expanding directly to tool details.
+		const { container: askView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					answer("a1", "Checking first."),
+					peer("p1", "Need sign-off", "Reviewer"),
+					tool("ask-1", "ask", {
+						summary: "timeout=45m",
+						intent: "Asking for deploy region",
+						details: {
+							args: {
+								timeout: "45m",
+								questions: [{ id: "q1", question: "Which region should we deploy to?" }],
+							},
+							output: "Queued ask a-745e",
+						},
+					}),
+				]}
+			/>,
+		);
+		const calmAskBtn = askView.querySelector<HTMLButtonElement>('[data-calm-receipt="ask"] > button')!;
+		expect(calmAskBtn).not.toBeNull();
+		expect(calmAskBtn.textContent).toBe("Ask · Which region should we deploy to?");
+		expect(calmAskBtn.textContent).not.toMatch(/[✓✗⟳]/);
+		expect(calmAskBtn.textContent).not.toContain("timeout=45m");
+		expect(calmAskBtn.querySelector("[data-tool-group-chevron] svg")).not.toBeNull();
+		expect(askView.querySelector("[data-calm-receipt-body]")).toBeNull();
+
+		// Single tap expands directly to tool details (no nested collapsed ToolRow).
+		fireEvent.click(calmAskBtn);
+		const askBody = askView.querySelector("[data-calm-receipt-body]")!;
+		expect(askBody.textContent).toContain("Asking for deploy region");
+		expect(askBody.textContent).toContain("Queued ask a-745e");
+		expect(askBody.querySelector("button")).toBeNull();
+
+		// 2. Standalone failed ask tool keeps technical ToolRow (red ✗ + error visible).
+		cleanup();
+		const { container: failedAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					answer("a1", "Checking first."),
+					peer("p1", "Ping", "Reviewer"),
+					tool("ask-err", "ask", {
+						tool_state: "failed",
+						summary: "Which region?",
+						error: "timeout must be >= 120s",
+					}),
+				]}
+			/>,
+		);
+		expect(failedAskView.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+		expect(failedAskView.textContent).toContain("✗");
+		expect(failedAskView.textContent).toContain("ask");
+
+		// 3. Inside an expanded tool group, ask tool keeps technical ToolRow.
+		cleanup();
+		const { container: groupedAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Deploy"),
+					tool("t1", "read", { summary: "deploy.yaml", elapsed_s: 1 }),
+					tool("t2", "ask", { summary: "Which region?", elapsed_s: 1 }),
+					answer("a1", "All set."),
+				]}
+			/>,
+		);
+		fireEvent.click(groupedAskView.querySelector("[data-condense-header]")!);
+		expect(groupedAskView.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+		expect(groupedAskView.textContent).toContain("✓");
+		expect(groupedAskView.textContent).toContain("Which region?");
+
+		// 4. Standalone wake notice -> CalmReceiptBar with localized "Wake" (deduplicated when text === "wake"), no leading ○.
+		cleanup();
+		const { container: bareWakeView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					row({
+						id: "w-bare",
+						kind: "notice",
+						text: "wake",
+						details: { notice_kind: "wake" },
+					}),
+				]}
+			/>,
+		);
+		const bareWakeBtn = bareWakeView.querySelector<HTMLButtonElement>('[data-calm-receipt="wake"] > button')!;
+		expect(bareWakeBtn.textContent).toBe("Wake");
+		expect(bareWakeBtn.textContent).not.toContain("○");
+
+		// 5. ask_timeout and ask_response stay pinned outside collapsed tool groups and render bordered timed-out ask card.
+		cleanup();
+		const { container: pinnedAsksView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Ship it"),
+					tool("t1", "read", { summary: "app.ts", elapsed_s: 2 }),
+					row({
+						id: "at-1",
+						kind: "ask_timeout",
+						text: 'a-745e · "Deploy region?" — Timed out after 15m',
+						details: {
+							ask_id: "a-745e",
+							status: "timed_out",
+							severity: "warning",
+							questions: [
+								{
+									id: "q1",
+									question: "Deploy region?",
+									options: [],
+									multi: false,
+									secret: false,
+									persist: false,
+								},
+							],
+							text: "Proceeding with default region.",
+						},
+					}),
+					tool("t2", "bash", { summary: "deploy.sh", elapsed_s: 3 }),
+					row({
+						id: "ar-1",
+						kind: "ask_response",
+						text: 'a-8888 · "Run smoke?" — Answered',
+						details: {
+							ask_id: "a-8888",
+							status: "answered",
+							questions: [],
+							answers: {},
+						},
+					}),
+					answer("a1", "Shipped."),
+				]}
+			/>,
+		);
+		expect(pinnedAsksView.querySelector("[data-ask-timeout-card]")).not.toBeNull();
+		expect(pinnedAsksView.textContent).toContain("Deploy region?");
+		expect(pinnedAsksView.textContent).toContain("Timed out");
+		expect(pinnedAsksView.textContent).toContain('a-8888 · "Run smoke?" — Answered');
+		// Surrounding tools collapsed cleanly into tool-group bars without swallowing the ask rows.
+		expect(pinnedAsksView.querySelectorAll("[data-condensed-turn]")).toHaveLength(2);
+	});
 });

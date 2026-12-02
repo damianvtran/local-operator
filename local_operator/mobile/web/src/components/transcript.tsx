@@ -18,7 +18,7 @@ import { BridgeCardBodyPanel, isBridgeCardNotice } from "./bridge-card-body";
 import { AttachmentImage } from "./attachment-image";
 import { ImageGenCard } from "./image-gen-card";
 import { SupplementBlock } from "./supplement-block";
-import { ToolRow } from "./tool-row"
+import { hasToolRowDetails, ToolRow, ToolRowDetails } from "./tool-row";
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
@@ -161,6 +161,45 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 		return false;
 	}
 	if (entry.details?.material === "music") return false;
+	return true;
+}
+
+const RAW_ARG_KV_RE = /^[a-z_][a-z0-9_]*=/i;
+
+/** Extract a clean human question summary for a standalone `ask` tool row,
+    never leaking raw `questions=[...]` or `timeout=45m` payloads. */
+function askToolQuestionSummary(entry: TranscriptEntry): string | null {
+	const args = entry.details?.args;
+	if (args && typeof args === "object" && !Array.isArray(args)) {
+		const rawQuestions = (args as Record<string, unknown>).questions;
+		if (Array.isArray(rawQuestions)) {
+			for (const item of rawQuestions) {
+				if (item && typeof item === "object" && !Array.isArray(item)) {
+					const question = cleanReceiptSender((item as Record<string, unknown>).question);
+					if (question) return question;
+				}
+			}
+		}
+		const direct = cleanReceiptSender((args as Record<string, unknown>).question);
+		if (direct) return direct;
+	}
+	const summary = cleanReceiptSender(entry.summary);
+	if (!summary) return null;
+	if (summary.toLowerCase() === "ask") return null;
+	if (RAW_ARG_KV_RE.test(summary)) return null;
+	return summary;
+}
+
+function isCalmWakeNotice(entry: TranscriptEntry): boolean {
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	if (entry.details?.notice_kind !== "wake" && customType !== "wake_prompt") return false;
+	if (
+		entry.details?.severity === "error" ||
+		entry.details?.severity === "warning" ||
+		entry.terminal === true
+	) {
+		return false;
+	}
 	return true;
 }
 
@@ -371,7 +410,49 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					<AssistantContent text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
 				</div>
 			);
-		case "tool":
+		case "tool": {
+			/* Non-error standalone pinned `ask` tool calls render through the
+			   calm one-line disclosure (localized Ask label + question summary,
+			   expanding directly to tool details with zero leading ✓ or mono
+			   `ask` / `timeout=45m`). Inside an expanded group or when failed,
+			   keep the technical `<ToolRow>`. */
+			if (
+				!insideGroup &&
+				entry.tool_name.toLowerCase() === "ask" &&
+				entry.tool_state !== "failed" &&
+				!entry.error
+			) {
+				const askLabel = messageRuntime.t("relay.transcript.label.ask");
+				const questionSummary = askToolQuestionSummary(entry);
+				const barLabel =
+					questionSummary && questionSummary.toLowerCase() !== askLabel.toLowerCase()
+						? `${askLabel} · ${questionSummary}`
+						: askLabel;
+				const images = entry.images ?? [];
+				const showDetails = hasToolRowDetails(entry);
+				const hasBody = showDetails || images.length > 0;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="ask">
+						{hasBody ? (
+							<div className="flex flex-col gap-1.5">
+								{showDetails ? <ToolRowDetails entry={entry} /> : null}
+								{images.length > 0 ? (
+									<div className="flex flex-wrap gap-1.5" data-tool-images="">
+										{images.map((img) => (
+											<AttachmentImage
+												key={img.index}
+												pid={pid}
+												entryId={entry.id}
+												index={img.index}
+											/>
+										))}
+									</div>
+								) : null}
+							</div>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			/* Image-generation calls get the progress card; every other tool
 			   keeps the plain one-line row. Picture-bearing `read` (or other
 			   non-generator) calls render their full attachment images directly
@@ -395,6 +476,7 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 					) : null}
 				</ToolRow>
 			);
+		}
 		case "notice":
 			/* An inbound Team Bridge card keeps its receipt line and, on a relay
 			   that can answer bodies, gains the body panel under it. Standalone
@@ -429,6 +511,24 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 				const hasBody = entry.text.trim().length > 0;
 				return (
 					<CalmReceiptBar label={barLabel} dataKind="job">
+						{hasBody ? (
+							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+								<bdi dir="auto">{entry.text}</bdi>
+							</p>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
+			if (!insideGroup && isCalmWakeNotice(entry)) {
+				const wakeLabel = messageRuntime.t("relay.transcript.label.wake");
+				const wakeSummary = cleanReceiptSender(entry.text);
+				const barLabel =
+					wakeSummary && wakeSummary.toLowerCase() !== wakeLabel.toLowerCase()
+						? `${wakeLabel} · ${wakeSummary}`
+						: wakeLabel;
+				const hasBody = entry.text.trim().length > 0;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="wake">
 						{hasBody ? (
 							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
 								<bdi dir="auto">{entry.text}</bdi>

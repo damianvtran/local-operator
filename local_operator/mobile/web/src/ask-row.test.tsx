@@ -141,4 +141,106 @@ describe("AskRow", () => {
 		expect(screen.getByText("What the agent was told")).toBeTruthy();
 		expect(screen.getByText(/Proceed without it/)).toBeTruthy();
 	});
+
+	it("renders ask_timeout as a bordered card with questions, clock badge, formatted notice, and accessible disclosure", () => {
+		const { container } = render(
+			<AskRow
+				entry={entry({
+					kind: "ask_timeout",
+					text: 'a-745e · "Which region?" — Timed out after 15m',
+					details: {
+						ask_id: "a-745e",
+						status: "timed_out",
+						severity: "warning",
+						waited_s: 900,
+						urgent: false,
+						lapsed_while_stopped: true,
+						questions: [
+							{
+								id: "q1",
+								question: "Which region should we deploy to?",
+								options: [],
+								multi: false,
+								secret: false,
+								persist: false,
+							},
+							{
+								id: "q2",
+								question: "Enable canary rollout?",
+								options: [],
+								multi: false,
+								secret: false,
+								persist: false,
+							},
+						],
+						text: "Proceed without user input using us-east-1.",
+					},
+				})}
+			/>,
+		);
+
+		const card = screen.getByTestId("ask-row");
+		expect(card.getAttribute("data-ask-id")).toBe("a-745e");
+		expect(card.getAttribute("data-ask-status")).toBe("timed_out");
+		expect(card.hasAttribute("data-ask-timeout-card")).toBe(true);
+		expect(card.className).toContain("rounded-lg");
+		expect(card.className).toContain("border");
+		expect(card.className).toContain("border-hairline");
+		expect(card.className).toContain("bg-surface/50");
+
+		// Original questions render in prominent medium primary ink wrapped in <bdi dir="auto">.
+		const questionBdis = [
+			...container.querySelectorAll('[data-ask-timeout-questions] bdi[dir="auto"]'),
+		];
+		expect(questionBdis.map((el) => el.textContent)).toEqual([
+			"Which region should we deploy to?",
+			"Enable canary rollout?",
+		]);
+		expect(screen.getByText("1/2")).toBeTruthy();
+		expect(screen.getByText("2/2")).toBeTruthy();
+
+		// Timed-out badge carries the localized warning copy + clock SVG beside formatted entry.text.
+		const badge = container.querySelector<HTMLElement>("[data-ask-timeout-badge]")!;
+		expect(badge.textContent).toContain("Timed out");
+		expect(badge.querySelector("svg")).not.toBeNull();
+		expect(screen.getByText('a-745e · "Which region?" — Timed out after 15m')).toBeTruthy();
+
+		// Expandable "What the agent was told" button meets 44px touch floor, carries inline chevron and focus-visible ring.
+		const toggle = screen.getByRole("button");
+		expect(toggle.className).toContain("min-h-11");
+		expect(toggle.className).toContain("focus-visible:outline-accent");
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(toggle.querySelector("[data-tool-group-chevron] svg")).not.toBeNull();
+		expect(screen.queryByText(/Proceed without user input/)).toBeNull();
+
+		fireEvent.click(toggle);
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(
+			container.querySelector('[data-ask-timeout-told] bdi[dir="auto"]')?.textContent,
+		).toBe("Proceed without user input using us-east-1.");
+	});
+
+	it("omits empty question block and empty disclosure on minimal ask_timeout rows", () => {
+		const { container } = render(
+			<AskRow
+				entry={entry({
+					kind: "ask_timeout",
+					text: "a-0001 — Timed out after 5m",
+					details: {
+						ask_id: "a-0001",
+						status: "timed_out",
+						severity: "warning",
+						waited_s: 300,
+						urgent: false,
+						questions: [],
+						text: "",
+					},
+				})}
+			/>,
+		);
+		expect(container.querySelector("[data-ask-timeout-questions]")).toBeNull();
+		expect(screen.queryByRole("button")).toBeNull();
+		expect(screen.getByText("Timed out")).toBeTruthy();
+		expect(screen.getByText("a-0001 — Timed out after 5m")).toBeTruthy();
+	});
 });

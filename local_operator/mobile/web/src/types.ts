@@ -124,11 +124,13 @@ export interface TranscriptEntryDetails {
 	   ask's key and never its prompt); for an `ask_response` it is the injected
 	   response text. The phone shows it as such rather than paraphrasing it. */
 	text?: string;
-	/* The `ask_timeout` row's own facts: how long the ask waited, and whether it
+	/* The `ask_timeout` row's own facts: how long the ask waited, whether it
 	   was urgent (which changes what the model was told to do, not what the user
-	   reads). `text` is the notice verbatim for both kinds. */
+	   reads), and whether the deadline elapsed while the runtime was stopped.
+	   `text` is the notice verbatim for both kinds. */
 	waited_s?: number;
 	urgent?: boolean;
+	lapsed_while_stopped?: boolean;
 	/* A `bridge` (Team Bridge) tool row's facts, composed server-side by the
 	   shared `harness/rows.py::bridge_row` so the phone, desktop and TUI say the
 	   same thing about one call. Absent on a frame whose details were shed;

@@ -640,6 +640,22 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
         # At call start the running verb; the settle arms below repaint it
         # from the result's details (`_settled_bridge_summary`).
         return _bridge_summary(args, None) or tool_name
+    if tool_name == "ask":
+        # Extract the first non-empty question prompt so Relay/Mobile rows show
+        # what was asked instead of raw `questions=[...]` or `timeout=45m`.
+        raw_questions = args.get("questions")
+        if isinstance(raw_questions, (list, tuple)):
+            for item in raw_questions:
+                if isinstance(item, Mapping):
+                    q_text = item.get("question")
+                    if isinstance(q_text, str) and q_text.strip():
+                        return _compact(q_text, 80)
+        direct_q = args.get("question")
+        if isinstance(direct_q, str) and direct_q.strip():
+            return _compact(direct_q, 80)
+        # Never leak raw `timeout=45m` or `questions=[...]` through the generic
+        # first-key fallback when no readable question is present.
+        return tool_name
     for key in ("path", "file_path", "file", "command", "pattern", "query", "url"):
         value = args.get(key)
         if isinstance(value, str) and value:
@@ -2067,6 +2083,12 @@ def fold_messages_to_entries(
                 # the same ``ask_id``), which is invisible in a notice's words.
                 details = message.details or {}
                 text, severity = ask_timeout_notice(details)
+                raw_questions = details.get("questions")
+                projected_questions = (
+                    [dict(q) for q in raw_questions if isinstance(q, Mapping)]
+                    if isinstance(raw_questions, (list, tuple))
+                    else []
+                )
                 entries.append(
                     TranscriptEntry(
                         id=message.id,
@@ -2077,6 +2099,8 @@ def fold_messages_to_entries(
                             "status": "timed_out",
                             "waited_s": int(details.get("waited_s") or 0),
                             "urgent": bool(details.get("urgent")),
+                            "lapsed_while_stopped": bool(details.get("lapsed_while_stopped")),
+                            "questions": projected_questions,
                             "text": str(details.get("text") or ""),
                             "severity": severity,
                         },

@@ -122,13 +122,8 @@ describe("rows the phone used to drop entirely", () => {
 		expect(glyphOf("an ordinary receipt")).toBe("·");
 	});
 
-	it("gives a wake receipt its own affordance instead of an anonymous line", () => {
-		/* Design D3 / review MINOR-1: `notice_kind: "wake"` was emitted and
-		   typed but read by NO component, so the row rendered exactly as it
-		   did before the field existed — a typed-but-unread field is worse
-		   than none. A wake is a receipt the user scheduled, so it takes a
-		   neutral clock rather than alarm ink. */
-		render(
+	it("gives a standalone wake receipt a calm disclosure affordance instead of a raw glyph line", () => {
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[
@@ -141,10 +136,15 @@ describe("rows the phone used to drop entirely", () => {
 			/>,
 		);
 
-		const row = screen.getByText("w-9 (1, every 6h) — Check the deploy pipeline");
-		expect(row.parentElement?.textContent?.trimStart()[0]).toBe("○");
-		// Not dressed as a failure: the user asked for this to fire.
-		expect(row.parentElement?.className).not.toContain("text-danger");
+		const trigger = container.querySelector<HTMLButtonElement>('[data-calm-receipt="wake"] > button')!;
+		expect(trigger).not.toBeNull();
+		expect(trigger.textContent).toBe("Wake · w-9 (1, every 6h) — Check the deploy pipeline");
+		expect(trigger.textContent).not.toContain("○");
+		expect(trigger.className).not.toContain("text-danger");
+		fireEvent.click(trigger);
+		expect(
+			container.querySelector('[data-calm-receipt-body] bdi[dir="auto"]')?.textContent,
+		).toBe("w-9 (1, every 6h) — Check the deploy pipeline");
 	});
 
 	it("inks an explicit `info` notice the same as an unmarked one", () => {
@@ -179,30 +179,39 @@ describe("rows the phone used to drop entirely", () => {
 		   (21.6→29.1px) — worst on the highest-severity rows. `w-4 text-center
 		   font-mono` is the column recipe `tool-row.tsx` already uses; asserted
 		   as classes because jsdom has no layout engine, with the measured
-		   spread (7.6px → 0.0px) recorded on the PR. */
-		render(
+		   spread (7.6px → 0.0px) recorded on the PR. Grouped wakes keep their
+		   `○` glyph inside the expanded quiet group. */
+		const { container } = render(
 			<Transcript
 				pid="1"
 				entries={[
 					entry({ id: "a", text: "compaction failed", details: { severity: "error" } }),
 					entry({ id: "b", text: "compaction skipped", details: { severity: "warning" } }),
 					entry({ id: "c", text: "an ordinary receipt" }),
-					entry({ id: "d", text: "a wake fired", details: { notice_kind: "wake" } }),
+					entry({ id: "d", text: "first wake fired", details: { notice_kind: "wake" } }),
+					entry({ id: "e", text: "second wake fired", details: { notice_kind: "wake" } }),
 				]}
 			/>,
 		);
+
+		const groupBtn = container.querySelector<HTMLButtonElement>(
+			"[data-condense-header], [data-quiet-group] > button",
+		)!;
+		expect(groupBtn).not.toBeNull();
+		fireEvent.click(groupBtn);
 
 		for (const text of [
 			"compaction failed",
 			"compaction skipped",
 			"an ordinary receipt",
-			"a wake fired",
+			"first wake fired",
 		]) {
 			const marker = screen.getByText(text).parentElement?.firstElementChild;
 			expect(marker?.className).toContain("w-4");
 			expect(marker?.className).toContain("text-center");
 			expect(marker?.className).toContain("font-mono");
 		}
+		expect(screen.getByText("first wake fired").parentElement?.textContent?.trimStart()[0]).toBe("○");
 	});
 });
 

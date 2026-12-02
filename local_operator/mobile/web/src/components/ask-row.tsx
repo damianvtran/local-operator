@@ -23,10 +23,11 @@
  * the agent, not to the reader, and a user who saw it unlabelled would read it
  * as advice to themselves.
  */
-import { useState } from "react";
+import { useId, useState } from "react";
 import { cn } from "../lib/cn";
 import { messageRuntime } from "../store";
 import type { TranscriptEntry } from "../types";
+import { InlineChevron } from "./condense-rows";
 
 const GLYPH: Record<string, string> = {
 	answered: "✓",
@@ -35,15 +36,114 @@ const GLYPH: Record<string, string> = {
 	timed_out: "!",
 };
 
+/** Inline Lucide `clock` (ISC) matching the relay's zero-icon-dependency convention. */
+function ClockIcon() {
+	return (
+		<svg
+			width={12}
+			height={12}
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="2"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			focusable="false"
+			className="pointer-events-none shrink-0"
+		>
+			<circle cx="12" cy="12" r="10" />
+			<polyline points="12 6 12 12 16 14" />
+		</svg>
+	);
+}
+
 export function AskRow({ entry }: { entry: TranscriptEntry }) {
 	const [open, setOpen] = useState(false);
+	const detailId = useId();
+	const details = entry.details ?? {};
 	const timeout = entry.kind === "ask_timeout";
-	const status = String(entry.details.status || (timeout ? "timed_out" : "answered"));
+	const status = String(details.status || (timeout ? "timed_out" : "answered"));
+	const detail = timeout ? String(details.text || "").trim() : "";
+
+	if (timeout) {
+		const timeoutQuestions = (Array.isArray(details.questions) ? details.questions : [])
+			.map((q) => String(q?.question || "").trim())
+			.filter((q) => q !== "");
+		return (
+			<div
+				data-testid="ask-row"
+				data-ask-id={details.ask_id}
+				data-ask-status={status}
+				data-ask-timeout-card=""
+				className="flex min-w-0 flex-col gap-2 rounded-lg border border-hairline bg-surface/50 px-3 py-2.5"
+			>
+				{timeoutQuestions.length > 0 ? (
+					<div className="flex flex-col gap-1" data-ask-timeout-questions="">
+						{timeoutQuestions.map((question, index) => (
+							<div key={index} className="flex items-baseline gap-2">
+								{timeoutQuestions.length > 1 ? (
+									<span className="shrink-0 font-mono text-mono-sm text-ink-dim">
+										{index + 1}/{timeoutQuestions.length}
+									</span>
+								) : null}
+								<p className="min-w-0 flex-1 text-body-sm font-medium text-ink break-words whitespace-pre-line">
+									<bdi dir="auto">{question}</bdi>
+								</p>
+							</div>
+						))}
+					</div>
+				) : null}
+				<div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+					<span
+						data-ask-timeout-badge=""
+						className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-warning-border/40 bg-warning-wash px-1.5 py-0.5 text-meta font-medium text-warning"
+					>
+						<ClockIcon />
+						<span>{messageRuntime.t("relay.asks.card.timed_out_badge")}</span>
+					</span>
+					{entry.text ? (
+						<span className="min-w-0 flex-1 text-meta text-ink-muted break-words">
+							<bdi dir="auto">{entry.text}</bdi>
+						</span>
+					) : null}
+				</div>
+				{detail ? (
+					<div className="border-t border-hairline/60 pt-1">
+						<button
+							type="button"
+							aria-expanded={open}
+							aria-controls={detailId}
+							onClick={() => setOpen((was) => !was)}
+							className="group -mx-1.5 -mb-1 flex min-h-11 w-[calc(100%+0.75rem)] items-center gap-1.5 rounded-md px-1.5 py-2 text-start text-meta text-ink-dim transition-colors select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+						>
+							<span className="min-w-0 truncate">{messageRuntime.t("relay.asks.row.told")}</span>
+							<InlineChevron
+								open={open}
+								className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"
+							/>
+						</button>
+						{open ? (
+							<div
+								id={detailId}
+								data-ask-timeout-told=""
+								className="mt-1.5 border-s border-hairline ps-2.5 py-0.5"
+							>
+								<p className="text-body-sm text-ink-muted whitespace-pre-wrap break-words">
+									<bdi dir="auto">{detail}</bdi>
+								</p>
+							</div>
+						) : null}
+					</div>
+				) : null}
+			</div>
+		);
+	}
+
 	const pairs = pairAnswers(entry);
-	const detail = timeout ? String(entry.details.text || "") : "";
-	const hasDetails = pairs.length > 0 || detail !== "";
+	const hasDetails = pairs.length > 0;
 	const tone =
-		entry.details.severity === "warning"
+		details.severity === "warning"
 			? "text-warning"
 			: status === "declined"
 				? "text-ink-muted"
@@ -52,7 +152,7 @@ export function AskRow({ entry }: { entry: TranscriptEntry }) {
 	return (
 		<div
 			data-testid="ask-row"
-			data-ask-id={entry.details.ask_id}
+			data-ask-id={details.ask_id}
 			data-ask-status={status}
 			className="rounded-sm bg-surface px-1.5"
 		>
@@ -82,16 +182,6 @@ export function AskRow({ entry }: { entry: TranscriptEntry }) {
 								</div>
 							))}
 						</dl>
-					) : null}
-					{detail ? (
-						<div className="flex flex-col gap-1">
-							<span className="text-meta text-ink-dim">
-				{messageRuntime.t("relay.asks.row.told")}
-			</span>
-							<p className="text-body-sm text-ink-muted whitespace-pre-wrap break-words">
-								{detail}
-							</p>
-						</div>
 					) : null}
 				</div>
 			) : null}

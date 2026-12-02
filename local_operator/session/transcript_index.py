@@ -225,7 +225,11 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: ``Message from <sender>`` directly from persisted condensed history.
 #: Discards v11 caches on rebuild while preserving ``naming`` via
 #: ``preserved_naming``.
-TRANSCRIPT_INDEX_VERSION = 12
+#: 13: keeps ``ask_response`` and ``ask_timeout`` visible outside collapsed
+#: tool groups via ``stays_visible_while_collapsed`` (matching Desktop
+#: ``turn-collapse-model.ts``). Discards v12 caches on rebuild while preserving
+#: ``naming`` via ``preserved_naming``.
+TRANSCRIPT_INDEX_VERSION = 13
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024

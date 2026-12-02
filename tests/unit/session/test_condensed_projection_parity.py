@@ -41,6 +41,7 @@ from local_operator.session.condensed_projection import (
     quiet_group_clause_facts,
     quiet_group_of_segment,
     quiet_groups_of,
+    stays_visible_while_collapsed,
     tool_op,
     visible_records,
 )
@@ -2043,3 +2044,61 @@ def test_single_receipt_sender_projection_and_round_trip() -> None:
             assert serialized["receipt_sender"] == expected
         restored = CondensedSegmentSummary.from_dict(serialized)
         assert restored.receipt_sender == expected
+
+
+def test_stays_visible_while_collapsed_pins_ask_response_and_ask_timeout() -> None:
+    """Ask answers and deadline notices stay visible outside collapsed groups."""
+    ask_timeout = CondenseRecord(
+        kind="ask_timeout",
+        id="at-1",
+        ts=float(_TS + 2),
+        text="Timed out after 10m",
+        level="warning",
+    )
+    ask_response = CondenseRecord(
+        kind="ask_response",
+        id="ar-1",
+        ts=float(_TS + 4),
+        text="Answered — the agent was told",
+        level="info",
+    )
+    assert stays_visible_while_collapsed(ask_timeout) is True
+    assert stays_visible_while_collapsed(ask_response) is True
+
+    records = [
+        CondenseRecord(kind="user", id="u-0", ts=float(_TS), text="Deploy"),
+        _fold_tool("t-1", 1, "read"),
+        ask_timeout,
+        _fold_tool("t-2", 3, "bash"),
+        ask_response,
+        _fold_tool("t-3", 5, "bash"),
+        CondenseRecord(
+            kind="assistant",
+            id="a-0",
+            ts=float(_TS + 6),
+            text="Done.",
+            streaming=False,
+            stop_reason="stop",
+        ),
+    ]
+    rows = build_rows(records)
+    plan = collapse_plan(rows, live=False, mode="by-turn")
+    hidden = {
+        row.record.id
+        for run in plan.runs
+        for seg in run.segments
+        if seg.collapsed
+        for row in seg.rows
+    }
+    visible = [r.record.id for r in rows if r.record.id not in hidden]
+    assert "at-1" in visible
+    assert "ar-1" in visible
+    assert "t-1" in hidden and "t-2" in hidden and "t-3" in hidden
+
+    # Quiet groups also split across ask_timeout / ask_response (never swallowing them).
+    peer_with_timeout = [
+        CondenseRecord(kind="peer", id="p-1", ts=float(_TS), body="hi", sender=PeerSender()),
+        ask_timeout,
+        CondenseRecord(kind="peer", id="p-2", ts=float(_TS + 3), body="hey", sender=PeerSender()),
+    ]
+    assert quiet_groups_of(peer_with_timeout) == []

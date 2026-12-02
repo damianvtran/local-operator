@@ -336,6 +336,109 @@ function BridgeExpansion({ entry, facts }: { entry: TranscriptEntry; facts: Brid
 	);
 }
 
+/** Whether a tool entry carries expandable detail content (shared with calm standalone disclosures). */
+export function hasToolRowDetails(entry: TranscriptEntry): boolean {
+	const isDiffFirst =
+		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) &&
+		entry.details.diff != null;
+	const bridge = entry.tool_name.toLowerCase() === BRIDGE_TOOL;
+	const facts = bridgeFacts(entry);
+	const shownArgs = bridge ? bridgeRestArgs(entry) : entry.details.args;
+	return Boolean(
+		(bridge && (facts != null || bridgeBody(entry) !== "")) ||
+			entry.intent ||
+			entry.details.output ||
+			entry.details.diff ||
+			entry.error ||
+			(!isDiffFirst && shownArgs),
+	);
+}
+
+/** Expandable tool detail body (intent, error, args, diff, output) shared by `<ToolRow>` and calm standalone `ask` bars. */
+export function ToolRowDetails({
+	entry,
+	className,
+}: {
+	entry: TranscriptEntry;
+	className?: string;
+}) {
+	const isDiffFirst =
+		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) &&
+		entry.details.diff != null;
+	const bridge = entry.tool_name.toLowerCase() === BRIDGE_TOOL;
+	const facts = bridgeFacts(entry);
+	const shownArgs = bridge ? bridgeRestArgs(entry) : entry.details.args;
+	return (
+		/* Cap the WHOLE expansion, not just its blocks: intent + error +
+		   args + diff + output stack, and unbounded they could still
+		   fill the viewport. The expansion scrolls as one region. */
+		<div className={cn("lo-scroll flex max-h-96 flex-col gap-1.5 overflow-y-auto", className)}>
+			{entry.intent ? (
+				<p className="text-body-sm text-ink-muted">
+					{entry.intent}
+				</p>
+			) : null}
+			{entry.error && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
+				/* A bridge row whose daemon sentence states the refusal does
+				   not repeat it in a raw red line above - that line led the
+				   panel with a `bcv_` id (design D2 / QA Q2). Without a
+				   sentence the error still shows, id-scrubbed. */
+				<p className="text-body-sm text-danger">
+					{bridge ? scrubBridgeIds(entry.error) : entry.error}
+				</p>
+			) : null}
+			{bridge ? <BridgeExpansion entry={entry} facts={facts} /> : null}
+			{shownArgs && !isDiffFirst ? (
+				/* Hidden for write/edit: their args ARE the content the diff
+				   already shows, so the payload would be redundant (the
+				   TUI expands these to the diff alone). max-h + scroll:
+				   an UNBOUNDED args block renders its full height and
+				   fills the screen with the sunken ground. */
+				<div dir="ltr" className="lo-scroll max-h-40 overflow-y-auto rounded-sm bg-sunken p-2">
+					{toLines(shownArgs).map((line, i) => {
+						const sep = line.indexOf(":");
+						return (
+							<div
+								key={i}
+								className="font-mono text-mono-sm"
+							>
+								{sep > 0 ? (
+									<>
+										<span className="text-ink-dim">
+											{line.slice(0, sep)}:
+										</span>
+										<span className="text-ink-muted">
+											{line.slice(sep + 1)}
+										</span>
+									</>
+								) : (
+									<span className="text-ink-muted">
+										{line}
+									</span>
+								)}
+							</div>
+						);
+					})}
+				</div>
+			) : null}
+			{entry.details.diff ? (
+				<DiffBlock diff={entry.details.diff} />
+			) : null}
+			{entry.details.output && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
+				/* Same rule for the raw output on a bridge row: the tool's
+				   text is the refusal/receipt the sentence already states,
+				   and it interpolates conversation ids. Shown (scrubbed) only
+				   when there is no sentence. */
+				<pre dir="ltr" className="lo-scroll max-h-48 overflow-auto rounded-sm bg-sunken p-2 font-mono text-mono-sm whitespace-pre-wrap text-ink-muted">
+					{bridge
+						? toLines(entry.details.output).join("\n").replace(BRIDGE_ID, "…")
+						: toLines(entry.details.output).join("\n")}
+				</pre>
+			) : null}
+		</div>
+	);
+}
+
 export function ToolRow({
 	entry,
 	children,
@@ -375,22 +478,10 @@ export function ToolRow({
 	   carried by glyph ink alone; the glyph is dim like composing's for the same
 	   reason. */
 	const queued = entry.tool_state === "queued";
-	const isDiffFirst =
-		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) &&
-		entry.details.diff != null;
 	const bridge = entry.tool_name.toLowerCase() === BRIDGE_TOOL;
 	const facts = bridgeFacts(entry);
 	const outcome = bridge ? bridgeOutcome(facts, bridgeCopy(entry)) : null;
-	/* The bridge row swaps the full args dict for the args it does not already
-	   say in words; every other tool keeps its args block exactly as before. */
-	const shownArgs = bridge ? bridgeRestArgs(entry) : entry.details.args;
-	const hasDetails =
-		(bridge && (facts != null || bridgeBody(entry) !== "")) ||
-		entry.intent ||
-		entry.details.output ||
-		entry.details.diff ||
-		entry.error ||
-		(!isDiffFirst && shownArgs);
+	const hasDetails = hasToolRowDetails(entry);
 
 	return (
 		<div
@@ -539,73 +630,7 @@ export function ToolRow({
 			</button>
 			{children}
 			{open && hasDetails ? (
-				/* Cap the WHOLE expansion, not just its blocks: intent + error +
-				   args + diff + output stack, and unbounded they could still
-				   fill the viewport. The expansion scrolls as one region. */
-				<div className="lo-scroll flex max-h-96 flex-col gap-1.5 overflow-y-auto pb-1 ps-6">
-					{entry.intent ? (
-						<p className="text-body-sm text-ink-muted">
-							{entry.intent}
-						</p>
-					) : null}
-					{entry.error && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
-						/* A bridge row whose daemon sentence states the refusal does
-						   not repeat it in a raw red line above - that line led the
-						   panel with a `bcv_` id (design D2 / QA Q2). Without a
-						   sentence the error still shows, id-scrubbed. */
-						<p className="text-body-sm text-danger">
-							{bridge ? scrubBridgeIds(entry.error) : entry.error}
-						</p>
-					) : null}
-					{bridge ? <BridgeExpansion entry={entry} facts={facts} /> : null}
-					{shownArgs && !isDiffFirst ? (
-						/* Hidden for write/edit: their args ARE the content the diff
-						   already shows, so the payload would be redundant (the
-						   TUI expands these to the diff alone). max-h + scroll:
-						   an UNBOUNDED args block renders its full height and
-						   fills the screen with the sunken ground. */
-						<div dir="ltr" className="lo-scroll max-h-40 overflow-y-auto rounded-sm bg-sunken p-2">
-							{toLines(shownArgs).map((line, i) => {
-								const sep = line.indexOf(":");
-								return (
-									<div
-										key={i}
-										className="font-mono text-mono-sm"
-									>
-										{sep > 0 ? (
-											<>
-												<span className="text-ink-dim">
-													{line.slice(0, sep)}:
-												</span>
-												<span className="text-ink-muted">
-													{line.slice(sep + 1)}
-												</span>
-											</>
-										) : (
-											<span className="text-ink-muted">
-												{line}
-											</span>
-										)}
-									</div>
-								);
-							})}
-						</div>
-					) : null}
-					{entry.details.diff ? (
-						<DiffBlock diff={entry.details.diff} />
-					) : null}
-					{entry.details.output && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
-						/* Same rule for the raw output on a bridge row: the tool's
-						   text is the refusal/receipt the sentence already states,
-						   and it interpolates conversation ids. Shown (scrubbed) only
-						   when there is no sentence. */
-						<pre dir="ltr" className="lo-scroll max-h-48 overflow-auto rounded-sm bg-sunken p-2 font-mono text-mono-sm whitespace-pre-wrap text-ink-muted">
-							{bridge
-								? toLines(entry.details.output).join("\n").replace(BRIDGE_ID, "…")
-								: toLines(entry.details.output).join("\n")}
-						</pre>
-					) : null}
-				</div>
+				<ToolRowDetails entry={entry} className="pb-1 ps-6" />
 			) : null}
 		</div>
 	);
