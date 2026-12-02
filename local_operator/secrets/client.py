@@ -457,10 +457,16 @@ def ensure_broker(
         # that has already given up is a side effect nobody waits for.
         if _expired(deadline):
             return False
-        _record_spawn(base, _spawn_broker(base))
+        proc = _spawn_broker(base)
+        _record_spawn(base, proc.pid)
         while time.monotonic() < poll_until:
             if _alive(base, deadline):
                 return True
+            # A missing socket alone says nothing about a slow starter. Only
+            # our own failed child is terminal; ping once more because another
+            # daemon may have bound the socket between the ping and poll.
+            if proc.poll() not in (None, 0):
+                return _alive(base, deadline)
             _pause(_LOCK_POLL_S, poll_until)
         return False
     finally:
@@ -679,7 +685,7 @@ def settle_spawned_broker(
     return SpawnedBrokerStop("stopped", live)
 
 
-def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> int:
+def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> subprocess.Popen[bytes]:
     """Launch a detached broker process.
 
     ``start_new_session`` detaches it from this process group so the daemon
@@ -754,10 +760,7 @@ def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> int:
             env=environment,
             close_fds=True,
         )
-    # The pid is the spawn's receipt (``_record_spawn``). The ``Popen`` object
-    # itself is still dropped, exactly as before: the daemon is detached and
-    # is never waited on by its starter.
-    return process.pid
+    return process
 
 
 def _broker_identity(base: Path | None) -> tuple[str, str | None]:

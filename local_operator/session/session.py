@@ -4224,6 +4224,7 @@ class Session:
         transcript: Transcript,
         *,
         session_id: str | None = None,
+        construction_tools: frozenset[str] | None = None,
         agent_id: str = "main",
         convert_to_llm: Callable[[list[AgentMessage]], list[Message]] | None = None,
         compaction_settings: Any | None = None,
@@ -5388,6 +5389,7 @@ class Session:
         #: Set through :meth:`set_tool_inventory` by a host that needs a BOUNDED
         #: runtime rather than a trusted one — an unattended compliance worker
         #: that must reach its screening tools and nothing else.
+        self._construction_tools = construction_tools
         self._declared_tools: frozenset[str] | None = None
         #: Whether the bounded wait for declared/preloaded MCP servers has
         #: SUCCEEDED (``session/declared_mcp_ready.py``). Once per session: the
@@ -7885,6 +7887,13 @@ class Session:
         try:
             from local_operator.tools.registry import create_tools
 
+            # Capability arrivals rerun these same builders. Do not probe a
+            # provider for an excluded tool, even before the SDK has applied
+            # its post-attachment declaration and approval policy.
+            if self._construction_tools is not None:
+                names = [name for name in names if name in self._construction_tools]
+            if not names:
+                return
             capability = create_tools(self._build_tool_context(), enabled=names)
         except Exception:  # tooling must never break session construction
             return

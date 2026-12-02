@@ -720,3 +720,28 @@ async def test_session_without_append_only_state_keeps_system_blocks_frozen_fals
     body = AnthropicClient()._build_body(stream.requests[0])
     # Legacy 4-block non-frozen behavior: blocks 0 and 1 marked, blocks 2 and 3 unmarked
     assert [i for i, b in enumerate(body["system"]) if "cache_control" in b] == [0, 1]
+
+
+def test_last_heading_fallback_shares_exact_multiround_prefix() -> None:
+    preamble = "π" * _REUSABLE_PREFIX_MIN_CHARS + "\r\n\r\n# Job\r\nBrief\r\n\r\n"
+    for suffix in ("## This round\n1", "## This round\n2"):
+        text = preamble + suffix
+        assert _split_reusable_prefix(text) == (preamble, suffix)
+        # A rule still wins, even with an eligible later heading.
+        primary = preamble + "---\n"
+        assert _split_reusable_prefix(primary + "\n" + suffix) == (primary, "\n" + suffix)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "\n\n### Sub",
+        "\n## Adjacent",
+        "\n\n ## Indented",
+        "\n```\n\n## Example\n```",
+        "\n~~~\n\n# Example\n~~~",
+    ],
+)
+def test_heading_fallback_ignores_nonsection_boundaries(tail: str) -> None:
+    assert _split_reusable_prefix("x" * _REUSABLE_PREFIX_MIN_CHARS + tail) is None
+    assert _split_reusable_prefix("short\n\n## Next\ninput") is None
