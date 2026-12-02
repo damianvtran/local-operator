@@ -18,6 +18,7 @@ as well as the createIf semantics.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from pathlib import Path
 
 from local_operator.harness.types import ToolContext
@@ -71,19 +72,67 @@ def _installs_runtime_on_context(node: ast.stmt) -> bool:
     )
 
 
-def _builds_tool_table(node: ast.stmt) -> bool:
-    """`tools = create_tools(tool_context)` as a direct statement."""
+def _iter_immediate_stmts(node: ast.stmt) -> Iterator[ast.stmt]:
+    """Yield ``node`` and control-flow descendants in the same function scope.
 
-    if not isinstance(node, ast.Assign):
+    Descends into compound control-flow blocks (``if``/``else``, ``try``,
+    ``with``, loops, ``match``) without entering nested ``def``/``class``
+    definitions, so a nested helper cannot satisfy or mask ``_prepare``'s
+    execution order.
+    """
+
+    yield node
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.stmt):
+            yield from _iter_immediate_stmts(child)
+        elif isinstance(child, (ast.ExceptHandler, ast.match_case)):
+            for sub in child.body:
+                yield from _iter_immediate_stmts(sub)
+
+
+def _expr_calls_create_tools(expr: ast.expr) -> bool:
+    """Return True iff ``expr`` eagerly invokes ``create_tools(...)``."""
+
+    if isinstance(expr, (ast.Lambda, ast.GeneratorExp)):
         return False
-    targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-    value = node.value
-    return (
-        "tools" in targets
-        and isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Name)
-        and value.func.id == "create_tools"
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "create_tools"
+    ):
+        return True
+    return any(
+        _expr_calls_create_tools(child)
+        for child in ast.iter_child_nodes(expr)
+        if isinstance(child, ast.expr)
     )
+
+
+def _is_direct_tool_table_build(node: ast.stmt) -> bool:
+    """`tools = create_tools(tool_context, ...)` as a single assignment."""
+
+    if isinstance(node, ast.Assign):
+        targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        value: ast.expr | None = node.value
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        targets = [node.target.id]
+        value = node.value
+    else:
+        return False
+    return "tools" in targets and value is not None and _expr_calls_create_tools(value)
+
+
+def _builds_tool_table(node: ast.stmt) -> bool:
+    """Return True if ``node`` builds ``tools = create_tools(...)`` in scope.
+
+    Matches both direct assignments and conditional/branched assignments inside
+    control-flow blocks (for example ``if construction_tools is None: ...``),
+    while ignoring nested ``def``/``class`` definitions.
+    """
+
+    return any(_is_direct_tool_table_build(stmt) for stmt in _iter_immediate_stmts(node))
 
 
 def test_runtime_is_resolved_before_the_tool_table_is_built() -> None:
@@ -132,3 +181,34 @@ def test_create_if_needs_presence_only() -> None:
     offered = build_bridge_tool(ToolContext(bridge_runtime=object()))
     assert offered is not None
     assert offered.name == "bridge"
+
+
+def test_builds_tool_table_matches_branched_builds_and_ignores_nested_defs() -> None:
+    """Pin the AST matcher: branched calls count; nested defs do not."""
+
+    direct = ast.parse("tools = create_tools(tool_context)").body[0]
+    branched = ast.parse(
+        "if construction_tools is None:\n"
+        "    tools = create_tools(tool_context)\n"
+        "else:\n"
+        "    tools = create_tools(tool_context, enabled=enabled)\n"
+    ).body[0]
+    nested_def = ast.parse("def helper():\n    tools = create_tools(tool_context)\n").body[0]
+    reordered = ast.parse(
+        "def _prepare():\n"
+        "    if construction_tools is None:\n"
+        "        tools = create_tools(tool_context)\n"
+        "    bridge_runtime = bridge_runtime_for_session()\n"
+        "    tool_context.bridge_runtime = bridge_runtime\n"
+    ).body[0]
+    assert isinstance(reordered, ast.FunctionDef)
+
+    assert _builds_tool_table(direct)
+    assert _builds_tool_table(branched)
+    assert not _builds_tool_table(nested_def)
+
+    runtime_at = _first_index(reordered.body, _assigns_bridge_runtime)
+    context_at = _first_index(reordered.body, _installs_runtime_on_context)
+    tools_at = _first_index(reordered.body, _builds_tool_table)
+    assert tools_at == 0
+    assert not (runtime_at < tools_at and context_at < tools_at)
