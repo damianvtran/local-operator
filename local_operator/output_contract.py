@@ -40,6 +40,7 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import TypeForm
 
 from local_operator.harness.types import AgentMessage, FinalResponseCheck, Message
@@ -458,7 +459,8 @@ class OutputContract:
         """
         if self._type_adapter is not None:
             return "- It must validate against this schema (JSON Schema): " + json.dumps(
-                self._type_adapter.json_schema(), separators=_COMPACT_JSON
+                _display_schema(self._type_adapter.json_schema(schema_generator=_DisplayGenerator)),
+                separators=_COMPACT_JSON,
             )
         if self._json_validator is not None:
             return "- It must validate against this schema (JSON Schema): " + json.dumps(
@@ -470,6 +472,67 @@ class OutputContract:
 #: ``json.dumps`` separators for the schema announcement (see
 #: ``OutputContract._schema_announcement``): no padding after ``,``/``:``.
 _COMPACT_JSON = (",", ":")
+
+
+class _GeneratedTitle(str):
+    """Distinguish generated titles even from explicit titles with identical text."""
+
+
+class _DisplayGenerator(GenerateJsonSchema):
+    def get_title_from_name(self, name: str) -> str:
+        return _GeneratedTitle(super().get_title_from_name(name))
+
+
+def _display_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Compact only the announcement. Preserve property order for byte-stable prefixes.
+
+    Raw schemas never enter here. Custom Pydantic hooks can emit arbitrary refs;
+    only ordinary whole-definition references are safe without pointer analysis.
+    """
+
+    def safe(node: Any) -> bool:
+        if isinstance(node, list):
+            return all(safe(v) for v in node)
+        if not isinstance(node, dict):
+            return True
+        return all(
+            k not in {"$dynamicRef", "$id", "$schema"}
+            and (k != "$ref" or isinstance(v, str) and re.fullmatch(r"#/\$defs/[\w.-]+", v))
+            and safe(v)
+            for k, v in node.items()
+        )
+
+    def visit(node: Any, name: str | None = None) -> Any:
+        if not isinstance(node, dict):
+            return node
+        out = dict(node)
+        if (
+            name is not None
+            and isinstance(out.get("title"), _GeneratedTitle)
+            and out["title"] == name.title().replace("_", " ").strip()
+        ):
+            del out["title"]
+        union = out.get("anyOf")
+        if (
+            isinstance(union, list)
+            and len(union) == 2
+            and "type" not in out
+            and union[1] == {"type": "null"}
+            and any(union[0] == {"type": t} for t in ("boolean", "integer", "number", "string"))
+        ):
+            del out["anyOf"]
+            out["type"] = [union[0]["type"], "null"]
+        # Do not descend into literal data (default, enum, examples, etc.).
+        for key in ("properties", "$defs"):
+            if isinstance(out.get(key), dict):
+                out[key] = {
+                    k: visit(v, k if key == "properties" else None) for k, v in out[key].items()
+                }
+        if "items" in out:
+            out["items"] = visit(out["items"])
+        return out
+
+    return visit(schema) if safe(schema) else schema
 
 
 def decode_output(text: str, format: str) -> Any:

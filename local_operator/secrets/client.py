@@ -60,6 +60,7 @@ from local_operator.secrets.errors import (
 )
 from local_operator.secrets.peer import PEER_AUTHENTICATION_SUPPORTED
 from local_operator.secrets.protocol import (
+    BROKER_BIND_REFUSED_EXIT_CODE,
     PROTOCOL_VERSION,
     ROLL_WAIT_S,
     ProtocolError,
@@ -457,10 +458,21 @@ def ensure_broker(
         # that has already given up is a side effect nobody waits for.
         if _expired(deadline):
             return False
-        _record_spawn(base, _spawn_broker(base))
+        proc = _spawn_broker(base)
+        _record_spawn(base, proc.pid)
         while time.monotonic() < poll_until:
             if _alive(base, deadline):
                 return True
+            # Wake on child exit rather than sleeping a full socket poll interval
+            # after a kernel refusal. wait() also reaps our own failed starter.
+            try:
+                status = proc.wait(timeout=max(0, min(_LOCK_POLL_S, poll_until - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                continue
+            if status == BROKER_BIND_REFUSED_EXIT_CODE:
+                return _alive(base, deadline)
+            # Our child is gone, but an earlier starter may still be binding.
+            # Keep checking the socket at its normal cadence until the deadline.
             _pause(_LOCK_POLL_S, poll_until)
         return False
     finally:
@@ -679,7 +691,7 @@ def settle_spawned_broker(
     return SpawnedBrokerStop("stopped", live)
 
 
-def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> int:
+def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> subprocess.Popen[bytes]:
     """Launch a detached broker process.
 
     ``start_new_session`` detaches it from this process group so the daemon
@@ -754,10 +766,7 @@ def _spawn_broker(base: Path | None, extra_args: tuple[str, ...] = ()) -> int:
             env=environment,
             close_fds=True,
         )
-    # The pid is the spawn's receipt (``_record_spawn``). The ``Popen`` object
-    # itself is still dropped, exactly as before: the daemon is detached and
-    # is never waited on by its starter.
-    return process.pid
+    return process
 
 
 def _broker_identity(base: Path | None) -> tuple[str, str | None]:

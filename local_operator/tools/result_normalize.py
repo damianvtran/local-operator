@@ -945,7 +945,7 @@ def shown_urls(text: str, *, tool_name: str = "") -> list[str]:
 # RFC 8259 objects do not carry as data. Keys must look like identifiers
 # (``_FIELD_KEY``); any other shape -- nested hit lists (Brave's
 # ``web.results``), two hit lists, non-search lists such as GitHub issues,
-# arbitrary JSON -- stays JSON.
+# arbitrary JSON -- stays JSON unless it satisfies the reversible record-table grammar below.
 #
 # Constraints: ``url`` values appear byte-equal (a URL is always raw unless
 # it would be ambiguous). A rendering that the markdown pass would itself
@@ -1039,6 +1039,155 @@ def _render_search(parsed: Any) -> str | None:
     return "\n".join(lines)
 
 
+# The first object is the literal row template: every subsequent tuple expands by
+# substituting its raw JSON tokens into that template, including its whitespace.
+# Outer separators and (in a window) both boundary fragments remain literal.
+_TABLE = "JSON records (first object defines columns; following arrays are rows):\n"
+# Work in the existing unreadable-spill inline budget (24k chars; observed
+# fetch windows max 12k). Large documents keep the established spill path
+# instead of allocating a second in-memory token/row representation first.
+_TABLE_MAX_CHARS = 24_000
+_END_TABLE = "\nEnd JSON records.\n"
+_JSON_WS = re.compile(r"[ \t\r\n]*")
+_ROW_DECODER = json.JSONDecoder(
+    object_pairs_hook=_pairs_without_duplicates,
+    parse_float=str,
+    parse_int=str,
+    parse_constant=_reject_constant,
+)
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    # JSON whitespace is ASCII only; the empty match always succeeds.
+    match = _JSON_WS.match(text, pos)
+    assert match is not None
+    return match.end()
+
+
+def _record(text: str, pos: int) -> tuple[int, list[str], list[str]]:
+    """One complete record: skeleton alternating with unmodified value tokens."""
+    start = pos
+    pos = _skip_ws(text, pos + 1)
+    parts: list[str] = []
+    values: list[str] = []
+    seen: set[str] = set()
+    while text[pos] == '"':
+        key, pos = _ROW_DECODER.raw_decode(text, pos)
+        if key in seen:
+            raise _DuplicateKey(key)
+        seen.add(key)
+        pos = _skip_ws(text, pos)
+        if text[pos] != ":":
+            raise ValueError
+        pos = _skip_ws(text, pos + 1)
+        parts.append(text[start:pos])
+        _, end = _ROW_DECODER.raw_decode(text, pos)
+        values.append(text[pos:end])
+        start = end
+        pos = _skip_ws(text, end)
+        if text[pos] == "}":
+            parts.append(text[start : pos + 1])
+            return pos + 1, parts, values
+        if text[pos] != ",":
+            break
+        pos = _skip_ws(text, pos + 1)
+    raise ValueError
+
+
+def _columnar(text: str, *, window: bool = False) -> str:
+    """Accept a whole JSON record array/map or a conservatively framed window.
+
+    Never hunt for objects inside prose/code/quotes. A clipped boundary row
+    is opaque; only complete interior rows may use the template.
+    Each cursor advances monotonically; invalid or differently formatted rows
+    invalidate the entire candidate rather than silently changing the grammar.
+    """
+    original = text
+    if len(text) > _TABLE_MAX_CHARS:
+        return original
+    # Blank lines do not end Markdown indented code; keep the content line verbatim.
+    first_line = next((line for line in text.split("\n") if line.strip()), "")
+    # CommonMark measures indentation in columns, with a tab stop every four.
+    col = 0
+    for ch in first_line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    if col >= 4 or _TABLE in text or _END_TABLE in text:
+        return original
+    prefix, suffix = "", ""
+    if window:
+        # Never search repeatedly from candidate brace positions. Try exactly
+        # one framing; below we prove both cuts are literal fragments of a
+        # known row. An ambiguous cut inside a quoted value normally fails.
+        first, last = text.find("},"), text.rfind("},")
+        if first < 0 or first >= last or "```" in text or "~~~" in text:
+            return original
+        prefix, text, suffix = text[: first + 2], text[first + 2 : last + 2], text[last + 2 :]
+    head = _skip_ws(text, 0)
+    if not window and text[head : head + 1] not in ("[", "{"):
+        return text
+    pos = head if window else head + 1
+    keyed = text[head : head + 1] == ('"' if window else "{")
+    ids: set[str] = set()
+    chunks = [prefix, _TABLE, text[:pos]]
+    template = None
+    try:
+        while True:
+            start = pos
+            pos = _skip_ws(text, pos)
+            chunks.append(text[start:pos])
+            record_start = pos
+            if keyed:
+                if text[pos] != '"':
+                    raise ValueError
+                key, end = _ROW_DECODER.raw_decode(text, pos)
+                if key in ids:
+                    raise _DuplicateKey(key)
+                ids.add(key)
+                end = _skip_ws(text, end)
+                if text[end] != ":":
+                    raise ValueError
+                end = _skip_ws(text, end + 1)
+                chunks.append(text[pos:end])
+                pos = end
+            if text[pos] != "{":
+                raise ValueError
+            end, parts, values = _record(text, pos)
+            if template is None:
+                template = parts
+                if window:
+                    exemplar = text[record_start:end]
+                    if not (exemplar + ",").endswith(prefix) or not exemplar.startswith(
+                        suffix.lstrip(" \t\r\n")
+                    ):
+                        return original
+                chunks.append(text[pos:end])
+            elif parts == template:
+                chunks.extend(("[", ",".join(values), "]"))
+            else:
+                raise ValueError
+            pos = _skip_ws(text, end)
+            chunks.append(text[end : pos + 1])
+            if not window and text[pos] == ("}" if keyed else "]"):
+                if text[pos + 1 :].strip(" \t\r\n"):
+                    raise ValueError
+                chunks.append(text[pos + 1 :])
+                break
+            if text[pos] != ",":
+                raise ValueError
+            pos += 1
+            if window and pos == len(text):
+                break
+    except (IndexError, ValueError, _DuplicateKey, _LossyNumber, RecursionError):
+        return original
+    output = "".join(chunks) + (_END_TABLE + suffix if window else "")
+    return output if len(output) < len(original) else original
+
+
 def _render_page(parsed: Any) -> str | None:
     # ``_is_page_payload``: the ``url`` must be an absolute web URL. A
     # repository file tool's ``{"url": "src/app.py", "content": ...}`` is
@@ -1049,16 +1198,34 @@ def _render_page(parsed: Any) -> str | None:
     if _LONE_SURROGATE.search(content):
         return None  # raw, it could not be sent as UTF-8; JSON keeps the escape
     header = [f"{k}: {_enc(v)}" for k, v in parsed.items() if k != "content"]
+    # Only a declared JSON resource with a genuine offset may expose interior
+    # rows; an arbitrary markdown fetch can contain identical code examples.
+    window = (
+        parsed["url"].split("?", 1)[0].endswith(".json")
+        and type(parsed.get("offset")) is int
+        and parsed["offset"] > 0
+        and type(parsed.get("total_chars")) is int
+        and parsed["offset"] + len(content) <= parsed["total_chars"]
+    )
+    content = _columnar(content, window=window)
     return "\n".join(header) + "\n\n" + content
 
 
 def render_result_text(text: str, *, tool_name: str = "", keep_prose_links: bool = True) -> str:
-    """Render a hit-list or fetched-page JSON result as text; else ``text``.
+    """Render a hit-list, fetched page or same-shape record table; else ``text``.
 
     See the grammar above. ``text`` is the already-normalized JSON; the
     result is used only when it is a fixed point of the markdown pass, so a
     second ``normalize_tool_text`` over it changes nothing.
     """
+    if (
+        len(text) <= _TABLE_MAX_CHARS
+        and not is_search_tool(tool_name)
+        and text.lstrip()[:1] in ("[", "{")
+    ):
+        table = _columnar(text)
+        if table != text and normalize_markdown(table, keep_prose_links=keep_prose_links) == table:
+            return table
     parsed = _strict_json(text)
     if parsed is None:
         return text
@@ -1088,6 +1255,8 @@ def _normalize_once(
                 parse_constant=_reject_constant,
             )
         except (_DuplicateKey, _LossyNumber):
+            return text
+        except RecursionError:
             return text
         except ValueError:
             parsed = None

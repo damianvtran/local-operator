@@ -5873,7 +5873,7 @@ async def _prepare(
 
     # --- tools + lazy knowledge (streams A and C) --------------------------
     from local_operator.harness.types import ToolContext
-    from local_operator.tools.registry import create_tools
+    from local_operator.tools.registry import DEFAULT_TOOL_NAMES, create_tools
 
     config_dir = Path(agent_registry.config_dir)
     effective_cwd = cwd if cwd is not None else os.getcwd()
@@ -6093,7 +6093,14 @@ async def _prepare(
     # resolutions here would be two answers waiting to disagree.
     tool_context.bridge_runtime = bridge_runtime
     tool_context.bridge_session_agent_display = bridge_session_agent_display
-    tools = create_tools(tool_context)
+    construction_tools: frozenset[str] | None = getattr(args, "construction_tools", None)
+    # Filter the usual build order, not the declaration order (wire/cache
+    # identity). An MCP-only declaration builds zero builtins, not defaults.
+    if construction_tools is None:
+        tools = create_tools(tool_context)
+    else:
+        enabled = [name for name in DEFAULT_TOOL_NAMES if name in construction_tools]
+        tools = create_tools(tool_context, enabled=enabled)
     # The mesh credential binding recorder: created with the transcript in hand
     # (it appends the durable rows), gated on THIS root holding a credential
     # placement document plus an identity — deliberately NOT on
@@ -6203,6 +6210,7 @@ async def _prepare(
         model=spec,
         stream_fn=stream_fn,
         tools=tools,
+        construction_tools=construction_tools,
         transcript=transcript,
         agent_id=agent_id,
         system_blocks_provider=system_blocks_provider,

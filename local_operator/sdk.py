@@ -625,7 +625,11 @@ async def _build_session(
     """
     from local_operator.agents import AgentRegistry
     from local_operator.config import ConfigManager
-    from local_operator.exec_startup import declared_tool_inventory, resolve_startup
+    from local_operator.exec_startup import (
+        declared_tool_inventory,
+        parse_tool_inventory,
+        resolve_startup,
+    )
     from local_operator.session_factory import HostingNotConfiguredError, create_session
 
     runner_args = spec.to_runner_args()
@@ -699,6 +703,14 @@ async def _build_session(
     # members the protocol deliberately omits — ``exec_session.apply_startup``
     # takes the same view for the same reason.
     factory_args = spec.to_namespace()
+    # Only a declaration known before attachment can bound construction. A
+    # role/team may supply its own inventory later; let that path resolve as
+    # usual. This hint never grants approval or replaces set_tool_inventory.
+    construction_names = parse_tool_inventory(runner_args.tools)
+    if construction_names is None and spec.approvals.mode == "declared":
+        construction_names = spec.approvals.tools
+    if mode == "own" and construction_names is not None:
+        factory_args.construction_tools = frozenset(construction_names)
     if spec.birth_effort is not None:
         # The pinned exec adapter has no birth fields. Carry the SDK's explicit
         # selection separately so the factory can honor it without changing

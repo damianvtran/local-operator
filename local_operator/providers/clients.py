@@ -3158,7 +3158,7 @@ _REUSABLE_PREFIX_MIN_CHARS = 3600
 
 
 def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
-    """Split a long initial user prompt at its last top-level ``\\n---\\n``.
+    """Split a long initial user prompt at a rule, or failing that, a section heading.
 
     Batch, eval, and team-brief prompts frequently share a large static
     preamble (rubric, context, schema) followed by ``\\n---\\n`` and a small
@@ -3171,11 +3171,12 @@ def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
     matched. The delimiter stays in ``prefix`` and exact bytes are preserved
     (``prefix + suffix == text``).
     """
-    if len(text) <= _REUSABLE_PREFIX_MIN_CHARS or "\n---\n" not in text:
+    if len(text) <= _REUSABLE_PREFIX_MIN_CHARS:
         return None
     fence_char: str | None = None
     fence_len = 0
     split_at: int | None = None
+    heading_split_at: int | None = None
     offset = 0
     # Split strictly on '\n' (not str.splitlines(), which splits on Unicode
     # line separators) so exact '\n---\n' boundaries are matched unambiguously.
@@ -3185,14 +3186,15 @@ def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
         next_offset = offset + len(line) + (1 if index < last_index else 0)
         line_no_cr = line[:-1] if line.endswith("\r") else line
         stripped = line_no_cr.lstrip(" ")
+        fence_indent_ok = len(line_no_cr) - len(stripped) <= 3
         if fence_char is not None:
-            if stripped.startswith(fence_char * fence_len):
+            if fence_indent_ok and stripped.startswith(fence_char * fence_len):
                 after_fence = stripped.lstrip(fence_char)
                 if after_fence.strip(" \t") == "":
                     fence_char = None
                     fence_len = 0
         else:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
+            if fence_indent_ok and stripped.startswith(("```", "~~~")):
                 ch = stripped[0]
                 run = len(stripped) - len(stripped.lstrip(ch))
                 # CommonMark: a backtick fence info string cannot contain backticks.
@@ -3203,12 +3205,22 @@ def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
                 # Exact '\n---\n': index > 0 guarantees the preceding '\n' and
                 # index < last_index guarantees the trailing '\n' in next_offset.
                 split_at = next_offset
+            elif (
+                offset >= _REUSABLE_PREFIX_MIN_CHARS
+                and line.startswith(("# ", "## "))
+                and index > 0
+                and lines[index - 1].rstrip("\r") == ""
+            ):
+                # Keep the heading with its task; '#' guarantees a nonblank suffix.
+                heading_split_at = offset
         offset = next_offset
     if split_at is None or split_at < _REUSABLE_PREFIX_MIN_CHARS:
+        split_at = heading_split_at
+    if split_at is None:
         return None
     prefix = text[:split_at]
     suffix = text[split_at:]
-    if not suffix.strip():
+    if not prefix.strip() or not suffix.strip():
         return None
     return prefix, suffix
 

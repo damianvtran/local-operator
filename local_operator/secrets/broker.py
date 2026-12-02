@@ -59,6 +59,7 @@ from local_operator.secrets.peer import (
     process_info,
 )
 from local_operator.secrets.protocol import (
+    BROKER_BIND_REFUSED_EXIT_CODE,
     MAX_SOCKET_PATH,
     PROTOCOL_VERSION,
     ROLL_WAIT_S,
@@ -185,6 +186,10 @@ def _install_version() -> str:
 
 class BrokerError(SecretStoreError):
     """The broker refused a request, with a reason meant for the operator."""
+
+
+class _BrokerBindRefused(BrokerError):
+    """The kernel denied binding the rendezvous socket."""
 
 
 @dataclass
@@ -357,6 +362,10 @@ class SecretBroker:
             server.bind(str(self._path))
         except OSError as exc:
             server.close()
+            if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
+                raise _BrokerBindRefused(
+                    f"could not bind the broker socket {self._path}: {exc}"
+                ) from exc
             if exc.errno == errno.EADDRINUSE:
                 raise BrokerError(f"another broker is already listening on {self._path}") from exc
             raise BrokerError(f"could not bind the broker socket {self._path}: {exc}") from exc
@@ -1846,7 +1855,11 @@ def run_broker(
         predecessor_version=inputs.version if inputs else "",
         roller=roller,
     )
-    broker.start()
+    try:
+        broker.start()
+    except _BrokerBindRefused as exc:
+        logger.warning("%s", exc)
+        return BROKER_BIND_REFUSED_EXIT_CODE
     try:
         broker.serve_forever()
     except KeyboardInterrupt:
