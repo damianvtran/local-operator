@@ -38,8 +38,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
+from typing import Any, NamedTuple
 
 from local_operator.ansi import sanitize_prompt_line
 
@@ -269,6 +271,257 @@ def sanitize_intent(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     return sanitize_prompt_line(value, limit=INTENT_MAX_CHARS) or None
+
+
+def sanitize_uncut(value: str) -> str:
+    """The intent sanitiser with no length cut; the cap is a later step.
+
+    Public because ``browser`` compares the text it is typing against the
+    narration, and has to print that text the way this module printed the
+    narration for the comparison to mean anything.
+    """
+    return sanitize_prompt_line(value, limit=sys.maxsize)
+
+
+def wire_intent_uncut(intent: Any, redact: Callable[[str], str] | None) -> str | None:
+    """The intent redacted and sanitised but NOT yet cut to length, or ``None``.
+
+    The order is the security property (agent review round 1, m1): redaction
+    is an exact-value match, so it cannot recognise half a value. Cutting to
+    ``INTENT_MAX_CHARS`` first left the readable head of any secret that
+    straddled the cut. So nothing is cut until every pass has seen the whole
+    text:
+
+    1. redact the text as the model wrote it -- a secret that itself contains
+       a newline or a run of spaces only matches before whitespace collapses;
+    2. sanitise without a cut -- control sequences are STRIPPED here, which
+       can join two halves of a value the first pass saw apart
+       (``sec<ESC>[0mret``), hence
+    3. redact again, on the text exactly as it will be read.
+
+    The caller cuts afterwards; a cut marker is harmless, a cut secret is not.
+
+    FAILS CLOSED: a redactor that raises costs the narration (rule 2: a
+    malformed intent must cost nothing), never the call and never an
+    unscrubbed string.
+
+    Not bounded by an input cap on purpose. A cap ahead of redaction would be
+    the same straddle one step earlier, and the cost is paid only by a reader
+    that is about to send the text out (see ``ToolNarration``), on a string
+    the model itself had to emit.
+    """
+    if not isinstance(intent, str):
+        return None
+    try:
+        text = intent if redact is None else redact(intent)
+        text = sanitize_uncut(text)
+        if redact is not None:
+            # Re-sanitised because a marker is foreign text: whatever a
+            # redactor writes, the line stays one safe line.
+            text = sanitize_uncut(redact(text))
+    except Exception:  # noqa: BLE001 - narration is optional; never fail the call
+        return None
+    return text or None
+
+
+def wire_intent(intent: Any, redact: Callable[[str], str] | None) -> str | None:
+    """The intent as it may leave the process, or ``None`` when it may not.
+
+    The transcript's copy of an intent is redacted only while a one-turn
+    secret lease is active (``_public_tool_start_event``), which is right for
+    an event the session itself owns. This copy goes further: it crosses to
+    another process and is painted over a web page, where a recording can
+    capture it. So the session's argument-redaction sink runs on it whenever
+    one is wired, over the WHOLE text, and only then is it cut to
+    ``INTENT_MAX_CHARS`` (see ``wire_intent_uncut`` for why the order matters).
+    """
+    return sanitize_intent(wire_intent_uncut(intent, redact))
+
+
+class ToolNarration:
+    """One executing call's intent, made safe to leave the process ON DEMAND.
+
+    The loop publishes one of these around every ``tool.execute`` of every
+    tool, and exactly one tool reads it. Redacting eagerly put the session's
+    whole redaction pass on the event loop for each ``read`` and ``grep``
+    (measured in review at 4.4 ms per call with 200 registered values), so the
+    work happens at the first read instead and is memoised: ``browser`` may
+    build several wire frames for one call.
+
+    Holds the model's text as written, which is why the only ways out are the
+    two redacting accessors: nothing can read the unscrubbed string by
+    accident.
+    """
+
+    __slots__ = ("_source", "_redact", "_resolved", "_uncut")
+
+    def __init__(self, source: Any, redact: Callable[[str], str] | None) -> None:
+        self._source = source
+        self._redact = redact
+        self._resolved = False
+        self._uncut: str | None = None
+
+    def uncut(self) -> str | None:
+        """Redacted and sanitised, not cut. For COMPARISON only, never to send:
+        ``browser`` checks the whole narration for an echo of the text it is
+        typing, which a cut copy would hide past the cap."""
+        if not self._resolved:
+            self._uncut = wire_intent_uncut(self._source, self._redact)
+            self._resolved = True
+            # The unscrubbed text and the sink are not needed again.
+            self._source = None
+            self._redact = None
+        return self._uncut
+
+    def wire(self) -> str | None:
+        """The copy that may be sent: ``uncut()`` cut to ``INTENT_MAX_CHARS``."""
+        return sanitize_intent(self.uncut())
+
+
+#: The intent of the tool call that is EXECUTING in this context, or ``None``.
+#:
+#: Rule 1 above stands: the intent is never an argument, so a tool cannot read
+#: it off its own parameters. One tool nevertheless has a legitimate use for
+#: it: ``browser`` forwards it to the desktop app's browser host, which shows
+#: the person watching an agent-driven tab what the agent says it is doing
+#: (docs/design/ui-browser-tab.md §11.10). A ContextVar rather than a
+#: ``ToolContext`` field because the value is per CALL while the tool context
+#: is per turn and shared by a parallel batch: each runner task has its own
+#: context copy, so two concurrent calls cannot read each other's narration.
+#:
+#: The loop sets it around ``tool.execute`` and resets it in the same
+#: ``finally``. Read it through ``current_wire_intent`` /
+#: ``current_wire_intent_uncut``: a reader of this variable is by definition
+#: about to send the text somewhere outside the transcript, and those are the
+#: accessors that redact it first.
+CURRENT_TOOL_INTENT: ContextVar[ToolNarration | None] = ContextVar(
+    "lop_current_tool_intent", default=None
+)
+
+
+def current_wire_intent() -> str | None:
+    """The executing call's intent, safe to send; ``None`` when there is none."""
+    narration = CURRENT_TOOL_INTENT.get()
+    return narration.wire() if narration is not None else None
+
+
+def current_wire_intent_uncut() -> str | None:
+    """The same text before the length cut. Compare against it; never send it."""
+    narration = CURRENT_TOOL_INTENT.get()
+    return narration.uncut() if narration is not None else None
+
+
+class InputEpoch(NamedTuple):
+    """The session's input epoch and when a person began it, as ONE value.
+
+    The two travel as a pair, never as two readings: a person's steer can be
+    folded in between any two tool calls, so reading the token and its start
+    time separately could pair the NEW ``turn`` with the OLD timestamp (or the
+    reverse) and tell the host a person spoke at a moment nobody did. The
+    session replaces the whole tuple in one assignment and every reader takes
+    it in one read.
+    """
+
+    #: Opaque; the only promise is equality. ``""`` = no session to have one.
+    token: str = ""
+    #: Unix milliseconds (wall clock) of the PERSON's message that began this
+    #: epoch: one written to this session, or, for a subagent, the one behind
+    #: the parent row that delegated to it (``DelegatedInput``; the parent's
+    #: stamp is carried, never re-read as "now"). ``None`` for the epoch a
+    #: session is constructed with: no person-authored message has reached
+    #: THIS process yet, which is also what a restarted session looks like.
+    #: The host must be able to tell that from "a person spoke" (it sends no
+    #: ``turn_started_at``), so it is never filled with a guess.
+    started_at_ms: int | None = None
+
+
+class DelegatedInput(NamedTuple):
+    """Marks ONE queued row as written by a delegating AGENT, not by a person.
+
+    A parent agent's ``hub`` note / ask / steer and the launch prompt it writes
+    for a child all reach the child as ordinary conversation rows, and a typed
+    user row is what moves the input epoch. They are not a person speaking, so
+    they must never stamp "a person spoke now" on the child: that would let an
+    agent acting on its own initiative lift a person's take-over of the tab the
+    child drives (agent review round 2, R2-M1).
+
+    What they carry instead is the SENDER's own person stamp at the moment the
+    row was built, so "the last person-authored message behind this command"
+    flows down a delegation chain: a person tells the parent "I have signed in,
+    continue", the parent relays it, and the child's next command carries the
+    time of that person's message. A relay with no newer person message behind
+    it carries the same stamp again and changes nothing.
+
+    The carrier is a private attribute on the in-memory row
+    (``Message._delegated_input`` / ``CustomMessage._delegated_input``), set by
+    the harness from the sender's epoch and never serialized. That is the whole
+    trust argument: it cannot be written by a model (nothing parses it from
+    text or from ``provider_payload``), and it cannot be replayed (a row read
+    back from a transcript or a spool has none, and reads as "no stamp").
+    """
+
+    #: The sender's ``InputEpoch.started_at_ms`` when the row was built; ``None``
+    #: when no person-authored message stands behind the sender either.
+    person_at_ms: int | None = None
+
+
+def delegated_input_from(sender: object) -> DelegatedInput:
+    """The delegation mark for a row ``sender`` (a session) writes to a child.
+
+    Reads the sender's CURRENT epoch through its public ``input_epoch``. Fails
+    towards "no stamp": a sender without an epoch (a reduced test double, a
+    session-less driver), a read that raises, or a value that is not a plain
+    non-negative integer all yield ``DelegatedInput(None)``, which marks the
+    row as agent-written and advances nothing.
+    """
+    try:
+        epoch = getattr(sender, "input_epoch", None)
+        stamp = getattr(epoch, "started_at_ms", None)
+    except Exception:  # noqa: BLE001 - an unreadable sender has no person behind it
+        return DelegatedInput(None)
+    # ``bool`` is an ``int`` subclass; ``True`` is not a time.
+    if isinstance(stamp, bool) or not isinstance(stamp, int) or stamp < 0:
+        return DelegatedInput(None)
+    return DelegatedInput(stamp)
+
+
+#: The session's INPUT EPOCH as of the executing tool call; an empty
+#: ``InputEpoch()`` when the loop is driven without a session (nobody to have
+#: spoken).
+#:
+#: An opaque token the session replaces each time a PERSON-authored message
+#: enters the conversation -- a typed send, a typed steer folded into a live
+#: run, a person's answer to an ask -- or reaches it down a delegation chain
+#: (a parent's hub row or launch prompt carrying a NEWER person stamp than this
+#: session holds; see ``DelegatedInput``), and at no other time. A wake, a
+#: monitor delivery, a peer message, a job result, an auto-continuation, every
+#: harness-injected row and a parent agent writing on its own initiative leave
+#: it alone (``Session._note_run_input``). It is deliberately NOT an agent-run
+#: id: runs start for many reasons, and only one of them is a person asking
+#: for something.
+#:
+#: ``browser`` sends it as ``params.turn``, with ``params.turn_started_at``
+#: (when the person's message began it) beside it. The desktop host uses the
+#: pair to answer one question: "has a person spoken to the agent since the
+#: tab was taken over?" That is what lifts a person's take-over of a tab
+#: without a button press, and why nothing but a person's message may move it.
+#: Equality alone cannot answer it: the host only knows the last ``turn`` it
+#: happened to SEE, so a take-over pressed after the person's message but
+#: before that run's first browser command would be lifted by that command
+#: (UI review M2). The start time is what orders the message and the press.
+#:
+#: The loop reads it from ``LoopConfig.input_epoch`` at the execute site, on
+#: every call, because it can change BETWEEN two tool calls of one loop run (a
+#: steer is folded in at a tool boundary). It deliberately does not ride an
+#: inherited context from the session task: a call dispatched from the eval
+#: bridge may be scheduled from another thread's context, and reading the
+#: config at the execute site is right on every route.
+#:
+#: The token's only promise is equality. It is not an identity, carries no
+#: authority and must never be treated as one.
+CURRENT_INPUT_EPOCH: ContextVar[InputEpoch] = ContextVar(
+    "lop_current_input_epoch", default=InputEpoch()
+)
 
 
 def scan_streaming_intent(prefix: str) -> str | None:

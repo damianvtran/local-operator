@@ -1021,7 +1021,10 @@ ref-epoch discipline**:
 - **There is no "agent busy" modal and no exclusive claim on a tab.** The same
   contract cmux's panel has, and for the same reason: the user is sovereign over
   their own window, and a modal would reproduce the failure class the async
-  approval flow was built to remove.
+  approval flow was built to remove. *Amended by §11.10:* this stays true for
+  the **person**, whose input is never held, dropped or refused. The host may
+  now make the **agent** wait, or refuse it, while a person is using or has
+  claimed the tab.
 - **Every action reports what is actually on screen, never what was requested** —
   `_page_line` (`builtin.py:8185-8192`) is already the tool's rule: "so a redirect,
   a login wall or a consent interstitial shows up in the transcript rather than
@@ -2213,9 +2216,11 @@ views / moves bounds so the active one owns the content rect), type a URL, reloa
 go back, and interact with the page. When the user navigates a tab the agent owns,
 the agent's next action simply reads the live page — `_page_line` reports the live
 url and title (`builtin.py:8185-8192`) — and the "report what is actually on
-screen" rule is already documented. There is no lock, no modal claim, and no
-"agent busy" state: the same contract cmux's panel has, with §6.4's ref-epoch
-discipline as the safety mechanism.
+screen" rule is already documented. There is no lock and no modal claim on the
+person: the same contract cmux's panel has, with §6.4's ref-epoch discipline as
+the safety mechanism. The earlier wording here, "no 'agent busy' state", is
+amended by §11.10: nothing ever blocks the human, but the **agent** can be held
+briefly or refused while a person is using or has claimed the tab.
 
 The strip must visibly mark agent-created tabs (the extension's analogue is the tab
 group labelled with the session title) and the consent bar is the place a human
@@ -2244,6 +2249,146 @@ the coder should honour now:
   overlay in the app must still hide it. That is a bounds-and-visibility problem,
   not a redesign, which is exactly the property worth preserving by keeping layout
   authority in the renderer.
+
+### 11.10 Agent presence and cooperation
+
+A person watching an agent-driven tab should see **where** the agent is acting
+and **what it says it is doing**, and should be able to use the same tab without
+the two fighting. The harness half (this repository) carries the intent and an
+input epoch to the host and renders what the host reports back; the host half
+(`local-operator-ui`) draws the cursor and arbitrates. Either half ships alone.
+
+**Decisions**
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | The cursor and intent label render **in the page**: one host element with a closed shadow root, created from the host's isolated world. Status and the take-over control live in the app's chrome band. | The only option that is smooth, zoom- and scroll-correct, visible in recordings, and identical on every OS (§11.3 rules out a view above the tab). |
+| D2 | **No input shield.** A person's input is never dropped. | `click` is node-targeted and synthetic and `type` reads back, so a stray pointer cannot misdirect either; a half-dropped gesture would be a new bug class; §6.4 forbids a claim on the user's input. |
+| D3 | **The agent yields, not the person.** An actuating command is held until the person is quiet (bounded), then refused `busy` + `data.reason: "human_active"`. | The agent resumes by itself on its next try. |
+| D4 | **Take over** is a host-local pause on one tab. It never touches owner, session, nonce or the ownership ledger. Cleared by Resume, by a command sent after a person has written to the agent again, or by an ownership change. **A take-over lifts by turn only when the command's `turn` differs from the turn recorded at take-over AND `turn_started_at` is present and later than the moment of take-over; an absent `turn_started_at` never lifts (Resume or ownership change only).** | Revoke (§11.8) remains the only way to remove an agent's authority; this pauses actuation only. |
+| D5 | The "thinking" indicator is host-only inference from command timing. | No run state crosses the wire; `turn` is not a liveness signal. |
+| D6 | The wire grows by params `intent`, `turn` and `turn_started_at`, result keys `human_activity` and `control`, two `busy` reasons, and one capability token. **No new method and no new error code.** | A released session drops a code it does not know. |
+| D7 | The host waits for the cursor's glide only while the overlay is actually being shown (tab presented, or being recorded). | Background agent work is not slowed. |
+
+**State machine (per tab, in the host)**
+
+```
+AGENT_OK ──human input──► AGENT_OK            (counted; nothing else happens)
+AGENT_OK ──actuating command, quiet──► ACTING ──done──► AGENT_OK    result (+human_activity if any)
+AGENT_OK ──actuating command, not quiet──► HOLDING ──quiet──► ACTING
+                                           HOLDING ──hold budget spent──► AGENT_OK   busy{reason:"human_active"}
+ACTING(glide) ──not quiet at the pre-dispatch check──► HOLDING (same budget)
+any ──Take over──► USER_CONTROL               waits abort → busy{reason:"user_takeover"}
+USER_CONTROL ──actuating command──► busy{reason:"user_takeover"}; reads succeed with control:"user"
+USER_CONTROL ──Resume | (params.turn ≠ the turn at take-over AND params.turn_started_at > the moment of take-over) | ownership change──► AGENT_OK
+```
+
+Actuating means `click type press select setvalue hover scroll goto upload
+download`. Reads are never held or refused. A command already past dispatch when
+Take over is pressed finishes and returns its real result.
+
+**Wire additions (all additive, both directions)**
+
+| Addition | Shape | New harness → old host | Old harness → new host |
+|---|---|---|---|
+| `params.intent` | string ≤ 200, the model's `i` for the call: sanitised, passed through the session's redaction sink, withheld when it repeats the text being typed | ignored (params are read by name) | absent → the host derives a label from the method |
+| `params.turn` | opaque string ≤ 64, the session's *input epoch*: replaced when a person-authored message enters the conversation or reaches a subagent down its delegation chain, unchanged otherwise | ignored | absent → a take-over clears only by Resume or an ownership change |
+| `params.turn_started_at` | integer, unix **milliseconds** (wall clock): when the person's message that began this `turn` entered the conversation (for a subagent: the conversation of the session the person wrote to; the stamp is carried down, never re-taken). Sent only beside `turn`, and **omitted** (never `null` or `0`) for the epoch a session is constructed with, which no person began | ignored | absent → the command never lifts a take-over, whatever its `turn`; Resume or an ownership change only |
+| `result.human_activity` | `{clicks:int, keys:int, scrolled:bool, during:bool}`, counts and booleans only | n/a | ignored |
+| `result.control` | `"user"`, only under take-over, on reads | n/a | ignored |
+| `busy` + `data.reason` | `"human_active"` \| `"user_takeover"` | n/a | the generic busy sentence: one wasted retry, no hang |
+| capability | `agent_presence` | absent → nothing to do | n/a; diagnostic only, gates nothing |
+
+**The harness half**
+
+- `turn` is the session's *input epoch*, not a run id. The session replaces it
+  when a **person-authored** message enters the conversation: a typed send, a
+  typed steer folded into a live run, a person's answer to an ask, the
+  operator's own composer message into a subagent. One more thing moves it,
+  under the delegation rule below: a parent's row that carries a newer person
+  stamp than the subagent holds. Nothing else does: a wake, a monitor delivery,
+  a peer message from another session, a job result, an auto-continuation,
+  every harness-injected row and a parent agent writing on its own initiative
+  keep the value, and so does a live approval click (approving one action is
+  not asking the agent to carry on). So a take-over is lifted by Resume, by the
+  person writing to the agent ("I have signed in, continue", as a new message
+  or as a steer, to the session that drives the tab or to a session above it),
+  or by an ownership change, and never by an agent waking or writing by
+  itself. The loop reads the
+  value at each `tool.execute`, so a steer reaches the very next command. A
+  session sends one stable value from its first command, before anybody has
+  written.
+- `turn_started_at` says **when** the epoch began, because equality cannot. The
+  host can only compare `turn` with the last value it happened to see, so with
+  `turn` alone a Take over pressed *after* the person's message but *before*
+  that run's first browser command was lifted by that command: the host had
+  never seen the new value, and it looked like a change made after the press.
+  The session stamps each person-driven rotation with the wall clock and sends
+  the stamp beside `turn`; the host lifts only when the stamp is later than the
+  moment of take-over (a tie stays paused). Token and stamp are one value in
+  the session, replaced in one assignment and read once per `tool.execute`, so
+  a command never carries a new `turn` with the previous stamp. Both processes
+  read the same machine clock (the host is on loopback), so the comparison
+  needs no skew allowance; the stamp is the raw reading and is not forced to
+  increase, so a clock stepped backwards fails towards "still paused".
+- **A restarted session cannot lift a pause.** The epoch is per process, so a
+  restarted session sends a `turn` the host has not seen, but the epoch a
+  session is constructed with has no start time and the key is omitted until a
+  person-authored message reaches that process: one written to it, or one
+  handed down to it (next item). Under the rule in D4 an absent
+  `turn_started_at` never lifts, so a restart, a first run opened by a wake and
+  a harness older than this key all read the same way: still paused.
+- **Delegation: the stamp means "the last person-authored message behind this
+  command", and it follows the chain.** A row a parent *agent* writes to a
+  subagent (a `hub` note, ask or steer, and the launch prompt) is not a
+  person's message and never stamps the clock, although a steer and a launch
+  prompt reach the subagent as ordinary typed rows. Instead the harness
+  attaches the sender's own current stamp to the row (none, when no person
+  stands behind the sender either), and the subagent takes it only when it is
+  strictly later than the one it holds, or it holds none: a new `turn`, with
+  the **carried** time. So: a person tells the parent "I have signed in,
+  continue" at T1 and the parent relays it → the subagent's next command
+  carries T1; a later relay with no new person message carries T1 again and
+  changes nothing; a parent that writes with no person behind it changes
+  nothing; and a take-over pressed at T2 is not lifted by anything until a
+  person writes after T2, at any level. The operator's own message into the
+  subagent's composer is a person's message and stamps the time it is folded
+  in. A subagent's first command therefore carries its parent's stamp at
+  launch, or omits the key. The carried stamp exists only on the queued
+  in-memory row: it is set by the harness from the sender's epoch, is never
+  read from message text or from a stored row, and is not written to a
+  transcript, so a model cannot write one and a replayed row cannot carry one
+  (such a row is still recognised as a parent's by its durable hub marker, and
+  moves nothing). Two cases deliberately fail towards "still paused": a
+  relaunch whose prompt is the operator's resume text reads as a launch, and a
+  sender resolved as the subagent's live parent when an ancestor further up
+  wrote the row carries that parent's stamp.
+- The stamp is taken when the message **enters the conversation** (the pipeline
+  head for a send, the tool boundary a steer is folded in at), not when it was
+  typed. A message typed while a run is busy, followed by Take over before it
+  is folded in, therefore still lifts the pause on the next command.
+- `intent` is display copy. It rides beside the trusted identity params, never
+  inside them, and a host must not branch on it. It is redacted whole and only
+  then cut to 200 characters, and it is computed when `browser` reads it, not
+  for every tool call.
+- `format_error` words the two reasons differently on purpose: `human_active`
+  says retry once; `user_takeover` says stop and wait to be told.
+- The result keys become `Note:` lines, as does `auth_pending`, which the host
+  already sent and nothing read. **A host may attach the keys to the result of
+  any method**: they are collected where a wire result is received
+  (`_bridge_call`) and attached where the tool returns (`execute_browser`), so
+  `open`, `download`, `upload`, `network_*`, `record_*` and the access verbs
+  render them like `click` does, and a host can drain its counters on whichever
+  command comes next. When one tool call makes several wire calls the facts are
+  combined and said once. The exceptions are the frames no tool call returns a
+  result for: the `owner_*` lifecycle verbs, the session's own `retitle`, and
+  the best-effort `cancel_access` sent when an access wait is abandoned (its
+  result is discarded). A host must not spend a counter on those.
+- The notes are the result's **own, final text block**, never appended to text
+  the action returned: `read` / `snapshot` / `query` / `logs` return
+  page-controlled text, and a page must not be able to print a line that reads
+  as a host note. The click count is capped (`9999+`); the key count is never
+  printed. Malformed or absent keys render nothing.
 
 ---
 

@@ -74,6 +74,7 @@ from typing import (
 # runner import here would quietly put those six back on an episode's path.
 # Moving a marker INTO this file is therefore never the fix -- see
 # ``harness/message_types.py``.
+from local_operator.harness.intent import DelegatedInput, delegated_input_from
 from local_operator.harness.message_types import (
     HUB_MESSAGE_TYPE,
     PEER_MESSAGE_MESSAGE_TYPE,
@@ -3392,6 +3393,12 @@ class SubagentComms:
             },
         )
         steer_message.provider_payload = payload
+        # NOT a person's message: this row is the calling agent's. It hands
+        # down the person stamp its sender holds, so a person who told the
+        # PARENT to continue still reaches the child, and a parent steering
+        # on its own initiative moves nothing (``intent.DelegatedInput``).
+        # Copied from the row ``_to_child_message`` already marked.
+        steer_message._delegated_input = message._delegated_input
         record.child.steer_message(steer_message)
         # A steer is a new instruction, so it is also a re-probe boundary: the
         # child's next call re-checks a quota-pinned fallback exactly as a new
@@ -5037,7 +5044,28 @@ class SubagentComms:
 
             details[BRIDGE_TAINT_DETAILS_KEY] = True
             self._mark_child_bridge_latched(job_id)
-        return CustomMessage(custom_type=HUB_MESSAGE_TYPE, attribution="user", details=details)
+        message = CustomMessage(custom_type=HUB_MESSAGE_TYPE, attribution="user", details=details)
+        # Every parent -> child row is built here (note, ask, steer, and the
+        # steer buffered for a child that has not attached), so this is the
+        # one place the sender's person stamp is attached. Read from the
+        # sender's own epoch NOW, never from ``text``: the body is the model's
+        # words and must not be able to say when a person spoke.
+        message._delegated_input = self._delegated_input_for(job_id)
+        return message
+
+    def _delegated_input_for(self, job_id: str | None) -> DelegatedInput:
+        """The delegation mark for a row written to ``job_id``.
+
+        The sender is resolved as replies and the bridge taint resolve it: the
+        child's live parent, else the root. A lookup that raises carries no
+        stamp (fail towards "the child's tab stays paused").
+        """
+        try:
+            sender = self._parent_session_of(self._record(job_id) if job_id else None)
+        except Exception:  # noqa: BLE001 - an undeterminable sender has no person behind it
+            logger.warning("hub sender undeterminable; carrying no person stamp", exc_info=True)
+            return DelegatedInput(None)
+        return delegated_input_from(sender)
 
     def _sender_bridge_latched(self, job_id: str) -> bool:
         """Whether the session writing to ``job_id`` holds bridge content.

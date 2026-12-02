@@ -599,6 +599,14 @@ def format_error(
         # payload (which method, which build, whether any build could serve it),
         # so a static table entry cannot carry it.
         return _capability_message(error, host=host)
+    cooperation = _COOPERATION_BUSY_COPY.get(str(error.data.get("reason") or ""))
+    if error.code == ErrorCode.BUSY and cooperation:
+        # Keyed by `data.reason` under the EXISTING `busy` code, never a new
+        # one: a released session drops a code it does not know, and the worst
+        # an older harness can do with these is print the table's generic busy
+        # sentence and retry once. A plain `busy` (the per-tab lane held by
+        # another command) has no reason and still falls through to the table.
+        return cooperation
     record = _record_reason_message(error, str(error.data.get("reason") or ""))
     if record:
         # Keyed by `data.reason`, not by the code: every recording failure is a
@@ -1141,6 +1149,29 @@ def _capability_message(error: BridgeError, *, host: str) -> str:
         f"'{method}', so the command was not sent. Ask the user to toggle the Local Operator "
         "extension OFF then ON in chrome://extensions (pairing is preserved), then retry."
     )
+
+
+#: Why the host refused to ACT, when the reason is a person rather than a
+#: command (docs/design/ui-browser-tab.md §11.10). The two differ in what the
+#: agent should do next, which is the whole reason they are not one sentence:
+#:
+#: * ``human_active`` is momentary. The host already held the command for the
+#:   person to finish and gave up; the same action is expected to succeed on
+#:   the next try, so the copy says retry.
+#: * ``user_takeover`` is a standing decision by the person. Retrying is the
+#:   wrong response -- it would spend a model turn per attempt against a pause
+#:   only the person lifts -- so the copy says stop and wait to be told.
+_COOPERATION_BUSY_COPY: dict[str, str] = {
+    "human_active": (
+        "the user is interacting with this tab right now; wait a few seconds and "
+        "retry this action once."
+    ),
+    "user_takeover": (
+        "the user took control of this browser tab in the app. Do not act on it; "
+        "tell the user you are waiting, and continue only after they resume or ask "
+        "you to."
+    ),
+}
 
 
 def _record_reason_message(error: BridgeError, reason: str) -> str:

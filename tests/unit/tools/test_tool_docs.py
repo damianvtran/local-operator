@@ -587,7 +587,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # (8,190 chars, per main's own note). This branch's net delta over that is
     # +7 tokens: the `setvalue` row and its `selector`/`text` help, less the
     # prose trims listed above. Rendered: 8,091 chars against the 8,192 cap.
-    "browser": 2143,
+    # +5 tokens (agent presence): the closing guide pointer also names the
+    # trailing `Note:` lines. A pointer, not prose, because the cap had ~30
+    # chars left.
+    "browser": 2148,
     # NEW (code-requests PR1b): the ``code_requests`` doc — relation and lane
     # vocabulary, the freshness rule and the data-not-instructions framing.
     # 475 tokens is the deliberate cost of the reference detail staying OFF the

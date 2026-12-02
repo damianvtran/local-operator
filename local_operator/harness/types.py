@@ -79,6 +79,7 @@ from typing_extensions import TypeVar
 # buy the approval-gate and wake-scheduler contracts on ``ToolContext`` real
 # types instead of ``Any``.
 from local_operator.harness.approval import ApprovalGate
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 
 # ``wake_types``, NOT ``wake``. The scheduler module defines nothing this file
 # needs, so importing it here bought the whole live layer — asyncio timers, the
@@ -1209,6 +1210,12 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
+    # a child's launch prompt): not a person's message, plus the sender's own
+    # person stamp (``intent.DelegatedInput``). In memory only, for the same
+    # reason as the line above: a replayed or model-written row must never be
+    # able to say when a person spoke.
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
     # Journal-envelope presentation provenance; never serialized as a Message field.
     _inline_ui_source_version: int | None = PrivateAttr(default=None)
     _inline_ui_overlay: dict[str, Any] | None = PrivateAttr(default=None)
@@ -1559,6 +1566,9 @@ class CustomMessage(BaseModel):
     # transient frames (PendingTurn body frames) are skipped when placing the
     # tail prompt-cache breakpoint.
     _ephemeral: bool = PrivateAttr(default=False)
+    # A hub note / ask a parent agent wrote: the sender's person stamp, in
+    # memory only (see ``Message._delegated_input``).
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
 
 
 class StaleAside:
@@ -4326,6 +4336,19 @@ class LoopConfig(BaseModel):
     #: ``None`` means no argument scrubbing, and the loop then falls back to
     #: ``redact_tool_result`` for backwards compatibility.
     redact_tool_arguments: Callable[[str], str] | None = Field(default=None, exclude=True)
+
+    #: Reads the host's INPUT EPOCH: an opaque token the session replaces each
+    #: time a PERSON-authored message enters the conversation, and at no other
+    #: time (see ``harness.intent.CURRENT_INPUT_EPOCH``). ``None`` for a host
+    #: with nobody to have spoken. A CALLABLE, not a value: the token can change
+    #: between two tool calls of one loop run (a steer folded in at a tool
+    #: boundary), and a value captured when the run started would hide exactly
+    #: that. It returns the token AND the time a person began it as one
+    #: ``InputEpoch``, so the pair is taken in a single read and a rotation can
+    #: never pair a new token with the previous start time. The loop only
+    #: republishes what it returns around ``tool.execute``; nothing in the loop
+    #: branches on it.
+    input_epoch: Callable[[], InputEpoch] | None = Field(default=None, exclude=True)
 
     #: Report one tool call's outcome to the host, as
     #: ``(tool_name, origin, fault, duration_ms)``. A CALLBACK rather than a
