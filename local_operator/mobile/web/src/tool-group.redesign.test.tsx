@@ -1726,7 +1726,8 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		expect(groupedAskView.textContent).toContain("✓");
 		expect(groupedAskView.textContent).toContain("Which region?");
 
-		// 4. Standalone wake notice -> CalmReceiptBar with localized "Wake" (deduplicated when text === "wake"), no leading ○.
+		// 4. Standalone wake notice without distinct body (bare "wake" / bidi-only) and empty-detail standalone ask
+		//    render non-interactive dimmed text with NO dead chevron button!
 		cleanup();
 		const { container: bareWakeView } = render(
 			<Transcript
@@ -1741,9 +1742,53 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 				]}
 			/>,
 		);
-		const bareWakeBtn = bareWakeView.querySelector<HTMLButtonElement>('[data-calm-receipt="wake"] > button')!;
-		expect(bareWakeBtn.textContent).toBe("Wake");
-		expect(bareWakeBtn.textContent).not.toContain("○");
+		const bareWakeRow = bareWakeView.querySelector<HTMLElement>('[data-calm-receipt="wake"]')!;
+		expect(bareWakeRow.textContent).toBe("Wake");
+		expect(bareWakeRow.textContent).not.toContain("○");
+		expect(bareWakeRow.querySelector("button")).toBeNull();
+		expect(bareWakeRow.querySelector("[data-tool-group-chevron]")).toBeNull();
+
+		// Plain string array in standalone ask args extracts cleanly, and empty-detail ask (`args: {}`) has NO dead chevron.
+		cleanup();
+		const { container: emptyAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Check"),
+					answer("a1", "Sure."),
+					peer("p1", "Ping", "Scout"),
+					tool("ask-empty", "ask", {
+						summary: "Deploy?",
+						intent: "   ",
+						details: { args: {}, output: "   " },
+					}),
+				]}
+			/>,
+		);
+		const emptyAskRow = emptyAskView.querySelector<HTMLElement>('[data-calm-receipt="ask"]')!;
+		expect(emptyAskRow.textContent).toBe("Ask · Deploy?");
+		expect(emptyAskRow.querySelector("button")).toBeNull();
+		expect(emptyAskRow.querySelector("[data-tool-group-chevron]")).toBeNull();
+
+		cleanup();
+		const { container: stringArrAskView } = render(
+			<Transcript
+				pid="s1"
+				entries={[
+					user("u1", "Check"),
+					answer("a1", "Sure."),
+					peer("p1", "Ping", "Scout"),
+					tool("ask-str-arr", "ask", {
+						summary: "timeout=45m",
+						details: { args: { timeout: "45m", questions: ["Deploy now?"] } },
+					}),
+				]}
+			/>,
+		);
+		const strArrBtn = stringArrAskView.querySelector<HTMLButtonElement>('[data-calm-receipt="ask"] > button')!;
+		expect(strArrBtn.textContent).toBe("Ask · Deploy now?");
+		expect(strArrBtn.textContent).not.toContain("timeout=45m");
+		expect(strArrBtn.textContent).not.toContain("[object Object]");
 
 		// 5. ask_timeout and ask_response stay pinned outside collapsed tool groups and render bordered timed-out ask card.
 		cleanup();

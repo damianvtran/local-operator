@@ -2868,13 +2868,19 @@ def test_summarize_args_ask_extracts_first_question_and_avoids_raw_dump() -> Non
         )
         == "Which region should we deploy to?"
     )
-    # Skips blank or malformed leading items to find the first non-empty question.
+    # Plain string arrays (`["Deploy?"]`) and scalar `questions` extract cleanly.
+    assert _summarize_args("ask", {"timeout": "45m", "questions": ["Deploy?"]}) == "Deploy?"
+    assert _summarize_args("ask", {"questions": "Confirm rollback?"}) == "Confirm rollback?"
+    # Skips non-string/non-mapping or blank leading items to find the first non-empty question.
     assert (
         _summarize_args(
             "ask",
             {
                 "questions": [
-                    "not-a-mapping",
+                    123,
+                    None,
+                    "   ",
+                    {"id": "q0", "question": {"nested": True}},
                     {"id": "q1", "question": "   "},
                     {"id": "q2", "question": "Proceed with migration?"},
                 ]
@@ -2889,8 +2895,10 @@ def test_summarize_args_ask_extracts_first_question_and_avoids_raw_dump() -> Non
     # Compacts long questions to the uniform 80-char row cap.
     bounded = _summarize_args("ask", {"questions": [{"question": "Q" * 160}]})
     assert len(bounded) <= 80 and bounded.endswith("…")
-    # Never leaks `timeout=45m` or `questions=[...]` when no readable question exists.
+    # Never leaks `timeout=45m`, `questions=[...]`, or object reprs when unreadable.
     assert _summarize_args("ask", {"timeout": "45m", "questions": []}) == "ask"
+    assert _summarize_args("ask", {"questions": [{"question": {"nested": 1}}]}) == "ask"
+    assert _summarize_args("ask", {"question": {"nested": 1}, "timeout": "45m"}) == "ask"
     assert _summarize_args("ask", {"relay": "sess-1/a-1234", "timeout": "45m"}) == "ask"
     assert _summarize_args("ask", {}) == "ask"
 

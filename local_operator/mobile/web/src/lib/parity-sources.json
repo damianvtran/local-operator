@@ -4,10 +4,10 @@
 		"repo": "damianvtran/local-operator-ui",
 		"path": "scripts/fixtures/condense.parity.json",
 		"manifest": "scripts/fixtures/condense.parity.manifest.json",
-		"revision": "f109cc6633cb6983b4c540b0cd49ccb56f31190f",
-		"revisionNote": "Pinned to Desktop main (f109cc6633cb) after damianvtran/local-operator-ui#2223 added calm standalone peer/bridge/hub disclosures and receiptSender propagation for collapsed segments.",
-		"sha256": "5d0b3b9afbc9b7ecbf2cf81f1c0f82c55b1328c34be83a2a69219ab298360bc6",
-		"sourceHash": "fd89c2814d37d76d4a24de13dff0d0a878eb73a6f0d56f0900b0a0a2a98d9da8"
+		"revision": "6c698d7fdf1fe1bc754a92479cb4711990cde392",
+		"revisionNote": "Pinned to Desktop main (6c698d7fdf1f) after damianvtran/local-operator-ui#2230 added bordered timed-out ask cards and calm standalone Asked/Wake disclosures.",
+		"sha256": "acc6dfabba34b3a972ff257346117c5a2ee079f754e60986fdb51069ce37b4d3",
+		"sourceHash": "3b3bf4673b2ca62b9b049e686151e9ab42747ee2c9f17f18bcc223542d00876c"
 	},
 	"quiet-groups.parity.json": {
 		"repo": "damianvtran/local-operator-ui",

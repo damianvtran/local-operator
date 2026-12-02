@@ -243,4 +243,39 @@ describe("AskRow", () => {
 		expect(screen.getByText("Timed out")).toBeTruthy();
 		expect(screen.getByText("a-0001 — Timed out after 5m")).toBeTruthy();
 	});
+
+	it("handles plain-string and malformed questions without [object Object] and suppresses duplicate told copy", () => {
+		const summaryText = "a-9999 — Timed out after 10m";
+		const { container } = render(
+			<AskRow
+				entry={entry({
+					kind: "ask_timeout",
+					text: summaryText,
+					details: {
+						ask_id: "a-9999",
+						status: "timed_out",
+						severity: "warning",
+						waited_s: 600,
+						urgent: false,
+						questions: [
+							"Deploy to staging?" as unknown as never,
+							{ id: "q-bad", question: { nested: true } } as unknown as never,
+							{ id: "q2", question: "Run migrations?", options: [], multi: false, secret: false, persist: false },
+						],
+						// Identical (up to whitespace) to the card's summary text -> suppress redundant disclosure.
+						text: "  a-9999 — Timed out after   10m  ",
+					},
+				})}
+			/>,
+		);
+		const questionBdis = [
+			...container.querySelectorAll('[data-ask-timeout-questions] bdi[dir="auto"]'),
+		];
+		expect(questionBdis.map((el) => el.textContent)).toEqual([
+			"Deploy to staging?",
+			"Run migrations?",
+		]);
+		expect(container.textContent).not.toContain("[object Object]");
+		expect(screen.queryByRole("button")).toBeNull();
+	});
 });

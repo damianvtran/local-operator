@@ -641,15 +641,22 @@ def _summarize_args(tool_name: str, args: dict[str, Any]) -> str:
         # from the result's details (`_settled_bridge_summary`).
         return _bridge_summary(args, None) or tool_name
     if tool_name == "ask":
-        # Extract the first non-empty question prompt so Relay/Mobile rows show
-        # what was asked instead of raw `questions=[...]` or `timeout=45m`.
+        # Extract the first non-empty question prompt from object arrays
+        # (`[{"question": ...}]`), plain string arrays (`["Deploy?"]`), or a
+        # scalar `questions`/`question` so Relay/Mobile rows show what was
+        # asked instead of raw `questions=[...]`, `timeout=45m`, or object
+        # reprs.
         raw_questions = args.get("questions")
         if isinstance(raw_questions, (list, tuple)):
             for item in raw_questions:
+                if isinstance(item, str) and item.strip():
+                    return _compact(item, 80)
                 if isinstance(item, Mapping):
                     q_text = item.get("question")
                     if isinstance(q_text, str) and q_text.strip():
                         return _compact(q_text, 80)
+        elif isinstance(raw_questions, str) and raw_questions.strip():
+            return _compact(raw_questions, 80)
         direct_q = args.get("question")
         if isinstance(direct_q, str) and direct_q.strip():
             return _compact(direct_q, 80)

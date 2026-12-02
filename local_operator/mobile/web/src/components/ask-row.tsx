@@ -58,18 +58,38 @@ function ClockIcon() {
 	);
 }
 
+/** Safely extract a single trimmed question string from either a plain string or `{ question }` object, never coercing objects to `"[object Object]"`. */
+function extractQuestionText(item: unknown): string {
+	if (typeof item === "string") return item.trim();
+	if (item && typeof item === "object" && !Array.isArray(item)) {
+		const raw = (item as Record<string, unknown>).question;
+		if (typeof raw === "string") return raw.trim();
+	}
+	return "";
+}
+
+function normalizeCopy(value: string): string {
+	return value.replace(/\s+/g, " ").trim();
+}
+
 export function AskRow({ entry }: { entry: TranscriptEntry }) {
 	const [open, setOpen] = useState(false);
 	const detailId = useId();
 	const details = entry.details ?? {};
 	const timeout = entry.kind === "ask_timeout";
 	const status = String(details.status || (timeout ? "timed_out" : "answered"));
-	const detail = timeout ? String(details.text || "").trim() : "";
+	const rawDetail = timeout && typeof details.text === "string" ? details.text.trim() : "";
+	const summaryNorm = normalizeCopy(typeof entry.text === "string" ? entry.text : "");
+	const detail =
+		rawDetail !== "" && normalizeCopy(rawDetail) !== summaryNorm ? rawDetail : "";
 
 	if (timeout) {
-		const timeoutQuestions = (Array.isArray(details.questions) ? details.questions : [])
-			.map((q) => String(q?.question || "").trim())
-			.filter((q) => q !== "");
+		const rawQuestions: unknown = details.questions;
+		const timeoutQuestions = Array.isArray(rawQuestions)
+			? rawQuestions.map(extractQuestionText).filter((q) => q !== "")
+			: typeof rawQuestions === "string" && rawQuestions.trim() !== ""
+				? [rawQuestions.trim()]
+				: [];
 		return (
 			<div
 				data-testid="ask-row"
@@ -195,13 +215,14 @@ export function AskRow({ entry }: { entry: TranscriptEntry }) {
  *  value — so a secret's row shows the key name, which is the strongest honest
  *  statement this surface can make about it. */
 function pairAnswers(entry: TranscriptEntry): { question: string; answer: string }[] {
-	const questions = Array.isArray(entry.details.questions) ? entry.details.questions : [];
-	const answers = entry.details.answers ?? {};
+	const details = entry.details ?? {};
+	const questions = Array.isArray(details.questions) ? details.questions : [];
+	const answers = details.answers ?? {};
 	return questions.map((question) => {
 		const chosen = answers[String(question?.id || "")];
 		const labels = Array.isArray(chosen) ? chosen.map((value) => String(value)) : [];
 		return {
-			question: String(question?.question || ""),
+			question: extractQuestionText(question),
 			answer: labels
 				.map((label) => {
 					const option = (question?.options ?? []).find((opt) => opt.label === label);

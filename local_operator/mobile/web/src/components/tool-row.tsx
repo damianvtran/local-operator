@@ -336,21 +336,47 @@ function BridgeExpansion({ entry, facts }: { entry: TranscriptEntry; facts: Brid
 	);
 }
 
+function hasNonEmptyArgs(value: unknown): boolean {
+	if (value == null) return false;
+	if (typeof value === "string") return value.trim().length > 0;
+	if (Array.isArray(value)) return value.length > 0;
+	if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
+	return true;
+}
+
+function hasNonEmptyDiff(diff: unknown): boolean {
+	if (diff == null) return false;
+	if (typeof diff === "string") return diff.length > 0;
+	if (Array.isArray(diff)) return diff.length > 0;
+	return false;
+}
+
+function hasNonEmptyOutput(output: unknown): boolean {
+	if (output == null) return false;
+	if (typeof output === "string") return output.trim().length > 0;
+	if (Array.isArray(output)) return output.some((item) => String(item).trim().length > 0);
+	return toLines(output).length > 0;
+}
+
 /** Whether a tool entry carries expandable detail content (shared with calm standalone disclosures). */
 export function hasToolRowDetails(entry: TranscriptEntry): boolean {
+	const details = entry.details ?? {};
+	const hasDiff = hasNonEmptyDiff(details.diff);
 	const isDiffFirst =
-		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) &&
-		entry.details.diff != null;
+		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) && hasDiff;
 	const bridge = entry.tool_name.toLowerCase() === BRIDGE_TOOL;
 	const facts = bridgeFacts(entry);
-	const shownArgs = bridge ? bridgeRestArgs(entry) : entry.details.args;
+	const shownArgs = bridge ? bridgeRestArgs(entry) : details.args;
+	const hasIntent = typeof entry.intent === "string" && entry.intent.trim().length > 0;
+	const hasError = typeof entry.error === "string" && entry.error.trim().length > 0;
+	const hasOutput = hasNonEmptyOutput(details.output);
 	return Boolean(
 		(bridge && (facts != null || bridgeBody(entry) !== "")) ||
-			entry.intent ||
-			entry.details.output ||
-			entry.details.diff ||
-			entry.error ||
-			(!isDiffFirst && shownArgs),
+			hasIntent ||
+			hasOutput ||
+			hasDiff ||
+			hasError ||
+			(!isDiffFirst && hasNonEmptyArgs(shownArgs)),
 	);
 }
 
@@ -362,23 +388,28 @@ export function ToolRowDetails({
 	entry: TranscriptEntry;
 	className?: string;
 }) {
+	const details = entry.details ?? {};
+	const hasDiff = hasNonEmptyDiff(details.diff);
 	const isDiffFirst =
-		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) &&
-		entry.details.diff != null;
+		DIFF_FIRST_TOOLS.has(entry.tool_name.toLowerCase()) && hasDiff;
 	const bridge = entry.tool_name.toLowerCase() === BRIDGE_TOOL;
 	const facts = bridgeFacts(entry);
-	const shownArgs = bridge ? bridgeRestArgs(entry) : entry.details.args;
+	const shownArgs = bridge ? bridgeRestArgs(entry) : details.args;
+	const hasIntent = typeof entry.intent === "string" && entry.intent.trim().length > 0;
+	const hasError = typeof entry.error === "string" && entry.error.trim().length > 0;
+	const hasArgs = !isDiffFirst && hasNonEmptyArgs(shownArgs);
+	const hasOutput = hasNonEmptyOutput(details.output);
 	return (
 		/* Cap the WHOLE expansion, not just its blocks: intent + error +
 		   args + diff + output stack, and unbounded they could still
 		   fill the viewport. The expansion scrolls as one region. */
 		<div className={cn("lo-scroll flex max-h-96 flex-col gap-1.5 overflow-y-auto", className)}>
-			{entry.intent ? (
+			{hasIntent ? (
 				<p className="text-body-sm text-ink-muted">
 					{entry.intent}
 				</p>
 			) : null}
-			{entry.error && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
+			{hasError && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
 				/* A bridge row whose daemon sentence states the refusal does
 				   not repeat it in a raw red line above - that line led the
 				   panel with a `bcv_` id (design D2 / QA Q2). Without a
@@ -388,7 +419,7 @@ export function ToolRowDetails({
 				</p>
 			) : null}
 			{bridge ? <BridgeExpansion entry={entry} facts={facts} /> : null}
-			{shownArgs && !isDiffFirst ? (
+			{hasArgs ? (
 				/* Hidden for write/edit: their args ARE the content the diff
 				   already shows, so the payload would be redundant (the
 				   TUI expands these to the diff alone). max-h + scroll:
@@ -421,18 +452,18 @@ export function ToolRowDetails({
 					})}
 				</div>
 			) : null}
-			{entry.details.diff ? (
-				<DiffBlock diff={entry.details.diff} />
+			{hasDiff && details.diff ? (
+				<DiffBlock diff={details.diff} />
 			) : null}
-			{entry.details.output && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
+			{hasOutput && details.output && !(bridge && bridgeCopy(entry).outcome_sentence) ? (
 				/* Same rule for the raw output on a bridge row: the tool's
 				   text is the refusal/receipt the sentence already states,
 				   and it interpolates conversation ids. Shown (scrubbed) only
 				   when there is no sentence. */
 				<pre dir="ltr" className="lo-scroll max-h-48 overflow-auto rounded-sm bg-sunken p-2 font-mono text-mono-sm whitespace-pre-wrap text-ink-muted">
 					{bridge
-						? toLines(entry.details.output).join("\n").replace(BRIDGE_ID, "…")
-						: toLines(entry.details.output).join("\n")}
+						? toLines(details.output).join("\n").replace(BRIDGE_ID, "…")
+						: toLines(details.output).join("\n")}
 				</pre>
 			) : null}
 		</div>

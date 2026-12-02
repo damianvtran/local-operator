@@ -166,19 +166,29 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 
 const RAW_ARG_KV_RE = /^[a-z_][a-z0-9_]*=/i;
 
-/** Extract a clean human question summary for a standalone `ask` tool row,
-    never leaking raw `questions=[...]` or `timeout=45m` payloads. */
+/** Extract a clean human question summary for a standalone `ask` tool row
+    from object arrays (`[{"question": ...}]`), plain string arrays (`["Deploy?"]`),
+    or scalar `questions`/`question`, never leaking `questions=[...]`, `timeout=45m`,
+    or `"[object Object]"`. */
 function askToolQuestionSummary(entry: TranscriptEntry): string | null {
 	const args = entry.details?.args;
 	if (args && typeof args === "object" && !Array.isArray(args)) {
 		const rawQuestions = (args as Record<string, unknown>).questions;
 		if (Array.isArray(rawQuestions)) {
 			for (const item of rawQuestions) {
+				if (typeof item === "string") {
+					const question = cleanReceiptSender(item);
+					if (question) return question;
+					continue;
+				}
 				if (item && typeof item === "object" && !Array.isArray(item)) {
 					const question = cleanReceiptSender((item as Record<string, unknown>).question);
 					if (question) return question;
 				}
 			}
+		} else if (typeof rawQuestions === "string") {
+			const question = cleanReceiptSender(rawQuestions);
+			if (question) return question;
 		}
 		const direct = cleanReceiptSender((args as Record<string, unknown>).question);
 		if (direct) return direct;
@@ -186,6 +196,7 @@ function askToolQuestionSummary(entry: TranscriptEntry): string | null {
 	const summary = cleanReceiptSender(entry.summary);
 	if (!summary) return null;
 	if (summary.toLowerCase() === "ask") return null;
+	if (summary === "[object Object]") return null;
 	if (RAW_ARG_KV_RE.test(summary)) return null;
 	return summary;
 }
@@ -522,14 +533,12 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			if (!insideGroup && isCalmWakeNotice(entry)) {
 				const wakeLabel = messageRuntime.t("relay.transcript.label.wake");
 				const wakeSummary = cleanReceiptSender(entry.text);
-				const barLabel =
-					wakeSummary && wakeSummary.toLowerCase() !== wakeLabel.toLowerCase()
-						? `${wakeLabel} · ${wakeSummary}`
-						: wakeLabel;
-				const hasBody = entry.text.trim().length > 0;
+				const hasDistinctBody =
+					wakeSummary.length > 0 && wakeSummary.toLowerCase() !== wakeLabel.toLowerCase();
+				const barLabel = hasDistinctBody ? `${wakeLabel} · ${wakeSummary}` : wakeLabel;
 				return (
 					<CalmReceiptBar label={barLabel} dataKind="wake">
-						{hasBody ? (
+						{hasDistinctBody ? (
 							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
 								<bdi dir="auto">{entry.text}</bdi>
 							</p>
