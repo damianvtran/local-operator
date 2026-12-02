@@ -57,6 +57,7 @@ raises a notification, push or badge.
 | Route | Answer |
 |---|---|
 | `GET /api/guard` | `GuardStatus` (L2c, unchanged). Local facts only: zero network for every account. |
+| `POST /api/guard/check` | `GuardStatus`. On-demand discovery check (`consent.check_point` for Team accounts; zero network/files for non-Team). |
 | `GET /api/guard/non-team-card` | `GuardNonTeamCard` (L2c). The one read that leaves the machine (`/v1/team-trial/eligibility`, never `/v1/guard`). |
 | `POST /api/guard/orgs/{tenant}/revoke` | `GuardRevokeResult` (L2c). No body. |
 | `POST /api/guard/orgs/{tenant}/share-again` | `GuardShareAgainResult` (L2c). No body. Person-gated. |

@@ -99,6 +99,14 @@ GuardPrompt { approval_id | null, collection_rev, reason, widening,
   trace-detail revoke sentence. (Today no consent can hold `trace_detail`: the
   engine still refuses that scope, `guard.consent.UNMEASURED_SCOPES`.)
 
+### `POST /v1/desktop/guard/check` → `GuardStatus`
+
+On-demand discovery check. Preserves RFC §5.1 zero-cost guarantees: non-Team and
+signed-out accounts make **zero** network calls and create **zero** Guard files.
+When local cached Team memberships exist (`consent.team_tenants`), runs
+`consent.check_point(root, boundary="desktop_check")` off the event loop and
+returns the refreshed `GuardStatus`.
+
 ### `GET /v1/desktop/guard/non-team-card` → `GuardNonTeamCard`
 
 `{trial_days: int|null, org: string|null, url}`. The ONE network read in this

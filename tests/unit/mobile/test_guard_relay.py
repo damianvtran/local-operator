@@ -158,6 +158,7 @@ def _digests(client: TestClient, approval_id: str) -> dict[str, str]:
 
 _TWIN = (
     ("GET", BASE),
+    ("POST", f"{BASE}/check"),
     ("GET", f"{BASE}/non-team-card"),
     ("POST", f"{BASE}/orgs/{{tenant}}/revoke"),
     ("POST", f"{BASE}/orgs/{{tenant}}/share-again"),

@@ -245,6 +245,21 @@ def status(root: Path, *, can_answer: bool, listed: set[int]) -> dict[str, Any]:
     }
 
 
+def check(root: Path, *, can_answer: bool, listed: set[int]) -> dict[str, Any]:
+    """``POST /v1/desktop/guard/check``: refresh org Guard offers on demand and return status.
+
+    Preserves RFC §5.1 zero-cost invariant: non-Team or signed-out accounts make
+    ZERO network calls and create ZERO Guard files; Team org accounts run
+    ``consent.check_point(root, boundary="desktop_check")``.
+    """
+
+    from local_operator.guard import consent
+
+    if consent.team_tenants(root):
+        consent.check_point(root, boundary="desktop_check")
+    return status(root, can_answer=can_answer, listed=listed)
+
+
 def non_team_card(root: Path) -> dict[str, Any]:
     """``GET .../non-team-card``: the §14' card with its one eligibility read.
 
@@ -422,7 +437,13 @@ def _resolved_account_id(root: Path) -> str:
 
 
 def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
-    """``GET /v1/desktop/guard/work-scope?tenant_id=...`` (zero files for non-Team)."""
+    """``GET /v1/desktop/guard/work-scope?tenant_id=...`` (zero files for non-Team).
+
+    Populates ``teams`` AND ``agents`` even when ``available: false`` with
+    ``unavailable_reason: "not_sharing"`` (e.g. while Guard consent is pending)
+    so the Desktop Consent Approval dialog can let the user choose their initial
+    scope right at approval time.
+    """
 
     from local_operator.guard._sqlite import GuardStoreRefused
     from local_operator.guard.consent import GuardConsentHost, GuardConsentRefused
@@ -436,8 +457,13 @@ def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
             "unavailable_reason": "guard_unavailable",
             "paused": False,
             "policy_gen": 1,
+            "team_scope_mode": "selected",
             "selected_team_ids": [],
             "teams": [],
+            "agent_scope_mode": "none",
+            "selected_agent_ids": [],
+            "agents": [],
+            "include_chief_of_staff": False,
             "local_checker_status": "deterministic",
         }
     try:
@@ -447,6 +473,7 @@ def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
         store = WorkScopeStore(root)
         pol = store.policy(account_id, tenant_id)
         teams = store.resolve_teams(account_id, tenant_id)
+        agents = store.resolve_agents(account_id, tenant_id)
         checker = local_checker_status(root, probe_loopback=False)
     except (GuardConsentRefused, GuardStoreRefused):
         return {
@@ -455,8 +482,13 @@ def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
             "unavailable_reason": "store_damaged",
             "paused": False,
             "policy_gen": 1,
+            "team_scope_mode": "selected",
             "selected_team_ids": [],
             "teams": [],
+            "agent_scope_mode": "none",
+            "selected_agent_ids": [],
+            "agents": [],
+            "include_chief_of_staff": False,
             "local_checker_status": "unavailable",
         }
 
@@ -471,6 +503,7 @@ def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
         "unavailable_reason": reason,
         "paused": pol.paused,
         "policy_gen": pol.policy_gen,
+        "team_scope_mode": pol.team_scope_mode,
         "selected_team_ids": list(pol.selected_team_ids),
         "teams": [
             {
@@ -482,14 +515,34 @@ def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
             }
             for t in teams
         ],
+        "agent_scope_mode": pol.agent_scope_mode,
+        "selected_agent_ids": list(pol.selected_agent_ids),
+        "agents": [
+            {
+                "id": a.id,
+                "name": surface.one_line(a.name),
+                "source": a.source,
+                "assigned_tenant_id": a.assigned_tenant_id,
+            }
+            for a in agents
+        ],
+        "include_chief_of_staff": bool(pol.include_chief_of_staff),
         "local_checker_status": checker,
     }
 
 
 def update_work_scope(
-    root: Path, tenant_id: str, team_ids: list[str], *, can_answer: bool
+    root: Path,
+    tenant_id: str,
+    team_ids: list[str] | None = None,
+    *,
+    team_scope_mode: str | None = None,
+    agent_scope_mode: str | None = None,
+    agent_ids: list[str] | None = None,
+    include_chief_of_staff: bool | None = None,
+    can_answer: bool,
 ) -> dict[str, Any]:
-    """``PUT /v1/desktop/guard/work-scope``: host-admitted team picker update."""
+    """``PUT /v1/desktop/guard/work-scope``: host-admitted granular work-scope update."""
 
     from local_operator.guard._sqlite import GuardStoreRefused
     from local_operator.guard.work_scope import WorkScopeRefused, WorkScopeStore
@@ -499,12 +552,20 @@ def update_work_scope(
         raise GuardRefusal(
             409,
             "guard_answer_not_admitted",
-            "Work-session team selection is answered by a person, not an agent-driven backend.",
+            "Work-session scope selection is answered by a person, not an agent-driven backend.",
         )
     _find(root, tenant_id)
     account_id = _resolved_account_id(root)
     try:
-        WorkScopeStore(root).set_selected_teams(account_id, tenant_id, team_ids)
+        WorkScopeStore(root).set_work_scope(
+            account_id,
+            tenant_id,
+            team_scope_mode=team_scope_mode,
+            team_ids=team_ids,
+            agent_scope_mode=agent_scope_mode,
+            agent_ids=agent_ids,
+            include_chief_of_staff=include_chief_of_staff,
+        )
     except (WorkScopeRefused, GuardStoreRefused) as exc:
         raise _engine(exc) from None
     return work_scope(root, tenant_id)
@@ -603,8 +664,10 @@ def bind_session(
     root: Path,
     session_id: str,
     tenant_id: str,
-    team_id: str,
+    team_id: str | None = None,
     *,
+    agent_id: str | None = None,
+    chief_of_staff: bool = False,
     can_answer: bool,
 ) -> dict[str, Any]:
     """``POST /v1/desktop/guard/sessions/{session_id}/bind``: fresh unstarted session only."""
@@ -636,6 +699,8 @@ def bind_session(
             install_id=install_id,
             tenant_id=tenant_id,
             team_id=team_id,
+            agent_id=agent_id,
+            chief_of_staff=chief_of_staff,
             require_fresh=True,
         )
         return get_session_guard_status(root, session_id)

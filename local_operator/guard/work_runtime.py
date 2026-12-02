@@ -25,11 +25,15 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import datetime as _dt
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import secrets
+import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -53,6 +57,8 @@ from .session_scope import (
     SHARE_STATE_QUEUED,
     SHARE_STATE_SHARED,
     WORK_SCOPE_FILENAME,
+    WorkSessionBinding,
+    _session_dir,
     get_session_guard_status,
     is_session_sealed,
     load_bounded_session_messages,
@@ -78,6 +84,33 @@ _MAX_BUFFER_DECISIONS: Final = 1024
 _MAX_BUFFER_TASKS: Final = 256
 _MAX_BUFFER_REVIEWS: Final = 64
 _MAX_BUFFER_TRACES: Final = 64
+
+#: Host-local durable sidecar holding a bound work session's zero-content
+#: buffered records across CLI/TUI/desktop process restarts. Wiped cleanly on
+#: Finish, Keep private, Pause, Stop, or team/agent detach.
+WORK_BUFFER_FILENAME: Final = ".guard-buffer.json"
+WORK_BUFFER_VERSION: Final = 1
+_MAX_BUFFER_FILE_BYTES: Final = 1_048_576  # 1 MiB safety cap
+
+_TRACE_META_STR_LIMITS: Final[dict[str, int]] = {
+    "provider": 64,
+    "model_id": 128,
+    "effort": 32,
+    "team_label": 128,
+    "client_version": 32,
+}
+_TRACE_META_INT_FIELDS: Final[tuple[str, ...]] = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "turn_count",
+    "tool_call_count",
+    "guardrail_allows",
+    "guardrail_asks",
+    "guardrail_blocks",
+)
 
 _OPEN_REVIEW_STATES: Final = frozenset({"open", "draft"})
 
@@ -141,6 +174,30 @@ def active_work_session(config_dir: Path | str, session_id: str) -> Iterator[Non
 # ---------------------------------------------------------------------------
 
 
+def _sanitize_trace_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract only bounded zero-content structured telemetry fields for ``guard_trace_v2``."""
+
+    if not isinstance(metadata, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key, limit in _TRACE_META_STR_LIMITS.items():
+        val = metadata.get(key)
+        if isinstance(val, str):
+            cleaned = "".join(ch for ch in val if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+            if cleaned:
+                out[key] = cleaned[:limit]
+    for key in _TRACE_META_INT_FIELDS:
+        val = metadata.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    cost = metadata.get("estimated_usd_cost")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        fval = float(cost)
+        if math.isfinite(fval) and fval >= 0.0:
+            out["estimated_usd_cost"] = round(fval, 6)
+    return out
+
+
 class ActiveTraceBuilder:
     """Collects real ``time.monotonic_ns()`` spans for one task/turn inside a work session."""
 
@@ -152,6 +209,19 @@ class ActiveTraceBuilder:
         self._origin_ns = time.monotonic_ns()
         self._spans: list[_tr._MeasuredSpan] = []
         self._corrupted = False
+        self._guardrail_allows = 0
+        self._guardrail_asks = 0
+        self._guardrail_blocks = 0
+
+    def record_decision(self, outcome: str) -> None:
+        """Track zero-content guardrail outcome counters for the active trace."""
+
+        if outcome in (_dec.OUTCOME_ALLOW, _dec.OUTCOME_PASS):
+            self._guardrail_allows += 1
+        elif outcome == _dec.OUTCOME_WARN:
+            self._guardrail_asks += 1
+        elif outcome == _dec.OUTCOME_BLOCK:
+            self._guardrail_blocks += 1
 
     def start_span(
         self,
@@ -171,6 +241,8 @@ class ActiveTraceBuilder:
         if len(self._spans) >= _tr._MAX_SPANS:
             self._corrupted = True
             return None
+        if kind == _tr._SpanKind.APPROVAL_WAIT:
+            self._guardrail_asks += 1
         self._spans.append(
             _tr._MeasuredSpan(
                 ref=ref,
@@ -196,6 +268,8 @@ class ActiveTraceBuilder:
         if len(self._spans) >= _tr._MAX_SPANS:
             self._corrupted = True
             return None
+        if kind == _tr._SpanKind.APPROVAL_WAIT:
+            self._guardrail_asks += 1
         ref = _tr._SpanRef()
         self._spans.append(
             _tr._MeasuredSpan(
@@ -218,6 +292,7 @@ class ActiveTraceBuilder:
         *,
         outcome: str = _act.TERMINAL_DONE,
         day: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Reduce collected monotonic spans via ``_trace_recorder._record_task_trace``."""
 
@@ -237,24 +312,342 @@ class ActiveTraceBuilder:
             spans = json.loads(raw.decode("ascii"))
         except (UnicodeDecodeError, ValueError):
             return None
-        record = {
+        record: dict[str, Any] = {
             "trace_id": uuid.uuid4().hex,
             "day": day or _dt.datetime.now(_dt.UTC).date().isoformat(),
             "workflow_class": self.workflow_class,
             "outcome": outcome,
             "spans": spans,
         }
+        clean_meta = _sanitize_trace_metadata(metadata)
+        if clean_meta:
+            record.update(clean_meta)
+        has_guardrail_activity = (
+            self._guardrail_allows > 0 or self._guardrail_asks > 0 or self._guardrail_blocks > 0
+        )
+        if metadata is not None or has_guardrail_activity:
+            record.setdefault("guardrail_allows", self._guardrail_allows)
+            record.setdefault("guardrail_asks", self._guardrail_asks)
+            record.setdefault("guardrail_blocks", self._guardrail_blocks)
         return record if ingest.validate_trace_record(record) else None
 
 
 # ---------------------------------------------------------------------------
-# In-memory per-session work buffer (NO raw content)
+# Durable per-session work buffer (.guard-buffer.json, NO raw content)
 # ---------------------------------------------------------------------------
+
+
+def _atomic_write_buffer(
+    config_dir: Path | str, session_id: str, payload: Mapping[str, Any]
+) -> None:
+    """Persist ``sessions/<session_id>/.guard-buffer.json`` atomically (mode 0600, mtime kept)."""
+
+    root = Path(config_dir)
+    session_dir = _session_dir(root, session_id)
+    if session_dir is None or not session_dir.is_dir():
+        return
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    with contextlib.ExitStack() as opened:
+        opened_root = _temp._open_guard_root(opened, root, session_id, session_dir)
+        if nofollow and opened_root is None:
+            return
+        previous_mtime: float | None = None
+        if opened_root is not None:
+            dir_fd, chain = opened_root
+            with contextlib.suppress(OSError):
+                previous_mtime = os.fstat(dir_fd).st_mtime
+        else:
+            dir_fd, chain = -1, None
+            with contextlib.suppress(OSError):
+                previous_mtime = session_dir.stat().st_mtime
+        encoded = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > _MAX_BUFFER_FILE_BYTES:
+            return
+        fd, tmp_path = tempfile.mkstemp(dir=session_dir, prefix=".guard-buffer-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            if chain is not None and not _temp._guard_root_still_bound(chain):
+                raise OSError(errno.ELOOP, "session directory changed during buffer write")
+            os.replace(tmp_path, session_dir / WORK_BUFFER_FILENAME)
+            if dir_fd >= 0:
+                os.fsync(dir_fd)
+            if previous_mtime is not None:
+                with contextlib.suppress(OSError):
+                    os.utime(session_dir, (previous_mtime, previous_mtime))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+
+
+def _read_buffer_raw(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
+    """Read ``sessions/<session_id>/.guard-buffer.json`` safely via ``dir_fd`` + ``O_NOFOLLOW``."""
+
+    root = Path(config_dir)
+    directory = _session_dir(root, session_id)
+    if directory is None:
+        return None
+    if not os.path.lexists(directory / WORK_BUFFER_FILENAME):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    geteuid = getattr(os, "geteuid", None)
+    try:
+        with contextlib.ExitStack() as opened:
+            opened_root = _temp._open_guard_root(opened, root, session_id, directory)
+            if opened_root is not None:
+                dir_fd, chain = opened_root
+                file_fd = os.open(WORK_BUFFER_FILENAME, os.O_RDONLY | nofollow, dir_fd=dir_fd)
+                opened.callback(os.close, file_fd)
+                info = os.fstat(file_fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BUFFER_FILE_BYTES:
+                    return None
+                if geteuid is not None and info.st_uid != geteuid():
+                    return None
+                raw_bytes = os.read(file_fd, _MAX_BUFFER_FILE_BYTES + 1)
+                if len(raw_bytes) > _MAX_BUFFER_FILE_BYTES or not _temp._guard_root_still_bound(
+                    chain
+                ):
+                    return None
+                data = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+            elif nofollow:
+                return None
+            else:
+                path = directory / WORK_BUFFER_FILENAME
+                info = os.lstat(path)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BUFFER_FILE_BYTES:
+                    return None
+                data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _unlink_buffer(config_dir: Path | str, session_id: str) -> bool:
+    """Remove ``sessions/<session_id>/.guard-buffer.json`` safely without shifting dir mtime."""
+
+    root = Path(config_dir)
+    session_dir = _session_dir(root, session_id)
+    if session_dir is None or not session_dir.is_dir():
+        return False
+    if not os.path.lexists(session_dir / WORK_BUFFER_FILENAME):
+        return False
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with contextlib.ExitStack() as opened:
+            opened_root = _temp._open_guard_root(opened, root, session_id, session_dir)
+            if nofollow and opened_root is None:
+                return False
+            previous_mtime: float | None = None
+            if opened_root is not None:
+                dir_fd, chain = opened_root
+                with contextlib.suppress(OSError):
+                    previous_mtime = os.fstat(dir_fd).st_mtime
+                if not _temp._guard_root_still_bound(chain):
+                    return False
+                target: str | Path = WORK_BUFFER_FILENAME
+                unlink_kwargs: dict[str, Any] = {"dir_fd": dir_fd}
+            else:
+                with contextlib.suppress(OSError):
+                    previous_mtime = session_dir.stat().st_mtime
+                target = session_dir / WORK_BUFFER_FILENAME
+                unlink_kwargs = {}
+            os.unlink(target, **unlink_kwargs)
+            if previous_mtime is not None:
+                with contextlib.suppress(OSError):
+                    os.utime(session_dir, (previous_mtime, previous_mtime))
+            return True
+    except OSError:
+        return False
+
+
+def _serialize_buffer(buf: WorkSessionBuffer) -> dict[str, Any]:
+    return {
+        "version": WORK_BUFFER_VERSION,
+        "account_id": buf.account_id,
+        "install_id": buf.install_id,
+        "tenant_id": buf.tenant_id,
+        "team_id": buf.team_id,
+        "policy_gen": buf.policy_gen,
+        "decisions": [
+            {
+                "record_id": r.record_id,
+                "schema": r.schema,
+                "day": r.day,
+                "outcome": r.outcome,
+                "rule_class": r.rule_class,
+                "tool_class": r.tool_class,
+            }
+            for r in buf.decisions[:_MAX_BUFFER_DECISIONS]
+        ],
+        "task_time": [r.wire() for r in buf.task_time[:_MAX_BUFFER_TASKS]],
+        "review_cycles": [r.wire() for r in buf.review_cycles[:_MAX_BUFFER_REVIEWS]],
+        "traces": [dict(t) for t in buf.traces[:_MAX_BUFFER_TRACES]],
+        "review_salt": buf._review_salt,
+        "review_seen": dict(buf._review_seen),
+    }
+
+
+def _deserialize_buffer(
+    config_dir: Path,
+    session_id: str,
+    data: Mapping[str, Any],
+    *,
+    expected_binding: WorkSessionBinding | None = None,
+) -> WorkSessionBuffer | None:
+    if data.get("version") != WORK_BUFFER_VERSION:
+        return None
+    account_id = data.get("account_id")
+    install_id = data.get("install_id")
+    tenant_id = data.get("tenant_id")
+    team_id = data.get("team_id")
+    policy_gen = data.get("policy_gen")
+    if (
+        not isinstance(account_id, str)
+        or not isinstance(install_id, str)
+        or not isinstance(tenant_id, str)
+        or not isinstance(team_id, str)
+        or not isinstance(policy_gen, int)
+        or isinstance(policy_gen, bool)
+        or not account_id
+        or not install_id
+        or not tenant_id
+        or not team_id
+    ):
+        return None
+    if expected_binding is not None:
+        if (
+            account_id != expected_binding.account_id
+            or install_id != expected_binding.install_id
+            or tenant_id != expected_binding.tenant_id
+            or team_id != expected_binding.scope_key
+            or policy_gen != expected_binding.policy_gen
+        ):
+            return None
+
+    decisions: list[_dec.GuardDecisionRecord] = []
+    raw_decisions = data.get("decisions")
+    if isinstance(raw_decisions, list):
+        for item in raw_decisions[:_MAX_BUFFER_DECISIONS]:
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                decisions.append(
+                    _dec.GuardDecisionRecord(
+                        outcome=str(item.get("outcome") or ""),
+                        rule_class=str(item.get("rule_class") or ""),
+                        tool_class=str(item.get("tool_class") or ""),
+                        day=str(item.get("day") or ""),
+                        record_id=str(item.get("record_id") or ""),
+                        schema=str(item.get("schema") or _dec.DECISION_SCHEMA),
+                    )
+                )
+            except ValueError:
+                continue
+
+    task_time: list[_act.TaskTimeRecord] = []
+    raw_tasks = data.get("task_time")
+    if isinstance(raw_tasks, list):
+        for item in raw_tasks[:_MAX_BUFFER_TASKS]:
+            if not isinstance(item, Mapping):
+                continue
+            raw_band = item.get("active_duration_band")
+            try:
+                task_time.append(
+                    _act.TaskTimeRecord(
+                        workflow_class=str(item.get("workflow_class") or ""),
+                        terminal_state=str(item.get("terminal_state") or ""),
+                        active_duration_band=str(raw_band) if raw_band is not None else None,
+                        day=str(item.get("day") or ""),
+                        record_id=str(item.get("record_id") or ""),
+                        schema=str(item.get("schema") or _act.TASK_SCHEMA),
+                    )
+                )
+            except ValueError:
+                continue
+
+    review_cycles: list[_act.ReviewCycleRecord] = []
+    raw_reviews = data.get("review_cycles")
+    if isinstance(raw_reviews, list):
+        for item in raw_reviews[:_MAX_BUFFER_REVIEWS]:
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                review_cycles.append(
+                    _act.ReviewCycleRecord(
+                        terminal_outcome=str(item.get("terminal_outcome") or ""),
+                        rounds_band=str(item.get("rounds_band") or ""),
+                        day=str(item.get("day") or ""),
+                        record_id=str(item.get("record_id") or ""),
+                        source=str(item.get("source") or _act.REVIEW_SOURCE_HARNESS),
+                        schema=str(item.get("schema") or _act.REVIEW_SCHEMA),
+                    )
+                )
+            except ValueError:
+                continue
+
+    traces: list[dict[str, Any]] = []
+    raw_traces = data.get("traces")
+    if isinstance(raw_traces, list):
+        for item in raw_traces[:_MAX_BUFFER_TRACES]:
+            if isinstance(item, Mapping) and ingest.validate_trace_record(item):
+                traces.append(dict(item))
+
+    review_salt = data.get("review_salt")
+    if not isinstance(review_salt, str) or not review_salt:
+        review_salt = secrets.token_hex(16)
+    raw_seen = data.get("review_seen")
+    review_seen: dict[str, str] = {}
+    if isinstance(raw_seen, Mapping):
+        for k, v in list(raw_seen.items())[:256]:
+            if isinstance(k, str) and isinstance(v, str):
+                review_seen[k] = v
+
+    return WorkSessionBuffer(
+        config_dir=config_dir,
+        session_id=session_id,
+        account_id=account_id,
+        install_id=install_id,
+        tenant_id=tenant_id,
+        team_id=team_id,
+        policy_gen=policy_gen,
+        decisions=decisions,
+        task_time=task_time,
+        review_cycles=review_cycles,
+        traces=traces,
+        _review_salt=review_salt,
+        _review_seen=review_seen,
+    )
+
+
+def _hydrate_buffer_from_disk(
+    config_dir: Path,
+    session_id: str,
+    *,
+    expected_binding: WorkSessionBinding | None = None,
+) -> WorkSessionBuffer | None:
+    raw = _read_buffer_raw(config_dir, session_id)
+    if raw is None:
+        return None
+    buf = _deserialize_buffer(config_dir, session_id, raw, expected_binding=expected_binding)
+    if buf is None:
+        # Stale/mismatched/corrupt buffer sidecar — retire cleanly.
+        _unlink_buffer(config_dir, session_id)
+    return buf
 
 
 @dataclass
 class WorkSessionBuffer:
-    """In-memory typed-record buffer pinned to ONE bound work session."""
+    """Typed zero-content record buffer pinned to ONE bound work session.
+
+    Persisted atomically to ``sessions/<session_id>/.guard-buffer.json`` (mode
+    ``0600``) whenever records are appended so multi-process CLI/TUI/desktop
+    work sessions survive restarts, and wiped on Finish, Keep private, Pause,
+    or Purge.
+    """
 
     config_dir: Path
     session_id: str
@@ -271,6 +664,12 @@ class WorkSessionBuffer:
     _review_seen: dict[str, str] = field(default_factory=dict)
     _active_trace: ActiveTraceBuilder | None = None
 
+    def _persist(self) -> None:
+        try:
+            _atomic_write_buffer(self.config_dir, self.session_id, _serialize_buffer(self))
+        except OSError:
+            pass
+
     def clear(self) -> None:
         self.decisions.clear()
         self.task_time.clear()
@@ -280,21 +679,26 @@ class WorkSessionBuffer:
         self._active_trace = None
 
     def add_decision(self, record: _dec.GuardDecisionRecord) -> bool:
+        if self._active_trace is not None:
+            self._active_trace.record_decision(record.outcome)
         if len(self.decisions) >= _MAX_BUFFER_DECISIONS:
             return False
         self.decisions.append(record)
+        self._persist()
         return True
 
     def add_task_time(self, record: _act.TaskTimeRecord) -> bool:
         if len(self.task_time) >= _MAX_BUFFER_TASKS:
             return False
         self.task_time.append(record)
+        self._persist()
         return True
 
     def add_review_cycle(self, record: _act.ReviewCycleRecord) -> bool:
         if len(self.review_cycles) >= _MAX_BUFFER_REVIEWS:
             return False
         self.review_cycles.append(record)
+        self._persist()
         return True
 
     def add_trace(self, trace: Mapping[str, Any]) -> bool:
@@ -303,6 +707,7 @@ class WorkSessionBuffer:
         if not ingest.validate_trace_record(trace):
             return False
         self.traces.append(dict(trace))
+        self._persist()
         return True
 
     def observe_code_request(
@@ -329,12 +734,14 @@ class WorkSessionBuffer:
                 self._review_seen[hashed] = "tracking"
             else:
                 self._review_seen[hashed] = "skipped"
+            self._persist()
             return None
         if prior != "tracking" or state not in _act.REVIEW_OUTCOMES:
             return None
         rounds = _act.agent_rounds(entry)
         if not rounds:
             self._review_seen[hashed] = "incomplete"
+            self._persist()
             return None
         self._review_seen[hashed] = "emitted"
         record = _act.ReviewCycleRecord(
@@ -353,13 +760,17 @@ class WorkSessionBuffer:
         return self._active_trace
 
     def end_trace(
-        self, *, outcome: str = _act.TERMINAL_DONE, day: str | None = None
+        self,
+        *,
+        outcome: str = _act.TERMINAL_DONE,
+        day: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         builder = self._active_trace
         self._active_trace = None
         if builder is None:
             return None
-        trace = builder.finalize(outcome=outcome, day=day)
+        trace = builder.finalize(outcome=outcome, day=day, metadata=metadata)
         if trace is not None:
             self.add_trace(trace)
         return trace
@@ -374,11 +785,12 @@ def _buffer_key(config_dir: Path | str, session_id: str) -> tuple[str, str]:
 
 
 def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuffer | None:
-    """Return (creating if newly bound) an eligible buffer, else discard & return ``None``.
+    """Return (creating or hydrating if bound) an eligible buffer, else discard & return ``None``.
 
     Rechecks privacy markers (``.guard-private`` and ``temporary.json``),
     sealed state, and live work-scope policy on capture so any veto stops
-    buffering immediately and discards prior in-memory candidates.
+    buffering immediately and discards prior buffered candidates (in-memory
+    and on-disk ``.guard-buffer.json``).
     """
 
     root = Path(config_dir)
@@ -390,7 +802,11 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
     # still proceed to the fail-closed verifier below.
     with _BUFFERS_LOCK:
         has_existing_buf = key in _BUFFERS
-    if not has_existing_buf and not os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+    if (
+        not has_existing_buf
+        and not os.path.lexists(session_dir / WORK_SCOPE_FILENAME)
+        and not os.path.lexists(session_dir / WORK_BUFFER_FILENAME)
+    ):
         return None
     if not session_dir.is_dir():
         discard_session_buffer(root, session_id)
@@ -407,10 +823,10 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
         return None
 
     store = WorkScopeStore(root)
-    eligible, _gen, _name = store.is_team_eligible(
+    eligible, _gen, _name = store.is_scope_key_eligible(
         binding.account_id,
         binding.tenant_id,
-        binding.team_id,
+        binding.scope_key,
         expected_policy_gen=binding.policy_gen,
     )
     if not eligible:
@@ -423,50 +839,87 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
         discard_session_buffer(root, session_id)
         return None
 
+    scope_key = binding.scope_key
     with _BUFFERS_LOCK:
         buf = _BUFFERS.get(key)
         if buf is not None:
             if (
                 buf.account_id != binding.account_id
                 or buf.tenant_id != binding.tenant_id
-                or buf.team_id != binding.team_id
+                or buf.team_id != scope_key
                 or buf.policy_gen != binding.policy_gen
                 or buf.install_id != binding.install_id
             ):
                 buf.clear()
                 _BUFFERS.pop(key, None)
+                _unlink_buffer(root, session_id)
                 buf = None
         if buf is None:
-            buf = WorkSessionBuffer(
-                config_dir=root,
-                session_id=session_id,
-                account_id=binding.account_id,
-                install_id=binding.install_id,
-                tenant_id=binding.tenant_id,
-                team_id=binding.team_id,
-                policy_gen=binding.policy_gen,
-            )
+            hydrated = _hydrate_buffer_from_disk(root, session_id, expected_binding=binding)
+            if hydrated is not None:
+                buf = hydrated
+            else:
+                buf = WorkSessionBuffer(
+                    config_dir=root,
+                    session_id=session_id,
+                    account_id=binding.account_id,
+                    install_id=binding.install_id,
+                    tenant_id=binding.tenant_id,
+                    team_id=scope_key,
+                    policy_gen=binding.policy_gen,
+                )
             _BUFFERS[key] = buf
         return buf
 
 
 def get_session_buffer(config_dir: Path | str, session_id: str) -> WorkSessionBuffer | None:
-    """Inspect an existing in-memory buffer without creating one (for Finish and tests)."""
+    """Inspect an existing buffer (in-memory or durable ``.guard-buffer.json``)."""
 
+    root = Path(config_dir)
+    key = _buffer_key(root, session_id)
     with _BUFFERS_LOCK:
-        return _BUFFERS.get(_buffer_key(config_dir, session_id))
+        buf = _BUFFERS.get(key)
+        if buf is not None:
+            return buf
+    binding = read_work_binding(root, session_id)
+    hydrated = _hydrate_buffer_from_disk(root, session_id, expected_binding=binding)
+    if hydrated is None:
+        return None
+    with _BUFFERS_LOCK:
+        return _BUFFERS.setdefault(key, hydrated)
 
 
 def discard_session_buffer(config_dir: Path | str, session_id: str) -> None:
+    root = Path(config_dir)
     with _BUFFERS_LOCK:
-        buf = _BUFFERS.pop(_buffer_key(config_dir, session_id), None)
+        buf = _BUFFERS.pop(_buffer_key(root, session_id), None)
         if buf is not None:
             buf.clear()
+    _unlink_buffer(root, session_id)
+
+
+def _iter_session_ids_with_buffer(config_dir: Path) -> list[str]:
+    sessions_root = config_dir / "sessions"
+    if not sessions_root.is_dir():
+        return []
+    out: list[str] = []
+    try:
+        with os.scandir(sessions_root) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if os.path.lexists(os.path.join(entry.path, WORK_BUFFER_FILENAME)):
+                    out.append(entry.name)
+    except OSError:
+        return out
+    return out
 
 
 def discard_buffers_for_org(config_dir: Path | str, account_id: str, tenant_id: str) -> int:
-    root_key = str(Path(config_dir).resolve())
+    root = Path(config_dir)
+    root_key = str(root.resolve())
     removed = 0
+    seen_sids: set[str] = set()
     with _BUFFERS_LOCK:
         targets = [
             k
@@ -478,15 +931,31 @@ def discard_buffers_for_org(config_dir: Path | str, account_id: str, tenant_id: 
         for k in targets:
             buf = _BUFFERS.pop(k)
             buf.clear()
+            seen_sids.add(k[1])
             removed += 1
+    for sid in seen_sids:
+        _unlink_buffer(root, sid)
+    for sid in _iter_session_ids_with_buffer(root):
+        if sid in seen_sids:
+            continue
+        raw = _read_buffer_raw(root, sid)
+        if raw is None:
+            continue
+        if raw.get("tenant_id") == tenant_id and (
+            not account_id or raw.get("account_id") == account_id
+        ):
+            if _unlink_buffer(root, sid):
+                removed += 1
     return removed
 
 
 def discard_buffers_for_team(
     config_dir: Path | str, account_id: str, tenant_id: str, team_id: str
 ) -> int:
-    root_key = str(Path(config_dir).resolve())
+    root = Path(config_dir)
+    root_key = str(root.resolve())
     removed = 0
+    seen_sids: set[str] = set()
     with _BUFFERS_LOCK:
         targets = [
             k
@@ -499,19 +968,46 @@ def discard_buffers_for_team(
         for k in targets:
             buf = _BUFFERS.pop(k)
             buf.clear()
+            seen_sids.add(k[1])
             removed += 1
+    for sid in seen_sids:
+        _unlink_buffer(root, sid)
+    for sid in _iter_session_ids_with_buffer(root):
+        if sid in seen_sids:
+            continue
+        raw = _read_buffer_raw(root, sid)
+        if raw is None:
+            continue
+        if (
+            raw.get("tenant_id") == tenant_id
+            and raw.get("team_id") == team_id
+            and (not account_id or raw.get("account_id") == account_id)
+        ):
+            if _unlink_buffer(root, sid):
+                removed += 1
     return removed
 
 
 def discard_all_buffers(config_dir: Path | str | None = None) -> int:
-    root_key = str(Path(config_dir).resolve()) if config_dir is not None else None
+    root = Path(config_dir) if config_dir is not None else None
+    root_key = str(root.resolve()) if root is not None else None
     removed = 0
+    seen_sids: set[str] = set()
     with _BUFFERS_LOCK:
         targets = [k for k in _BUFFERS if root_key is None or k[0] == root_key]
         for k in targets:
             buf = _BUFFERS.pop(k)
             buf.clear()
+            seen_sids.add(k[1])
             removed += 1
+    if root is not None:
+        for sid in seen_sids:
+            _unlink_buffer(root, sid)
+        for sid in _iter_session_ids_with_buffer(root):
+            if sid in seen_sids:
+                continue
+            if _unlink_buffer(root, sid):
+                removed += 1
     return removed
 
 
@@ -623,7 +1119,8 @@ def current_active_trace() -> ActiveTraceBuilder | None:
     active = current_work_session()
     if active is None:
         return None
-    buf = get_session_buffer(active[0], active[1])
+    with _BUFFERS_LOCK:
+        buf = _BUFFERS.get(_buffer_key(active[0], active[1]))
     return buf.current_trace() if buf is not None else None
 
 
@@ -633,6 +1130,7 @@ def end_active_trace(
     config_dir: Path | str | None = None,
     session_id: str | None = None,
     day: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Finalize monotonic spans for the active bound work session via ``_trace_recorder``."""
 
@@ -644,7 +1142,7 @@ def end_active_trace(
     buf = _live_buffer_for(config_dir, session_id)
     if buf is None:
         return None
-    return buf.end_trace(outcome=outcome, day=day)
+    return buf.end_trace(outcome=outcome, day=day, metadata=metadata)
 
 
 @contextlib.contextmanager
@@ -1112,7 +1610,7 @@ class WorkV2Uploader:
                 continue
             ok_team = team_ok_cache.get(row.team_id)
             if ok_team is None:
-                ok_team, _gen, _name = scope_store.is_team_eligible(
+                ok_team, _gen, _name = scope_store.is_scope_key_eligible(
                     account_id,
                     tenant_id,
                     row.team_id,
@@ -1331,10 +1829,10 @@ def finish_work_session(
             return get_session_guard_status(root, session_id)
 
         store = WorkScopeStore(root, clock=clock)
-        eligible, _gen, _tname = store.is_team_eligible(
+        eligible, _gen, _tname = store.is_scope_key_eligible(
             binding.account_id,
             binding.tenant_id,
-            binding.team_id,
+            binding.scope_key,
             expected_policy_gen=binding.policy_gen,
         )
         host = GuardConsentHost(root, transport=None, mirror=False, key_store=key_store)
@@ -1385,7 +1883,7 @@ def finish_work_session(
             account_id=binding.account_id,
             tenant_id=binding.tenant_id,
             install_id=binding.install_id,
-            team_id=binding.team_id,
+            team_id=binding.scope_key,
             policy_gen=binding.policy_gen,
             session_id=session_id,
             decisions=decisions_payload,
@@ -1409,6 +1907,7 @@ def finish_work_session(
 
 
 __all__ = [
+    "WORK_BUFFER_FILENAME",
     "ActiveTraceBuilder",
     "V2FlushReport",
     "WorkSessionBuffer",

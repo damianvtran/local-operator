@@ -694,7 +694,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # ratchet and their detail moved here, to the on-demand doc.
     "glob": 224,
     "grep": 472,
-    "guard": 205,
+    # 205 -> 361 (guard-ux-scopes): added ``check`` and ``propose_settings``
+    # actions plus granular team/agent/Chief-of-Staff scope fields on
+    # ``GuardParams``. Re-measured via this test's canonical isolated renderer.
+    "guard": 361,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1

@@ -635,6 +635,10 @@ EXCLUDED_ENTRIES: dict[str, str] = {
     # session to another device must never carry this host's work-scope binding,
     # durable read-only seal, or host-only private marker (a copied session
     # already has transcript history so it cannot be bound fresh on destination).
+    ".guard-buffer.json": (
+        "host-local Radient Guard zero-content record buffer tied to this host's work session; "
+        "never copied onto another device"
+    ),
     ".guard-private": (
         "host-local Radient Guard irreversible private veto; never copied onto another device"
     ),

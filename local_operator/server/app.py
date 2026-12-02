@@ -339,6 +339,60 @@ async def _boot_warmup_coordinator(
         logger.debug("boot warmup coordinator failed", exc_info=True)
 
 
+#: Background Radient Guard discovery cadence (seconds). Checks local cached
+#: Team membership first; non-Team/signed-out installs do zero network or file
+#: I/O on every tick (RFC §5.1).
+GUARD_STATUS_POLL_INTERVAL_S: float = 60.0
+#: Initial delay before the first background Guard check after daemon startup
+#: so readiness is never blocked and the boot org-hub thread can finish first.
+GUARD_STATUS_INITIAL_DELAY_S: float = 2.0
+
+
+def _flush_pending_guard_v2_queue(config_dir: Path) -> None:
+    """Drain pending ``guard_v2_queue.sqlite3`` rows if any exist (never raises)."""
+
+    try:
+        from local_operator.guard.v2_queue import GuardV2Queue
+        from local_operator.guard.work_runtime import WorkV2Uploader
+
+        queue = GuardV2Queue(config_dir)
+        if not queue.exists() or queue.pending_count() <= 0:
+            return
+        WorkV2Uploader(config_dir).flush_all()
+    except Exception:  # noqa: BLE001 -- Guard upload flush never breaks the poller
+        logger.debug("guard v2 queue flush failed", exc_info=True)
+
+
+async def _run_guard_status_poller(
+    config_dir: Path,
+    *,
+    initial_delay: float = GUARD_STATUS_INITIAL_DELAY_S,
+    interval: float = GUARD_STATUS_POLL_INTERVAL_S,
+) -> None:
+    """Poll Radient Guard org status every 60 s and drain pending v2 uploads for Team installs.
+
+    Non-Team or signed-out accounts bail out on the local cached membership
+    check with ZERO network requests, ZERO Guard file creation, and ZERO
+    credential-store access (RFC §5.1).
+    """
+
+    from local_operator.guard import consent
+
+    try:
+        if initial_delay > 0:
+            await asyncio.sleep(initial_delay)
+        while True:
+            try:
+                if consent.team_tenants(config_dir):
+                    await asyncio.to_thread(consent.check_point, config_dir, boundary="poll")
+                    await asyncio.to_thread(_flush_pending_guard_v2_queue, config_dir)
+            except Exception:  # noqa: BLE001 -- Guard poller never crashes daemon lifespan
+                logger.debug("guard status poll tick failed", exc_info=True)
+            await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        return
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize and clean up application state.
@@ -814,6 +868,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - Guard telemetry never fails the daemon
         logger.debug("guard producers could not start", exc_info=True)
 
+    # RADIENT GUARD STATUS POLLER (60 s). Lets a running desktop/daemon notice
+    # promptly when an org admin enables or updates Radient Guard in Console and
+    # drains any pending C4 work-session uploads queued for retry. Non-Team and
+    # signed-out accounts make zero network/file/credential calls on every tick.
+    guard_status_poller_task: asyncio.Task[None] | None = None
+    try:
+        guard_status_poller_task = asyncio.create_task(
+            _run_guard_status_poller(app.state.config_manager.config_dir),
+            name="guard-status-poller",
+        )
+    except Exception:  # noqa: BLE001 - Guard polling never fails the daemon
+        logger.debug("guard status poller could not start", exc_info=True)
+
     # THE ORG AGENT HUB GATE at daemon start: refresh the cached Radient Team
     # eligibility and enrol new org items, on a daemon thread so readiness
     # never waits on a memberships read. Never raises; ineligible = no-op.
@@ -973,6 +1040,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if guard_producers_task is not None:
             guard_producers_task.cancel()
             await asyncio.gather(guard_producers_task, return_exceptions=True)
+        if guard_status_poller_task is not None:
+            guard_status_poller_task.cancel()
+            await asyncio.gather(guard_status_poller_task, return_exceptions=True)
         if temporary_sweeper_started:
             try:
                 from local_operator.session.cleanup import stop_temporary_sweeper
@@ -1045,6 +1115,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
         app.state.boot_warmup_task = None
+        if guard_status_poller_task is not None and not guard_status_poller_task.done():
+            guard_status_poller_task.cancel()
+            await asyncio.gather(guard_status_poller_task, return_exceptions=True)
         # Always close desktop feed and session pool (including its shared
         # AttentionCoordinator) before shutting down server executors.
         desktop_feed_host = getattr(app.state, "desktop_feed", None)

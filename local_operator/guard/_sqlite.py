@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -29,8 +29,21 @@ class GuardStoreRefused(Exception):
         self.code = code
 
 
-def open_store(path: Path, *, version: int, ddl: Sequence[str]) -> sqlite3.Connection:
-    """Open (creating on first use) ``path`` in autocommit mode with ``ddl`` at ``version``."""
+def open_store(
+    path: Path,
+    *,
+    version: int,
+    ddl: Sequence[str],
+    migrations: Mapping[int, Sequence[str]] | None = None,
+) -> sqlite3.Connection:
+    """Open (creating on first use) ``path`` in autocommit mode with ``ddl`` at ``version``.
+
+    When ``migrations`` maps ``old_version -> statements``, an existing store at
+    an older schema generation (``0 < found < version``) is migrated in place
+    atomically inside ``BEGIN IMMEDIATE`` step-by-step up to ``version``.
+    Unknown future generations (``found > version``) or gaps without a migration
+    step are ALWAYS refused via :class:`GuardStoreRefused`.
+    """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
@@ -40,20 +53,45 @@ def open_store(path: Path, *, version: int, ddl: Sequence[str]) -> sqlite3.Conne
     try:
         os.chmod(path, 0o600)
         try:
-            found = conn.execute("PRAGMA user_version").fetchone()[0]
+            found = int(conn.execute("PRAGMA user_version").fetchone()[0])
         except sqlite3.DatabaseError as exc:
             raise GuardStoreRefused("store_damaged", f"{path.name} is not a database") from exc
         if existed and found != version:
-            raise GuardStoreRefused(
-                "store_damaged", f"{path.name} has an unknown schema generation; refusing it"
-            )
-        if not found:
+            if not (migrations and 0 < found < version and found in migrations):
+                raise GuardStoreRefused(
+                    "store_damaged", f"{path.name} has an unknown schema generation; refusing it"
+                )
             conn.execute("BEGIN IMMEDIATE")
-            if not conn.execute("PRAGMA user_version").fetchone()[0]:
-                for statement in ddl:
-                    conn.execute(statement)
-                conn.execute(f"PRAGMA user_version = {int(version)}")
-            conn.execute("COMMIT")
+            try:
+                cur = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                while cur < version:
+                    step = migrations.get(cur)
+                    if step is None:
+                        raise GuardStoreRefused(
+                            "store_damaged",
+                            f"{path.name} has an unknown schema generation; refusing it",
+                        )
+                    for statement in step:
+                        conn.execute(statement)
+                    cur += 1
+                    conn.execute(f"PRAGMA user_version = {cur}")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        elif not found:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not int(conn.execute("PRAGMA user_version").fetchone()[0]):
+                    for statement in ddl:
+                        conn.execute(statement)
+                    conn.execute(f"PRAGMA user_version = {int(version)}")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
     except BaseException:
         conn.close()
         raise

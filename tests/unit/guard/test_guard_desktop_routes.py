@@ -165,6 +165,7 @@ def test_the_route_set_is_exactly_the_contract_and_has_no_grant_route() -> None:
     }
     assert served == {
         ("GET", BASE),
+        ("POST", f"{BASE}/check"),
         ("GET", f"{BASE}/non-team-card"),
         ("POST", f"{BASE}/orgs/{{tenant}}/revoke"),
         ("POST", f"{BASE}/orgs/{{tenant}}/share-again"),

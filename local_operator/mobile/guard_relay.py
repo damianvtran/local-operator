@@ -148,6 +148,16 @@ def status(root: Path, *, can_answer: bool) -> dict[str, Any]:
     return GuardStatus.model_validate(body).model_dump(mode="json")
 
 
+def check(root: Path, *, can_answer: bool) -> dict[str, Any]:
+    """``POST /api/guard/check``: refresh org Guard offers on demand (zero-network for non-Team)."""
+
+    from local_operator.server.models.desktop_guard import GuardStatus
+    from local_operator.server.utils import desktop_guard as engine
+
+    body = engine.check(root, can_answer=can_answer, listed=set())
+    return GuardStatus.model_validate(body).model_dump(mode="json")
+
+
 def non_team_card(root: Path) -> dict[str, Any]:
     """``GET /api/guard/non-team-card``: ``GuardNonTeamCard`` (the §14' card)."""
 
@@ -393,14 +403,31 @@ def work_scope(root: Path, tenant_id: str) -> dict[str, Any]:
 
 
 def update_work_scope(
-    root: Path, tenant_id: str, team_ids: list[str], *, can_answer: bool
+    root: Path,
+    tenant_id: str,
+    team_ids: list[str] | None = None,
+    *,
+    team_scope_mode: str | None = None,
+    agent_scope_mode: str | None = None,
+    agent_ids: list[str] | None = None,
+    include_chief_of_staff: bool | None = None,
+    can_answer: bool,
 ) -> dict[str, Any]:
     from local_operator.server.models.desktop_guard import GuardWorkScope
     from local_operator.server.utils import desktop_guard as engine
 
     if not _ID.fullmatch(tenant_id):
         raise _refusal(404, "guard_org_unknown", "This computer has no Guard record for that org.")
-    body = engine.update_work_scope(root, tenant_id, team_ids, can_answer=can_answer)
+    body = engine.update_work_scope(
+        root,
+        tenant_id,
+        team_ids,
+        team_scope_mode=team_scope_mode,
+        agent_scope_mode=agent_scope_mode,
+        agent_ids=agent_ids,
+        include_chief_of_staff=include_chief_of_staff,
+        can_answer=can_answer,
+    )
     return GuardWorkScope.model_validate(body).model_dump(mode="json")
 
 
@@ -447,14 +474,29 @@ def session_scope(root: Path, session_id: str) -> dict[str, Any]:
 
 
 def bind_session(
-    root: Path, session_id: str, tenant_id: str, team_id: str, *, can_answer: bool
+    root: Path,
+    session_id: str,
+    tenant_id: str,
+    team_id: str | None = None,
+    *,
+    agent_id: str | None = None,
+    chief_of_staff: bool = False,
+    can_answer: bool,
 ) -> dict[str, Any]:
     from local_operator.server.models.desktop_guard import GuardSessionScope
     from local_operator.server.utils import desktop_guard as engine
 
     if not _ID.fullmatch(session_id):
         raise _refusal(404, "session_not_found", "Session does not exist.")
-    body = engine.bind_session(root, session_id, tenant_id, team_id, can_answer=can_answer)
+    body = engine.bind_session(
+        root,
+        session_id,
+        tenant_id,
+        team_id,
+        agent_id=agent_id,
+        chief_of_staff=chief_of_staff,
+        can_answer=can_answer,
+    )
     return GuardSessionScope.model_validate(body).model_dump(mode="json")
 
 
@@ -535,6 +577,12 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
         if denied is not None:
             return denied
         return await answer(lambda: status(config_dir(), can_answer=can_answer))
+
+    async def api_guard_check(request: Request) -> Response:
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        return await answer(lambda: check(config_dir(), can_answer=can_answer))
 
     async def api_guard_non_team_card(request: Request) -> Response:
         denied = gate(request)
@@ -628,7 +676,14 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
             assert body is not None
             return await answer(
                 lambda: update_work_scope(
-                    config_dir(), body.tenant_id, body.team_ids, can_answer=can_answer
+                    config_dir(),
+                    body.tenant_id,
+                    body.team_ids,
+                    team_scope_mode=body.team_scope_mode,
+                    agent_scope_mode=body.agent_scope_mode,
+                    agent_ids=body.agent_ids,
+                    include_chief_of_staff=body.include_chief_of_staff,
+                    can_answer=can_answer,
                 )
             )
         tenant_id = str(request.query_params.get("tenant_id") or "")
@@ -691,7 +746,13 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
         session_id = str(request.path_params["session_id"])
         return await answer(
             lambda: bind_session(
-                config_dir(), session_id, body.tenant_id, body.team_id, can_answer=can_answer
+                config_dir(),
+                session_id,
+                body.tenant_id,
+                body.team_id,
+                agent_id=body.agent_id,
+                chief_of_staff=body.chief_of_staff,
+                can_answer=can_answer,
             )
         )
 
@@ -711,6 +772,7 @@ def routes(gate: Callable[[Any], Any], *, config_dir: Callable[[], Path]) -> lis
 
     return [
         Route("/api/guard", api_guard),
+        Route("/api/guard/check", api_guard_check, methods=["POST"]),
         Route("/api/guard/non-team-card", api_guard_non_team_card),
         Route("/api/guard/orgs/{tenant:str}/revoke", api_guard_revoke, methods=["POST"]),
         Route("/api/guard/orgs/{tenant:str}/share-again", api_guard_share_again, methods=["POST"]),

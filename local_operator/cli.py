@@ -1345,6 +1345,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     add_pair_parser(subparsers, help_locale=help_locale)
 
+    # Radient Guard status, discovery check, and work-scope settings CLI.
+    # Stdlib-only registration so ``lop --version`` never loads SQLite or HTTP.
+    from local_operator.guard.cli import add_parser as add_guard_parser
+
+    add_guard_parser(subparsers, help_locale=help_locale)
+
     # QwenCloud console session cookie: the credential the personal Token Plan
     # usage window needs and no login flow can mint (a browser session cookie
     # cannot be refreshed headlessly). stdlib-only registration, same rule.
@@ -20099,6 +20105,10 @@ def main() -> int:
             from local_operator.operator.pair import main as pair_main
 
             return pair_main(args)
+        elif args.subcommand == "guard":
+            from local_operator.guard.cli import main as guard_main
+
+            return guard_main(args)
         elif args.subcommand == "qwencloud-ticket":
             return qwencloud_ticket_command(args)
         elif args.subcommand == "permissions":

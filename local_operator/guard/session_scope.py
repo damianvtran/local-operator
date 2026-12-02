@@ -41,7 +41,13 @@ from typing import Any, Final
 
 from local_operator.session import temporary as _temp
 
-from .work_scope import WorkScopeStore, account_id_for_config, handoff_lock
+from .work_scope import (
+    CHIEF_OF_STAFF_SCOPE_KEY,
+    WorkScopeStore,
+    account_id_for_config,
+    agent_scope_key,
+    handoff_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +55,11 @@ WORK_SCOPE_FILENAME: Final = ".guard-work-scope.json"
 GUARD_SEALED_FILENAME: Final = ".guard-sealed"
 GUARD_PRIVATE_FILENAME: Final = _temp._GUARD_PRIVATE_MARK_NAME  # ".guard-private"
 WORK_SCOPE_VERSION: Final = 1
+
+SCOPE_KIND_TEAM: Final = "team"
+SCOPE_KIND_AGENT: Final = "agent"
+SCOPE_KIND_CHIEF_OF_STAFF: Final = "chief_of_staff"
+SCOPE_KINDS: Final = frozenset({SCOPE_KIND_TEAM, SCOPE_KIND_AGENT, SCOPE_KIND_CHIEF_OF_STAFF})
 
 SHARE_STATE_UNSHARED: Final = "unshared"
 SHARE_STATE_ELIGIBLE: Final = "eligible"
@@ -106,6 +117,36 @@ class WorkSessionBinding:
     bound_at: float
     share_state: str
     reason_code: str = ""
+    scope_kind: str = SCOPE_KIND_TEAM
+    agent_id: str = ""
+    agent_name: str = ""
+    chief_of_staff: bool = False
+
+    @property
+    def scope_key(self) -> str:
+        """Stable local-only scope identifier for buffers and ``guard_v2_queue``."""
+
+        if self.scope_kind == SCOPE_KIND_CHIEF_OF_STAFF or self.chief_of_staff:
+            return CHIEF_OF_STAFF_SCOPE_KEY
+        if self.scope_kind == SCOPE_KIND_AGENT and self.agent_id:
+            return agent_scope_key(self.agent_id)
+        return self.team_id
+
+
+@dataclass(frozen=True)
+class ResolvedWorkScope:
+    """Single-destination org work-scope match for a session selector."""
+
+    account_id: str
+    tenant_id: str
+    org_name: str
+    policy_gen: int
+    scope_kind: str  # "team" | "agent" | "chief_of_staff"
+    team_id: str = ""
+    team_name: str = ""
+    agent_id: str = ""
+    agent_name: str = ""
+    chief_of_staff: bool = False
 
 
 def _session_dir(config_dir: Path | str, session_id: str) -> Path | None:
@@ -406,9 +447,20 @@ def read_work_binding(config_dir: Path | str, session_id: str) -> WorkSessionBin
     account_id = data.get("account_id")
     install_id = data.get("install_id")
     tenant_id = data.get("tenant_id")
-    team_id = data.get("team_id")
+    raw_scope_kind = str(data.get("scope_kind") or SCOPE_KIND_TEAM)
+    if raw_scope_kind not in SCOPE_KINDS:
+        return None
+    team_id = str(data.get("team_id") or "")
+    agent_id = str(data.get("agent_id") or "")
+    chief_of_staff = bool(data.get("chief_of_staff", False))
+    if raw_scope_kind == SCOPE_KIND_CHIEF_OF_STAFF:
+        chief_of_staff = True
     bound_at = data.get("bound_at")
-    if not all(isinstance(v, str) and v for v in (account_id, install_id, tenant_id, team_id)):
+    if not all(isinstance(v, str) and v for v in (account_id, install_id, tenant_id)):
+        return None
+    if raw_scope_kind == SCOPE_KIND_TEAM and not team_id:
+        return None
+    if raw_scope_kind == SCOPE_KIND_AGENT and not agent_id:
         return None
     if isinstance(bound_at, bool) or not isinstance(bound_at, (int, float)):
         return None
@@ -418,12 +470,16 @@ def read_work_binding(config_dir: Path | str, session_id: str) -> WorkSessionBin
         install_id=str(install_id),
         tenant_id=str(tenant_id),
         org_name=str(data.get("org_name") or ""),
-        team_id=str(team_id),
+        team_id=team_id,
         team_name=str(data.get("team_name") or ""),
         policy_gen=policy_gen,
         bound_at=float(bound_at),
         share_state=share_state,
         reason_code=str(data.get("reason_code") or ""),
+        scope_kind=raw_scope_kind,
+        agent_id=agent_id,
+        agent_name=str(data.get("agent_name") or ""),
+        chief_of_staff=chief_of_staff,
     )
 
 
@@ -451,8 +507,12 @@ def update_binding_state(
         "install_id": binding.install_id,
         "tenant_id": binding.tenant_id,
         "org_name": binding.org_name,
+        "scope_kind": binding.scope_kind,
         "team_id": binding.team_id,
         "team_name": binding.team_name,
+        "agent_id": binding.agent_id,
+        "agent_name": binding.agent_name,
+        "chief_of_staff": binding.chief_of_staff,
         "policy_gen": binding.policy_gen,
         "bound_at": binding.bound_at,
         "share_state": share_state,
@@ -462,6 +522,98 @@ def update_binding_state(
     return read_work_binding(config_dir, session_id)
 
 
+def resolve_work_scope_for_session(
+    config_dir: Path | str,
+    *,
+    team_id: str | None = None,
+    agent_id: str | None = None,
+    is_chief_of_staff: bool = False,
+    tenant_id: str | None = None,
+    account_id: str | None = None,
+) -> ResolvedWorkScope | None:
+    """Resolve whether a session matches ONE active, unpaused Guard sharing org.
+
+    Matches in priority order:
+    1. ``team_id`` (honors ``all_teams`` / ``all_org_teams`` / ``selected``);
+    2. ``is_chief_of_staff=True`` (honors ``include_chief_of_staff``);
+    3. ``agent_id`` (standalone non-team agent; honors ``all`` / ``selected``).
+
+    Enforces the single-destination invariant: returns ``None`` if zero or more
+    than one active unpaused org matches. Zero network; zero files created.
+    """
+
+    from . import surface
+    from .consent import GuardConsentHost, guard_consent_path
+
+    root = Path(config_dir)
+    if not guard_consent_path(root).is_file():
+        return None
+    host = GuardConsentHost(root, transport=None, mirror=False)
+    if host.namespace_reset_pending():
+        return None
+    live = host.live_consents()
+    if not live:
+        return None
+
+    acct = (account_id or "").strip() or account_id_for_config(root)
+    if not acct:
+        inst = host.install_id()
+        acct = f"install:{inst}" if inst else ""
+    if not acct:
+        return None
+
+    org_names = {state.tenant: state.org for state in surface.org_states(root)}
+    store = WorkScopeStore(root)
+    candidates = [c["tenant"] for c in live if tenant_id is None or c["tenant"] == tenant_id]
+    matches: list[ResolvedWorkScope] = []
+    for tid in candidates:
+        if team_id:
+            ok, gen, tname = store.is_team_eligible(acct, tid, team_id)
+            if ok:
+                matches.append(
+                    ResolvedWorkScope(
+                        account_id=acct,
+                        tenant_id=tid,
+                        org_name=org_names.get(tid, ""),
+                        policy_gen=gen,
+                        scope_kind=SCOPE_KIND_TEAM,
+                        team_id=team_id,
+                        team_name=tname,
+                    )
+                )
+        elif is_chief_of_staff:
+            ok, gen = store.is_chief_of_staff_eligible(acct, tid)
+            if ok:
+                matches.append(
+                    ResolvedWorkScope(
+                        account_id=acct,
+                        tenant_id=tid,
+                        org_name=org_names.get(tid, ""),
+                        policy_gen=gen,
+                        scope_kind=SCOPE_KIND_CHIEF_OF_STAFF,
+                        chief_of_staff=True,
+                    )
+                )
+        elif agent_id:
+            ok, gen, aname = store.is_agent_eligible(acct, tid, agent_id)
+            if ok:
+                matches.append(
+                    ResolvedWorkScope(
+                        account_id=acct,
+                        tenant_id=tid,
+                        org_name=org_names.get(tid, ""),
+                        policy_gen=gen,
+                        scope_kind=SCOPE_KIND_AGENT,
+                        agent_id=agent_id,
+                        agent_name=aname,
+                    )
+                )
+
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
 def bind_work_session(
     config_dir: Path | str,
     session_id: str,
@@ -469,26 +621,40 @@ def bind_work_session(
     account_id: str,
     install_id: str,
     tenant_id: str,
-    team_id: str,
+    team_id: str | None = None,
+    agent_id: str | None = None,
+    chief_of_staff: bool = False,
     policy_gen: int | None = None,
     org_name: str = "",
     team_name: str = "",
+    agent_name: str = "",
     require_fresh: bool = True,
     clock: Callable[[], float] = time.time,
 ) -> WorkSessionBinding:
-    """Bind a fresh session at start to one ``(account, install, tenant, team, policy_gen)``.
+    """Bind a fresh session at start to ONE ``(account, install, tenant, scope, policy_gen)``.
+
+    Supports team sessions (``team_id``), standalone agent sessions (``agent_id``),
+    and Chief of Staff sessions (``chief_of_staff=True``).
 
     Refuses if:
     - session directory does not exist;
     - session is already sealed (``.guard-sealed``);
     - session carries ``.guard-private`` OR ``temporary.json`` (even after Keep!);
     - ``require_fresh`` is True and the session already has messages or a binding;
-    - ``WorkScopeStore`` does not authorize ``team_id`` for ``(account_id, tenant_id)``
+    - selector is missing or ambiguous;
+    - ``WorkScopeStore`` does not authorize the target for ``(account_id, tenant_id)``
       (paused, deselected, missing, or wrong org provenance);
     - Guard consent is not live for ``tenant_id``.
     """
 
     from .consent import GuardConsentHost
+
+    selectors = sum([bool(team_id), bool(agent_id), bool(chief_of_staff)])
+    if selectors != 1:
+        raise SessionScopeError(
+            "guard_scope_selector_invalid",
+            "Specify exactly one of team_id, agent_id, or chief_of_staff=True.",
+        )
 
     root = Path(config_dir)
     directory = _session_dir(root, session_id)
@@ -521,20 +687,65 @@ def bind_work_session(
         )
 
     store = WorkScopeStore(root)
-    eligible, current_gen, resolved_team_name = store.is_team_eligible(
-        account_id, tenant_id, team_id, expected_policy_gen=policy_gen
-    )
-    if not eligible:
-        pol = store.policy(account_id, tenant_id)
-        if pol.paused:
-            raise SessionScopeError(
-                "guard_work_paused",
-                "Work-session sharing is paused for this organization.",
-            )
-        raise SessionScopeError(
-            "guard_team_not_selected",
-            "That team is not selected for Guard work sharing under this organization.",
+    resolved_team_id = ""
+    resolved_team_name = ""
+    resolved_agent_id = ""
+    resolved_agent_name = ""
+    scope_kind = SCOPE_KIND_TEAM
+
+    if team_id:
+        scope_kind = SCOPE_KIND_TEAM
+        eligible, current_gen, r_tname = store.is_team_eligible(
+            account_id, tenant_id, team_id, expected_policy_gen=policy_gen
         )
+        if not eligible:
+            pol = store.policy(account_id, tenant_id)
+            if pol.paused:
+                raise SessionScopeError(
+                    "guard_work_paused",
+                    "Work-session sharing is paused for this organization.",
+                )
+            raise SessionScopeError(
+                "guard_team_not_selected",
+                "That team is not selected for Guard work sharing under this organization.",
+            )
+        resolved_team_id = team_id
+        resolved_team_name = team_name or r_tname
+    elif chief_of_staff:
+        scope_kind = SCOPE_KIND_CHIEF_OF_STAFF
+        eligible, current_gen = store.is_chief_of_staff_eligible(
+            account_id, tenant_id, expected_policy_gen=policy_gen
+        )
+        if not eligible:
+            pol = store.policy(account_id, tenant_id)
+            if pol.paused:
+                raise SessionScopeError(
+                    "guard_work_paused",
+                    "Work-session sharing is paused for this organization.",
+                )
+            raise SessionScopeError(
+                "guard_chief_of_staff_not_enabled",
+                "Chief of Staff sharing is not enabled for this organization.",
+            )
+    else:
+        assert agent_id is not None
+        scope_kind = SCOPE_KIND_AGENT
+        eligible, current_gen, r_aname = store.is_agent_eligible(
+            account_id, tenant_id, agent_id, expected_policy_gen=policy_gen
+        )
+        if not eligible:
+            pol = store.policy(account_id, tenant_id)
+            if pol.paused:
+                raise SessionScopeError(
+                    "guard_work_paused",
+                    "Work-session sharing is paused for this organization.",
+                )
+            raise SessionScopeError(
+                "guard_agent_not_selected",
+                "That agent is not selected for Guard work sharing under this organization.",
+            )
+        resolved_agent_id = agent_id
+        resolved_agent_name = agent_name or r_aname
 
     if not org_name:
         from . import surface
@@ -551,8 +762,12 @@ def bind_work_session(
         "install_id": install_id,
         "tenant_id": tenant_id,
         "org_name": org_name[:128],
-        "team_id": team_id,
-        "team_name": (team_name or resolved_team_name)[:128],
+        "scope_kind": scope_kind,
+        "team_id": resolved_team_id,
+        "team_name": resolved_team_name[:128],
+        "agent_id": resolved_agent_id,
+        "agent_name": resolved_agent_name[:128],
+        "chief_of_staff": scope_kind == SCOPE_KIND_CHIEF_OF_STAFF,
         "policy_gen": current_gen,
         "bound_at": float(clock()),
         "share_state": SHARE_STATE_ELIGIBLE,
@@ -657,8 +872,12 @@ def get_session_guard_status(config_dir: Path | str, session_id: str) -> dict[st
             "bound": False,
             "tenant_id": None,
             "org_name": None,
+            "scope_kind": None,
             "team_id": None,
             "team_name": None,
+            "agent_id": None,
+            "agent_name": None,
+            "chief_of_staff": False,
             "private": is_private,
             "temporary": is_temporary,
             "sealed": sealed,
@@ -682,16 +901,16 @@ def get_session_guard_status(config_dir: Path | str, session_id: str) -> dict[st
                 # Queue rows were purged (e.g., Pause/Stop/reset) before upload.
                 share_state = SHARE_STATE_NOT_SHARED
     elif share_state == SHARE_STATE_ELIGIBLE:
-        # Verify policy_gen and team selection are still live.
+        # Verify policy_gen and scope selection are still live.
         store = WorkScopeStore(root)
         active_account = account_id_for_config(root)
         if active_account and active_account != binding.account_id:
             share_state = SHARE_STATE_NOT_SHARED
         else:
-            eligible, _gen, _tname = store.is_team_eligible(
+            eligible, _gen, _tname = store.is_scope_key_eligible(
                 binding.account_id,
                 binding.tenant_id,
-                binding.team_id,
+                binding.scope_key,
                 expected_policy_gen=binding.policy_gen,
             )
             if not eligible:
@@ -702,13 +921,197 @@ def get_session_guard_status(config_dir: Path | str, session_id: str) -> dict[st
         "bound": True,
         "tenant_id": binding.tenant_id,
         "org_name": binding.org_name or None,
-        "team_id": binding.team_id,
+        "scope_kind": binding.scope_kind,
+        "team_id": binding.team_id or None,
         "team_name": binding.team_name or None,
+        "agent_id": binding.agent_id or None,
+        "agent_name": binding.agent_name or None,
+        "chief_of_staff": bool(binding.chief_of_staff),
         "private": is_private,
         "temporary": is_temporary,
         "sealed": sealed,
         "share_state": share_state,
     }
+
+
+def _resolve_team_ref(config_dir: Path, team_ref: str) -> str | None:
+    """Resolve a team ID, slug/name, display label, or alias to its stable ``TeamRegistry`` ID."""
+
+    ref = (team_ref or "").strip()
+    if not ref:
+        return None
+    from .work_scope import _local_teams
+
+    teams = _local_teams(config_dir)
+    for team in teams:
+        if team.id == ref:
+            return str(team.id)
+    folded = ref.casefold()
+    for team in teams:
+        if str(getattr(team, "name", "") or "").strip().casefold() == folded:
+            return str(team.id)
+    for team in teams:
+        if str(getattr(team, "label", "") or "").strip().casefold() == folded:
+            return str(team.id)
+        aliases = getattr(team, "aliases", None) or ()
+        if any(str(a or "").strip().casefold() == folded for a in aliases):
+            return str(team.id)
+    return None
+
+
+def _resolve_agent_ref(config_dir: Path, agent_ref: str) -> tuple[str | None, bool]:
+    """Resolve an agent ID or name/label to ``(agent_id, is_chief_of_staff)``."""
+
+    ref = (agent_ref or "").strip()
+    if not ref:
+        return None, False
+    folded = ref.casefold()
+    if folded in ("aida", "chief_of_staff", "chief of staff"):
+        return None, True
+    from .work_scope import _is_chief_of_staff_agent, _local_agents
+
+    agents_dir = config_dir / "agents"
+    if agents_dir.is_dir():
+        try:
+            from local_operator.agents import AgentRegistry
+
+            reg = AgentRegistry(config_dir, initialize=False, migrate=False)
+            for raw_agent in reg.list_agents():
+                if _is_chief_of_staff_agent(raw_agent):
+                    if (
+                        str(getattr(raw_agent, "id", "") or "") == ref
+                        or str(getattr(raw_agent, "name", "") or "").strip().casefold() == folded
+                        or str(getattr(raw_agent, "label", "") or "").strip().casefold() == folded
+                    ):
+                        return None, True
+        except Exception:  # noqa: BLE001
+            pass
+
+    agents = _local_agents(config_dir)
+    for agent in agents:
+        if agent.id == ref:
+            return str(agent.id), False
+    for agent in agents:
+        if str(getattr(agent, "name", "") or "").strip().casefold() == folded:
+            return str(agent.id), False
+    for agent in agents:
+        if str(getattr(agent, "label", "") or "").strip().casefold() == folded:
+            return str(agent.id), False
+    return None, False
+
+
+def _is_aida_session(config_dir: Path, session_id: str) -> bool:
+    """True when ``session_id`` is recorded as Aida's Chief of Staff conversation."""
+
+    state_file = config_dir / "aida" / "state.json"
+    if not state_file.is_file():
+        return False
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, Mapping) and str(data.get("session_id") or "") == session_id
+
+
+def auto_bind_work_session(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    team_id: str | None = None,
+    team_name: str | None = None,
+    agent_id: str | None = None,
+    agent_name: str | None = None,
+    is_chief_of_staff: bool = False,
+    require_fresh: bool = True,
+) -> WorkSessionBinding | None:
+    """Automatically bind an eligible fresh session to ONE active, unpaused Guard org.
+
+    O(1) no-op when Guard is not enrolled on this computer (zero network, zero
+    file writes). Honors ``.guard-private``, ``temporary.json``, ``.guard-sealed``,
+    Work Pause, single-destination invariants, and team/agent slug-to-ID
+    resolution (e.g. ``--team lopdev`` -> stable ``TeamRegistry`` UUID).
+    Never raises.
+    """
+
+    from .consent import GuardConsentHost, guard_consent_path
+    from .work_scope import work_scope_path
+
+    root = Path(config_dir)
+    if not session_id or not guard_consent_path(root).is_file():
+        return None
+    if not work_scope_path(root).is_file():
+        return None
+    directory = _session_dir(root, session_id)
+    if directory is None or not directory.is_dir():
+        return None
+
+    existing = read_work_binding(root, session_id)
+    if existing is not None:
+        return existing
+
+    if is_session_sealed(root, session_id):
+        return None
+    if not _temp.guard_privacy_markers_absent(root, session_id, expected_session_dir=directory):
+        return None
+    if require_fresh and _session_has_messages(root, session_id):
+        return None
+
+    resolved_team: str | None = None
+    if team_id:
+        resolved_team = _resolve_team_ref(root, team_id) or team_id
+    elif team_name:
+        resolved_team = _resolve_team_ref(root, team_name)
+
+    resolved_cos = bool(is_chief_of_staff) or _is_aida_session(root, session_id)
+    resolved_agent: str | None = None
+    if not resolved_team and not resolved_cos:
+        if agent_id:
+            aid, cos_hit = _resolve_agent_ref(root, agent_id)
+            if cos_hit:
+                resolved_cos = True
+            else:
+                resolved_agent = aid or agent_id
+        elif agent_name:
+            aid, cos_hit = _resolve_agent_ref(root, agent_name)
+            if cos_hit:
+                resolved_cos = True
+            else:
+                resolved_agent = aid
+
+    if not resolved_team and not resolved_agent and not resolved_cos:
+        return None
+
+    try:
+        match = resolve_work_scope_for_session(
+            root,
+            team_id=resolved_team,
+            agent_id=resolved_agent if not resolved_team else None,
+            is_chief_of_staff=resolved_cos if not resolved_team else False,
+        )
+        if match is None:
+            return None
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        install_id = host.enrolled_install_id() or host.install_id()
+        if not install_id:
+            return None
+        return bind_work_session(
+            root,
+            session_id,
+            account_id=match.account_id,
+            install_id=install_id,
+            tenant_id=match.tenant_id,
+            team_id=match.team_id or None,
+            agent_id=match.agent_id or None,
+            chief_of_staff=match.chief_of_staff,
+            policy_gen=match.policy_gen,
+            org_name=match.org_name,
+            team_name=match.team_name,
+            agent_name=match.agent_name,
+            require_fresh=require_fresh,
+        )
+    except Exception:  # noqa: BLE001 -- auto-bind must never break session startup
+        logger.debug("guard auto-bind skipped for session %s", session_id, exc_info=True)
+        return None
 
 
 _BINARY_BLOCK_TYPES: Final = frozenset(
@@ -908,6 +1311,11 @@ def load_bounded_session_messages(
 __all__ = [
     "GUARD_PRIVATE_FILENAME",
     "GUARD_SEALED_FILENAME",
+    "ResolvedWorkScope",
+    "SCOPE_KINDS",
+    "SCOPE_KIND_AGENT",
+    "SCOPE_KIND_CHIEF_OF_STAFF",
+    "SCOPE_KIND_TEAM",
     "SHARE_STATES",
     "SHARE_STATE_CHECKING",
     "SHARE_STATE_ELIGIBLE",
@@ -921,6 +1329,7 @@ __all__ = [
     "SessionScopeError",
     "SessionSealedError",
     "WorkSessionBinding",
+    "auto_bind_work_session",
     "bind_work_session",
     "continue_in_new_session",
     "get_session_guard_status",
@@ -929,6 +1338,7 @@ __all__ = [
     "mark_session_private",
     "read_work_binding",
     "require_session_writable",
+    "resolve_work_scope_for_session",
     "seal_work_session",
     "update_binding_state",
 ]

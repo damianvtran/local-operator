@@ -453,17 +453,17 @@ def check_session(
     if expected_binding is not None and (
         binding.account_id != expected_binding.account_id
         or binding.tenant_id != expected_binding.tenant_id
-        or binding.team_id != expected_binding.team_id
+        or binding.scope_key != expected_binding.scope_key
         or binding.policy_gen != expected_binding.policy_gen
     ):
         return LocalCheckResult(VERDICT_EXCLUDED, "binding_mismatch", "deterministic")
 
     store = WorkScopeStore(root)
     try:
-        eligible, _gen, _name = store.is_team_eligible(
+        eligible, _gen, _name = store.is_scope_key_eligible(
             binding.account_id,
             binding.tenant_id,
-            binding.team_id,
+            binding.scope_key,
             expected_policy_gen=binding.policy_gen,
         )
     except (WorkScopeRefused, GuardStoreRefused, sqlite3.Error, OSError):
