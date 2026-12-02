@@ -2297,6 +2297,7 @@ Take over is pressed finishes and returns its real result.
 | `result.human_activity` | `{clicks:int, keys:int, scrolled:bool, during:bool}`, counts and booleans only | n/a | ignored |
 | `result.control` | `"user"`, only under take-over, on reads | n/a | ignored |
 | `result.console_errors` | `{errors:int, exceptions:int}`, each 0..99 (`99` = "99 or more"), counted since the key was last reported to the driving session; omitted when both are 0. Counts only: no text, URLs or sources | n/a (an older host never sends it) | ignored |
+| `result.opened_tabs` | `{opened:int, held:int, refused:int}`, each 0..9 (`9` = "9 or more"), counted since the key was last reported to the session that drives the opener tab; omitted when all are 0. `opened`: tab-routed children of this tab that still exist (real agent tabs, listed by `tabs`). `held`: window-routed children that still exist (hidden popup windows only the person can open, from the sidebar). `refused`: opens the host denied. Counts only: no URL, title or handle | n/a (an older host never sends it; nor do the extension and cmux hosts) | ignored |
 | `busy` + `data.reason` | `"human_active"` \| `"user_takeover"` | n/a | the generic busy sentence: one wasted retry, no hang |
 | capability | `agent_presence` | absent → nothing to do | n/a; diagnostic only, gates nothing |
 
@@ -2381,6 +2382,16 @@ Take over is pressed finishes and returns its real result.
   ask for. The harness reads the value only in the exact shape above; a count
   that is not an int in 0..99, or any key beside the two, is silence for the
   whole value.
+- `opened_tabs` becomes one `Note:` line, after the three cooperation notes and
+  before the console one, with a clause per non-zero count: a tab that opened
+  points at `action='tabs'` for its URL and at `goto` in the tab the session
+  already drives (adopting the new tab is refused while a session holds one); a
+  held popup window says only the user can reach it; a refusal says so. No
+  clause tells the agent to act again, because that is what opens the next
+  popup. The new tab's URL and title are deliberately NOT inlined, for the
+  reason console text is not: they are page-controlled. The value is read only
+  in the exact shape above, and a count that is not a plain int in 0..9, or any
+  key beside the three, is silence for the whole value.
 - The result keys become `Note:` lines, as does `auth_pending`, which the host
   already sent and nothing read. **A host may attach the keys to the result of
   any method**: they are collected where a wire result is received

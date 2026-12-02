@@ -27441,24 +27441,138 @@ def _console_error_counts(value: Any) -> tuple[int, int]:
     A missing count reads as 0: an absent key carries nothing, and a host that
     omits its zero part is still within what the note can say truthfully.
     """
-    if not isinstance(value, Mapping) or not _CONSOLE_ERRORS_KEYS.issuperset(value):
-        return 0, 0
+    errors, exceptions = _strict_counts(value, ("errors", "exceptions"), _CONSOLE_ERRORS_CAP)
+    return errors, exceptions
+
+
+def _strict_counts(value: Any, keys: tuple[str, ...], cap: int) -> tuple[int, ...]:
+    """The counts named by ``keys`` from a host's counts-only value, or all zeros.
+
+    THE ONE READER for a result key whose numbers count things the PAGE did
+    (``console_errors``, ``opened_tabs``). Both carry the same ruling -- only
+    counts cross into the model's context unasked -- so both are read by the
+    same all-or-nothing rule, and the next such key gets it by calling this
+    rather than by copying it: the value must be a mapping whose every key is
+    one of ``keys``, and each count a plain ``int`` in ``0..cap``. A missing
+    count reads as 0. Anything else is silence for the WHOLE value, never a
+    clamp or a best-effort read.
+
+    ``type(count) is int``, not ``isinstance``: that excludes ``bool`` (a host
+    that sent ``true`` has not told us a number) AND every other ``int``
+    subclass, whose ``__str__`` / ``__format__`` is code this function did not
+    write -- formatted into a note, such a value could say anything (agent
+    review of #4765, nit). JSON never decodes to one; the check is what makes
+    "returns small ints" true for every caller, not just the wire. The keys
+    are held to plain ``str`` for the same reason, and because a mapping key
+    only has to COMPARE equal to a permitted one to pass a membership test.
+    """
+    silence = (0,) * len(keys)
+    if not isinstance(value, Mapping):
+        return silence
+    if any(type(key) is not str or key not in keys for key in value):
+        return silence
     counts: list[int] = []
-    for key in ("errors", "exceptions"):
+    for key in keys:
         count = value.get(key, 0)
-        if isinstance(count, bool) or not isinstance(count, int):
-            return 0, 0
-        if not 0 <= count <= _CONSOLE_ERRORS_CAP:
-            return 0, 0
+        if type(count) is not int or not 0 <= count <= cap:
+            return silence
         counts.append(count)
-    return counts[0], counts[1]
+    return tuple(counts)
+
+
+def _capped_count_words(count: int, noun: str, cap: int) -> str:
+    """``count`` of ``noun`` as a note says it: ``1 error``, ``99 or more errors``."""
+    if count >= cap:
+        return f"{cap} or more {noun}s"
+    return f"{count} {noun}{'s' if count != 1 else ''}"
 
 
 def _console_count_words(count: int, noun: str) -> str:
-    """``count`` of ``noun`` as the note says it: ``1 error``, ``99 or more errors``."""
-    if count >= _CONSOLE_ERRORS_CAP:
-        return f"{_CONSOLE_ERRORS_CAP} or more {noun}s"
-    return f"{count} {noun}{'s' if count != 1 else ''}"
+    """``count`` of ``noun`` at the ``console_errors`` cap."""
+    return _capped_count_words(count, noun, _CONSOLE_ERRORS_CAP)
+
+
+#: The wire cap on each ``opened_tabs`` count; this exact value means "this many
+#: or more". Fixed by the wire contract (both repos). Far lower than the
+#: console cap because the host itself caps how many tabs a page may open: a
+#: number past single digits would be noise, and a page that could drive it
+#: higher would be choosing digits in the model's context.
+_OPENED_TABS_CAP = 9
+
+
+def _opened_tab_counts(value: Any) -> tuple[int, int, int]:
+    """``(opened, held, refused)`` from one result's ``opened_tabs``, or zeros.
+
+    What the page in the driven tab did with ``target=_blank`` / ``window.open``
+    since the host last reported the key, as the desktop host sorts it:
+
+    * ``opened`` -- children the host routed to a TAB and that still exist.
+      They are real agent tabs of the opener's session: ``action='tabs'`` lists
+      them, URL included.
+    * ``held`` -- children the host routed to a WINDOW (anything with an
+      opener: a bare or sized ``window.open``, ``rel=opener``, a form POST to
+      ``_blank``) and that still exist. Hidden popup windows the agent cannot
+      list, read, drive or adopt; they wait for the person.
+    * ``refused`` -- opens the host denied (a cap, a policy, a popup opened
+      from a popup).
+
+    Read as strictly as ``console_errors`` and for the same reason: the PAGE
+    decides how many tabs it opens, and a new tab's URL and title are
+    page-controlled text. Only the three counts cross; the agent reads what a
+    tab is through ``action='tabs'``, which it asked for.
+    """
+    opened, held, refused = _strict_counts(value, ("opened", "held", "refused"), _OPENED_TABS_CAP)
+    return opened, held, refused
+
+
+def _opened_tabs_note(opened: int, held: int, refused: int) -> str:
+    """The ``opened_tabs`` note line, or ``""`` when there is nothing to say.
+
+    One clause per count, in the order ``opened``, ``held``, ``refused`` --
+    most to least actionable -- and a zero count's clause is omitted. The three
+    ask different things of the agent, which is why they are three counts on
+    the wire and not one:
+
+    * A tab that OPENED is somewhere the agent can go, so its clause carries
+      the remedy, and the remedy is the one sequence that works while a session
+      holds a tab: read the URL off ``action='tabs'`` and ``goto`` it. Adopting
+      the new tab is not offered because it is refused (``open tab=`` while
+      driving another: "already driving a browser tab"), and a bare ``open``
+      navigates the held tab anyway.
+    * A HELD window is out of the agent's reach, and saying so is the remedy:
+      without it the agent sees a click that changed nothing and clicks again,
+      which opens another window and runs into the host's cap.
+    * A REFUSAL is only the reason the action did nothing. Neither of the last
+      two says "retry": a retry is what produces the next one.
+
+    "Since your last result", not "your last action": the host counts from
+    when it last reported the key and a page can open a tab off a timer, so the
+    note can land on a ``read`` that opened nothing.
+
+    English by design, like every note here: text for the model, not copy a
+    person reads in their own language.
+    """
+    cap = _OPENED_TABS_CAP
+    clauses: list[str] = []
+    if opened > 0:
+        urls, which = ("its URL", "it") if opened == 1 else ("their URLs", "one")
+        clauses.append(  # i18n: ignore model-facing tool output
+            f"the page opened {_capped_count_words(opened, 'new tab', cap)} — "
+            f"action='tabs' shows {urls}, goto {which} in your tab to continue there"
+        )
+    if held > 0:
+        clauses.append(  # i18n: ignore model-facing tool output
+            f"{_capped_count_words(held, 'popup window', cap)} opened that only the "
+            "user can reach, from the app's sidebar"
+        )
+    if refused > 0:
+        clauses.append(  # i18n: ignore model-facing tool output
+            f"{_capped_count_words(refused, 'popup', cap)} the page tried to open "
+            f"{'was' if refused == 1 else 'were'} refused"
+        )
+    if not clauses:
+        return ""
+    return f"Note: since your last result, {'; '.join(clauses)}."  # i18n: ignore model-facing
 
 
 @dataclass
@@ -27484,6 +27598,13 @@ class _HostNotes:
       if it thinks to call ``action='logs'``. COUNTS ONLY: the messages are
       page-controlled text and are never put in a result the agent did not
       ask for (see ``_console_error_counts``).
+    * ``opened_tabs`` -- ``{opened, held, refused}``: how many children the
+      page in this tab opened as tabs, how many as popup windows the agent
+      cannot reach, and how many opens the host refused, since the host last
+      reported the key. Without it an agent whose click opened a
+      ``target=_blank`` link keeps driving the opener, sees a snapshot in which
+      nothing changed, and clicks again. COUNTS ONLY, as above: the new tab's
+      URL and title are page-controlled (see ``_opened_tab_counts``).
 
     An ACCUMULATOR, because one tool call can be several wire calls (``open``
     asks for access and then opens; a reopened handoff opens and then replays
@@ -27509,6 +27630,9 @@ class _HostNotes:
     auth_pending: bool = False
     console_errors: int = 0
     console_exceptions: int = 0
+    tabs_opened: int = 0
+    popups_held: int = 0
+    popups_refused: int = 0
 
     def absorb(self, result: Any) -> None:
         """Fold one wire result's keys in. Never raises, whatever it is given."""
@@ -27533,6 +27657,12 @@ class _HostNotes:
         errors, exceptions = _console_error_counts(result.get("console_errors"))
         self.console_errors = min(self.console_errors + errors, _CONSOLE_ERRORS_CAP)
         self.console_exceptions = min(self.console_exceptions + exceptions, _CONSOLE_ERRORS_CAP)
+        # Summed and clamped for the same reason: drained by reporting, so two
+        # wire results of one command count two disjoint sets of tabs.
+        opened, held, refused = _opened_tab_counts(result.get("opened_tabs"))
+        self.tabs_opened = min(self.tabs_opened + opened, _OPENED_TABS_CAP)
+        self.popups_held = min(self.popups_held + held, _OPENED_TABS_CAP)
+        self.popups_refused = min(self.popups_refused + refused, _OPENED_TABS_CAP)
 
     def text(self) -> str:
         """The note lines, each on its own line and in a fixed order, or ``""``.
@@ -27562,10 +27692,18 @@ class _HostNotes:
             notes.append(_HOST_NOTE_CONTROL)
         if self.auth_pending:
             notes.append(_HOST_NOTE_AUTH_PENDING)
-        # LAST: the three above change what the agent may do next (re-snapshot,
-        # stop acting, leave a prompt alone); this one is a pointer to a read it
-        # can choose to make. Exceptions before errors -- an uncaught throw is
-        # the likelier reason the action just taken did nothing.
+        # FOURTH, after the three that say what the agent may still do in THIS
+        # tab (re-snapshot, stop acting, leave a prompt alone) and before the
+        # console pointer: where the page's response to the action went is the
+        # more direct answer to "why did nothing change here", and it names a
+        # next step rather than an optional read.
+        opened_tabs = _opened_tabs_note(self.tabs_opened, self.popups_held, self.popups_refused)
+        if opened_tabs:
+            notes.append(opened_tabs)
+        # LAST: the ones above change what the agent may do next; this one is a
+        # pointer to a read it can choose to make. Exceptions before errors --
+        # an uncaught throw is the likelier reason the action just taken did
+        # nothing.
         logged = [
             _console_count_words(count, noun)
             for count, noun in (

@@ -92,6 +92,13 @@ class Host:
         self.activity: dict[int, dict[str, Any]] = {}
         #: ``console_errors`` to attach, keyed the same way.
         self.console: dict[int, dict[str, Any]] = {}
+        #: ``opened_tabs`` to attach, keyed the same way.
+        self.opened: dict[int, dict[str, Any]] = {}
+        #: What ``type`` reads back instead of the text it was sent, when a test
+        #: sets it: a wire SUCCESS the tool renders as an error ("did not take"),
+        #: which is the only kind of failed step that can carry a host's note --
+        #: a wire error has no result for a key to ride on.
+        self.type_readback: str | None = None
         self.page_commands = 0
         #: What ``read`` answers instead of the echo, when a test sets it.
         self.page_text: str | None = None
@@ -134,10 +141,15 @@ class Host:
             console = self.console.pop(self.page_commands, None)
             if console:
                 page["console_errors"] = console
+            opened = self.opened.pop(self.page_commands, None)
+            if opened:
+                page["opened_tabs"] = opened
         if method in ("open", "goto"):
             self.url = str(params["url"])
             return {"tab": HANDLE, "url": self.url, "title": "Order"}
         if method == "type":
+            if self.type_readback is not None:
+                return {"matched": False, "value": self.type_readback, **page}
             self.typed[str(params["selector"])] = str(params["text"])
             return {"value": params["text"], **page, "resolved": {"by": "css"}}
         if method == "click":
@@ -360,6 +372,87 @@ async def test_each_step_whose_action_made_the_page_throw_says_so(
     assert out.count(one) == 1 and out.count(two) == 1
     assert out.index(one) < out.index("\n2 click: ") < out.index(two) < out.index("\n3 read: ")
     assert "(same note as step 1, again)" in out.split("\n3 read: ")[1].splitlines(), out
+
+
+ONE_TAB = (
+    "Note: since your last result, the page opened 1 new tab — action='tabs' shows its URL, "
+    "goto it in your tab to continue there."
+)
+ONE_HELD = (
+    "Note: since your last result, 1 popup window opened that only the user can reach, "
+    "from the app's sidebar."
+)
+
+
+@pytest.mark.asyncio
+async def test_each_step_whose_action_opened_a_tab_says_so(host: Host, tmp_path: Path) -> None:
+    """Steps 1 and 3 each opened a tab: two events, both shown.
+
+    The counts are drained when reported, so the second ``1 new tab`` is a NEW
+    tab, not the first one repeated. Word-identical notes take the
+    back-reference; a different count is different words, printed in full.
+    """
+    host.opened = {1: {"opened": 1, "held": 0, "refused": 0}}
+    alone, _, _ = await _run(tmp_path / "alone", [OPEN, ("browser", TYPE)])
+    assert alone[1].endswith(ONE_TAB), "the standalone call carries this very note"
+
+    host.page_commands = 0
+    host.opened = {n: {"opened": 1, "held": 0, "refused": 0} for n in (1, 3)}
+    texts, _, _ = await _run(tmp_path / "same", [OPEN, _steps([TYPE, CLICK, READ])])
+    out = texts[1]
+    assert f"1 type: Typed into #name. Value is now 'Ada'.\n{ONE_TAB}\n2 click: " in out
+    step_2, step_3 = out.split("\n2 click: ")[1].split("\n3 read: ")
+    assert "opened" not in step_2 and "note" not in step_2.lower(), "step 2 opened nothing"
+    assert "(same note as step 1, again)" in step_3.splitlines(), out
+    assert out.count(ONE_TAB) == 1
+    assert host.methods()[-3:] == ["type", "click", "read"], "an advisory note stops nothing"
+
+    host.page_commands = 0
+    host.opened = {1: {"opened": 1}, 2: {"held": 1}, 3: {"opened": 1}}
+    texts, _, _ = await _run(tmp_path / "differ", [OPEN, _steps([TYPE, CLICK, READ])])
+    out = texts[1]
+    assert out.count(ONE_TAB) == 1 and out.count(ONE_HELD) == 1
+    assert (
+        out.index(ONE_TAB)
+        < out.index("\n2 click: ")
+        < out.index(ONE_HELD)
+        < out.index("\n3 read: ")
+    )
+    assert "(same note as step 1, again)" in out.split("\n3 read: ")[1].splitlines(), out
+
+
+@pytest.mark.asyncio
+async def test_a_note_under_the_step_that_failed_is_still_shown(host: Host, tmp_path: Path) -> None:
+    """The failed step is the one whose note matters most, and it prints.
+
+    Step 2's keystrokes opened a popup the agent cannot reach, and the field
+    did not take the text: without the note the agent reads a bare "did not
+    take" and types again. The notes are printed under the ``FAILED`` line and
+    before the stop line, exactly as under a step that passed -- nothing
+    between a failure and its stop line drops them (the review of #4765 found
+    no test that pinned this; it holds for every host note, so the console one
+    is asserted beside it).
+    """
+    host.type_readback = "Ad"
+    host.opened = {1: {"opened": 0, "held": 1, "refused": 0}}
+    host.console = {1: {"errors": 0, "exceptions": 1}}
+    alone, _, _ = await _run(tmp_path / "alone", [OPEN, ("browser", TYPE)])
+    threw = _logged("1 uncaught exception")
+    failure, _, notes = alone[1].partition("\n")
+    assert "did not take" in failure and notes == f"{ONE_HELD}\n{threw}", alone[1]
+
+    host.page_commands = 0
+    host.sent.clear()
+    host.opened = {2: {"opened": 0, "held": 1, "refused": 0}}
+    host.console = {2: {"errors": 0, "exceptions": 1}}
+    texts, _, _ = await _run(tmp_path / "nested", [OPEN, _steps([CLICK, TYPE, READ])])
+    out = texts[1]
+    assert (
+        f"\n2 type FAILED: {failure}\n{ONE_HELD}\n{threw}\n"
+        "Stopped at step 2 of 3; 1 not run. Continue from step 2"
+    ) in out, out
+    assert out.count(ONE_HELD) == 1 and out.count(threw) == 1
+    assert host.methods() == ["open", "click", "type"], "the sequence stopped at the failure"
 
 
 @pytest.mark.asyncio
