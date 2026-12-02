@@ -310,28 +310,90 @@ def resolve_item(
         raise VaultAgentRefusal("key_unreadable", KEY_UNREADABLE) from None
     if seed is None:
         raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+
+    # Check known identifiers for NFC BEFORE any network call (including a
+    # route-29 refresh): a non-NFC id could never verify (wire.s refuses it).
+    if any(
+        unicodedata.normalize("NFC", value) != value
+        for value in (gate.tenant_id, gate.endpoint_id, vault_id, item_id)
+    ):
+        raise VaultAgentRefusal("invalid_id", INVALID_ID)
+
     fingerprint = keys.fingerprint_for_seed(seed)
-    grant = eligibility.read_grant(
-        config_dir, tenant_id=gate.tenant_id, endpoint_id=gate.endpoint_id, fingerprint=fingerprint
+    cached = eligibility.read_grants(
+        config_dir,
+        tenant_id=gate.tenant_id,
+        endpoint_id=gate.endpoint_id,
+        fingerprint=fingerprint,
     )
-    if grant is None:
-        raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
-    try:
-        client = client_factory(config_dir)
-    except Exception:  # noqa: BLE001 - an unreadable sign-in record reads as signed out
-        client = None
-    if client is None:
-        raise VaultAgentRefusal(
-            "identity_required",
-            "The user is not signed in to Radient on this machine. Ask them to run "
-            "`lop login radient`.",
+    grant: eligibility.Grant | None = None
+    if eligibility.has_cached_scope(config_dir):
+        grant = eligibility.select_read_grant(
+            cached,
+            vault_id=vault_id,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
         )
 
-    # Every id that reaches the signed bytes is checked BEFORE the mint: a
-    # non-NFC id could never verify (wire.s refuses it), and finding that out
-    # after route 27 would spend a single-use challenge and a rate-limit slot.
-    ids = (gate.tenant_id, gate.endpoint_id, grant.delegation_id, vault_id, item_id)
-    if any(unicodedata.normalize("NFC", value) != value for value in ids):
+    client: VaultClient | None = None
+    if grant is None:
+        # Refresh route-29 delegations once when the cache predates multi-grant
+        # scope caching or does not yet carry a grant covering ``vault_id``.
+        try:
+            client = client_factory(config_dir)
+        except Exception:  # noqa: BLE001 - an unreadable sign-in record reads as signed out
+            client = None
+        if client is None:
+            raise VaultAgentRefusal(
+                "identity_required",
+                "The user is not signed in to Radient on this machine. Ask them to run "
+                "`lop login radient`.",
+            )
+        try:
+            refreshed = pick_up_all(
+                client,
+                tenant_id=gate.tenant_id,
+                endpoint_id=gate.endpoint_id,
+                fingerprint=fingerprint,
+            )
+        except Exception as exc:  # noqa: BLE001 - classified
+            raise refusal_for(config_dir, exc) from None
+        if refreshed:
+            eligibility.write_grant(config_dir, refreshed[0], grants=refreshed)
+        else:
+            eligibility.clear_grant(config_dir)
+            raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
+        grant = eligibility.select_read_grant(
+            refreshed,
+            vault_id=vault_id,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
+        if grant is None:
+            raise VaultAgentRefusal(
+                "no_access",
+                f"This agent has no live Radient Vault grant covering vault {vault_id}. "
+                "Ask the user to run `lop vault connect` to approve access to that vault, "
+                "then try again.",
+            )
+
+    if client is None:
+        try:
+            client = client_factory(config_dir)
+        except Exception:  # noqa: BLE001 - an unreadable sign-in record reads as signed out
+            client = None
+        if client is None:
+            raise VaultAgentRefusal(
+                "identity_required",
+                "The user is not signed in to Radient on this machine. Ask them to run "
+                "`lop login radient`.",
+            )
+
+    # Also check the selected delegation_id for NFC before spending a single-use
+    # challenge on route 27.
+    if unicodedata.normalize("NFC", grant.delegation_id) != grant.delegation_id:
         raise VaultAgentRefusal("invalid_id", INVALID_ID)
 
     try:

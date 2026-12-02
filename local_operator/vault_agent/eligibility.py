@@ -52,6 +52,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from local_operator.vault_agent.client import VAULT_ID_RE
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = 1
@@ -357,9 +359,11 @@ def _parse_max_share_ttl(raw: Any) -> int:
 def _parse_vault_ids(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ()
-    if isinstance(raw, (list, tuple)) and all(isinstance(v, str) and v for v in raw):
+    if isinstance(raw, (list, tuple)) and all(
+        isinstance(v, str) and bool(VAULT_ID_RE.fullmatch(v)) for v in raw
+    ):
         return tuple(raw)
-    raise ValueError("vault_ids must be a list of strings")
+    raise ValueError("vault_ids must be a list of valid vault IDs")
 
 
 def _grant_from_mapping(
@@ -528,8 +532,8 @@ def clear_grant(config_dir: Path) -> None:
 def select_grants(
     rows: Sequence[Mapping[str, Any]], *, tenant_id: str, endpoint_id: str, fingerprint: str
 ) -> list[Grant]:
-    """Every ``live`` route-29 row whose ``endpoint_id`` and ``key_fingerprint``
-    equal ours byte for byte, ordered latest ``expires_at`` first."""
+    """Every ``live`` route-29 row whose ``tenant_id``, ``endpoint_id``, and
+    ``key_fingerprint`` equal ours byte for byte, ordered latest ``expires_at`` first."""
 
     ranked: list[tuple[float, Grant]] = []
     for row in rows:
@@ -539,6 +543,9 @@ def select_grants(
             continue
         grant = _grant_from_mapping(row, default_tenant_id=tenant_id)
         if grant is None:
+            continue
+        # Reject foreign-tenant rows even if they somehow share endpoint_id + fingerprint.
+        if grant.tenant_id != tenant_id:
             continue
         when = parse_instant(grant.expires_at)
         if when is None:
@@ -561,6 +568,114 @@ def select_grant(
     return grants[0] if grants else None
 
 
+def grant_allows_read(
+    grant: Grant,
+    *,
+    vault_id: str,
+    tenant_id: str | None = None,
+    endpoint_id: str | None = None,
+    fingerprint: str | None = None,
+    now: float | None = None,
+) -> bool:
+    """Whether ``grant`` permits an agent-delegated ``resolve`` for ``vault_id``.
+
+    Both read-only and read+write delegations permit reads, provided the grant
+    is live, matches any supplied ``(tenant_id, endpoint_id, fingerprint)``
+    binding, has a non-empty ``delegation_id``, and covers a valid ``vlt_``
+    ``vault_id`` either explicitly or via ``tenant_wide``. Empty ``vault_ids``
+    with ``tenant_wide=False`` fails closed.
+    """
+
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        return False
+    if not isinstance(grant.delegation_id, str) or not grant.delegation_id:
+        return False
+    if tenant_id is not None and grant.tenant_id != tenant_id:
+        return False
+    if endpoint_id is not None and grant.endpoint_id != endpoint_id:
+        return False
+    if fingerprint is not None and grant.key_fingerprint != fingerprint:
+        return False
+    if grant_expired(grant, now=now):
+        return False
+    return vault_id in grant.vault_ids or grant.tenant_wide
+
+
+def select_read_grant(
+    grants: Sequence[Grant],
+    *,
+    vault_id: str,
+    tenant_id: str | None = None,
+    endpoint_id: str | None = None,
+    fingerprint: str | None = None,
+    now: float | None = None,
+) -> Grant | None:
+    """Select the best live grant covering ``vault_id`` for reads.
+
+    Prefers an explicit ``vault_id in grant.vault_ids`` match over a
+    ``tenant_wide`` fallback (least privilege), then latest ``expires_at``,
+    with ``delegation_id`` as a deterministic tie-breaker.
+    """
+
+    best_key: tuple[int, float, str] | None = None
+    best_grant: Grant | None = None
+    for grant in grants:
+        if not grant_allows_read(
+            grant,
+            vault_id=vault_id,
+            tenant_id=tenant_id,
+            endpoint_id=endpoint_id,
+            fingerprint=fingerprint,
+            now=now,
+        ):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        exact = 1 if vault_id in grant.vault_ids else 0
+        rank = (exact, when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def live_write_vault_ids(grants: Sequence[Grant], *, now: float | None = None) -> tuple[str, ...]:
+    """Sorted unique vault IDs covered by live, explicit-vault write grants.
+
+    Tenant-wide grants are excluded because write grants are never tenant-wide.
+    Entries failing ``VAULT_ID_RE`` are excluded as defense in depth.
+    """
+
+    seen: set[str] = set()
+    for grant in grants:
+        if grant_expired(grant, now=now):
+            continue
+        if not grant.write or grant.tenant_wide:
+            continue
+        for vid in grant.vault_ids:
+            if isinstance(vid, str) and VAULT_ID_RE.fullmatch(vid):
+                seen.add(vid)
+    return tuple(sorted(seen))
+
+
+def default_share_ttl(grant: Grant) -> int | None:
+    """Default ``ttl_seconds`` for ``grant`` when the caller omits ``ttl_seconds``.
+
+    Returns ``0`` (durable) when ``max_share_ttl_seconds == 0``. When the grant
+    caps item lifetime (e.g. the console's 24h default ``86_400``), defaults to
+    that cap (clamped to ``MAX_ITEM_TTL_SECONDS``) rather than colliding with
+    ``0`` (durable). Returns ``None`` if a malformed cap is below
+    ``MIN_ITEM_TTL_SECONDS`` and cannot permit any item.
+    """
+
+    if grant.max_share_ttl_seconds == 0:
+        return 0
+    if grant.max_share_ttl_seconds < MIN_ITEM_TTL_SECONDS:
+        return None
+    return min(grant.max_share_ttl_seconds, MAX_ITEM_TTL_SECONDS)
+
+
 def grant_allows_share(
     grant: Grant, *, vault_id: str, ttl_seconds: int, now: float | None = None
 ) -> bool:
@@ -574,6 +689,10 @@ def grant_allows_share(
     """
 
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        return False
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        return False
+    if not isinstance(grant.delegation_id, str) or not grant.delegation_id:
         return False
     if grant_expired(grant, now=now):
         return False
@@ -594,17 +713,43 @@ def select_write_grant(
     """Select the live write-capable grant matching ``(vault_id, ttl_seconds)``
     with the latest ``expires_at``, or ``None`` if none qualifies (S-10)."""
 
-    best: tuple[float, Grant] | None = None
+    best_key: tuple[float, str] | None = None
+    best_grant: Grant | None = None
     for grant in grants:
         if not grant_allows_share(grant, vault_id=vault_id, ttl_seconds=ttl_seconds, now=now):
             continue
         when = parse_instant(grant.expires_at)
         if when is None:
             continue
-        stamp = when.timestamp()
-        if best is None or stamp > best[0]:
-            best = (stamp, grant)
-    return best[1] if best else None
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def select_default_write_grant(
+    grants: Sequence[Grant], *, vault_id: str, now: float | None = None
+) -> tuple[Grant, int] | None:
+    """Select the live write grant for ``vault_id`` with the latest ``expires_at``
+    and return ``(grant, default_ttl_seconds)`` for omitted-TTL shares."""
+
+    best_key: tuple[float, str] | None = None
+    best_pair: tuple[Grant, int] | None = None
+    for grant in grants:
+        ttl = default_share_ttl(grant)
+        if ttl is None:
+            continue
+        if not grant_allows_share(grant, vault_id=vault_id, ttl_seconds=ttl, now=now):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_pair = (grant, ttl)
+    return best_pair
 
 
 def select_write_grant_from_rows(

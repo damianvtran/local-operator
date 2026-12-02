@@ -34,6 +34,7 @@ only with access), with the hide idiom ``hub_org.cli`` uses. Copy is keyed
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import sys
@@ -100,6 +101,13 @@ def add_parser(subparsers: Any, *, parent_parser: Any, help_locale: str | None =
     actions = vault.add_subparsers(dest="vault_command")
     connect = actions.add_parser("connect", help=h(_vh.connect()), parents=[parent_parser])
     connect.add_argument("--no-open", action="store_true", help=h(_vh.no_open()))
+    connect.add_argument(
+        "--sync",
+        action="store_true",
+        help=(  # i18n: ignore sync CLI flag help
+            "Refresh existing approved grants without opening the browser"
+        ),
+    )
     connect.add_argument(
         "--timeout",
         type=int,
@@ -221,6 +229,38 @@ def _print_key_block(
     print(file=out)
 
 
+def _format_grant_line(grant: Any) -> str:
+    """One scannable summary line per live grant: scope, vaults, max TTL, expiry."""
+
+    from local_operator.ansi import sanitize_prompt_line
+    from local_operator.vault_agent.share import format_ttl_short
+
+    raw_vault_ids = tuple(
+        clean
+        for v in (getattr(grant, "vault_ids", ()) or ())
+        if (clean := sanitize_prompt_line(str(v), limit=160))
+    )
+    write_enabled = (
+        bool(getattr(grant, "write", False))
+        and not bool(getattr(grant, "tenant_wide", False))
+        and bool(raw_vault_ids)
+    )
+    scope = "read+write" if write_enabled else "read"
+    if getattr(grant, "tenant_wide", False):
+        vaults = "all console vaults"
+    elif raw_vault_ids:
+        vaults = f"vaults: {', '.join(raw_vault_ids)}"
+    else:
+        vaults = "no vaults"
+    parts = [scope, vaults]
+    if write_enabled:
+        cap = format_ttl_short(getattr(grant, "max_share_ttl_seconds", 0))
+        parts = [*parts, f"max share TTL: {cap}"]
+    expiry = sanitize_prompt_line(_local_time(str(getattr(grant, "expires_at", ""))), limit=64)
+    parts = [*parts, f"expires {expiry}"]
+    return "  - " + sanitize_prompt_line(" | ".join(parts), limit=2000)
+
+
 def _print_connected(grant: Any, *, out: Any, grants: list[Any] | None = None) -> None:
     # The state and the one fact that matters later lead the line.
     expires_at = grant if isinstance(grant, str) else grant.expires_at
@@ -230,7 +270,9 @@ def _print_connected(grant: Any, *, out: Any, grants: list[Any] | None = None) -
         (
             g
             for g in candidates
-            if getattr(g, "write", False) and not getattr(g, "tenant_wide", False)
+            if getattr(g, "write", False)
+            and not getattr(g, "tenant_wide", False)
+            and bool(getattr(g, "vault_ids", ()))
         ),
         None,
     )
@@ -248,6 +290,28 @@ def _print_connected(grant: Any, *, out: Any, grants: list[Any] | None = None) -
             )
     else:
         print(_t(_v.connected_scope()), file=out)
+    if candidates:
+        print("Grants:", file=out)  # i18n: ignore vault grant scope list heading
+        for item in candidates:
+            print(_format_grant_line(item), file=out)  # i18n: ignore vault grant scope row
+
+
+def _terminal_poll_error(exc: Exception, gate: Any) -> str | None:
+    """Map non-retryable route-29 failures to their operator message, else ``None``."""
+
+    status = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    if status == 503 or code == "vault_unavailable":
+        # The dark gate or an outage: one sentence, no loop.
+        return _t(_v.unavailable())
+    if status == 401:
+        # A refused sign-in, not a membership problem: naming the
+        # membership would send the person to an admin for nothing.
+        return _t(_v.signed_out())
+    if code == "vault_no_access" or status == 403:
+        org = gate.tenant_name or gate.tenant_id
+        return _t(_v.no_access(org=org))
+    return None
 
 
 def _waiting(timeout: int) -> str:
@@ -266,6 +330,7 @@ def connect(
     *,
     open_browser: bool = True,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    sync: bool = False,
     out: Any = None,
     err: Any = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -287,6 +352,42 @@ def connect(
         print(_closed_reason(observation), file=err)
         return EXIT_NOT_CONNECTED
 
+    if sync:
+        try:
+            seed = keys.load_seed(gate.endpoint_id, root)
+        except Exception:  # noqa: BLE001 - damaged row or store failure
+            print(_t(_v.key_unreadable()), file=err)
+            return EXIT_NOT_CONNECTED
+        if seed is None:
+            print(_t(_v.status_no_key()), file=err)
+            return EXIT_NOT_CONNECTED
+        fingerprint = keys.fingerprint_for_seed(seed)
+        try:
+            client = (client_factory or default_client_factory)(root)
+        except Exception:  # noqa: BLE001 - an unreadable sign-in reads as signed out
+            client = None
+        if client is None:
+            print(_t(_v.signed_out()), file=err)
+            return EXIT_NOT_CONNECTED
+        try:
+            grants = pick_up_all(
+                client,
+                tenant_id=gate.tenant_id,
+                endpoint_id=gate.endpoint_id,
+                fingerprint=fingerprint,
+            )
+        except Exception as exc:  # noqa: BLE001 - classified
+            terminal = _terminal_poll_error(exc, gate)
+            print(terminal or _t(_v.error()), file=err)
+            return EXIT_NOT_CONNECTED
+        if not grants:
+            eligibility.clear_grant(root)
+            print(_t(_v.status_not_connected()), file=err)
+            return EXIT_NOT_CONNECTED
+        eligibility.write_grant(root, grants[0], grants=grants)
+        _print_connected(grants[0], grants=grants, out=out)
+        return EXIT_OK
+
     try:
         seed, _created = keys.load_or_create_seed(gate.endpoint_id, root)
     except Exception:  # noqa: BLE001 - a damaged row or store failure: a remedy, not a traceback
@@ -294,6 +395,40 @@ def connect(
         return EXIT_NOT_CONNECTED
     public_key = keys.public_key_from_seed(seed)
     fingerprint = wire.key_fingerprint(public_key)
+
+    try:
+        client = (client_factory or default_client_factory)(root)
+    except Exception:  # noqa: BLE001 - an unreadable sign-in reads as signed out
+        client = None
+    if client is None:
+        print(_t(_v.signed_out()), file=err)
+        return EXIT_NOT_CONNECTED
+
+    # Snapshot already-live delegation IDs BEFORE opening the browser so an
+    # existing grant (e.g. read-only access) never causes ``connect`` to exit
+    # immediately when the user is adding a new or wider grant.
+    existing_ids: set[str]
+    try:
+        existing_grants = pick_up_all(
+            client,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
+        existing_ids = {g.delegation_id for g in existing_grants}
+    except Exception as exc:  # noqa: BLE001 - terminal errors stop; transient falls back
+        terminal = _terminal_poll_error(exc, gate)
+        if terminal is not None:
+            print(terminal, file=err)
+            return EXIT_NOT_CONNECTED
+        cached_existing = eligibility.read_grants(
+            root,
+            tenant_id=gate.tenant_id,
+            endpoint_id=gate.endpoint_id,
+            fingerprint=fingerprint,
+        )
+        existing_ids = {g.delegation_id for g in cached_existing}
+
     _print_key_block(
         org=gate.tenant_name,
         endpoint_id=gate.endpoint_id,
@@ -318,13 +453,6 @@ def connect(
     print(_t(_v.opening() if opened else _v.open_manually()), file=out)
     print(_link(url, out), file=out)
 
-    try:
-        client = (client_factory or default_client_factory)(root)
-    except Exception:  # noqa: BLE001 - an unreadable sign-in reads as signed out
-        client = None
-    if client is None:
-        print(_t(_v.signed_out()), file=err)
-        return EXIT_NOT_CONNECTED
     print(_waiting(timeout), file=out, flush=True)
     deadline = clock() + max(0, timeout)
     errors = 0
@@ -337,23 +465,13 @@ def connect(
                     endpoint_id=gate.endpoint_id,
                     fingerprint=fingerprint,
                 )
-                grant = grants[0] if grants else None
+                new_grants = [g for g in grants if g.delegation_id not in existing_ids]
+                grant = new_grants[0] if new_grants else None
                 errors = 0
             except Exception as exc:  # noqa: BLE001 - classified
-                status = getattr(exc, "status_code", None)
-                code = getattr(exc, "code", None)
-                if status == 503 or code == "vault_unavailable":
-                    # The dark gate or an outage: one sentence, no loop.
-                    print(_t(_v.unavailable()), file=err)
-                    return EXIT_NOT_CONNECTED
-                if status == 401:
-                    # A refused sign-in, not a membership problem: naming the
-                    # membership would send the person to an admin for nothing.
-                    print(_t(_v.signed_out()), file=err)
-                    return EXIT_NOT_CONNECTED
-                if code == "vault_no_access" or status == 403:
-                    org = gate.tenant_name or gate.tenant_id
-                    print(_t(_v.no_access(org=org)), file=err)
+                terminal = _terminal_poll_error(exc, gate)
+                if terminal is not None:
+                    print(terminal, file=err)
                     return EXIT_NOT_CONNECTED
                 errors += 1
                 if errors >= MAX_POLL_ERRORS:
@@ -374,7 +492,14 @@ def connect(
         return EXIT_INTERRUPTED
 
 
-def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = None) -> int:
+def status(
+    root: Path,
+    *,
+    as_json: bool = False,
+    out: Any = None,
+    err: Any = None,
+    client_factory: Callable[[Path], Any] | None = None,
+) -> int:
     """Report, never act: exit 0 in every state, as ``lop tunnel status`` does.
 
     A script reads ``connected`` from ``--json`` instead of an exit code: it is
@@ -388,6 +513,7 @@ def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = Non
 
     from local_operator.team_bridge.store import Store
     from local_operator.vault_agent import eligibility, keys
+    from local_operator.vault_agent.resolve import default_client_factory, pick_up_all
 
     out = out or sys.stdout
     err = err or sys.stderr
@@ -400,26 +526,50 @@ def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = Non
     except Exception:  # noqa: BLE001 - a damaged row or store failure: a remedy, not a traceback
         seed, unreadable = None, True
     fingerprint = keys.fingerprint_for_seed(seed) if seed is not None else None
-    grant = (
-        eligibility.read_grant(
-            root,
-            tenant_id=owner.tenant_id,
-            endpoint_id=owner.endpoint_id,
-            fingerprint=fingerprint,
-        )
-        if gate is not None and owner is not None and fingerprint is not None
-        else None
-    )
-    grants = (
-        eligibility.read_grants(
-            root,
-            tenant_id=owner.tenant_id,
-            endpoint_id=owner.endpoint_id,
-            fingerprint=fingerprint,
-        )
-        if gate is not None and owner is not None and fingerprint is not None
-        else []
-    )
+    grant: eligibility.Grant | None = None
+    grants: list[eligibility.Grant] = []
+    if gate is not None and owner is not None and fingerprint is not None:
+        # Best-effort live route-29 sync so ``lop vault status`` refreshes the
+        # cached multi-grant set without requiring a new delegation; degrades
+        # cleanly to cached grants when offline or signed out.
+        refreshed: list[eligibility.Grant] | None = None
+        try:
+            client = (client_factory or default_client_factory)(root)
+        except Exception:  # noqa: BLE001
+            client = None
+        if client is not None:
+            try:
+                refreshed = pick_up_all(
+                    client,
+                    tenant_id=owner.tenant_id,
+                    endpoint_id=owner.endpoint_id,
+                    fingerprint=fingerprint,
+                )
+            except Exception:  # noqa: BLE001 - status never fails over route-29 outage
+                refreshed = None
+        if refreshed is not None:
+            if refreshed:
+                with contextlib.suppress(OSError):
+                    eligibility.write_grant(root, refreshed[0], grants=refreshed)
+            else:
+                eligibility.clear_grant(root)
+            grants = refreshed
+            grant = refreshed[0] if refreshed else None
+        else:
+            grants = eligibility.read_grants(
+                root,
+                tenant_id=owner.tenant_id,
+                endpoint_id=owner.endpoint_id,
+                fingerprint=fingerprint,
+            )
+            grant = eligibility.read_grant(
+                root,
+                tenant_id=owner.tenant_id,
+                endpoint_id=owner.endpoint_id,
+                fingerprint=fingerprint,
+            )
+            if grant is None and grants:
+                grant = grants[0]
     org = getattr(gate, "tenant_name", None) or observation.tenant_name
     if as_json:
         print(
@@ -440,6 +590,17 @@ def status(root: Path, *, as_json: bool = False, out: Any = None, err: Any = Non
                     "can_share": any(
                         g.write and not g.tenant_wide and bool(g.vault_ids) for g in grants
                     ),
+                    "grants": [
+                        {
+                            "delegation_id": g.delegation_id,
+                            "expires_at": g.expires_at,
+                            "write": g.write,
+                            "vault_ids": list(g.vault_ids),
+                            "tenant_wide": g.tenant_wide,
+                            "max_share_ttl_seconds": g.max_share_ttl_seconds,
+                        }
+                        for g in grants
+                    ],
                 },
                 indent=2,
             ),
@@ -498,7 +659,12 @@ def main(args: argparse.Namespace) -> int:
     root = _root()
     command = getattr(args, "vault_command", None) or "status"
     if command == "connect":
-        return connect(root, open_browser=not args.no_open, timeout=args.timeout)
+        return connect(
+            root,
+            open_browser=not args.no_open,
+            timeout=args.timeout,
+            sync=bool(getattr(args, "sync", False)),
+        )
     if command == "disconnect":
         return disconnect(root)
     return status(root, as_json=bool(getattr(args, "json", False)))

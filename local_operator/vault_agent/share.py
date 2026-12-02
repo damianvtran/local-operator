@@ -54,8 +54,6 @@ MAX_NAME_CHARS = 120
 
 SourceStore = Literal["session", "lop_secret"]
 
-_DELEGATE_URL = "https://console.radienthq.com/dashboard/vaults/delegate"
-
 
 @dataclass(frozen=True)
 class SharedItem:
@@ -133,9 +131,9 @@ def _validate_item_name(raw_name: str | None) -> str:
     return text
 
 
-def _validate_ttl(ttl_seconds: int | None) -> int:
+def _validate_ttl(ttl_seconds: int | None) -> int | None:
     if ttl_seconds is None:
-        return 0
+        return None
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
         raise VaultAgentRefusal("invalid_request", "ttl_seconds must be an integer.")
     if ttl_seconds == 0:
@@ -197,8 +195,29 @@ def classify_secret_source(
     return "lop_secret", None
 
 
+def _no_any_write_grant_refusal() -> VaultAgentRefusal:
+    """Refusal when ``vault_id`` was omitted and no live write grant exists."""
+
+    return VaultAgentRefusal(
+        "delegation_required",
+        "This agent has no live share (write) grant for any Radient Vault. Ask the user "
+        "to run `lop vault connect` to approve share (write) access for a vault.",
+    )
+
+
+def _ambiguous_write_vault_refusal(vault_ids: tuple[str, ...]) -> VaultAgentRefusal:
+    """Refusal when ``vault_id`` was omitted and multiple write vaults are granted."""
+
+    listed = ", ".join(vault_ids)
+    return VaultAgentRefusal(
+        "ambiguous_vault",
+        f"vault_share needs a vault_id because this agent has share (write) access to "
+        f"multiple vaults: {listed}. Pass one of those vault_id values and retry.",
+    )
+
+
 def _no_write_grant_refusal(
-    grants: list[eligibility.Grant], *, vault_id: str, ttl_seconds: int
+    grants: list[eligibility.Grant], *, vault_id: str, ttl_seconds: int | None
 ) -> VaultAgentRefusal:
     """Build an actionable refusal explaining why no live grant covers this share."""
 
@@ -219,24 +238,64 @@ def _no_write_grant_refusal(
             if caps
             else ""
         )
+        if ttl_seconds is None:
+            return VaultAgentRefusal(
+                "delegation_required",
+                f"This agent's share grant for {vault_id} has a max share expiry that cannot "
+                "accept items. Ask the user to run `lop vault connect` to approve a share "
+                "grant with a valid max expiry.",
+            )
         return VaultAgentRefusal(
             "delegation_required",
             f"This agent's share grant for {vault_id} does not allow ttl_seconds={ttl_seconds}"
-            f"{cap_hint}. Pass a shorter ttl_seconds or ask the user to grant wider share "
-            f"access at {_DELEGATE_URL} and run `lop vault connect`.",
+            f"{cap_hint}. Pass a shorter ttl_seconds or ask the user to run `lop vault connect` "
+            "to approve a grant with a longer max expiry.",
         )
+    other_vaults = eligibility.live_write_vault_ids(grants)
+    other_hint = f" Granted write vaults: {', '.join(other_vaults)}." if other_vaults else ""
     return VaultAgentRefusal(
         "delegation_required",
-        f"This agent has no live share (write) grant covering vault {vault_id}. Ask the user "
-        f"to approve share access for that vault at {_DELEGATE_URL} and run `lop vault connect`.",
+        f"This agent has no live share (write) grant covering vault {vault_id}.{other_hint} "
+        "Ask the user to run `lop vault connect` to approve share (write) access for that vault.",
     )
+
+
+def _resolve_share_target(
+    grants: list[eligibility.Grant],
+    *,
+    raw_vault: str,
+    requested_ttl: int | None,
+) -> tuple[str | None, eligibility.Grant | None, int | None, tuple[str, ...]]:
+    """Resolve ``(vault_id, grant, effective_ttl, available_write_vaults)`` from ``grants``.
+
+    When ``raw_vault`` is empty and the agent holds write access to exactly one
+    unique vault across its live write grants, defaults to that vault. When
+    ``requested_ttl`` is ``None``, defaults to the matching write grant's
+    ``max_share_ttl_seconds`` (``0`` if durable is permitted).
+    """
+
+    write_vaults = eligibility.live_write_vault_ids(grants)
+    vault = raw_vault
+    if not vault:
+        if len(write_vaults) != 1:
+            return None, None, None, write_vaults
+        vault = write_vaults[0]
+    if requested_ttl is None:
+        picked = eligibility.select_default_write_grant(grants, vault_id=vault)
+        if picked is None:
+            return vault, None, None, write_vaults
+        return vault, picked[0], picked[1], write_vaults
+    grant = eligibility.select_write_grant(grants, vault_id=vault, ttl_seconds=requested_ttl)
+    if grant is None:
+        return vault, None, None, write_vaults
+    return vault, grant, requested_ttl, write_vaults
 
 
 def prepare_share(
     config_dir: Path,
     *,
     source_secret: str,
-    vault_id: str,
+    vault_id: str | None = None,
     name: str,
     kind: str = "other",
     ttl_seconds: int | None = None,
@@ -249,13 +308,16 @@ def prepare_share(
 
     Reads ZERO secret bytes from ``lop secret``. May perform one metadata-only
     route-29 refresh if ``agent_access.json`` predates scope caching or holds no
-    cached write grant for ``(vault_id, ttl_seconds)``.
+    cached write grant for ``(vault_id, ttl_seconds)``. When ``vault_id`` is
+    omitted and the agent has write access to exactly one vault, defaults to it.
+    When ``ttl_seconds`` is ``None``, defaults to the selected grant's
+    ``max_share_ttl_seconds`` (``0`` for uncapped/durable grants).
     """
 
     config_dir = Path(config_dir)
     ref = _validate_source_name(source_secret, field_name="source_secret")
-    vault = (vault_id or "").strip()
-    if not STRICT_VAULT_ID_RE.fullmatch(vault):
+    raw_vault = (vault_id or "").strip()
+    if raw_vault and not STRICT_VAULT_ID_RE.fullmatch(raw_vault):
         raise VaultAgentRefusal(
             "invalid_request",
             "vault_share requires a valid vault_id (vlt_<24 lowercase hex chars>).",
@@ -267,7 +329,7 @@ def prepare_share(
             "invalid_request",
             f"vault_share kind must be one of {', '.join(VALID_ITEM_KINDS)}.",
         )
-    ttl = _validate_ttl(ttl_seconds)
+    requested_ttl = _validate_ttl(ttl_seconds)
 
     user_ref: str | None = None
     literal_user: str | None = None
@@ -315,11 +377,17 @@ def prepare_share(
         endpoint_id=gate.endpoint_id,
         fingerprint=fingerprint,
     )
+    vault: str | None = None
     grant: eligibility.Grant | None = None
+    effective_ttl: int | None = None
     if eligibility.has_cached_scope(config_dir):
-        grant = eligibility.select_write_grant(cached, vault_id=vault, ttl_seconds=ttl)
+        vault, grant, effective_ttl, cached_write_vaults = _resolve_share_target(
+            cached, raw_vault=raw_vault, requested_ttl=requested_ttl
+        )
+        if not raw_vault and len(cached_write_vaults) > 1:
+            raise _ambiguous_write_vault_refusal(cached_write_vaults)
 
-    if grant is None:
+    if grant is None or vault is None or effective_ttl is None:
         # Refresh route-29 delegations when the cache predates S-10 scope fields
         # or does not carry a matching write grant yet.
         try:
@@ -346,9 +414,25 @@ def prepare_share(
         else:
             eligibility.clear_grant(config_dir)
             raise VaultAgentRefusal("not_connected", NOT_CONNECTED)
-        grant = eligibility.select_write_grant(refreshed, vault_id=vault, ttl_seconds=ttl)
-        if grant is None:
-            raise _no_write_grant_refusal(refreshed, vault_id=vault, ttl_seconds=ttl)
+        vault, grant, effective_ttl, refreshed_write_vaults = _resolve_share_target(
+            refreshed, raw_vault=raw_vault, requested_ttl=requested_ttl
+        )
+        if not raw_vault and len(refreshed_write_vaults) > 1:
+            raise _ambiguous_write_vault_refusal(refreshed_write_vaults)
+        if not raw_vault and len(refreshed_write_vaults) == 0:
+            raise _no_any_write_grant_refusal()
+        if grant is None or vault is None or effective_ttl is None:
+            raise _no_write_grant_refusal(
+                refreshed,
+                vault_id=vault or raw_vault,
+                ttl_seconds=requested_ttl,
+            )
+
+    if not STRICT_VAULT_ID_RE.fullmatch(vault):
+        raise VaultAgentRefusal(
+            "invalid_request",
+            "vault_share requires a valid vault_id (vlt_<24 lowercase hex chars>).",
+        )
 
     ids = (gate.tenant_id, gate.endpoint_id, grant.delegation_id, vault, normalized_name)
     if any(unicodedata.normalize("NFC", item) != item for item in ids):
@@ -368,7 +452,7 @@ def prepare_share(
         vault_id=vault,
         name=normalized_name,
         kind=item_kind,
-        ttl_seconds=ttl,
+        ttl_seconds=effective_ttl,
         source_secret=ref,
         source_store=source_store,
         session_value_key=session_value_key,
@@ -603,7 +687,7 @@ def share_item(
     config_dir: Path,
     *,
     source_secret: str,
-    vault_id: str,
+    vault_id: str | None = None,
     name: str,
     kind: str = "other",
     ttl_seconds: int | None = None,
