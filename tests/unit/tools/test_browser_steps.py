@@ -90,6 +90,8 @@ class Host:
         #: ``human_activity`` to attach, keyed by the 1-based ordinal of the
         #: page command (``type``/``click``/``read``) that reports it.
         self.activity: dict[int, dict[str, Any]] = {}
+        #: ``console_errors`` to attach, keyed the same way.
+        self.console: dict[int, dict[str, Any]] = {}
         self.page_commands = 0
         #: What ``read`` answers instead of the echo, when a test sets it.
         self.page_text: str | None = None
@@ -127,6 +129,11 @@ class Host:
             activity = self.activity.pop(self.page_commands, None)
             if activity:
                 page["human_activity"] = activity
+            # Drained by reporting too: the wire contract counts "since the key
+            # was last reported", and omits it when there is nothing to count.
+            console = self.console.pop(self.page_commands, None)
+            if console:
+                page["console_errors"] = console
         if method in ("open", "goto"):
             self.url = str(params["url"])
             return {"tab": HANDLE, "url": self.url, "title": "Order"}
@@ -305,6 +312,54 @@ async def test_a_note_the_host_repeats_is_a_new_event_and_is_never_dropped(
     assert "(same note as step 1, again)" in step_3.splitlines(), out
     assert out.count(NOTE) == 1
     assert host.methods()[-3:] == ["type", "click", "read"], "an advisory note stops nothing"
+
+
+def _logged(what: str) -> str:
+    return (
+        f"Note: the page logged {what} since your last result; "
+        "see action='logs' (level='error')."
+    )
+
+
+@pytest.mark.asyncio
+async def test_each_step_whose_action_made_the_page_throw_says_so(
+    host: Host, tmp_path: Path
+) -> None:
+    """Steps 1 and 3 each made the page throw once: two events, both shown.
+
+    The counts are drained when reported, so the second ``1 uncaught
+    exception`` is a NEW exception, not the first one repeated. Word-identical
+    notes take the back-reference (which is the event, said in 28 characters);
+    a different count is different words and is printed in full.
+    """
+    one = _logged("1 uncaught exception")
+    host.console = {1: {"errors": 0, "exceptions": 1}}
+    alone, _, _ = await _run(tmp_path / "alone", [OPEN, ("browser", TYPE)])
+    assert alone[1].endswith(one), "the standalone call carries this very note"
+
+    host.page_commands = 0
+    host.console = {1: {"errors": 0, "exceptions": 1}, 3: {"errors": 0, "exceptions": 1}}
+    texts, _, _ = await _run(tmp_path / "same", [OPEN, _steps([TYPE, CLICK, READ])])
+    out = texts[1]
+    assert f"1 type: Typed into #name. Value is now 'Ada'.\n{one}\n2 click: " in out
+    step_2, step_3 = out.split("\n2 click: ")[1].split("\n3 read: ")
+    assert "logged" not in step_2 and "note" not in step_2.lower(), "step 2 threw nothing"
+    assert "(same note as step 1, again)" in step_3.splitlines(), out
+    assert out.count(one) == 1
+    assert host.methods()[-3:] == ["type", "click", "read"], "an advisory note stops nothing"
+
+    host.page_commands = 0
+    host.console = {
+        1: {"errors": 0, "exceptions": 1},
+        2: {"errors": 2, "exceptions": 1},
+        3: {"errors": 0, "exceptions": 1},
+    }
+    texts, _, _ = await _run(tmp_path / "differ", [OPEN, _steps([TYPE, CLICK, READ])])
+    out = texts[1]
+    two = _logged("1 uncaught exception and 2 errors")
+    assert out.count(one) == 1 and out.count(two) == 1
+    assert out.index(one) < out.index("\n2 click: ") < out.index(two) < out.index("\n3 read: ")
+    assert "(same note as step 1, again)" in out.split("\n3 read: ")[1].splitlines(), out
 
 
 @pytest.mark.asyncio

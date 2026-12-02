@@ -602,7 +602,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # parameter line names only snapshot/logs, so the row says it again (agent
     # review round 1, M4). Measured by this test's own print: 8,130 chars
     # against the 8,192 cap (headroom up from 4 to 62).
-    "browser": 2112,
+    # +9 (2112 -> 2121): one clause on the `logs` row, "a note on any result
+    # counts new ones" -- the row an agent looks up when a result says the page
+    # logged errors (`console_errors`). 38 chars: 8,168 of the 8,192 cap.
+    "browser": 2121,
     # NEW (code-requests PR1b): the ``code_requests`` doc — relation and lane
     # vocabulary, the freshness rule and the data-not-instructions framing.
     # 475 tokens is the deliberate cost of the reference detail staying OFF the
