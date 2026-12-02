@@ -142,7 +142,7 @@ def test_opaque_boundaries_and_large_inputs_are_not_searched_for_rows() -> None:
     assert render_result_text(huge) == huge
 
 
-@pytest.mark.parametrize("indent", ["    ", "\t"])
+@pytest.mark.parametrize("indent", ["    ", "\t", " \t", "  \t", "   \t"])
 @pytest.mark.parametrize("keyed", [True, False])
 def test_blank_lines_before_indented_json_are_literal(indent: str, keyed: bool) -> None:
     rows = [{"lengthy_column_name": i} for i in range(30)]

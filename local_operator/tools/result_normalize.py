@@ -1107,7 +1107,16 @@ def _columnar(text: str, *, window: bool = False) -> str:
         return original
     # Blank lines do not end Markdown indented code; keep the content line verbatim.
     first_line = next((line for line in text.split("\n") if line.strip()), "")
-    if first_line.startswith(("    ", "\t")) or _TABLE in text or _END_TABLE in text:
+    # CommonMark measures indentation in columns, with a tab stop every four.
+    col = 0
+    for ch in first_line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    if col >= 4 or _TABLE in text or _END_TABLE in text:
         return original
     prefix, suffix = "", ""
     if window:
