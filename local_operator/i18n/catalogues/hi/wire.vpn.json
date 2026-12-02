@@ -1,8 +1,8 @@
 {
   "wire.vpn.alert.expiring.body": "सर्वर पर सत्र लगभग {minutes} मिनट में ख़त्म होगा।",
   "wire.vpn.alert.expiring.title": "VPN सत्र जल्द ख़त्म होगा: {profile}",
-  "wire.vpn.alert.needs_person.body": "SSO से अपने आप रीकनेक्ट होने की प्रक्रिया रोक दी गई है (MFA या साइन इन ज़रूरी है)। इसे फिर से चालू करने के लिए एक बार मैन्युअल रूप से रीकनेक्ट करें।",
-  "wire.vpn.alert.needs_person.title": "VPN में साइन इन ज़रूरी: {profile}",
+  "wire.vpn.alert.needs_person.body": "अपने आप रीकनेक्ट होने की प्रक्रिया रुकी हुई है। AWS VPN Client में इस प्रोफ़ाइल को एक बार रीकनेक्ट करें। संकेत मिलने पर साइन इन करें या MFA पूरा करें।",
+  "wire.vpn.alert.needs_person.title": "VPN रीकनेक्ट करें: {profile}",
   "wire.vpn.defer_while_active_s.help": "ब्राउज़र में SSO रीकनेक्ट शुरू करने से पहले कीबोर्ड और माउस के इतने सेकंड तक निष्क्रिय रहने का इंतज़ार करें, ताकि फ़ोकस न छिने (0 से 600)।",
   "wire.vpn.defer_while_active_s.label": "टाइप करते समय टालें (सेकंड)",
   "wire.vpn.enabled.choice.false.description": "बंद (केवल मैन्युअल VPN)",

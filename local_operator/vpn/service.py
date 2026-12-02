@@ -97,6 +97,7 @@ def run_service(
 
     caff_proc: subprocess.Popen[bytes] | None = None
     loops = 0
+    previous_states: dict[str, tuple[str, str, str | None]] = {}
     try:
         while not stop:
             settings = VpnSettings.from_config_dir(root)
@@ -117,6 +118,7 @@ def run_service(
                 caff_proc = None
 
             requirements = build_requirements(root, settings)
+            current_states: dict[str, tuple[str, str, str | None]] = {}
             loops += 1
             for req in requirements:
                 if stop:
@@ -124,16 +126,27 @@ def run_service(
                 rep = coord.ensure(
                     req,
                     auth_timeout_s=auth_timeout_s,
+                    native_settle_s=0,
                     defer_while_active_s=float(settings.defer_while_active_s),
                 )
                 coord.check_pre_expiry_warning(req, rep)
-                logger.info(
-                    "vpn [%s] %s (%s): %s",
+                # Adapter errors carry stable, sanitized diagnoses. Other
+                # details can vary on each poll (e.g. time since last input).
+                state = (
                     rep.verdict,
-                    req.name,
                     rep.vendor_status,
-                    rep.detail,
+                    rep.detail if rep.verdict == "error" else None,
                 )
+                current_states[req.name] = state
+                if previous_states.get(req.name) != state:
+                    logger.info(
+                        "vpn [%s] %s (%s): %s",
+                        rep.verdict,
+                        req.name,
+                        rep.vendor_status,
+                        rep.detail,
+                    )
+            previous_states = current_states
 
             if iterations > 0 and loops >= iterations:
                 break

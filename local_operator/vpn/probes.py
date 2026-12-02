@@ -266,13 +266,15 @@ def notify_vpn_incident(
     key: str,
     *,
     priority: str = "high",
+    episode: str = "",
 ) -> bool:
     """Deliver a VPN alert to Local Operator's inbox store AND macOS notification fallback.
 
     Writing to :class:`~local_operator.notifications.store.NotificationStore`
     under ``VPN_SESSION_ID`` lets the desktop app, TUI notifications view, and
-    mobile relay surface the alert once without spamming. Best-effort: never
-    raises so notification errors cannot disrupt supervision.
+    mobile relay surface the alert once without spamming. The breaker episode
+    distinguishes a new outage with identical copy from the previous outage.
+    Best-effort: notification errors cannot disrupt supervision.
     """
     inbox_ok = False
     try:
@@ -286,6 +288,7 @@ def notify_vpn_incident(
             priority=priority,
             key=key,
             session_title="VPN keep-alive",
+            episode=episode,
         )
         inbox_ok = True
     except Exception:  # noqa: BLE001 — best-effort inbox write

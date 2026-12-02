@@ -1,8 +1,8 @@
 {
   "wire.vpn.alert.expiring.body": "سرور پر سیشن ختم ہونے میں تقریباً {minutes} منٹ باقی ہیں۔",
   "wire.vpn.alert.expiring.title": "پروفائل {profile} کا VPN سیشن جلد ختم ہوگا",
-  "wire.vpn.alert.needs_person.body": "SSO کے ذریعے دوبارہ جڑنے کا خودکار عمل فی الحال رکا ہوا ہے کیونکہ MFA یا سائن ان درکار ہے۔ اسے بحال کرنے کے لیے ایک بار دستی طور پر دوبارہ جڑیں۔",
-  "wire.vpn.alert.needs_person.title": "پروفائل {profile} کے VPN میں سائن ان ضروری ہے",
+  "wire.vpn.alert.needs_person.body": "خودکار طور پر دوبارہ جڑنے کا عمل فی الحال رکا ہوا ہے۔ AWS VPN Client میں اس پروفائل کو ایک بار دوبارہ جوڑیں۔ اگر کہا جائے تو سائن ان کریں یا MFA مکمل کریں۔",
+  "wire.vpn.alert.needs_person.title": "VPN دوبارہ جوڑیں: {profile}",
   "wire.vpn.defer_while_active_s.help": "براؤزر میں SSO دوبارہ منسلک کرنے سے پہلے اتنے سیکنڈ تک کی بورڈ اور ماؤس کے غیر فعال رہنے کا انتظار کریں، تاکہ فوکس نہ چھنے (0 سے 600)۔",
   "wire.vpn.defer_while_active_s.label": "ٹائپ کرتے وقت مؤخر (سیکنڈ)",
   "wire.vpn.enabled.choice.false.description": "بند (صرف دستی VPN)",

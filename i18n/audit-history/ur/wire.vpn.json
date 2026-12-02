@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "wire.vpn",
-  "history_sha256": "1e75b0ea6c7daa58f3bba2248f0044c49cfdda1a4526b299836b130aab1dbc7b",
+  "history_sha256": "3633b67bba03bc2c8877a28450f13f7a831ed6add28d84627130a392c6966c86",
   "entries": [
     {
       "locale": "ur",
@@ -69,6 +69,27 @@
       },
       "status": "passed",
       "note": "26/26 keys; 19 prior keys unchanged vs HEAD; 7 error keys audited: {value}/{min}/{max}/{detail} and --cidr/--dns/--defer-while-active/--timeout-hours/10.0.0.0/16/VPN/IP/CIDR/launchctl verbatim; bounds >0, <={max} accurate; no bidi chars."
+    },
+    {
+      "locale": "ur",
+      "namespace": "wire.vpn",
+      "source_sha256": "6f6f786fd723664e1f5d1b9b624f04710a86191aa3f52a71655dca0f86f8c4da",
+      "target_sha256": "6d96cf4418de2026ae0ad1d7b7ffd978c088a2b2740980f87eb04b43a523cc79",
+      "translator": {
+        "agent": "vpn-recovery-coder (coder, fa534ddcb1fe)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-02"
+      },
+      "auditor": {
+        "agent": "vpn-alert-design (designer, 9a6d2732dd93)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-02",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2 changed values independently audited; 24 carried keys unchanged. Respectful Urdu and correct logical order preserve Latin islands, a one-time profile reconnect, and conditional sign-in/MFA without manual bidi marks."
     }
   ]
 }
