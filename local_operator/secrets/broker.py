@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from local_operator.secrets.errors import SecretStoreError
+from local_operator.secrets.errors import BrokerUnavailable, SecretStoreError
 from local_operator.secrets.peer import (
     PEER_AUTHENTICATION_SUPPORTED,
     PeerAuthenticationUnavailable,
@@ -262,7 +262,10 @@ class SecretBroker:
         self._base = base
         #: Where every client connects. A successor binds elsewhere first and
         #: only reaches this path through the roller's atomic rename.
-        self._canonical = socket_path(base)
+        try:
+            self._canonical = socket_path(base)
+        except BrokerUnavailable as exc:
+            raise _BrokerBindRefused(str(exc)) from exc
         self._path = bind_path if bind_path is not None else self._canonical
         self._predecessor = predecessor
         self._expected: dict[int, ProcessIdentity] = dict(expected_sessions or {})
@@ -346,18 +349,24 @@ class SecretBroker:
         # natural path would exceed sun_path; that directory has to exist and be
         # ours before anything binds inside it.
         if self._path.parent != secrets_dir(self._base):
-            ensure_runtime_dir(self._path.parent)
-        if len(str(self._path)) > MAX_SOCKET_PATH:
-            # Unreachable via socket_path(), but a caller may pass a path in.
-            # bind() would otherwise fail with a bare EINVAL, which reads as a
-            # mystery rather than as "that path is too long".
-            raise BrokerError(
-                f"the broker socket path is {len(str(self._path))} bytes, over the "
+            try:
+                ensure_runtime_dir(self._path.parent)
+            except PermissionError as exc:
+                raise _BrokerBindRefused(f"cannot prepare broker directory: {exc}") from exc
+        path_bytes = len(os.fsencode(self._path))
+        if path_bytes > MAX_SOCKET_PATH:
+            # Even the fallback can be too long inside a sandbox with a deep
+            # TMPDIR. A different starter cannot make this rendezvous usable.
+            error = _BrokerBindRefused if self._path == self._canonical else BrokerError
+            raise error(
+                f"the broker socket path is {path_bytes} bytes, over the "
                 f"{MAX_SOCKET_PATH}-byte limit a unix socket allows: {self._path}"
             )
-        self._reap_stale_socket()
-
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._reap_stale_socket()
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except PermissionError as exc:
+            raise _BrokerBindRefused(f"cannot prepare broker socket: {exc}") from exc
         try:
             server.bind(str(self._path))
         except OSError as exc:
@@ -571,6 +580,9 @@ class SecretBroker:
         probe.settimeout(0.5)
         try:
             probe.connect(str(self._path))
+        except PermissionError:
+            # A denied connect does not establish that this socket is stale.
+            raise
         except OSError:
             # Nothing listening (ECONNREFUSED) or unreachable: the file is a
             # corpse and removing it is the only way forward.
@@ -1844,18 +1856,18 @@ def run_broker(
         if inputs is None:
             logger.warning("secrets: the broker to be replaced is not serving; not starting")
             return 2
-    broker = SecretBroker(
-        base,
-        key_provider=provider,
-        idle_shutdown_s=idle_shutdown_s,
-        bind_path=bind_path,
-        predecessor=inputs.predecessor if inputs else None,
-        expected_sessions=inputs.expected if inputs else None,
-        expected_caps=inputs.caps if inputs else None,
-        predecessor_version=inputs.version if inputs else "",
-        roller=roller,
-    )
     try:
+        broker = SecretBroker(
+            base,
+            key_provider=provider,
+            idle_shutdown_s=idle_shutdown_s,
+            bind_path=bind_path,
+            predecessor=inputs.predecessor if inputs else None,
+            expected_sessions=inputs.expected if inputs else None,
+            expected_caps=inputs.caps if inputs else None,
+            predecessor_version=inputs.version if inputs else "",
+            roller=roller,
+        )
         broker.start()
     except _BrokerBindRefused as exc:
         logger.warning("%s", exc)

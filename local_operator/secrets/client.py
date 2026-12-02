@@ -126,7 +126,10 @@ def _connect(path: Path, timeout: float = CONNECT_TIMEOUT_S) -> socket.socket:
             "this platform has no AF_UNIX sockets, so the secret broker cannot be "
             "reached; the keyfile tier needs no broker"
         )
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except PermissionError as exc:
+        raise BrokerUnavailable(f"cannot create broker connection: {exc}") from exc
     connection.settimeout(timeout)
     try:
         connection.connect(str(path))
@@ -428,16 +431,21 @@ def ensure_broker(
     from local_operator.secrets.keys import ensure_secrets_dir, secrets_dir
 
     ensure_secrets_dir(base)
-    lock_file = lock_path(base)
-    # The lock follows the socket into the short fallback directory when the
-    # config path is too deep for sun_path; that directory must exist and be
-    # ours before a lock file is opened inside it.
-    if lock_file.parent != secrets_dir(base):
-        ensure_runtime_dir(lock_file.parent)
+    try:
+        lock_file = lock_path(base)
+        # The lock follows the socket into the short fallback directory when the
+        # config path is too deep for sun_path; that directory must exist and be
+        # ours before a lock file is opened inside it.
+        if lock_file.parent != secrets_dir(base):
+            ensure_runtime_dir(lock_file.parent)
+        handle = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    except (PermissionError, BrokerUnavailable):
+        # A denied rendezvous cannot be started; ownership/protocol failures
+        # are deliberately not treated as a missing broker.
+        return _alive(base, deadline)
     poll_until = time.monotonic() + timeout
     if deadline is not None:
         poll_until = min(poll_until, deadline)
-    handle = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

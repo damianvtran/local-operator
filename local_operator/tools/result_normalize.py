@@ -548,6 +548,30 @@ def _nav_item(line: str) -> bool:
     )
 
 
+def _is_table_row(line: str) -> bool:
+    stripped = line.lstrip()
+    if not stripped.startswith("|"):
+        return False
+    # The opening pipe is structural. Find a second separator, not cell text
+    # like `a|b` or a literal pipe escaped by an odd run of backslashes.
+    start = len(line) - len(stripped) + 1
+    spans = iter(_inline_code_spans(line))
+    span = next(spans, None)
+    while (pipe := line.find("|", start)) != -1:
+        while span is not None and span[1] <= pipe:
+            span = next(spans, None)
+        if span is not None and span[0] <= pipe:
+            start = span[1]
+            continue
+        before = pipe
+        while before > 0 and line[before - 1] == "\\":
+            before -= 1
+        if (pipe - before) % 2 == 0:
+            return True
+        start = pipe + 1
+    return False
+
+
 def _normalize_line(original: str, line: str, keep_prose_links: bool, drop_nav: bool) -> str | None:
     """Normalize one text line (``line`` = ``original`` after ``_strip_media``).
 
@@ -557,6 +581,7 @@ def _normalize_line(original: str, line: str, keep_prose_links: bool, drop_nav: 
     if drop_nav and _nav_item(line):
         return None
 
+    table = keep_prose_links and _is_table_row(line)
     targets: list[str] = []
 
     def as_text(match: re.Match[str]) -> str:
@@ -584,6 +609,9 @@ def _normalize_line(original: str, line: str, keep_prose_links: bool, drop_nav: 
                 return f"[{anchor}]({target})"
             return anchor
         if _ON_SITE.match(target):
+            # A link in a directory cell can be the only identifier for its row.
+            if table and target.startswith("/") and anchor.strip():
+                return f"[{anchor}]({target})"
             return anchor
         if _is_file_relative(target):
             # The path names the file holding the content, so it survives in
