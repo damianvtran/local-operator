@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -265,22 +266,52 @@ def _schedules_readers() -> dict[str, dict[str, str]]:
     this subsystem's list at all.
     """
     found: dict[str, dict[str, str]] = {}
+    needles = (*_OWNED_LIST_ATTRS, "getattr")
     for path in sorted((ROOT / "local_operator").rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: `_owned_list_read` matches only an attribute named in
+        # `_OWNED_LIST_ATTRS` or a `getattr(...)` call; both are Python identifier
+        # tokens and must appear in raw or NFKC-normalized source.
+        if not any(tok in source for tok in needles):
+            if source.isascii():
+                continue
+            normalized = unicodedata.normalize("NFKC", source)
+            if not any(tok in normalized for tok in needles):
+                continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(source)
         except SyntaxError:  # pragma: no cover — a broken tree is flake8's failure
             continue
         module = str(path.relative_to(ROOT))
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for inner in ast.walk(node):
-                base = _owned_list_read(inner)
-                if base is None:
-                    continue
-                if not any(token in base.lower() for token in ("wake", "scheduler", "sched")):
-                    continue
-                found.setdefault(module, {})[node.name] = base
+
+        # Single-pass walk over the AST with an enclosing-function stack avoids
+        # re-walking nested function bodies while recording every enclosing
+        # function name identically to the prior nested `ast.walk` loops.
+        fn_stack: list[str] = []
+
+        class _ReaderVisitor(ast.NodeVisitor):
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                fn_stack.append(node.name)
+                self.generic_visit(node)
+                fn_stack.pop()
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                fn_stack.append(node.name)
+                self.generic_visit(node)
+                fn_stack.pop()
+
+            def generic_visit(self, node: ast.AST) -> None:
+                if fn_stack:
+                    base = _owned_list_read(node)
+                    if base is not None and any(
+                        token in base.lower() for token in ("wake", "scheduler", "sched")
+                    ):
+                        mod_map = found.setdefault(module, {})
+                        for fn_name in fn_stack:
+                            mod_map[fn_name] = base
+                super().generic_visit(node)
+
+        _ReaderVisitor().visit(tree)
     return found
 
 

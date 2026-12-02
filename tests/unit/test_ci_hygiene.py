@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import itertools
 import json
 import os
@@ -1240,14 +1241,20 @@ def _serial_step_ceiling_seconds() -> int:
     return minutes * 60
 
 
-def _top_level_names(path: Path) -> list[str]:
-    """Names a pytest node id can START with after ``file::`` (functions and classes)."""
+@functools.lru_cache(maxsize=None)
+def _top_level_names(path: Path) -> tuple[str, ...]:
+    """Names a pytest node id can START with after ``file::`` (functions and classes).
+
+    Cached across the 18 mutation audits in
+    :func:`test_every_wiring_defect_is_caught_by_the_audit` so the immutable
+    serial-control test files are parsed once per file instead of ~228 times.
+    """
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    return [
+    return tuple(
         node.name
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    ]
+    )
 
 
 def _flag_value(argv: list[str], flag: str) -> str | None:

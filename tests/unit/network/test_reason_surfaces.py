@@ -39,6 +39,7 @@ by name.
 from __future__ import annotations
 
 import ast
+import functools
 from collections import Counter
 from pathlib import Path
 
@@ -1231,8 +1232,9 @@ def _exception_names(tree: ast.AST) -> set[str]:
     }
 
 
-def _raw_reads() -> tuple[Counter[tuple[str, str, str]], int, int]:
-    """``(undeclared-or-declared raw reads, mesh modules seen, reads glossed)``."""
+@functools.lru_cache(maxsize=1)
+def _raw_reads_cached() -> tuple[tuple[tuple[tuple[str, str, str], int], ...], int, int]:
+    """Run the immutable mesh-tree AST walk once per module across both tests."""
     found: Counter[tuple[str, str, str]] = Counter()
     glossed = 0
     modules = 0
@@ -1265,7 +1267,13 @@ def _raw_reads() -> tuple[Counter[tuple[str, str, str]], int, int]:
                 # reason field this project writes.
                 continue
             found[(relative, enclosing.get(id(node), "<module>"), field)] += 1
-    return found, modules, glossed
+    return tuple(found.items()), modules, glossed
+
+
+def _raw_reads() -> tuple[Counter[tuple[str, str, str]], int, int]:
+    """``(undeclared-or-declared raw reads, mesh modules seen, reads glossed)``."""
+    items, modules, glossed = _raw_reads_cached()
+    return Counter(dict(items)), modules, glossed
 
 
 def test_every_reason_read_on_a_mesh_surface_is_glossed_or_declared() -> None:

@@ -1349,15 +1349,26 @@ def _declared_custom_types() -> dict[str, str]:
     the folded set provably could not do for itself.
     """
     import ast
+    import unicodedata
 
     import local_operator
 
     root = Path(local_operator.__file__).parent
     found: dict[str, str] = {}
+    suffixes = ("_MESSAGE_TYPE", "_CUSTOM_TYPE")
     for path in sorted(root.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: matching a top-level `*_MESSAGE_TYPE` / `*_CUSTOM_TYPE`
+        # assignment target requires one of those identifier suffixes in raw/NFKC source.
+        if not any(tok in source for tok in suffixes):
+            if source.isascii():
+                continue
+            normalized = unicodedata.normalize("NFKC", source)
+            if not any(tok in normalized for tok in suffixes):
+                continue
+        tree = ast.parse(source)
         for node in tree.body:
             if not isinstance(node, ast.Assign):
                 continue
