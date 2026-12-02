@@ -362,7 +362,9 @@ def _call_steps(name: str, steps: Any, /) -> _StepResults:
     line per step that ran -- its number, its ``action``/``op`` when it has one,
     and that step's own result text, unchanged -- and, when a step stops the
     sequence, how many were left unrun, so the caller can resume from the right
-    one. Returns the result dicts (``.ok`` says whether all of them ran).
+    one. Any further text block a result carries is printed under its step,
+    once per distinct block. Returns the result dicts (``.ok`` says whether all
+    of them ran).
 
     WHY THIS EXISTS AT ALL, when a ``for`` loop over ``tool()`` already works:
     piloting a page costs one model round trip per click, type and key press,
@@ -396,14 +398,29 @@ def _call_steps(name: str, steps: Any, /) -> _StepResults:
                 f"not {type(step).__name__}"
             )
     results = _StepResults(len(steps))
+    # Text blocks AFTER a step's first one, already printed. A tool appends
+    # those to say something about the call rather than as its answer -- the
+    # browser's are its host's notes ("the user interacted with this tab since
+    # your last action"), which arrive as their own final block. Printing only
+    # the first block would drop exactly the feedback a caller batching blind
+    # most needs; printing each on every step would repeat one standing note
+    # per step. So each distinct block is printed once, under the first step
+    # that carried it.
+    said: set[str] = set()
     for index, step in enumerate(steps, 1):
         result = _call_tool(name, **step)
         results.append(result)
-        text = ""
-        for block in result.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text = str(block.get("text") or "")
-                break
+        blocks = [
+            str(block.get("text") or "")
+            for block in result.get("content") or []
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        text = blocks[0] if blocks else ""
+        extras = [extra.strip() for extra in blocks[1:]]
+        fresh = [extra for extra in extras if extra and extra not in said]
+        said.update(fresh)
+        if fresh:
+            text = "\n".join([text, *fresh])
         label = step.get("action") or step.get("op")
         head = f"{index} {label}" if isinstance(label, str) and label else str(index)
         if _step_stops(result):

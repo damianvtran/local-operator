@@ -614,12 +614,13 @@ MEASURED_TOKENS: dict[str, int] = {
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
     "edit": 326,
-    # 372 -> 662 (+290, `tool.steps`): the helper's whole contract — the call
-    # shape, one gated call per step, the per-step line, stop-at-first-failure
-    # and when NOT to batch — lives here on purpose. The alternative was the
-    # eval DESCRIPTION, which every session pays for on every request; this is
-    # read only by a session about to run a sequence. 2,746 chars of 8,192.
-    "eval": 662,
+    # 372 -> 684 (+312, `tool.steps`): the helper's whole contract — the call
+    # shape, one gated call per step, the per-step line, the once-only note,
+    # stop-at-first-failure and when NOT to batch — lives here on purpose. The
+    # alternative was the eval DESCRIPTION, which every session pays for on
+    # every request; this is read only by a session about to run a sequence.
+    # 2,830 chars of 8,192.
+    "eval": 684,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured

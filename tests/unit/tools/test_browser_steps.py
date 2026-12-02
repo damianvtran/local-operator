@@ -87,6 +87,7 @@ class Host:
         self.fail: dict[str, backend.BridgeError] = {}
         self.url = ""
         self.typed: dict[str, str] = {}
+        self.activity: dict[str, Any] = {}
 
     def methods(self) -> list[str]:
         """The page commands the agent's calls produced, in order.
@@ -110,7 +111,11 @@ class Host:
             raise backend.BridgeError(ErrorCode.INTERNAL, f"unknown method {method}")
         if method in self.fail:
             raise self.fail.pop(method)
-        page = {"url": self.url, "title": "Order"}
+        page: dict[str, Any] = {"url": self.url, "title": "Order"}
+        if self.activity:
+            # The host reports it on EVERY result until its counter is drained;
+            # here it never drains, which is the repeat the helper must fold.
+            page["human_activity"] = dict(self.activity)
         if method in ("open", "goto"):
             self.url = str(params["url"])
             return {"tab": HANDLE, "url": self.url, "title": "Order"}
@@ -254,6 +259,27 @@ async def test_steps_run_in_order_each_with_its_own_intent_and_one_turn(
     opened = host.frames("open")[0]
     assert {frame["turn"] for frame in frames} == {opened["turn"]}
     assert {frame.get("turn_started_at") for frame in frames} == {opened.get("turn_started_at")}
+
+
+@pytest.mark.asyncio
+async def test_the_hosts_note_reaches_the_model_once_for_the_whole_sequence(
+    host: Host, tmp_path: Path
+) -> None:
+    """Feedback on what the PERSON did survives batching, without the repeat.
+
+    A standalone call carries the host's note as its own final block. Three
+    steps that each carry the same note say it once, under the first of them.
+    """
+    host.activity = {"clicks": 2}
+    alone, _, _ = await _run(tmp_path / "alone", [OPEN, ("browser", TYPE)])
+    note = "Note: the user interacted with this tab since your last action (2 clicks)."
+    assert note in alone[1]
+
+    texts, _, _ = await _run(tmp_path / "nested", [OPEN, _steps([TYPE, CLICK, READ])])
+
+    assert texts[1].count(note) == 1
+    assert f"1 type: Typed into #name. Value is now 'Ada'.\n{note}" in texts[1]
+    assert host.methods()[-3:] == ["type", "click", "read"], "an advisory note stops nothing"
 
 
 @pytest.mark.asyncio

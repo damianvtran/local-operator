@@ -566,6 +566,38 @@ async def test_tool_steps_runs_each_step_as_its_own_call_in_order(context) -> No
 
 
 @pytest.mark.asyncio
+async def test_tool_steps_prints_a_trailing_block_once_not_once_per_step(context) -> None:
+    """A result's later text blocks are feedback about the call, and are kept.
+
+    The browser attaches its host's notes as their own final block. Printing
+    only the first block would silently drop "the user interacted with this
+    tab"; printing it under every step would repeat one standing note per step.
+    """
+    note = "Note: the user interacted with this tab since your last action."
+    other = "Note: a sign-in prompt is waiting."
+    notes = {"type": [note], "click": [note, other], "read": [note]}
+
+    async def dispatch(name, arguments):
+        action = arguments["action"]
+        blocks = [f"did {action}", *(f"\n{extra}" for extra in notes[action])]
+        return {
+            "is_error": False,
+            "content": [{"type": "text", "text": text} for text in blocks],
+        }
+
+    context.dispatch_tool = dispatch
+    result = await _call(
+        context,
+        "tool.steps('browser', [{'action': 'type'}, {'action': 'click'}, {'action': 'read'}])",
+    )
+
+    assert (
+        f"1 type: did type\n{note}\n2 click: did click\n{other}\n3 read: did read\n" in result.text
+    )
+    assert result.text.count(note) == 1
+
+
+@pytest.mark.asyncio
 async def test_tool_steps_stops_at_the_first_error_and_says_where(context) -> None:
     seen: list[tuple[str, dict[str, Any]]] = []
     refusal = "the user is interacting with this tab right now; wait a few seconds."
