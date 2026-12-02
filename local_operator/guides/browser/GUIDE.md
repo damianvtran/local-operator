@@ -776,10 +776,13 @@ Each step is exactly the arguments of a single `browser` call, with its own `i`
 (the pointer label in the desktop app changes per step), and each one is
 checked as its own call: site approval, guardrail rules, the approval prompt,
 `secret_ref`, tab ownership. The result is one line per step with that step's own
-text (a `Note:` about what the user did is shown once, under the first step that
-carried it — it does not stop the sequence, so re-read the page if you see one);
-the first step that fails or is refused stops the sequence and says how many
-were not run, so you resume from there. Do NOT batch when the next step
+text; later lines of a step's text are indented, so a line at column 0 is never
+something the page wrote. A `Note:` about what the user did sits under the step
+that carried it, and `(same note as step n, again)` under a later step means it
+happened AGAIN — a note does not stop the sequence, so re-read the page if you
+see one. The first step that is refused or returns an error stops the sequence
+and says how many were not run: continue from that step, never re-run the
+whole cell (the earlier steps already ran). Do NOT batch when the next step
 depends on what a step returns (a ref from a `snapshot`, a page you have not
 read yet, anything after `open` on a site that may need approval) — make that
 call on its own, read it, then continue. Foreground `eval` only.

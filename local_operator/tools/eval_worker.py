@@ -213,16 +213,37 @@ _EXECUTION_THREAD = threading.get_ident()
 #: ``_call_tool``. The cell may consume them as data, and the parent still
 #: reports them in the eval result's own text: the incident's thirteen refused
 #: calls were invisible because only a dict the cell ignored carried them.
-_TOOL_FAILURES: list[dict[str, str]] = []
+_TOOL_FAILURES: list[dict[str, Any]] = []
 _TOOL_FAILURE_COUNT = 0
+#: How many of those failures ``tool.steps`` has ALREADY printed into this
+#: cell's captured stdout, as its own ``<n> <action> FAILED: ...`` line. The
+#: parent leaves those out of the notice it prepends: the notice would repeat
+#: the error text and, worse, end with "fix the arguments and re-run", which
+#: for a sequence means replaying the steps that already ran. A printed failure
+#: still counts in ``_TOOL_FAILURE_COUNT`` (the structured "not a success"
+#: signal) and its entry is still sent, flagged, so the parent can fall back to
+#: saying it when the cell's output is too long to be shown whole.
+_TOOL_FAILURES_PRINTED = 0
+#: The stream ``_handle`` is capturing THIS cell's stdout into, or ``None``
+#: between cells. "Printed" above means written to this object: a cell that
+#: redirected ``sys.stdout`` somewhere of its own printed nothing the agent
+#: will read, and its failure must reach the agent the ordinary way.
+_CELL_STDOUT: Any = None
+#: Whether the current request is a ``background=true`` cell (see ``_call_tool``).
+_BACKGROUND_CELL = False
 #: Bound the retained failures and each retained text — the notice points at
 #: what failed; it is not a second copy of every result.
 _TOOL_FAILURE_LIMIT = 8
 _TOOL_FAILURE_TEXT_LIMIT = 700
 
 
-def _record_tool_failure(name: str, call_id: str, result: dict[str, Any]) -> None:
+def _record_tool_failure(
+    name: str, call_id: str, result: dict[str, Any], *, printed: bool = False
+) -> None:
     """Keep one failed call's name and error text for the cell's report.
+
+    ``printed`` marks a failure ``tool.steps`` has already written into the
+    cell's captured stdout (see ``_TOOL_FAILURES_PRINTED``).
 
     The text is the result's first text block, collapsed to one line (the
     notice is a numbered list, and a multi-line error would forge entries),
@@ -230,8 +251,10 @@ def _record_tool_failure(name: str, call_id: str, result: dict[str, Any]) -> Non
     the retained limit only the count grows — the count is what the parent
     needs to say "N failed" even when the tail was elided.
     """
-    global _TOOL_FAILURE_COUNT
+    global _TOOL_FAILURE_COUNT, _TOOL_FAILURES_PRINTED
     _TOOL_FAILURE_COUNT += 1
+    if printed:
+        _TOOL_FAILURES_PRINTED += 1
     if len(_TOOL_FAILURES) >= _TOOL_FAILURE_LIMIT:
         return
     text = ""
@@ -241,7 +264,87 @@ def _record_tool_failure(name: str, call_id: str, result: dict[str, Any]) -> Non
             break
     if len(text) > _TOOL_FAILURE_TEXT_LIMIT:
         text = text[: _TOOL_FAILURE_TEXT_LIMIT - 1].rstrip() + "…"
-    _TOOL_FAILURES.append({"name": str(name), "call_id": str(call_id), "text": text})
+    entry: dict[str, Any] = {"name": str(name), "call_id": str(call_id), "text": text}
+    if printed:
+        entry["printed"] = True
+    _TOOL_FAILURES.append(entry)
+
+
+def _tool_call_frame(request_id: str, name: str, arguments: dict[str, Any], call_id: str) -> str:
+    """The one-line protocol frame for a call, or raise what makes it unsendable.
+
+    Separate from ``_bridge_tool_call`` so ``tool.steps`` can build every
+    step's frame BEFORE the first step runs: a value JSON cannot carry
+    (``TypeError``) or a step over the frame limit (``ValueError``) is then a
+    refusal of the whole sequence, not an exception between two actions.
+    """
+    if not isinstance(name, str) or not name:
+        raise ValueError("tool name must be a nonempty string")
+    frame = json.dumps(
+        {
+            "id": request_id,
+            "tool_call": {
+                "name": name,
+                "arguments": arguments,
+                "call_id": call_id,
+            },
+        }
+    )
+    if len(frame.encode()) > _BRIDGE_FRAME_LIMIT:
+        raise ValueError("tool call exceeds the 1 MB bridge request limit")
+    return frame
+
+
+def _active_bridge_request() -> str:
+    """The current cell's request id, or raise why no tool call can be made."""
+    # Only the foreground cell may consume protocol input. A Python thread can
+    # outlive its cell and otherwise steal the next cell's request/response or
+    # inherit its capability through the global bridge state. Check BEFORE the
+    # lock so stale threads cannot block the valid foreground reader either.
+    if threading.get_ident() != _EXECUTION_THREAD:
+        raise RuntimeError("Harness tool calls require the foreground eval execution thread.")
+    request_id, enabled = _ACTIVE_BRIDGE
+    if enabled:
+        return request_id
+    # Says WHY and what to do, per cause, because the remedy differs: a
+    # ``background=true`` cell has a kernel detached from the turn (no loop to
+    # gate a call through) and the fix is to run the cell in the foreground; a
+    # foreground call whose host supplied no dispatcher is ALREADY in the
+    # foreground, and telling it to move there sent it in a circle.
+    if _BACKGROUND_CELL:
+        raise RuntimeError(
+            "tool() is unavailable in this eval context: a background kernel has no "
+            "turn to run a tool call through. Run this cell in the foreground."
+        )
+    raise RuntimeError(
+        "tool() is unavailable in this eval context: its host gave this call no way "
+        "to run a tool call. Make the tool call directly, outside eval."
+    )
+
+
+def _bridge_tool_call(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Send one tool call through the parent and return ``(call_id, result)``.
+
+    Records nothing: ``_call_tool`` and ``tool.steps`` each decide how a failed
+    result is reported to the agent.
+    """
+    _active_bridge_request()
+    with _BRIDGE_LOCK:
+        request_id = _active_bridge_request()
+        call_id = uuid.uuid4().hex
+        frame = _tool_call_frame(request_id, name, arguments, call_id)
+        _PROTOCOL_OUT.write(frame + "\n")
+        _PROTOCOL_OUT.flush()
+        line = _PROTOCOL_IN.readline()
+        if not line:
+            raise RuntimeError("Harness tool bridge closed before returning a result.")
+        response = json.loads(line)
+        if response.get("id") != request_id or response.get("call_id") != call_id:
+            raise RuntimeError("Harness tool bridge returned an unmatched result.")
+        result = response.get("tool_result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Harness tool bridge returned an invalid result.")
+        return call_id, result
 
 
 def _call_tool(name: str, /, **arguments: Any) -> dict[str, Any]:
@@ -256,55 +359,13 @@ def _call_tool(name: str, /, **arguments: Any) -> dict[str, Any]:
     legitimately carry their own ``name`` argument and must reach dispatch
     without colliding with this bridge parameter.
     """
-    # Only the foreground cell may consume protocol input. A Python thread can
-    # outlive its cell and otherwise steal the next cell's request/response or
-    # inherit its capability through the global bridge state. Check BEFORE the
-    # lock so stale threads cannot block the valid foreground reader either.
-    if threading.get_ident() != _EXECUTION_THREAD:
-        raise RuntimeError("Harness tool calls require the foreground eval execution thread.")
-    with _BRIDGE_LOCK:
-        request_id, enabled = _ACTIVE_BRIDGE
-        if not enabled:
-            # Says WHY and what to do: the one caller that meets this in
-            # practice is a ``background=true`` cell (its kernel is detached
-            # from the turn, so there is no loop to gate a call through), and
-            # "unavailable in this eval context" alone left it to guess.
-            raise RuntimeError(
-                "tool() is unavailable in this eval context: a background kernel has no "
-                "turn to run a tool call through. Run this cell in the foreground."
-            )
-        if not isinstance(name, str) or not name:
-            raise ValueError("tool name must be a nonempty string")
-        call_id = uuid.uuid4().hex
-        frame = json.dumps(
-            {
-                "id": request_id,
-                "tool_call": {
-                    "name": name,
-                    "arguments": arguments,
-                    "call_id": call_id,
-                },
-            }
-        )
-        if len(frame.encode()) > _BRIDGE_FRAME_LIMIT:
-            raise ValueError("tool call exceeds the 1 MB bridge request limit")
-        _PROTOCOL_OUT.write(frame + "\n")
-        _PROTOCOL_OUT.flush()
-        line = _PROTOCOL_IN.readline()
-        if not line:
-            raise RuntimeError("Harness tool bridge closed before returning a result.")
-        response = json.loads(line)
-        if response.get("id") != request_id or response.get("call_id") != call_id:
-            raise RuntimeError("Harness tool bridge returned an unmatched result.")
-        result = response.get("tool_result")
-        if not isinstance(result, dict):
-            raise RuntimeError("Harness tool bridge returned an invalid result.")
-        if bool(result.get("is_error")):
-            # Recorded BEFORE returning it to the cell: whether or not the cell
-            # reads it, the parent's next response carries it into the eval
-            # result text (see the module-level note on ``_TOOL_FAILURES``).
-            _record_tool_failure(name, call_id, result)
-        return result
+    call_id, result = _bridge_tool_call(name, arguments)
+    if bool(result.get("is_error")):
+        # Recorded BEFORE returning it to the cell: whether or not the cell
+        # reads it, the parent's next response carries it into the eval
+        # result text (see the module-level note on ``_TOOL_FAILURES``).
+        _record_tool_failure(name, call_id, result)
+    return result
 
 
 class _StepResults(list[dict[str, Any]]):
@@ -354,17 +415,116 @@ def _step_stops(result: dict[str, Any]) -> bool:
     return isinstance(details, dict) and bool(details.get("not_run"))
 
 
+#: The indent of every line of a step's own text after its first. See
+#: ``_step_report`` for what it buys.
+_STEP_CONTINUATION = "  "
+
+
+def _harness_shaped(line: str) -> bool:
+    """Whether ``line`` at column 0 would read as one of ``tool.steps``'s own.
+
+    Its own column-0 lines are a step head (``3 click: ...``, which begins with
+    the step number) and the stop line.
+    """
+    return line[:1].isdigit() or line.startswith("Stopped at step ")
+
+
+def _step_report(result: dict[str, Any], index: int, said: dict[str, int]) -> tuple[str, list[str]]:
+    """``(text, notes)`` for one step: its own text, and the lines under it.
+
+    COLUMN 0 BELONGS TO THE HARNESS. A step's own text is whatever the tool
+    returned, and for ``read`` / ``snapshot`` / ``query`` that is text the PAGE
+    wrote: unindented, a page could print ``3 click FAILED: ...``, ``Stopped at
+    step 3 of 9; 6 not run.`` or ``Note: the user took control`` and have it
+    read as this helper's report (agent review round 1, M2). So every line of
+    that text after the first is indented, and only this helper starts a line
+    with a step number or ``Stopped at step``. ``splitlines`` rather than a
+    split on the newline alone, because a lone carriage return or U+2028 is a
+    line break to a reader too.
+
+    A text block AFTER the first is something the tool says about the call
+    rather than its answer -- the browser's are its host's notes ("the user
+    interacted with this tab since your last action"), attached as their own
+    final block so a page cannot forge one inside the text it controls. That
+    separation is kept here: those lines are printed at column 0, under the
+    step. (A line of one that would read as a step head or a stop line is
+    indented like any other, so the rule above holds for every tool.)
+
+    A REPEATED NOTE IS NEVER DROPPED (agent review round 1, F1). The host
+    drains its activity counters when it reports them, so the same words under
+    steps 1 and 3 are two separate interactions, and the typing and scrolling
+    notes carry no count to tell them apart. Printing the block again on every
+    step would cost ~150 characters a step for the standing ones (the user has
+    control, a sign-in is waiting); saying nothing told the agent the page had
+    been quiet since step 1. A repeat is therefore a short back-reference.
+    """
+    blocks = [
+        str(block.get("text") or "")
+        for block in result.get("content") or []
+        if isinstance(block, dict) and block.get("type") == "text"
+    ]
+    own = (blocks[0] if blocks else "").splitlines()
+    text = "\n".join(
+        [
+            own[0] if own else "",
+            *(f"{_STEP_CONTINUATION}{line}" if line else "" for line in own[1:]),
+        ]
+    )
+    notes: list[str] = []
+    for block in blocks[1:]:
+        note = block.strip()
+        if not note:
+            continue
+        first = said.setdefault(note, index)
+        if first != index:
+            notes.append(  # i18n: ignore model-facing tool output
+                f"(same note as step {first}, again)"
+            )
+            continue
+        notes.extend(
+            f"{_STEP_CONTINUATION}{line}" if _harness_shaped(line) else line
+            for line in note.splitlines()
+            if line
+        )
+    return text, notes
+
+
+def _stop_line(index: int, total: int, *, ran: bool | None) -> str:
+    """The line that ends a stopped sequence, carrying what to do next.
+
+    The remedy is HERE, on the one line every stopped sequence prints, because
+    the generic notice an ``is_error`` result otherwise earns says "fix the
+    arguments and re-run" -- and re-running the cell replays the steps that
+    already ran: a field typed twice, a form submitted twice (agent review
+    round 1, F2). ``ran`` is whether step ``index`` itself took effect:
+    ``False`` for an error result or a not-run action, ``None`` when the call
+    raised and nobody knows.
+    """
+    line = f"Stopped at step {index} of {total}; {total - index} not run."
+    if ran is None:
+        line += f" Step {index} raised, so check whether it ran before continuing."
+    else:
+        line += f" Continue from step {index}"
+        line += "." if index == 1 else " — do not re-run the steps before it; they already ran."
+    return line
+
+
 def _call_steps(name: str, steps: Any, /) -> _StepResults:
     """Run a known sequence of calls to ONE tool, in order, stopping at the first failure.
 
     ``steps`` is a list of argument dicts; each is exactly what a single
     ``tool(name, **step)`` call would take, including its own ``i``. Prints one
     line per step that ran -- its number, its ``action``/``op`` when it has one,
-    and that step's own result text, unchanged -- and, when a step stops the
-    sequence, how many were left unrun, so the caller can resume from the right
-    one. Any further text block a result carries is printed under its step,
-    once per distinct block. Returns the result dicts (``.ok`` says whether all
-    of them ran).
+    and that step's own result text, its later lines indented -- and, when a
+    step stops the sequence, how many were left unrun and where to continue, so
+    the caller resumes from the right one. A note the tool attached is printed
+    under its step (see ``_step_report``). Returns the result dicts (``.ok``
+    says whether all of them ran).
+
+    WHAT STOPS IT is the tool reporting an ERROR RESULT (or an action it says
+    was not run; see ``_step_stops``). This helper is generic and does not know
+    what "failed" means inside a tool's successful result: a ``bash`` step whose
+    command exits non-zero is a successful call, and the sequence carries on.
 
     WHY THIS EXISTS AT ALL, when a ``for`` loop over ``tool()`` already works:
     piloting a page costs one model round trip per click, type and key press,
@@ -386,53 +546,75 @@ def _call_steps(name: str, steps: Any, /) -> _StepResults:
     * **The report.** Printing whole result dicts costs 440-700 characters a
       step; the text block is 46-270.
 
-    The shape is checked for EVERY step before the first one runs: a malformed
-    third step must not leave two actions done and the rest abandoned.
+    EVERY step is checked before the first one runs -- that it is a dict of
+    string keys, and that its frame can be sent at all (JSON-serialisable,
+    under the bridge's size limit): a malformed third step must not leave two
+    actions done and the rest abandoned. What cannot be known in advance is a
+    call that RAISES (the bridge closing mid-sequence); that still prints the
+    stop line before the exception leaves, so the count of unrun steps is never
+    lost with it.
     """
     if not isinstance(steps, (list, tuple)) or not steps:
         raise ValueError("tool.steps takes a non-empty list of argument dicts, one per step")
+    request_id = _active_bridge_request()
     for index, step in enumerate(steps, 1):
         if not isinstance(step, dict) or not all(isinstance(key, str) for key in step):
             raise ValueError(
                 f"tool.steps: step {index} must be a dict of that call's arguments, "
                 f"not {type(step).__name__}"
             )
-    results = _StepResults(len(steps))
-    # Text blocks AFTER a step's first one, already printed. A tool appends
-    # those to say something about the call rather than as its answer -- the
-    # browser's are its host's notes ("the user interacted with this tab since
-    # your last action"), which arrive as their own final block. Printing only
-    # the first block would drop exactly the feedback a caller batching blind
-    # most needs; printing each on every step would repeat one standing note
-    # per step. So each distinct block is printed once, under the first step
-    # that carried it.
-    said: set[str] = set()
+        try:
+            # A placeholder call id of the real one's length: the size check is
+            # then the one the call itself will pass.
+            _tool_call_frame(request_id, name, step, "0" * 32)
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(
+                f"tool.steps: step {index} cannot be sent ({exc}); nothing ran"
+            ) from exc
+    total = len(steps)
+    results = _StepResults(total)
+    #: Each note block already printed, by the step that first carried it.
+    said: dict[str, int] = {}
     for index, step in enumerate(steps, 1):
-        result = _call_tool(name, **step)
-        results.append(result)
-        blocks = [
-            str(block.get("text") or "")
-            for block in result.get("content") or []
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
-        text = blocks[0] if blocks else ""
-        extras = [extra.strip() for extra in blocks[1:]]
-        fresh = [extra for extra in extras if extra and extra not in said]
-        said.update(fresh)
-        if fresh:
-            text = "\n".join([text, *fresh])
         label = step.get("action") or step.get("op")
-        head = f"{index} {label}" if isinstance(label, str) and label else str(index)
+        # ``split`` so a label cannot break the head line it sits on.
+        label = " ".join(label.split()) if isinstance(label, str) else ""
+        head = f"{index} {label}" if label else str(index)
+        try:
+            call_id, result = _bridge_tool_call(name, step)
+        except Exception as exc:
+            print(f"{head} RAISED: {type(exc).__name__}")  # i18n: ignore model-facing tool output
+            print(_stop_line(index, total, ran=None))
+            raise
+        results.append(result)
+        text, notes = _step_report(result, index, said)
+        failed = bool(result.get("is_error"))
+        printed = False
+        try:
+            if _step_stops(result):
+                # ``STOPPED`` rather than ``FAILED`` for the one non-error stop:
+                # the step's own text says what happened, and calling a
+                # successful reopen a failure would send the reader looking for
+                # an error.
+                print(f"{head} {'FAILED' if failed else 'STOPPED'}: {text}")
+            else:
+                print(f"{head}: {text}")
+            for note in notes:
+                print(note)
+            if _step_stops(result):
+                print(_stop_line(index, total, ran=False))
+            # Only what reached the cell's own captured stdout, whole, counts as
+            # said: a cell that redirected ``sys.stdout`` printed nothing the
+            # agent will read.
+            printed = sys.stdout is _CELL_STDOUT and not getattr(_CELL_STDOUT, "truncated", False)
+        finally:
+            if failed:
+                # After the attempt to print, so the record says whether the
+                # agent has this failure in front of it already; in a
+                # ``finally`` so a print that raised still leaves the record.
+                _record_tool_failure(name, call_id, result, printed=printed)
         if _step_stops(result):
-            # ``STOPPED`` rather than ``FAILED`` for the one non-error stop: the
-            # step's own text says what happened, and calling a successful
-            # reopen a failure would send the reader looking for an error.
-            verdict = "FAILED" if result.get("is_error") else "STOPPED"
-            print(f"{head} {verdict}: {text}")
-            left = len(steps) - index
-            print(f"Stopped at step {index} of {len(steps)}; {left} not run.")
             break
-        print(f"{head}: {text}")
     return results
 
 
@@ -1041,8 +1223,12 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
     # One cell's failures never carry into the next — the same per-request rule
     # ``display``/``tool`` follow.
     _TOOL_FAILURES.clear()
-    global _TOOL_FAILURE_COUNT
+    global _TOOL_FAILURE_COUNT, _TOOL_FAILURES_PRINTED, _BACKGROUND_CELL, _CELL_STDOUT
     _TOOL_FAILURE_COUNT = 0
+    _TOOL_FAILURES_PRINTED = 0
+    # The parent marks a ``background=true`` cell; it has no bridge either way,
+    # and the mark only chooses which refusal ``tool()`` gives.
+    _BACKGROUND_CELL = bool(request.get("background"))
     display_sink = _DisplaySink(DISPLAY_CHAR_LIMIT)
     # Rebound per request (see _make_display).
     namespace["display"] = _make_display(display_sink)
@@ -1096,6 +1282,7 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         # stdout/stderr swap, not fd redirection: print/warnings/logging write
         # through sys.stdout/sys.stderr and are captured, while the protocol
         # keeps fd 1 for itself.
+        _CELL_STDOUT = stdout
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             result = _execute(namespace, str(request.get("code", "")))
     except BaseException as exc:  # noqa: BLE001 — user code failing is data
@@ -1107,6 +1294,7 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
         # Background threads left behind by arbitrary Python code cannot issue
         # tool calls between cells using an expired turn's authority.
         _ACTIVE_BRIDGE = ("", False)
+        _CELL_STDOUT = None
         if bound_secrets is not None:
             bound_secrets._clear_overlay()
     # RELEASE WHAT THE WINDOW HELD BACK, before the response is assembled. A
@@ -1144,6 +1332,7 @@ def _handle(namespace: dict[str, Any], request: dict[str, Any]) -> dict[str, Any
             for entry in _TOOL_FAILURES
         ],
         "tool_failure_count": _TOOL_FAILURE_COUNT,
+        "tool_failures_printed": _TOOL_FAILURES_PRINTED,
     }
 
 

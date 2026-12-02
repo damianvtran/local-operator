@@ -479,7 +479,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="network_stop", blurb="Stop; the buffer stays readable."),
             ToolDocOp(
                 op="network_read",
-                blurb=("The recorded entries (bounded ring); the filter parameters narrow them."),
+                blurb="The recorded entries (bounded ring); limit= and the filters narrow them.",
             ),
             ToolDocOp(op="network_clear", blurb="Drop the buffer."),
             ToolDocOp(
@@ -694,11 +694,16 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "approval, guardrail rules); a sequence cannot do what one of its "
             "steps alone would be refused.\n"
             "- It prints one line per step, `<n> <action>: <that step's result "
-            "text>`, so the cell needs no `print`; a note a tool attaches (the "
-            "browser's `Note:` lines) is printed once, not per step.\n"
-            "- The first step that fails, is refused, or reports its action as not "
-            "run ends the sequence: `<n> <action> FAILED: …` then `Stopped at step "
-            "n of N; k not run.` Resume from that step.\n"
+            "text>`, so the cell needs no `print`. Later lines of that text are "
+            "indented: only a line at column 0 is the harness's (a step, the stop "
+            "line) or a note the tool attached (the browser's `Note:` lines; a "
+            "repeat reads `(same note as step n, again)` and is a NEW event).\n"
+            "- A step stops the sequence when its tool returns an error result "
+            "(a refusal, a guard block, a host error) or reports its action as not "
+            "run; a `bash` command that merely exits non-zero is not one. It prints "
+            "`<n> <action> FAILED: …` then `Stopped at step n of N; k not run.` "
+            "Continue from step n; never re-run the cell, the earlier steps already "
+            "ran.\n"
             "- It returns the result dicts (`.ok` is true when all ran; "
             "`r[-1]['details']` holds a failure's typed code).\n"
             "- Not for a step that depends on what an earlier one returned: call "
