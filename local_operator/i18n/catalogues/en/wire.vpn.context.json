@@ -18,7 +18,7 @@
   "wire.vpn.alert.needs_person.body": {
     "role": "inbox notification body",
     "tone": "plain, reassuring",
-    "note": "Keep SSO and MFA verbatim. Explains that automatic reconnect paused until the user reconnects manually once."
+    "note": "Keep AWS VPN Client and MFA verbatim. The user needs to reconnect manually once in the named app. Sign-in or MFA may or may not be required; do not promise a prompt."
   },
   "wire.vpn.alert.needs_person.title": {
     "role": "inbox notification title",
@@ -26,7 +26,7 @@
     "placeholders": {
       "profile": "user-configured VPN profile name"
     },
-    "note": "Keep VPN and {profile} verbatim."
+    "note": "Keep VPN and {profile} verbatim. Manual reconnection is needed; do not imply that the user necessarily needs to sign in."
   },
   "wire.vpn.defer_while_active_s.help": {
     "role": "setting help",

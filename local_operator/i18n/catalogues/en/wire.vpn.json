@@ -1,8 +1,8 @@
 {
   "wire.vpn.alert.expiring.body": "About {minutes} minutes left before the server session timeout.",
   "wire.vpn.alert.expiring.title": "VPN expiring soon: {profile}",
-  "wire.vpn.alert.needs_person.body": "Automatic SSO reconnect paused (MFA or sign-in required). Reconnect once to resume.",
-  "wire.vpn.alert.needs_person.title": "VPN sign-in needed: {profile}",
+  "wire.vpn.alert.needs_person.body": "Automatic reconnect is paused. Reconnect this profile once in AWS VPN Client. Complete sign-in or MFA if prompted.",
+  "wire.vpn.alert.needs_person.title": "VPN reconnect needed: {profile}",
   "wire.vpn.defer_while_active_s.help": "Wait until keyboard and mouse have been idle for this many seconds before triggering a browser SSO reconnect, avoiding focus theft (0 to 600).",
   "wire.vpn.defer_while_active_s.label": "Defer while typing (sec)",
   "wire.vpn.enabled.choice.false.description": "off (manual VPN only)",

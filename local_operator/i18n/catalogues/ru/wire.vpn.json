@@ -1,8 +1,8 @@
 {
   "wire.vpn.alert.expiring.body": "До окончания сессии на сервере осталось примерно {minutes} мин.",
   "wire.vpn.alert.expiring.title": "Сессия VPN скоро завершится: {profile}",
-  "wire.vpn.alert.needs_person.body": "Автоматическое переподключение через SSO приостановлено: требуется MFA или вход в систему. Для возобновления достаточно один раз переподключиться вручную.",
-  "wire.vpn.alert.needs_person.title": "Требуется вход в VPN: {profile}",
+  "wire.vpn.alert.needs_person.body": "Автоматическое переподключение приостановлено. Переподключите этот профиль один раз в AWS VPN Client. Если появится запрос, войдите в систему или пройдите проверку MFA.",
+  "wire.vpn.alert.needs_person.title": "Переподключите VPN: {profile}",
   "wire.vpn.defer_while_active_s.help": "Ждать указанное число секунд бездействия клавиатуры и мыши перед запуском переподключения SSO в браузере, чтобы не перехватывать фокус (от 0 до 600).",
   "wire.vpn.defer_while_active_s.label": "Отложить при вводе (сек)",
   "wire.vpn.enabled.choice.false.description": "выключено (только VPN вручную)",

@@ -10,8 +10,8 @@ opt-in. When enabled, a user-level background daemon
 (`com.local-operator.vpn` on macOS, `local-operator-vpn.service` on Linux)
 keeps selected split-tunnel VPN profiles connected while the device is awake
 and running, defers browser SSO reconnects while the user is actively typing,
-and trips a persistent circuit breaker (notifying the user once) whenever
-manual MFA or IdP sign-in is needed. It **never** bypasses MFA, automates
+and opens a persistent circuit breaker (alerting once per incident) when
+manual reconnection is needed. It **never** bypasses MFA, automates
 browser logins, caches SAML assertions, or disconnects live human tunnels.
 
 ## Enabling VPN keep-alive from chat (recommended opt-in flow)
@@ -73,19 +73,31 @@ opt-in right in chat:
   explicitly. Fix by adding a scoped resolver file at
   `/etc/resolver/<private-domain>` pointing `nameserver <vpc-dns-ip>` for the
   shadowed private zone.
-- **Persistent circuit breaker (`NeedsPerson`):** If SAML/SSO cannot complete
-  within the auth timeout (for example, expired IdP cookie, MFA prompt, or
-  locked screen), the coordinator opens a persistent per-profile circuit
-  breaker, raises one high-priority Local Operator notification, and stops
-  prompt-storming. Reconnecting once manually in AWS VPN Client auto-clears the
-  breaker on the next probe, or run `lop vpn reset-breaker <profile>`.
-- **Kill-switch per profile:** `lop vpn pause <profile>` stops automation for
-  that profile while leaving its live tunnel untouched; `lop vpn resume
-  <profile>` re-enables automation and clears the breaker.
+- **Persistent circuit breaker (`NeedsPerson`):** If SAML/SSO times out or AWS
+  VPN Client is still `Connecting` or `Reconnecting` about two minutes after
+  the first observed native recovery, the coordinator pauses automatic attempts
+  and raises one high-priority Local Operator inbox alert. The native timer is
+  per profile and survives supervisor restarts. At the cutoff the coordinator
+  rechecks the vendor and operator controls: a recovered tunnel is left alone,
+  and a disconnected profile can use the normal focus-guarded reconnect path.
+  The timeout is a handoff, not a reset: the supervisor never disconnects a
+  tunnel or requests a new connection while the client reports native recovery
+  or `WaitingForIdentity`.
+- **Recovering manually:** Reconnect the profile once in AWS VPN Client; sign in
+  or complete MFA only if prompted. The supervisor still checks the vendor at
+  each poll and clears the breaker when it observes `Connected`. It does not
+  start a new auth wait or send another alert for the same breaker. A later
+  incident updates the same inbox item and makes it unread again unless it was
+  explicitly dismissed. `lop vpn reset-breaker <profile>` clears the breaker
+  and any pending native timer, without issuing a VPN command.
+- **Kill-switch per profile:** `lop vpn pause <profile>` stops automation and
+  clears the pending native timer for that profile, leaving its tunnel untouched.
+  `lop vpn resume <profile>` re-enables automation and clears the breaker.
 - **Manual one-shot check/reconnect:** `lop vpn ensure [profiles...] [--force]`
-  honors the single-flight host lock, native `Reconnecting` settle window, and
-  focus deferral (`--force` clears the breaker and ignores focus deferral for
-  that run).
+  honors the single-flight host lock, a short native settle window, and focus
+  deferral. `--force` can clear a breaker and skip focus deferral when admitting
+  a new reconnect; it does not override a pause or interrupt an in-flight
+  transaction.
 
 ## Honest boundaries
 

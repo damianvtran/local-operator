@@ -1,4 +1,10 @@
-"""Unit tests for productized ``lop vpn`` (settings, probes, coordinator, service, CLI)."""
+"""Unit tests for ``lop vpn`` (settings, probes, coordinator, service, CLI).
+
+The native cutoff regressions advance a synthetic clock with a fake vendor;
+check fresh recovery and control races without a VPN command or real waiting.
+The inbox test uses a temporary store and a stubbed desktop fallback, not a
+live app or notification delivery claim.
+"""
 
 from __future__ import annotations
 
@@ -512,6 +518,311 @@ def test_coordinator_native_settle_and_single_saml_transaction(tmp_path: Path) -
     assert waiting_adapter.connect_calls == []
 
 
+def test_coordinator_native_recovery_stall_across_329_polls_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
+    elapsed = 0
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    # Vendor timestamps are not our first observation (and may be arbitrarily old).
+    adapter = FakeAdapter(
+        [{"status": "Connecting", "updated_at": "2000-01-01T00:00:00Z"}] * 3
+        + [{"status": "Reconnecting"}]
+    )
+    alerts: list[str] = []
+    writes: list[Path] = []
+    save = StateStore.save
+
+    def record_save(store: StateStore, data: dict[str, Any]) -> None:
+        writes.append(store.state_file)
+        save(store, data)
+
+    monkeypatch.setattr(StateStore, "save", record_save)
+
+    def restart() -> VpnCoordinator:
+        return VpnCoordinator(
+            store=StateStore(tmp_path),
+            adapters={"aws-vpn-client": adapter},
+            now_fn=lambda: start + dt.timedelta(seconds=elapsed),
+            notify_fn=lambda _title, _body, key: alerts.append(key) or True,
+        )
+
+    coord = restart()
+    verdicts = []
+    for poll in range(329):
+        elapsed = 30 * min(poll, 4) + 45 * max(poll - 4, 0)
+        if poll == 2:
+            coord = restart()
+        verdicts.append(coord.ensure(req, native_settle_s=0).verdict)
+
+    assert verdicts == ["recovering"] * 4 + ["needs_person"] * 325
+    assert alerts == ["vpn:needs-person:example-vpn"]
+    assert adapter.connect_calls == []
+    assert adapter.observe_calls == [req.profile_name] * 330  # one fresh recheck at cutoff
+    assert writes == [coord.store.state_file] * 2  # phase start and one breaker
+    saved = coord.store.load()
+    assert saved["profiles"][req.name]["native_recovery_since"] == start.isoformat()
+    assert [event["kind"] for event in saved["events"]] == ["breaker_tripped"]
+
+
+@pytest.mark.parametrize(
+    ("fresh_status", "control", "expected_verdict"),
+    [
+        ("Connected", None, "connected_unverified"),
+        ("NotConnected", None, "disconnected"),
+        ("Reconnecting", "pause", "paused"),
+        ("Reconnecting", "reset", "recovering"),
+    ],
+)
+def test_coordinator_native_cutoff_rechecks_vendor_and_control(
+    tmp_path: Path, fresh_status: str, control: str | None, expected_verdict: str
+) -> None:
+    now = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    disconnection = [{"status": "NotConnected"}] * 2 + [{"status": "Connected"}]
+    adapter = FakeAdapter(
+        [{"status": "Reconnecting"}] * 2
+        + [{"status": fresh_status}]
+        + (disconnection if fresh_status == "NotConnected" else [])
+    )
+    idle = 1.0
+    alerts: list[str] = []
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        now_fn=lambda: now,
+        idle_fn=lambda: idle,
+        lock_screen_fn=lambda: False,
+        notify_fn=lambda _title, _body, key: alerts.append(key) or True,
+    )
+    observe = adapter.observe
+
+    def observe_at_cutoff(profile: str) -> dict[str, Any]:
+        status = observe(profile)
+        if len(adapter.observe_calls) == 3:
+            # The control operation commits while the fresh vendor query is in flight.
+            if control == "pause":
+                coord.set_paused(req.name, True)
+            elif control == "reset":
+                coord.reset_breaker(req.name)
+        return status
+
+    adapter.observe = observe_at_cutoff  # type: ignore[method-assign]
+    assert coord.ensure(req, native_settle_s=0).verdict == "recovering"
+    now += dt.timedelta(seconds=120)
+    report = coord.ensure(req, native_settle_s=0, defer_while_active_s=20)
+    assert report.verdict == expected_verdict
+    assert report.vendor_status == fresh_status
+    assert not (report.breaker_open or adapter.connect_calls or alerts)
+    state = coord.store.load()["profiles"][req.name]
+    if control == "reset":
+        assert state["native_recovery_since"] == now.isoformat()
+    else:
+        assert "native_recovery_since" not in state
+    if fresh_status == "NotConnected":
+        assert "Deferred reconnect" in report.detail
+        idle = 120.0
+        assert coord.ensure(req).verdict == "connected_unverified"
+        assert adapter.connect_calls == [req.profile_name]
+
+
+@pytest.mark.parametrize("saved", ["invalid", "2029-12-01T00:00:00", "2030-01-01T00:00:30Z"])
+def test_coordinator_invalid_or_rolled_back_native_start_gets_fresh_window(
+    tmp_path: Path, saved: str
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    now = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
+    store = StateStore(tmp_path)
+    store.update(lambda data: data["profiles"].update({req.name: {"native_recovery_since": saved}}))
+    adapter = FakeAdapter([{"status": "Connecting"}])
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        now_fn=lambda: now,
+        notify_fn=lambda *_: True,
+    )
+    assert coord.ensure(req, native_settle_s=0).verdict == "recovering"
+    assert store.load()["profiles"][req.name]["native_recovery_since"] == now.isoformat()
+    now += dt.timedelta(seconds=119)
+    assert coord.ensure(req, native_settle_s=0).verdict == "recovering"
+    now += dt.timedelta(seconds=1)
+    assert coord.ensure(req, native_settle_s=0).verdict == "needs_person"
+    assert not adapter.connect_calls
+
+
+def test_coordinator_healthy_probe_ends_untripped_native_phase(tmp_path: Path) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    now = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
+    store = StateStore(tmp_path)
+    adapter = FakeAdapter(
+        [{"status": status} for status in ("Connecting", "Connected", "Reconnecting")]
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        now_fn=lambda: now,
+        notify_fn=lambda *_: True,
+    )
+    assert coord.ensure(req, native_settle_s=0).verdict == "recovering"
+    now += dt.timedelta(seconds=90)
+    assert coord.probe(req).verdict == "connected_unverified"
+    assert "native_recovery_since" not in store.load()["profiles"][req.name]
+    now += dt.timedelta(seconds=90)
+    assert coord.ensure(req, native_settle_s=0).verdict == "recovering"
+    assert store.load()["profiles"][req.name]["native_recovery_since"] == now.isoformat()
+
+
+def test_coordinator_open_breaker_does_not_wait_again_for_identity(tmp_path: Path) -> None:
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    adapter = FakeAdapter([{"status": "WaitingForIdentity"}])
+    alerts: list[str] = []
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        sleep_fn=advance,
+        monotonic_fn=lambda: elapsed,
+        now_fn=lambda: dt.datetime(2030, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=elapsed),
+        lock_screen_fn=lambda: False,
+        notify_fn=lambda _title, _body, key: alerts.append(key) or True,
+    )
+    assert coord.ensure(req, auth_timeout_s=2).verdict == "needs_person"
+    saved = store.load()
+    adapter.observe_calls.clear()
+    for _ in range(3):
+        assert coord.ensure(req, auth_timeout_s=3).verdict == "needs_person"
+
+    assert elapsed == 2
+    assert adapter.observe_calls == [req.profile_name] * 3
+    assert coord.probe(req).verdict == "needs_person"
+    assert not adapter.connect_calls
+    assert store.load() == saved
+    assert alerts == ["vpn:needs-person:example-vpn"]
+
+
+@pytest.mark.parametrize("status", ["Connecting", "Reconnecting", "WaitingForIdentity"])
+def test_coordinator_force_cannot_interrupt_in_flight_vendor_transaction(
+    tmp_path: Path, status: str
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    state = {"breaker_open": True, "breaker_reason": "Existing incident", "notified_incident": True}
+    store.update(lambda data: data["profiles"].update({req.name: state}))
+    adapter = FakeAdapter([{"status": "NotConnected"}, {"status": status}])
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        idle_fn=lambda: 1.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: pytest.fail("must not wait again on an open breaker"),
+        notify_fn=lambda *_: pytest.fail("must not alert again on an open breaker"),
+    )
+    # The preliminary snapshot looked disconnected. The command admission
+    # still has to honor a newer native/SSO transaction.
+    rep = coord.ensure(req, force=True, defer_while_active_s=20)
+    assert rep.verdict == "needs_person" and rep.vendor_status == status
+    assert coord.ensure(req, force=True).verdict == "needs_person"
+    assert not adapter.connect_calls
+    assert store.load() == {"profiles": {req.name: state}, "events": []}
+
+    adapter._statuses = [{"status": "NotConnected"}] * 2 + [{"status": "Connected"}]
+    coord.set_paused(req.name, True)
+    assert coord.ensure(req, force=True).verdict == "paused"
+    assert not adapter.connect_calls
+    coord.set_paused(req.name, False)
+    # An explicit force is still effective once there is no live transaction.
+    adapter._statuses.insert(0, {"status": "NotConnected"})
+    assert coord.ensure(req, force=True, defer_while_active_s=20).verdict == "connected_unverified"
+    assert adapter.connect_calls == [req.profile_name]
+    assert store.load()["profiles"][req.name]["breaker_open"] is False
+
+
+def test_coordinator_does_not_trip_if_auth_finishes_at_deadline(tmp_path: Path) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    adapter = FakeAdapter([{"status": "WaitingForIdentity"}] * 2 + [{"status": "Connected"}])
+    store = StateStore(tmp_path)
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        lock_screen_fn=lambda: False,
+        notify_fn=lambda *_: pytest.fail("must not notify after Connected"),
+    )
+    rep = coord.ensure(req, auth_timeout_s=0)
+    assert rep.verdict == "connected_unverified" and not rep.breaker_open
+    assert not adapter.connect_calls
+    assert store.load() == {"profiles": {}, "events": []}
+
+
+def test_coordinator_distinct_breakers_update_same_inbox_row_and_make_it_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    adapter = FakeAdapter([{"status": "WaitingForIdentity"}])
+    attempts: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        vpn_probes, "send_desktop_notification", lambda t, b: attempts.append((t, b)) or False
+    )
+
+    def restart() -> VpnCoordinator:
+        return VpnCoordinator(
+            store=StateStore(tmp_path),
+            adapters={"aws-vpn-client": adapter},
+            # Distinct incidents must not depend on a different wall timestamp.
+            now_fn=lambda: dt.datetime(2030, 1, 1, tzinfo=dt.UTC),
+            lock_screen_fn=lambda: False,
+        )
+
+    coord = restart()
+    inbox = NotificationStore(tmp_path)
+    assert coord.ensure(req, auth_timeout_s=0).verdict == "needs_person"
+    first_state = coord.store.load()["profiles"][req.name]
+    rows, _ = inbox.list_items(state="unread", session_id=VPN_SESSION_ID)
+    [first] = rows
+    assert first["priority"] == "high" and first["key"] == "vpn:needs-person:example-vpn"
+    assert first["read"] is False and first["revision"] == 1
+    # Global VPN alerts have no conversation anchor; session presence is not
+    # evidence they rendered. The inbox uses the explicit, revision-bound read.
+    seen = inbox.seen(
+        [first],
+        session_id=VPN_SESSION_ID,
+        input_at_ms=first["updated_at"] + 1,
+        now=first["updated_at"] + 2,
+        surface="tui",
+    )
+    assert seen.skipped == [{"id": first["id"], "reason": "anchor_mismatch"}]
+    first_ref = (first["id"], first["revision"])
+    assert inbox.apply("read", ids=[first_ref]).changed == [first["id"]]
+
+    coord = restart()
+    assert coord.ensure(req, auth_timeout_s=0).verdict == "needs_person"
+    assert inbox.list_items(state="unread", session_id=VPN_SESSION_ID)[0] == []
+    assert len(attempts) == 1
+    assert coord.store.load()["profiles"][req.name] == first_state
+
+    adapter._statuses = [{"status": "Connected"}, {"status": "WaitingForIdentity"}]
+    assert coord.ensure(req).verdict == "connected_unverified"
+    assert coord.ensure(req, auth_timeout_s=0).verdict == "needs_person"
+    second_state = coord.store.load()["profiles"][req.name]
+    assert second_state["tripped_at"] == first_state["tripped_at"]
+    assert second_state["breaker_episode"] != first_state["breaker_episode"]
+    [second], _ = inbox.list_items(state="unread", session_id=VPN_SESSION_ID)
+    assert (second["id"], second["revision"], second["repeat_count"]) == (first["id"], 2, 2)
+    assert second["read"] is False and second["priority"] == "high"
+    assert attempts == [(first["title"], first["body_md"])] * 2
+    assert (second["title"], second["body_md"]) == attempts[0]
+    assert inbox.apply("read", ids=[first_ref]).skipped == [
+        {"id": first["id"], "reason": "stale_revision"}
+    ]
+    assert len(inbox.list_items(state="unread", session_id=VPN_SESSION_ID)[0]) == 1
+    assert not adapter.connect_calls
+
+
 def test_coordinator_breaker_persistence_single_alert_and_autoclear(tmp_path: Path) -> None:
     clock = [0.0]
 
@@ -677,6 +988,59 @@ def test_service_retires_cleanly_when_disabled_and_manages_caffeinate(tmp_path: 
     assert rc == 0
     assert len(caffs) == 1
     assert caffs[0].terminated is True
+
+
+def test_service_logs_each_profile_transition_without_blocking_on_native_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    manager = ConfigManager(tmp_path)
+    settings_io.write_setting(
+        manager, settings_io.BY_KEY["vpn.profiles"], "Example VPN, Stable VPN"
+    )
+    settings_io.write_setting(manager, settings_io.BY_KEY["vpn.enabled"], True)
+    monkeypatch.setattr(vpn_service.signal, "signal", lambda *_: None)
+    elapsed = 0.0
+
+    def advance(step: float) -> None:
+        nonlocal elapsed
+        elapsed += step
+
+    class ServiceAdapter(FakeAdapter):
+        def observe(self, profile_name: str) -> dict[str, Any]:
+            self.observe_calls.append(profile_name)
+            status = (
+                "Connected" if profile_name == "Stable VPN" or elapsed >= 150 else "Reconnecting"
+            )
+            return {"status": status}
+
+    adapter = ServiceAdapter([])
+    alerts: list[str] = []
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _title, _body, key: alerts.append(key) or True,
+        now_fn=lambda: dt.datetime(2030, 1, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=elapsed),
+        monotonic_fn=lambda: elapsed,
+        sleep_fn=lambda _: pytest.fail("native recovery must not consume service poll time"),
+    )
+    with caplog.at_level(logging.INFO, logger=vpn_service.__name__):
+        assert (
+            vpn_service.run_service(tmp_path, iterations=7, coordinator=coord, sleep_fn=advance)
+            == 0
+        )
+    logs = [
+        rec.message.split(":", 1)[0] for rec in caplog.records if rec.name == vpn_service.__name__
+    ]
+    assert logs == [
+        "vpn [recovering] Example VPN (Reconnecting)",
+        "vpn [connected_unverified] Stable VPN (Connected)",
+        "vpn [needs_person] Example VPN (Reconnecting)",
+        "vpn [connected_unverified] Example VPN (Connected)",
+    ]
+    assert adapter.observe_calls.count("Example VPN") == 8  # seven polls plus cutoff recheck
+    assert adapter.observe_calls.count("Stable VPN") == 7
+    assert alerts == ["vpn:needs-person:example-vpn"]
+    assert not adapter.connect_calls
 
 
 # ---------------------------------------------------------------------------
@@ -1562,8 +1926,11 @@ def test_m7_coordinator_alerts_use_wire_vpn_catalogue(tmp_path: Path) -> None:
     )
     coord_fail.ensure(req, auth_timeout_s=1.0)
     assert alerts[0] == (
-        "VPN sign-in needed: Corp Prod",
-        "Automatic SSO reconnect paused (MFA or sign-in required). Reconnect once to resume.",
+        "VPN reconnect needed: Corp Prod",
+        (
+            "Automatic reconnect is paused. Reconnect this profile once in AWS VPN Client. "
+            "Complete sign-in or MFA if prompted."
+        ),
         "vpn:needs-person:corp-prod",
     )
 

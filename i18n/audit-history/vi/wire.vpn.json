@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.vpn",
-  "history_sha256": "0a8a4ff4bcc933a8d314d1cf27ac03735c0f4a80d04c316043d27711969363a2",
+  "history_sha256": "e00d54253b2af6d5227ed99a56f7287228c052bc63f78763e6e3efdab7675118",
   "entries": [
     {
       "locale": "vi",
@@ -69,6 +69,27 @@
       },
       "status": "passed",
       "note": "26/26 keys; 19 prior keys unchanged vs HEAD; 7 error keys audited: {value}/{min}/{max}/{detail} and --cidr/--dns/--defer-while-active/--timeout-hours/10.0.0.0/16/VPN/IP/CIDR/launchctl verbatim; bounds >0, <={max} accurate; no bidi chars."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.vpn",
+      "source_sha256": "6f6f786fd723664e1f5d1b9b624f04710a86191aa3f52a71655dca0f86f8c4da",
+      "target_sha256": "a3096800374e673440982e2c20a99d1f41b54157436b19537dd703cbf796fee8",
+      "translator": {
+        "agent": "vpn-recovery-coder (coder, fa534ddcb1fe)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-02"
+      },
+      "auditor": {
+        "agent": "vpn-alert-design (designer, 9a6d2732dd93)",
+        "model": "openai/gpt-6.2-sol",
+        "date": "2026-12-02",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2 changed values independently audited; 24 carried keys unchanged. Natural pronoun-free Vietnamese in NFC; hồ sơ names the specific profile and authentication stays conditional."
     }
   ]
 }
