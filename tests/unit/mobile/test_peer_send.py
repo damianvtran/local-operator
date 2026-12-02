@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -2236,7 +2237,16 @@ def _role_word_scan_violations(sources: "Iterable[tuple[str, str]]") -> list[str
     (AGENTS.md, "Prove the test can still fail").
     """
     offenders: list[str] = []
+    resolver_tokens = tuple(_RESOLVER_NAMES)
     for label, source in sources:
+        # Sound prefilter: every match requires an AST Name/Attribute in
+        # `_RESOLVER_NAMES`, which must appear in raw or NFKC-normalized source.
+        if not any(tok in source for tok in resolver_tokens):
+            if source.isascii():
+                continue
+            normalized = unicodedata.normalize("NFKC", source)
+            if not any(tok in normalized for tok in resolver_tokens):
+                continue
         tree = ast.parse(source, filename=label)
         parents: dict[ast.AST, ast.AST] = {}
         for node in ast.walk(tree):
@@ -2327,6 +2337,9 @@ def test_the_role_word_scan_flags_a_disabled_vocabulary() -> None:
     allowed = "def _deliver(mod):\n    return mod.resolve_peer_target(target='x', role_words=())\n"
     assert _role_word_scan_violations([("server/request_update.py", allowed)]) == []
     assert _role_word_scan_violations([("other.py", allowed)])
+    # NFKC-equivalent Unicode identifier spelling must not evade the prefilter.
+    nfkc_missing = "def f(mod):\n    return mod.\uff52esolve_peer_target(target='x')\n"
+    assert _role_word_scan_violations([("m.py", nfkc_missing)])
 
 
 def test_a_role_word_is_refused_on_the_model_switch_path(fake_scan) -> None:

@@ -29,6 +29,7 @@ import ast
 import asyncio
 import json
 import os
+import unicodedata
 from pathlib import Path
 from typing import Any, cast
 
@@ -1005,7 +1006,14 @@ STATIC_READ_TIER = {
 def test_s63_static_read_tier_inventory_is_pinned() -> None:
     found: set[str] = set()
     for path in (REPO / "local_operator").rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: matching `approval_tier="read"` requires the Python
+        # keyword identifier `approval_tier` in raw or NFKC-normalized source.
+        if "approval_tier" not in source and (
+            source.isascii() or "approval_tier" not in unicodedata.normalize("NFKC", source)
+        ):
+            continue
+        tree = ast.parse(source)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
