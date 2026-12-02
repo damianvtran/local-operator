@@ -13157,6 +13157,12 @@ class OperatorApp(App[None]):
         # Radient Guard's passive indicator (RFC v0.9 slice L2b). Local reads
         # only (the cached membership record, then the Guard SQLite files when
         # they exist); a non-Team account returns at the first, memoised read.
+        try:
+            from local_operator.guard.work_runtime import ensure_work_runtime_sinks
+
+            ensure_work_runtime_sinks()
+        except Exception:  # noqa: BLE001 -- Guard telemetry never blocks TUI boot
+            pass
         self.set_interval(GUARD_POLL_S, self._poll_guard)
         self.call_after_refresh(self._poll_guard)
         # ALWAYS ON, and deliberately NOT the sidebar's timer: that poll is
@@ -36526,6 +36532,20 @@ class OperatorApp(App[None]):
         images = images or []
         sent = text if sent is None else sent
         named = typed or text
+        # Durable one-way Guard work seal: block new turns on a finished session.
+        if self._session is not None:
+            try:
+                from local_operator.guard.session_scope import is_session_sealed
+                from local_operator.paths import config_dir
+
+                if is_session_sealed(config_dir(), self._session.session_id):
+                    self._system_notice(
+                        "This Guard work session is finished and read-only. "
+                        "Use /new to continue in a fresh unshared session."
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                pass
         # The composer ADDRESSES a child while its page is open
         # (docs/SUBAGENT_COMPOSER.md §4): the row is painted on that page and
         # the message goes to the child, never to the conversation under it.
@@ -47016,7 +47036,7 @@ class OperatorApp(App[None]):
         elif command == "/credential":
             self._cmd_credential(arg, notice)
         elif command == "/guard":
-            self._cmd_guard()
+            self._cmd_guard(arg, notice)
         elif command == "/team":
             self._cmd_team(arg, notice, attachments)
         elif command == "/aida":
@@ -58869,28 +58889,280 @@ class OperatorApp(App[None]):
         """
         return not (self._session is None and self._setup_state)
 
-    def _cmd_guard(self) -> None:
-        """``/guard`` — the Radient Guard screen (RFC v0.9 slice L2b).
+    def _cmd_guard(self, arg: str = "", notice: NoticeFn | None = None) -> None:
+        """``/guard`` — Radient Guard consent, reports, and ``/guard work`` controls.
 
-        A modal over the transcript, never part of a turn: the session keeps
-        running underneath, and nothing here sends to it. A non-Team account
-        gets the Team card, whose one network read (trial eligibility) runs on a
-        worker thread inside the screen.
+        Subcommands:
+        - ``/guard`` — open the Guard overview / consent / report screen.
+        - ``/guard work`` — open work-session settings (teams, pause/resume, reports).
+        - ``/guard work finish`` — seal current session, run local checker, promote/upload.
+        - ``/guard work private`` — mark current session ``.guard-private`` irreversibly.
+        - ``/guard work start [<org> <team>]`` — bind a fresh work session explicitly.
+        - ``/guard work pause [<org>]`` / ``resume [<org>]`` / ``report <kind> [<org>]``.
         """
+        from local_operator.guard import surface as guard_surface
         from local_operator.paths import config_dir
+        from local_operator.server.utils import desktop_guard as _dg
         from local_operator.tui.widgets.guard_view import (
             GuardScreen,
+            GuardWorkScreen,
+            format_work_status,
             load_trial_eligibility,
+            parse_guard_work_command,
         )
 
         root = config_dir()
+        emit = notice or self._system_notice
+        verb, rest = parse_guard_work_command(arg)
 
         def _done(_result: str | None) -> None:
             self._poll_guard()
 
-        self.push_screen(
-            GuardScreen(root, eligibility_loader=lambda: load_trial_eligibility(root)),
-            _done,
+        if verb == "screen":
+            self.push_screen(
+                GuardScreen(root, eligibility_loader=lambda: load_trial_eligibility(root)),
+                _done,
+            )
+            return
+
+        if verb == "work_settings":
+            self.push_screen(GuardWorkScreen(root), _done)
+            return
+
+        if verb == "work_finish":
+            if self._session is None:
+                emit("No active session to finish.")
+                return
+            sid = self._session.session_id
+            can_answer = guard_surface.host_can_answer()
+            emit("Finished · Checking on this device.")
+
+            async def _finish_worker() -> None:
+                try:
+                    status = await asyncio.to_thread(
+                        _dg.finish_session, root, sid, can_answer=can_answer
+                    )
+                    emit(f"Guard work session: {format_work_status(status)}")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not finish Guard work session.")
+                self._poll_guard()
+
+            self.run_worker(_finish_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_private":
+            if self._session is None:
+                emit("No active session to mark private.")
+                return
+            sid = self._session.session_id
+
+            async def _private_worker() -> None:
+                try:
+                    status = await asyncio.to_thread(_dg.mark_session_private, root, sid)
+                    emit(f"Guard work session: {format_work_status(status)}")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not mark session private.")
+                self._poll_guard()
+
+            self.run_worker(_private_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_start":
+            if not rest:
+                self.push_screen(GuardWorkScreen(root), _done)
+                return
+            if self._session is None:
+                emit("No active session to bind. Open a fresh session first.")
+                return
+            if len(rest) < 2:
+                emit("Usage: /guard work start <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            sid = self._session.session_id
+            can_answer = guard_surface.host_can_answer()
+
+            async def _start_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                        ),
+                        org_ref,
+                    )
+                    scope = await asyncio.to_thread(_dg.work_scope, root, tenant)
+                    team_id = next(
+                        (
+                            t["id"]
+                            for t in scope.get("teams") or []
+                            if t["id"] == team_ref
+                            or str(t.get("name", "")).casefold() == team_ref.casefold()
+                        ),
+                        team_ref,
+                    )
+                    status = await asyncio.to_thread(
+                        _dg.bind_session,
+                        root,
+                        sid,
+                        tenant,
+                        team_id,
+                        can_answer=can_answer,
+                    )
+                    emit(
+                        f"Bound work session to {status.get('org_name') or tenant} / "
+                        f"{status.get('team_name') or team_id}."
+                    )
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not bind Guard work session.")
+                self._poll_guard()
+
+            self.run_worker(_start_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_toggle":
+            if len(rest) < 2:
+                emit("Usage: /guard work toggle <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            can_answer = guard_surface.host_can_answer()
+
+            async def _toggle_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                        ),
+                        org_ref,
+                    )
+                    scope = await asyncio.to_thread(_dg.work_scope, root, tenant)
+                    team_id = next(
+                        (
+                            t["id"]
+                            for t in scope.get("teams") or []
+                            if t["id"] == team_ref
+                            or str(t.get("name", "")).casefold() == team_ref.casefold()
+                        ),
+                        team_ref,
+                    )
+                    selected = list(scope.get("selected_team_ids") or [])
+                    if team_id in selected:
+                        selected = [item for item in selected if item != team_id]
+                    else:
+                        selected.append(team_id)
+                    updated = await asyncio.to_thread(
+                        _dg.update_work_scope,
+                        root,
+                        tenant,
+                        selected,
+                        can_answer=can_answer,
+                    )
+                    count = len(updated.get("selected_team_ids") or [])
+                    emit(f"Updated work team selection ({count} selected).")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not update Guard work team selection.")
+                self._poll_guard()
+
+            self.run_worker(_toggle_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb in ("work_pause", "work_resume"):
+            can_answer = guard_surface.host_can_answer()
+            if verb == "work_pause":
+                emit("Pausing… · Confirming that the host has stopped new sends.")
+
+            async def _pause_resume_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = rest[0] if rest else (states[0].tenant if len(states) == 1 else "")
+                    if not tenant:
+                        emit(f"Usage: /guard work {verb.removeprefix('work_')} <org>")
+                        return
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                        ),
+                        tenant,
+                    )
+                    if verb == "work_pause":
+                        await asyncio.to_thread(_dg.pause_work_scope, root, tenant)
+                        emit("Work-session sharing paused; pending queue discarded.")
+                    else:
+                        await asyncio.to_thread(
+                            _dg.resume_work_scope, root, tenant, can_answer=can_answer
+                        )
+                        emit("Work-session sharing resumed for future work sessions.")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not update Guard work sharing state.")
+                self._poll_guard()
+
+            self.run_worker(_pause_resume_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_report":
+            if not rest:
+                emit(
+                    "Usage: /guard work report "
+                    "<credential_exposure|excessive_guardrail|other> [org]"
+                )
+                return
+            kind = rest[0]
+            can_answer = guard_surface.host_can_answer()
+
+            async def _report_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = (
+                        rest[1] if len(rest) > 1 else (states[0].tenant if len(states) == 1 else "")
+                    )
+                    if not tenant:
+                        emit("Specify an organization: /guard work report <kind> <org>")
+                        return
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                        ),
+                        tenant,
+                    )
+                    receipt = await asyncio.to_thread(
+                        _dg.send_report,
+                        root,
+                        tenant,
+                        kind,
+                        can_answer=can_answer,
+                        surface_name="tui",
+                    )
+                    emit(f"Guard report sent ({kind}, receipt {receipt['receipt_id']}).")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not send Guard report.")
+
+            self.run_worker(_report_worker(), exclusive=True, group="guard-work")
+            return
+
+        emit(
+            "Usage: /guard [work | work start <org> <team> | work toggle <org> <team> | "
+            "work finish | work private | work pause [org] | work resume [org] | "
+            "work report <kind> [org]]"
         )
 
     def _poll_guard(self) -> None:
@@ -58904,9 +59176,14 @@ class OperatorApp(App[None]):
             from local_operator.guard import surface as guard_surface
             from local_operator.guard.consent import GuardConsentHost
             from local_operator.guard.reports import GuardReports
+            from local_operator.guard.session_scope import (
+                SessionScopeError,
+                get_session_guard_status,
+            )
             from local_operator.paths import config_dir
             from local_operator.tui.widgets.guard_view import (
                 badge_text,
+                format_work_status,
                 notice_text,
                 receipt_text,
             )
@@ -58918,7 +59195,20 @@ class OperatorApp(App[None]):
             states = guard_surface.org_states(root)
             known = {s.tenant for s in states}
             drafts = [d for d in GuardReports(root).drafts() if d.tenant in known]
-            self._assert_guard_badge(badge_text(states, reports_waiting=len(drafts)))
+            badge_kind = guard_surface.badge_kind(states, reports_waiting=len(drafts))
+            badge = badge_text(states, reports_waiting=len(drafts))
+            if badge_kind not in ("waiting", "report_waiting", "sharing_pending"):
+                session = self._session
+                if session is not None:
+                    try:
+                        session_status = get_session_guard_status(root, session.session_id)
+                    except SessionScopeError:
+                        session_status = None
+                    if session_status is not None and (
+                        session_status.get("share_state") != "unshared" or badge_kind == "sharing"
+                    ):
+                        badge = f"Guard · {format_work_status(session_status)}"
+            self._assert_guard_badge(badge)
             # The C6 line announces an org turning Guard ON; a widening is said
             # by the badge ("new items waiting") alone, never by this sentence.
             waiting = [s for s in states if s.state == guard_surface.STATE_WAITING]

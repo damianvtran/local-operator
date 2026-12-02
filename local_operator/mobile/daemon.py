@@ -10539,6 +10539,28 @@ def build_app(daemon: MobileDaemon):
             if op == "prompt" and entry is None and _durable_user_session_dir(session_id) is None:
                 raise KeyError(session_id)
             validate_control_frame({"op": op, "session_id": session_id, **body})
+            if op not in (
+                "child_status",
+                "interrupt",
+                "cancel",
+                "cancel_job",
+                "child_pause",
+                "child_recall",
+                "supplement_cancel",
+            ):
+                from local_operator.guard.session_scope import is_session_sealed
+
+                if is_session_sealed(relay_root, session_id):
+                    return JSONResponse(
+                        {
+                            "error": (
+                                "This Guard work session is finished and read-only. "
+                                "Start a new session to continue."
+                            ),
+                            "code": "session_guard_sealed",
+                        },
+                        status_code=409,
+                    )
             if op in CHILD_OPS:
                 # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
                 # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on

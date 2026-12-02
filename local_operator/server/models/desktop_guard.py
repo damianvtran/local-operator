@@ -287,6 +287,104 @@ class GuardConsentAnswer(BaseModel):
     tenant: str
 
 
+# ---------------------------------------------------------------------------
+# C4 work-only scope, session controls, and deliberate one-shot reports
+# ---------------------------------------------------------------------------
+
+LocalCheckerStatusName = Literal["deterministic", "local_llm", "unavailable"]
+WorkTeamSourceName = Literal["org", "local"]
+SessionShareStateName = Literal[
+    "unshared",
+    "eligible",
+    "checking",
+    "queued",
+    "shared",
+    "not_shared",
+    "private",
+]
+ReportKindName = Literal["credential_exposure", "excessive_guardrail", "other"]
+
+
+class GuardWorkTeam(BaseModel):
+    """One selectable team for a Guard org work-scope picker."""
+
+    id: str
+    name: str
+    source: WorkTeamSourceName
+    assigned_tenant_id: str | None = None
+    needs_reselect: bool = False
+
+
+class GuardWorkScope(BaseModel):
+    """``GET /v1/desktop/guard/work-scope?tenant_id=...`` (frozen C4 desktop contract)."""
+
+    tenant_id: str
+    available: bool
+    unavailable_reason: str | None = None
+    paused: bool = False
+    policy_gen: int = 1
+    selected_team_ids: list[str] = Field(default_factory=list)
+    teams: list[GuardWorkTeam] = Field(default_factory=list)
+    local_checker_status: LocalCheckerStatusName = "deterministic"
+
+
+class GuardWorkScopeUpdateRequest(BaseModel):
+    """``PUT /v1/desktop/guard/work-scope``."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    tenant_id: str = Field(min_length=1, max_length=128)
+    team_ids: list[str] = Field(default_factory=list)
+
+
+class GuardTenantRequest(BaseModel):
+    """``POST /v1/desktop/guard/work-scope/(pause|resume)``."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    tenant_id: str = Field(min_length=1, max_length=128)
+
+
+class GuardReportSendRequest(BaseModel):
+    """``POST /v1/desktop/guard/reports/send``: deliberate settings-only one-shot report."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    tenant_id: str = Field(min_length=1, max_length=128)
+    kind: ReportKindName
+
+
+class GuardReportSendResult(BaseModel):
+    """Server receipt for a deliberate settings-only one-shot signed report."""
+
+    receipt_id: str
+    action_id: str
+    digest: str
+    committed_at: str = ""
+    tenant_id: str
+    kind: ReportKindName
+
+
+class GuardSessionScope(BaseModel):
+    """``GET /v1/desktop/guard/sessions/{session_id}`` and session write responses."""
+
+    session_id: str
+    bound: bool
+    tenant_id: str | None = None
+    org_name: str | None = None
+    team_id: str | None = None
+    team_name: str | None = None
+    private: bool = False
+    temporary: bool = False
+    sealed: bool = False
+    share_state: SessionShareStateName = "unshared"
+
+
+class GuardSessionBindRequest(BaseModel):
+    """``POST /v1/desktop/guard/sessions/{session_id}/bind``."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    tenant_id: str = Field(min_length=1, max_length=128)
+    team_id: str = Field(min_length=1, max_length=128)
+
+
 __all__ = [
     "GuardBadge",
     "GuardConsentAcceptRequest",
@@ -303,9 +401,21 @@ __all__ = [
     "GuardPrompt",
     "GuardReportDiscardResult",
     "GuardReportDraft",
+    "GuardReportSendRequest",
+    "GuardReportSendResult",
     "GuardRevokeResult",
+    "GuardSessionBindRequest",
+    "GuardSessionScope",
     "GuardShareAgainResult",
     "GuardStatus",
+    "GuardTenantRequest",
+    "GuardWorkScope",
+    "GuardWorkScopeUpdateRequest",
+    "GuardWorkTeam",
+    "LocalCheckerStatusName",
     "OrgStateName",
+    "ReportKindName",
     "ScopeName",
+    "SessionShareStateName",
+    "WorkTeamSourceName",
 ]

@@ -60,7 +60,7 @@
   "tui.guard.report_body": "Only the kind of report is sent. Nothing from your work is attached. {org} admins see only how many of each kind were sent.",
   "tui.guard.button_send_report": "Send report",
   "tui.guard.button_discard": "Discard",
-  "tui.guard.report_confirmed": "{kind}: saved on this computer, not sent. Sending reports isn't live yet. When it is, Guard asks you once more before sending it to {org}.",
+  "tui.guard.report_confirmed": "{kind}: saved on this computer, not sent. Open /guard work to send a deliberate one-shot report — Guard asks you once more before sending it to {org}.",
   "tui.guard.report_discarded": "Report discarded: {kind}. Nothing was sent.",
   "tui.guard.card_title": "Radient Guard is part of Radient Team",
   "tui.guard.card_body": "Radient Team is for software factories, consulting teams and knowledge work done as a team. Agents share context and hand work between people, and Guard gives admins guardrail stats from members who opt in.",

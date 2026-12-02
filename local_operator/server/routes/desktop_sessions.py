@@ -4554,6 +4554,19 @@ async def child_message(session_id: str, child_id: str, body: ChildMessage, requ
     first admission rather than steering the child twice.
     """
     async with errors(request):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
         pool = host(request)
         session_cm = (
             pool.session(session_id, join_warm=True)
@@ -5309,6 +5322,20 @@ async def prompt(session_id: str, body: Prompt, request: Request):
     # announcement is the first thing the handler does, and it must not be the
     # one step that answers a bare 500 (review round 1, R6-note).
     async with errors(request):
+        # Durable one-way Guard work seal: refuse new turns before announcing admission.
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
         announced = await host(request).announce_admission(
             session_id, request_id=body.request_id, mode=body.mode
         )
@@ -5683,6 +5710,32 @@ async def command(session_id: str, body: Command, request: Request):
         # — the `/mcp logout` / `/login openai` class where a control was accepted
         # as a message while the route would still have run it.
         raise HTTPException(422, refusal)
+    if spec.name not in (
+        "guard",
+        "help",
+        "session",
+        "new",
+        "fork",
+        "status",
+        "cost",
+        "context",
+        "exit",
+        "quit",
+        "export",
+    ):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
     pool = host(request)
     async with errors(request), pool.session(session_id) as bridge:
         receipt_key = session_id + ":" + body.request_id
@@ -6382,6 +6435,19 @@ async def answer(session_id: str, body: Answer, request: Request):
     # ``answer_gate`` is the only consumer; the queued-ask branch below answers
     # from the ask log and is not subject to it.
     deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
+    from local_operator.guard.session_scope import is_session_sealed
+
+    if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+        raise HTTPException(
+            409,
+            {
+                "code": "session_guard_sealed",
+                "text": (
+                    "This Guard work session is finished and read-only. "
+                    "Start a new session to continue."
+                ),
+            },
+        )
     # A queued ask is addressed by durable ID, not by the display epoch. Its
     # control transport must remain usable when an older owner's canonical
     # snapshot exceeds the line limit; the pool still owns lookup and retirement.
@@ -7697,18 +7763,32 @@ async def supplement_steer(
     non-blank) and again by the runtime's dispatch, which is the owner of the
     spend this op authorises.
     """
-    async with errors(request), host(request).session(session_id) as bridge:
-        assert bridge.remote is not None
-        outcome = await _supplement_receipt(
-            bridge.remote,
-            session_id=session_id,
-            op="steer",
-            anchor=body.anchor,
-            job=job,
-            text=body.text,
-        )
-        _bump_list_epoch(host(request))
-        return reply(outcome)
+    async with errors(request):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
+        async with host(request).session(session_id) as bridge:
+            assert bridge.remote is not None
+            outcome = await _supplement_receipt(
+                bridge.remote,
+                session_id=session_id,
+                op="steer",
+                anchor=body.anchor,
+                job=job,
+                text=body.text,
+            )
+            _bump_list_epoch(host(request))
+            return reply(outcome)
 
 
 @router.post(
@@ -7728,13 +7808,27 @@ async def supplement_restart(
     ``supplement_cancel`` for the family's authorisation, response policy and
     refusals, and ``SupplementReceipt`` for the vocabulary.
     """
-    async with errors(request), host(request).session(session_id) as bridge:
-        assert bridge.remote is not None
-        outcome = await _supplement_receipt(
-            bridge.remote, session_id=session_id, op="restart", anchor=body.anchor, job=job
-        )
-        _bump_list_epoch(host(request))
-        return reply(outcome)
+    async with errors(request):
+        from local_operator.guard.session_scope import is_session_sealed
+
+        if is_session_sealed(request.app.state.config_manager.config_dir, session_id):
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_guard_sealed",
+                    "text": (
+                        "This Guard work session is finished and read-only. "
+                        "Start a new session to continue."
+                    ),
+                },
+            )
+        async with host(request).session(session_id) as bridge:
+            assert bridge.remote is not None
+            outcome = await _supplement_receipt(
+                bridge.remote, session_id=session_id, op="restart", anchor=body.anchor, job=job
+            )
+            _bump_list_epoch(host(request))
+            return reply(outcome)
 
 
 @router.post(

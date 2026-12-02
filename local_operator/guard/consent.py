@@ -54,16 +54,20 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
 logger = logging.getLogger(__name__)
 
-#: Generation 2 adds ``prompts.claim`` (the per-claim token, L2a security S-6).
-#: A generation-1 file is migrated in place on open (one ``ALTER TABLE``); any
-#: other generation is refused as damaged, as before.
+#: The ordinary store still creates/upgrades to generation 2 (``prompts.claim``).
+#: Namespaced schemas require a trusted observation; generation 4 adds bound stops
+#: without associating any previously saved stop with an epoch.
 GUARD_CONSENT_SCHEMA_VERSION: Final = 2
+_NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS: Final = 3
+_NAMESPACE_SCHEMA_VERSION: Final = 4
+_SQLITE_MAX_INTEGER: Final = (1 << 63) - 1
+_NAMESPACE_WRITER_UNAVAILABLE: Final = "guard_namespace_writer_unavailable"
 
 #: The scopes the RFC defines (§15.4' C4). An offer naming another is refused:
 #: a scope this build cannot describe to the member cannot be consented to.
@@ -78,15 +82,11 @@ SCOPES: Final = frozenset(
         "admin_share",
     }
 )
-#: Scopes this build REFUSES to queue even though the RFC defines them (copy
-#: review round 1, C1). Their revoke confirm must state how long backup copies
-#: of the deleted step-by-step timing survive (RFC §5.4: "cannot render before
-#: G2 records X"), and X is not measured yet. An offer naming either is refused
-#: whole (``guard_scope_unavailable``) rather than trimmed: the grant is signed
-#: over exactly the offered scopes and terms digest, so a client-side subset
-#: would be a grant the server never offered. Lift an entry only together with
-#: :data:`guard.surface.BACKUP_DAYS` (the measured X) and the revoke copy.
-UNMEASURED_SCOPES: Final = frozenset({"trace_detail", "admin_share"})
+#: Scopes temporarily gated pending G2 backup retention measurement.
+#: ``BACKUP_DAYS = 31`` is verified (2026-11-27 Atlas policy) and both
+#: ``trace_detail`` and ``admin_share`` are now wired end-to-end under C4
+#: work-only authority, so no RFC scope remains unmeasured.
+UNMEASURED_SCOPES: Final = frozenset()
 #: ``reason`` values (§5.2.1). ``widened`` is the only one that offers
 #: ``added_scopes`` alone.
 REASONS: Final = frozenset(
@@ -250,6 +250,9 @@ class PromptRow:
     #: unclaimed). Not part of :meth:`immutable`: it says who is answering, not
     #: what the member was asked, so it never moves the digest.
     claim: str = ""
+    #: Local prompt identity only, not a write precondition or part of the
+    #: grant signature. A legacy prompt remains NULL, even after a baseline.
+    namespace_epoch: int | None = None
 
     @property
     def widening(self) -> bool:
@@ -272,7 +275,13 @@ class PromptRow:
     def digest(self) -> str:
         """The digest of the queued row: what a typed desktop card binds (§5.2.2)."""
 
-        return _digest(self.immutable())
+        fields = self.immutable()
+        if self.namespace_epoch is not None:
+            # A restored namespace can repeat the same revision, terms and
+            # revocation generation. An answer/card from before the reset must
+            # not match the new prompt, even when those values all repeat.
+            fields["namespace_epoch"] = self.namespace_epoch
+        return _digest(fields)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +318,32 @@ _DDL: Final = (
     " at REAL NOT NULL)",
 )
 
+_NAMESPACE_DDL: Final = (
+    "CREATE TABLE guard_namespace ("
+    " id INTEGER PRIMARY KEY CHECK (id = 1),"
+    " epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch >= 1),"
+    " reset_pending INTEGER NOT NULL CHECK (reset_pending IN (0, 1)))"
+)
+# An explicit stop can precede any local grant. Keep its action separate from
+# consent evidence; legacy pending consents have no binding and are never stamped.
+_BOUND_STOP_DDL: Final = (
+    "CREATE TABLE guard_pending_revokes (tenant TEXT PRIMARY KEY NOT NULL,"
+    " epoch INTEGER NOT NULL CHECK (typeof(epoch) = 'integer' AND epoch >= 1),"
+    " action_id TEXT NOT NULL)"
+)
+
+
+@dataclass(frozen=True)
+class _NamespaceState:
+    epoch: int
+    pending: bool
+
+
+@dataclass(frozen=True)
+class _BoundRevoke:
+    epoch: int
+    action_id: str
+
 
 class GuardConsentStore:
     """The queue and the sticky state. Every method opens one short connection.
@@ -343,39 +378,59 @@ class GuardConsentStore:
                 raise GuardConsentRefused(
                     "consent_store_damaged", "the Guard consent store is not a database"
                 ) from exc
-            if existed and version == 1:
-                # Generation 1 (L2a) -> 2: the per-claim token column. Additive
-                # and NULL for every existing row, which reads as "unclaimed".
-                # The version is re-read UNDER the write lock (L2b review round 2,
-                # R2-1): several ``lop`` sessions open the store at the first
-                # boundary after an upgrade, and one that read 1 before another
-                # migrated would otherwise ALTER an already-migrated table and
-                # raise an untyped ``duplicate column name``.
+            if version in (0, 1, _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS):
                 conn.execute("BEGIN IMMEDIATE")
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version == 1:
-                    conn.execute("ALTER TABLE prompts ADD COLUMN claim TEXT")
-                    conn.execute(f"PRAGMA user_version = {GUARD_CONSENT_SCHEMA_VERSION}")
+                # Re-read under the write lock: another lop process may have
+                # initialized or upgraded the file while we waited (L2b R2-1).
+                before = version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0 and not existed:
+                    for statement in _DDL:
+                        conn.execute(statement)
                     version = GUARD_CONSENT_SCHEMA_VERSION
+                elif version == 1:
+                    conn.execute("ALTER TABLE prompts ADD COLUMN claim TEXT")
+                    version = GUARD_CONSENT_SCHEMA_VERSION
+                elif version == _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS:
+                    conn.execute(_BOUND_STOP_DDL)
+                    version = _NAMESPACE_SCHEMA_VERSION
+                if version != before:
+                    conn.execute(f"PRAGMA user_version = {version}")
                 conn.execute("COMMIT")
-            if existed and version != GUARD_CONSENT_SCHEMA_VERSION:
+            if version not in (GUARD_CONSENT_SCHEMA_VERSION, _NAMESPACE_SCHEMA_VERSION):
                 raise GuardConsentRefused(
                     "consent_store_damaged",
                     "the Guard consent store has an unknown schema generation; refusing it",
                 )
-            if not version:
-                conn.execute("BEGIN IMMEDIATE")
-                # Same race as the migration (R2-1): a concurrent first open may
-                # have created the schema while this one waited on the lock.
-                if not conn.execute("PRAGMA user_version").fetchone()[0]:
-                    for statement in _DDL:
-                        conn.execute(statement)
-                    conn.execute(f"PRAGMA user_version = {GUARD_CONSENT_SCHEMA_VERSION}")
-                conn.execute("COMMIT")
         except BaseException:
             conn.close()
             raise
         return conn
+
+    @staticmethod
+    def _namespace(conn: sqlite3.Connection) -> _NamespaceState | None:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == GUARD_CONSENT_SCHEMA_VERSION:
+            return None
+        if version != _NAMESPACE_SCHEMA_VERSION:
+            # A schema transition between connect() and BEGIN is not legacy permission.
+            raise GuardConsentRefused("consent_store_damaged", "unknown Guard namespace schema")
+        row = conn.execute(
+            "SELECT epoch, reset_pending FROM guard_namespace WHERE id = 1"
+        ).fetchone()
+        if row is None or type(row[0]) is not int or row[0] < 1 or row[1] not in (0, 1):
+            # The first observation and namespace schema commit together. A
+            # namespaced store without a valid row cannot use the legacy writers.
+            raise GuardConsentRefused("consent_store_damaged", "invalid Guard namespace state")
+        return _NamespaceState(row[0], bool(row[1]))
+
+    def _has_namespace(self) -> bool:
+        if not self.exists():
+            return False
+        conn = self.connect()
+        try:
+            return self._namespace(conn) is not None
+        finally:
+            conn.close()
 
 
 def _row(row: sqlite3.Row) -> PromptRow:
@@ -394,6 +449,7 @@ def _row(row: sqlite3.Row) -> PromptRow:
         approval_id=row["approval_id"],
         mirror_seq=int(row["mirror_seq"]),
         claim=str(row["claim"] or ""),
+        namespace_epoch=row["namespace_epoch"] if "namespace_epoch" in row.keys() else None,
     )
 
 
@@ -409,13 +465,35 @@ class GuardTransport(Protocol):
 
     def guard_grant(self, envelope: Mapping[str, Any]) -> dict[str, Any]: ...
 
-    def guard_revoke(self, tenant_id: str) -> dict[str, Any]: ...
+    def guard_revoke(
+        self, tenant_id: str, *, namespace_epoch: int | None = None
+    ) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True)
+class _AuthenticatedNamespaceStatus:
+    """Internal input, only from a successful authenticated Team status read.
+
+    The future adapter must check the account/deployment owns this config root
+    before constructing this value. An error or no authenticated read is None.
+    This local candidate intentionally does not wire a runtime status adapter.
+    """
+
+    epoch: object = None
+
+
+@dataclass(frozen=True)
+class _NamespaceAdmission:
+    """A status answer that may queue an offer, not authority to grant or send."""
+
+    epoch: int
+    store: Path
 
 
 @dataclass(frozen=True)
 class OfferOutcome:
     """``queued`` | ``duplicate`` | ``suppressed_sticky`` | ``suppressed_declined_scopes``
-    | ``superseded_by_newer`` | ``already_consented``."""
+    | ``superseded_by_newer`` | ``already_consented`` | ``namespace_unavailable``."""
 
     status: str
     row: PromptRow | None = None
@@ -426,7 +504,7 @@ class AcceptOutcome:
     """``granted`` | ``refused`` (not admitted, or another answer holds the row;
     nothing sent) | ``failed`` (sent, refused by the server or unreachable; the row
     stays pending) | ``revoked_first`` (a Console or local revoke won the race) |
-    ``revoked`` (:meth:`GuardConsentHost.revoke` reached the server)."""
+    ``revoked`` (:meth:`GuardConsentHost.revoke` settled under its wire contract)."""
 
     status: str
     code: str = ""
@@ -461,6 +539,139 @@ class GuardConsentHost:
     def store(self) -> GuardConsentStore:
         return self._store
 
+    # -- namespace recovery (§16′ 5(d)/(e); not connected to check_point) -----
+
+    def _observe_namespace(
+        self, status: _AuthenticatedNamespaceStatus | None
+    ) -> _NamespaceAdmission | None:
+        """Accept only a valid baseline/current epoch; a higher one must finish cleanup first."""
+
+        epoch = status.epoch if isinstance(status, _AuthenticatedNamespaceStatus) else None
+        if type(epoch) is not int or not 1 <= epoch <= _SQLITE_MAX_INTEGER:
+            return None  # Before even opening a store or reaching a reset dependency.
+        try:
+            conn = self._store.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                state = self._store._namespace(conn)
+                if state is None:
+                    # Keep the ordinary v1→v2 path and its legacy rows intact.
+                    # A baseline does not prove which epoch an old row belongs to.
+                    conn.execute(_NAMESPACE_DDL)
+                    conn.execute(_BOUND_STOP_DDL)
+                    conn.execute("ALTER TABLE prompts ADD COLUMN namespace_epoch INTEGER")
+                    conn.execute(
+                        "INSERT INTO guard_namespace (id, epoch, reset_pending) VALUES (1, ?, 0)",
+                        (epoch,),
+                    )
+                    conn.execute(f"PRAGMA user_version = {_NAMESPACE_SCHEMA_VERSION}")
+                elif epoch < state.epoch:
+                    return None
+                elif epoch > state.epoch:
+                    conn.execute(
+                        "UPDATE guard_namespace SET epoch = ?, reset_pending = 1 WHERE id = 1",
+                        (epoch,),
+                    )
+                    state = _NamespaceState(epoch, True)
+                # The pending marker MUST survive a crash independently of any
+                # cleanup write, including writes to the consent database itself.
+                conn.execute("COMMIT")
+            finally:
+                conn.close()
+            if state is not None and state.pending and not self._reconcile_namespace(epoch):
+                return None
+        except Exception:  # noqa: BLE001 -- neither a partial reset nor a damaged store can admit
+            logger.warning("guard namespace observation could not be applied")
+            return None
+        return _NamespaceAdmission(epoch, self._store.path)
+
+    def _reconcile_namespace(self, epoch: int) -> bool:
+        from local_operator.guard.producers import GuardProducers
+
+        # S-5 lock order: never acquire ``handoff_lock`` while holding a
+        # ``consent.sqlite3`` write transaction. ``reset_pending = 1`` is
+        # already durably committed, so no uploader or Finish can promote
+        # records while we purge v2 state and bump work-scope policy_gen first.
+        try:
+            from local_operator.guard.v2_queue import GuardV2Queue
+            from local_operator.guard.work_runtime import discard_all_buffers
+            from local_operator.guard.work_scope import WorkScopeStore
+
+            discard_all_buffers(self._config_dir)
+            GuardV2Queue(self._config_dir).purge()
+            WorkScopeStore(self._config_dir).bump_all_policy_gens()
+        except ImportError:
+            pass
+
+        conn = self._store.connect()
+        try:
+            # Serialize reconciliation across processes without holding a lock
+            # through any HTTP, key-store, or handoff-lock operation.
+            conn.execute("BEGIN IMMEDIATE")
+            state = self._store._namespace(conn)
+            if state is None or state.epoch != epoch:
+                return False
+            if not state.pending:
+                return True
+            denied = self._retire_namespace_mirrors(conn)
+            GuardProducers(self._config_dir, install_sinks=False).namespace_reset()
+            for row in denied:
+                if row.widening:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO declined_scopes VALUES (?, ?, ?)",
+                        [(row.tenant, scope, self._clock()) for scope in row.asked_scopes],
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sticky VALUES (?, ?, 'local', ?)",
+                        (row.tenant, STICKY_DECLINED, self._clock()),
+                    )
+            conn.execute(
+                "INSERT OR IGNORE INTO sticky (tenant, state, origin, at)"
+                " SELECT tenant, ?, 'local', ? FROM consents WHERE state = 'revoke_pending'",
+                (STICKY_REVOKED, self._clock()),
+            )
+            # Quarantine undelivered actions, not server receipts. Bound stops
+            # also keep their original epoch in guard_pending_revokes, even
+            # without a prior consent row. They cannot replay or be re-stamped.
+            conn.execute(
+                "UPDATE consents SET state = 'revoke_reset_unverified'"
+                " WHERE state = 'revoke_pending'"
+            )
+            conn.execute("DELETE FROM consents WHERE state IN ('live', 'device_revoked')")
+            conn.execute("DELETE FROM prompts")
+            conn.execute("DELETE FROM notices WHERE shown = 0 AND kind IN ('grant', 'widen')")
+            # Keep the install identity/key but forget its old server enrolment.
+            conn.execute("UPDATE install SET enrolled = 0 WHERE id = 1")
+            conn.execute("UPDATE guard_namespace SET reset_pending = 0 WHERE id = 1")
+            conn.execute("COMMIT")
+        finally:
+            # Closing an unfinished SQLite transaction rolls it back. The prior
+            # committed pending marker survives; the other files are idempotent.
+            conn.close()
+        return True
+
+    def _retire_namespace_mirrors(self, conn: sqlite3.Connection) -> list[PromptRow]:
+        from local_operator.guard import consent_op
+
+        denied: list[PromptRow] = []
+        for found in conn.execute("SELECT * FROM prompts WHERE approval_id != ''").fetchall():
+            row = _row(found)
+            if consent_op._retire_reset_mirror(self._config_dir, row.approval_id) and (
+                row.state == PROMPT_PENDING
+            ):
+                # Desktop may already have accepted a human deny that has not
+                # folded into SQLite. Do not lose that local decision on reset.
+                denied.append(row)
+        return denied
+
+    def _offer_for_namespace(
+        self, admission: _NamespaceAdmission | None, offer: ConsentOffer
+    ) -> OfferOutcome:
+        if admission is None:
+            return OfferOutcome("namespace_unavailable")
+        return self.offer(offer, _namespace=admission)
+
     # -- reads -------------------------------------------------------------
 
     def pending(self) -> list[PromptRow]:
@@ -468,6 +679,10 @@ class GuardConsentHost:
             return []
         conn = self._store.connect()
         try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is not None and state.pending:
+                return []
             rows = conn.execute(
                 "SELECT * FROM prompts WHERE state = ? ORDER BY created_at", (PROMPT_PENDING,)
             ).fetchall()
@@ -480,6 +695,10 @@ class GuardConsentHost:
             return None
         conn = self._store.connect()
         try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is not None and state.pending:
+                return None
             found = conn.execute(
                 "SELECT * FROM prompts WHERE tenant = ? AND collection_rev = ?",
                 (tenant, collection_rev),
@@ -499,6 +718,10 @@ class GuardConsentHost:
             return None
         conn = self._store.connect()
         try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is not None and state.pending:
+                return None
             found = conn.execute("SELECT * FROM consents WHERE tenant = ?", (tenant,)).fetchone()
             if found is None:
                 return None
@@ -518,6 +741,10 @@ class GuardConsentHost:
             return []
         conn = self._store.connect()
         try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is not None and state.pending:
+                return []
             sql = "SELECT * FROM notices" + (" WHERE shown = 0" if unshown_only else "")
             return [
                 {
@@ -533,26 +760,74 @@ class GuardConsentHost:
         finally:
             conn.close()
 
+    def observed_namespace_epoch(self) -> int | None:
+        """The cleanly observed namespace epoch (>= 1), else ``None``."""
+
+        if not self._store.exists():
+            return None
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is None or state.pending:
+                return None
+            return state.epoch
+        finally:
+            conn.close()
+
+    def namespace_reset_pending(self) -> bool:
+        """True iff a namespace reset was observed and cleanup has not finished."""
+
+        if not self._store.exists():
+            return False
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            return state is not None and state.pending
+        finally:
+            conn.close()
+
     def live_consents(self) -> list[dict[str, Any]]:
         """Consents in state ``live`` ONLY, with the revision the member was shown.
 
-        Slice L3's producers run only for these. ``revoke_pending`` is a STOPPED
-        state (carried precondition N-3): the member already asked to stop, so
-        nothing more may be collected or sent while the revoke is undelivered.
-        ``revocation_gen`` comes from the accepted prompt row -- the value the
-        grant signed -- because the ``consents`` row does not carry it.
+        Slice L3's producers and C4 work-only runtime run only for these.
+        ``revoke_pending`` is a STOPPED state (carried precondition N-3): the
+        member already asked to stop, so nothing more may be collected or sent
+        while the revoke is undelivered. ``revocation_gen`` and
+        ``namespace_epoch`` come from the accepted prompt row -- the values the
+        grant signed -- because the ``consents`` row does not carry them.
+
+        When a namespace epoch is observed, ONLY consents granted in the current
+        clean epoch are returned (legacy un-epoched consents and any consent
+        while ``reset_pending`` is set are excluded).
         """
 
         if not self._store.exists():
             return []
         conn = self._store.connect()
         try:
-            rows = conn.execute(
-                "SELECT c.tenant, c.collection_rev, c.scopes, c.granted_at,"
-                " p.revocation_gen FROM consents c JOIN prompts p"
-                " ON p.tenant = c.tenant AND p.collection_rev = c.collection_rev"
-                " WHERE c.state = 'live' ORDER BY c.tenant"
-            ).fetchall()
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if state is not None and state.pending:
+                return []
+            if state is None:
+                rows = conn.execute(
+                    "SELECT c.tenant, c.collection_rev, c.scopes, c.granted_at,"
+                    " p.revocation_gen, NULL AS namespace_epoch"
+                    " FROM consents c JOIN prompts p"
+                    " ON p.tenant = c.tenant AND p.collection_rev = c.collection_rev"
+                    " WHERE c.state = 'live' ORDER BY c.tenant"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT c.tenant, c.collection_rev, c.scopes, c.granted_at,"
+                    " p.revocation_gen, p.namespace_epoch"
+                    " FROM consents c JOIN prompts p"
+                    " ON p.tenant = c.tenant AND p.collection_rev = c.collection_rev"
+                    " WHERE c.state = 'live' AND p.namespace_epoch = ? ORDER BY c.tenant",
+                    (state.epoch,),
+                ).fetchall()
             return [
                 {
                     "tenant": r["tenant"],
@@ -560,6 +835,9 @@ class GuardConsentHost:
                     "revocation_gen": int(r["revocation_gen"]),
                     "scopes": tuple(json.loads(r["scopes"])),
                     "granted_at": float(r["granted_at"]),
+                    "namespace_epoch": (
+                        int(r["namespace_epoch"]) if r["namespace_epoch"] is not None else None
+                    ),
                 }
                 for r in rows
             ]
@@ -600,7 +878,7 @@ class GuardConsentHost:
             conn.close()
         return None if found is None else str(found["install_id"])
 
-    def observe_device_revoked(self) -> None:
+    def observe_device_revoked(self, *, namespace_epoch: int | None = None) -> None:
         """The server refused this install's key as ``guard_device_revoked``.
 
         A device revoke (Console "remove computer", agent-server A2
@@ -627,6 +905,10 @@ class GuardConsentHost:
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            state = self._store._namespace(conn)
+            expected = None if namespace_epoch is None else _NamespaceState(namespace_epoch, False)
+            if state != expected:
+                return  # A legacy or stale-epoch reply cannot retire a key for this namespace.
             found = conn.execute("SELECT install_id FROM install WHERE id = 1").fetchone()
             conn.execute("UPDATE install SET enrolled = 0 WHERE id = 1")
             conn.execute("UPDATE consents SET state = 'device_revoked' WHERE state = 'live'")
@@ -646,7 +928,7 @@ class GuardConsentHost:
             logger.info("guard could not delete a removed install key; it is unusable anyway")
         logger.info("guard install key was removed on the server; sharing stopped")
 
-    def observe_console_revoke(self, tenant: str) -> None:
+    def observe_console_revoke(self, tenant: str, *, namespace_epoch: int | None = None) -> None:
         """An ingest refusal said a revoke landed first (Console or another surface).
 
         Same transition as a stale-``revocation_gen`` grant refusal (§5.2.6):
@@ -663,7 +945,10 @@ class GuardConsentHost:
         finally:
             conn.close()
         if found is not None:
-            self._observe_console_revoke(_row(found))
+            row = _row(found)
+            if namespace_epoch is not None and row.namespace_epoch != namespace_epoch:
+                return
+            self._observe_console_revoke(row)
 
     def mark_notice_shown(self, notice_id: int) -> None:
         self._exec("UPDATE notices SET shown = 1 WHERE id = ?", (notice_id,))
@@ -705,7 +990,9 @@ class GuardConsentHost:
 
     # -- offer -------------------------------------------------------------
 
-    def offer(self, offer: ConsentOffer) -> OfferOutcome:
+    def offer(
+        self, offer: ConsentOffer, *, _namespace: _NamespaceAdmission | None = None
+    ) -> OfferOutcome:
         """Queue ``offer`` durably unless the member's sticky answer suppresses it.
 
         One transaction (§5.2.2): the sticky checks, the per-scope widening
@@ -730,6 +1017,13 @@ class GuardConsentHost:
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            state = self._store._namespace(conn)
+            expected = None if _namespace is None else _NamespaceState(_namespace.epoch, False)
+            wrong_store = _namespace is not None and _namespace.store != self._store.path
+            if state != expected or wrong_store:
+                # Comparison at insertion, not just at status receipt: a second
+                # observer may have advanced the high-water in the meantime.
+                return OfferOutcome("namespace_unavailable")
             sticky = conn.execute(
                 "SELECT state FROM sticky WHERE tenant = ?", (offer.tenant,)
             ).fetchone()
@@ -827,6 +1121,12 @@ class GuardConsentHost:
                     mirror_seq,
                 ),
             )
+            if _namespace is not None:
+                conn.execute(
+                    "UPDATE prompts SET namespace_epoch = ?"
+                    " WHERE tenant = ? AND collection_rev = ?",
+                    (_namespace.epoch, offer.tenant, offer.collection_rev),
+                )
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
@@ -838,7 +1138,10 @@ class GuardConsentHost:
             self._withdraw_card(replaced_card)
         self._withdraw_superseded_mirrors(offer.tenant, offer.collection_rev)
         row = self.prompt(offer.tenant, offer.collection_rev)
-        assert row is not None
+        if _namespace is None:
+            assert row is not None
+        elif row is None or row.namespace_epoch != _namespace.epoch:
+            return OfferOutcome("namespace_unavailable")
         row = self._mirror(row) or row
         return OfferOutcome("queued", row)
 
@@ -991,15 +1294,24 @@ class GuardConsentHost:
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            state = self._store._namespace(conn)
+            if state is not None and state.pending:
+                return None
             pending = conn.execute(
                 "SELECT * FROM prompts WHERE tenant = ? AND collection_rev = ? AND state = ?",
                 (tenant, collection_rev, PROMPT_PENDING),
             ).fetchone()
-            if (
-                pending is not None
-                and expected_digest is not None
-                and _row(pending).digest != expected_digest
-            ):
+            if pending is None:
+                return None
+            pending_row = _row(pending)
+            # An un-epoched legacy row cannot be claimed once a namespace epoch
+            # is observed, and an epoch-bound row must match the current clean epoch.
+            if state is None:
+                if pending_row.namespace_epoch is not None:
+                    return None
+            elif pending_row.namespace_epoch != state.epoch:
+                return None
+            if expected_digest is not None and pending_row.digest != expected_digest:
                 conn.execute("ROLLBACK")
                 raise GuardConsentRefused(
                     "guard_prompt_changed",
@@ -1059,6 +1371,8 @@ class GuardConsentHost:
 
         from local_operator.network import approvals as A
 
+        if self.namespace_reset_pending():
+            return AcceptOutcome("refused", _NAMESPACE_WRITER_UNAVAILABLE)
         verified = A.verify_for_run(approval_id, root=self._config_dir)
         payload = (verified.get("what") or {}).get("guard_consent") or {}
         tenant = str(payload.get("tenant") or "")
@@ -1074,6 +1388,9 @@ class GuardConsentHost:
                 "guard_prompt_changed",
                 "this Guard card no longer matches the queued prompt; nothing was shared",
             )
+        observed = self.observed_namespace_epoch()
+        if observed is not None and row.namespace_epoch != observed:
+            return AcceptOutcome("refused", _NAMESPACE_WRITER_UNAVAILABLE)
         if row.state == PROMPT_ACCEPTED:
             return AcceptOutcome("granted")
         return self.accept(
@@ -1166,9 +1483,25 @@ class GuardConsentHost:
             self._release(row)
         return outcome
 
+    def _matches_row_namespace(self, row: PromptRow) -> bool:
+        if not self._store.exists():
+            return False
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            expected = (
+                None if row.namespace_epoch is None else _NamespaceState(row.namespace_epoch, False)
+            )
+            return state == expected
+        finally:
+            conn.close()
+
     def _commit_claimed(self, row: PromptRow, *, source: str) -> AcceptOutcome:
         from local_operator.guard import install_key
 
+        if not self._matches_row_namespace(row):
+            return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
         transport = self._resolve_transport()
         if transport is None:
             return AcceptOutcome("failed", "guard_signed_out")
@@ -1194,6 +1527,10 @@ class GuardConsentHost:
             "nonce": secrets.token_hex(16),
             "ts": int(self._clock()),
         }
+        # NOTE (BLOCKER-3): Do NOT emit ``namespace_epoch`` on ``POST /v1/guard/consents``.
+        # ``agent-server``'s ``GrantPayload`` decodes with ``DisallowUnknownFields`` and
+        # carries no ``namespace_epoch`` field; epoch tracking stays local on ``prompts``
+        # and is sent on v2 ingest, traces, report actions, and stop headers.
         if created or not enrolled:
             payload["enroll"] = {"public_key": _b64(public)}
         envelope = {
@@ -1202,9 +1539,13 @@ class GuardConsentHost:
             "key_id": hashlib.sha256(public).hexdigest()[:32],
             "signature": _b64(key.sign(SIGNING_DOMAIN + canonical_json(payload))),
         }
+        if not self._matches_row_namespace(row):
+            return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
         try:
             transport.guard_grant(envelope)
         except Exception as exc:  # noqa: BLE001 -- classified; the row stays pending
+            if not self._matches_row_namespace(row):
+                return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
             code = str(getattr(exc, "code", "") or "guard_grant_failed")
             if code == "guard_device_revoked":
                 # This key was removed on the server (A2 review m2): retire it.
@@ -1212,7 +1553,7 @@ class GuardConsentHost:
                 # a fresh, admitted accept -- mints and enrols a new key. It is
                 # deliberately not retried here with a new key: the member
                 # answered under a computer that has since been removed.
-                self.observe_device_revoked()
+                self.observe_device_revoked(namespace_epoch=row.namespace_epoch)
                 logger.info("guard consent grant refused: this computer was removed")
                 return AcceptOutcome("failed", code)
             if code in _STALE_REVOCATION_CODES:
@@ -1240,9 +1581,17 @@ class GuardConsentHost:
         revoked_meanwhile = False
         settled_elsewhere = False
         notice_revoke = True
+        expected_ns = (
+            None if row.namespace_epoch is None else _NamespaceState(row.namespace_epoch, False)
+        )
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if self._store._namespace(conn) != expected_ns:
+                # A legacy or stale-epoch response racing a reset must not
+                # recreate a consent, mark enrolment, or schedule a revoke.
+                conn.close()
+                return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
             # The server enrolled this key whatever happens next.
             conn.execute("UPDATE install SET enrolled = 1 WHERE id = 1")
             current = conn.execute(
@@ -1313,7 +1662,10 @@ class GuardConsentHost:
                     # Accepted, or committing under another answer's claim:
                     # that answer records the outcome; nothing to undo here.
                     conn.execute("COMMIT")
+            bound_revoke: _BoundRevoke | None = None
             if revoked_meanwhile:
+                if row.namespace_epoch is not None:
+                    bound_revoke = self._bind_revoke(conn, row.tenant, row.namespace_epoch)
                 conn.execute(
                     "INSERT OR REPLACE INTO consents (tenant, collection_rev, scopes, granted_at,"
                     " state) VALUES (?, ?, ?, ?, 'revoke_pending')",
@@ -1342,7 +1694,9 @@ class GuardConsentHost:
         if revoked_meanwhile:
             conn.close()
             self._settle_mirror(row)
-            self._send_revoke(row.tenant, row.org_display_name, now, notice=notice_revoke)
+            self._send_revoke(
+                row.tenant, row.org_display_name, now, notice=notice_revoke, bound=bound_revoke
+            )
             return AcceptOutcome("revoked_first", "guard_revoked_locally")
         try:
             conn.execute(
@@ -1390,7 +1744,7 @@ class GuardConsentHost:
 
     # -- revoke ------------------------------------------------------------
 
-    def revoke(self, tenant: str) -> AcceptOutcome:
+    def revoke(self, tenant: str, *, _retry: bool = False) -> AcceptOutcome:
         """Stop sharing with ``tenant`` from this install. Always allowed (§5.4).
 
         Local state first, so a failed call can never leave this install
@@ -1403,14 +1757,22 @@ class GuardConsentHost:
         """
 
         now = self._clock()
-        name = self._scalar(
-            "SELECT org_display_name FROM prompts WHERE tenant = ? ORDER BY collection_rev DESC",
-            (tenant,),
-        )
+        name = self._revoke_name(tenant)
+        bound = None
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("UPDATE consents SET state = 'revoke_pending' WHERE tenant = ?", (tenant,))
+            namespace = self._store._namespace(conn)
+            if _retry and namespace is not None:
+                # A legacy retry may have read its work just before cutover.
+                return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+            if namespace is not None and not namespace.pending:
+                bound = self._bind_revoke(conn, tenant, namespace.epoch)
+            conn.execute(
+                "UPDATE consents SET state = 'revoke_pending' WHERE tenant = ?"
+                " AND state != 'revoke_reset_unverified'",
+                (tenant,),
+            )
             conn.execute("DELETE FROM declined_scopes WHERE tenant = ?", (tenant,))
             conn.execute(
                 "INSERT OR REPLACE INTO sticky (tenant, state, origin, at) VALUES (?, ?, ?, ?)",
@@ -1428,41 +1790,158 @@ class GuardConsentHost:
         finally:
             conn.close()
         self._withdraw_superseded_mirrors(tenant, None)
-        return self._send_revoke(tenant, name or tenant, now)
+        try:
+            from local_operator.guard.v2_queue import GuardV2Queue
+            from local_operator.guard.work_runtime import discard_buffers_for_org
+            from local_operator.guard.work_scope import handoff_lock
+
+            v2_queue = GuardV2Queue(self._config_dir)
+            if v2_queue.exists():
+                with handoff_lock(self._config_dir):
+                    v2_queue.purge_tenant(tenant)
+                    discard_buffers_for_org(self._config_dir, "", tenant)
+            else:
+                discard_buffers_for_org(self._config_dir, "", tenant)
+        except Exception:  # noqa: BLE001 -- local consent revoke is already committed
+            pass
+        if namespace is not None and bound is None:
+            return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+        return self._send_revoke(tenant, name, now, bound=bound)
+
+    def _revoke_name(self, tenant: str) -> str:
+        return (
+            self._scalar(
+                "SELECT org_display_name FROM prompts WHERE tenant = ?"
+                " ORDER BY collection_rev DESC",
+                (tenant,),
+            )
+            or tenant
+        )
+
+    @staticmethod
+    def _bind_revoke(conn: sqlite3.Connection, tenant: str, epoch: int) -> _BoundRevoke | None:
+        prior = conn.execute(
+            "SELECT epoch, action_id FROM guard_pending_revokes WHERE tenant = ?", (tenant,)
+        ).fetchone()
+        if prior is not None:
+            return _BoundRevoke(*prior) if prior["epoch"] == epoch else None
+        if (
+            conn.execute(
+                "SELECT 1 FROM consents WHERE tenant = ?"
+                " AND state IN ('revoke_pending', 'revoke_reset_unverified')",
+                (tenant,),
+            ).fetchone()
+            is not None
+        ):
+            return None  # An existing, unbound action is not evidence of this epoch.
+        # Commit the action with the local stop before even resolving credentials.
+        # Its ID prevents a delayed ACK from settling another stop in the same epoch.
+        bound = _BoundRevoke(epoch, secrets.token_hex(16))
+        conn.execute(
+            "INSERT INTO guard_pending_revokes (tenant, epoch, action_id) VALUES (?, ?, ?)",
+            (tenant, bound.epoch, bound.action_id),
+        )
+        return bound
+
+    def _can_send_revoke(self, tenant: str, bound: _BoundRevoke | None) -> bool:
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN")
+            state = self._store._namespace(conn)
+            if bound is None:
+                return state is None
+            return (
+                state == _NamespaceState(bound.epoch, False)
+                and conn.execute(
+                    "SELECT 1 FROM guard_pending_revokes WHERE tenant = ? AND epoch = ?"
+                    " AND action_id = ?",
+                    (tenant, bound.epoch, bound.action_id),
+                ).fetchone()
+                is not None
+            )
+        finally:
+            conn.close()
 
     def _send_revoke(
-        self, tenant: str, name: str, now: float, *, notice: bool = True
+        self,
+        tenant: str,
+        name: str,
+        now: float,
+        *,
+        notice: bool = True,
+        bound: _BoundRevoke | None = None,
     ) -> AcceptOutcome:
-        """The JWT-only revoke call; on success ``revoked`` + (``notice``) a receipt.
+        """JWT-only stop. Only this action's committed echo can settle a bound stop.
 
-        ``notice=False`` is the post-grant re-send of a revoke the member already
-        has a receipt for (L2a QA Q5: one stop, one receipt).
+        ``notice=False`` is the legacy post-grant re-send of a revoke the member
+        already has a receipt for (L2a QA Q5: one stop, one receipt).
         """
 
-        transport = self._resolve_transport()
-        if transport is None:
-            return AcceptOutcome("failed", "guard_signed_out")
+        if not self._can_send_revoke(tenant, bound):
+            return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
         try:
-            transport.guard_revoke(tenant)
+            transport = self._resolve_transport()
+            if transport is None:
+                return AcceptOutcome("failed", "guard_signed_out")
+            # Credential resolution may block across a reset. The wire fence
+            # covers the remaining race after this check, not a legacy request.
+            if not self._can_send_revoke(tenant, bound):
+                return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+            if bound is None:
+                transport.guard_revoke(tenant)
+            else:
+                result = transport.guard_revoke(tenant, namespace_epoch=bound.epoch)
+                echo = result.get("namespace_epoch") if isinstance(result, Mapping) else None
+                if type(echo) is not int or echo != bound.epoch:
+                    return AcceptOutcome("failed", "guard_revoke_unconfirmed")
         except Exception as exc:  # noqa: BLE001 -- stays revoke_pending, retried later
             return AcceptOutcome("failed", str(getattr(exc, "code", "") or "guard_revoke_failed"))
-        self._exec(
-            "UPDATE consents SET state = 'revoked' WHERE tenant = ? AND state = 'revoke_pending'",
-            (tenant,),
-        )
-        if notice:
-            self._exec(
-                "INSERT INTO notices (tenant, kind, org_display_name, scopes, at)"
-                " VALUES (?, 'revoke', ?, '[]', ?)",
-                (tenant, name, now),
+        conn = self._store.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            state = self._store._namespace(conn)
+            if bound is None:
+                # A headerless reply cannot prove a stop in an observed namespace.
+                if state is not None:
+                    return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+            elif (
+                state != _NamespaceState(bound.epoch, False)
+                or conn.execute(
+                    "DELETE FROM guard_pending_revokes WHERE tenant = ? AND epoch = ?"
+                    " AND action_id = ?",
+                    (tenant, bound.epoch, bound.action_id),
+                ).rowcount
+                != 1
+            ):
+                # Consumption and the notice commit together. Concurrent retries
+                # and stale ACKs cannot double-receipt or settle a different action.
+                return AcceptOutcome("failed", _NAMESPACE_WRITER_UNAVAILABLE)
+            conn.execute(
+                "UPDATE consents SET state = 'revoked'"
+                " WHERE tenant = ? AND state = 'revoke_pending'",
+                (tenant,),
             )
+            if notice:
+                conn.execute(
+                    "INSERT INTO notices (tenant, kind, org_display_name, scopes, at)"
+                    " VALUES (?, 'revoke', ?, '[]', ?)",
+                    (tenant, name, now),
+                )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
         return AcceptOutcome("revoked")
 
     def _observe_console_revoke(self, row: PromptRow) -> None:
         now = self._clock()
+        expected_ns = (
+            None if row.namespace_epoch is None else _NamespaceState(row.namespace_epoch, False)
+        )
         conn = self._store.connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if self._store._namespace(conn) != expected_ns:
+                return  # An old or stale-epoch reply must not create stop history or a receipt.
             conn.execute("UPDATE consents SET state = 'revoked' WHERE tenant = ?", (row.tenant,))
             conn.execute("DELETE FROM declined_scopes WHERE tenant = ?", (row.tenant,))
             conn.execute(
@@ -1490,13 +1969,41 @@ class GuardConsentHost:
     def retry_pending_revokes(self) -> None:
         """Re-send revokes a previous call could not deliver. Never raises."""
 
-        for tenant in self._column(
-            "SELECT tenant FROM consents WHERE state = 'revoke_pending'", ()
-        ):
+        if not self._store.exists():
+            return
+        try:
+            conn = self._store.connect()
             try:
-                self.revoke(tenant)
+                conn.execute("BEGIN")
+                state = self._store._namespace(conn)
+                work: list[tuple[str, _BoundRevoke | None]]
+                if state is None:
+                    rows = conn.execute(
+                        "SELECT tenant FROM consents WHERE state = 'revoke_pending'"
+                    )
+                    work = [(r[0], None) for r in rows]
+                elif state.pending:
+                    return
+                else:
+                    rows = conn.execute(
+                        "SELECT tenant, epoch, action_id FROM guard_pending_revokes"
+                        " WHERE epoch = ?",
+                        (state.epoch,),
+                    )
+                    work = [(r[0], _BoundRevoke(r[1], r[2])) for r in rows]
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 -- a boundary may be offline or the store unavailable
+            logger.debug("guard revoke retry could not read pending actions")
+            return
+        for tenant, bound in work:
+            try:
+                if bound is None:
+                    self.revoke(tenant, _retry=True)
+                else:
+                    self._send_revoke(tenant, self._revoke_name(tenant), self._clock(), bound=bound)
             except Exception:  # noqa: BLE001
-                logger.debug("guard revoke retry failed", exc_info=True)
+                logger.debug("guard revoke retry failed")
 
     # -- the desktop approvals mirror -----------------------------------------
 
@@ -1513,6 +2020,10 @@ class GuardConsentHost:
         try:
             from local_operator.guard import consent_op
 
+            if row.namespace_epoch is not None:
+                return self._mirror_for_namespace(row)
+            if self._store._has_namespace():
+                return None  # Never re-file an old card under a new local namespace.
             approval_id = consent_op.file_mirror(self._config_dir, row, now=self._clock())
         except Exception:  # noqa: BLE001 -- the queue row is the source of truth
             logger.debug("guard consent mirror could not be filed", exc_info=True)
@@ -1525,6 +2036,41 @@ class GuardConsentHost:
             (approval_id, row.mirror_seq, row.tenant, row.collection_rev),
         )
         return self.prompt(row.tenant, row.collection_rev)
+
+    def _mirror_for_namespace(self, row: PromptRow) -> PromptRow | None:
+        from local_operator.guard import consent_op
+
+        assert row.namespace_epoch is not None
+        conn = self._store.connect()
+        try:
+            # Keep a new card and its link on the same side of a reset. Take
+            # only a reservation while filing (an approval lock holder may
+            # read SQLite); do not write SQLite until the file lock is released.
+            conn.execute("BEGIN IMMEDIATE")
+            if self._store._namespace(conn) != _NamespaceState(row.namespace_epoch, False):
+                return None
+            found = conn.execute(
+                "SELECT * FROM prompts WHERE tenant = ? AND collection_rev = ? AND state = ?",
+                (row.tenant, row.collection_rev, PROMPT_PENDING),
+            ).fetchone()
+            if (
+                found is None
+                or _row(found).digest != row.digest
+                or found["mirror_seq"] > row.mirror_seq
+            ):
+                return None
+            approval_id = consent_op.file_mirror(self._config_dir, row, now=self._clock())
+            if approval_id is None:
+                return None
+            conn.execute(
+                "UPDATE prompts SET approval_id = ?, mirror_seq = ? WHERE tenant = ? AND"
+                " collection_rev = ?",
+                (approval_id, row.mirror_seq, row.tenant, row.collection_rev),
+            )
+            conn.execute("COMMIT")
+            return replace(row, approval_id=approval_id)
+        finally:
+            conn.close()
 
     def _settle_mirror(self, row: PromptRow) -> None:
         self._withdraw_card(row.approval_id)
@@ -1640,9 +2186,9 @@ def check_point(
 
     Returns BEFORE any network call, file or credential-store access for an
     account with no Team membership (§5.1, the L2a zero-call row). The one
-    exception is an install that already HAS a consent store with a
-    ``revoke_pending`` row (a member who lapsed after a failed revoke): that
-    revoke is retried, because revoke has no membership precondition (§5.4).
+    exception is an install that already HAS a consent store with a pending
+    stop (a member who lapsed after a failed revoke): that revoke is retried
+    if still admitted, because revoke has no membership precondition (§5.4).
     A never-Team install has no store, so it still makes zero calls.
     """
 
@@ -1653,7 +2199,7 @@ def check_point(
             # Review round 1, MINOR-4: revoke has no membership precondition
             # (§5.4), so a member who lapsed or left after a failed revoke still
             # gets it retried. Zero cost for a non-Team install: it has no
-            # store, and the transport is resolved only for a revoke_pending row.
+            # store, and the transport is resolved only for an admitted pending stop.
             if GuardConsentStore(config_dir).exists():
                 GuardConsentHost(
                     config_dir, transport=factory, key_store=key_store
@@ -1676,7 +2222,20 @@ def check_point(
                     "guard status read failed (%s, %s)", boundary, getattr(exc, "code", "")
                 )
                 continue
-            if not isinstance(answer, Mapping) or answer.get("status") != "consent_required":
+            if not isinstance(answer, Mapping):
+                continue
+            # G6 runtime namespace_epoch observation: read from GET /v1/guard/status
+            # whenever the server supplies it, staging durable local reset recovery
+            # before admitting any offer for the new epoch.
+            admission: _NamespaceAdmission | None = None
+            has_epoch = "namespace_epoch" in answer and answer.get("namespace_epoch") is not None
+            if has_epoch:
+                admission = host._observe_namespace(
+                    _AuthenticatedNamespaceStatus(answer.get("namespace_epoch"))
+                )
+                if admission is None:
+                    continue
+            if answer.get("status") != "consent_required":
                 continue
             try:
                 offer = ConsentOffer.from_wire(answer.get("prompt") or {})
@@ -1685,7 +2244,10 @@ def check_point(
                 continue
             if offer.tenant != tenant_id:
                 continue
-            outcomes.append(host.offer(offer))
+            if has_epoch:
+                outcomes.append(host._offer_for_namespace(admission, offer))
+            else:
+                outcomes.append(host.offer(offer))
         if host.store.exists():
             host.reconcile_mirrors()
             host.retry_pending_revokes()

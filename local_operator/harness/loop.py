@@ -4947,6 +4947,8 @@ class AgentLoop:
         model, same_route_retry = self._resolve_turn_model(config, recovery)
         system_blocks, prep_error = await self._resolve_turn_system_blocks(context, config, model)
 
+        _guard_model_builder: Any = None
+        _guard_model_span: Any = None
         try:
             self._check_pre_dispatch_state(signal, prep_error)
             # Resolving the prompt can publish a durable host-state update
@@ -5061,6 +5063,15 @@ class AgentLoop:
             # call's spend as an ESTIMATE rather than as unknown (review m3; see
             # ``ChatRequest._consumer_cut``).
             cut_receipt = request.arm_consumer_cut()
+            from local_operator.guard import _trace_recorder as _guard_tr
+            from local_operator.guard import work_runtime as _guard_rt
+
+            _guard_model_builder = _guard_rt.current_active_trace()
+            _guard_model_span = (
+                _guard_model_builder.start_span(_guard_tr._SpanKind.MODEL_CALL)
+                if _guard_model_builder is not None
+                else None
+            )
             provider_stream = config.stream_fn(request, signal)
             stream = _abortable_stream(provider_stream, signal, degeneration_cut)
             from local_operator.providers.failover import _one_turn_scrub_stream_event
@@ -5510,6 +5521,9 @@ class AgentLoop:
             connectivity_loss = stop_reason == "error" and bool(
                 getattr(exc, "connectivity_loss", False)
             )
+        finally:
+            if _guard_model_span is not None and _guard_model_builder is not None:
+                _guard_model_builder.end_span(_guard_model_span)
 
         if degenerate is not None:
             # The guard cut this stream, so no ``StreamEndEvent`` set a reason
@@ -6550,14 +6564,18 @@ class AgentLoop:
                         call, tool.name, text=_ONE_TURN_SECRET_TOOL_ERROR
                     )
             try:
-                approved = await ask_approval(
-                    tool_context.request_approval,
-                    sanitize_prompt_line(call.name, limit=120),
-                    summary,
-                    tool_context.job_id,
-                    taint_raised=egress.taint_raised,
-                    bridge_latched=egress.bridge_latched,
-                )
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import work_runtime as _guard_rt
+
+                with _guard_rt.trace_span(_guard_tr._SpanKind.APPROVAL_WAIT):
+                    approved = await ask_approval(
+                        tool_context.request_approval,
+                        sanitize_prompt_line(call.name, limit=120),
+                        summary,
+                        tool_context.job_id,
+                        taint_raised=egress.taint_raised,
+                        bridge_latched=egress.bridge_latched,
+                    )
             except asyncio.CancelledError:
                 raise
             except ApprovalUnavailableError as exc:
@@ -6922,9 +6940,17 @@ class AgentLoop:
                 config.input_epoch() if config.input_epoch is not None else InputEpoch()
             )
             try:
-                result = await tool.execute(
-                    call.id, item.args, signal, on_update, execution_context
-                )
+                from local_operator.guard import _trace_recorder as _guard_tr
+                from local_operator.guard import decisions as _guard_dec
+                from local_operator.guard import work_runtime as _guard_rt
+
+                with _guard_rt.trace_span(
+                    _guard_tr._SpanKind.TOOL_WORK,
+                    tool_class=_guard_dec.tool_class_of(tool.name),
+                ):
+                    result = await tool.execute(
+                        call.id, item.args, signal, on_update, execution_context
+                    )
             finally:
                 native_source["executing"] = False
                 CURRENT_INPUT_EPOCH.reset(epoch_token)

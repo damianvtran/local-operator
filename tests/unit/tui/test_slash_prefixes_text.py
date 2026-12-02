@@ -369,13 +369,11 @@ ARGUMENT_SHAPE_POLICY = {
     "radient": ArgumentShape.SUBCOMMAND,
     # The page is the receipt and takes no argument at all.
     "library": ArgumentShape.NONE,
-    # NONE, `/library`'s class: `/guard` (Radient Guard, RFC v0.9 slice L2b) is
-    # the TUI consent/status screen and the dispatcher calls `_cmd_guard()` with
-    # no argument, so trailing text is dropped, not read. Guard consent itself
-    # is enforced by the `lop` backend; the desktop UI and mobile reach the same
-    # backend state through the settings API rather than a mirrored command, so
-    # the spec deliberately carries no `desktop_destination`.
-    "guard": ArgumentShape.NONE,
+    # ANY: `/guard` opens the Guard screen when bare AND accepts `/guard work
+    # ...` work-session controls (finish, private, start, pause, resume, toggle,
+    # report), so trailing text after `/guard` must never be treated as model
+    # prose. Still TUI-only (`desktop_destination` unset).
+    "guard": ArgumentShape.ANY,
     # The operator's own row, and the reason it is NONE rather than ANY: the
     # desktop runs `/compact` and SILENTLY DROPS what follows (the report was
     # that `/compact hello` "used to run and silently eat `hello`"). A command
