@@ -126,26 +126,30 @@ export function InlineChevron({
 }
 
 /**
- * Calm standalone disclosure bar for ungrouped inbound peer/hub/bridge/job
- * receipts, matching `<TurnBar>`'s quiet trigger geometry (full-width 44px
+ * Calm standalone disclosure bar for ungrouped receipts, matching `<TurnBar>`'s
+ * quiet trigger geometry (full-width 44px
  * touch target, dimmed sans copy stepping to `text-ink` on hover/focus,
  * inline trailing chevron stepping to `text-ink-muted` on hover/focus, zero
  * card box or leading glyphs, one-click expand into an indented left-railed body).
  */
 export function CalmReceiptBar({
 	label,
+	labelDetail,
 	title,
 	dataKind,
 	children,
 }: {
 	label: string;
+	/** User-supplied prose is isolated without changing the UI label's direction. */
+	labelDetail?: string;
 	title?: string;
 	dataKind?: string;
 	children?: ReactNode;
 }) {
 	const [open, setOpen] = useState(false);
 	const bodyId = useId();
-	const tooltip = title ?? label;
+	const tooltip = title ?? (labelDetail ? `${label} · \u2068${labelDetail}\u2069` : label);
+	const caption = labelDetail ? <>{label} · <bdi dir="auto">{labelDetail}</bdi></> : label;
 	if (children == null) {
 		return (
 			<div
@@ -153,7 +157,7 @@ export function CalmReceiptBar({
 				title={tooltip}
 				className="flex min-h-11 w-full items-center rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim"
 			>
-				<span className="min-w-0 truncate">{label}</span>
+				<span className="min-w-0 truncate">{caption}</span>
 			</div>
 		);
 	}
@@ -170,7 +174,7 @@ export function CalmReceiptBar({
 				{/* Deliberately omit `dir="auto"`: localized strings like Urdu
 				    `"{name} کی طرف سے پیغام"` must inherit the active UI locale
 				    direction so a leading Latin sender name does not invert them. */}
-				<span className="min-w-0 truncate">{label}</span>
+				<span className="min-w-0 truncate">{caption}</span>
 				<InlineChevron
 					open={open}
 					className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"

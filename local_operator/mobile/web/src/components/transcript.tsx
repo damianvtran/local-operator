@@ -52,6 +52,7 @@ import { UserText } from "./user-text";
 import {
 	canonicalQuietGroupsOf,
 	composeCondensedEntries,
+	isCalmAskTool,
 	type CondenseEntry,
 } from "../lib/condense-view";
 import { CalmReceiptBar, InlineChevron, TurnBar } from "./condense-rows";
@@ -164,41 +165,37 @@ function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
 	return true;
 }
 
-const RAW_ARG_KV_RE = /^[a-z_][a-z0-9_]*=/i;
+const RAW_ASK_ARG_RE = /^(?:questions?|timeout|relay)\s*=/i;
+const RAW_COLLECTION_RE = /^(?:\[\s*[\[{'"]|\{\s*(?:['"]|[\w-]+\s*:)|\[\s*(?:object object|\.{3}|…)?\s*\]$|\{\s*\}$)/i;
+const RAW_SCALAR_LIST_RE = /^\[\s*(?:[+-]?\d+(?:\.\d+)?|true|false|null|none)\s*(?:,|\]$)/i;
+const BARE_ASK_WAIT_RE = /^(?:\d+(?:[.,]\d+)?\s*(?:ms|[smhdw]|secs?(?:onds?)?|mins?(?:utes?)?|hrs?|hours?|days?|weeks?)\s*)+$/i;
 
-/** Extract a clean human question summary for a standalone `ask` tool row
-    from object arrays (`[{"question": ...}]`), plain string arrays (`["Deploy?"]`),
-    or scalar `questions`/`question`, never leaking `questions=[...]`, `timeout=45m`,
-    or `"[object Object]"`. */
-function askToolQuestionSummary(entry: TranscriptEntry): string | null {
+const isRawCollection = (text: string) => RAW_COLLECTION_RE.test(text) || RAW_SCALAR_LIST_RE.test(text);
+
+function readableAskQuestion(value: unknown): string {
+	const text = cleanReceiptSender(value);
+	// Reject serialized arguments, not bracketed or duration-led human prose.
+	return text.toLowerCase() === "ask" || RAW_ASK_ARG_RE.test(text) ||
+		isRawCollection(text) || BARE_ASK_WAIT_RE.test(text)
+		? "" : text;
+}
+
+function askToolQuestionSummary(entry: TranscriptEntry): string {
+	// The producer selects the question for summary. Its detail args are
+	// display-compacted reprs, not necessarily the original structured input.
+	const summary = readableAskQuestion(entry.summary);
+	if (summary) return summary;
 	const args = entry.details?.args;
-	if (args && typeof args === "object" && !Array.isArray(args)) {
-		const rawQuestions = (args as Record<string, unknown>).questions;
-		if (Array.isArray(rawQuestions)) {
-			for (const item of rawQuestions) {
-				if (typeof item === "string") {
-					const question = cleanReceiptSender(item);
-					if (question) return question;
-					continue;
-				}
-				if (item && typeof item === "object" && !Array.isArray(item)) {
-					const question = cleanReceiptSender((item as Record<string, unknown>).question);
-					if (question) return question;
-				}
-			}
-		} else if (typeof rawQuestions === "string") {
-			const question = cleanReceiptSender(rawQuestions);
-			if (question) return question;
-		}
-		const direct = cleanReceiptSender((args as Record<string, unknown>).question);
-		if (direct) return direct;
+	if (!args || typeof args !== "object" || Array.isArray(args)) return "";
+	const questions = Array.isArray(args.questions) ? args.questions : [args.questions];
+	for (const item of questions) {
+		const value = item && typeof item === "object" && !Array.isArray(item)
+			? (item as Record<string, unknown>).question
+			: item;
+		const question = readableAskQuestion(value);
+		if (question) return question;
 	}
-	const summary = cleanReceiptSender(entry.summary);
-	if (!summary) return null;
-	if (summary.toLowerCase() === "ask") return null;
-	if (summary === "[object Object]") return null;
-	if (RAW_ARG_KV_RE.test(summary)) return null;
-	return summary;
+	return readableAskQuestion(args.question);
 }
 
 function isCalmWakeNotice(entry: TranscriptEntry): boolean {
@@ -212,6 +209,46 @@ function isCalmWakeNotice(entry: TranscriptEntry): boolean {
 		return false;
 	}
 	return true;
+}
+
+const WAKE_DIVIDER = " — ";
+const WAKE_ALIAS_RE = /^(?:wake(?:[_ -]prompt)?|scheduled wake|\(alarm\))[.!]?$/i;
+// Older Relay joins the schedule headline and the delivered prompt on one
+// line. Only split a recognizable schedule headline, not an em dash in prose.
+const LEGACY_WAKE_HEADLINE_RE = /^(?:[\w-]+|.+ \(\d+(?:\/\d+)?(?:, every [^)]+)?\)\.?)$/;
+
+function wakeReceiptContent(entry: TranscriptEntry, label: string): { headline?: string; body?: string } {
+	const text = typeof entry.text === "string" ? entry.text.trim() : "";
+	const visibleHeadline = (value: string) => {
+		const line = cleanReceiptSender(value);
+		return WAKE_ALIAS_RE.test(line) || line.toLowerCase() === label.toLowerCase() ||
+			isRawCollection(line) || /^\(alarm\)\s/i.test(line) ? "" : line;
+	};
+	if (!visibleHeadline(text)) return {};
+
+	const split = entry.details?.wake_headline_chars;
+	let head: string;
+	let rest: string;
+	if (split !== undefined) {
+		// Core counts code points on the already-capped legacy line, so no
+		// copy of the body is needed and astral characters do not move the cut.
+		const chars = Array.from(text);
+		if (!Number.isInteger(split) || split < 0 || split > chars.length) return {};
+		head = chars.slice(0, split).join("");
+		rest = chars.slice(split).join("");
+	} else {
+		const divider = text.indexOf(WAKE_DIVIDER);
+		head = divider === -1 ? text : text.slice(0, divider);
+		if (!LEGACY_WAKE_HEADLINE_RE.test(head)) return { body: text };
+		if (divider === -1) return visibleHeadline(head) === head ? { headline: head } : { body: text };
+		rest = text.slice(divider);
+	}
+	const headline = visibleHeadline(head);
+	const body = rest.startsWith(WAKE_DIVIDER) ? rest.slice(WAKE_DIVIDER.length).trim() : "";
+	return {
+		headline,
+		body: cleanReceiptSender(body) && body.replace(/\s+/g, " ") !== head.trim() ? body : undefined,
+	};
 }
 
 /** Return an explicit advisory sender name for a hub receipt matching
@@ -422,28 +459,17 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 				</div>
 			);
 		case "tool": {
-			/* Non-error standalone pinned `ask` tool calls render through the
-			   calm one-line disclosure (localized Ask label + question summary,
-			   expanding directly to tool details with zero leading ✓ or mono
-			   `ask` / `timeout=45m`). Inside an expanded group or when failed,
-			   keep the technical `<ToolRow>`. */
-			if (
-				!insideGroup &&
-				entry.tool_name.toLowerCase() === "ask" &&
-				entry.tool_state !== "failed" &&
-				!entry.error
-			) {
+			/* A flat Ask opens directly to tool details. Keep the technical
+			   state cues for failed/interrupted calls and for every grouped row. */
+			if (!insideGroup && isCalmAskTool(entry)) {
 				const askLabel = messageRuntime.t("relay.transcript.label.ask");
-				const questionSummary = askToolQuestionSummary(entry);
-				const barLabel =
-					questionSummary && questionSummary.toLowerCase() !== askLabel.toLowerCase()
-						? `${askLabel} · ${questionSummary}`
-						: askLabel;
+				const question = askToolQuestionSummary(entry);
+				const labelDetail = question.toLowerCase() === askLabel.toLowerCase() ? undefined : question;
 				const images = entry.images ?? [];
 				const showDetails = hasToolRowDetails(entry);
 				const hasBody = showDetails || images.length > 0;
 				return (
-					<CalmReceiptBar label={barLabel} dataKind="ask">
+					<CalmReceiptBar label={askLabel} labelDetail={labelDetail} dataKind="ask">
 						{hasBody ? (
 							<div className="flex flex-col gap-1.5">
 								{showDetails ? <ToolRowDetails entry={entry} /> : null}
@@ -532,15 +558,12 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			}
 			if (!insideGroup && isCalmWakeNotice(entry)) {
 				const wakeLabel = messageRuntime.t("relay.transcript.label.wake");
-				const wakeSummary = cleanReceiptSender(entry.text);
-				const hasDistinctBody =
-					wakeSummary.length > 0 && wakeSummary.toLowerCase() !== wakeLabel.toLowerCase();
-				const barLabel = hasDistinctBody ? `${wakeLabel} · ${wakeSummary}` : wakeLabel;
+				const { headline, body } = wakeReceiptContent(entry, wakeLabel);
 				return (
-					<CalmReceiptBar label={barLabel} dataKind="wake">
-						{hasDistinctBody ? (
+					<CalmReceiptBar label={wakeLabel} labelDetail={headline} dataKind="wake">
+						{body ? (
 							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
-								<bdi dir="auto">{entry.text}</bdi>
+								<bdi dir="auto">{body}</bdi>
 							</p>
 						) : undefined}
 					</CalmReceiptBar>

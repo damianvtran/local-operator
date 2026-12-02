@@ -1649,6 +1649,119 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		expect(turnChevron.className).toContain("group-focus-visible:text-ink-muted");
 	});
 
+	const projectedAsk = () => tool("ask-call", "ask", {
+		// Actual Core /history shape, also asserted by the real deadline wire test.
+		summary: "Which QA region?",
+		details: {
+			args: { questions: "[{'id': 'q0', 'question': 'Which QA region?'}]" },
+			output: "Queued QA ask.",
+		},
+	});
+
+	it("renders the ordinary singleton Ask and deadline directly on history reload, without a peer pin", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"),
+			projectedAsk(),
+			row({ id: "timeout", kind: "ask_timeout", text: "a-0001 — Timed out after 2m" }),
+			answer("a1", "Moving on.", { stop_reason: "stop" }),
+		]} />);
+		expect(container.querySelector("[data-condense-header]")).toBeNull();
+		expect(container.querySelector("[data-ask-timeout-card]")).not.toBeNull();
+		const ask = container.querySelector('[data-calm-receipt="ask"]')!;
+		const trigger = screen.getByRole("button", { name: "Ask · Which QA region?" });
+		expect(ask.contains(trigger)).toBe(true);
+		expect(trigger.querySelector('bdi[dir="auto"]')?.textContent).toBe("Which QA region?");
+		fireEvent.click(trigger);
+		const body = ask.querySelector("[data-calm-receipt-body]")!;
+		expect(body.textContent).toContain("Queued QA ask.");
+		expect(body.querySelector("button")).toBeNull();
+	});
+
+	it("renders an eligible live singleton Ask without a competing active work bar", () => {
+		const renderTailContent = vi.fn(() => null);
+		const { container } = render(<Transcript pid="s1" streaming activeTurn
+			renderTailContent={renderTailContent} entries={[
+				user("u1"), { ...projectedAsk(), tool_state: "running", details: {} },
+			]} />);
+		expect(container.querySelector('[data-calm-receipt="ask"]')?.textContent).toBe("Ask · Which QA region?");
+		expect(container.querySelector("[data-condense-header], .lo-pulse")).toBeNull();
+		expect(renderTailContent).toHaveBeenLastCalledWith(false);
+	});
+
+	it("keeps the same genuine work bar and technical Ask from active to settled", () => {
+		const entries = [user("u1"), tool("read1", "read"), projectedAsk()];
+		const { container, rerender } = render(<Transcript pid="s1" streaming activeTurn entries={[
+			...entries.slice(0, 2), { ...entries[2], tool_state: "running" },
+		]} />);
+		const bar = container.querySelector("[data-condensed-turn]")!;
+		expect(bar.getAttribute("data-tool-group-active")).toBe("true");
+		fireEvent.click(bar.querySelector("[data-condense-header]")!);
+		rerender(<Transcript pid="s1" entries={[...entries, answer("a1")]} />);
+		expect(container.querySelector("[data-condensed-turn]")).toBe(bar);
+		expect(bar.getAttribute("data-tool-group-active")).toBeNull();
+		expect(bar.querySelector('[data-completion-anchor="ask-call"] button')).not.toBeNull();
+		expect(bar.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+	});
+
+	it("does not extract the only tool from a quiet receipt group", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			peer("p1", "First request", "Reviewer"), projectedAsk(),
+			peer("p2", "Follow-up", "Reviewer"),
+		]} />);
+		const group = container.querySelector("[data-quiet-group]")!;
+		expect(group).not.toBeNull();
+		expect(container.querySelector('[data-completion-anchor="ask-call"]')).toBeNull();
+		fireEvent.click(group.querySelector("button")!);
+		expect(group.textContent).toContain("Which QA region?");
+		expect(group.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+	});
+
+	it("prefers Core's canonical Ask summary even when a peer already pins the repr-backed row", () => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), answer("a1"), peer("p1", "Ping", "Reviewer"), projectedAsk(),
+		]} />);
+		expect(container.querySelector('[data-calm-receipt="ask"] > button')?.textContent).toBe("Ask · Which QA region?");
+	});
+
+	it.each([
+		{ summary: "45m", args: { timeout: "45m" }, expected: "Ask" },
+		{ summary: "1h 30m", args: { questions: "[object Object]" }, expected: "Ask" },
+		{ summary: "questions=[…]", args: { questions: "[{'id': 'q0', 'question': 'trunc…" }, expected: "Ask" },
+		{ summary: "{'question': 'Not prose'}", args: { questions: "[1, 2]" }, expected: "Ask" },
+		{ summary: "timeout=45m", args: { questions: "[QA] Which region?" }, expected: "Ask · [QA] Which region?" },
+		{ summary: "ask", args: { question: "45m from now or later?" }, expected: "Ask · 45m from now or later?" },
+	])("uses only human question text for legacy Ask ($summary)", ({ summary, args, expected }) => {
+		const { container } = render(<Transcript pid="s1" entries={[
+			user("u1"), answer("a1"), peer("p1", "Ping", "Reviewer"),
+			tool("legacy", "ask", { summary, details: { args } }),
+		]} />);
+		expect(container.querySelector('[data-calm-receipt="ask"]')?.textContent).toBe(expected);
+	});
+
+	it.each([
+		{ tool_state: "interrupted", error: "", marker: "–", peerPin: true },
+		{ tool_state: "interrupted", error: "", marker: "–", peerPin: false },
+		{ tool_state: "failed", error: "Synthetic validation refused", marker: "✗", peerPin: false },
+	] as const)("keeps $tool_state Ask technical (peer pin: $peerPin)", ({ tool_state, error, marker, peerPin }) => {
+		const ask = tool("ask-call", "ask", { tool_state, error, summary: "Which region?" });
+		const entries = peerPin
+			? [user("u1"), answer("a1"), peer("p1", "Ping", "Reviewer"), ask]
+			: [user("u1"), ask, answer("a1")];
+		const { container } = render(<Transcript pid="s1" entries={entries} />);
+		const askRow = () => container.querySelector('[data-completion-anchor="ask-call"]');
+		if (!peerPin) {
+			expect(askRow()).toBeNull();
+			fireEvent.click(container.querySelector("[data-condense-header]")!);
+		}
+		expect(askRow()?.querySelector('[data-calm-receipt="ask"]')).toBeNull();
+		const technical = askRow()!.querySelector("button")!;
+		expect(technical.firstElementChild?.textContent).toBe(marker);
+		if (error) {
+			fireEvent.click(technical);
+			expect(screen.getByText(error)).toBeTruthy();
+		}
+	});
+
 	it("renders standalone non-error ask tools and standalone wake notices via CalmReceiptBar, keeps technical rows inside groups or on error, and keeps ask_timeout cards visible outside collapsed tool groups", () => {
 		// 1. Standalone pinned ask tool (even with legacy `timeout=45m` summary) -> CalmReceiptBar expanding directly to tool details.
 		const { container: askView } = render(
@@ -1725,6 +1838,8 @@ describe("calm standalone peer-communication disclosures vs in-group rows", () =
 		expect(groupedAskView.querySelector('[data-calm-receipt="ask"]')).toBeNull();
 		expect(groupedAskView.textContent).toContain("✓");
 		expect(groupedAskView.textContent).toContain("Which region?");
+		expect(Array.from(groupedAskView.querySelectorAll('[data-completion-anchor="t1"], [data-completion-anchor="t2"]'),
+			(anchor) => anchor.getAttribute("data-completion-anchor"))).toEqual(["t1", "t2"]);
 
 		// 4. Standalone wake notice without distinct body (bare "wake" / bidi-only) and empty-detail standalone ask
 		//    render non-interactive dimmed text with NO dead chevron button!

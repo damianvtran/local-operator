@@ -122,7 +122,7 @@ describe("rows the phone used to drop entirely", () => {
 		expect(glyphOf("an ordinary receipt")).toBe("·");
 	});
 
-	it("gives a standalone wake receipt a calm disclosure affordance instead of a raw glyph line", () => {
+	it("splits the legacy Wake line so disclosure shows only the newly revealed prompt", () => {
 		const { container } = render(
 			<Transcript
 				pid="1"
@@ -138,13 +138,82 @@ describe("rows the phone used to drop entirely", () => {
 
 		const trigger = container.querySelector<HTMLButtonElement>('[data-calm-receipt="wake"] > button')!;
 		expect(trigger).not.toBeNull();
-		expect(trigger.textContent).toBe("Wake · w-9 (1, every 6h) — Check the deploy pipeline");
+		expect(trigger.textContent).toBe("Wake · w-9 (1, every 6h)");
+		expect(trigger.className).toContain("min-h-11");
+		expect(trigger.querySelector("[data-tool-group-chevron]")).not.toBeNull();
+		expect(screen.queryByText("Check the deploy pipeline")).toBeNull();
 		expect(trigger.textContent).not.toContain("○");
 		expect(trigger.className).not.toContain("text-danger");
 		fireEvent.click(trigger);
 		expect(
 			container.querySelector('[data-calm-receipt-body] bdi[dir="auto"]')?.textContent,
-		).toBe("w-9 (1, every 6h) — Check the deploy pipeline");
+		).toBe("Check the deploy pipeline");
+	});
+
+	it("does not treat an em dash in old plain Wake prose as an envelope boundary", () => {
+		const prose = "The report is ready — check the final summary.";
+		const { container } = render(<Transcript pid="1" entries={[entry({
+			text: prose, details: { notice_kind: "wake" },
+		})]} />);
+		const trigger = screen.getByRole("button", { name: "Wake" });
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-calm-receipt-body] bdi")?.textContent).toBe(prose);
+	});
+
+	it.each([
+		"Check the report.",
+		`${"Confirm the next check in sequence. ".repeat(9)}Do not miss this final instruction.`,
+	])("reveals the entire available Wake body on the producer wire (%s)", (body) => {
+		const headline = "QA🕒 (1)";
+		const { container } = render(<Transcript pid="1" entries={[entry({
+			text: `${headline} — ${body}`,
+			details: { notice_kind: "wake", wake_headline_chars: Array.from(headline).length },
+		})]} />);
+		const trigger = screen.getByRole("button", { name: `Wake · ${headline}` });
+		expect(container.querySelector("[data-calm-receipt-body]")).toBeNull();
+		fireEvent.click(trigger);
+		expect(container.querySelector("[data-calm-receipt-body] bdi")?.textContent).toBe(body);
+	});
+
+	it.each([
+		["w-9 (1)", undefined, "Wake · w-9 (1)"],
+		["w-9 (1) — w-9 (1)", 7, "Wake · w-9 (1)"],
+		["QA — paired wake (1)", 20, "Wake · QA — paired wake (1)"],
+		["[object Object]", undefined, "Wake"],
+		["(alarm) Scheduled wake w-9 (1)", undefined, "Wake"],
+		["Synthetic notice with an invalid split", -1, "Wake"],
+	] as const)("keeps a Wake without usable distinct detail static (%s)", (text, split, label) => {
+		const { container } = render(<Transcript pid="1" entries={[entry({
+			text, details: { notice_kind: "wake", wake_headline_chars: split },
+		})]} />);
+		const receipt = container.querySelector('[data-calm-receipt="wake"]')!;
+		expect(receipt.textContent).toBe(label);
+		expect(receipt.querySelector("button, [data-tool-group-chevron]")).toBeNull();
+	});
+
+	it("treats legacy Wake aliases as static even with the real Urdu catalogue", async () => {
+		vi.resetModules();
+		const { resolveInitialLocale } = await import("./store");
+		const { Transcript: LocalizedTranscript } = await import("./components/transcript");
+		const { lang, dir } = document.documentElement;
+		vi.stubGlobal("fetch", vi.fn(async () => new Response('event: config\ndata: {"language":"ur"}\n\n')));
+		try {
+			await resolveInitialLocale();
+			expect(document.documentElement.dir).toBe("rtl");
+			for (const text of [" WAKE ", "wake_prompt", "بیداری", " \u202e "]) {
+				const { container, unmount } = render(<LocalizedTranscript pid="1" entries={[entry({
+					text, details: { notice_kind: "wake" },
+				})]} />);
+				const receipt = container.querySelector('[data-calm-receipt="wake"]')!;
+				expect(receipt.textContent).toBe("بیداری");
+				expect(receipt.querySelector("button, [data-tool-group-chevron]")).toBeNull();
+				unmount();
+			}
+		} finally {
+			vi.unstubAllGlobals();
+			document.documentElement.lang = lang;
+			document.documentElement.dir = dir;
+		}
 	});
 
 	it("inks an explicit `info` notice the same as an unmarked one", () => {

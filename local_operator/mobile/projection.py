@@ -80,6 +80,7 @@ from local_operator.harness.rows import (
     gate_timeout_notice,
     held_delivery_notice,
     is_ask_gate_divert_details,
+    is_bridge_ask_question,
     is_harness_chrome,
     is_harness_injection,
     is_harness_notice_row,
@@ -2056,22 +2057,24 @@ def fold_messages_to_entries(
                     # wake({op:"cancel",id:"w-9"})', which is markup addressed
                     # to the model; painting it verbatim on a human surface is
                     # the same defect as the leaked <parent-message> rows.
-                    raw = str(details.get("text", ""))
-                    headline = wake_receipt_headline(raw)
+                    raw = details.get("text")
+                    raw = raw if isinstance(raw, str) else ""
+                    headline = " ".join(wake_receipt_headline(raw).split())
                     _, _, body = raw.partition("\n\n")
+                    body = body.strip()
+                    text = _compact(f"{headline} — {body}" if body else headline, _NOTICE_CHARS)
                     entries.append(
                         TranscriptEntry(
                             id=message.id,
                             kind="notice",
-                            # Headline plus the delivered prompt: the phone has
-                            # no expand affordance for a notice row, so the
-                            # prompt rides the same row rather than being
-                            # dropped (the TUI hides it behind an expansion).
-                            text=_compact(
-                                f"{headline} — {body.strip()}" if body.strip() else headline,
-                                400,
-                            ),
-                            details={"notice_kind": "wake"},
+                            # Keep the legacy line for native/technical rows.
+                            # Mark the split for Web without resending the
+                            # capped prompt, or ever sending the envelope.
+                            text=text,
+                            details={
+                                "notice_kind": "wake",
+                                "wake_headline_chars": min(len(headline), len(text)),
+                            },
                             custom_type=message.custom_type,
                         )
                     )
@@ -2091,11 +2094,21 @@ def fold_messages_to_entries(
                 details = message.details or {}
                 text, severity = ask_timeout_notice(details)
                 raw_questions = details.get("questions")
-                projected_questions = (
-                    [dict(q) for q in raw_questions if isinstance(q, Mapping)]
+                questions = (
+                    [q for q in raw_questions if isinstance(q, Mapping)]
                     if isinstance(raw_questions, (list, tuple))
                     else []
                 )
+                # Match the shared receipt's whole-ask privacy rule. A mixed
+                # secret ask belongs in its own card, and Bridge wording must
+                # stay in its own framing. For public asks the timeout card
+                # only needs prose, never options, routing or command data.
+                projected_questions = []
+                if not any(q.get("secret") or is_bridge_ask_question(q) for q in questions):
+                    for question in questions:
+                        prompt = question.get("question")
+                        if isinstance(prompt, str) and prompt.strip():
+                            projected_questions.append({"question": prompt.strip()})
                 entries.append(
                     TranscriptEntry(
                         id=message.id,

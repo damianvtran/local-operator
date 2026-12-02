@@ -106,6 +106,8 @@ export interface TranscriptEntryDetails {
 	   the phone can tell a wake receipt from an arbitrary notice rather
 	   than flattening both into the same grey line. */
 	notice_kind?: "wake";
+	/** Length of the Wake headline in Unicode code points in the legacy notice text. */
+	wake_headline_chars?: number;
 	/* Bang-mode (`! cmd`): the user ran this command themselves, so its card
 	   opens EXPANDED — they are waiting to read the output, not to be told a
 	   command they typed has finished. Mirrors the TUI's ToolCard user_run. */
@@ -116,7 +118,9 @@ export interface TranscriptEntryDetails {
 	   holds a secret answer as the KEY the runtime stored, never a value. */
 	ask_id?: string;
 	status?: "answered" | "late" | "declined" | "timed_out";
-	questions?: AskQuestion[];
+	/* A timeout needs only display-safe prose; a response still carries the
+	   full question for answer pairing. PendingAsk has its own full contract. */
+	questions?: (Pick<AskQuestion, "question"> & Partial<AskQuestion>)[];
 	answers?: Record<string, string[]>;
 	at?: number;
 	/* The row's own text, as the producer wrote it. For an `ask_timeout` this is

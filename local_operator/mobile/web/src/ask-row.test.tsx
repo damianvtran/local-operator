@@ -156,22 +156,8 @@ describe("AskRow", () => {
 						urgent: false,
 						lapsed_while_stopped: true,
 						questions: [
-							{
-								id: "q1",
-								question: "Which region should we deploy to?",
-								options: [],
-								multi: false,
-								secret: false,
-								persist: false,
-							},
-							{
-								id: "q2",
-								question: "Enable canary rollout?",
-								options: [],
-								multi: false,
-								secret: false,
-								persist: false,
-							},
+							{ question: "Which region should we deploy to?" },
+							{ question: "Enable canary rollout?" },
 						],
 						text: "Proceed without user input using us-east-1.",
 					},
@@ -218,6 +204,49 @@ describe("AskRow", () => {
 		expect(
 			container.querySelector('[data-ask-timeout-told] bdi[dir="auto"]')?.textContent,
 		).toBe("Proceed without user input using us-east-1.");
+	});
+
+	it.each([
+		["secret", { question: "Synthetic secret prompt", secret: true }],
+		["Bridge", { question: "Synthetic external words", question_id: "tm_fixture_request", bridge: { generation: "fixture-scope" } }],
+	])("hides the entire mixed-version question block if one member is %s", (_kind, privateQuestion) => {
+		const summary = "a-0001 — Timed out after 5m";
+		const { container } = render(
+			<AskRow entry={entry({
+				kind: "ask_timeout",
+				text: summary,
+				details: {
+					ask_id: "a-0001",
+					questions: [{ question: "Synthetic public half?" }, privateQuestion],
+					severity: "warning",
+					text: "The safe recipient notice.",
+				},
+			})} />,
+		);
+		expect(container.querySelector("[data-ask-timeout-card]")).not.toBeNull();
+		expect(container.querySelector("[data-ask-timeout-questions]")).toBeNull();
+		expect(screen.getByText(summary)).toBeTruthy();
+		fireEvent.click(screen.getByRole("button"));
+		expect(screen.getByText("The safe recipient notice.")).toBeTruthy();
+		expect(container.textContent).not.toMatch(/Synthetic|fixture-scope/);
+	});
+
+	it("keeps ordinary prompts and a browser site prompt from a mixed-version wire", () => {
+		const site = {
+			question: "Allow access to https://fixture.example from the synthetic runner?",
+			question_id: "site:v1:fixture-digest",
+			site: { node_device_id: "fixture-node-id" },
+		};
+		const { container } = render(
+			<AskRow entry={entry({ kind: "ask_timeout", details: {
+				questions: [{ question: "Check the report?" }, site],
+			} })} />,
+		);
+		const prompts = container.querySelectorAll("[data-ask-timeout-questions] bdi");
+		expect(Array.from(prompts, (prompt) => prompt.textContent)).toEqual([
+			"Check the report?", site.question,
+		]);
+		expect(container.textContent).not.toContain("fixture-node-id");
 	});
 
 	it("omits empty question block and empty disclosure on minimal ask_timeout rows", () => {

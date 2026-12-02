@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from starlette.testclient import TestClient
 
 from local_operator.asks import policy, store
 from local_operator.asks.queue import AskQueue
@@ -698,7 +699,8 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
     assert rows[0].details["waited_s"] == 600
     assert rows[0].details["urgent"] is True
     assert rows[0].details["lapsed_while_stopped"] is True
-    assert rows[0].details["questions"] == _questions(text="Which region?")
+    assert rows[0].details["questions"] == [{"question": "Which region?"}]
+    assert rows[0].details["severity"] == "warning"
     assert rows[0].details["text"] == "the model's own notice"
 
     # Legacy timeout rows without `questions` or `lapsed_while_stopped` default cleanly.
@@ -717,6 +719,132 @@ def test_the_timeout_row_carries_the_frozen_details() -> None:
     assert len(legacy_rows) == 1
     assert legacy_rows[0].details["questions"] == []
     assert legacy_rows[0].details["lapsed_while_stopped"] is False
+
+
+@pytest.mark.parametrize("case", ["public", "mixed", "bridge", "site"])
+def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> None:
+    from local_operator.browser_bridge.site_approval import site_ask_question
+    from local_operator.harness.rows import is_bridge_ask_question
+    from local_operator.harness.types import Message, TextContent, ToolCall
+    from local_operator.mobile.daemon import MobileDaemon, build_app
+    from local_operator.paths import config_dir
+    from local_operator.session.transcript import TRANSCRIPT_FILENAME, Transcript
+    from local_operator.team_bridge.asks_bridge import enqueue_bridge_request_ask
+
+    # The queue, durable journal and authenticated Relay read are real. Only
+    # delivery to a provider is doubled; the timeout content comes from reconcile.
+    root = config_dir()
+    session, queue = _live_session(root)
+    call_id = "call-test-deadline"
+    public = _questions(text="Which QA region?")[0]
+    hidden_markers: list[str] = []
+    if case == "bridge":
+        hidden_markers = ["Synthetic external words", "test-scope-generation"]
+        result = enqueue_bridge_request_ask(
+            queue,
+            message_id="test-bridge-request",
+            sender="Synthetic reviewer (Fixture Org)",
+            excerpt=hidden_markers[0],
+            scope={"generation": hidden_markers[1]},
+            timeout_raw="2m",
+        )
+    else:
+        questions = [public]
+        if case == "mixed":
+            secret = _questions(text="Synthetic secret prompt", secret=True)[0]
+            questions.append(secret)
+            hidden_markers = [public["question"], secret["question"]]
+        elif case == "site":
+            questions = [
+                site_ask_question(
+                    origin="https://fixture.example",
+                    node_name="Synthetic runner",
+                    node_device_id="test-node",
+                    entry_id="test-site-entry",
+                )
+            ]
+        result = queue.enqueue(questions, "2m", tool_call_id=call_id)
+    assert result["ok"]
+    ask_id = result["details"]["ask_id"]
+    record = queue.find(ask_id)
+    assert record is not None
+    clock = getattr(queue, "_test_clock")
+    clock["now"] = record["expires_at"] + 1
+
+    directory = root / "sessions" / "s1"
+    transcript = Transcript(directory)
+
+    async def persist() -> None:
+        assert await queue.reconcile() == [store.timeout_row_id(ask_id)]
+        assert await queue.reconcile() == []
+        (batch,) = session.batches
+        await transcript.append_message(Message.user("Synthetic request"))
+        if case == "public":
+            call_args = {"id": public["id"], "question": public["question"]}
+            await transcript.append_messages(
+                [
+                    Message.assistant(
+                        tool_calls=[
+                            ToolCall(id=call_id, name="ask", arguments={"questions": [call_args]})
+                        ],
+                        stop_reason="toolUse",
+                    ),
+                    Message(
+                        role="tool",
+                        tool_call_id=call_id,
+                        tool_name="ask",
+                        content=[TextContent(text="Queued QA ask.")],
+                    ),
+                ]
+            )
+        await transcript.append_messages(batch)
+        await transcript.append_message(Message.assistant("Moving on.", stop_reason="stop"))
+
+    try:
+        asyncio.run(persist())
+    finally:
+        transcript.close()
+
+    (timeout,) = session.batches[0]
+    journal = [
+        json.loads(line) for line in (directory / TRANSCRIPT_FILENAME).read_text().splitlines()
+    ]
+    (saved,) = [entry["payload"]["details"] for entry in journal if entry["id"] == timeout.id]
+    assert saved["questions"] == record["questions"] and saved["questions"]
+    assert is_bridge_ask_question(saved["questions"][0]) is (case == "bridge")
+    if case == "site":
+        assert saved["questions"][0]["site"]["origin"] == "https://fixture.example"
+    if case == "bridge":
+        assert saved["questions"][0]["bridge"]["generation"] == hidden_markers[1]
+
+    app = build_app(MobileDaemon(port=0, password="test-only"))
+    with TestClient(app, follow_redirects=False) as client:
+        route = "/api/sessions/s1/history"
+        assert client.get(route).status_code == 401
+        assert client.post("/login", data={"password": "test-only"}).status_code in (200, 303)
+        response = client.get(route)
+        assert response.status_code == 200
+    entries = response.json()["entries"]
+    (wire,) = [entry for entry in entries if entry["id"] == timeout.id]
+    assert wire["kind"] == "ask_timeout"
+    assert wire["details"]["severity"] == "warning"
+    assert wire["details"]["text"] == saved["text"]
+    assert wire["details"]["lapsed_while_stopped"] is False
+    assert all(marker not in json.dumps(wire) for marker in hidden_markers)
+    expected = [] if hidden_markers else [{"question": saved["questions"][0]["question"]}]
+    assert wire["details"]["questions"] == expected
+    fold = ProjectionFold(SessionProjection(session_id="s1", pid=1))
+    fold.fold_history([timeout])
+    assert fold.projection.transcript[0].to_json() == wire
+    if case == "public":
+        assert [entry["kind"] for entry in entries] == ["user", "tool", "ask_timeout", "assistant"]
+        call = entries[1]
+        assert call["tool_state"] == "done"
+        # This is the producer shape the direct Transcript regression consumes.
+        assert call["summary"] == "Which QA region?"
+        assert (
+            call["details"]["args"]["questions"] == "[{'id': 'q0', 'question': 'Which QA region?'}]"
+        )
 
 
 def test_the_response_row_carries_the_answer_payload() -> None:
