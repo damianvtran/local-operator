@@ -3867,7 +3867,6 @@ GuardScreen .guard-card, GuardWorkScreen .guard-card {
 
 .guard-work-team {
     width: 100%;
-    margin-top: 1;
     background: $lo-raised;
     color: $lo-fg;
     border: tall $lo-edge;
@@ -3889,7 +3888,6 @@ GuardScreen .guard-card, GuardWorkScreen .guard-card {
 
 #guard-buttons.guard-buttons-narrow Button {
     margin-left: 0;
-    margin-top: 1;
     width: 100%;
 }
 

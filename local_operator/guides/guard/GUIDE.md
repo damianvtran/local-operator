@@ -1,6 +1,6 @@
 ---
 name: guard
-description: "Radient Guard for Team orgs: draft member one-shot reports (exposed credential or over-blocking guardrail) and, for org owners/admins, mint a short-lived Console insights handoff link."
+description: "Radient Guard for Team orgs: draft one-shot reports (exposed credential or over-blocking guardrail) and, for org admins, mint a Console insights link."
 requires: radient-guard
 ---
 

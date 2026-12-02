@@ -1043,7 +1043,7 @@ class GuardWorkScreen(ModalScreen[str]):
                         yield Button(
                             Content(f"{mark} {kind_label}"),
                             id=f"guard-work-kind-{kind_key}",
-                            classes="guard-work-team",
+                            classes="guard-work-team gap-above",
                             disabled=busy,
                         )
                 else:
@@ -1069,7 +1069,7 @@ class GuardWorkScreen(ModalScreen[str]):
                         yield Button(
                             Content(f"Switch org ({org_idx + 1}/{len(self._orgs)})"),
                             id="guard-work-next-org",
-                            classes="guard-work-team",
+                            classes="guard-work-team gap-above",
                             disabled=busy,
                         )
                     if not available:
@@ -1125,7 +1125,7 @@ class GuardWorkScreen(ModalScreen[str]):
                                 yield Button(
                                     Content(label),
                                     id=f"guard-work-team-{idx}",
-                                    classes="guard-work-team",
+                                    classes="guard-work-team gap-above",
                                     disabled=busy or not available,
                                 )
                             else:
@@ -1142,7 +1142,7 @@ class GuardWorkScreen(ModalScreen[str]):
                         yield Button(
                             Content("Send a report…"),
                             id="guard-work-report-open",
-                            classes="guard-work-team",
+                            classes="guard-work-team gap-above",
                             disabled=busy,
                         )
             with Horizontal(id="guard-buttons", classes="gap-above"):
