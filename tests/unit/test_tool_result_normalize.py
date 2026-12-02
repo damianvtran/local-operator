@@ -1184,3 +1184,23 @@ def test_table_cell_preserves_row_identifier_only_in_prose_mode() -> None:
     assert "/record" not in stripped
     assert normalize_tool_text(kept) == kept
     assert normalize_tool_text(stripped, "strip-links") == stripped
+
+
+@pytest.mark.parametrize(
+    ("prefix", "table"),
+    [
+        (r"| nav \| go", False),
+        ("| use `a|b` then", False),
+        (r"| a \| b |", True),
+        ("| `x|y` |", True),
+        (r"  | a \\|", True),
+        (r"\| a |", False),
+    ],
+)
+def test_table_links_require_structural_pipe_separators(prefix: str, table: bool) -> None:
+    link = "[Item](/items/1)"
+    suffix = " |" if table and prefix.endswith(" |") else ""
+    page = f"[Source](https://example.org)\n{prefix} {link}{suffix}"
+    expected = page if table else page.replace(link, "Item")
+    assert normalize_tool_text(page) == expected
+    assert normalize_tool_text(expected) == expected
