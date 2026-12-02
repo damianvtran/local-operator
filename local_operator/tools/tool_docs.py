@@ -428,20 +428,13 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="setvalue",
-                blurb=(
-                    "Set `selector`'s value: select option by label/value, "
-                    "input/textarea (ISO for date/time); returns the read-back. "
-                    "Desktop app only."
-                ),
+                blurb=("Set `selector`'s value to text=; returns the read-back. Desktop app only."),
             ),
             ToolDocOp(op="scroll", blurb="Move the viewport."),
             ToolDocOp(op="logs", blurb="Console + errors."),
             ToolDocOp(
                 op="styles",
-                blurb=(
-                    "Rect + computed styles for a selector's matches (max 5, "
-                    "rounded to 2dp); 'properties' names extras (max 20)."
-                ),
+                blurb=("Rect + computed styles for a selector's matches (max 5, rounded to 2dp)."),
             ),
             ToolDocOp(
                 op="hit_test",
@@ -449,7 +442,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="ancestors",
-                blurb="The chain from the element up to <html> (depth <= 16, default 12).",
+                blurb="The chain from the element up to <html>.",
             ),
             ToolDocOp(
                 op="query",
@@ -486,10 +479,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="network_stop", blurb="Stop; the buffer stays readable."),
             ToolDocOp(
                 op="network_read",
-                blurb=(
-                    "The recorded entries (bounded ring), optional filters: "
-                    "after_id=, request_id=, method=, status=, limit=."
-                ),
+                blurb="The recorded entries (bounded ring); limit= and the filters narrow them.",
             ),
             ToolDocOp(op="network_clear", blurb="Drop the buffer."),
             ToolDocOp(
@@ -513,9 +503,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "private dir; 'upload' attaches local files to a file input "
             "(both non-cmux).\n"
             "- The geometry reads answer numbers, not pictures, bounded at the "
-            "source: 'styles' up to 5 matches; 'hit_test' the stack at (x, y), "
-            "topmost first; 'ancestors' the chain to `<html>`. A selector matching "
-            "nothing is the typed element-not-found, never an empty success.\n"
+            "source. A selector matching nothing is the typed element-not-found, "
+            "never an empty success.\n"
             "- Tab ownership: 'tabs' lists every agent-driven tab including "
             "other sessions', and a redacted handle is "
             "not yours to drive.\n"
@@ -523,10 +512,19 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "'network_start', then 'network_read'. Bodies are opt-in per exact origin+path, into a "
             "private file, never this transcript.\n"
             "- 'record_start'/'record_stop' make an MP4 (default AV1: QuickTime "
-            "only; quality='high' is sharper H.264, ~0.5-0.7 GB more RAM); path= "
-            "is approved first, never overwritten. width=/height= go together "
+            "only); path= is approved first. width=/height= go together "
             "(area <= 3840x2160). A default clip over 64 MiB (32 in a scratchpad) "
             "is discarded: 4K ~150 s, 75 s there. Desktop host only.\n"
+            # Batching is a pointer plus the one rule a model gets wrong (WHEN):
+            # the call shape is in the description above and the contract is in
+            # `tool://eval`. This doc sat 4 chars under its cap, so the bullet
+            # was paid for by removing facts this same doc states twice (the
+            # `setvalue`/`styles`/`ancestors`/`network_read` rows repeated their
+            # parameter lines; the geometry and recording notes repeated rows).
+            "- Several steps in one call (`tool.steps`, above): only a KNOWN "
+            "sequence on a page you already read. Each step is gated as its "
+            "own call and the first failure stops the rest; one call at a time "
+            "when the next step depends on what you read. More: ``tool://eval``.\n"
             # The cap leaves ~30 chars here, so shared-tab behaviour is a pointer:
             # the `Note:` lines and the two busy sentences explain themselves
             # where they are emitted, and the guide carries the rest.
@@ -680,7 +678,36 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
     "eval": ToolDocNotes(
         notes=(
             "Reading ten files, filtering them, and summarizing is one `eval` "
-            "call that prints the summary — not ten `read` calls."
+            "call that prints the summary — not ten `read` calls.\n\n"
+            # The whole contract of the helper lives HERE, not on the wire: the
+            # eval description ships with every request of every session, while
+            # only a session about to drive a known sequence needs these lines.
+            "`tool.steps(name, steps)` runs a KNOWN sequence of calls to one tool "
+            "in a single cell. `steps` is a list of argument dicts, each exactly "
+            "what `tool(name, **step)` takes, its own `i` included:\n\n"
+            "    tool.steps('browser', [\n"
+            "        {'action': 'type', 'selector': '#q', 'text': 'x', 'i': 'Entering query'},\n"
+            "        {'action': 'click', 'selector': '#go', 'i': 'Submitting search'},\n"
+            "        {'action': 'read', 'i': 'Reading results'},\n"
+            "    ])\n\n"
+            "- Every step is a separate call through the normal gate (validation, "
+            "approval, guardrail rules); a sequence cannot do what one of its "
+            "steps alone would be refused.\n"
+            "- It prints one line per step, `<n> <action>: <that step's result "
+            "text>`, so the cell needs no `print`. Later lines of that text are "
+            "indented: only a line at column 0 is the harness's (a step, the stop "
+            "line) or a note the tool attached (the browser's `Note:` lines; a "
+            "repeat reads `(same note as step n, again)` and is a NEW event).\n"
+            "- A step stops the sequence when its tool returns an error result "
+            "(a refusal, a guard block, a host error) or reports its action as not "
+            "run; a `bash` command that merely exits non-zero is not one. It prints "
+            "`<n> <action> FAILED: …` then `Stopped at step n of N; k not run.` "
+            "Continue from step n; never re-run the cell, the earlier steps already "
+            "ran.\n"
+            "- It returns the result dicts (`.ok` is true when all ran; "
+            "`r[-1]['details']` holds a failure's typed code).\n"
+            "- Not for a step that depends on what an earlier one returned: call "
+            "`tool()` and branch, or make separate calls."
         ),
     ),
     # Wire cut (context diet, deferred-tools PR): the ``op`` field's per-op

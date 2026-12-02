@@ -24460,10 +24460,12 @@ class BrowserParams(BaseModel):
     resource_type: str = Field(default="", description="'network_read': CDP resource type filter.")
     timeout_s: float | None = Field(
         default=None,
-        description="'await_access' max seconds to wait for the user's decision "
-        "(default 120, max 240); 'download' max seconds to wait for one to start "
-        "(default 120, max 600); 'record_start' max recording seconds "
-        "(default 120, max 600; the host auto-stops and saves at it).",
+        # One shared "default 120" instead of three: the wording paid for the
+        # `tool.steps` clause in the tool description, so batching costs the
+        # start-of-session budget nothing (`scripts/bench_context_budget.py`).
+        description="Max seconds, default 120: 'await_access' waits for the user's "
+        "decision (max 240); 'download' for one to start (max 600); 'record_start' "
+        "records (max 600; the host auto-stops and saves at it).",
     )
     width: int | None = Field(
         default=None,
@@ -34078,6 +34080,12 @@ def build_browser_tool(context: ToolContext | None) -> AgentTool | None:
             "interaction needs it; 'tabs' lists every tab (handles redacted) and 'close' "
             "ends only your own tab. A subagent's unretained tab closes when it ends; "
             "'retain' hands it to the parent. "
+            # The one batching clause the wire carries: the CALL SHAPE, because a
+            # model that has it can batch without another read, and nothing else
+            # (when to, what a failure looks like: `tool://browser`, `tool://eval`).
+            # Deliberately not an `actions` parameter here -- see `_call_steps`
+            # in `tools/eval_worker.py` for why the steps run through eval.
+            "A known sequence runs in one `eval` call: tool.steps('browser', [{…}, …]). "
             "An unapproved site fails with origin_not_allowed: call 'request_access', "
             "NOTIFY the operator, then 'await_access' before retrying. "
             "Never install or script a browser engine instead. Playbook: `guide://browser`."

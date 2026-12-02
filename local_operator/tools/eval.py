@@ -1160,7 +1160,14 @@ async def _run_in_background(
                 report_progress(line[-1][:200])
 
         request_id = uuid.uuid4().hex
-        bg_request: dict[str, Any] = {"id": request_id, "code": code, "stream": True}
+        # ``background`` only words the worker's refusal of ``tool()``: this
+        # request carries no ``tool_bridge`` either way.
+        bg_request: dict[str, Any] = {
+            "id": request_id,
+            "code": code,
+            "stream": True,
+            "background": True,
+        }
         session_creds = _session_credentials_snapshot(context)
         if session_creds:
             bg_request["session_credentials"] = session_creds
@@ -1650,6 +1657,8 @@ async def _render(
     ]
     raw_count = response.get("tool_failure_count")
     failure_count = raw_count if isinstance(raw_count, int) else len(tool_failures)
+    raw_printed = response.get("tool_failures_printed")
+    printed_count = raw_printed if isinstance(raw_printed, int) else 0
 
     if display and on_update is not None:
         on_update(
@@ -1673,7 +1682,33 @@ async def _render(
         reset,
         tool_failures,
         failure_count,
+        printed_count,
     )
+
+
+def _stopped_sequence_notice(failures: list[dict[str, Any]]) -> str:
+    """The fallback note for ``tool.steps`` failures whose own lines may be cut.
+
+    A stopped sequence says what failed in the cell's output, next to the steps
+    that ran, and is left out of ``_tool_failures_notice`` for that reason. That
+    holds only while the output is shown whole. Once it is elided the stop line
+    can be in the gap, and a failure nobody reads is the incident the notice
+    exists for -- so the failed calls are named here instead, with the remedy a
+    SEQUENCE needs (the generic "re-run" would replay the steps that ran).
+    """
+    lines = [
+        "A tool.steps sequence in this cell stopped at a failed call, and this output is "
+        "cut, so its own `Stopped at step` line may be missing; the failed calls were:"
+    ]
+    for failure in failures:
+        name = str(failure.get("name") or "tool")
+        text = " ".join(str(failure.get("text") or "").split()) or "(no error text)"
+        lines.append(f"    - {name}: {text}")
+    lines.append(  # i18n: ignore model-facing tool result
+        "    (Continue from the failed step; do not re-run the steps before it, they "
+        "already ran.)"
+    )
+    return "\n".join(lines)
 
 
 def _tool_failures_notice(failures: list[dict[str, Any]], total: int) -> str:
@@ -1721,6 +1756,7 @@ def _build_render_result(
     reset: str | None = None,
     tool_failures: list[dict[str, Any]] | None = None,
     failure_count: int = 0,
+    printed_count: int = 0,
 ) -> ToolResult:
     """Assemble the ToolResult body off the event loop.
 
@@ -1740,11 +1776,23 @@ def _build_render_result(
             "Variables, imports and functions from earlier calls are gone; "
             "re-create anything this code needed."
         )
-    if tool_failures or failure_count:
+    # A failure ``tool.steps`` already printed (its ``<n> <action> FAILED:`` and
+    # stop lines are in ``stdout``) is not repeated here: the notice would say
+    # it twice and close with "re-run", which for a sequence replays the steps
+    # that ran (agent review round 1, F2). Everything else -- a bare ``tool()``
+    # error, or a sequence whose lines went to a stream of the cell's own -- is
+    # reported exactly as before.
+    printed_failures = [item for item in tool_failures or [] if item.get("printed")]
+    unprinted_failures = [item for item in tool_failures or [] if not item.get("printed")]
+    unprinted_count = max(failure_count - printed_count, 0)
+    if unprinted_failures or unprinted_count:
         # Right after the reset notice, still ahead of the cell's own output:
         # head-biased truncation keeps the one statement a failed call must not
         # lose (see ``_tool_failures_notice``).
-        notice.append(_tool_failures_notice(list(tool_failures or []), failure_count))
+        notice.append(_tool_failures_notice(unprinted_failures, unprinted_count))
+    #: Where the stopped-sequence fallback goes if the body turns out too long
+    #: to be shown whole -- the same rank as the notice it stands in for.
+    fallback_at = len(notice)
     # The pad audit rides the same head window as the notices above, ranked
     # BELOW the cell's own failures: a failed tool() call is about this cell,
     # while the pad line is state of the pad the cell named (see
@@ -1756,12 +1804,18 @@ def _build_render_result(
     secret_line = _eval_secret_steer(code, context)
     if secret_line:
         notice.append(secret_line)
+
+    def assemble(lead: list[str]) -> str:
+        if printed_failures and len("\n".join(notice + lead)) > TOOL_OUTPUT_LIMIT_CHARS:
+            # About to be elided: say the printed failures up front after all.
+            notice.insert(fallback_at, _stopped_sequence_notice(printed_failures))
+        return "\n".join(notice + lead)
+
     # The result leads so head-biased truncation keeps it: it is the one line
     # the call existed to produce.
     if ok:
-        body = "\n".join(
-            notice
-            + ([f"result: {result_repr}"] if result_repr is not None else [])
+        body = assemble(
+            ([f"result: {result_repr}"] if result_repr is not None else [])
             + [_bash_output_summary(stdout, stderr)]
         )
         text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
@@ -1773,7 +1827,7 @@ def _build_render_result(
         return _text(tool_call_id, "eval", text, details=details)
 
     error_text = str(error or "(no error reported)")
-    body = "\n".join(notice + [error_text, _bash_output_summary(stdout, stderr)])
+    body = assemble([error_text, _bash_output_summary(stdout, stderr)])
     text, spill_details = spill_truncate(body, "eval", context, TOOL_OUTPUT_LIMIT_CHARS)
     if failure_count:
         spill_details = {**(spill_details or {}), "tool_failures": failure_count}
