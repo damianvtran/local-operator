@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -31,9 +33,8 @@ FAKE_BROKER_PID = 424242
 
 # The autouse ``refuse_real_secret_broker_spawn`` guard replaces
 # ``ensure_broker`` wholesale, and ``ensure_broker`` recording its spawn is the
-# subject here. Opting in is safe because no cell can start a real daemon:
-# every test builds a ``FakeBroker`` first, which replaces the ``_spawn_broker``
-# seam (and ``os.kill``) before anything calls ``ensure_broker``.
+# subject here. Ownership tests use fakes; startup race tests use isolated
+# subprocess groups and reap them in finally.
 pytestmark = pytest.mark.allow_secret_broker
 
 
@@ -330,16 +331,16 @@ def test_the_episode_scope_stops_a_slow_first_spawn_through_the_real_client(
 
 
 @pytest.mark.parametrize("competitor", [False, True])
-def test_failed_owned_spawn_rechecks_socket_without_waiting(
+def test_bind_refused_rechecks_socket_without_waiting(
     base: Path, monkeypatch: pytest.MonkeyPatch, competitor: bool
 ) -> None:
     broker = FakeBroker(monkeypatch)
 
-    def failed_poll() -> int:
-        broker.running = competitor  # another owner wins between ping and poll
-        return 1
+    def failed_wait(*, timeout: float) -> int:
+        broker.running = competitor  # another owner wins while waiting for child exit
+        return client.BROKER_BIND_REFUSED_EXIT_CODE
 
-    child = Mock(pid=broker.pid, poll=failed_poll)
+    child = Mock(pid=broker.pid, wait=failed_wait)
     monkeypatch.setattr(client, "_spawn_broker", lambda base: child)
     started = time.monotonic()
     assert client.ensure_broker(base) is competitor
@@ -350,13 +351,13 @@ def test_missing_socket_does_not_abandon_a_live_starter(
     base: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     broker = FakeBroker(monkeypatch)
-    child = Mock(pid=broker.pid, poll=Mock(return_value=None))
+    child = Mock(pid=broker.pid, wait=Mock(side_effect=subprocess.TimeoutExpired("broker", 0.05)))
     monkeypatch.setattr(client, "_spawn_broker", lambda base: child)
     # The socket appears on the following poll interval, not on a tight
     # wall-clock schedule that could expire before this test gets the lock.
     monkeypatch.setattr(client, "is_running", Mock(side_effect=[False, False, False, True]))
     assert client.ensure_broker(base)
-    child.poll.assert_called_once()
+    child.wait.assert_called_once()
 
 
 @pytest.mark.parametrize("error", [client.BrokerIncompatible, client.BrokerDenied])
@@ -365,7 +366,7 @@ def test_failed_child_does_not_swallow_a_protocol_or_policy_refusal(
 ) -> None:
     from local_operator.secrets import access
 
-    child = Mock(pid=FAKE_BROKER_PID, poll=Mock(return_value=1))
+    child = Mock(pid=FAKE_BROKER_PID, wait=Mock(return_value=client.BROKER_BIND_REFUSED_EXIT_CODE))
     monkeypatch.setattr(client, "_spawn_broker", lambda base: child)
     monkeypatch.setattr(client, "_SPAWNED_BROKERS", {})
     monkeypatch.setattr(access, "key_mode", lambda base: "passphrase")
@@ -382,3 +383,96 @@ def test_failed_child_does_not_swallow_a_protocol_or_policy_refusal(
     with pytest.raises(error, match="refused"):
         access.retrieve_secret("TEST_KEY", base)
     local_decrypt.assert_not_called()
+
+
+@pytest.mark.skipif(
+    not client.PEER_AUTHENTICATION_SUPPORTED, reason="requires broker peer authentication"
+)
+@pytest.mark.parametrize("overlap", [True, False], ids=["earlier-starter", "bind-denied"])
+def test_ensure_broker_reaps_failed_child_and_waits_only_for_possible_starter(
+    base: Path, monkeypatch: pytest.MonkeyPatch, overlap: bool
+) -> None:
+    children: list[subprocess.Popen[bytes]] = []
+    monkeypatch.setattr(client, "_SPAWNED_BROKERS", {})
+
+    def spawn(base: Path) -> subprocess.Popen[bytes]:
+        code = f"raise SystemExit({client.BROKER_BIND_REFUSED_EXIT_CODE})"
+        if overlap:
+            code = (
+                "import time; time.sleep(0.6); from local_operator.secrets.brokerd import main; "
+                "raise SystemExit(main([]))"
+                if not children
+                else "raise SystemExit(1)"
+            )
+        child = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(client, "_spawn_broker", spawn)
+    try:
+        if overlap:
+            assert not client.ensure_broker(base, timeout=0.08)
+            assert children[0].poll() is None
+        start = time.monotonic()
+        assert client.ensure_broker(base, timeout=2.0) is overlap
+        if not overlap:
+            assert time.monotonic() - start < 0.5
+        failed = children[-1]
+        assert failed.returncode == (1 if overlap else client.BROKER_BIND_REFUSED_EXIT_CODE)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(failed.pid, os.WNOHANG)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGTERM)
+            child.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+def test_seatbelt_bind_refusal_does_not_stall_sdk_open(base: Path) -> None:
+    # Run outside pytest's broker and session fixtures. The sandbox applies to
+    # the real broker grandchildren too; no provider turn or real store is used.
+    probe = """
+import asyncio, os, subprocess, sys, time
+from pathlib import Path
+from local_operator import sdk
+from local_operator.secrets import client, keys
+from local_operator.session.spec import SessionRoots, SessionSpec
+
+base = Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"])
+keys.ensure_secrets_dir(base)
+keys.wrap_master_key(base, os.urandom(32), "test passphrase")
+assert keys.key_mode(base) == "passphrase"
+child = subprocess.run([sys.executable, "-m", "local_operator.secrets.brokerd"], timeout=5)
+assert child.returncode == client.BROKER_BIND_REFUSED_EXIT_CODE, child.returncode
+start = time.monotonic()
+assert not client.ensure_broker(base)
+print(f"bind exit={child.returncode}, ensure_broker={time.monotonic() - start:.3f}s")
+async def run():
+    home = Path.home()
+    roots = SessionRoots(base, home / "agent", home, allow_volatile=True)
+    start = time.monotonic()
+    async with sdk.open_session(SessionSpec(hosting="test", model="mock"), roots=roots):
+        elapsed = time.monotonic() - start
+        print(f"open_session={elapsed:.3f}s")
+        assert elapsed < 10
+asyncio.run(run())
+"""
+    subprocess.run(
+        [
+            "/usr/bin/sandbox-exec",
+            "-p",
+            "(version 1)(allow default)(deny network-bind)(deny network-outbound)",
+            sys.executable,
+            "-c",
+            probe,
+        ],
+        env={
+            "HOME": str(base.parent),
+            "LOCAL_OPERATOR_CONFIG_DIR": str(base),
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+        },
+        check=True,
+        timeout=30,
+    )

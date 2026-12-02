@@ -1105,7 +1105,9 @@ def _columnar(text: str, *, window: bool = False) -> str:
     original = text
     if len(text) > _TABLE_MAX_CHARS:
         return original
-    if text.startswith(("    ", "\t")) or _TABLE in text or _END_TABLE in text:
+    # Blank lines do not end Markdown indented code; keep the content line verbatim.
+    first_line = next((line for line in text.split("\n") if line.strip()), "")
+    if first_line.startswith(("    ", "\t")) or _TABLE in text or _END_TABLE in text:
         return original
     prefix, suffix = "", ""
     if window:

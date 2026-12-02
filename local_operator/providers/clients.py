@@ -3186,14 +3186,15 @@ def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
         next_offset = offset + len(line) + (1 if index < last_index else 0)
         line_no_cr = line[:-1] if line.endswith("\r") else line
         stripped = line_no_cr.lstrip(" ")
+        fence_indent_ok = len(line_no_cr) - len(stripped) <= 3
         if fence_char is not None:
-            if stripped.startswith(fence_char * fence_len):
+            if fence_indent_ok and stripped.startswith(fence_char * fence_len):
                 after_fence = stripped.lstrip(fence_char)
                 if after_fence.strip(" \t") == "":
                     fence_char = None
                     fence_len = 0
         else:
-            if stripped.startswith("```") or stripped.startswith("~~~"):
+            if fence_indent_ok and stripped.startswith(("```", "~~~")):
                 ch = stripped[0]
                 run = len(stripped) - len(stripped.lstrip(ch))
                 # CommonMark: a backtick fence info string cannot contain backticks.
@@ -3219,7 +3220,7 @@ def _split_reusable_prefix(text: str) -> tuple[str, str] | None:
         return None
     prefix = text[:split_at]
     suffix = text[split_at:]
-    if not suffix.strip():
+    if not prefix.strip() or not suffix.strip():
         return None
     return prefix, suffix
 

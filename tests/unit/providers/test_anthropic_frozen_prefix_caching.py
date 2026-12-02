@@ -745,3 +745,30 @@ def test_last_heading_fallback_shares_exact_multiround_prefix() -> None:
 def test_heading_fallback_ignores_nonsection_boundaries(tail: str) -> None:
     assert _split_reusable_prefix("x" * _REUSABLE_PREFIX_MIN_CHARS + tail) is None
     assert _split_reusable_prefix("short\n\n## Next\ninput") is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [" " * 3700 + "\n\n## This round\n2"]
+    + [
+        ("data " * 800) + eol + eol.join([fence, "    " + fence, "", "## inside code", fence])
+        for fence in ("```", "~~~")
+        for eol in ("\n", "\r\n")
+    ],
+)
+def test_unsafe_heading_split_preserves_one_wire_block(text: str) -> None:
+    assert _split_reusable_prefix(text) is None
+    body = AnthropicClient()._build_body(
+        ChatRequest(
+            model=_anthropic_spec(),
+            messages=[Message(role="user", content=[TextContent(text=text)])],
+        )
+    )
+    [block] = body["messages"][0]["content"]
+    assert block["type"] == "text" and block["text"] == text
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_four_space_fence_cannot_open_a_block(fence: str) -> None:
+    prefix = "data " * 800 + "\n    " + fence + "\n\n"
+    assert _split_reusable_prefix(prefix + "## outside") == (prefix, "## outside")

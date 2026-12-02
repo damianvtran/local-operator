@@ -140,3 +140,14 @@ def test_opaque_boundaries_and_large_inputs_are_not_searched_for_rows() -> None:
             assert result == source
     huge = "[" + ",".join([rows] * 100) + "]"
     assert render_result_text(huge) == huge
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+@pytest.mark.parametrize("keyed", [True, False])
+def test_blank_lines_before_indented_json_are_literal(indent: str, keyed: bool) -> None:
+    rows = [{"lengthy_column_name": i} for i in range(30)]
+    data = {str(i): row for i, row in enumerate(rows)} if keyed else rows
+    source = json.dumps(data, indent=2)
+    assert render_result_text(source) != source  # otherwise preservation tests nothing
+    text = "\n \t\n" + indent + source.replace("\n", "\n" + indent)
+    assert render_result_text(text) == text

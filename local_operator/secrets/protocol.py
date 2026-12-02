@@ -40,6 +40,9 @@ from typing import Any
 #: produce a clear message instead of a confusing parse error.
 PROTOCOL_VERSION = 1
 
+# EX_NOPERM from the child means the OS refused bind(), not a startup race.
+BROKER_BIND_REFUSED_EXIT_CODE = 77
+
 #: Ceiling on a single frame. Comfortably above any credential — a 4096-bit RSA
 #: key in PEM is ~3 KiB — and small enough that a hostile length prefix cannot
 #: exhaust memory.
