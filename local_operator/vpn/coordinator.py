@@ -12,8 +12,8 @@ SAFETY INVARIANTS:
   in flight.
 - Active-user focus deferral (``HIDIdleTime < defer_while_active_s``) prevents
   stealing browser focus while the operator is actively typing, unless forced.
-- Persistent ``NeedsPerson`` circuit breaker survives daemon restarts and
-  auto-clears once a manual ``Connected`` state is observed.
+- Persistent ``NeedsPerson`` breakers clear on fresh ``Connected``. Only a
+  native-only stall can also clear when a fresh disconnect admits a new attempt.
 - Honest readiness: when zero route/DNS/canary probes are configured, reports
   ``connected_unverified`` instead of claiming routes and DNS were verified.
 - Concurrent DNS shadowing is reported ONLY when direct VPC DNS probe succeeds
@@ -29,6 +29,7 @@ import datetime as dt
 import time
 import uuid
 from collections.abc import Callable
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -57,11 +58,23 @@ _t = tr("wire.vpn")
 
 CONNECTED_VERDICTS = frozenset({"ready", "connected_unverified"})
 _NATIVE_RECOVERY = frozenset({"Connecting", "Reconnecting"})
+_DISCONNECTED = frozenset({"NotConnected", "Disconnected"})
+_READ_ERRORS = frozenset({"Error", "Unavailable"})
+_PHASE_EXITS = _DISCONNECTED | {"Connected", "WaitingForIdentity"}
 # About four normal 30s supervisor polls. Five observed successful reconnect
 # requests took 8.18s median / 27.99s max; those are not native recovery samples.
 # This is a conservative manual-action cutoff, not permission to reset a tunnel.
 _NATIVE_RECOVERY_LIMIT = dt.timedelta(seconds=120)
 _NATIVE_STALL_REASON = "AWS VPN Client recovery stalled; reconnect manually in AWS VPN Client"
+
+
+class _BreakerCause(StrEnum):
+    # Only the first cause admits an automatic retry. Missing causes in older
+    # entries fail closed, independently of the breaker reason's display text.
+    NATIVE_TIMEOUT = "native_timeout"
+    IDENTITY = "identity"
+    CONNECT_REJECTED = "connect_rejected"
+    MANUAL_REQUIRED = "manual_required"
 
 
 @dataclasses.dataclass
@@ -150,10 +163,49 @@ class VpnCoordinator:
         return entry if isinstance(entry, dict) else {}
 
     @staticmethod
+    def _native_only_breaker(pstate: dict[str, Any]) -> bool:
+        return bool(
+            pstate.get("breaker_open")
+            and pstate.get("breaker_cause") == _BreakerCause.NATIVE_TIMEOUT
+        )
+
+    @staticmethod
+    def _observation_identity(pstate: dict[str, Any]) -> tuple[Any, ...]:
+        # The revision prevents ABA across pause/resume, resets, and clock
+        # rollback. Read legacy identities too; expiry warnings are independent.
+        return tuple(
+            pstate.get(key)
+            for key in (
+                "observation_revision",
+                "paused",
+                "native_recovery_since",
+                "breaker_episode",
+                "breaker_open",
+                "breaker_cause",
+                "breaker_reason",
+                "tripped_at",
+            )
+        )
+
+    def _save_observed_state(self, data: dict[str, Any], name: str, pstate: dict[str, Any]) -> None:
+        pstate["observation_revision"] = uuid.uuid4().hex
+        data["profiles"][name] = pstate
+        self.store.save(data)
+
+    @staticmethod
     def _clear_breaker(pstate: dict[str, Any]) -> None:
         pstate.update(breaker_open=False, breaker_reason=None, notified_incident=False)
         pstate.pop("breaker_episode", None)
+        pstate.pop("breaker_cause", None)
         pstate.pop("native_recovery_since", None)
+
+    def _probe_can_reconcile(self, pstate: dict[str, Any], status: str) -> bool:
+        # Status/doctor must not create state.lock unless a probe could change state.
+        return (
+            (status in _PHASE_EXITS and "native_recovery_since" in pstate)
+            or (status == "Connected" and bool(pstate.get("breaker_open")))
+            or (status == "WaitingForIdentity" and self._native_only_breaker(pstate))
+        )
 
     def _reconcile_observation(
         self,
@@ -169,11 +221,22 @@ class VpnCoordinator:
             self._clear_breaker(pstate)
             self.store.record_event(data, "breaker_cleared", req.name, "Observed Connected state")
             return True, False
-        if status not in _NATIVE_RECOVERY or pstate.get("paused"):
-            had_recovery = "native_recovery_since" in pstate
+        if status in _PHASE_EXITS:
+            changed = "native_recovery_since" in pstate
             pstate.pop("native_recovery_since", None)
-            return had_recovery, False
-        if not track_recovery or pstate.get("breaker_open"):
+            if status == "WaitingForIdentity" and self._native_only_breaker(pstate):
+                # Don't reopen browser SSO after an observed identity attempt.
+                # Retire retry eligibility, not the incident or its evidence.
+                pstate["breaker_cause"] = _BreakerCause.IDENTITY
+                changed = True
+            return changed, False
+        # Failed or unknown reads cannot prove that the native phase ended.
+        if (
+            status not in _NATIVE_RECOVERY
+            or not track_recovery
+            or pstate.get("breaker_open")
+            or pstate.get("paused")
+        ):
             return False, False
 
         # A local wall timestamp survives daemon/generation restarts. Never age
@@ -192,9 +255,9 @@ class VpnCoordinator:
         *,
         track_recovery: bool = False,
         trip_reason: str | None = None,
-        require_native_stall: bool = False,
+        trip_cause: _BreakerCause = _BreakerCause.MANUAL_REQUIRED,
     ) -> ProbeReport:
-        """Observe once, rechecking once more only at the native-recovery cutoff."""
+        """Apply fresh vendor observations to the profile state they sampled."""
         adapter = self.adapters.get(req.provider)
         if adapter is None:
             return ProbeReport(
@@ -206,57 +269,77 @@ class VpnCoordinator:
                 detail=f"No adapter registered for provider {req.provider!r}",
             )
 
-        # Do not hold state.lock during the vendor query: a pause or reset can
-        # commit while it runs. Reconcile from current state after it returns.
-        obs = adapter.observe(req.profile_name)
-        status = str(obs.get("status", "Unknown"))
-        if not track_recovery and trip_reason is None:
-            pstate = self._profile_state(self.store.load(), req.name)
-            if not (
-                (status == "Connected" and pstate.get("breaker_open"))
-                or (status not in _NATIVE_RECOVERY and "native_recovery_since" in pstate)
-            ):
-                return self._report_from_observation(req, obs, pstate)
-
         episode = None
-        with self.store.state_lock():
-            data = self.store.load()
-            pstate = self._profile_state(data, req.name)
-            changed, native_expired = self._reconcile_observation(
-                req, data, pstate, status, track_recovery=track_recovery
-            )
-            if (
-                trip_reason is not None
-                and status != "Connected"
-                and not pstate.get("paused")
-                and not pstate.get("breaker_open")
-                and (native_expired if require_native_stall else status not in _NATIVE_RECOVERY)
-            ):
-                # Claim the alert once with the breaker. Use an opaque incident
-                # ID rather than wall time, which can repeat after reset/rollback.
-                episode = uuid.uuid4().hex
-                pstate.update(
-                    breaker_open=True,
-                    breaker_reason=trip_reason,
-                    tripped_at=self.now_fn().isoformat(),
-                    breaker_episode=episode,
-                    notified_incident=True,
-                )
-                self.store.record_event(data, "breaker_tripped", req.name, trip_reason)
-                changed = True
-            if changed:
-                data["profiles"][req.name] = pstate
-                self.store.save(data)
+        cutoff = None
+        reobserve = True
+        while True:
+            # Pauses, resets and other observations may commit during the vendor
+            # query. Do not use its result to update a different episode/phase.
+            sampled = self._observation_identity(self._profile_state(self.store.load(), req.name))
+            obs = adapter.observe(req.profile_name)
+            status = str(obs.get("status", "Unknown"))
+            if not track_recovery and trip_reason is None:
+                pstate = self._profile_state(self.store.load(), req.name)
+                if not self._probe_can_reconcile(pstate, status):
+                    if sampled != self._observation_identity(pstate):
+                        if reobserve:
+                            reobserve = False
+                            continue
+                        obs = {"status": "Unknown"}
+                    break
 
-        if native_expired and trip_reason is None:
-            # A second fresh vendor observation and a still-expired phase are
-            # both required: manual recovery, pause or reset can win this race.
-            return self._observe(
-                req,
-                track_recovery=True,
-                trip_reason=_NATIVE_STALL_REASON,
-                require_native_stall=True,
-            )
+            with self.store.state_lock():
+                data = self.store.load()
+                pstate = self._profile_state(data, req.name)
+                if sampled != self._observation_identity(pstate):
+                    if reobserve:
+                        # Retry once with no pending trip from the superseded state.
+                        reobserve = False
+                        cutoff = trip_reason = None
+                        continue
+                    obs = {"status": "Unknown"}
+                    break
+
+                changed, native_expired = self._reconcile_observation(
+                    req, data, pstate, status, track_recovery=track_recovery
+                )
+                native_confirmed = native_expired and cutoff == sampled
+                reason = _NATIVE_STALL_REASON if native_confirmed else trip_reason
+                # A rejected connect is evidence even if its follow-up read
+                # fails; a failed read alone does not prove stale SSO or recovery.
+                rejected = (
+                    trip_cause == _BreakerCause.CONNECT_REJECTED and status not in _NATIVE_RECOVERY
+                )
+                if (
+                    reason is not None
+                    and status != "Connected"
+                    and not pstate.get("paused")
+                    and not pstate.get("breaker_open")
+                    and (native_confirmed or status in _PHASE_EXITS or rejected)
+                ):
+                    # Claim the alert with the breaker. Wall time can repeat
+                    # across resets and rollbacks; the incident ID cannot.
+                    episode = uuid.uuid4().hex
+                    pstate.update(
+                        breaker_open=True,
+                        breaker_reason=reason,
+                        breaker_cause=(
+                            _BreakerCause.NATIVE_TIMEOUT if native_confirmed else trip_cause
+                        ),
+                        tripped_at=self.now_fn().isoformat(),
+                        breaker_episode=episode,
+                        notified_incident=True,
+                    )
+                    self.store.record_event(data, "breaker_tripped", req.name, reason)
+                    changed = True
+                if changed:
+                    self._save_observed_state(data, req.name, pstate)
+
+            if native_expired and cutoff is None and trip_reason is None:
+                # A second sample must confirm expiration of this same phase.
+                cutoff = sampled
+                continue
+            break
         if episode is not None:
             key = f"vpn:needs-person:{slugify_profile(req.name) or 'profile'}"
             title = _t(_vpn_keys.alert_needs_person_title(profile=req.profile_name))
@@ -273,6 +356,19 @@ class VpnCoordinator:
         breaker_reason = raw_reason if isinstance(raw_reason, str) else None
         updated_at = obs.get("updated_at")
         warnings: list[str] = []
+        if vstatus in _READ_ERRORS:
+            # Observe returns stable, allowlisted diagnostics, not raw CLI output.
+            return ProbeReport(
+                requirement=req.name,
+                profile_name=req.profile_name,
+                provider=req.provider,
+                verdict="error",
+                vendor_status=vstatus,
+                breaker_open=breaker_open,
+                breaker_reason=breaker_reason,
+                paused=bool(pstate.get("paused")),
+                detail=str(obs.get("error") or f"Vendor status is {vstatus}"),
+            )
 
         elapsed_s: float | None = None
         remaining_s: float | None = None
@@ -307,7 +403,11 @@ class VpnCoordinator:
                 detail="Automation paused by kill-switch; live tunnel untouched",
             )
 
-        if breaker_open and vstatus != "Connected":
+        # A definite disconnect only qualifies a native-only breaker for a
+        # retry. Keep it open while focus is deferred, or if the final query
+        # no longer confirms disconnect (e.g. the client reached browser SSO).
+        eligible = vstatus in _DISCONNECTED and self._native_only_breaker(pstate)
+        if breaker_open and vstatus != "Connected" and not eligible:
             return ProbeReport(
                 requirement=req.name,
                 profile_name=req.profile_name,
@@ -339,16 +439,6 @@ class VpnCoordinator:
                 detail="SAML browser identity transaction in flight",
             )
 
-        if vstatus in ("Unavailable", "Error"):
-            return ProbeReport(
-                requirement=req.name,
-                profile_name=req.profile_name,
-                provider=req.provider,
-                verdict="error",
-                vendor_status=vstatus,
-                detail=str(obs.get("error") or f"Vendor status is {vstatus}"),
-            )
-
         if vstatus != "Connected":
             return ProbeReport(
                 requirement=req.name,
@@ -356,6 +446,8 @@ class VpnCoordinator:
                 provider=req.provider,
                 verdict="disconnected",
                 vendor_status=vstatus,
+                breaker_open=breaker_open,
+                breaker_reason=breaker_reason,
                 detail=f"Vendor status is {vstatus}",
             )
 
@@ -458,7 +550,8 @@ class VpnCoordinator:
         lock_fh = self.store.acquire_lock(non_blocking=True)
         if lock_fh is None:
             rep = self.probe(req)
-            rep.detail = "Skipped: another coordinator reconnect is already in flight"
+            if rep.verdict != "error":
+                rep.detail = "Skipped: another coordinator reconnect is already in flight"
             return rep
 
         try:
@@ -474,16 +567,10 @@ class VpnCoordinator:
                 if rep.verdict == "recovering":
                     return rep
 
-            if rep.verdict == "needs_person":
-                # Force can admit a new attempt if disconnected, not restart or
-                # wait again on a vendor transaction that is still in flight.
-                if (
-                    not force
-                    or rep.vendor_status in _NATIVE_RECOVERY
-                    or rep.vendor_status in ("WaitingForIdentity", "Unavailable", "Error")
-                ):
-                    return rep
-            elif rep.verdict not in ("disconnected", "waiting_for_identity"):
+            disconnected = rep.vendor_status in _DISCONNECTED and (
+                rep.verdict == "disconnected" or (force and rep.verdict == "needs_person")
+            )
+            if not disconnected and rep.verdict != "waiting_for_identity":
                 return rep
 
             if not req.allow_auto_reconnect and not force:
@@ -524,27 +611,33 @@ class VpnCoordinator:
             with self.store.state_lock():
                 data = self.store.load()
                 pstate = self._profile_state(data, req.name)
-                if pstate.get("paused") or (pstate.get("breaker_open") and not force):
+                native_only = self._native_only_breaker(pstate)
+                if pstate.get("paused") or (
+                    pstate.get("breaker_open") and not (force or native_only)
+                ):
                     early_obs = {"status": rep.vendor_status}
                 else:
                     obs = adapter.observe(req.profile_name)
                     status = str(obs.get("status", "Unknown"))
-                    # The preceding disconnected observation ended any native
-                    # phase. If one just began, record it but don't connect.
+                    # Only a fresh positive disconnect can admit a request.
+                    # Reconcile but don't connect if the client is busy or unreadable.
                     changed, _ = self._reconcile_observation(
                         req, data, pstate, status, track_recovery=True
                     )
-                    if status in _NATIVE_RECOVERY or status in (
-                        "Connected",
-                        "WaitingForIdentity",
-                        "Unavailable",
-                        "Error",
-                    ):
+                    if status not in _DISCONNECTED:
                         early_obs = obs
                     else:
-                        if pstate.get("breaker_open"):  # only an explicit force gets here
+                        if pstate.get("breaker_open"):
                             self._clear_breaker(pstate)
-                            self.store.record_event(data, "breaker_reset", req.name, "Manual reset")
+                            kind, detail = (
+                                (
+                                    "breaker_cleared",
+                                    "Native recovery ended with a confirmed disconnect",
+                                )
+                                if native_only
+                                else ("breaker_reset", "Manual reset")
+                            )
+                            self.store.record_event(data, kind, req.name, detail)
                         self.store.record_event(
                             data,
                             "connect_requested",
@@ -553,8 +646,7 @@ class VpnCoordinator:
                         )
                         changed = True
                     if changed:
-                        data["profiles"][req.name] = pstate
-                        self.store.save(data)
+                        self._save_observed_state(data, req.name, pstate)
                     if early_obs is None:
                         connect_res = adapter.request_connect(req.profile_name)
 
@@ -566,7 +658,12 @@ class VpnCoordinator:
 
             if not (connect_res or {}).get("ok"):
                 err_msg = str((connect_res or {}).get("error") or "Native CLI connect rejected")
-                return self._observe(req, track_recovery=True, trip_reason=err_msg)
+                return self._observe(
+                    req,
+                    track_recovery=True,
+                    trip_reason=err_msg,
+                    trip_cause=_BreakerCause.CONNECT_REJECTED,
+                )
 
             return self._await_identity(req, auth_timeout_s)
         finally:
@@ -578,7 +675,7 @@ class VpnCoordinator:
         while True:
             rep = self._observe(req, track_recovery=True)
             last_status = rep.vendor_status
-            if rep.verdict in ("paused", "needs_person"):
+            if rep.paused or rep.breaker_open or rep.verdict == "error":
                 return rep
             if rep.verdict in ("ready", "connected_unverified", "degraded"):
                 self.store.update(
@@ -587,7 +684,7 @@ class VpnCoordinator:
                     )
                 )
                 return rep
-            if rep.vendor_status in ("NotConnected", "Disconnected", "Error", "Unavailable"):
+            if rep.vendor_status in _DISCONNECTED:
                 break
             if self.monotonic_fn() >= deadline:
                 # Identity may have advanced to native recovery. That phase
@@ -602,7 +699,9 @@ class VpnCoordinator:
             f"Auth did not complete within {timeout_s:.0f}s (last={last_status}, "
             f"screen_locked={locked}); likely IdP login/MFA or lock-screen prompt required"
         )
-        return self._observe(req, track_recovery=True, trip_reason=reason)
+        return self._observe(
+            req, track_recovery=True, trip_reason=reason, trip_cause=_BreakerCause.IDENTITY
+        )
 
     def _notify(self, title: str, body: str, key: str, *, episode: str = "") -> bool:
         # Injected notifiers use the established three-argument callback contract.
@@ -655,6 +754,7 @@ class VpnCoordinator:
                 pstate = {}
                 data["profiles"][name] = pstate
             pstate["paused"] = paused
+            pstate["observation_revision"] = uuid.uuid4().hex
             if paused:
                 pstate.pop("native_recovery_since", None)
             self.store.record_event(
@@ -670,6 +770,7 @@ class VpnCoordinator:
                 pstate = {}
                 data["profiles"][name] = pstate
             self._clear_breaker(pstate)
+            pstate["observation_revision"] = uuid.uuid4().hex
             self.store.record_event(data, "breaker_reset", name, "operator reset")
 
         self.store.update(_mutate)

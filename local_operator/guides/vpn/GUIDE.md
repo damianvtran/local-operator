@@ -78,11 +78,14 @@ opt-in right in chat:
   the first observed native recovery, the coordinator pauses automatic attempts
   and raises one high-priority Local Operator inbox alert. The native timer is
   per profile and survives supervisor restarts. At the cutoff the coordinator
-  rechecks the vendor and operator controls: a recovered tunnel is left alone,
-  and a disconnected profile can use the normal focus-guarded reconnect path.
-  The timeout is a handoff, not a reset: the supervisor never disconnects a
-  tunnel or requests a new connection while the client reports native recovery
-  or `WaitingForIdentity`.
+  rechecks the vendor and operator controls. If AWS later confirms `NotConnected`
+  or `Disconnected`, a native-only breaker can release into the normal
+  focus-guarded reconnect path. An unreadable or unknown result neither ends
+  the native timer nor permits a reconnect. If the client reaches
+  `WaitingForIdentity` while the breaker is open, it stays open for manual
+  recovery even after a disconnect, just like an auth timeout. The supervisor
+  never disconnects a tunnel or requests another connection during native
+  recovery or an identity transaction.
 - **Recovering manually:** Reconnect the profile once in AWS VPN Client; sign in
   or complete MFA only if prompted. The supervisor still checks the vendor at
   each poll and clears the breaker when it observes `Connected`. It does not
