@@ -43,7 +43,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any, NamedTuple
 
-from local_operator.ansi import sanitize_prompt_line
+# ``local_operator.ansi`` is imported inside the two sanitisers, never here:
+# ``harness.types`` imports this module, the evaluation runner core imports
+# ``harness.types``, and ``ansi`` is on the runner's import denylist
+# (tests/unit/evaluation/runner/test_isolation.py::FORBIDDEN_PREFIXES).
 
 #: Wire name of the intent property. Matches oh-my-pi's ``INTENT_FIELD``.
 INTENT_FIELD = "i"
@@ -270,6 +273,8 @@ def sanitize_intent(value: Any) -> str | None:
     """
     if not isinstance(value, str):
         return None
+    from local_operator.ansi import sanitize_prompt_line
+
     return sanitize_prompt_line(value, limit=INTENT_MAX_CHARS) or None
 
 
@@ -280,6 +285,8 @@ def sanitize_uncut(value: str) -> str:
     narration, and has to print that text the way this module printed the
     narration for the comparison to mean anything.
     """
+    from local_operator.ansi import sanitize_prompt_line
+
     return sanitize_prompt_line(value, limit=sys.maxsize)
 
 
