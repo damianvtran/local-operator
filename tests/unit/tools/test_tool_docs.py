@@ -590,7 +590,17 @@ MEASURED_TOKENS: dict[str, int] = {
     # +5 tokens (agent presence): the closing guide pointer also names the
     # trailing `Note:` lines. A pointer, not prose, because the cap had ~30
     # chars left.
-    "browser": 2148,
+    # 2148 -> 2110 (-38, `tool.steps` batching): the doc GAINS the batching
+    # bullet and the call-shape clause its Purpose renders from the description,
+    # and still shrinks, because the bullet was paid for by removing facts this
+    # one doc stated twice — the `setvalue`/`styles`/`ancestors`/`network_read`
+    # rows repeated their own parameter lines, the geometry note repeated three
+    # op rows, the recording note repeated the `quality` and `path` lines — and
+    # `timeout_s` now says "default 120" once instead of three times. Nothing a
+    # model needs left the doc: each removed clause still renders in the row or
+    # parameter line it duplicated. Measured by this test's own print: 8,129
+    # chars against the 8,192 cap (headroom up from 4 to 63).
+    "browser": 2110,
     # NEW (code-requests PR1b): the ``code_requests`` doc — relation and lane
     # vocabulary, the freshness rule and the data-not-instructions framing.
     # 475 tokens is the deliberate cost of the reference detail staying OFF the
@@ -604,7 +614,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
     "edit": 326,
-    "eval": 372,
+    # 372 -> 662 (+290, `tool.steps`): the helper's whole contract — the call
+    # shape, one gated call per step, the per-step line, stop-at-first-failure
+    # and when NOT to batch — lives here on purpose. The alternative was the
+    # eval DESCRIPTION, which every session pays for on every request; this is
+    # read only by a session about to run a sequence. 2,746 chars of 8,192.
+    "eval": 662,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured

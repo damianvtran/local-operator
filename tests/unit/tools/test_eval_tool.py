@@ -519,6 +519,138 @@ async def test_an_expected_failure_probe_keeps_working_beside_the_note(context) 
     assert "missing path" in result.text
 
 
+def _step_dispatch(seen: list[tuple[str, dict[str, Any]]], results: dict[str, dict[str, Any]]):
+    """A dispatcher that answers each call from ``results`` keyed by its action."""
+
+    async def dispatch(name, arguments):
+        seen.append((name, arguments))
+        action = str(arguments.get("action") or arguments.get("op") or "")
+        answer = results.get(action, {})
+        return {
+            "is_error": bool(answer.get("is_error")),
+            "content": [{"type": "text", "text": answer.get("text", f"did {action}")}],
+            "details": answer.get("details", {}),
+        }
+
+    return dispatch
+
+
+@pytest.mark.asyncio
+async def test_tool_steps_runs_each_step_as_its_own_call_in_order(context) -> None:
+    """``tool.steps`` is a loop over ``tool()``: same dispatcher, same arguments.
+
+    Each step reaches dispatch with exactly its own dict -- its ``i`` included,
+    because the loop lifts the intent off a nested call's arguments the way it
+    does for a native one -- and nothing is added to or merged across steps.
+    """
+    seen: list[tuple[str, dict[str, Any]]] = []
+    context.dispatch_tool = _step_dispatch(seen, {})
+    steps = [
+        {"action": "type", "selector": "#a", "text": "x", "i": "Entering a"},
+        {"action": "click", "selector": "#go", "i": "Submitting"},
+        {"op": "view"},
+    ]
+    result = await _call(context, f"tool.steps('browser', {steps!r})")
+
+    assert not result.is_error, result.text
+    assert seen == [("browser", step) for step in steps]
+    assert "1 type: did type\n2 click: did click\n3 view: did view" in result.text
+    # The trailing expression is the result LIST, and it is NOT echoed: the
+    # lines above are the report (the plain list's repr was 3,063 characters
+    # for five browser steps).
+    assert "result:" not in result.text
+    assert "'content'" not in result.text
+    printed = await _call(context, f"print(repr(tool.steps('browser', {steps!r})))")
+    assert "<3 of 3 steps ok>" in printed.text
+    assert "tool() call" not in result.text
+
+
+@pytest.mark.asyncio
+async def test_tool_steps_stops_at_the_first_error_and_says_where(context) -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+    refusal = "the user is interacting with this tab right now; wait a few seconds."
+    context.dispatch_tool = _step_dispatch(
+        seen,
+        {"click": {"is_error": True, "text": refusal, "details": {"error_code": "busy"}}},
+    )
+    steps = [{"action": "type"}, {"action": "click"}, {"action": "read"}, {"action": "goto"}]
+    result = await _call(
+        context,
+        f"r = tool.steps('browser', {steps!r})\nprint(r.ok, len(r), r[-1]['details'], repr(r))",
+    )
+
+    assert [arguments["action"] for _, arguments in seen] == ["type", "click"]
+    # The failed step's OWN text, unchanged, behind its number and action.
+    assert f"1 type: did type\n2 click FAILED: {refusal}\n" in result.text
+    assert "Stopped at step 2 of 4; 2 not run." in result.text
+    assert "False 2 {'error_code': 'busy'} <stopped at step 2 of 4>" in result.text
+    # eval's own failure note still fires: the sequence did not hide the error.
+    assert "1 tool() call in this cell returned is_error" in result.text
+
+
+@pytest.mark.asyncio
+async def test_tool_steps_stops_on_an_action_the_tool_reports_as_not_run(context) -> None:
+    """A SUCCESSFUL result can still mean "your action did not happen".
+
+    The browser's reopen floor answers a click on a vanished handoff tab with a
+    non-error "reopened; your click was NOT run" (``details.not_run``) so that
+    nothing acts on a page nobody has looked at. The next step would be exactly
+    that action, so the sequence ends there.
+    """
+    seen: list[tuple[str, dict[str, Any]]] = []
+    context.dispatch_tool = _step_dispatch(
+        seen, {"click": {"text": "Reopened handoff.", "details": {"not_run": "click"}}}
+    )
+    result = await _call(
+        context, "r = tool.steps('browser', [{'action': 'click'}, {'action': 'type'}])\nprint(r.ok)"
+    )
+
+    assert [arguments["action"] for _, arguments in seen] == ["click"]
+    assert "1 click STOPPED: Reopened handoff.\nStopped at step 1 of 2; 1 not run." in result.text
+    assert "\nFalse\n" in result.text
+    assert "tool() call" not in result.text, "nothing errored, so there is no failure note"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steps", "message"),
+    [
+        ("[]", "tool.steps takes a non-empty list of argument dicts, one per step"),
+        ("{'action': 'click'}", "tool.steps takes a non-empty list of argument dicts"),
+        (
+            "[{'action': 'type'}, 'click', {'action': 'read'}]",
+            "tool.steps: step 2 must be a dict of that call's arguments, not str",
+        ),
+        ("[{'action': 'type'}, {1: 'x'}]", "tool.steps: step 2 must be a dict"),
+    ],
+    ids=["empty", "not-a-list", "string-step", "non-string-key"],
+)
+async def test_tool_steps_refuses_a_malformed_list_before_running_anything(
+    context, steps: str, message: str
+) -> None:
+    """Shape is checked for EVERY step first: a bad third step must not leave
+    two actions done and the rest abandoned."""
+    seen: list[tuple[str, dict[str, Any]]] = []
+    context.dispatch_tool = _step_dispatch(seen, {})
+    result = await _call(context, f"tool.steps('browser', {steps})")
+
+    assert result.is_error
+    assert message in result.text
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_tool_steps_is_unavailable_where_tool_is(context) -> None:
+    """No second way in: with no dispatcher (a background kernel, a context
+    without the bridge) a sequence is refused exactly as a single ``tool()``."""
+    context.dispatch_tool = None
+    result = await _call(context, "tool.steps('browser', [{'action': 'click'}])")
+
+    assert result.is_error
+    assert "tool() is unavailable in this eval context" in result.text
+    assert "Run this cell in the foreground." in result.text
+
+
 @pytest.mark.asyncio
 async def test_a_clean_cell_carries_no_failure_note(context) -> None:
     """Zero failures: the result is exactly what the cell printed — the note

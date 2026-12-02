@@ -265,7 +265,14 @@ def _call_tool(name: str, /, **arguments: Any) -> dict[str, Any]:
     with _BRIDGE_LOCK:
         request_id, enabled = _ACTIVE_BRIDGE
         if not enabled:
-            raise RuntimeError("Harness tool calls are unavailable in this eval context.")
+            # Says WHY and what to do: the one caller that meets this in
+            # practice is a ``background=true`` cell (its kernel is detached
+            # from the turn, so there is no loop to gate a call through), and
+            # "unavailable in this eval context" alone left it to guess.
+            raise RuntimeError(
+                "tool() is unavailable in this eval context: a background kernel has no "
+                "turn to run a tool call through. Run this cell in the foreground."
+            )
         if not isinstance(name, str) or not name:
             raise ValueError("tool name must be a nonempty string")
         call_id = uuid.uuid4().hex
@@ -298,6 +305,126 @@ def _call_tool(name: str, /, **arguments: Any) -> dict[str, Any]:
             # result text (see the module-level note on ``_TOOL_FAILURES``).
             _record_tool_failure(name, call_id, result)
         return result
+
+
+class _StepResults(list[dict[str, Any]]):
+    """What ``tool.steps`` returns: the per-step result dicts, with a one-line repr.
+
+    A plain ``list`` would be correct and unusable: a cell whose last statement
+    is the ``tool.steps(...)`` call has the list as its trailing expression, and
+    eval echoes that value -- measured on the browser benchmark, 3,063 characters
+    of nested dicts for a five-step sequence whose per-step lines total 550. The
+    lines are the report, so ``_execute`` does not echo this type at all, and a
+    cell that prints it anyway gets one line saying how far the sequence got.
+    """
+
+    def __init__(self, total: int) -> None:
+        super().__init__()
+        self.total = total
+
+    @property
+    def ok(self) -> bool:
+        """Every step ran and none of them stopped the sequence."""
+        return len(self) == self.total and not (self and _step_stops(self[-1]))
+
+    def __repr__(self) -> str:
+        if self.ok:
+            return f"<{self.total} of {self.total} steps ok>"
+        return f"<stopped at step {len(self)} of {self.total}>"
+
+
+def _step_stops(result: dict[str, Any]) -> bool:
+    """Whether this result ends a sequence: an error, or an action that was not run.
+
+    ``is_error`` covers every refusal the gated seam can produce -- a guardrail
+    block, a denied approval, an invalid argument, a host error such as
+    ``origin_not_allowed`` or a busy tab -- because each of them comes back as an
+    error result with its typed ``details`` (``error_code``, ``reason``,
+    ``__guardrail``).
+
+    ``details.not_run`` is the one NON-error that must stop too. The browser's
+    reopen floor answers a mutating action on a vanished handoff tab with a
+    successful "reopened, your click was NOT run on it" (``_reopen_handoff_if_gone``
+    in ``tools/builtin.py``), precisely so nothing acts on a page nobody has
+    looked at. Carrying on to the next step would be that replay, one step later.
+    """
+    if bool(result.get("is_error")):
+        return True
+    details = result.get("details")
+    return isinstance(details, dict) and bool(details.get("not_run"))
+
+
+def _call_steps(name: str, steps: Any, /) -> _StepResults:
+    """Run a known sequence of calls to ONE tool, in order, stopping at the first failure.
+
+    ``steps`` is a list of argument dicts; each is exactly what a single
+    ``tool(name, **step)`` call would take, including its own ``i``. Prints one
+    line per step that ran -- its number, its ``action``/``op`` when it has one,
+    and that step's own result text, unchanged -- and, when a step stops the
+    sequence, how many were left unrun, so the caller can resume from the right
+    one. Returns the result dicts (``.ok`` says whether all of them ran).
+
+    WHY THIS EXISTS AT ALL, when a ``for`` loop over ``tool()`` already works:
+    piloting a page costs one model round trip per click, type and key press,
+    and the alternative that was designed first -- an ``actions`` list on the
+    ``browser`` tool, run inside that tool -- would have skipped everything the
+    loop does ABOVE a tool for each step but the first: the guardrail
+    checkpoint and every user rule, the approval tier and its card, the bridge
+    egress check, argument validation and intent sanitisation
+    (``harness/loop.py::_plan_call`` / ``_runner_result``). This helper adds no
+    execution path. Each step IS a ``tool()`` call and crosses that whole seam
+    with its own arguments, so a sequence can never do what one of its steps
+    alone would be refused.
+
+    Two things are deliberately the harness's job rather than the cell's:
+
+    * **Stopping.** A hand-written loop that forgets its ``break`` keeps
+      clicking after a refusal. Here the first result that is not a plain
+      success ends the sequence (see ``_step_stops``).
+    * **The report.** Printing whole result dicts costs 440-700 characters a
+      step; the text block is 46-270.
+
+    The shape is checked for EVERY step before the first one runs: a malformed
+    third step must not leave two actions done and the rest abandoned.
+    """
+    if not isinstance(steps, (list, tuple)) or not steps:
+        raise ValueError("tool.steps takes a non-empty list of argument dicts, one per step")
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or not all(isinstance(key, str) for key in step):
+            raise ValueError(
+                f"tool.steps: step {index} must be a dict of that call's arguments, "
+                f"not {type(step).__name__}"
+            )
+    results = _StepResults(len(steps))
+    for index, step in enumerate(steps, 1):
+        result = _call_tool(name, **step)
+        results.append(result)
+        text = ""
+        for block in result.get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = str(block.get("text") or "")
+                break
+        label = step.get("action") or step.get("op")
+        head = f"{index} {label}" if isinstance(label, str) and label else str(index)
+        if _step_stops(result):
+            # ``STOPPED`` rather than ``FAILED`` for the one non-error stop: the
+            # step's own text says what happened, and calling a successful
+            # reopen a failure would send the reader looking for an error.
+            verdict = "FAILED" if result.get("is_error") else "STOPPED"
+            print(f"{head} {verdict}: {text}")
+            left = len(steps) - index
+            print(f"Stopped at step {index} of {len(steps)}; {left} not run.")
+            break
+        print(f"{head}: {text}")
+    return results
+
+
+# ``tool.steps`` rather than a second name in the cell's namespace: ``tool`` and
+# ``display`` are rebound on every request, so each reserved name there is one a
+# cell can no longer keep a variable under, and ``steps`` is exactly what a cell
+# would call its own list. ``setattr`` because a function object has no declared
+# attributes for a type checker to find.
+setattr(_call_tool, "steps", _call_steps)  # noqa: B010
 
 
 # ---------------------------------------------------------------------------
@@ -731,6 +858,12 @@ def _execute(namespace: dict[str, Any], code: str) -> str | None:
     if trailing is None:
         return None
     value = eval(compile(trailing, _FILENAME, "eval"), namespace)
+    if isinstance(value, _StepResults):
+        # ``tool.steps(...)`` as the cell's last statement is the common way to
+        # call it, and it has already printed its whole report (one line per
+        # step, and where it stopped). Echoing the return value as well is the
+        # same fact a second time on every batched call.
+        return None
     return _safe_repr(value)
 
 
