@@ -726,6 +726,7 @@ def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> No
     from local_operator.browser_bridge.site_approval import site_ask_question
     from local_operator.harness.rows import is_bridge_ask_question
     from local_operator.harness.types import (
+        Content,
         Message,
         TextContent,
         ToolCall,
@@ -788,7 +789,7 @@ def test_the_real_deadline_projects_only_display_safe_questions(case: str) -> No
             for q in record["questions"]
         ]
     }
-    output = [TextContent(text="Queued QA ask.")]
+    output: list[Content] = [TextContent(text="Queued QA ask.")]
 
     async def persist() -> None:
         assert await queue.reconcile() == [store.timeout_row_id(ask_id)]
