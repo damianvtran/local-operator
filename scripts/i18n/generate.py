@@ -422,15 +422,32 @@ def _render_keys_module(namespace: str, messages: dict[str, str]) -> str:
 
 
 def _render_keys_init(modules: list[str]) -> str:
-    # The modules are IMPORTED, not just listed in `__all__`: pyright reads an
-    # `__all__` naming a module the package never imported as a defect
-    # (reportUnsupportedDunderAll), and callers reaching
-    # `keys.wire_errors.model_unavailable` should not need a second import.
+    # PEP 562 lazy submodule loading preserves pyright's static visibility
+    # (`if TYPE_CHECKING: from . import ...`, satisfying reportUnsupportedDunderAll)
+    # and runtime `keys.wire_errors.model_unavailable` access without eagerly
+    # importing all ~210 generated key modules on every CLI or worker startup.
     sorted_modules = sorted(modules)
-    import_lines = "\n".join(f"    {name}," for name in sorted_modules)
+    if not sorted_modules:
+        return GENERATED_HEADER + "__all__: list[str] = []\n"
+    import_lines = "\n".join(f"        {name}," for name in sorted_modules)
     listed = "\n".join(f'    "{name}",' for name in sorted_modules)
     return (
-        GENERATED_HEADER + f"from . import (\n{import_lines}\n)\n\n" + f"__all__ = [\n{listed}\n]\n"
+        GENERATED_HEADER
+        + "import importlib\n"
+        + "from types import ModuleType\n"
+        + "from typing import TYPE_CHECKING\n\n"
+        + "if TYPE_CHECKING:\n"
+        + f"    from . import (\n{import_lines}\n    )\n\n"
+        + f"__all__ = [\n{listed}\n]\n\n"
+        + "_MODULES = frozenset(__all__)\n\n\n"
+        + "def __getattr__(name: str) -> ModuleType:\n"
+        + "    if name in _MODULES:\n"
+        + '        module = importlib.import_module(f"{__name__}.{name}")\n'
+        + "        globals()[name] = module\n"
+        + "        return module\n"
+        + '    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")\n\n\n'
+        + "def __dir__() -> list[str]:\n"
+        + "    return sorted(set(globals()) | _MODULES)\n"
     )
 
 

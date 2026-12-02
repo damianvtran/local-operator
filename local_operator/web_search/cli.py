@@ -3,21 +3,19 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import getpass
 import json
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from local_operator.config import ConfigManager
 from local_operator.i18n.cli_help import help_text
 from local_operator.i18n.keys import cli_group_help as _gg
 from local_operator.paths import config_dir
-from local_operator.web_search.models import (
-    PROVIDER_IDS,
-    SearchProviderId,
-    WebSearchSettings,
-)
+from local_operator.web_defaults import WEB_SEARCH_PROVIDER_IDS as PROVIDER_IDS
+
+if TYPE_CHECKING:
+    from local_operator.web_search.models import SearchProviderId, WebSearchSettings
 
 _API_KEY_NAMES: dict[SearchProviderId, str] = {
     "tavily": "TAVILY_API_KEY",
@@ -397,6 +395,8 @@ def search_command(args: argparse.Namespace) -> int:
     if command == "setup":
         return _setup_provider(args)
     if command == "test":
+        import asyncio
+
         return asyncio.run(_test_search(args))
     print(f"error: unknown search command {command}")
     return 1

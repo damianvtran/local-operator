@@ -432,7 +432,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     subparsers = parser.add_subparsers(dest="subcommand")
     # Human inspection shares the TUI runner, not the model tool schema.
-    from local_operator.memory_cli import configure_parser as configure_memory_parser
+    # Register from stdlib-only ``memory_arguments`` rather than ``memory_cli``
+    # so building the parser never pulls ``memory``, ``compaction``,
+    # ``harness.types``, ``pydantic``, and ``asyncio`` onto CLI startup.
+    from local_operator.memory_arguments import (
+        configure_parser as configure_memory_parser,
+    )
 
     memory_parser = subparsers.add_parser(
         "memory", help=_me.memory().envelope(locale=help_locale)["text"]
@@ -2304,15 +2309,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "when",
         help=_wh.create_when().envelope(locale=help_locale)["text"],
     )
-    # From ``harness.wake_types``, NOT ``harness.wake``. The help names the SHARED
-    # cap rather than a second number that could drift from it — but the parser is
-    # built on EVERY command, so importing it from the scheduler module pulled
-    # ``harness.wake`` and the pydantic model construction beneath it onto
-    # ``lop --version``, which builds this option group and never uses it.
-    # Measured with a profile of that command: ``harness/wake.py:1(<module>)`` at
-    # **1.214 s cumulative**, the single largest term in ``build_cli_parser``.
-    # The constant is data with no dependencies; it belongs with the DTOs.
-    from local_operator.harness.wake_types import MAX_WAKE_MESSAGE_CHARS
+    # From stdlib-only ``harness.wake_limits``, NOT ``harness.wake_types`` or
+    # ``harness.wake``. Both ``wake_types`` and ``wake`` re-export the same
+    # constant, so the help text names the single shared cap without pulling
+    # ``pydantic`` model construction onto ``build_cli_parser`` on every CLI
+    # invocation.
+    from local_operator.harness.wake_limits import MAX_WAKE_MESSAGE_CHARS
 
     wake_create.add_argument(
         "message",
