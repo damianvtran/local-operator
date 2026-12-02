@@ -27412,6 +27412,55 @@ def _host_count(value: Any) -> int:
     return min(value, _HOST_NOTE_COUNT_CEILING + 1)
 
 
+#: The wire cap on each ``console_errors`` count: a host sends at most this,
+#: and this exact value means "this many or more". Fixed by the wire contract
+#: (both repos), not tuned here; a number above it is a host breaking the
+#: contract, and its whole value is dropped rather than clamped.
+_CONSOLE_ERRORS_CAP = 99
+
+#: The only keys a ``console_errors`` value may carry.
+_CONSOLE_ERRORS_KEYS = frozenset({"errors", "exceptions"})
+
+
+def _console_error_counts(value: Any) -> tuple[int, int]:
+    """``(errors, exceptions)`` from one result's ``console_errors``, or ``(0, 0)``.
+
+    STRICTER THAN ``_host_count`` ON PURPOSE. ``human_activity`` is the host's
+    own bookkeeping of what a person did; these two numbers count things the
+    PAGE did (``console.error``, an uncaught throw), and the page also wrote the
+    text those events carry. The design ruling is that only the counts cross
+    into the model's context unasked -- the text is read with ``action='logs'``,
+    where it is treated as page content. So a value that is anything but the
+    contract's shape is not trusted for its numbers either: a mapping with a
+    key beyond the two, a count that is a bool, a float, a string, negative or
+    above the cap, a list, a string -- each is silence for the WHOLE value,
+    never a clamp or a best-effort read. Nothing in this function can return
+    anything but two small ints, so nothing a host or a page placed in the
+    value can reach the note.
+
+    A missing count reads as 0: an absent key carries nothing, and a host that
+    omits its zero part is still within what the note can say truthfully.
+    """
+    if not isinstance(value, Mapping) or not _CONSOLE_ERRORS_KEYS.issuperset(value):
+        return 0, 0
+    counts: list[int] = []
+    for key in ("errors", "exceptions"):
+        count = value.get(key, 0)
+        if isinstance(count, bool) or not isinstance(count, int):
+            return 0, 0
+        if not 0 <= count <= _CONSOLE_ERRORS_CAP:
+            return 0, 0
+        counts.append(count)
+    return counts[0], counts[1]
+
+
+def _console_count_words(count: int, noun: str) -> str:
+    """``count`` of ``noun`` as the note says it: ``1 error``, ``99 or more errors``."""
+    if count >= _CONSOLE_ERRORS_CAP:
+        return f"{_CONSOLE_ERRORS_CAP} or more {noun}s"
+    return f"{count} {noun}{'s' if count != 1 else ''}"
+
+
 @dataclass
 class _HostNotes:
     """What the host observed around one browser command that the agent must know.
@@ -27429,6 +27478,12 @@ class _HostNotes:
     * ``auth_pending`` -- a sign-in or passkey prompt is open in the tab. The
       host has sent this for a while and nothing read it, so the agent used to
       click on past a prompt only the person can answer.
+    * ``console_errors`` -- ``{errors, exceptions}``: how many errors the page
+      logged and how many uncaught exceptions it threw since the host last
+      reported the key. Without it an agent learns that its click threw only
+      if it thinks to call ``action='logs'``. COUNTS ONLY: the messages are
+      page-controlled text and are never put in a result the agent did not
+      ask for (see ``_console_error_counts``).
 
     An ACCUMULATOR, because one tool call can be several wire calls (``open``
     asks for access and then opens; a reopened handoff opens and then replays
@@ -27452,6 +27507,8 @@ class _HostNotes:
     during: bool = False
     user_control: bool = False
     auth_pending: bool = False
+    console_errors: int = 0
+    console_exceptions: int = 0
 
     def absorb(self, result: Any) -> None:
         """Fold one wire result's keys in. Never raises, whatever it is given."""
@@ -27468,6 +27525,14 @@ class _HostNotes:
         pending = result.get("auth_pending")
         if pending is True or (isinstance(pending, (list, tuple, Mapping)) and len(pending) > 0):
             self.auth_pending = True
+        # SUMMED, because the host drains these counters when it reports them:
+        # two wire results of one command that both carry the key are two
+        # disjoint sets of events. Clamped at the cap, which already reads "or
+        # more", so a sum past it (or one that includes a capped part) stays
+        # truthful without growing.
+        errors, exceptions = _console_error_counts(result.get("console_errors"))
+        self.console_errors = min(self.console_errors + errors, _CONSOLE_ERRORS_CAP)
+        self.console_exceptions = min(self.console_exceptions + exceptions, _CONSOLE_ERRORS_CAP)
 
     def text(self) -> str:
         """The note lines, each on its own line and in a fixed order, or ``""``.
@@ -27497,6 +27562,25 @@ class _HostNotes:
             notes.append(_HOST_NOTE_CONTROL)
         if self.auth_pending:
             notes.append(_HOST_NOTE_AUTH_PENDING)
+        # LAST: the three above change what the agent may do next (re-snapshot,
+        # stop acting, leave a prompt alone); this one is a pointer to a read it
+        # can choose to make. Exceptions before errors -- an uncaught throw is
+        # the likelier reason the action just taken did nothing.
+        logged = [
+            _console_count_words(count, noun)
+            for count, noun in (
+                (self.console_exceptions, "uncaught exception"),
+                (self.console_errors, "error"),
+            )
+            if count
+        ]
+        if logged:
+            # English by design, like every note here: this is text for the
+            # model, not copy a person reads in their own language.
+            notes.append(  # i18n: ignore model-facing tool output
+                f"Note: the page logged {' and '.join(logged)} since your last result; "
+                "see action='logs' (level='error')."
+            )
         return "".join(f"\n{note}" for note in notes)
 
     def attach(self, rendered: ToolResult) -> ToolResult:

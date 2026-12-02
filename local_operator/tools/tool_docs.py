@@ -431,7 +431,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 blurb=("Set `selector`'s value to text=; returns the read-back. Desktop app only."),
             ),
             ToolDocOp(op="scroll", blurb="Move the viewport."),
-            ToolDocOp(op="logs", blurb="Console + errors."),
+            # The one clause that connects the result note to the verb: a count
+            # appears on whatever result follows the error, and this row is where
+            # an agent looks up what to do with it. Counts only -- see
+            # ``_console_error_counts`` in ``tools/builtin.py``.
+            ToolDocOp(
+                op="logs",
+                blurb="Console + errors; a note on any result counts new ones.",
+            ),
             ToolDocOp(
                 op="styles",
                 blurb=("Rect + computed styles for a selector's matches (max 5, rounded to 2dp)."),

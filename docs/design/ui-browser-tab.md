@@ -2296,6 +2296,7 @@ Take over is pressed finishes and returns its real result.
 | `params.turn_started_at` | integer, unix **milliseconds** (wall clock): when the person's message that began this `turn` entered the conversation (for a subagent: the conversation of the session the person wrote to; the stamp is carried down, never re-taken). Sent only beside `turn`, and **omitted** (never `null` or `0`) for the epoch a session is constructed with, which no person began | ignored | absent → the command never lifts a take-over, whatever its `turn`; Resume or an ownership change only |
 | `result.human_activity` | `{clicks:int, keys:int, scrolled:bool, during:bool}`, counts and booleans only | n/a | ignored |
 | `result.control` | `"user"`, only under take-over, on reads | n/a | ignored |
+| `result.console_errors` | `{errors:int, exceptions:int}`, each 0..99 (`99` = "99 or more"), counted since the key was last reported to the driving session; omitted when both are 0. Counts only: no text, URLs or sources | n/a (an older host never sends it) | ignored |
 | `busy` + `data.reason` | `"human_active"` \| `"user_takeover"` | n/a | the generic busy sentence: one wasted retry, no hang |
 | capability | `agent_presence` | absent → nothing to do | n/a; diagnostic only, gates nothing |
 
@@ -2373,6 +2374,13 @@ Take over is pressed finishes and returns its real result.
   for every tool call.
 - `format_error` words the two reasons differently on purpose: `human_active`
   says retry once; `user_takeover` says stop and wait to be told.
+- `console_errors` becomes one more `Note:` line, last, saying how many
+  uncaught exceptions and errors the page logged and pointing at
+  `action='logs'`. The messages are deliberately NOT inlined: console text is
+  page-controlled, and a result is not the place for page text the agent did not
+  ask for. The harness reads the value only in the exact shape above; a count
+  that is not an int in 0..99, or any key beside the two, is silence for the
+  whole value.
 - The result keys become `Note:` lines, as does `auth_pending`, which the host
   already sent and nothing read. **A host may attach the keys to the result of
   any method**: they are collected where a wire result is received
