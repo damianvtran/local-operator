@@ -584,3 +584,57 @@ async def test_the_quiet_end_tool_is_absent_under_an_output_contract(tmp_path) -
         assert "no_reply" in {tool.name for tool in session._tools}, "clearing restores it"
     finally:
         await session.dispose()
+
+
+def test_only_generated_titles_and_pure_nullable_primitives_compact() -> None:
+    from jsonschema import Draft202012Validator
+    from pydantic import Field
+
+    class Parcel(BaseModel):
+        tracking_number: str
+        attempt_count: int | None = None
+        # Explicit, even though it happens to match the default derivation.
+        custom_label: str = Field("x", title="Custom Label")
+        cost: float | None = Field(None, ge=0, description="USD per parcel")
+
+    before = Parcel.model_json_schema()
+    contract = OutputContract("json", Parcel)
+    after = json.loads(contract.system_block().split("JSON Schema): ")[1])
+    props = after["properties"]
+    assert list(props) == list(before["properties"])
+    assert props["attempt_count"] == {"default": None, "type": ["integer", "null"]}
+    assert props["custom_label"]["title"] == "Custom Label"
+    assert props["cost"]["description"] == "USD per parcel"
+    assert props["cost"]["anyOf"] == before["properties"]["cost"]["anyOf"]
+    assert Parcel.model_json_schema() == before
+    a, b = (Draft202012Validator(s) for s in (before, after))
+    for key in props:
+        for value in (None, True, 0, -1, 3.14, "CA", [], {}):
+            obj = {"tracking_number": "abc", key: value}
+            assert a.is_valid(obj) == b.is_valid(obj)
+    assert contract.check('{"tracking_number":"a","cost":-1}').ok is False
+
+
+def test_raw_schema_and_deep_pydantic_ref_targets_stay_byte_stable() -> None:
+    from pydantic import ConfigDict
+
+    class Pointer(BaseModel):
+        model_config = ConfigDict(
+            json_schema_extra={
+                "allOf": [{"$dynamicRef": "#/properties/value/anyOf/0"}],
+                "dependentRequired": {"value": ["name"]},
+            }
+        )
+        name: str
+        value: str | None
+
+    raw = Pointer.model_json_schema()
+    expected = json.dumps(raw, separators=(",", ":"))
+    for schema in (raw, Pointer):
+        assert OutputContract("json", schema).system_block().endswith(expected)
+    # Raw mappings can reference the branch directly (Pydantic itself rejects
+    # a custom non-definition $ref during ordinary model schema generation).
+    raw["allOf"] = [{"$ref": "#/properties/value/anyOf/0"}]
+    assert (
+        OutputContract("json", raw).system_block().endswith(json.dumps(raw, separators=(",", ":")))
+    )
