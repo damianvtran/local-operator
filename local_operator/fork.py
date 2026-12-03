@@ -200,6 +200,7 @@ COPIED_SIDECARS: tuple[str, ...] = (
 EXCLUDED_SIDECARS: tuple[str, ...] = (
     ".file-provenance",
     ".file-provenance.initialized.json",
+    ".guard-buffer.json",
     ".guard-sealed",
     ".guard-work-scope.json",
     ".session.pid",

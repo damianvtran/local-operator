@@ -74,7 +74,12 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def _team(monkeypatch: pytest.MonkeyPatch, role: str = "member") -> None:
-    monkeypatch.setattr(surface, "_team_orgs", lambda _root: [OrgRef(TENANT, "Acme", role)])
+    from local_operator.hub_org import eligibility
+
+    orgs = [OrgRef(TENANT, "Acme", role)]
+    monkeypatch.setattr(surface, "_team_orgs", lambda _root: orgs)
+    monkeypatch.setattr(eligibility, "eligible_orgs", lambda _root: orgs)
+    monkeypatch.setattr(eligibility, "is_eligible", lambda _root: True)
 
 
 def _raise_guard(root: Path) -> C.GuardConsentHost:
@@ -112,18 +117,21 @@ def test_non_team_account_gets_no_tool_no_guide_no_file_and_no_calls(
     # The REAL membership gate: no cached record on this root -> not Team.
     assert guard_tool.build_guard_tool(ToolContext(cwd=".")) is None
     gated = [g for g in discover_guides() if g.name == "guard"]
-    assert gated and gated[0].requires == "radient-guard"
+    assert gated and gated[0].requires == "radient-team"
     assert guides_available(gated, root) == []
     assert not (root / "guard").exists()
     assert no_network == []
 
 
-def test_team_org_that_never_raised_guard_gets_no_tool(
+def test_team_org_that_never_raised_guard_gets_discovery_tool_and_guide_without_guard_files(
     root: Path, monkeypatch: pytest.MonkeyPatch, no_network: list[str]
 ) -> None:
     _team(monkeypatch)
-    assert guard_tool.build_guard_tool(ToolContext(cwd=".")) is None
-    assert guides_available([g for g in discover_guides() if g.name == "guard"], root) == []
+    tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
+    assert tool is not None
+    assert "check" in tool.parameters["properties"]["action"]["enum"]
+    assert "propose_settings" in tool.parameters["properties"]["action"]["enum"]
+    assert guides_available([g for g in discover_guides() if g.name == "guard"], root)
     assert not (root / "guard").exists()
     assert no_network == []
 
@@ -136,12 +144,22 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
     assert tool is not None
     actions = tool.parameters["properties"]["action"]["enum"]
-    assert actions == ["status", "report_draft"]
+    assert actions == ["status", "check", "propose_settings", "report_draft"]
     assert "insights" not in tool.description.lower()
     assert "insights" not in str(tool.parameters).lower()
     assert "report_draft" in tool.description and "credential" in tool.description
-    # The schema carries no free-text field a secret could ride.
-    assert set(tool.parameters["properties"]) == {"action", "kind", "tenant"}
+    # The schema carries only closed enums, booleans, and ID lists — no free-text field.
+    assert set(tool.parameters["properties"]) == {
+        "action",
+        "kind",
+        "tenant",
+        "team_scope_mode",
+        "selected_team_ids",
+        "agent_scope_mode",
+        "selected_agent_ids",
+        "include_chief_of_staff",
+        "paused",
+    }
     kind = tool.parameters["properties"]["kind"]
     enum = kind.get("enum") or next(b for b in kind["anyOf"] if "enum" in b)["enum"]
     assert tuple(enum) == REPORT_KINDS

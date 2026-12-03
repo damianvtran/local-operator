@@ -485,6 +485,7 @@ _EVIDENCE_FILES = (
     "asks.jsonl",
     "subagent-roster*.json",
     "temporary.json",
+    ".guard-buffer.json",
     ".guard-private",
     ".guard-sealed",
     ".guard-work-scope.json",

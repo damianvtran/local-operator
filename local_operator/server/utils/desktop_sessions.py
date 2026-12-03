@@ -10870,6 +10870,15 @@ class DesktopSessions:
                 if not marked.ok:
                     raise TemporaryRefusal(marked.code, session_id)
             write_desktop_marker(path, directory, model=model, purpose=purpose)
+            if not temporary and purpose is None and target:
+                from local_operator.guard.session_scope import auto_bind_work_session
+
+                auto_bind_work_session(
+                    self.root,
+                    session_id,
+                    team_name=binding["team"] or None,
+                    agent_name=binding["agent"] or None,
+                )
 
         try:
             await run_interactive(self._executors, persist)

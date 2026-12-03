@@ -9853,8 +9853,151 @@ class Session:
         # the roster moves a handful of times per session, and the brief itself
         # is deliberately not stored (see ``SessionAttachment``).
         self._persist_attachment()
+        self._maybe_auto_bind_guard_work_session()
         self.refresh_frontend_state()
         return replaced or None
+
+    def _maybe_auto_bind_guard_work_session(self) -> None:
+        """Auto-bind a fresh, eligible work session to its org WorkScope (best-effort)."""
+
+        if not self._config_dir or not self._session_id:
+            return
+        try:
+            from local_operator.guard import session_scope as _guard_scope
+
+            team_obj = getattr(self, "active_team", None)
+            team_id = str(getattr(team_obj, "id", "") or "").strip() or None
+            team_name = (
+                str(getattr(team_obj, "name", "") or "").strip()
+                or str(getattr(self, "_unresolved_team", "") or "").strip()
+                or None
+            )
+            agent_id: str | None = None
+            agent_name: str | None = None
+            if not team_id and not team_name:
+                agent_id = str(getattr(self, "_agent_id", "") or "").strip() or None
+                agent_name = (
+                    str(getattr(self, "active_agent", "") or "").strip()
+                    or str(getattr(self, "_agent_name", "") or "").strip()
+                    or None
+                )
+            _guard_scope.auto_bind_work_session(
+                self._config_dir,
+                self._session_id,
+                team_id=team_id,
+                team_name=team_name,
+                agent_id=agent_id,
+                agent_name=agent_name,
+            )
+        except Exception:  # noqa: BLE001 -- Guard auto-bind must never break session lifecycle
+            logger.debug("guard auto-bind skipped", exc_info=True)
+
+    def _build_guard_trace_metadata(self, new_messages: Sequence[AgentMessage]) -> dict[str, Any]:
+        """Build zero-content harness/model observability metadata for ``guard_trace_v2``.
+
+        Carries ONLY bounded structured metrics (provider, model_id, effort,
+        token counts, estimated cost, turn/tool counts, team/agent label, client
+        version) — NEVER prompt text, tool output, file paths, or command text.
+        """
+
+        import importlib.metadata
+
+        try:
+            _client_version = importlib.metadata.version("local-operator")
+        except Exception:  # noqa: BLE001 -- version lookup never fails trace metadata
+            _client_version = ""
+
+        provider = ""
+        model_id = ""
+        input_tokens = 0
+        output_tokens = 0
+        cache_read_tokens = 0
+        cache_write_tokens = 0
+        reasoning_tokens = 0
+        total_cost = 0.0
+        has_cost = False
+        assistant_turns = 0
+        tool_calls_from_msgs = 0
+
+        for msg in new_messages:
+            if not isinstance(msg, Message):
+                continue
+            if msg.role == "assistant":
+                assistant_turns += 1
+                if msg.tool_calls:
+                    tool_calls_from_msgs += len(msg.tool_calls)
+            usage = msg.usage
+            if usage is None:
+                continue
+            if getattr(usage, "provider", None):
+                provider = str(usage.provider)
+            if getattr(usage, "model_id", None):
+                model_id = str(usage.model_id)
+            input_tokens += max(0, int(getattr(usage, "input_tokens", 0) or 0))
+            output_tokens += max(0, int(getattr(usage, "output_tokens", 0) or 0))
+            cache_read_tokens += max(0, int(getattr(usage, "cache_read_tokens", 0) or 0))
+            cache_write_tokens += max(0, int(getattr(usage, "cache_write_tokens", 0) or 0))
+            reasoning_tokens += max(0, int(getattr(usage, "reasoning_tokens", 0) or 0))
+            cost_val = getattr(usage, "usd_cost", None)
+            if cost_val is None:
+                cost_val = getattr(usage, "estimated_usd_cost", None)
+            if isinstance(cost_val, (int, float)) and not isinstance(cost_val, bool):
+                if float(cost_val) >= 0.0:
+                    total_cost += float(cost_val)
+                    has_cost = True
+
+        eff_model = getattr(self, "effective_model", None) or getattr(self, "_model", None)
+        if not provider and eff_model is not None:
+            provider = str(getattr(eff_model, "provider", "") or "")
+        if not model_id and eff_model is not None:
+            model_id = str(getattr(eff_model, "model_id", "") or "")
+        effort = ""
+        if eff_model is not None:
+            effort = str(getattr(eff_model, "reasoning_effort", "") or "")
+        if not effort:
+            effort = "default"
+
+        team_label = ""
+        team_obj = getattr(self, "active_team", None)
+        if team_obj is not None:
+            team_label = str(
+                getattr(team_obj, "label", None) or getattr(team_obj, "name", "") or ""
+            ).strip()
+        elif getattr(self, "active_agent", ""):
+            team_label = str(self.active_agent).strip()
+        elif self._config_dir and self._session_id:
+            from local_operator.guard import session_scope as _guard_scope
+
+            if _guard_scope._is_aida_session(Path(self._config_dir), self._session_id):
+                team_label = "Chief of Staff"
+            else:
+                binding = _guard_scope.read_work_binding(self._config_dir, self._session_id)
+                if binding is not None:
+                    if binding.chief_of_staff:
+                        team_label = "Chief of Staff"
+                    elif binding.team_name:
+                        team_label = binding.team_name
+                    elif binding.agent_name:
+                        team_label = binding.agent_name
+
+        tool_call_count = max(tool_calls_from_msgs, max(0, int(self._turn_tool_calls) // 2))
+        meta: dict[str, Any] = {
+            "provider": provider,
+            "model_id": model_id,
+            "effort": effort,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "turn_count": assistant_turns,
+            "tool_call_count": tool_call_count,
+            "team_label": team_label,
+            "client_version": str(_client_version or ""),
+        }
+        if has_cost:
+            meta["estimated_usd_cost"] = round(total_cost, 6)
+        return meta
 
     def _team_manager_name(self) -> str:
         """The manager role name of the attached team ("" when none).
@@ -10842,7 +10985,9 @@ class Session:
             # that declaration IS the approval): the scout's ``bash`` must be
             # the sandboxed one, or absent, by the time anything can call it.
             self._apply_readonly_shell_role(profile.name)
-            return self._stamp_agent_brief(profile.preamble.strip(), profile.name)
+            stamped = self._stamp_agent_brief(profile.preamble.strip(), profile.name)
+            self._maybe_auto_bind_guard_work_session()
+            return stamped
         if kind == "specialist":
             # A specialist carries instructions only — the registry row has no
             # ``tools:`` surface to record, and the slot must not keep the
@@ -10851,7 +10996,9 @@ class Session:
             # Tagged with the specialist's name so the model can tell whose
             # voice this is — the same shape a role preamble carries.
             body = f"[agent: {display_name}]\n{specialist_prompt}" if specialist_prompt else ""
-            return self._stamp_agent_brief(body, display_name)
+            stamped = self._stamp_agent_brief(body, display_name)
+            self._maybe_auto_bind_guard_work_session()
+            return stamped
         return None
 
     def _apply_readonly_shell_role(self, role: str, *, force: bool = False) -> None:
@@ -25356,7 +25503,12 @@ class Session:
             # the fresh signal rather than running work the user just stopped.
             signal.abort("interrupted")
         _guard_ctx_token: Any = None
+        new_messages: list[AgentMessage] = []
         try:
+            # Auto-bind eligible fresh work sessions (team, standalone agent, or
+            # Chief of Staff) BEFORE the first turn's initial messages are
+            # persisted so ``_session_has_messages`` is still False.
+            self._maybe_auto_bind_guard_work_session()
             await self._ensure_selected_model()
             # Before anything is sent: the one point that can see the user's
             # wait since the last call (see the method).
@@ -25921,7 +26073,6 @@ class Session:
                     getattr(self, "_agent_role", None) or getattr(self, "_agent_name", None)
                 )
             )
-            new_messages: list[AgentMessage] = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
@@ -26165,7 +26316,10 @@ class Session:
                         if self._abort_requested
                         else _guard_rt._act.TERMINAL_DONE
                     )
-                    _guard_rt.end_active_trace(outcome=_outcome)
+                    _guard_rt.end_active_trace(
+                        outcome=_outcome,
+                        metadata=self._build_guard_trace_metadata(new_messages),
+                    )
                     _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
                     _guard_rt.exit_work_turn(self._config_dir, self._session_id)
             except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown

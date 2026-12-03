@@ -5294,6 +5294,24 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "atomic write; unlink refuses directories and never removes a session.",
     ),
     (
+        "local_operator/guard/work_runtime.py::_atomic_write_buffer",
+        "os.replace",
+        "Atomically publishes this call's sibling .guard-buffer-*.tmp FILE onto "
+        "sessions/<id>/.guard-buffer.json inside a verified dir_fd; never removes a session.",
+    ),
+    (
+        "local_operator/guard/work_runtime.py::_atomic_write_buffer",
+        "os.unlink",
+        "Removes only this call's own failed .guard-buffer-*.tmp FILE after a failed "
+        "atomic write; unlink refuses directories and never removes a session.",
+    ),
+    (
+        "local_operator/guard/work_runtime.py::_unlink_buffer",
+        "os.unlink",
+        "Removes only sessions/<id>/.guard-buffer.json FILE inside a verified dir_fd on "
+        "Finish, Keep private, Pause, or Purge; unlink refuses directories.",
+    ),
+    (
         "local_operator/wakes/goals.py::backfill_goal_index",
         "os.unlink",
         "Removes only this call's failed mkstemp .indexed.*.tmp FILE under "

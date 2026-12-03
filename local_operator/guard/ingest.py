@@ -54,6 +54,7 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import hashlib
+import math
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -85,6 +86,38 @@ _TRACE_MAX_BYTES: Final = 64 * 1024
 _TRACE_MAX_END_MS: Final = 86_400_000
 _TRACE_NON_TOOL_KINDS: Final = frozenset({"model_call", "external_wait", "queue"})
 _TRACE_RECORD_KEYS: Final = frozenset({"trace_id", "day", "workflow_class", "outcome", "spans"})
+#: Optional zero-content harness/model observability metadata on ``guard_trace_v2``
+#: (NEVER prompt text, file paths, or command text).
+_TRACE_OPTIONAL_STR_CAPS: Final[Mapping[str, int]] = {
+    "provider": 64,
+    "model_id": 128,
+    "effort": 32,
+    "team_label": 128,
+    "client_version": 32,
+}
+_TRACE_OPTIONAL_INT_KEYS: Final = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "turn_count",
+        "tool_call_count",
+        "guardrail_allows",
+        "guardrail_asks",
+        "guardrail_blocks",
+    }
+)
+_TRACE_OPTIONAL_FLOAT_KEYS: Final = frozenset({"estimated_usd_cost"})
+_TRACE_RECORD_ALLOWED_KEYS: Final = (
+    _TRACE_RECORD_KEYS
+    | frozenset(_TRACE_OPTIONAL_STR_CAPS)
+    | _TRACE_OPTIONAL_INT_KEYS
+    | _TRACE_OPTIONAL_FLOAT_KEYS
+)
+_TRACE_MAX_INT: Final = 1 << 53
+_TRACE_MAX_COST_USD: Final = 1_000_000.0
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
 _TRACE_SPAN_ALLOWED_KEYS: Final = _TRACE_SPAN_REQUIRED_KEYS | {"parent_span_id"}
 
@@ -205,12 +238,19 @@ def _valid_span_kind(kind: Any) -> bool:
     return False
 
 
+def _valid_trace_str(value: Any, cap: int) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= cap:
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def validate_trace_record(record: Mapping[str, Any]) -> bool:
     """Validate one normalized ``guard_trace_v2`` trace entry against the closed grammar."""
 
     if not isinstance(record, Mapping):
         return False
-    if set(record) != _TRACE_RECORD_KEYS:
+    record_keys = set(record)
+    if not (_TRACE_RECORD_KEYS <= record_keys <= _TRACE_RECORD_ALLOWED_KEYS):
         return False
     trace_id = record.get("trace_id")
     if not isinstance(trace_id, str) or not _HEX32.fullmatch(trace_id):
@@ -221,6 +261,24 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
         return False
     if record.get("outcome") not in _act.TERMINAL_STATES:
         return False
+    for key, cap in _TRACE_OPTIONAL_STR_CAPS.items():
+        if key in record and not _valid_trace_str(record[key], cap):
+            return False
+    for key in _TRACE_OPTIONAL_INT_KEYS:
+        if key in record:
+            val = record[key]
+            if type(val) is not int or not 0 <= val <= _TRACE_MAX_INT:
+                return False
+    for key in _TRACE_OPTIONAL_FLOAT_KEYS:
+        if key in record:
+            val = record[key]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or not 0.0 <= float(val) <= _TRACE_MAX_COST_USD
+            ):
+                return False
     spans = record.get("spans")
     if not isinstance(spans, list) or not 0 < len(spans) <= _TRACE_MAX_SPANS:
         return False
@@ -478,15 +536,23 @@ def build_trace_payload(
     for trace in traces:
         if not validate_trace_record(trace):
             raise ValueError("guard trace record carries a value outside its closed grammar")
-        clean.append(
-            {
-                "trace_id": trace["trace_id"],
-                "day": trace["day"],
-                "workflow_class": trace["workflow_class"],
-                "outcome": trace["outcome"],
-                "spans": [dict(s) for s in trace["spans"]],
-            }
-        )
+        item: dict[str, Any] = {
+            "trace_id": trace["trace_id"],
+            "day": trace["day"],
+            "workflow_class": trace["workflow_class"],
+            "outcome": trace["outcome"],
+            "spans": [dict(s) for s in trace["spans"]],
+        }
+        for key in _TRACE_OPTIONAL_STR_CAPS:
+            if key in trace:
+                item[key] = str(trace[key])
+        for key in _TRACE_OPTIONAL_INT_KEYS:
+            if key in trace:
+                item[key] = int(trace[key])
+        for key in _TRACE_OPTIONAL_FLOAT_KEYS:
+            if key in trace:
+                item[key] = float(trace[key])
+        clean.append(item)
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,
         "tenant": tenant,

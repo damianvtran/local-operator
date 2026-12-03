@@ -68,6 +68,93 @@ async def _finish_browser_scope(session: Any, outcome: str) -> None:
         logger.debug("exec browser scope finish failed", exc_info=True)
 
 
+def _auto_bind_exec_work_session(session: Any, args: Any, team: Any) -> None:
+    """Auto-bind a fresh eligible ``lop exec`` session to its org WorkScope (best-effort)."""
+
+    cfg_dir = getattr(session, "_config_dir", None)
+    sid = getattr(session, "session_id", None) or getattr(session, "_session_id", None)
+    if not cfg_dir or not sid:
+        return
+    try:
+        from local_operator.guard.session_scope import auto_bind_work_session
+
+        active_team = team or getattr(session, "active_team", None)
+        team_id = str(getattr(active_team, "id", "") or "").strip() or None
+        team_name = (
+            str(getattr(active_team, "name", "") or "").strip()
+            or str(getattr(args, "team", "") or "").strip()
+            or None
+        )
+        agent_id: str | None = None
+        agent_name: str | None = None
+        if not team_id and not team_name:
+            agent_id = str(getattr(session, "_agent_id", "") or "").strip() or None
+            agent_name = (
+                str(getattr(session, "active_agent", "") or "").strip()
+                or str(getattr(args, "profile", "") or "").strip()
+                or str(getattr(args, "agent_name", "") or "").strip()
+                or str(getattr(args, "agent", "") or "").strip()
+                or None
+            )
+        auto_bind_work_session(
+            cfg_dir,
+            str(sid),
+            team_id=team_id,
+            team_name=team_name,
+            agent_id=agent_id,
+            agent_name=agent_name,
+        )
+    except Exception:  # noqa: BLE001 -- Guard auto-bind must never break exec startup
+        logger.debug("exec guard auto-bind skipped", exc_info=True)
+
+
+def _auto_finish_exec_work_session_sync(cfg_dir: Any, session_id: str) -> None:
+    """Best-effort auto-finish for a completed non-interactive batch ``lop exec`` work session.
+
+    Runs the zero-egress local checker before promoting to ``GuardV2Queue`` and
+    attempting ``WorkV2Uploader.flush_all()``. Never raises and never alters
+    ``lop exec`` exit status.
+    """
+
+    try:
+        from pathlib import Path
+
+        from local_operator.guard.session_scope import (
+            SHARE_STATE_ELIGIBLE,
+            is_session_sealed,
+            read_work_binding,
+        )
+        from local_operator.guard.work_runtime import (
+            WorkV2Uploader,
+            finish_work_session,
+        )
+        from local_operator.session import temporary as _temp
+
+        root = Path(cfg_dir)
+        binding = read_work_binding(root, session_id)
+        if binding is None or binding.share_state != SHARE_STATE_ELIGIBLE:
+            return
+        if is_session_sealed(root, session_id):
+            return
+        sdir = root / "sessions" / session_id
+        if not _temp.guard_privacy_markers_absent(root, session_id, expected_session_dir=sdir):
+            return
+        finish_work_session(root, session_id)
+        WorkV2Uploader(root).flush_all()
+    except Exception:  # noqa: BLE001 -- Guard auto-finish must never fail a finished run
+        logger.debug("exec guard auto-finish failed", exc_info=True)
+
+
+async def _auto_finish_exec_work_session(session: Any, args: Any, terminal: str) -> None:
+    if terminal != "succeeded" or getattr(args, "workstream", False):
+        return
+    cfg_dir = getattr(session, "_config_dir", None)
+    sid = getattr(session, "session_id", None) or getattr(session, "_session_id", None)
+    if not cfg_dir or not sid:
+        return
+    await asyncio.to_thread(_auto_finish_exec_work_session_sync, cfg_dir, str(sid))
+
+
 def session_cwd(session: Any) -> str:
     """The directory this session works in, for the runtime record it publishes.
 
@@ -124,6 +211,7 @@ async def run_session(session: Any, prompt: str, args: Any, team: Any) -> int:
     control = None
     try:
         apply_startup(session, args, team)
+        _auto_bind_exec_work_session(session, args, team)
         await apply_saver_startup(session, args)
         control = await start_exec_control(
             session,
@@ -243,6 +331,7 @@ async def run_session(session: Any, prompt: str, args: Any, team: Any) -> int:
         # different ways to two consumers. Settled by now: the renderer runs
         # this teardown after every turn and the loop have finished.
         await _finish_browser_scope(session, outcome["terminal"])
+        await _auto_finish_exec_work_session(session, args, outcome["terminal"])
         await control.aclose()
 
     return await run_print_mode(

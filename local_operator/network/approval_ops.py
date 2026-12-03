@@ -80,6 +80,8 @@ _PROVIDERS: tuple[str, ...] = (
     # Radient Guard sharing consent (Guard RFC v0.9 §5.2.2): ``machine``-block storage, the
     # ``profile_save`` shape, signed only through ``/approve-operation``.
     "local_operator.guard.consent_op",
+    # Radient Guard agent-proposed work-scope settings: signed only through ``/approve-operation``.
+    "local_operator.guard.work_scope_op",
 )
 
 

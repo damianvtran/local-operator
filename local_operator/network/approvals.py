@@ -102,6 +102,10 @@ KIND_FILE_DEVICE_APPROVAL = "file_device_approval"
 #: a host-level decision about THIS computer, so it carries a ``machine`` block. Accepted only
 #: through the typed ``/approve-operation`` path; the generic approvers refuse it.
 KIND_GUARD_CONSENT = "guard_consent"
+#: Agent-proposed Radient Guard work-scope setting changes (``guard/work_scope_op.py``):
+#: host-level sharing scope for THIS computer, carrying a ``machine`` block and signed only
+#: through the typed ``/approve-operation`` path.
+KIND_GUARD_WORK_SCOPE = "guard_work_scope"
 KINDS: tuple[str, ...] = (
     KIND_DEVICE_ONBOARD,
     KIND_LOCAL_AUTHORITY,
@@ -110,6 +114,7 @@ KINDS: tuple[str, ...] = (
     KIND_OPERATOR_DEVICE_PAIR,
     KIND_FILE_DEVICE_APPROVAL,
     KIND_GUARD_CONSENT,
+    KIND_GUARD_WORK_SCOPE,
 )
 
 #: The envelope block each kind files, and therefore the block ``request_digest`` binds in
@@ -125,6 +130,7 @@ _SUBJECT_BLOCKS: dict[str, str] = {
     KIND_PROFILE_SAVE: "machine",
     KIND_FILE_DEVICE_APPROVAL: "machine",
     KIND_GUARD_CONSENT: "machine",
+    KIND_GUARD_WORK_SCOPE: "machine",
 }
 
 STATE_REQUESTED = "requested"

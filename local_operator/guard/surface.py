@@ -318,6 +318,17 @@ def _team_orgs(config_dir: Path) -> list[Any]:
     return eligibility.eligible_orgs(Path(config_dir))
 
 
+def team_member(config_dir: Path | str | None) -> bool:
+    """True when this account belongs to at least one Radient Team org. Zero network, zero files."""
+
+    if config_dir is None:
+        return False
+    try:
+        return bool(_team_orgs(Path(config_dir)))
+    except Exception:  # noqa: BLE001 - a gate read fails closed
+        return False
+
+
 def guard_available(config_dir: Path | str | None) -> bool:
     """Team membership AND an org-raised Guard prompt on this computer. Never raises."""
 
@@ -684,6 +695,7 @@ __all__ = [
     "request_insights_receipt",
     "served_host_can_answer",
     "should_show_notice",
+    "team_member",
     "team_url",
     "to_minute",
 ]

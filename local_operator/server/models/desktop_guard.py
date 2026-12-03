@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 #: ``guard.surface.STATE_*``. ``paused`` carries a ``reason`` (``PAUSE_REASONS``);
 #: ``sharing_pending`` is "still sharing, a widening is waiting" and is NEVER
@@ -293,6 +293,9 @@ class GuardConsentAnswer(BaseModel):
 
 LocalCheckerStatusName = Literal["deterministic", "local_llm", "unavailable"]
 WorkTeamSourceName = Literal["org", "local"]
+TeamScopeModeName = Literal["none", "selected", "all_org_teams", "all_teams"]
+AgentScopeModeName = Literal["none", "selected", "all"]
+ScopeKindName = Literal["team", "agent", "chief_of_staff"]
 SessionShareStateName = Literal[
     "unshared",
     "eligible",
@@ -315,25 +318,43 @@ class GuardWorkTeam(BaseModel):
     needs_reselect: bool = False
 
 
+class GuardWorkAgent(BaseModel):
+    """One selectable standalone agent for a Guard org work-scope picker."""
+
+    id: str
+    name: str
+    source: WorkTeamSourceName
+    assigned_tenant_id: str | None = None
+
+
 class GuardWorkScope(BaseModel):
-    """``GET /v1/desktop/guard/work-scope?tenant_id=...`` (frozen C4 desktop contract)."""
+    """``GET /v1/desktop/guard/work-scope?tenant_id=...`` (C4 granular work-scope contract)."""
 
     tenant_id: str
     available: bool
     unavailable_reason: str | None = None
     paused: bool = False
     policy_gen: int = 1
+    team_scope_mode: TeamScopeModeName = "selected"
     selected_team_ids: list[str] = Field(default_factory=list)
     teams: list[GuardWorkTeam] = Field(default_factory=list)
+    agent_scope_mode: AgentScopeModeName = "none"
+    selected_agent_ids: list[str] = Field(default_factory=list)
+    agents: list[GuardWorkAgent] = Field(default_factory=list)
+    include_chief_of_staff: bool = False
     local_checker_status: LocalCheckerStatusName = "deterministic"
 
 
 class GuardWorkScopeUpdateRequest(BaseModel):
-    """``PUT /v1/desktop/guard/work-scope``."""
+    """``PUT /v1/desktop/guard/work-scope`` (backwards-compatible granular scope update)."""
 
     model_config = {"extra": "forbid", "strict": True}
     tenant_id: str = Field(min_length=1, max_length=128)
-    team_ids: list[str] = Field(default_factory=list)
+    team_ids: list[str] | None = None
+    team_scope_mode: TeamScopeModeName | None = None
+    agent_scope_mode: AgentScopeModeName | None = None
+    agent_ids: list[str] | None = None
+    include_chief_of_staff: bool | None = None
 
 
 class GuardTenantRequest(BaseModel):
@@ -369,8 +390,12 @@ class GuardSessionScope(BaseModel):
     bound: bool
     tenant_id: str | None = None
     org_name: str | None = None
+    scope_kind: ScopeKindName | None = None
     team_id: str | None = None
     team_name: str | None = None
+    agent_id: str | None = None
+    agent_name: str | None = None
+    chief_of_staff: bool = False
     private: bool = False
     temporary: bool = False
     sealed: bool = False
@@ -382,10 +407,24 @@ class GuardSessionBindRequest(BaseModel):
 
     model_config = {"extra": "forbid", "strict": True}
     tenant_id: str = Field(min_length=1, max_length=128)
-    team_id: str = Field(min_length=1, max_length=128)
+    team_id: str | None = Field(default=None, min_length=1, max_length=128)
+    agent_id: str | None = Field(default=None, min_length=1, max_length=128)
+    chief_of_staff: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_selector(self) -> GuardSessionBindRequest:
+        selected = (
+            int(self.team_id is not None)
+            + int(self.agent_id is not None)
+            + int(bool(self.chief_of_staff))
+        )
+        if selected != 1:
+            raise ValueError("Provide exactly one of team_id, agent_id, or chief_of_staff=True.")
+        return self
 
 
 __all__ = [
+    "AgentScopeModeName",
     "GuardBadge",
     "GuardConsentAcceptRequest",
     "GuardConsentAnswer",
@@ -409,13 +448,16 @@ __all__ = [
     "GuardShareAgainResult",
     "GuardStatus",
     "GuardTenantRequest",
+    "GuardWorkAgent",
     "GuardWorkScope",
     "GuardWorkScopeUpdateRequest",
     "GuardWorkTeam",
     "LocalCheckerStatusName",
     "OrgStateName",
     "ReportKindName",
+    "ScopeKindName",
     "ScopeName",
     "SessionShareStateName",
+    "TeamScopeModeName",
     "WorkTeamSourceName",
 ]

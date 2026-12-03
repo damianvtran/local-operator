@@ -871,6 +871,21 @@ _WORK_REPORT_KINDS: tuple[tuple[str, str], ...] = (
     ("other", "Other"),
 )
 
+_TEAM_SCOPE_MODES_ORDER: tuple[str, ...] = ("none", "selected", "all_org_teams", "all_teams")
+_TEAM_SCOPE_MODE_LABELS: Mapping[str, str] = {
+    "none": "None (no teams)",
+    "selected": "Selected teams",
+    "all_org_teams": "All org teams",
+    "all_teams": "All teams (org + local)",
+}
+
+_AGENT_SCOPE_MODES_ORDER: tuple[str, ...] = ("none", "selected", "all")
+_AGENT_SCOPE_MODE_LABELS: Mapping[str, str] = {
+    "none": "None (no standalone agents)",
+    "selected": "Selected agents",
+    "all": "All standalone agents",
+}
+
 
 def format_work_status(status: Mapping[str, Any]) -> str:
     """Render an honest one-line status for ``/guard work finish`` and status indicators."""
@@ -1094,44 +1109,124 @@ class GuardWorkScreen(ModalScreen[str]):
                     yield Static(Content(""), classes="guard-line", markup=False)
                     yield Static(
                         Content(
-                            "Only sessions you start for a selected work team and finish are "
-                            "checked on this device. Unshared, private, and temporary sessions "
-                            "are never shared."
+                            "Only sessions matching your selected sharing scope (teams, "
+                            "standalone agents, or Chief of Staff) are checked on this device. "
+                            "Unshared, private, and temporary sessions are never shared."
                         ),
                         classes="guard-line",
                         markup=False,
                     )
                     yield Static(Content(""), classes="guard-line", markup=False)
-                    selected = set(self._scope.get("selected_team_ids") or [])
-                    teams = list(self._scope.get("teams") or [])
-                    if not teams:
-                        yield Static(
-                            Content("No teams available. Selected teams: 0 (Unshared by default)."),
-                            classes="guard-line",
-                            markup=False,
+                    team_mode = str(self._scope.get("team_scope_mode") or "selected")
+                    team_mode_label = _TEAM_SCOPE_MODE_LABELS.get(team_mode, team_mode)
+                    if self._capable:
+                        yield Button(
+                            Content(f"Teams scope: {team_mode_label}"),
+                            id="guard-work-team-mode",
+                            classes="guard-work-team gap-above",
+                            disabled=busy or not available,
                         )
                     else:
                         yield Static(
-                            Content(f"Work teams ({len(selected)} selected; unshared by default):"),
+                            Content(f"Teams scope: {team_mode_label}"),
                             classes="guard-line",
                             markup=False,
                         )
-                        for idx, team in enumerate(teams):
-                            mark = "[x]" if team["id"] in selected else "[ ]"
-                            suffix = " · needs re-select" if team.get("needs_reselect") else ""
-                            src = "org team" if team.get("source") == "org" else "local team"
-                            label = f"{mark} {team['name']} ({src}){suffix}"
-                            if self._capable and not team.get("needs_reselect"):
-                                yield Button(
-                                    Content(label),
-                                    id=f"guard-work-team-{idx}",
-                                    classes="guard-work-team gap-above",
-                                    disabled=busy or not available,
-                                )
-                            else:
-                                yield Static(
-                                    Content(f"  {label}"), classes="guard-line", markup=False
-                                )
+                    selected = set(self._scope.get("selected_team_ids") or [])
+                    teams = list(self._scope.get("teams") or [])
+                    if team_mode == "selected":
+                        if not teams:
+                            yield Static(
+                                Content(
+                                    "No teams available. Selected teams: 0 (Unshared by default)."
+                                ),
+                                classes="guard-line",
+                                markup=False,
+                            )
+                        else:
+                            yield Static(
+                                Content(
+                                    f"Work teams ({len(selected)} selected; unshared by default):"
+                                ),
+                                classes="guard-line",
+                                markup=False,
+                            )
+                            for idx, team in enumerate(teams):
+                                mark = "[x]" if team["id"] in selected else "[ ]"
+                                suffix = " · needs re-select" if team.get("needs_reselect") else ""
+                                src = "org team" if team.get("source") == "org" else "local team"
+                                label = f"{mark} {team['name']} ({src}){suffix}"
+                                if self._capable and not team.get("needs_reselect"):
+                                    yield Button(
+                                        Content(label),
+                                        id=f"guard-work-team-{idx}",
+                                        classes="guard-work-team gap-above",
+                                        disabled=busy or not available,
+                                    )
+                                else:
+                                    yield Static(
+                                        Content(f"  {label}"), classes="guard-line", markup=False
+                                    )
+
+                    yield Static(Content(""), classes="guard-line", markup=False)
+                    agent_mode = str(self._scope.get("agent_scope_mode") or "none")
+                    agent_mode_label = _AGENT_SCOPE_MODE_LABELS.get(agent_mode, agent_mode)
+                    if self._capable:
+                        yield Button(
+                            Content(f"Standalone agents: {agent_mode_label}"),
+                            id="guard-work-agent-mode",
+                            classes="guard-work-team gap-above",
+                            disabled=busy or not available,
+                        )
+                    else:
+                        yield Static(
+                            Content(f"Standalone agents: {agent_mode_label}"),
+                            classes="guard-line",
+                            markup=False,
+                        )
+                    selected_agents = set(self._scope.get("selected_agent_ids") or [])
+                    agents = list(self._scope.get("agents") or [])
+                    if agent_mode == "selected":
+                        if not agents:
+                            yield Static(
+                                Content("No standalone agents available."),
+                                classes="guard-line",
+                                markup=False,
+                            )
+                        else:
+                            yield Static(
+                                Content(f"Selected agents ({len(selected_agents)} selected):"),
+                                classes="guard-line",
+                                markup=False,
+                            )
+                            for idx, agent in enumerate(agents):
+                                mark = "[x]" if agent["id"] in selected_agents else "[ ]"
+                                src = "org agent" if agent.get("source") == "org" else "local agent"
+                                label = f"{mark} {agent['name']} ({src})"
+                                if self._capable:
+                                    yield Button(
+                                        Content(label),
+                                        id=f"guard-work-agent-{idx}",
+                                        classes="guard-work-team gap-above",
+                                        disabled=busy or not available,
+                                    )
+                                else:
+                                    yield Static(
+                                        Content(f"  {label}"), classes="guard-line", markup=False
+                                    )
+
+                    include_cos = bool(self._scope.get("include_chief_of_staff"))
+                    cos_mark = "[x]" if include_cos else "[ ]"
+                    cos_label = f"{cos_mark} Chief of Staff (Aida)"
+                    if self._capable:
+                        yield Button(
+                            Content(cos_label),
+                            id="guard-work-cos",
+                            classes="guard-work-team gap-above",
+                            disabled=busy or not available,
+                        )
+                    else:
+                        yield Static(Content(f"  {cos_label}"), classes="guard-line", markup=False)
                     if available and self._capable:
                         yield Static(Content(""), classes="guard-line", markup=False)
                         yield Static(
@@ -1304,6 +1399,68 @@ class GuardWorkScreen(ModalScreen[str]):
                 )
                 self._message = "Work-session sharing resumed for new work sessions."
                 self._focus_id = "guard-work-pause"
+            elif bid == "guard-work-team-mode":
+                current = str(self._scope.get("team_scope_mode") or "selected")
+                idx = (
+                    _TEAM_SCOPE_MODES_ORDER.index(current)
+                    if current in _TEAM_SCOPE_MODES_ORDER
+                    else 1
+                )
+                next_mode = _TEAM_SCOPE_MODES_ORDER[(idx + 1) % len(_TEAM_SCOPE_MODES_ORDER)]
+                await asyncio.to_thread(
+                    _dg.update_work_scope,
+                    self._config_dir,
+                    self._tenant,
+                    team_scope_mode=next_mode,
+                    can_answer=self._capable,
+                )
+                label = _TEAM_SCOPE_MODE_LABELS.get(next_mode, next_mode)
+                self._message = f"Updated teams scope: {label}."
+            elif bid == "guard-work-agent-mode":
+                current = str(self._scope.get("agent_scope_mode") or "none")
+                idx = (
+                    _AGENT_SCOPE_MODES_ORDER.index(current)
+                    if current in _AGENT_SCOPE_MODES_ORDER
+                    else 0
+                )
+                next_mode = _AGENT_SCOPE_MODES_ORDER[(idx + 1) % len(_AGENT_SCOPE_MODES_ORDER)]
+                await asyncio.to_thread(
+                    _dg.update_work_scope,
+                    self._config_dir,
+                    self._tenant,
+                    agent_scope_mode=next_mode,
+                    can_answer=self._capable,
+                )
+                label = _AGENT_SCOPE_MODE_LABELS.get(next_mode, next_mode)
+                self._message = f"Updated standalone agents scope: {label}."
+            elif bid == "guard-work-cos":
+                next_cos = not bool(self._scope.get("include_chief_of_staff"))
+                await asyncio.to_thread(
+                    _dg.update_work_scope,
+                    self._config_dir,
+                    self._tenant,
+                    include_chief_of_staff=next_cos,
+                    can_answer=self._capable,
+                )
+                self._message = f"Chief of Staff sharing: {'on' if next_cos else 'off'}."
+            elif bid.startswith("guard-work-agent-"):
+                idx = int(bid.rsplit("-", 1)[1])
+                agents = list(self._scope.get("agents") or [])
+                if 0 <= idx < len(agents):
+                    aid = str(agents[idx]["id"])
+                    selected_agents = list(self._scope.get("selected_agent_ids") or [])
+                    if aid in selected_agents:
+                        selected_agents = [item for item in selected_agents if item != aid]
+                    else:
+                        selected_agents.append(aid)
+                    await asyncio.to_thread(
+                        _dg.update_work_scope,
+                        self._config_dir,
+                        self._tenant,
+                        agent_ids=selected_agents,
+                        can_answer=self._capable,
+                    )
+                    self._message = f"Updated agent selection ({len(selected_agents)} selected)."
             elif bid.startswith("guard-work-team-"):
                 idx = int(bid.rsplit("-", 1)[1])
                 teams = list(self._scope.get("teams") or [])

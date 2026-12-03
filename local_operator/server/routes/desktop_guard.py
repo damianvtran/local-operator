@@ -131,6 +131,19 @@ async def guard_status(request: Request):
     )
 
 
+@router.post("/v1/desktop/guard/check", response_model=CRUDResponse[GuardStatus])
+async def guard_check(request: Request):
+    """Refresh org Guard offers on demand (zero-network for non-Team) and return GuardStatus."""
+    return reply(
+        await _local(
+            request,
+            lambda: guard.check(
+                _root(request), can_answer=_can_answer(request), listed=_listed(request)
+            ),
+        )
+    )
+
+
 @router.get("/v1/desktop/guard/non-team-card", response_model=CRUDResponse[GuardNonTeamCard])
 async def guard_non_team_card(request: Request):
     """The §14' card with its trial length (``/v1/team-trial/eligibility``, never ``/v1/guard``)."""
@@ -207,12 +220,19 @@ async def guard_get_work_scope(request: Request, tenant_id: str = _TENANT_QUERY)
 
 @router.put("/v1/desktop/guard/work-scope", response_model=CRUDResponse[GuardWorkScope])
 async def guard_put_work_scope(request: Request, body: GuardWorkScopeUpdateRequest):
-    """Update selected work teams for one org (enforces single-destination local-team rule)."""
+    """Update granular work-scope settings for one org (enforces single-destination rules)."""
     return reply(
         await _local(
             request,
             lambda: guard.update_work_scope(
-                _root(request), body.tenant_id, body.team_ids, can_answer=_can_answer(request)
+                _root(request),
+                body.tenant_id,
+                body.team_ids,
+                team_scope_mode=body.team_scope_mode,
+                agent_scope_mode=body.agent_scope_mode,
+                agent_ids=body.agent_ids,
+                include_chief_of_staff=body.include_chief_of_staff,
+                can_answer=_can_answer(request),
             ),
         )
     )
@@ -272,7 +292,7 @@ async def guard_get_session_scope(request: Request, session_id: str = _SESSION_I
 async def guard_bind_session(
     request: Request, body: GuardSessionBindRequest, session_id: str = _SESSION_ID
 ):
-    """Bind a fresh, unstarted session to one (tenant_id, team_id) work scope."""
+    """Bind a fresh, unstarted session to one team, standalone agent, or Chief of Staff scope."""
     return reply(
         await _local(
             request,
@@ -281,6 +301,8 @@ async def guard_bind_session(
                 session_id,
                 body.tenant_id,
                 body.team_id,
+                agent_id=body.agent_id,
+                chief_of_staff=body.chief_of_staff,
                 can_answer=_can_answer(request),
             ),
         )

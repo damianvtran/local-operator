@@ -277,6 +277,7 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         GUARD_SEALED_FILENAME,
         WORK_SCOPE_FILENAME,
     )
+    from local_operator.guard.work_runtime import WORK_BUFFER_FILENAME
     from local_operator.session import compression, temporary
     from local_operator.session.auto_tag import AUTO_TAG_FILENAME
     from local_operator.session.creation import CREATED_AT_NAME
@@ -340,11 +341,12 @@ def test_sidecar_list_names_every_bookkeeping_file_the_harness_writes() -> None:
         # directory mtime restored, never activity or content.
         temporary.MARK_NAME,
         # Radient Guard C4 work-only host-local bookkeeping markers: irreversible
-        # private veto, one-way read-only finish seal, and work-scope binding.
-        # Never user content or activity.
+        # private veto, one-way read-only finish seal, work-scope binding, and
+        # zero-content durable work buffer. Never user content or activity.
         temporary._GUARD_PRIVATE_MARK_NAME,
         GUARD_SEALED_FILENAME,
         WORK_SCOPE_FILENAME,
+        WORK_BUFFER_FILENAME,
     }
     assert retention._SIDECAR_NAMES == frozenset(expected)
 
