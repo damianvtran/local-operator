@@ -32555,9 +32555,62 @@ async def execute_browser(
     replayed read -- leaves through ``_noting_host``, with the host's
     cooperation notes as the final block of whatever was returned.
     """
-    return await _noting_host(
+    result = await _noting_host(
         _execute_browser_command(tool_call_id, args, signal, on_update, context)
     )
+    # Outermost, after the host notes are attached: this is the one point every
+    # host's (cmux, desktop app, extension) result — text, captions, `details`,
+    # errors, handoff replays — passes before the loop renders, persists or
+    # streams it, so a sign-in callback URL is masked once for all of them.
+    return _redact_browser_callbacks(result, context)
+
+
+def _redact_browser_callbacks(result: ToolResult, context: ToolContext | None) -> ToolResult:
+    """Mask OAuth/OIDC/SAML callback values in a browser result.
+
+    The shared shape table masks credential-NAMED parameters, but a callback
+    page's URL (and its title, which echoes the URL when the page has none)
+    carries ``code``/``state``/``session_state``/``SAMLResponse`` values and
+    fragment-borne tokens it does not recognise. See
+    :mod:`local_operator.callback_url_redaction` for the precision rules.
+
+    Contained BEARER values (an ``access_token``/``id_token``/``SAMLResponse``/
+    … value or a callback ``code``, already past the shared promotion gate in
+    :func:`~local_operator.callback_url_redaction.containable`) of 12+
+    characters are also registered with the session's redaction sink, so a
+    later ``read`` of a page that prints one is masked by the loop too —
+    whether it is still valid is unknown here, so it is contained as if it
+    were. ``state``/``nonce``/``session_state`` are never registered: a
+    session-wide mask also rewrites later tool ARGUMENTS, and those values are
+    routinely return paths, route names and hosts. Registration is best-effort:
+    this result is already masked without it.
+    """
+    from local_operator.callback_url_redaction import (
+        REGISTER_MIN_CHARS,
+        redact_callback_payload,
+    )
+
+    texts = [block.text for block in result.content if isinstance(block, TextContent)]
+    new_texts, new_details, values = redact_callback_payload(texts, result.details)
+    if new_texts is texts and new_details is result.details:
+        return result
+    content = list(result.content)
+    replacements = iter(new_texts)
+    for index, block in enumerate(content):
+        if isinstance(block, TextContent):
+            text = next(replacements)
+            if text != block.text:
+                content[index] = TextContent(text=text)
+    store = getattr(context, "variables", None) if context is not None else None
+    register = getattr(store, "register_redaction", None)
+    if callable(register):
+        for value in values:
+            if len(value) >= REGISTER_MIN_CHARS:
+                try:
+                    register(value)
+                except Exception:  # noqa: BLE001 - containment is best-effort here
+                    logger.warning("browser: callback value registration failed")
+    return result.model_copy(update={"content": content, "details": new_details})
 
 
 async def _execute_browser_command(

@@ -66,6 +66,28 @@ are masked wherever they appear on a model-visible surface:
   a Secret);
 * a service-account key's `private_key_id`. Its `client_email` and
   `project_id` are identifiers and stay readable.
+* in a URL the **browser tool** reports (page URL, page title — which echoes
+  the URL on an untitled page — and every other string of the same result),
+  the VALUE of a sign-in callback parameter, in the query AND in a `k=v&k=v`
+  fragment: `access_token`, `id_token`, `refresh_token`, `logout_token`,
+  `client_secret`, `client_assertion`, `assertion`, `SAMLResponse`, `SAMLart`,
+  `code_verifier`, `oauth_token`, `oauth_verifier`, `token`, `password`,
+  `passwd`, `secret`, `sig`, `signature` in any URL; and `code`, `state`,
+  `nonce`, `session_state` only on a callback-shaped URL (one of the former, or
+  a `code` of 16+ characters beside `session_state`/`iss`/`client_info`,
+  beside an opaque `state` — 8+ characters, not letters only — or under a
+  sign-in path segment). Only BEARER values (the always-sensitive names and a
+  callback `code`) that pass the shared promotion gate
+  (`is_registerable_component`; no ordinary word, DNS name, path or origin)
+  are scrubbed as exact strings (and their percent-decoded spelling, 8+
+  characters) from the rest of that result, and those of 12+ characters are
+  registered session-wide; `state`/`nonce`/`session_state` and gate-refused
+  values are masked inside their URL only, so a return path, route name or
+  host in a `state` never becomes a session-wide mask. Key names, scheme, host, path and every other parameter
+  (`scope`, `prompt`, `RelayState`, `redirect_uri`) stay byte-identical;
+  `?code=US&state=CA`, `?code=SUMMERSALE2026PROMO&state=CA`, `?state=closed` and a URL with none of these names are
+  untouched (`local_operator/callback_url_redaction.py`, applied in
+  `execute_browser`).
 * inside a JSON string that is itself JSON (`aws secretsmanager
   get-secret-value`'s `SecretString`), the same rules as above apply to the
   decoded JSON — no new keywords; a string that is a command or code is not
@@ -361,6 +383,20 @@ exists to avoid). Review of changes under those roots is the control.
 Stated rather than implied away; each is pinned by a test row or a source
 comment.
 
+* **Residual — callback values outside the browser tool.** The callback rule
+  (§2.1) runs at the browser tool's result funnel only. A callback URL pasted
+  into `bash`/`read` output keeps the shared shape rules, which mask
+  credential-named parameters (`access_token`, `id_token`, `token`, …) but not
+  a bare `code`/`state`/`SAMLResponse` or a fragment `#sig=`; the shared table
+  was not widened because a global `code=`/`state=` rule could not be shown
+  near-zero-FP across ordinary output. A `code` with no companion and no
+  sign-in path segment, and a `code` under 16 characters, are not read as a
+  grant.
+* **Residual — the desktop app's own history.** The desktop host's browser
+  history (`browser-history.json` in the app's user data) stores the page URL
+  without its fragment but WITH its query, plus the page title. That file is
+  operator-local and never model-visible; it is owned by the UI repository.
+
 * A raw `key: <long hyphen phrase>` stays masked: it is indistinguishable from
   a passphrase and is not a render-site identifier. The sanctioned route for an
   identifier field is `VariableStore.identifier_span`, which the project tool
@@ -477,6 +513,7 @@ comment.
 | Store values + registration | `local_operator/variables.py` (`VariableStore.redact`, `redact_with_report`, `redact_arguments`, `_register_shape_hits`) |
 | Live stream / seam | `local_operator/tools/builtin.py` (`_stream_redaction_values`, `_REDACTION_SEAM_BROKEN`) |
 | Result/argument hooks | `local_operator/harness/loop.py` (`_redact_content`, `_redact_details`) |
+| Browser callback URLs | `local_operator/callback_url_redaction.py`; funnel `execute_browser` → `_redact_browser_callbacks` (`local_operator/tools/builtin.py`) |
 | Public-copy route | `local_operator/tools/public_copy.py`, `local_operator/tools/registry.py` |
 | Ordinary-word promotion gate | `local_operator/redaction_shapes.py` (`is_ordinary_word_value`, `is_registerable_component`) |
 | Placeholder round-trip guard | `local_operator/tools/builtin.py` (`_marker_introduced`, `_marker_introduced_refusal`, `_bash_marker_write_steer`) |
