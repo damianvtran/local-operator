@@ -79,6 +79,7 @@ from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
     AgentTool,
+    CompactionEndEvent,
     ImageContent,
     MessageEndEvent,
     TextContent,
@@ -96,6 +97,15 @@ from local_operator.harness.verifier_evidence import (
 from local_operator.headless_print import printable_event
 from local_operator.mcp.tool_bridge import create_mcp_tool_name
 from local_operator.model.costs import _recorded_cost, cost_summary, turn_cost
+from local_operator.providers.failover import (
+    is_context_overflow,
+    is_image_rejection,
+    is_input_refusal,
+    is_rendered_auth_error,
+    is_rendered_out_of_credits_error,
+    is_request_too_large,
+    names_content_verdict,
+)
 from local_operator.redaction_shapes import is_credential_name, scrub_secrets
 from local_operator.session.compression import ArchiveError, has_transcript, iter_lines
 from local_operator.session.request_observation import RequestFinalObservation
@@ -144,6 +154,86 @@ VERIFIER_WALL_HEADROOM_S = 30.0
 
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
+
+#: Maximum bounded continuation prompts issued after a turn ends in a
+#: recoverable request-size/context/image error where the session compacted or
+#: tightened its wire/image budget.
+MAX_RECOVERABLE_ERROR_RETRIES = 2
+
+_RECOVERABLE_ERROR_CONTINUATION_PROMPT = (
+    "The previous model request failed due to a request-size or routing limit "
+    "and context was automatically trimmed. Continue completing the task from "
+    "where you left off."
+)
+
+_TRANSIENT_ERROR_CONTINUATION_PROMPT = (
+    "The previous model request hit a transient upstream error. Continue "
+    "completing the task from where you left off."
+)
+
+#: Rendered HTTP 401/402/403 status tags that represent permanent auth/billing
+#: failures and must never be retried under any recovery path.
+_PERMANENT_AUTH_BILLING_HTTP_RE = re.compile(r"\bhttp\s+(?:401|402|403)\b", re.IGNORECASE)
+
+#: Rendered HTTP 4xx status tags that are NEVER transient upstream errors.
+#: (400/404/413/422 may still be context/size/image-recoverable via
+#: :func:`_is_context_recoverable_error`, so they are excluded only here.)
+_NON_TRANSIENT_4XX_HTTP_RE = re.compile(
+    r"\bhttp\s+(?:400|401|402|403|404|413|422)\b", re.IGNORECASE
+)
+_OTHER_NON_TRANSIENT_4XX_RE = re.compile(r"\bhttp\s+4(?!08\b|29\b)\d\d\b", re.IGNORECASE)
+
+#: Explicit transient HTTP statuses rendered by ``ProviderError.__str__``.
+_TRANSIENT_HTTP_RE = re.compile(r"\bhttp\s+(?:429|500|502|503|504|529)\b", re.IGNORECASE)
+
+#: Rendered non-retryable kind prefixes from ``ProviderError.__str__``.
+_NON_TRANSIENT_KIND_PREFIXES: tuple[str, ...] = (
+    "authentication failed",
+    "out of credits",
+    "invalid request",
+    "aborted",
+)
+
+#: Permanent auth/billing/refusal/no-progress phrases that must never retry,
+#: even when compaction succeeded during or at the end of the turn.
+_PERMANENT_ERROR_MARKERS: tuple[str, ...] = (
+    "no api key configured",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "authentication failed",
+    "out of credits",
+    "insufficient credits",
+    "insufficient_quota",
+    "insufficient quota",
+    "billing hard limit",
+    "billing_hard_limit",
+    "credit balance is too low",
+    "payment required",
+    "spending limit",
+    "account is deactivated",
+    "key limit exceeded",
+    "permission denied",
+    "no progress:",
+)
+
+#: Unstatused transient provider, transport, or stream-disconnect phrases
+#: consulted only after permanent errors and non-transient 4xx statuses are
+#: ruled out.
+_TRANSIENT_UPSTREAM_ERROR_MARKERS: tuple[str, ...] = (
+    "transient provider error",
+    "provider timeout",
+    "temporarily rate-limited",
+    "stream disconnected",
+    "connection reset",
+    "remoteprotocolerror",
+    "readtimeout",
+    "connecttimeout",
+    "server disconnected",
+    "overloaded",
+    "rate limit",
+    "rate_limit",
+)
 
 #: Non-credential desktop and Python runtime variables forwarded to the stdio
 #: ``desktop`` MCP subprocess (``McpManager`` strips env outside its minimal default set).
@@ -237,6 +327,7 @@ class GuestWorkerConfig(BaseModel):
     current_date: str | None = None
     extra_system_note: str | None = None
     mcp_ready_timeout_s: float = Field(default=30.0, gt=0.0)
+    recoverable_retry_backoff_s: float = Field(default=15.0, ge=0.0)
     python_executable: str | None = None
 
     @field_validator("instruction", "provider", "model", "cwd", "output_dir", "config_dir")
@@ -261,7 +352,13 @@ class GuestWorkerConfig(BaseModel):
             )
         return stripped
 
-    @field_validator("wall_s", "verifier_wall_s", "settle_s", "mcp_ready_timeout_s")
+    @field_validator(
+        "wall_s",
+        "verifier_wall_s",
+        "settle_s",
+        "mcp_ready_timeout_s",
+        "recoverable_retry_backoff_s",
+    )
     @classmethod
     def _validate_finite_float(cls, value: float) -> float:
         if not math.isfinite(value):
@@ -406,7 +503,13 @@ def declare_desktop_mcp_server(
 
 
 def _excluded_credential_env_names(config: GuestWorkerConfig) -> frozenset[str]:
-    """Return every credential env var name that child shells must never inherit."""
+    """Return currently-defined credential env var names child shells must never inherit.
+
+    Only variables present in ``os.environ`` are listed so
+    ``shell_environment.exclude`` does not emit repeated warnings for unset
+    provider keys; ``mode: "allowlist"`` with ``_SHELL_SAFE_INHERIT_VARS``
+    already blocks any credential variable that is not explicitly allowed.
+    """
     excluded: set[str] = set(provider_credential_names())
     if config.api_key_env:
         excluded.add(config.api_key_env)
@@ -416,7 +519,7 @@ def _excluded_credential_env_names(config: GuestWorkerConfig) -> frozenset[str]:
     for name in os.environ:
         if is_credential_shaped(name) or is_credential_name(name):
             excluded.add(name)
-    return frozenset(excluded)
+    return frozenset(name for name in excluded if name in os.environ)
 
 
 def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpDeclaration:
@@ -552,6 +655,14 @@ class UsdSpendAdmission:
     def cap_micros(self) -> int:
         return int(self.allowance.value)
 
+    def is_exhausted(self) -> bool:
+        """Whether spend admission is already exhausted before the next ``admit()``."""
+        return (
+            self.stop is not None
+            or not self._cost_known
+            or self._recorded_micros >= self.cap_micros
+        )
+
     def admit(self, request_id: str) -> Callable[[], None]:
         if self.stop is not None:
             raise RequestAdmissionRefused(self.stop.reason)
@@ -572,9 +683,10 @@ class UsdSpendAdmission:
         self.pending.add(request_id)
 
         def finish() -> None:
-            if request_id in self.pending:
-                self._cost_known = False
-                self.pending.discard(request_id)
+            # An unsettled request was aborted, cancelled (e.g. verifier_wall_s),
+            # or failed before completing a billed stream; clear the pending
+            # entry without poisoning future spend admission.
+            self.pending.discard(request_id)
 
         return finish
 
@@ -583,15 +695,32 @@ class UsdSpendAdmission:
         if request_id not in self.pending:
             return
         usage = observation.usage
-        cost = _recorded_cost(usage) if usage is not None else None
-        if cost is None and usage is not None:
+        if usage is None:
+            # No usage frame arrived (aborted/failed stream before billing);
+            # discard without marking session cost unknown.
+            self.pending.discard(request_id)
+            return
+        cost = _recorded_cost(usage)
+        total_tokens = (
+            int(getattr(usage, "input_tokens", 0) or 0)
+            + int(getattr(usage, "output_tokens", 0) or 0)
+            + int(getattr(usage, "cache_read_tokens", 0) or 0)
+            + int(getattr(usage, "cache_write_tokens", 0) or 0)
+        )
+        if cost is None and total_tokens <= 0:
+            # Failed/cancelled stream that emitted a zero-token usage record;
+            # nothing was billed, so keep spend admission healthy.
+            self.pending.discard(request_id)
+            return
+        if cost is None:
             provider = observation.served_provider or observation.requested_provider
             model_id = observation.served_model_id or observation.requested_model_id
             label = f"{provider}/{model_id}" if provider and model_id else self._model_label
             if label:
                 cost = turn_cost(label, usage)
         if cost is None or not math.isfinite(cost):
-            self._cost_known = False
+            if total_tokens > 0:
+                self._cost_known = False
         else:
             self._recorded_micros += Fraction(str(cost)) * 1_000_000
         self.pending.discard(request_id)
@@ -717,6 +846,10 @@ def _extract_stop_reason(event: AgentEndEvent | None) -> str | None:
     reason = getattr(event, "stop_reason", None)
     if reason is not None:
         return str(reason)
+    if getattr(event, "aborted", False):
+        return "aborted"
+    if getattr(event, "error", None):
+        return "error"
     messages = getattr(event, "messages", None) or ()
     for msg in reversed(messages):
         if getattr(msg, "role", None) == "assistant":
@@ -733,6 +866,70 @@ def _turn_ended_cleanly(event: AgentEndEvent | None) -> bool:
     if reason is None:
         return True
     return reason not in {"aborted", "error", "cancelled", "budget"}
+
+
+def _extract_error_text(event_or_error: AgentEndEvent | str | None) -> str:
+    """Return the rendered error string from an ``AgentEndEvent`` or raw text."""
+    if event_or_error is None:
+        return ""
+    if isinstance(event_or_error, str):
+        return event_or_error
+    err = getattr(event_or_error, "error", None)
+    return err if isinstance(err, str) else ""
+
+
+def _is_permanent_error(event_or_error: AgentEndEvent | str | None) -> bool:
+    """Whether an error is a permanent auth/billing/refusal/no-progress failure.
+
+    Permanent failures must NEVER be retried via ``context_recovered`` or
+    ``transient_upstream``, even when local compaction succeeded during or
+    after the failing turn.
+    """
+    err = _extract_error_text(event_or_error)
+    if not err:
+        return False
+    if (
+        is_rendered_auth_error(err)
+        or is_rendered_out_of_credits_error(err)
+        or is_input_refusal(err)
+        or names_content_verdict(err)
+    ):
+        return True
+    if _PERMANENT_AUTH_BILLING_HTTP_RE.search(err) is not None:
+        return True
+    lowered = err.lower()
+    return any(marker in lowered for marker in _PERMANENT_ERROR_MARKERS)
+
+
+def _is_context_recoverable_error(event_or_error: AgentEndEvent | str | None) -> bool:
+    """Whether an error is a size/context/image refusal that shrinking context can cure."""
+    err = _extract_error_text(event_or_error)
+    if not err or _is_permanent_error(err):
+        return False
+    return is_request_too_large(err) or is_image_rejection(err) or is_context_overflow(err)
+
+
+def _is_transient_upstream_error(event_or_error: AgentEndEvent | str | None) -> bool:
+    """Whether an error is a transient rate-limit, 5xx, or transport failure.
+
+    Explicitly excludes permanent auth/billing/refusal errors and all permanent
+    HTTP 4xx statuses (400/401/402/403/404/413/422, etc.) so rendered quota or
+    request errors such as ``rate limit or quota exceeded (HTTP 403): ...`` are
+    never misclassified as transient.
+    """
+    err = _extract_error_text(event_or_error)
+    if not err or _is_permanent_error(err):
+        return False
+    lowered = err.lower()
+    if any(lowered.startswith(prefix) for prefix in _NON_TRANSIENT_KIND_PREFIXES):
+        return False
+    if _NON_TRANSIENT_4XX_HTTP_RE.search(err) is not None:
+        return False
+    if _TRANSIENT_HTTP_RE.search(err) is not None:
+        return True
+    if _OTHER_NON_TRANSIENT_4XX_RE.search(err) is not None:
+        return False
+    return any(marker in lowered for marker in _TRANSIENT_UPSTREAM_ERROR_MARKERS)
 
 
 def _capture_bounded_screenshot(
@@ -1154,6 +1351,7 @@ async def run_guest_worker(
     verifier_transcript_dirs: dict[str, str] = {}
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
+    compaction_after_error = False
     wall_fired = False
     status = "completed"
     terminal_reason = "completed"
@@ -1202,7 +1400,7 @@ async def run_guest_worker(
         try:
 
             def _on_event(event: AgentEvent) -> None:
-                nonlocal final_text, last_agent_end
+                nonlocal final_text, last_agent_end, compaction_after_error
                 if (
                     isinstance(event, MessageEndEvent)
                     and getattr(event.message, "role", None) == "assistant"
@@ -1212,12 +1410,24 @@ async def run_guest_worker(
                         final_text = text
                 elif isinstance(event, AgentEndEvent):
                     last_agent_end = event
+                    # Only compactions completing AFTER the failing AgentEndEvent
+                    # count as post-error recovery for this turn.
+                    compaction_after_error = False
                     for msg in reversed(getattr(event, "messages", None) or ()):
                         if getattr(msg, "role", None) == "assistant":
                             text = _message_text(msg)
                             if text:
                                 final_text = text
                             break
+                elif (
+                    isinstance(event, CompactionEndEvent)
+                    or getattr(event, "type", None) == "compaction_end"
+                ) and bool(getattr(event, "success", False)):
+                    if (
+                        last_agent_end is not None
+                        and _extract_stop_reason(last_agent_end) == "error"
+                    ):
+                        compaction_after_error = True
                 try:
                     projected = printable_event(event)
                 except Exception:  # noqa: BLE001 — never fail a run on event projection
@@ -1259,11 +1469,78 @@ async def run_guest_worker(
             remaining_initial = max(0.0, deadline - time.monotonic())
             wall_timer = loop.call_later(remaining_initial, _on_wall)
 
+            async def _prompt_with_recovery(
+                prompt_text: str,
+                *,
+                images: Sequence[ImageContent] | None = None,
+            ) -> None:
+                """Send a prompt, continuing up to ``MAX_RECOVERABLE_ERROR_RETRIES`` times
+                when a turn fails on a recoverable size/context/image error where the
+                session compacted after the error or tightened its wire/image budget, or
+                on a transient upstream error."""
+                nonlocal last_agent_end, compaction_after_error
+                current_text = prompt_text
+                current_images = list(images) if images is not None else None
+                retries = 0
+                while True:
+                    last_agent_end = None
+                    compaction_after_error = False
+                    wire_budget_before = getattr(session, "_wire_budget_override", None)
+                    images_rejected_before = bool(getattr(session, "_images_rejected", False))
+                    await session.prompt(current_text, images=current_images)
+                    if (
+                        _turn_ended_cleanly(last_agent_end)
+                        or _extract_stop_reason(last_agent_end) != "error"
+                        or wall_fired
+                        or time.monotonic() >= deadline
+                        or (admission is not None and admission.stop is not None)
+                        or retries >= MAX_RECOVERABLE_ERROR_RETRIES
+                    ):
+                        return
+                    if _is_permanent_error(last_agent_end):
+                        return
+                    wire_budget_after = getattr(session, "_wire_budget_override", None)
+                    images_rejected_after = bool(getattr(session, "_images_rejected", False))
+                    wire_budget_tightened = wire_budget_after is not None and (
+                        wire_budget_before is None or wire_budget_after < wire_budget_before
+                    )
+                    context_recovered = _is_context_recoverable_error(last_agent_end) and (
+                        compaction_after_error
+                        or wire_budget_tightened
+                        or (images_rejected_after and not images_rejected_before)
+                    )
+                    transient_upstream = not context_recovered and _is_transient_upstream_error(
+                        last_agent_end
+                    )
+                    if not context_recovered and not transient_upstream:
+                        return
+                    if admission is not None and admission.is_exhausted():
+                        # Bail out before sleeping backoff or issuing another prompt;
+                        # admit() latches SpendStop and raises RequestAdmissionRefused.
+                        admission.admit(f"recovery-preflight-{retries}")
+                        return
+                    if transient_upstream:
+                        remaining_wall = max(0.0, deadline - time.monotonic())
+                        backoff_s = min(float(config.recoverable_retry_backoff_s), remaining_wall)
+                        if backoff_s > 0.0:
+                            await asyncio.sleep(backoff_s)
+                        if wall_fired or time.monotonic() >= deadline:
+                            return
+                        if admission is not None and admission.is_exhausted():
+                            admission.admit(f"recovery-post-sleep-{retries}")
+                            return
+                        current_text = _TRANSIENT_ERROR_CONTINUATION_PROMPT
+                    else:
+                        current_text = _RECOVERABLE_ERROR_CONTINUATION_PROMPT
+                    retries += 1
+                    # Do not re-attach the original frame on continuation prompts.
+                    current_images = None
+
             # Capture initial desktop screenshot before turn 1 (best-effort).
             _, initial_image, _ = _capture_bounded_screenshot(capture_fn)
             kickoff = build_kickoff_prompt(config)
             try:
-                await session.prompt(
+                await _prompt_with_recovery(
                     kickoff,
                     images=[initial_image] if initial_image is not None else None,
                 )
@@ -1340,8 +1617,7 @@ async def run_guest_worker(
                         and (admission is None or admission.stop is None)
                     ):
                         challenge = build_verdict_challenge(verdict.status, verdict.findings)
-                        last_agent_end = None
-                        await session.prompt(
+                        await _prompt_with_recovery(
                             challenge,
                             images=[screen_img] if screen_img is not None else None,
                         )

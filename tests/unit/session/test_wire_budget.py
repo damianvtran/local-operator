@@ -1962,3 +1962,49 @@ async def test_a_resumed_session_replays_the_document_and_degrades_it_again(tmp_
     assert second.statuses.count(400) <= 1, second.statuses
     assert second.statuses[-1] == 200, second.statuses
     await resumed.dispose()
+
+
+@pytest.mark.asyncio
+async def test_openrouter_404_multimodal_sheds_frames_while_text_only_degrades_document(tmp_path):
+    """MINOR-2: Multimodal OpenRouter 404 routing exhaustion (Image + Context Length)
+    must tighten the wire budget to shed old frames, whereas pure text+document
+    OpenRouter 404 (Context Length without Image Support) must fall through to
+    ``_degrade_largest_document_for_context`` without flipping ``_images_rejected``."""
+    multimodal_err = str(
+        ProviderError(
+            404,
+            "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint "
+            "was removed during routing: Filter by Image Support removed 1 endpoint; "
+            "Filter by Context Length removed 3 endpoints",
+        )
+    )
+    text_only_err = str(
+        ProviderError(
+            404,
+            "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint "
+            "was removed during routing: Filter by Context Length removed all",
+        )
+    )
+
+    # 1) Multimodal session: wire budget tightens and images stay enabled.
+    mm_session = make_session(tmp_path / "mm", ScriptedOk())
+    await mm_session.seed_history(_frames(42))
+    assert await mm_session._recover_if_request_too_large(multimodal_err) is True
+    assert mm_session._wire_budget_override is not None
+    assert mm_session._wire_budget_override < 24_000_000
+    assert mm_session._images_rejected is False
+    await mm_session.dispose()
+
+    # 2) Text-only session with oversized CSV: degrades document, never flips _images_rejected.
+    doc_session = _window_session(tmp_path / "doc", 128_000, ScriptedOk())
+    await doc_session.seed_history(
+        [
+            Message(role="user", content=[_text_document("huge.csv", 300_000)]),
+            Message.assistant("ok"),
+        ]
+    )
+    assert await doc_session._recover_if_request_too_large(text_only_err) is True
+    assert _live_documents(doc_session) == []
+    assert doc_session._images_rejected is False
+    assert doc_session._wire_budget_override is None
+    await doc_session.dispose()
