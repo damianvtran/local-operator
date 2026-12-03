@@ -250,23 +250,29 @@ def _probe_ports(
     by ``timeout_s``, off the caller's path, and the reason the futures are
     abandoned rather than joined.
 
-    Startup and admission share that same deadline: eagerly queuing every row
-    before checking it kept submitting after expiry on a slow executor. Check
-    after startup and before EACH submit, leaving unadmitted rows unknown.
-    This is a cooperative budget, not a hard real-time guarantee: one executor
-    startup/submit call (or host descheduling) cannot be preempted here.
+    Startup, admission and worker dispatch share that same deadline. Check
+    before each submit and again on the worker: a queued probe can be dequeued
+    after expiry but before the caller is scheduled to cancel it. This is a
+    cooperative budget; it cannot preempt a connect already underway.
     """
     if not ports:
         return {}
     deadline = now() + budget_s
     answered: dict[int, bool] = {}
+
+    def connect_before_deadline(port: int, timeout: float) -> bool | None:
+        # No dial is not a failed dial. The caller maps missing answers to unknown.
+        if deadline - now() <= 0:
+            return None
+        return connect(port, timeout)
+
     pool = ThreadPoolExecutor(max_workers=min(workers, len(ports)))
     try:
-        futures: dict[int, Future[bool]] = {}
+        futures: dict[int, Future[bool | None]] = {}
         for pid, port in ports.items():
             if deadline - now() <= 0:
                 break
-            futures[pid] = pool.submit(connect, port, timeout_s)
+            futures[pid] = pool.submit(connect_before_deadline, port, timeout_s)
         for pid, future in futures.items():
             remaining = deadline - now()
             if remaining <= 0:
@@ -275,9 +281,11 @@ def _probe_ports(
                 # answer.
                 break
             try:
-                answered[pid] = future.result(timeout=remaining)
+                answer = future.result(timeout=remaining)
             except Exception:  # noqa: BLE001 — a probe's failure is a verdict, never an error
                 continue
+            if answer is not None:
+                answered[pid] = answer
     finally:
         # An already-running connect cannot be cancelled and does not need to be:
         # it holds a socket for at most ``timeout_s`` and no caller is waiting.
