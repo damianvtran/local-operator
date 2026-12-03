@@ -449,11 +449,18 @@ def _finite_number(value: Any) -> float | None:
 
 
 def _safe_count(value: Any) -> str:
-    """Format a count value safely, defaulting ``None``/blank to ``'0'``."""
+    """Format a count: ``None`` -> ``'0'``, finite non-bool numeric -> int, else ``'n/a'``."""
 
+    # None preserves Go `omitempty` zero-value semantics on insight/trace payloads.
     if value is None:
         return "0"
-    return _safe_text(value, cap=32) or "0"
+    if isinstance(value, bool):
+        return "n/a"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(round(value))) if math.isfinite(value) else "n/a"
+    return "n/a"
 
 
 def _compute_member_adoption_pct(members: Any, active_members: float | None) -> str:
@@ -629,7 +636,9 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
         for row in by_guardrail[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
-            gid = _safe_text(row.get("guardrail_id"), cap=64) or "unknown"
+            gid_text = _safe_text(row.get("guardrail_id"), cap=96)
+            # Quote untrusted rule ids as JSON data so multi-word names stay inert.
+            gid = json.dumps(gid_text, ensure_ascii=False) if gid_text else "unknown"
             guardrail_lines.append(
                 f"- {gid}: blocks={_safe_count(row.get('blocks'))}, "
                 f"asks={_safe_count(row.get('asks'))}, "
@@ -671,23 +680,26 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
             diag_bits: list[str] = []
             # Include guardrail_id/outcome/team_label/model_id from GuardSecurityEventView
             # so guardrail_block events identify which rule fired and where.
-            for fld, cap in (
-                ("guardrail_id", 64),
-                ("outcome", 32),
-                ("detection_category", 48),
-                ("rule_source", 48),
-                ("harness", 48),
-                ("model_id", 96),
-                ("team_label", 64),
-                ("client_version", 48),
-                ("guardrails_enabled", 48),
-                ("critical_override", 48),
+            # Quote untrusted free-text/rule labels as JSON data so multi-word values
+            # cannot inject unquoted text into model-facing tool output.
+            for fld, cap, quote in (
+                ("guardrail_id", 96, True),
+                ("outcome", 32, False),
+                ("detection_category", 48, False),
+                ("rule_source", 48, False),
+                ("harness", 48, False),
+                ("model_id", 96, False),
+                ("team_label", 64, True),
+                ("client_version", 48, False),
+                ("guardrails_enabled", 48, False),
+                ("critical_override", 48, False),
             ):
                 val = ev.get(fld)
                 if val is not None and val != "":
                     safe_val = _safe_text(val, cap=cap)
                     if safe_val:
-                        diag_bits.append(f"{fld}={safe_val}")
+                        rendered = json.dumps(safe_val, ensure_ascii=False) if quote else safe_val
+                        diag_bits.append(f"{fld}={rendered}")
             line = f"- [{sev.upper() or 'INFO'}] {etype} at {when} (member={who})"
             if diag_bits:
                 line += " | " + ", ".join(diag_bits)
@@ -874,7 +886,7 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
             if member:
                 parts.append(f"member={member}")
             if team:
-                parts.append(f"team={team}")
+                parts.append(f"team={json.dumps(team, ensure_ascii=False)}")
             parts.append(f"outcome={outcome}")
             parts.append(f"duration={_fmt_ms(duration_ms)}")
             parts.append(f"in={_safe_count(tr.get('input_tokens'))}")
