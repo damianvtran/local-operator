@@ -898,6 +898,7 @@ async def test_reasoning_details_only_turn_still_persists_and_replays() -> None:
         [
             {
                 "id": "gen-enc-only",
+                "provider": "Google AI Studio",
                 "choices": [
                     {
                         "index": 0,
@@ -940,6 +941,10 @@ async def test_reasoning_details_only_turn_still_persists_and_replays() -> None:
             ChatRequest(model=spec, messages=[Message.user("hi"), msg, Message.user("next")]),
             scope=scope,
         )
+        assert body["provider"] == {
+            "order": ["Google AI Studio"],
+            "allow_fallbacks": False,
+        }
         assert body["messages"][1]["reasoning_details"] == [
             {
                 "type": "reasoning.encrypted",
@@ -1364,6 +1369,458 @@ async def test_openrouter_reasoning_details_route_aware_replay_across_transcript
         scope=scope,
     )
     assert "provider" not in plain_no_affinity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "base_url", "raw_provider"),
+    [
+        ("openrouter", "https://openrouter.ai/api/v1", None),
+        ("openrouter", "https://openrouter.ai/api/v1", "  "),
+        ("openrouter", "https://openrouter.ai/api/v1", "Google\x00AI"),
+        ("radient", "https://api.radienthq.com/v1", None),
+        ("radient", "https://api.radienthq.com/v1", "  "),
+        ("radient-key", "https://api.radienthq.com/v1", None),
+    ],
+)
+async def test_aggregator_unattributed_reasoning_details_fails_closed_across_transcript_reload(
+    tmp_path: Path,
+    provider: str,
+    base_url: str,
+    raw_provider: str | None,
+) -> None:
+    """R1 fail-closed: multi-upstream aggregators MUST omit ``reasoning_details``
+    when SSE ``provider`` is omitted or rejected, across both ``only=[...]``
+    and unconstrained default POSTs after ``Transcript`` persistence reload."""
+    chunk: dict[str, Any] = {
+        "id": "gen-unattributed",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "reasoning": "Thinking ",
+                    "reasoning_details": [
+                        {
+                            "type": "reasoning.encrypted",
+                            "index": 0,
+                            "id": "sig_unknown",
+                            "format": "google-gemini-v1",
+                            "data": "UNATTRIBUTED_SIG==",
+                        }
+                    ],
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "call_unattr_1",
+                            "type": "function",
+                            "function": {
+                                "name": "read",
+                                "arguments": '{"path": "a.py"}',
+                            },
+                        }
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+    }
+    if raw_provider is not None:
+        chunk["provider"] = raw_provider
+
+    t1_sse = _sse_compat([chunk])
+    t2_sse = _sse_compat(
+        [
+            {
+                "id": "gen-done",
+                "choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}],
+            }
+        ]
+    )
+    spec = _compat_spec(provider, "google/gemini-4-neon")
+    api_key = f"sk-{provider}-r1"
+
+    # Turn 1: stream unattributed SSE response.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, content=t1_sse, headers={"content-type": "text/event-stream"}
+            )
+        )
+    ) as http:
+        t1_client = OpenAICompatClient(base_url, http_client=http)
+        t1_events = [
+            e
+            async for e in t1_client.stream(
+                ChatRequest(model=spec, messages=[Message.user("read a.py")]), api_key
+            )
+        ]
+
+    end = next(e for e in reversed(t1_events) if isinstance(e, StreamEndEvent))
+    assert end.served_provider is None
+
+    assistant_msg = _message_from_compat_stream(t1_events)
+    tool_res = Message(
+        role="tool",
+        tool_call_id="call_unattr_1",
+        tool_name="read",
+        content=[TextContent(text="print('hi')")],
+    )
+
+    # Save to a real Transcript on disk, close, and reopen fresh.
+    session_dir = tmp_path / f"sess-{provider}"
+    transcript = Transcript(session_dir)
+    try:
+        await transcript.append_messages([Message.user("read a.py"), assistant_msg, tool_res])
+    finally:
+        transcript.close()
+
+    reloaded = Transcript(session_dir)
+    try:
+        reloaded_history = [m for m in reloaded.build_llm_history() if isinstance(m, Message)]
+    finally:
+        reloaded.close()
+    assert len(reloaded_history) == 3
+    # Confirm the unattributed reasoning_details survived persistence (so the
+    # reload replay gate itself is exercised below).
+    reloaded_items = (reloaded_history[1].provider_payload or {})["native_replay"]["items"]
+    assert reloaded_items[0]["reasoning_details"][0]["data"] == "UNATTRIBUTED_SIG=="
+    assert "served_provider" not in reloaded_items[0]
+
+    async def _post_body(
+        *,
+        prefs: dict[str, Any] | None = None,
+        affinity: str | None = None,
+        history: list[Message] = reloaded_history,
+    ) -> dict[str, Any]:
+        captured: list[dict[str, Any]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(req.content))
+            return httpx.Response(
+                200, content=t2_sse, headers={"content-type": "text/event-stream"}
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+            client = OpenAICompatClient(
+                base_url,
+                http_client=http,
+                openrouter_provider_preferences=prefs,
+            )
+            _ = [
+                e
+                async for e in client.stream(
+                    ChatRequest(
+                        model=spec,
+                        messages=history,
+                        provider_affinity=affinity,
+                    ),
+                    api_key,
+                )
+            ]
+        assert len(captured) == 1
+        return captured[0]
+
+    # 1. Explicit only=["Google Vertex"] -> OMITS reasoning_details, keeps reasoning text.
+    vertex_post = await _post_body(prefs={"only": ["Google Vertex"]})
+    assert vertex_post["provider"] == {"only": ["Google Vertex"]}
+    assert "reasoning_details" not in vertex_post["messages"][1]
+    assert vertex_post["messages"][1]["reasoning"] == "Thinking "
+
+    # 2. Explicit only=["Google AI Studio"] -> still OMITS unattributed reasoning_details.
+    ai_studio_post = await _post_body(prefs={"only": ["Google AI Studio"]})
+    assert ai_studio_post["provider"] == {"only": ["Google AI Studio"]}
+    assert "reasoning_details" not in ai_studio_post["messages"][1]
+
+    # 3. Unconstrained default POST -> OMITS reasoning_details AND adds NO provider object.
+    default_post = await _post_body()
+    assert "provider" not in default_post
+    assert "reasoning_details" not in default_post["messages"][1]
+    assert default_post["messages"][1]["reasoning"] == "Thinking "
+
+    # 4. Default POST with provider_affinity -> still OMITS reasoning_details and
+    #    never synthesizes allow_fallbacks=False from an unattributed block.
+    affinity_post = await _post_body(affinity="Google AI Studio")
+    assert "reasoning_details" not in affinity_post["messages"][1]
+    if provider == "openrouter":
+        assert affinity_post["provider"] == {"order": ["Google AI Studio"]}
+    else:
+        assert "provider" not in affinity_post
+
+    # 5. Even a corrupted/persisted whitespace served_provider fails closed.
+    corrupted_payload = copy.deepcopy(reloaded_history[1].provider_payload)
+    assert corrupted_payload is not None
+    corrupted_payload["native_replay"]["items"][0]["served_provider"] = "  "
+    corrupted_msg = reloaded_history[1].model_copy(update={"provider_payload": corrupted_payload})
+    corrupted_history = [reloaded_history[0], corrupted_msg, reloaded_history[2]]
+    corrupted_default = await _post_body(history=corrupted_history)
+    assert "provider" not in corrupted_default
+    assert "reasoning_details" not in corrupted_default["messages"][1]
+    corrupted_vertex = await _post_body(
+        prefs={"only": ["Google Vertex"]}, history=corrupted_history
+    )
+    assert "reasoning_details" not in corrupted_vertex["messages"][1]
+
+
+@pytest.mark.asyncio
+async def test_direct_compat_server_unattributed_reasoning_details_stays_endpoint_scoped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 positive control: a direct single-upstream compatible server that never
+    emits ``provider`` attribution still persists and replays ``reasoning_details``
+    across ``Transcript`` reload when endpoint/credential/model/visible args match,
+    and drops replay when any of those change."""
+    expected_details = [
+        {
+            "type": "reasoning.encrypted",
+            "index": 0,
+            "id": "sig_direct_1",
+            "format": "google-gemini-v1",
+            "data": "DIRECT_SERVER_SIG==",
+        }
+    ]
+    t1_sse = _sse_compat(
+        [
+            {
+                "id": "gen-direct-1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "reasoning_details": expected_details,
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_direct_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": '{"path": "a.py"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            }
+        ]
+    )
+    t2_sse = _sse_compat(
+        [
+            {
+                "id": "gen-direct-2",
+                "choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}],
+            }
+        ]
+    )
+    base_url = "https://direct-gemini.example/v1"
+    monkeypatch.setattr("local_operator.providers.local.resolve_base_url", lambda _p: base_url)
+    spec = _compat_spec("openai-compatible", "gemini-4-neon")
+    api_key = "sk-direct-1"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, content=t1_sse, headers={"content-type": "text/event-stream"}
+            )
+        )
+    ) as http:
+        t1_client = OpenAICompatClient(base_url, http_client=http)
+        t1_events = [
+            e
+            async for e in t1_client.stream(
+                ChatRequest(model=spec, messages=[Message.user("read a.py")]), api_key
+            )
+        ]
+
+    assistant_msg = _message_from_compat_stream(t1_events)
+    tool_res = Message(
+        role="tool",
+        tool_call_id="call_direct_1",
+        tool_name="read",
+        content=[TextContent(text="print('ok')")],
+    )
+
+    session_dir = tmp_path / "sess-direct"
+    transcript = Transcript(session_dir)
+    try:
+        await transcript.append_messages([Message.user("read a.py"), assistant_msg, tool_res])
+    finally:
+        transcript.close()
+
+    reloaded = Transcript(session_dir)
+    try:
+        reloaded_history = [m for m in reloaded.build_llm_history() if isinstance(m, Message)]
+    finally:
+        reloaded.close()
+
+    # Matching endpoint/credential/model/visible args -> replays verbatim on real POST.
+    captured: list[dict[str, Any]] = []
+
+    def _capture(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content))
+        return httpx.Response(200, content=t2_sse, headers={"content-type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_capture)) as http:
+        t2_client = OpenAICompatClient(base_url, http_client=http)
+        _ = [
+            e
+            async for e in t2_client.stream(
+                ChatRequest(model=spec, messages=reloaded_history), api_key
+            )
+        ]
+
+    assert len(captured) == 1
+    assert "provider" not in captured[0]
+    assert captured[0]["messages"][1]["reasoning_details"] == expected_details
+
+    scope = credential_scope(api_key, None)
+    # Changed endpoint -> OMITTED.
+    other_endpoint_client = OpenAICompatClient("https://other-direct.example/v1")
+    body_other_ep = other_endpoint_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=scope,
+    )
+    assert "reasoning_details" not in body_other_ep["messages"][1]
+
+    # Changed credential -> OMITTED.
+    same_client = OpenAICompatClient(base_url)
+    body_other_cred = same_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=credential_scope("sk-direct-different", None),
+    )
+    assert "reasoning_details" not in body_other_cred["messages"][1]
+
+    # Changed model -> OMITTED.
+    body_other_model = same_client._build_body(
+        ChatRequest(
+            model=_compat_spec("openai-compatible", "gemini-3.8-flash"),
+            messages=reloaded_history,
+        ),
+        scope=scope,
+    )
+    assert "reasoning_details" not in body_other_model["messages"][1]
+
+    # Edited visible tool args -> OMITTED.
+    edited_assistant = reloaded_history[1].model_copy(
+        update={
+            "tool_calls": [
+                ToolCall(id="call_direct_1", name="read", arguments={"path": "edited.py"})
+            ]
+        }
+    )
+    body_edited = same_client._build_body(
+        ChatRequest(
+            model=spec,
+            messages=[reloaded_history[0], edited_assistant, reloaded_history[2]],
+        ),
+        scope=scope,
+    )
+    assert "reasoning_details" not in body_edited["messages"][1]
+
+    # Direct server that ALSO emits served_provider replays when unconstrained
+    # or matching, and omits only when a single-upstream constraint disagrees.
+    attributed_payload = copy.deepcopy(reloaded_history[1].provider_payload)
+    assert attributed_payload is not None
+    attributed_payload["native_replay"]["items"][0]["served_provider"] = "DirectHost"
+    attributed_msg = reloaded_history[1].model_copy(update={"provider_payload": attributed_payload})
+    attributed_history = [reloaded_history[0], attributed_msg, reloaded_history[2]]
+
+    body_direct_unconstrained = same_client._build_body(
+        ChatRequest(model=spec, messages=attributed_history), scope=scope
+    )
+    assert body_direct_unconstrained["messages"][1]["reasoning_details"] == expected_details
+
+    matching_direct_client = OpenAICompatClient(
+        base_url, openrouter_provider_preferences={"only": ["DirectHost"]}
+    )
+    body_direct_match = matching_direct_client._build_body(
+        ChatRequest(model=spec, messages=attributed_history), scope=scope
+    )
+    assert body_direct_match["messages"][1]["reasoning_details"] == expected_details
+
+    mismatch_direct_client = OpenAICompatClient(
+        base_url, openrouter_provider_preferences={"only": ["OtherHost"]}
+    )
+    body_direct_mismatch = mismatch_direct_client._build_body(
+        ChatRequest(model=spec, messages=attributed_history), scope=scope
+    )
+    assert "reasoning_details" not in body_direct_mismatch["messages"][1]
+
+
+@pytest.mark.asyncio
+async def test_radient_known_provider_reasoning_details_requires_guaranteed_single_upstream() -> (
+    None
+):
+    """R1: Even with known SSE ``provider``, Radient fails closed on default
+    unconstrained routes and replays only when an explicit single-upstream wire
+    constraint matches."""
+    expected_details = [
+        {
+            "type": "reasoning.encrypted",
+            "index": 0,
+            "id": "sig_rad_1",
+            "format": "google-gemini-v1",
+            "data": "RADIENT_SIG==",
+        }
+    ]
+    t1_sse = _sse_compat(
+        [
+            {
+                "id": "gen-rad-1",
+                "provider": "Google AI Studio",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "reasoning_details": expected_details,
+                            "content": "ok",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        ]
+    )
+    base_url = "https://api.radienthq.com/v1"
+    spec = _compat_spec("radient", "google/gemini-4-neon")
+    api_key = "radient-test-token-1"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, content=t1_sse, headers={"content-type": "text/event-stream"}
+            )
+        )
+    ) as http:
+        t1_client = OpenAICompatClient(base_url, http_client=http)
+        events = [
+            e
+            async for e in t1_client.stream(
+                ChatRequest(model=spec, messages=[Message.user("hi")]), api_key
+            )
+        ]
+
+    msg = _message_from_compat_stream(events)
+    history = [Message.user("hi"), msg, Message.user("next")]
+    scope = credential_scope(api_key, None)
+
+    default_body = OpenAICompatClient(base_url)._build_body(
+        ChatRequest(model=spec, messages=history), scope=scope
+    )
+    assert "provider" not in default_body
+    assert "reasoning_details" not in default_body["messages"][1]
+
+    matching_body = OpenAICompatClient(
+        base_url, openrouter_provider_preferences={"only": ["Google AI Studio"]}
+    )._build_body(ChatRequest(model=spec, messages=history), scope=scope)
+    assert matching_body["messages"][1]["reasoning_details"] == expected_details
+
+    mismatch_body = OpenAICompatClient(
+        base_url, openrouter_provider_preferences={"only": ["Google Vertex"]}
+    )._build_body(ChatRequest(model=spec, messages=history), scope=scope)
+    assert "reasoning_details" not in mismatch_body["messages"][1]
 
 
 # ---------------------------------------------------------------------------

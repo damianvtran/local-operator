@@ -2425,6 +2425,12 @@ def _claude_rejects_assistant_prefill(model_id: str) -> bool:
 
 _OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 
+# Multi-upstream aggregators where endpoint/credential provenance identifies the
+# aggregator account rather than the upstream host that minted opaque
+# ``reasoning_details`` signatures. Replay MUST fail closed whenever upstream
+# attribution is missing, rejected, or not guaranteed by the wire route.
+_MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radient-key"})
+
 _CLAUDE_RELAY_ENDPOINTS = {
     "openrouter": _OPENROUTER_CHAT_ENDPOINT,
     "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
@@ -3436,6 +3442,19 @@ def _settled_cache_target(
     return found[1] if found is not None else None
 
 
+def _recorded_served_provider(item: Mapping[str, Any]) -> str | None:
+    """Return a validated persisted upstream display name, or ``None``.
+
+    Re-applies ``_served_provider_name`` verbatim so missing, empty,
+    whitespace-only, or control-character strings never authorize replay or
+    upstream route pinning.
+    """
+    raw = item.get("served_provider")
+    if isinstance(raw, str) and _served_provider_name(raw) == raw:
+        return raw
+    return None
+
+
 def _effective_single_upstream(
     provider_obj: Mapping[str, Any],
     *,
@@ -4020,13 +4039,12 @@ class OpenAICompatClient:
                     continue
                 for item in native:
                     details = item.get("reasoning_details")
-                    recorded_provider = item.get("served_provider")
+                    recorded_provider = _recorded_served_provider(item)
                     if (
                         isinstance(details, list)
                         and details
                         and all(isinstance(block, dict) for block in details)
-                        and isinstance(recorded_provider, str)
-                        and recorded_provider
+                        and recorded_provider is not None
                     ):
                         eligible_providers.append(recorded_provider)
             if eligible_providers:
@@ -4297,19 +4315,26 @@ class OpenAICompatClient:
                     and details
                     and all(isinstance(block, dict) for block in details)
                 ):
-                    # On aggregators (OpenRouter), opaque signatures from one
-                    # upstream provider (e.g. Google AI Studio) must ONLY be
-                    # replayed when the effective wire route guarantees that
-                    # exact single upstream with no cross-upstream fallback.
-                    # Non-aggregator servers that never emit ``provider``
-                    # attribution have ``recorded_provider`` absent/empty and
-                    # remain governed by ``replay_items``'s protocol/provider/
-                    # model/endpoint/credential/visible-fingerprint checks.
-                    recorded_provider = item.get("served_provider")
-                    if isinstance(recorded_provider, str) and recorded_provider:
-                        if effective_single_upstream == recorded_provider:
+                    # Multi-upstream aggregators (OpenRouter, Radient): the
+                    # endpoint/credential fingerprint identifies the aggregator
+                    # account, NOT which upstream minted opaque signatures.
+                    # Fail closed whenever upstream attribution is missing,
+                    # rejected, or does not match the single guaranteed wire
+                    # upstream. Direct single-upstream compatible servers remain
+                    # governed by ``replay_items``'s protocol/provider/model/
+                    # endpoint/credential/visible-fingerprint checks.
+                    recorded_provider = _recorded_served_provider(item)
+                    if model.provider in _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS:
+                        if (
+                            recorded_provider is not None
+                            and effective_single_upstream == recorded_provider
+                        ):
                             entry["reasoning_details"] = copy.deepcopy(details)
-                    else:
+                    elif (
+                        recorded_provider is None
+                        or effective_single_upstream is None
+                        or effective_single_upstream == recorded_provider
+                    ):
                         entry["reasoning_details"] = copy.deepcopy(details)
         return entry
 
