@@ -2,6 +2,8 @@
 
 In the [reference run](results/bedrock-sonnet-5-5-v0.117.5/), local-operator used **48.64% of Claude Code’s model-token cost** on 36 warm, paired extractions. Both returned all 36 records with perfect citation-verified quality. Local-operator cost less on every pair, but its median wall time was **2.00 seconds longer**.
 
+![Total model-token cost by billing component, with pooled and per-stratum cost ratios.](figures/cost-overview.svg)
+
 | Measured pairs (warmup excluded) | local-operator | Claude Code |
 |---|---:|---:|
 | Total model-token cost | $0.80597 | $1.65697 |
@@ -25,6 +27,8 @@ Five-minute cache-write cost was **74.0% lower**. The overall ratio of sums was 
 | Legacy/archived | 12 | $0.27330 | $0.54722 | 0.4994× |
 | Commercial/sparse | 12 | $0.20572 | $0.47319 | 0.4348× |
 
+![Each paired extraction costs less with local-operator, despite a higher median wall time.](figures/paired-records.svg)
+
 **Run identity.** local-operator 0.117.5 at base `0ae01e82fe66`, Claude Code 2.1.329, AWS Bedrock `ca-central-1`, `ca.anthropic.claude-sonnet-5-5`, medium effort, `structured_output: false`. The prompt and two-tool catalog surface were shared. Rates in USD per million tokens: fresh input 2.20, cache read 0.11, five-minute write 2.75, one-hour write 4.40, output 11.00. Including both warmup executions, repriced model spend was **$2.57**. Corpus SHA-256: `59b299b6cc56e81f01ba4db46d341552b9f30447d3b7beb94b5b518c076cf00d`; prompt prefix SHA-256: `273f6d193a9868d8d0162154b13fe92a859296ba0677551013f118f7c513c8f4`.
 
 **Verify without a model, credentials, or Claude Code:**
@@ -32,6 +36,10 @@ Five-minute cache-write cost was **74.0% lower**. The overall ratio of sums was 
 ```sh
 python -m benchmarks.automation_pipeline.run --reverify \
   benchmarks/automation_pipeline/results/bedrock-sonnet-5-5-v0.117.5
+
+# Regenerate the figures from those receipts, then check their exact bytes.
+python -m benchmarks.automation_pipeline.charts
+python -m benchmarks.automation_pipeline.charts --check
 ```
 
 Replay checks the manifest, current corpus and prompts, record order, audit-grounded scores, token prices, and all pooled and per-stratum statistics against the archived receipts. `runner_sha256` identifies the measurement-time runner: it must agree across archived records, not with the current runner, which now includes replay. Checksums detect changed files; they are not a provider signature or independent proof of the original traffic.
@@ -100,6 +108,8 @@ This is one warm-batch workload, not a general cost or speed ranking. Provider-m
 Cache-write pricing fails closed if a positive aggregate lacks a TTL split. Only when independent evidence establishes five-minute writes for **both** clients, pass `--cache-write-ttl-fallback 5m`. This assumption is recorded in run metadata, with the unsplit token count per arm record; the original turn buckets remain unchanged. Partial or inconsistent splits are never repaired. Region alone does not establish TTL.
 
 ### What this workload measures
+
+![First-turn cache reads averaged 99.6% of input for local-operator vs 24.8% for Claude Code; 5m cache writes were 74.0% lower.](figures/mechanism-cache.svg)
 
 The shared handbook (`extraction-guide.md`), schema and worked examples precede one per-record target. The SDK can insert a render-time cache breakpoint at the static/dynamic delimiter. Both arms receive identical user text. Claude Code uses its standard single-prompt `--print` path; manually moving the handbook into `--append-system-prompt` would be a separate user-side optimization, not this treatment. Search indexes directory, upstream, registry and extension entries; release history is part of the upstream portal, and a governance page, when available, requires following a link. Portal navigation, badges and registry manifests are visible to both clients. The SDK's tool-result normalization can remove presentation markup while retaining the extracted facts and the next-hop links. Its harness overhead is another possible contributor; a paired total cannot attribute savings separately to caching, normalization or overhead. This synthetic workload is not a representative sample of the web. Longer static instructions and richer pages can change the ratio; compare live receipts rather than inferring token savings from a character reduction or a dry run.
 
