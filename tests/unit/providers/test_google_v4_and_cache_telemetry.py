@@ -181,15 +181,15 @@ async def test_multi_turn_prefix_diagnosis(provider: str) -> None:
         await check("evicted_or_rerouted", 30_000)
         cached = 20_000
         await check("partial_eviction", 10_000)
-        # PR #4340 QA Q-O1: a healthy Vertex append reads back up to exactly
-        # 2049 tokens short of the previous prompt (one block tail). That is a
-        # non-break label with honest missed tokens; one token more is not.
+        # PR #4340 QA Q-O1 + Gemini 4 caching.md: a healthy Gemini 4+ append
+        # recomputes up to 2,050 trailing tokens at full rate (non-break label
+        # with honest missed tokens); one token more is partial_eviction.
         cached = 29_287  # 713 short, the smallest live shortfall
         await check("unchanged_block_tail", 713)
-        cached = 27_951  # exactly 2049 short, the recurring live shape
-        await check("unchanged_block_tail", 2049)
-        cached = 27_950
-        await check("partial_eviction", 2050)
+        cached = 27_950  # exactly 2050 short, Gemini 4 documented trailing window
+        await check("unchanged_block_tail", 2050)
+        cached = 27_949
+        await check("partial_eviction", 2051)
         cached = 30_001  # Vertex's warm read is prev_prompt + 1
         await check("unchanged", 0)
         prompt = 1000
@@ -353,6 +353,8 @@ async def test_real_configure_records_sqlite_silently(
     "kind,missed,read,logged",
     [
         ("system_changed", 30_000, 0, True),
+        ("thinking_config_changed", 30_000, 0, True),
+        ("response_format_changed", 30_000, 0, True),
         ("evicted_or_rerouted", 30_000, 0, True),
         ("tools_changed", 19_999, 0, False),
         ("tools_changed", 30_000, 25_000, False),
@@ -523,5 +525,5 @@ def test_snapshot_keeps_raw_digests() -> None:
     snapshot = clients._google_prefix_snapshot(
         {"systemInstruction": {"parts": [{"text": "s"}]}, "contents": [{"role": "user"}]}
     )
-    assert all(len(d) == 32 and isinstance(d, bytes) for d in snapshot[:3])
+    assert all(len(d) == 32 and isinstance(d, bytes) for d in snapshot[:5])
     assert [len(d) for d in snapshot.contents_hashes] == [32]

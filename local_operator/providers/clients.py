@@ -72,7 +72,14 @@ from local_operator.harness.types import (
 )
 from local_operator.incidents import CONTEXT_LENGTH_MARKERS
 from local_operator.model import tariff
-from local_operator.model.ids import openai_developer_instructions_model
+from local_operator.model.ids import (
+    _strip_gemini_segment,
+    gemini_model_version,
+    is_gemini_3_or_later,
+    is_gemini_4_or_later,
+    is_gemini_model,
+    openai_developer_instructions_model,
+)
 from local_operator.model.speed import (
     DIALECT_ANTHROPIC_SPEED,
     DIALECT_SERVICE_TIER,
@@ -1466,7 +1473,11 @@ def _sampling_params(request: ChatRequest, *, top_p_key: str = "top_p") -> dict[
     top_p 0.8 — so a family may legitimately seed one and omit the other, and
     an all-or-nothing pair would be unable to express that.
     """
-    if not request.model.supports_sampling_params:
+    if not request.model.supports_sampling_params or is_gemini_4_or_later(request.model.model_id):
+        # Defense-in-depth for Gemini 4+: Google's Gemini 4 Neon/Hydrogen guides
+        # fix or reject sampling knobs; guarding here ensures even synthetic
+        # ModelSpecs or manual ChatRequest overrides never leak temperature/top_p
+        # onto Gemini 4+ across native, Vertex, OpenRouter, Radient, or compat wires.
         return {}
     params: dict[str, float] = {}
     temperature = (
@@ -2412,8 +2423,16 @@ def _claude_rejects_assistant_prefill(model_id: str) -> bool:
     return family is not None and family[1] >= (4, 6)
 
 
+_OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+
+# Multi-upstream aggregators where endpoint/credential provenance identifies the
+# aggregator account rather than the upstream host that minted opaque
+# ``reasoning_details`` signatures. Replay MUST fail closed whenever upstream
+# attribution is missing, rejected, or not guaranteed by the wire route.
+_MULTI_UPSTREAM_AGGREGATOR_PROVIDERS = frozenset({"openrouter", "radient", "radient-key"})
+
 _CLAUDE_RELAY_ENDPOINTS = {
-    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "openrouter": _OPENROUTER_CHAT_ENDPOINT,
     "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
     "radient-key": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
 }
@@ -2946,6 +2965,112 @@ def _tool_content_openai(message: Message) -> str | list[dict[str, Any]]:
     return parts
 
 
+# JSON Schema keywords whose values are subschemas (single, map-of-schemas, or
+# array-of-schemas). Separating schema-position recursion from literal-value key
+# sorting ensures ``required`` deduplication NEVER mutates literal JSON data
+# under ``enum``, ``const``, ``default``, ``examples``, or vendor extensions.
+_SCHEMA_MAP_KEYS = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    }
+)
+_SCHEMA_OBJECT_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "contentSchema",
+    }
+)
+_SCHEMA_ARRAY_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+
+
+def _sort_json_keys(value: Any) -> Any:
+    """Recursively sort dict keys by ``str(key)`` without modifying any values or lists."""
+    if isinstance(value, Mapping):
+        return {k: _sort_json_keys(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, list):
+        return [_sort_json_keys(item) for item in value]
+    return value
+
+
+def _canonicalize_tool_schema(value: Any) -> Any:
+    """Canonicalize a tool JSON Schema for byte-stable prompt-cache prefixes.
+
+    WHY: Gemini's implicit prefix cache hashes serialized request bytes, and
+    tool declarations sit ahead of ``systemInstruction`` and ``contents`` in
+    the prompt prefix. Non-deterministic dict key ordering (e.g. from dynamic
+    MCP schemas or reconstructed Pydantic models) or duplicate ``required``
+    entries breaks the entire prompt cache from token 0.
+
+    CONSTRAINTS:
+    - Recursively returns new dicts with keys sorted deterministically by
+      ``str(key)`` so wire JSON is byte-stable across turns and processes.
+    - Preserves list order everywhere (never reorders ``enum``, ``anyOf``,
+      ``oneOf``, ``allOf``, ``propertyOrdering``, or tool arrays).
+    - Deduplicates string entries in schema-level ``"required"`` lists
+      preserving first-seen order (mirroring Antigravity's
+      ``jsonschema.DedupeRequired``), while NEVER mutating literal JSON values
+      under ``enum``, ``const``, ``default``, ``examples``, or unknown/vendor
+      extension keywords.
+    """
+    if not isinstance(value, Mapping):
+        return _sort_json_keys(value)
+    out: dict[Any, Any] = {}
+    for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+        if k == "required" and isinstance(v, list) and all(isinstance(x, str) for x in v):
+            out[k] = list(dict.fromkeys(v))
+        elif k in _SCHEMA_MAP_KEYS and isinstance(v, Mapping):
+            out[k] = {
+                sub_k: (
+                    _canonicalize_tool_schema(sub_v)
+                    if isinstance(sub_v, Mapping)
+                    else _sort_json_keys(sub_v)
+                )
+                for sub_k, sub_v in sorted(v.items(), key=lambda kv: str(kv[0]))
+            }
+        elif k in _SCHEMA_OBJECT_KEYS and isinstance(v, Mapping):
+            out[k] = _canonicalize_tool_schema(v)
+        elif k == "items":
+            if isinstance(v, Mapping):
+                out[k] = _canonicalize_tool_schema(v)
+            elif isinstance(v, list):
+                out[k] = [
+                    (
+                        _canonicalize_tool_schema(item)
+                        if isinstance(item, Mapping)
+                        else _sort_json_keys(item)
+                    )
+                    for item in v
+                ]
+            else:
+                out[k] = _sort_json_keys(v)
+        elif k in _SCHEMA_ARRAY_KEYS and isinstance(v, list):
+            out[k] = [
+                (
+                    _canonicalize_tool_schema(item)
+                    if isinstance(item, Mapping)
+                    else _sort_json_keys(item)
+                )
+                for item in v
+            ]
+        else:
+            out[k] = _sort_json_keys(v)
+    return out
+
+
 def _tools_to_openai(tools: Sequence[AgentTool]) -> list[dict[str, Any]]:
     return [
         {
@@ -2953,7 +3078,9 @@ def _tools_to_openai(tools: Sequence[AgentTool]) -> list[dict[str, Any]]:
             "function": {
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.parameters or {"type": "object", "properties": {}},
+                "parameters": _canonicalize_tool_schema(
+                    tool.parameters or {"type": "object", "properties": {}}
+                ),
             },
         }
         for tool in tools
@@ -3315,6 +3442,230 @@ def _settled_cache_target(
     return found[1] if found is not None else None
 
 
+def _recorded_served_provider(item: Mapping[str, Any]) -> str | None:
+    """Return a validated persisted upstream display name, or ``None``.
+
+    Re-applies ``_served_provider_name`` verbatim so missing, empty,
+    whitespace-only, or control-character strings never authorize replay or
+    upstream route pinning.
+    """
+    raw = item.get("served_provider")
+    if isinstance(raw, str) and _served_provider_name(raw) == raw:
+        return raw
+    return None
+
+
+def _effective_single_upstream(
+    provider_obj: Mapping[str, Any],
+    *,
+    provider_avoid: Sequence[str] = (),
+) -> str | None:
+    """Return the single OpenRouter upstream guaranteed by ``provider_obj``, or ``None``.
+
+    WHY: On OpenRouter, opaque ``reasoning_details`` blocks (such as Gemini 3/4
+    ``thought_signature`` ciphertext) are bound to the upstream that minted them
+    (e.g. ``Google AI Studio`` vs ``Google Vertex``). Sending an origin-bound
+    block onto a route that excludes its origin OR can fall back to another
+    upstream causes HTTP 400s or silent cache breaks.
+
+    CONSTRAINTS (fail-closed):
+    - ``only`` is OpenRouter's hard allowlist: after excluding hosts present in
+      wire ``provider_obj["ignore"]``, if exactly one upstream remains,
+      OpenRouter cannot route or fall back outside it.
+    - When ``only`` allows multiple hosts (or is absent), a single upstream is
+      guaranteed only when ``allow_fallbacks is False`` AND wire ``order``
+      (filtered to allowed non-ignored hosts) names exactly one upstream.
+    - Any candidate present in ``provider_avoid`` returns ``None``; unsent
+      ``provider_avoid`` entries never narrow a multi-host ``only`` down to one.
+    """
+    wire_ignore = {p for p in (provider_obj.get("ignore") or ()) if isinstance(p, str) and p}
+    avoid_set = {p for p in provider_avoid if isinstance(p, str) and p}
+
+    only = provider_obj.get("only")
+    order = provider_obj.get("order")
+    no_fallbacks = provider_obj.get("allow_fallbacks") is False
+
+    candidate: str | None = None
+    if isinstance(only, (list, tuple)) and only:
+        unique_allowed = list(
+            dict.fromkeys(p for p in only if isinstance(p, str) and p and p not in wire_ignore)
+        )
+        if len(unique_allowed) == 1:
+            candidate = unique_allowed[0]
+        elif len(unique_allowed) > 1 and no_fallbacks and isinstance(order, (list, tuple)):
+            allowed_set = set(unique_allowed)
+            effective_order = list(
+                dict.fromkeys(p for p in order if isinstance(p, str) and p and p in allowed_set)
+            )
+            if len(effective_order) == 1:
+                candidate = effective_order[0]
+    elif no_fallbacks and isinstance(order, (list, tuple)):
+        effective_order = list(
+            dict.fromkeys(p for p in order if isinstance(p, str) and p and p not in wire_ignore)
+        )
+        if len(effective_order) == 1:
+            candidate = effective_order[0]
+
+    if candidate is None or candidate in avoid_set:
+        return None
+    return candidate
+
+
+def _openrouter_session_id(key: str) -> str:
+    """Bound a cache-lineage key to OpenRouter's 256-character ``session_id`` limit.
+
+    OpenRouter activates sticky provider routing on the VERY FIRST successful
+    request when ``session_id`` is set (max 256 chars), even before a cache hit
+    is observed. Keys within the limit pass verbatim; longer keys retain a
+    223-char prefix plus ``:`` and a 32-char SHA-256 hex digest (256 chars
+    exact, collision-resistant).
+    """
+    if len(key) <= 256:
+        return key
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return f"{key[:223]}:{digest}"
+
+
+def _find_matching_reasoning_detail_block(
+    accumulated: list[dict[str, Any]],
+    block_type: str,
+    block_index: Any,
+    block_id: Any,
+) -> dict[str, Any] | None:
+    """Find the open ``reasoning.text`` / ``reasoning.summary`` block a delta belongs to."""
+    if block_id is not None:
+        for existing in reversed(accumulated):
+            if existing.get("type") != block_type or existing.get("index") != block_index:
+                continue
+            existing_id = existing.get("id")
+            if existing_id == block_id or existing_id is None:
+                return existing
+        return None
+    if accumulated:
+        last = accumulated[-1]
+        if last.get("type") == block_type and last.get("index") == block_index:
+            return last
+    for existing in reversed(accumulated):
+        if (
+            existing.get("type") == block_type
+            and existing.get("index") == block_index
+            and existing.get("id") is None
+        ):
+            return existing
+    return None
+
+
+def _accumulate_reasoning_details(
+    accumulated: list[dict[str, Any]],
+    incoming: Any,
+    *,
+    envelope: _StreamOutputEnvelope,
+) -> list[str]:
+    """Merge OpenRouter/compatible ``delta.reasoning_details`` blocks in place.
+
+    WHY: OpenRouter returns Gemini 3/4 ``thought_signature`` inside
+    ``choices[].delta.reasoning_details`` (``format: "google-gemini-v1"``,
+    types ``reasoning.encrypted``, ``reasoning.text``, ``reasoning.summary``).
+    Dropping ``reasoning_details`` breaks Gemini's prefix cache on every
+    continuation and triggers HTTP 400 on Gemini 3+ tool calling over OpenRouter.
+
+    CONSTRAINTS:
+    - Ignores non-list / non-dict elements defensively.
+    - Charges ``envelope.charge(...)`` on the full compact JSON representation
+      of each incoming block BEFORE copying or retaining it, so all text,
+      ciphertext, metadata (``id``, ``type``, ``format``, ``index``), nested or
+      unknown properties, and per-block structural overhead remain bounded.
+    - Deep-copies items so all fields (including unknown extra keys) survive
+      verbatim without aliasing parsed SSE dicts.
+    - Never concatenates opaque ``reasoning.encrypted`` ciphertext ``data``
+      across blocks; skips exact duplicates, fills an empty placeholder matching
+      non-None ``id``/``index``, and otherwise appends a new ordered block.
+    - Returns newly arrived readable ``text``/``summary`` fragments so the
+      caller can surface ``StreamReasoningDelta`` only when the same chunk did
+      not already emit ``delta.reasoning`` or ``delta.reasoning_content``.
+    """
+    if not isinstance(incoming, list):
+        return []
+    readable_deltas: list[str] = []
+    for raw_item in incoming:
+        if not isinstance(raw_item, Mapping):
+            continue
+        encoded_item = json.dumps(raw_item, separators=(",", ":"), ensure_ascii=False, default=str)
+        envelope.charge(encoded_item)
+        item = copy.deepcopy(dict(raw_item))
+        block_type = item.get("type")
+        if block_type in ("reasoning.text", "reasoning.summary"):
+            text_key = "text" if block_type == "reasoning.text" else "summary"
+            incoming_text = item.get(text_key)
+            if isinstance(incoming_text, str) and incoming_text:
+                readable_deltas.append(incoming_text)
+            existing = _find_matching_reasoning_detail_block(
+                accumulated, block_type, item.get("index"), item.get("id")
+            )
+            if existing is None:
+                accumulated.append(item)
+            else:
+                if isinstance(incoming_text, str):
+                    prev_text = existing.get(text_key)
+                    existing[text_key] = (
+                        prev_text if isinstance(prev_text, str) else ""
+                    ) + incoming_text
+                sig = item.get("signature")
+                if isinstance(sig, str) and sig:
+                    existing["signature"] = sig
+                for meta_key in ("id", "format"):
+                    if existing.get(meta_key) is None and item.get(meta_key) is not None:
+                        existing[meta_key] = item[meta_key]
+                for extra_key, extra_val in item.items():
+                    if extra_key in ("type", "index", "id", "format", text_key, "signature"):
+                        continue
+                    if existing.get(extra_key) is None and extra_val is not None:
+                        existing[extra_key] = extra_val
+        elif block_type == "reasoning.encrypted":
+            block_index = item.get("index")
+            block_id = item.get("id")
+            incoming_data = item.get("data")
+            matched_existing = False
+            for existing in accumulated:
+                if (
+                    existing.get("type") == "reasoning.encrypted"
+                    and existing.get("index") == block_index
+                    and existing.get("id") == block_id
+                    and existing.get("data") == incoming_data
+                ):
+                    for extra_key, extra_val in item.items():
+                        if extra_key in ("type", "index", "id", "data"):
+                            continue
+                        if existing.get(extra_key) is None and extra_val is not None:
+                            existing[extra_key] = extra_val
+                    matched_existing = True
+                    break
+            if matched_existing:
+                continue
+            if block_id is not None or block_index is not None:
+                for existing in reversed(accumulated):
+                    if (
+                        existing.get("type") == "reasoning.encrypted"
+                        and existing.get("index") == block_index
+                        and existing.get("id") == block_id
+                        and not existing.get("data")
+                        and bool(incoming_data)
+                    ):
+                        existing["data"] = incoming_data
+                        for extra_key, extra_val in item.items():
+                            if extra_key in ("type", "index", "id", "data"):
+                                continue
+                            if existing.get(extra_key) is None and extra_val is not None:
+                                existing[extra_key] = extra_val
+                        matched_existing = True
+                        break
+            if not matched_existing:
+                accumulated.append(item)
+        else:
+            accumulated.append(item)
+    return readable_deltas
+
+
 class OpenAICompatClient:
     """Stream OpenAI-compatible chat/completions or OpenAI Responses.
 
@@ -3603,6 +3954,123 @@ class OpenAICompatClient:
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
         wire_messages = request.wire_messages()
+        renderable_messages = _without_unrenderable_tool_calls(wire_messages)
+
+        # Resolve the effective OpenRouter ``provider`` routing block BEFORE
+        # replaying messages so upstream-bound ``reasoning_details`` (e.g.
+        # Gemini 3/4 thought signatures) are only attached when the wire route
+        # guarantees the matching upstream and cannot fall back elsewhere.
+        #
+        # Builds ONE top-level `provider` key from two independent sources —
+        # the user's configured routing preferences and the session's cache
+        # affinity pin. The `prompt_cache_key` stamp below writes a SIBLING key
+        # on this same dict, and the two must coexist rather than clobber: the
+        # cache key asks for sticky routing while a `provider` object expresses
+        # routing preferences that may override it, so a body can carry both
+        # and OpenRouter reconciles them. An empty dict is never assigned —
+        # no preference and no pin means NO `provider` key at all, which is
+        # OpenRouter's own sticky routing left untouched.
+        #
+        # DEEPCOPY, not `dict(...)`: the preferences object nests (`max_price`
+        # is a mapping), and a shallow copy shared that nested dict, so a
+        # caller mutating its own `max_price` after construction reached later
+        # request bodies. Same bug class the constructor fixed at
+        # `_openrouter_provider_preferences` (review round 1, m1); the copy
+        # also keeps the `order` list we may append below from being a live
+        # alias of the caller's configuration.
+        user_prefs = self._openrouter_provider_preferences or {}
+        provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
+        user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
+        user_has_fallbacks = "allow_fallbacks" in user_prefs
+        if (
+            (request.provider_affinity or request.provider_avoid)
+            # OPENROUTER ONLY, and this gate is load-bearing rather than
+            # cosmetic (review round 1, blocker-1). The pin rides on the
+            # ChatRequest so a retry keeps it, but that is also what the
+            # failover driver CLONES for a fallback to another model
+            # (`ChatRequest.with_model`, which also re-derives the generation
+            # bound for the new spec), and the clone keeps the
+            # affinity fields while swapping in a direct-DeepSeek/Z.AI spec.
+            # Without this check an OpenRouter host name is stamped onto a
+            # direct provider's body as `provider.order`, which is a field
+            # that provider never defined. Matching `_affinity_enabled`
+            # exactly — deliberately NOT radient, whose routing was never
+            # measured here — so the two gates cannot drift into disagreeing.
+            and request.model.provider == "openrouter"
+            and request.model.supports_prompt_cache
+            # USER CONFIGURATION WINS, and this is defence in depth: the
+            # session-level gate already refuses to pin when any of these keys
+            # is configured. An explicit `order`/`only`/`ignore`/`sort` is a
+            # routing opinion the user typed, and silently prepending a host to
+            # it — or fighting a `sort` — would make their setting mean
+            # something other than what the settings page says it means.
+            and not user_has_routing
+        ):
+            # The served DISPLAY NAME verbatim (see `StreamEndEvent.served_
+            # provider`). OpenRouter accepts it as an `order` entry and
+            # silently ignores an entry it does not recognize, so a stale or
+            # renamed host degrades to default routing rather than erroring.
+            if request.provider_affinity:
+                provider_obj["order"] = [request.provider_affinity]
+            # Verified live that the two compose: with `order` naming one host
+            # and `ignore` another, the ordered host serves every call and the
+            # ignored one is never attempted. Sorted for a byte-stable body.
+            if request.provider_avoid:
+                provider_obj["ignore"] = sorted(request.provider_avoid)
+
+        # When replaying upstream-bound ``reasoning_details`` on OpenRouter with
+        # no user routing or fallback policy configured, constrain the route to
+        # the matching single upstream (``order`` + ``allow_fallbacks: False``)
+        # so OpenRouter cannot silently fall back to a different upstream while
+        # carrying the first upstream's opaque signature. Never alters
+        # ``provider_obj`` when no eligible upstream-bound ``reasoning_details``
+        # exist or when the user configured any routing/fallback preference.
+        if (
+            request.model.provider == "openrouter"
+            and not user_has_routing
+            and not user_has_fallbacks
+        ):
+            eligible_providers: list[str] = []
+            for message in renderable_messages:
+                if message.role != "assistant" or _is_empty_assistant(message):
+                    continue
+                native = replay_items(message, request.model, endpoint, "openai-chat", scope)
+                if not native:
+                    continue
+                for item in native:
+                    details = item.get("reasoning_details")
+                    recorded_provider = _recorded_served_provider(item)
+                    if (
+                        isinstance(details, list)
+                        and details
+                        and all(isinstance(block, dict) for block in details)
+                        and recorded_provider is not None
+                    ):
+                        eligible_providers.append(recorded_provider)
+            if eligible_providers:
+                avoid_set = {p for p in request.provider_avoid if isinstance(p, str) and p}
+                pin_target: str | None = None
+                if (
+                    isinstance(request.provider_affinity, str)
+                    and request.provider_affinity
+                    and request.provider_affinity not in avoid_set
+                    and request.provider_affinity in eligible_providers
+                ):
+                    pin_target = request.provider_affinity
+                elif not request.provider_affinity:
+                    latest_recorded = eligible_providers[-1]
+                    if latest_recorded not in avoid_set:
+                        pin_target = latest_recorded
+                if pin_target is not None:
+                    provider_obj["order"] = [pin_target]
+                    provider_obj["allow_fallbacks"] = False
+                    if avoid_set:
+                        provider_obj["ignore"] = sorted(avoid_set)
+
+        effective_single_upstream = _effective_single_upstream(
+            provider_obj, provider_avoid=request.provider_avoid
+        )
+
         # DeepSeek's thinking mode refuses the shape this builds when the echo is
         # missing (see ``ModelSpec.requires_reasoning_echo`` for what is measured
         # and what its counter-shapes are), so the fill is applied here, at the
@@ -3614,9 +4082,14 @@ class OpenAICompatClient:
         epoch_ids = _frozen_prefix_ids(request)
         epoch_entry: dict[str, Any] | None = None
         ephemeral_indices: set[int] = set()
-        for message in _without_unrenderable_tool_calls(wire_messages):
+        for message in renderable_messages:
             entry = self._replay_chat_message(
-                message, request.model, endpoint, scope, chat_document_budget
+                message,
+                request.model,
+                endpoint,
+                scope,
+                chat_document_budget,
+                effective_single_upstream=effective_single_upstream,
             )
             # DeepSeek tool requests replay ALL prior native reasoning, even a
             # reasoning-only turn. Validate provenance before retaining it: a
@@ -3635,11 +4108,11 @@ class OpenAICompatClient:
                 ephemeral_indices.add(len(messages) - 1)
             if message.id in epoch_ids:
                 epoch_entry = entry
-        # Aggregator identity alone is not the model family: Google keeps its
-        # final-user requirement through OpenRouter's OpenAI-compatible wire.
+        # Aggregator identity alone is not the model family: Gemini keeps its
+        # final-user requirement across OpenRouter, Radient, and custom gateways.
         google_boundary_tokens = 0
-        if request.model.provider in ("google", "google-vertex") or (
-            request.model.provider == "openrouter" and request.model.model_id.startswith("google/")
+        if request.model.provider in ("google", "google-vertex") or is_gemini_model(
+            request.model.model_id
         ):
             google_boundary_tokens = _google_user_boundary(messages)
         # These chat relays forward the explicitly selected Claude family. A
@@ -3668,13 +4141,8 @@ class OpenAICompatClient:
         )
         if direct_deepseek:
             messages = _deepseek_tool_images(messages)
-        elif (
-            request.cache_markers == "auto"
-            and request.model.supports_prompt_cache
-            and not (
-                request.model.provider == "openai"
-                and endpoint == "https://api.openai.com/v1/chat/completions"
-            )
+        elif request.cache_markers == "auto" and self._compat_uses_explicit_cache_control(
+            request, endpoint=endpoint
         ):
             self._message_cache_markers(
                 messages,
@@ -3748,73 +4216,25 @@ class OpenAICompatClient:
             # endpoint where the provider's disk cache is cold. DeepSeek's cache
             # requires a FULL prefix-unit match from token 0
             # (https://api-docs.deepseek.com/guides/kv_cache/), which the
-            # harness's append-only history already satisfies. OpenRouter falls
-            # back to the OpenAI-style `prompt_cache_key` request field as the
-            # sticky key when no `session_id` is set, and this is the same wire
-            # field the Responses path already sends. We intentionally do NOT
-            # send `session_id`: unknown top-level fields on strict
-            # OpenAI-compatible endpoints could 400, and `prompt_cache_key`
-            # alone is the safe minimum that OpenRouter honours. Forks
+            # harness's append-only history already satisfies. Forks
             # intentionally inherit the parent's key (`cache_lineage_id`) so a
             # fork replays into the parent's warm prefix.
             body["prompt_cache_key"] = request.prompt_cache_key
-        # Builds ONE top-level `provider` key from two independent sources —
-        # the user's configured routing preferences and the session's cache
-        # affinity pin. The `prompt_cache_key` stamp above writes a SIBLING key
-        # on this same dict, and the two must coexist rather than clobber: the
-        # cache key asks for sticky routing while a `provider` object expresses
-        # routing preferences that may override it, so a body can carry both
-        # and OpenRouter reconciles them. An empty dict is never assigned —
-        # no preference and no pin means NO `provider` key at all, which is
-        # OpenRouter's own sticky routing left untouched.
-        #
-        # DEEPCOPY, not `dict(...)`: the preferences object nests (`max_price`
-        # is a mapping), and a shallow copy shared that nested dict, so a
-        # caller mutating its own `max_price` after construction reached later
-        # request bodies. Same bug class the constructor fixed at
-        # `_openrouter_provider_preferences` (review round 1, m1); the copy
-        # also keeps the `order` list we may append below from being a live
-        # alias of the caller's configuration.
-        provider_obj: dict[str, Any] = (
-            copy.deepcopy(dict(self._openrouter_provider_preferences))
-            if self._openrouter_provider_preferences
-            else {}
-        )
-        if (
-            (request.provider_affinity or request.provider_avoid)
-            # OPENROUTER ONLY, and this gate is load-bearing rather than
-            # cosmetic (review round 1, blocker-1). The pin rides on the
-            # ChatRequest so a retry keeps it, but that is also what the
-            # failover driver CLONES for a fallback to another model
-            # (`ChatRequest.with_model`, which also re-derives the generation
-            # bound for the new spec), and the clone keeps the
-            # affinity fields while swapping in a direct-DeepSeek/Z.AI spec.
-            # Without this check an OpenRouter host name is stamped onto a
-            # direct provider's body as `provider.order`, which is a field
-            # that provider never defined. Matching `_affinity_enabled`
-            # exactly — deliberately NOT radient, whose routing was never
-            # measured here — so the two gates cannot drift into disagreeing.
-            and request.model.provider == "openrouter"
-            and request.model.supports_prompt_cache
-            # USER CONFIGURATION WINS, and this is defence in depth: the
-            # session-level gate already refuses to pin when any of these keys
-            # is configured. An explicit `order`/`only`/`ignore`/`sort` is a
-            # routing opinion the user typed, and silently prepending a host to
-            # it — or fighting a `sort` — would make their setting mean
-            # something other than what the settings page says it means.
-            and not provider_obj.keys() & {"order", "only", "ignore", "sort"}
-        ):
-            # The served DISPLAY NAME verbatim (see `StreamEndEvent.served_
-            # provider`). OpenRouter accepts it as an `order` entry and
-            # silently ignores an entry it does not recognize, so a stale or
-            # renamed host degrades to default routing rather than erroring.
-            if request.provider_affinity:
-                provider_obj["order"] = [request.provider_affinity]
-            # Verified live that the two compose: with `order` naming one host
-            # and `ignore` another, the ordered host serves every call and the
-            # ignored one is never attempted. Sorted for a byte-stable body.
-            if request.provider_avoid:
-                provider_obj["ignore"] = sorted(request.provider_avoid)
+            if (
+                request.model.provider == "openrouter"
+                and (wire_endpoint or endpoint) == _OPENROUTER_CHAT_ENDPOINT
+            ):
+                # OpenRouter activates sticky provider routing on the VERY FIRST
+                # successful request when ``session_id`` (max 256 chars) is set,
+                # even before any cache hit is observed. Without ``session_id``,
+                # sticky routing waits until after a cache hit — which hurts
+                # Gemini implicit caching where turn 1 warms the cache with
+                # ``cached_tokens == 0``. Strictly gated on BOTH the OpenRouter
+                # provider and the resolved official OpenRouter endpoint so
+                # unknown top-level keys are never sent to Radient, OpenAI,
+                # DeepSeek, Ollama, or custom OpenAI-compatible gateways
+                # (including ``provider="openrouter"`` with a custom ``base_url``).
+                body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
         if provider_obj:
             body["provider"] = provider_obj
         if self._base_url == "https://api.openai.com/v1" and body.get("prompt_cache_key"):
@@ -3823,6 +4243,45 @@ class OpenAICompatClient:
             set_wire_hint(request, "openai:chat", 300_000, "bounded-heuristic")
         return body
 
+    def _compat_uses_explicit_cache_control(
+        self, request: ChatRequest, *, endpoint: str | None = None
+    ) -> bool:
+        """Whether this OpenAI-compatible request should emit Anthropic-style ``cache_control``.
+
+        Exemptions:
+        - Models with ``supports_prompt_cache=False``.
+        - Direct DeepSeek: caches persisted prefixes automatically; moving
+          ephemeral markers rewrites old prefixes.
+        - Direct public OpenAI Chat Completions: caches implicitly;
+          ``cache_control`` is not a Chat API field.
+        - Known Gemini models across ALL OpenAI-compatible wires (OpenRouter,
+          Radient, custom gateways): Gemini 2.5/3/4 use automatic, free
+          implicit caching (0 write fee, 0 storage fee, up to 90%–95% read
+          discount). Emitting Anthropic-style ``cache_control`` markers on
+          OpenRouter/Radient triggers billed explicit cache writes (5m fixed
+          storage charge), is unsupported on Gemini 4, and emitting multiple
+          breakpoints triggers OpenRouter's live double-billing bug (2x
+          ``prompt_tokens``). Gemini also collapses system prompts into one
+          immutable ``systemInstruction``, so block splitting cannot preserve
+          an uncached dynamic tail. Note: ``prompt_cache_key``, OpenRouter
+          ``session_id``, and sticky routing (``provider.order`` /
+          ``provider.ignore``) stay active; opaque auto-routers
+          (``openrouter/auto``, ``radient/auto``) where ``is_gemini_model`` is
+          False keep existing ``cache_control`` behavior.
+        """
+        if not request.model.supports_prompt_cache:
+            return False
+        if request.model.provider == "deepseek":
+            return False
+        if is_gemini_model(request.model.model_id):
+            return False
+        is_direct_openai = request.model.provider == "openai" and (
+            endpoint == "https://api.openai.com/v1/chat/completions"
+            if endpoint is not None
+            else self._base_url == "https://api.openai.com/v1"
+        )
+        return not is_direct_openai
+
     @staticmethod
     def _replay_chat_message(
         message: Message,
@@ -3830,6 +4289,8 @@ class OpenAICompatClient:
         endpoint: str,
         scope: str | None,
         document_budget_: DocumentBudget | None = None,
+        *,
+        effective_single_upstream: str | None = None,
     ) -> dict[str, Any]:
         entry = _message_to_openai(
             message,
@@ -3848,6 +4309,33 @@ class OpenAICompatClient:
                 for key in ("reasoning_content", "reasoning"):
                     if isinstance(item.get(key), str):
                         entry[key] = item[key]
+                details = item.get("reasoning_details")
+                if (
+                    isinstance(details, list)
+                    and details
+                    and all(isinstance(block, dict) for block in details)
+                ):
+                    # Multi-upstream aggregators (OpenRouter, Radient): the
+                    # endpoint/credential fingerprint identifies the aggregator
+                    # account, NOT which upstream minted opaque signatures.
+                    # Fail closed whenever upstream attribution is missing,
+                    # rejected, or does not match the single guaranteed wire
+                    # upstream. Direct single-upstream compatible servers remain
+                    # governed by ``replay_items``'s protocol/provider/model/
+                    # endpoint/credential/visible-fingerprint checks.
+                    recorded_provider = _recorded_served_provider(item)
+                    if model.provider in _MULTI_UPSTREAM_AGGREGATOR_PROVIDERS:
+                        if (
+                            recorded_provider is not None
+                            and effective_single_upstream == recorded_provider
+                        ):
+                            entry["reasoning_details"] = copy.deepcopy(details)
+                    elif (
+                        recorded_provider is None
+                        or effective_single_upstream is None
+                        or effective_single_upstream == recorded_provider
+                    ):
+                        entry["reasoning_details"] = copy.deepcopy(details)
         return entry
 
     def _system_messages(self, request: ChatRequest) -> list[dict[str, Any]]:
@@ -3865,18 +4353,8 @@ class OpenAICompatClient:
         """
         blocks = request.system_blocks
         out: list[dict[str, Any]] = []
-        # DeepSeek caches complete persisted prefixes automatically. Explicit
-        # ephemeral markers are undocumented there and moving them each turn
-        # rewrites old prefixes, defeating the very cache they try to help.
-        # Direct OpenAI caches implicitly; Anthropic's marker dialect is
-        # supported by some gateways but is not a Chat API field.
-        can_mark = (
-            request.cache_markers != "none"
-            and request.model.supports_prompt_cache
-            and request.model.provider != "deepseek"
-            and not (
-                request.model.provider == "openai" and self._base_url == "https://api.openai.com/v1"
-            )
+        can_mark = request.cache_markers != "none" and self._compat_uses_explicit_cache_control(
+            request
         )
         stable_cutoff = min(self.MAX_CACHE_BREAKPOINTS, max(len(blocks) - 2, 0))
         for i, block in enumerate(blocks):
@@ -4242,6 +4720,7 @@ class OpenAICompatClient:
         url = f"{self._request_base_url(oauth_access)}/chat/completions"
         scope = credential_scope(api_key, oauth_access)
         reasoning_parts: dict[str, list[str]] = {}
+        reasoning_details: list[dict[str, Any]] = []
         replay_text: list[str] = []
         replay_calls: dict[int, dict[str, Any]] = {}
         finish_reason: str | None = None
@@ -4457,11 +4936,13 @@ class OpenAICompatClient:
                                     "DeepSeek returned completion data after its finish reason",
                                     retryable=True,
                                 )
+                    emitted_chunk_reasoning = False
                     for reasoning_key in ("reasoning_content", "reasoning"):
                         fragment = delta.get(reasoning_key)
                         if isinstance(fragment, str) and fragment:
                             envelope.charge(fragment)
                             reasoning_parts.setdefault(reasoning_key, []).append(fragment)
+                            emitted_chunk_reasoning = True
                             # SURFACED as well as collected. The reasoning is kept
                             # for replay whether or not anyone listens, but a
                             # caller that sees no ``text_delta`` has no way to tell
@@ -4473,6 +4954,17 @@ class OpenAICompatClient:
                             # consumer that ignores it renders exactly the turn it
                             # rendered before.
                             yield StreamReasoningDelta(delta=fragment)
+                    raw_details = delta.get("reasoning_details")
+                    if raw_details is not None:
+                        detail_deltas = _accumulate_reasoning_details(
+                            reasoning_details, raw_details, envelope=envelope
+                        )
+                        # Avoid double UI rendering when the same chunk already
+                        # surfaced readable reasoning via ``delta.reasoning`` /
+                        # ``delta.reasoning_content``.
+                        if not emitted_chunk_reasoning:
+                            for detail_text in detail_deltas:
+                                yield StreamReasoningDelta(delta=detail_text)
                     text = delta.get("content")
                     if text:
                         # The envelope bounds what the WIRE sent, so it is charged
@@ -4621,7 +5113,7 @@ class OpenAICompatClient:
             # an ELIGIBILITY, not a causal claim: the stream ended without the
             # provider saying why, and retryability is unknown from the wire.
             retryable_interruption = True
-        if reasoning_parts:
+        if reasoning_parts or reasoning_details:
             calls = []
             valid = True
             for saved in replay_calls.values():
@@ -4632,13 +5124,20 @@ class OpenAICompatClient:
                     break
                 calls.append({"id": saved["id"], "name": saved["name"], "args": arguments})
             if valid:
+                replay_item: dict[str, Any] = {
+                    key: "".join(parts) for key, parts in reasoning_parts.items()
+                }
+                if reasoning_details:
+                    replay_item["reasoning_details"] = reasoning_details
+                    if served_provider:
+                        replay_item["served_provider"] = served_provider
                 provider_payload = {
                     **(provider_payload or {}),
                     **native_payload(
                         request.model,
                         url,
                         "openai-chat",
-                        [{key: "".join(parts) for key, parts in reasoning_parts.items()}],
+                        [replay_item],
                         "".join(replay_text),
                         calls,
                         scope,
@@ -7068,29 +7567,15 @@ VERTEX_API_URL = "https://aiplatform.googleapis.com"
 # ``@`` closes the major too: Vertex model ids carry a version suffix
 # (``gemini-4@001``, ``gemini-4-neon@default``), and without it a bare major
 # followed by ``@`` failed the gate and silently lost the Gemini 3+ wire rules.
-_GEMINI_MAJOR_RE = re.compile(r"gemini-(\d+)(?:[.\-@]|$)")
-
-
 def _is_gemini_3_or_later(model_id: str) -> bool:
     """Whether ``model_id`` is a Gemini generation 3 or later model.
 
-    Two wire behaviours started with Gemini 3 and, per Google's Gemini 4 Neon
-    guide, carry forward to Gemini 4: strict ``thoughtSignature`` validation on
-    replayed function calls (so imported/model-switched history needs the
-    ``skip_thought_signature_validator`` marker) and multimodal
-    ``functionResponse.parts``. A literal Gemini-3-only check silently
-    dropped both for ``gemini-4-neon``; parsing the MAJOR number keeps the gate
-    right for every later generation without another edit.
-
-    Only the last path segment is read, so a vendor or resource prefix
-    (``google/``, ``models/``, ``publishers/google/models/``) does not matter.
-    The match is anchored at that segment's start and needs ``-``/``.``/``@``/end
-    after the digits, so ``gemini-exp-1206``, ``gemma-3-27b`` and ``xgemini-4`` are
-    not Gemini 3+, and ``gemini-10-ultra`` is (no lexical compare).
+    Delegates to :func:`local_operator.model.ids.is_gemini_3_or_later` so
+    native Google/Vertex replay rules and compatible-wire Gemini rules share
+    one canonical parser (handling vendor/resource prefixes, router ``:variant``
+    tags, and Vertex ``@version`` pins).
     """
-    bare = model_id.rsplit("/", 1)[-1].strip().lower()
-    match = _GEMINI_MAJOR_RE.match(bare)
-    return match is not None and int(match.group(1)) >= 3
+    return is_gemini_3_or_later(model_id)
 
 
 # ---------------------------------------------------------------------------
@@ -7150,6 +7635,66 @@ _GOOGLE_IMPLICIT_CACHE_MIN_TOKENS = 4096
 #: observed healthy maximum; anything larger is ``partial_eviction``.
 _GOOGLE_CACHE_BLOCK_TAIL_TOKENS = 2049
 
+#: Vertex AI models whose documented implicit-cache minimum is 6,144 tokens
+#: (Vertex AI ``context-cache-overview.md``). Includes their ``-cyber``
+#: variants so sub-6144 zero-cache turns on Vertex are not misclassified as
+#: ``evicted_or_rerouted``.
+_VERTEX_6144_IMPLICIT_CACHE_MODELS = frozenset(
+    {
+        "gemini-3-flash-preview",
+        "gemini-3.0-flash-preview",
+        "gemini-3.1-pro-preview",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+    }
+)
+
+#: Documented trailing recompute window for Gemini 4+ implicit caching (Google
+#: AI Studio ``caching.md``: up to 2,050 trailing tokens recomputed at full
+#: rate even on an identical prefix).
+_GOOGLE_CACHE_BLOCK_TAIL_TOKENS_V4 = 2050
+
+
+def _google_implicit_cache_min_tokens(model_id: str, *, vertex: bool) -> int:
+    """Implicit-caching token minimum below which a zero cache read is expected."""
+    if vertex:
+        bare = _strip_gemini_segment(model_id)
+        if (
+            bare in _VERTEX_6144_IMPLICIT_CACHE_MODELS
+            or bare.removesuffix("-cyber") in _VERTEX_6144_IMPLICIT_CACHE_MODELS
+            or bare.replace("-cyber", "") in _VERTEX_6144_IMPLICIT_CACHE_MODELS
+        ):
+            return 6144
+    ver = gemini_model_version(model_id)
+    if ver is not None and ver < (3, 0):
+        return 2048
+    return _GOOGLE_IMPLICIT_CACHE_MIN_TOKENS
+
+
+def _google_cache_block_tail_tokens(model_id: str) -> int:
+    """Healthy identical-prefix trailing recompute bound, inclusive."""
+    if is_gemini_4_or_later(model_id):
+        return _GOOGLE_CACHE_BLOCK_TAIL_TOKENS_V4
+    return _GOOGLE_CACHE_BLOCK_TAIL_TOKENS
+
+
+def _google_route_key(url: str) -> str:
+    """Credential-free route identity for Google/Vertex cache chains.
+
+    Strips query parameters, fragments, userinfo, and the ``:streamGenerateContent``
+    method suffix so the chain key captures host + Vertex project + location +
+    model path (a location or project switch starts a fresh ``baseline`` instead
+    of falsely reporting ``evicted_or_rerouted``) without ever retaining tokens.
+    """
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    path = parts.path.split(":", 1)[0]
+    return f"{parts.scheme}://{netloc}{path}"
+
+
 #: Google ``cache_miss_type`` values that are NOT a prefix break. Shared by
 #: ``SessionStreamFn._log_cache_break`` and any ledger analysis so the new
 #: healthy-tail label can never be counted (or logged) as a break.
@@ -7157,29 +7702,41 @@ GOOGLE_CACHE_DIAGNOSIS_NO_BREAK = frozenset({"baseline", "unchanged", "unchanged
 
 
 class _GooglePrefixSnapshot(NamedTuple):
-    # Raw 32-byte SHA-256 digests: only ever compared for equality, so the
-    # 64-char hex form would just double the memory of every kept chain.
-    system_hash: bytes
+    # Raw 32-byte SHA-256 digests in Google's documented prefix serialization
+    # order: thinkingConfig -> responseMimeType -> tools -> toolConfig ->
+    # systemInstruction -> contents. Keeping raw 32-byte digests instead of
+    # 64-char hex strings halves per-chain memory.
+    thinking_config_hash: bytes
+    response_format_hash: bytes
     tools_hash: bytes
     tool_config_hash: bytes
+    system_hash: bytes
     contents_hashes: tuple[bytes, ...]
     prompt_tokens: int = 0
+    model_id: str = ""
+    vertex: bool = False
 
 
 _GOOGLE_PREFIX_SNAPSHOTS: OrderedDict[tuple[str, ...], _GooglePrefixSnapshot] = OrderedDict()
 
 
 def _google_digest(value: Any) -> bytes:
-    # Canonical JSON (sorted keys, no whitespace) so a dict-ordering difference
-    # that Google would never see is not reported as a break.
+    # Preserve wire dict insertion order (``sort_keys=False``) so any
+    # producer-side JSON key-order drift in ``systemInstruction``, ``tools``,
+    # or ``contents`` is caught as the wire-byte break Google's tokenizer sees
+    # (tool schemas are canonicalized on emit).
     encoded = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+        value, sort_keys=False, separators=(",", ":"), ensure_ascii=False, default=str
     ).encode("utf-8")
     return hashlib.sha256(encoded).digest()
 
 
 def _google_prefix_snapshot(
-    body: Mapping[str, Any], *, has_inline_ui_suffix: bool = False
+    body: Mapping[str, Any],
+    *,
+    has_inline_ui_suffix: bool = False,
+    model_id: str = "",
+    vertex: bool = False,
 ) -> _GooglePrefixSnapshot:
     contents = body.get("contents") or []
     # This classifier attributes changes to the durable history. The builder's
@@ -7187,11 +7744,30 @@ def _google_prefix_snapshot(
     # of them. Do not alter the actual POST or the provider's token receipts.
     if has_inline_ui_suffix:
         contents = contents[:-1]
+    generation_config = body.get("generationConfig")
+    gen_cfg = generation_config if isinstance(generation_config, Mapping) else {}
+    thinking_config = gen_cfg.get("thinkingConfig")
+    response_mime = gen_cfg.get("responseMimeType")
+    response_schema = gen_cfg.get("responseSchema")
+    response_json_schema = gen_cfg.get("responseJsonSchema")
+    response_format: Any = (
+        None
+        if response_mime is None and response_schema is None and response_json_schema is None
+        else {
+            "responseMimeType": response_mime,
+            "responseSchema": response_schema,
+            "responseJsonSchema": response_json_schema,
+        }
+    )
     return _GooglePrefixSnapshot(
-        system_hash=_google_digest(body.get("systemInstruction")),
+        thinking_config_hash=_google_digest(thinking_config),
+        response_format_hash=_google_digest(response_format),
         tools_hash=_google_digest(body.get("tools")),
         tool_config_hash=_google_digest(body.get("toolConfig")),
+        system_hash=_google_digest(body.get("systemInstruction")),
         contents_hashes=tuple(_google_digest(item) for item in contents),
+        model_id=model_id,
+        vertex=vertex,
     )
 
 
@@ -7199,37 +7775,54 @@ def _google_cache_diagnosis(
     previous: _GooglePrefixSnapshot | None,
     current: _GooglePrefixSnapshot,
     cached_tokens: int,
+    *,
+    model_id: str | None = None,
+    vertex: bool | None = None,
 ) -> tuple[str, int]:
     """``(cache_miss_type, cache_missed_tokens)`` for one Google request.
 
-    Section order and names follow Anthropic's ``cache_miss_reason.type`` so
-    one ledger query spans providers; ``tool_config_changed``,
-    ``evicted_or_rerouted``, ``partial_eviction`` and ``unchanged_block_tail``
-    are Google-only. ``cache_missed_tokens`` is the previously-cacheable prompt
-    that was not read back: ``previous.prompt_tokens - cached_tokens`` (never
-    negative), or 0 when nothing was lost (``baseline``, ``unchanged``).
+    Checks sections in Google's documented Gemini prefix serialization order
+    so the reported divergence is the TRUE earliest byte change in the prompt:
+    1. ``thinkingConfig`` (``thinking_config_changed``)
+    2. structured-output mode ``responseMimeType`` (``response_format_changed``)
+    3. ``tools`` (``tools_changed``) — serialized BEFORE ``systemInstruction``
+    4. ``toolConfig`` (``tool_config_changed``)
+    5. ``systemInstruction`` (``system_changed``)
+    6. ``contents`` (``messages_changed``)
+
+    ``cache_missed_tokens`` is the previously-cacheable prompt that was not
+    read back: ``previous.prompt_tokens - cached_tokens`` (never negative), or
+    0 when nothing was lost (``baseline``, ``unchanged``).
     """
     if previous is None:
         return "baseline", 0
     shortfall = max(0, previous.prompt_tokens - max(0, cached_tokens))
-    if current.system_hash != previous.system_hash:
-        return "system_changed", shortfall
+    if current.thinking_config_hash != previous.thinking_config_hash:
+        return "thinking_config_changed", shortfall
+    if current.response_format_hash != previous.response_format_hash:
+        return "response_format_changed", shortfall
     if current.tools_hash != previous.tools_hash:
         return "tools_changed", shortfall
     if current.tool_config_hash != previous.tool_config_hash:
         return "tool_config_changed", shortfall
+    if current.system_hash != previous.system_hash:
+        return "system_changed", shortfall
     prev_contents = previous.contents_hashes
     if len(current.contents_hashes) < len(prev_contents) or any(
         a != b for a, b in zip(current.contents_hashes, prev_contents)
     ):
         return "messages_changed", shortfall
+    resolved_model_id = current.model_id if model_id is None else model_id
+    resolved_vertex = current.vertex if vertex is None else vertex
+    min_tokens = _google_implicit_cache_min_tokens(resolved_model_id, vertex=resolved_vertex)
+    tail_tokens = _google_cache_block_tail_tokens(resolved_model_id)
     # The durable prompt is a matching prefix. Shortfall still comes from
     # the provider's exact wire token counts, including any transient tail.
     if cached_tokens <= 0:
-        if previous.prompt_tokens >= _GOOGLE_IMPLICIT_CACHE_MIN_TOKENS:
+        if previous.prompt_tokens >= min_tokens:
             return "evicted_or_rerouted", previous.prompt_tokens
         return "unchanged", 0
-    if shortfall > _GOOGLE_CACHE_BLOCK_TAIL_TOKENS:
+    if shortfall > tail_tokens:
         return "partial_eviction", shortfall
     if shortfall > 0:
         return "unchanged_block_tail", shortfall
@@ -7501,7 +8094,9 @@ class GoogleClient:
                         {
                             "name": tool.name,
                             "description": tool.description,
-                            schema_key: tool.parameters or {"type": "object", "properties": {}},
+                            schema_key: _canonicalize_tool_schema(
+                                tool.parameters or {"type": "object", "properties": {}}
+                            ),
                         }
                         for tool in request.tools
                     ]
@@ -7579,8 +8174,13 @@ class GoogleClient:
         url: str,
         body: dict[str, Any],
         headers: dict[str, str],
-    ) -> AsyncIterator[httpx.Response]:
+    ) -> AsyncIterator[tuple[httpx.Response, dict[str, Any]]]:
         """Open the SSE stream, shedding a REFUSED ``thinkingConfig`` once.
+
+        Yields ``(response, effective_body)`` where ``effective_body`` is the
+        exact request body Google accepted (``body`` on first-attempt success,
+        or ``retry_body`` after stripping a refused ``thinkingConfig``) so
+        local cache-prefix telemetry hashes what Google actually cached.
 
         The ladder that decides which thinking levels we offer comes from a
         live third-party catalogue (models.dev) or an offline family rule, and
@@ -7596,7 +8196,7 @@ class GoogleClient:
         """
         async with self._http.stream("POST", url, json=body, headers=headers) as response:
             if response.status_code < 400:
-                yield response
+                yield response, body
                 return
             await response.aread()
             if not (
@@ -7624,7 +8224,7 @@ class GoogleClient:
             if response.status_code >= 400:
                 await response.aread()
                 raise_for_status(response)
-            yield response
+            yield response, retry_body
 
     def _vertex_endpoint_and_headers(
         self,
@@ -7759,19 +8359,29 @@ class GoogleClient:
         served_model: str | None = None
 
         body = self._build_body(request, scope=scope)
-        cache_key = _google_chain_key(request, self._base_url, self._is_vertex(request), scope)
+        is_vertex = self._is_vertex(request)
+        cache_key = _google_chain_key(request, _google_route_key(url), is_vertex, scope)
         prefix: _GooglePrefixSnapshot | None = None
-        if cache_key is not None:
-            # Silent telemetry must never fail a turn: a hashing bug only
-            # loses this call's diagnosis (no snapshot, so nothing recorded).
-            try:
-                prefix = _google_prefix_snapshot(
-                    body, has_inline_ui_suffix=request.inline_ui_hint is not None
-                )
-            except Exception:  # noqa: BLE001 — telemetry is best-effort
-                logger.debug("google cache snapshot failed", exc_info=True)
         prompt_tokens = 0
-        async with self._open_content_stream(request, url, body, headers) as response:
+        async with self._open_content_stream(request, url, body, headers) as (
+            response,
+            effective_body,
+        ):
+            if cache_key is not None:
+                # Snapshot the ACCEPTED request body (post any refused-thinking
+                # retry) so a retried turn 1 does not trigger a false
+                # ``thinking_config_changed`` on turn 2. Silent telemetry must
+                # never fail a turn: a hashing bug only loses this call's
+                # diagnosis.
+                try:
+                    prefix = _google_prefix_snapshot(
+                        effective_body,
+                        has_inline_ui_suffix=request.inline_ui_hint is not None,
+                        model_id=request.model.model_id,
+                        vertex=is_vertex,
+                    )
+                except Exception:  # noqa: BLE001 — telemetry is best-effort
+                    logger.debug("google cache snapshot failed", exc_info=True)
             record_inline_ui_wire_receipt(1 if request.inline_ui_hint is not None else None)
             started = False
             async for data in _iter_sse_lines(response):
