@@ -71,9 +71,14 @@ class FakeAdapter:
         statuses: list[dict[str, Any]],
         *,
         connect_result: dict[str, Any] | None = None,
+        connect_results: list[dict[str, Any]] | None = None,
     ) -> None:
         self._statuses = list(statuses)
-        self._connect_result = connect_result or {"ok": True, "status": "WaitingForIdentity"}
+        self._connect_results = (
+            list(connect_results)
+            if connect_results is not None
+            else [connect_result or {"ok": True, "status": "WaitingForIdentity"}]
+        )
         self.observe_calls: list[str] = []
         self.connect_calls: list[str] = []
 
@@ -85,7 +90,9 @@ class FakeAdapter:
 
     def request_connect(self, profile_name: str) -> dict[str, Any]:
         self.connect_calls.append(profile_name)
-        return dict(self._connect_result)
+        if len(self._connect_results) > 1:
+            return dict(self._connect_results.pop(0))
+        return dict(self._connect_results[0])
 
     def discover_profiles(self) -> list[dict[str, Any]]:
         return [{"name": "Corp Prod", "provider": self.provider_name, "status": "Connected"}]
@@ -2821,3 +2828,694 @@ def test_m1_enable_invalid_flags_does_not_migrate_unmigrated_config_yml(
 
     assert config_file.read_bytes() == before_config
     assert profiles_file.read_bytes() == before_profiles
+
+
+# ---------------------------------------------------------------------------
+# AWS VPN Client 6.3.3 error classification & transient connect retry policy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_stderr", "expected_code"),
+    [
+        (
+            json.dumps({"status": "Error", "message": "Already connected to profile"}),
+            "ProfileAlreadyConnected",
+        ),
+        (
+            json.dumps({"status": "Error", "message": "already connected to profile."}),
+            "ProfileAlreadyConnected",
+        ),
+        (
+            json.dumps({"status": "Error", "message": "Profile not found"}),
+            "ProfileNotFound",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": "Cannot connect while another connection is being established",
+                }
+            ),
+            "ConnectionInProgress",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": "Cannot connect while Corp Prod connection is being established.",
+                }
+            ),
+            "ConnectionInProgress",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": (
+                        "The authentication flow could not be initiated. "
+                        "A required network resource is unavailable."
+                    ),
+                }
+            ),
+            "SamlCallbackPortUnavailable",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": (
+                        "Cannot connect because network routes conflict with another profile"
+                    ),
+                }
+            ),
+            "RouteConflict",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": "The maximum number of connected profiles is 5.",
+                }
+            ),
+            "MaxConnectionsReached",
+        ),
+        (
+            json.dumps({"status": "Error", "message": "The provided credentials are incorrect"}),
+            "AuthFailed",
+        ),
+        (
+            json.dumps({"status": "Error", "message": "The connection session has timed out."}),
+            "AuthTimeout",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": "The authentication credentials exceed the maximum supported size",
+                }
+            ),
+            "SamlAssertionTooLarge",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": (
+                        "Connection failed after reaching the maximum number of "
+                        "reconnection attempts"
+                    ),
+                }
+            ),
+            "ConnectRetryMaxExceeded",
+        ),
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": "The maximum connection duration has been reached",
+                }
+            ),
+            "SessionTimeout",
+        ),
+        (
+            json.dumps(
+                {"status": "Error", "message": "Input validation failed: missing profile name"}
+            ),
+            "ValidationError",
+        ),
+        # Verified AWS VPN Client 6.3.3 MSG_* keys (plain log line and JSON key field)
+        ('code=268435457 key="MSG_PROFILE_ALREADY_CONNECTED"', "ProfileAlreadyConnected"),
+        (json.dumps({"status": "Error", "key": "MSG_PROFILE_NOT_FOUND"}), "ProfileNotFound"),
+        ('key="MSG_CONNECTION_IN_PROGRESS"', "ConnectionInProgress"),
+        ('key="MSG_SAML_CALLBACK_PORT_UNAVAILABLE"', "SamlCallbackPortUnavailable"),
+        ('key="MSG_ROUTE_CONFLICT"', "RouteConflict"),
+        ('key="MSG_MAX_CONNECTIONS_REACHED"', "MaxConnectionsReached"),
+        ('key="MSG_AUTH_FAILED"', "AuthFailed"),
+        ('key="MSG_AUTH_TIMEOUT"', "AuthTimeout"),
+        ('key="MSG_SAML_ASSERTION_TOO_LARGE"', "SamlAssertionTooLarge"),
+        ('key="MSG_CONNECT_RETRY_MAX_EXCEEDED"', "ConnectRetryMaxExceeded"),
+        ('key="MSG_SESSION_TIMEOUT"', "SessionTimeout"),
+        ('key="MSG_VALIDATION_ERROR"', "ValidationError"),
+        # Existing PascalCase token classification still works
+        (
+            json.dumps({"error-code": "ProfileAlreadyConnected", "message": "raw detail"}),
+            "ProfileAlreadyConnected",
+        ),
+    ],
+)
+def test_aws_633_error_classification_and_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_stderr: str,
+    expected_code: str,
+) -> None:
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr=raw_stderr)
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+    res = adapter.request_connect("Corp Prod")
+    assert res["ok"] is False
+    assert res["error_code"] == expected_code
+    assert res["error"] == vpn_providers.AWS_ERROR_MESSAGES[expected_code]
+
+
+def test_aws_633_error_classification_never_leaks_interpolated_profile_or_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload_marker = "SAML_PAYLOAD_MARKER_999"
+    samples = [
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": (
+                        f"Cannot connect while SecretProfile-{payload_marker} "
+                        "connection is being established "
+                        f"https://sso.example.com/auth?token={payload_marker}"
+                    ),
+                }
+            ),
+            "ConnectionInProgress",
+        ),
+        # Anchored English template wins over a profile name containing another PascalCase code.
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": f"Already connected to profile 'ProfileNotFound-{payload_marker}'",
+                }
+            ),
+            "ProfileAlreadyConnected",
+        ),
+        # Unanchored English phrase inside an arbitrary payload must not hijack classification.
+        (
+            json.dumps(
+                {
+                    "status": "Error",
+                    "message": (
+                        "Unexpected failure https://sso.example.com/"
+                        f"?msg=Profile not found&t={payload_marker}"
+                    ),
+                }
+            ),
+            "cli_failed",
+        ),
+    ]
+    for raw_stderr, expected_code in samples:
+        assert payload_marker in raw_stderr
+        monkeypatch.setattr(
+            vpn_providers.subprocess,
+            "run",
+            lambda argv, _err=raw_stderr, **_kw: subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=_err
+            ),
+        )
+        adapter = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+        res = adapter.request_connect("Corp Prod")
+        assert res["ok"] is False
+        assert res["error_code"] == expected_code
+        expected_msg = (
+            vpn_providers.AWS_ERROR_MESSAGES[expected_code]
+            if expected_code in vpn_providers.AWS_ERROR_MESSAGES
+            else vpn_providers.INTERNAL_ERROR_MESSAGES[expected_code]
+        )
+        assert res["error"] == expected_msg
+        serialized = json.dumps(res)
+        assert payload_marker not in serialized
+        assert "SecretProfile" not in serialized
+        assert "https://" not in serialized
+
+
+def test_coordinator_recovers_after_633_already_connected_teardown_race_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce the exact AWS VPN Client 6.3.3 teardown-window race across a daemon restart."""
+    connect_calls = 0
+    status_seq = [
+        # Poll 1: initial observe -> pre-connect observe -> follow-up observe after rejection
+        "NotConnected",
+        "NotConnected",
+        "NotConnected",
+        # Poll 2 (after daemon restart): initial observe -> pre-connect observe -> connected
+        "NotConnected",
+        "NotConnected",
+        "Connected",
+    ]
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal connect_calls
+        cmd = argv[1]
+        if cmd == "get-connection-status":
+            status = status_seq.pop(0) if len(status_seq) > 1 else status_seq[0]
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"connection-status": status}), stderr=""
+            )
+        if cmd == "connect":
+            connect_calls += 1
+            if connect_calls == 1:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr=json.dumps(
+                        {"status": "Error", "message": "Already connected to profile"}
+                    ),
+                )
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"status": "WaitingForIdentity"}), stderr=""
+            )
+        raise AssertionError(f"unexpected argv: {argv}")
+
+    monkeypatch.setattr(vpn_providers.subprocess, "run", fake_run)
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    alerts: list[tuple[str, str, str]] = []
+    adapter1 = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+    coord1 = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter1},
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    # Attempt 1: transient rejection schedules retry with zero breaker and zero alert.
+    rep1 = coord1.ensure(req, auth_timeout_s=2.0)
+    assert rep1.verdict == "disconnected"
+    assert rep1.breaker_open is False
+    assert rep1.detail == (
+        f"{vpn_providers.AWS_ERROR_MESSAGES['ProfileAlreadyConnected']}; "
+        "retrying automatically (1/3)"
+    )
+    assert alerts == []
+    state1 = StateStore(tmp_path).load()
+    assert state1["profiles"][req.name]["transient_connect_failures"] == 1
+    assert state1["events"][-1]["kind"] == "connect_retry_scheduled"
+    assert state1["events"][-1]["detail"] == (
+        f"{vpn_providers.AWS_ERROR_MESSAGES['ProfileAlreadyConnected']} (attempt 1/3)"
+    )
+
+    # Poll 2 on a fresh coordinator instance (simulating daemon restart): connect succeeds
+    # and clears transient_connect_failures before awaiting identity.
+    adapter2 = vpn_providers.AwsVpnClientAdapter(cli_bin=tmp_path / "aws-vpn-client")
+    coord2 = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter2},
+        notify_fn=lambda t, b, k: alerts.append((t, b, k)) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+    rep2 = coord2.ensure(req, auth_timeout_s=2.0)
+    assert rep2.verdict == "connected_unverified"
+    assert rep2.breaker_open is False
+    assert connect_calls == 2
+    assert alerts == []
+    state2 = StateStore(tmp_path).load()
+    assert "transient_connect_failures" not in state2["profiles"][req.name]
+    assert [e["kind"] for e in state2["events"]] == [
+        "connect_requested",
+        "connect_retry_scheduled",
+        "connect_requested",
+        "connect_succeeded",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error_code", "error_message"),
+    [
+        ("ProfileAlreadyConnected", vpn_providers.AWS_ERROR_MESSAGES["ProfileAlreadyConnected"]),
+        ("ConnectionInProgress", vpn_providers.AWS_ERROR_MESSAGES["ConnectionInProgress"]),
+        (
+            "SamlCallbackPortUnavailable",
+            vpn_providers.AWS_ERROR_MESSAGES["SamlCallbackPortUnavailable"],
+        ),
+        ("cli_timeout", vpn_providers.INTERNAL_ERROR_MESSAGES["cli_timeout"]),
+        ("cli_failed", vpn_providers.INTERNAL_ERROR_MESSAGES["cli_failed"]),
+    ],
+)
+def test_coordinator_transient_connect_errors_retry_then_recover(
+    tmp_path: Path, error_code: str, error_message: str
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    alerts: list[str] = []
+    adapter = FakeAdapter(
+        [
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "Connected"},
+        ],
+        connect_results=[
+            {"ok": False, "error_code": error_code, "error": error_message},
+            {"ok": True, "status": "WaitingForIdentity"},
+        ],
+    )
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    rep1 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep1.verdict == "disconnected"
+    assert rep1.breaker_open is False
+    assert rep1.detail == f"{error_message}; retrying automatically (1/3)"
+    assert alerts == []
+    assert StateStore(tmp_path).load()["profiles"][req.name]["transient_connect_failures"] == 1
+
+    rep2 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep2.verdict == "connected_unverified"
+    assert rep2.breaker_open is False
+    assert len(adapter.connect_calls) == 2
+    assert alerts == []
+    assert "transient_connect_failures" not in StateStore(tmp_path).load()["profiles"][req.name]
+
+
+def test_coordinator_persistent_transient_error_trips_breaker_on_third_attempt(
+    tmp_path: Path,
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    alerts: list[str] = []
+    err_msg = vpn_providers.AWS_ERROR_MESSAGES["SamlCallbackPortUnavailable"]
+    adapter = FakeAdapter(
+        [{"status": "NotConnected"}],
+        connect_result={
+            "ok": False,
+            "error_code": "SamlCallbackPortUnavailable",
+            "error": err_msg,
+        },
+    )
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    rep1 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep1.verdict == "disconnected" and rep1.breaker_open is False
+    assert rep1.detail == f"{err_msg}; retrying automatically (1/3)"
+    assert alerts == []
+
+    rep2 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep2.verdict == "disconnected" and rep2.breaker_open is False
+    assert rep2.detail == f"{err_msg}; retrying automatically (2/3)"
+    assert alerts == []
+    assert StateStore(tmp_path).load()["profiles"][req.name]["transient_connect_failures"] == 2
+
+    rep3 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep3.verdict == "needs_person"
+    assert rep3.breaker_open is True
+    assert rep3.breaker_reason == err_msg
+    assert alerts == ["vpn:needs-person:example-vpn"]
+    assert len(adapter.connect_calls) == 3
+    pstate3 = StateStore(tmp_path).load()["profiles"][req.name]
+    assert "transient_connect_failures" not in pstate3
+    assert pstate3["breaker_cause"] == "connect_rejected"
+
+    # Subsequent poll stays tripped without retrying or alerting again.
+    rep4 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep4.verdict == "needs_person"
+    assert len(adapter.connect_calls) == 3
+    assert len(alerts) == 1
+
+
+def test_coordinator_transient_connect_error_with_read_error_followup_retries_then_trips(
+    tmp_path: Path,
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    alerts: list[str] = []
+    err_msg = vpn_providers.AWS_ERROR_MESSAGES["ProfileAlreadyConnected"]
+    read_err = vpn_providers.INTERNAL_ERROR_MESSAGES["cli_timeout"]
+    adapter = FakeAdapter(
+        [
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "Error", "error_code": "cli_timeout", "error": read_err},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "Error", "error_code": "cli_timeout", "error": read_err},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "Error", "error_code": "cli_timeout", "error": read_err},
+        ],
+        connect_result={
+            "ok": False,
+            "error_code": "ProfileAlreadyConnected",
+            "error": err_msg,
+        },
+    )
+    coord = VpnCoordinator(
+        store=StateStore(tmp_path),
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    rep1 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep1.verdict == "error" and rep1.breaker_open is False
+    assert rep1.detail == read_err
+    assert alerts == []
+
+    rep2 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep2.verdict == "error" and rep2.breaker_open is False
+    assert rep2.detail == read_err
+    assert alerts == []
+
+    rep3 = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep3.verdict == "error" and rep3.breaker_open is True
+    assert rep3.breaker_reason == err_msg
+    assert rep3.detail == read_err
+    assert alerts == ["vpn:needs-person:example-vpn"]
+    assert "transient_connect_failures" not in StateStore(tmp_path).load()["profiles"][req.name]
+
+
+@pytest.mark.parametrize(
+    ("error_code", "error_message"),
+    [
+        ("ProfileNotFound", vpn_providers.AWS_ERROR_MESSAGES["ProfileNotFound"]),
+        ("AuthTimeout", vpn_providers.AWS_ERROR_MESSAGES["AuthTimeout"]),
+        ("RouteConflict", vpn_providers.AWS_ERROR_MESSAGES["RouteConflict"]),
+        ("MaxConnectionsReached", vpn_providers.AWS_ERROR_MESSAGES["MaxConnectionsReached"]),
+        ("ValidationError", vpn_providers.AWS_ERROR_MESSAGES["ValidationError"]),
+        ("cli_missing", vpn_providers.INTERNAL_ERROR_MESSAGES["cli_missing"]),
+    ],
+)
+def test_coordinator_hard_connect_errors_trip_breaker_immediately(
+    tmp_path: Path, error_code: str, error_message: str
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    store.update(
+        lambda data: data["profiles"].update({req.name: {"transient_connect_failures": 1}})
+    )
+    alerts: list[str] = []
+    adapter = FakeAdapter(
+        [{"status": "NotConnected"}],
+        connect_result={"ok": False, "error_code": error_code, "error": error_message},
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    rep = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep.verdict == "needs_person"
+    assert rep.breaker_open is True
+    assert rep.breaker_reason == error_message
+    assert len(adapter.connect_calls) == 1
+    assert alerts == ["vpn:needs-person:example-vpn"]
+    pstate = store.load()["profiles"][req.name]
+    assert "transient_connect_failures" not in pstate
+    assert pstate["breaker_cause"] == "connect_rejected"
+
+
+@pytest.mark.parametrize(
+    ("followup_statuses", "expected_verdict"),
+    [
+        ([{"status": "Connected"}], "connected_unverified"),
+        ([{"status": "Connecting"}], "recovering"),
+        (
+            [{"status": "WaitingForIdentity"}, {"status": "Connected"}],
+            "connected_unverified",
+        ),
+    ],
+)
+def test_coordinator_transient_rejection_clears_counter_when_followup_active(
+    tmp_path: Path, followup_statuses: list[dict[str, Any]], expected_verdict: str
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    store.update(
+        lambda data: data["profiles"].update({req.name: {"transient_connect_failures": 2}})
+    )
+    alerts: list[str] = []
+    adapter = FakeAdapter(
+        [{"status": "NotConnected"}, {"status": "NotConnected"}, *followup_statuses],
+        connect_result={
+            "ok": False,
+            "error_code": "ConnectionInProgress",
+            "error": vpn_providers.AWS_ERROR_MESSAGES["ConnectionInProgress"],
+        },
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    rep = coord.ensure(req, auth_timeout_s=2.0, native_settle_s=0.0)
+    assert rep.verdict == expected_verdict
+    assert rep.breaker_open is False
+    assert len(adapter.connect_calls) == 1
+    assert alerts == []
+    assert "transient_connect_failures" not in store.load()["profiles"][req.name]
+
+
+def test_coordinator_probe_clears_transient_connect_failures_on_connected(tmp_path: Path) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    store.update(
+        lambda data: data["profiles"].update({req.name: {"transient_connect_failures": 2}})
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": FakeAdapter([{"status": "Connected"}])},
+    )
+    rep = coord.probe(req)
+    assert rep.verdict == "connected_unverified"
+    assert "transient_connect_failures" not in store.load()["profiles"][req.name]
+
+
+@pytest.mark.parametrize("control", ["pause", "reset"])
+@pytest.mark.parametrize("timing", ["before_sample", "during_observe"])
+@pytest.mark.parametrize(
+    ("error_code", "error_message"),
+    [
+        ("ProfileAlreadyConnected", vpn_providers.AWS_ERROR_MESSAGES["ProfileAlreadyConnected"]),
+        ("ProfileNotFound", vpn_providers.AWS_ERROR_MESSAGES["ProfileNotFound"]),
+    ],
+)
+def test_coordinator_control_race_during_connect_rejection_does_not_mutate_stale_state(
+    tmp_path: Path, control: str, timing: str, error_code: str, error_message: str
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    # Pre-seed at 2 so an unguarded transient rejection would trip the breaker on attempt 3.
+    store.update(
+        lambda data: data["profiles"].update({req.name: {"transient_connect_failures": 2}})
+    )
+    alerts: list[str] = []
+    adapter = FakeAdapter(
+        [
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+            {"status": "NotConnected"},
+        ],
+        connect_result={"ok": False, "error_code": error_code, "error": error_message},
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+
+    def apply_control() -> None:
+        if control == "pause":
+            coord.set_paused(req.name, True)
+        else:
+            coord.reset_breaker(req.name)
+
+    if timing == "before_sample":
+        orig_observe_method = coord._observe
+        triggered = False
+
+        def raced_observe(*args: Any, **kwargs: Any) -> tuple[Any, tuple[Any, ...]]:
+            nonlocal triggered
+            if not triggered and kwargs.get("connect_rejection") is not None:
+                triggered = True
+                apply_control()
+            return orig_observe_method(*args, **kwargs)
+
+        coord._observe = raced_observe  # type: ignore[method-assign]
+    else:
+        orig_adapter_observe = adapter.observe
+
+        def raced_adapter_observe(profile: str) -> dict[str, Any]:
+            res = orig_adapter_observe(profile)
+            # Call 3 is the follow-up observe after request_connect failed.
+            if len(adapter.observe_calls) == 3:
+                apply_control()
+            return res
+
+        adapter.observe = raced_adapter_observe  # type: ignore[method-assign]
+
+    rep = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep.breaker_open is False
+    assert alerts == []
+    pstate = store.load()["profiles"][req.name]
+    assert "transient_connect_failures" not in pstate
+    assert pstate.get("breaker_open", False) is False
+    if control == "pause":
+        assert rep.verdict == "paused"
+        assert pstate["paused"] is True
+    else:
+        assert rep.verdict == "disconnected"
+
+
+@pytest.mark.parametrize("malformed", [True, False, -5, "bad", 1.5, None])
+def test_coordinator_malformed_transient_connect_failures_degrades_safely(
+    tmp_path: Path, malformed: Any
+) -> None:
+    req = ProfileRequirement(name="Example VPN", profile_name="Example VPN")
+    store = StateStore(tmp_path)
+    store.update(
+        lambda data: data["profiles"].update({req.name: {"transient_connect_failures": malformed}})
+    )
+    alerts: list[str] = []
+    err_msg = vpn_providers.AWS_ERROR_MESSAGES["ProfileAlreadyConnected"]
+    adapter = FakeAdapter(
+        [{"status": "NotConnected"}, {"status": "NotConnected"}, {"status": "NotConnected"}],
+        connect_result={
+            "ok": False,
+            "error_code": "ProfileAlreadyConnected",
+            "error": err_msg,
+        },
+    )
+    coord = VpnCoordinator(
+        store=store,
+        adapters={"aws-vpn-client": adapter},
+        notify_fn=lambda _t, _b, key: alerts.append(key) or True,
+        idle_fn=lambda: 120.0,
+        lock_screen_fn=lambda: False,
+        sleep_fn=lambda _: None,
+    )
+    rep = coord.ensure(req, auth_timeout_s=2.0)
+    assert rep.verdict == "disconnected"
+    assert rep.breaker_open is False
+    assert rep.detail == f"{err_msg}; retrying automatically (1/3)"
+    assert alerts == []
+    assert store.load()["profiles"][req.name]["transient_connect_failures"] == 1
