@@ -221,6 +221,16 @@ class TestConfigAndSurface:
         assert loaded.provider == "openai"
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
+        assert loaded.verifier_wall_s == 300.0
+        assert loaded.compaction_threshold_tokens is None
+        assert MAX_RECOVERABLE_ERROR_RETRIES == 4
+
+        with_threshold = _base_config(tmp_path, compaction_threshold_tokens=150_000)
+        assert with_threshold.compaction_threshold_tokens == 150_000
+
+        for bad_threshold in (0, -1, -50_000, True, False, 12.5):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, compaction_threshold_tokens=bad_threshold)
 
         with pytest.raises(ValidationError):
             GuestWorkerConfig.model_validate(
@@ -1491,3 +1501,146 @@ class TestGuestWorkerExecution:
         assert len(fake.prompts) == 1
         assert outcome["status"] == "budget_cap"
         assert outcome["terminal_reason"] == "budget-cap"
+
+    def test_seed_config_dir_writes_and_merges_compaction_threshold_tokens(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.config import ConfigManager
+        from local_operator.session_factory import coerce_compaction_settings
+
+        # 1) Default None omits compaction section on fresh config.yml.
+        cfg_default = _base_config(tmp_path / "default")
+        cfg_default_dir = Path(cfg_default.config_dir)
+        _seed_config_dir(cfg_default, cfg_default_dir)
+        raw_default = yaml.safe_load((cfg_default_dir / "config.yml").read_text(encoding="utf-8"))
+        assert "compaction" not in raw_default["values"]
+
+        # 2) Positive compaction_threshold_tokens writes values.compaction.threshold_tokens
+        #    on fresh config.yml and is read back by ConfigManager + coerce_compaction_settings.
+        cfg_fresh = _base_config(tmp_path / "fresh", compaction_threshold_tokens=120_000)
+        cfg_fresh_dir = Path(cfg_fresh.config_dir)
+        _seed_config_dir(cfg_fresh, cfg_fresh_dir)
+        raw_fresh = yaml.safe_load((cfg_fresh_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_fresh["values"]["compaction"] == {"threshold_tokens": 120_000}
+
+        cm = ConfigManager(cfg_fresh_dir)
+        compaction_settings = coerce_compaction_settings(cm.get_config_value("compaction", None))
+        assert compaction_settings is not None
+        assert compaction_settings.threshold_tokens == 120_000
+
+        # 3) Updating an existing config.yml merges into values.compaction without
+        #    clobbering sibling compaction keys or unrelated values.
+        cfg_existing = _base_config(tmp_path / "existing", compaction_threshold_tokens=180_000)
+        cfg_existing_dir = Path(cfg_existing.config_dir)
+        cfg_existing_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_existing_dir / "config.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "values": {
+                        "hosting": "anthropic",
+                        "model_name": "claude-sonnet-4-6",
+                        "shell_environment": {"mode": MODE_ALLOWLIST, "inherit": ["PATH"]},
+                        "compaction": {
+                            "strategy": "text",
+                            "keep_recent_tokens": 12_000,
+                            "threshold_tokens": 400_000,
+                        },
+                    }
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        _seed_config_dir(cfg_existing, cfg_existing_dir)
+        raw_existing = yaml.safe_load((cfg_existing_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_existing["values"]["compaction"] == {
+            "strategy": "text",
+            "keep_recent_tokens": 12_000,
+            "threshold_tokens": 180_000,
+        }
+        assert raw_existing["values"]["shell_environment"] == {
+            "mode": MODE_ALLOWLIST,
+            "inherit": ["PATH"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_mis_tagged_http_400_upload_timeout_is_transient_and_retries(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.providers.failover import ProviderError
+
+        transient_400s = [
+            "provider timeout (HTTP 400): Timed out receiving request body",
+            "provider timeout (HTTP 400, retry in 5s): Timed out receiving request body",
+            "provider timeout (HTTP 400): upstream read timed out",
+            "invalid request (HTTP 400): Timed out receiving request body",
+            str(ProviderError(400, "Timed out receiving request body")),
+        ]
+        for err_text in transient_400s:
+            assert _is_transient_upstream_error(err_text), err_text
+            assert _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+        rejected = [
+            "invalid request (HTTP 400): malformed JSON in request body",
+            "invalid request (HTTP 400): Unknown parameter 'temperature_foo'",
+            "invalid request (HTTP 400): schema validation failed",
+            "invalid request (HTTP 400): maximum context length is 128000",
+            "invalid request (HTTP 400): prompt contained 'provider timeout (HTTP 400)'",
+            "provider timeout (HTTP 400): Invalid API key",
+            "provider timeout (HTTP 400): Insufficient credits",
+            "authentication failed (HTTP 401): Timed out receiving request body",
+            "provider timeout (HTTP 403): Timed out receiving request body",
+            "invalid request (HTTP 404): Timed out receiving request body",
+            "aborted: Timed out receiving request body",
+        ]
+        for err_text in rejected:
+            assert not _is_transient_upstream_error(err_text), err_text
+            assert not _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+        # End-to-end retry via run_guest_worker confirms continuation and completion.
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_event(
+                    AgentEndEvent(
+                        messages=[],
+                        error="provider timeout (HTTP 400): Timed out receiving request body",
+                    )
+                )
+                return
+            assert "transient upstream error" in text
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Recovered after HTTP 400 upload timeout")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS", findings="ok", ended_by="verdict", job_id="v-400-timeout"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "timeout400", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["final_text"] == "Recovered after HTTP 400 upload timeout"
+        assert len(fake.prompts) == 2

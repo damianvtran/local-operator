@@ -157,8 +157,8 @@ DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
 
 #: Maximum bounded continuation prompts issued after a turn ends in a
 #: recoverable request-size/context/image error where the session compacted or
-#: tightened its wire/image budget.
-MAX_RECOVERABLE_ERROR_RETRIES = 2
+#: tightened its wire/image budget, or in a transient upstream error.
+MAX_RECOVERABLE_ERROR_RETRIES = 4
 
 _RECOVERABLE_ERROR_CONTINUATION_PROMPT = (
     "The previous model request failed due to a request-size or routing limit "
@@ -182,6 +182,16 @@ _NON_TRANSIENT_4XX_HTTP_RE = re.compile(
     r"\bhttp\s+(?:400|401|402|403|404|413|422)\b", re.IGNORECASE
 )
 _OTHER_NON_TRANSIENT_4XX_RE = re.compile(r"\bhttp\s+4(?!08\b|29\b)\d\d\b", re.IGNORECASE)
+_NON_400_NON_TRANSIENT_4XX_RE = re.compile(r"\bhttp\s+4(?!00\b|08\b|29\b)\d\d\b", re.IGNORECASE)
+
+#: Explicit gateway/proxy upload-receive timeout phrases that are transient
+#: even when an intermediary mis-tags the response as HTTP 400 (rendering as
+#: either ``provider timeout (HTTP 400): ...`` or ``invalid request (HTTP 400): ...``).
+_TRANSIENT_UPLOAD_TIMEOUT_PHRASES: tuple[str, ...] = ("timed out receiving request body",)
+_PROVIDER_TIMEOUT_HTTP_400_RE = re.compile(
+    r"^(?:[\w./-]+:\s+)?provider\s+timeout\s*\(\s*http\s+400(?:\s*,|\s*\))",
+    re.IGNORECASE,
+)
 
 #: Explicit transient HTTP statuses rendered by ``ProviderError.__str__``.
 _TRANSIENT_HTTP_RE = re.compile(r"\bhttp\s+(?:429|500|502|503|504|529)\b", re.IGNORECASE)
@@ -318,7 +328,8 @@ class GuestWorkerConfig(BaseModel):
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=2, ge=0, le=2)
     verifier_max_commands: int = Field(default=20, ge=1)
-    verifier_wall_s: float = Field(default=180.0, gt=0.0)
+    verifier_wall_s: float = Field(default=300.0, gt=0.0)
+    compaction_threshold_tokens: int | None = Field(default=None, gt=0)
     screenshot_url: str | None = None
     a11y_url: str | None = None
     ask_dir: str | None = None
@@ -388,6 +399,15 @@ class GuestWorkerConfig(BaseModel):
     def _validate_max_usd(cls, value: float | None) -> float | None:
         if value is not None and not math.isfinite(value):
             raise ValueError("max_usd must be finite")
+        return value
+
+    @field_validator("compaction_threshold_tokens", mode="before")
+    @classmethod
+    def _reject_bool_compaction_threshold_tokens(cls, value: Any) -> Any:
+        # Pydantic v2 coerces bool -> int in non-strict mode (True -> 1), which
+        # would silently pass gt=0; reject booleans explicitly.
+        if isinstance(value, bool):
+            raise ValueError("compaction_threshold_tokens must be a positive integer, not bool")
         return value
 
 
@@ -538,14 +558,17 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
         # Minimal valid config with strict shell_environment allowlist so
         # ConfigManager never falls back to ambient defaults and bash/eval
         # children never inherit provider API keys.
-        doc: dict[str, Any] = {
-            "values": {
-                "hosting": config.provider,
-                "model_name": config.model,
-                "auto_save_conversation": False,
-                "shell_environment": shell_env_block,
-            }
+        values: dict[str, Any] = {
+            "hosting": config.provider,
+            "model_name": config.model,
+            "auto_save_conversation": False,
+            "shell_environment": shell_env_block,
         }
+        if config.compaction_threshold_tokens is not None:
+            values["compaction"] = {
+                "threshold_tokens": int(config.compaction_threshold_tokens),
+            }
+        doc: dict[str, Any] = {"values": values}
         config_yml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     else:
         try:
@@ -553,12 +576,29 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
         except Exception:  # noqa: BLE001 — preserve unreadable custom file untouched
             existing = None
         if isinstance(existing, dict):
-            values = existing.get("values")
-            if not isinstance(values, dict):
+            raw_values = existing.get("values")
+            changed = False
+            if isinstance(raw_values, dict):
+                values = raw_values
+            else:
                 values = {}
                 existing["values"] = values
+                changed = True
             if "shell_environment" not in values:
                 values["shell_environment"] = shell_env_block
+                changed = True
+            if config.compaction_threshold_tokens is not None:
+                compaction_block = values.get("compaction")
+                if not isinstance(compaction_block, dict):
+                    compaction_block = {}
+                    values["compaction"] = compaction_block
+                    changed = True
+                threshold = int(config.compaction_threshold_tokens)
+                existing_threshold = compaction_block.get("threshold_tokens")
+                if type(existing_threshold) is not int or existing_threshold != threshold:
+                    compaction_block["threshold_tokens"] = threshold
+                    changed = True
+            if changed:
                 config_yml.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
 
     if config.extra_system_note and config.extra_system_note.strip():
@@ -916,11 +956,22 @@ def _is_transient_upstream_error(event_or_error: AgentEndEvent | str | None) -> 
     HTTP 4xx statuses (400/401/402/403/404/413/422, etc.) so rendered quota or
     request errors such as ``rate limit or quota exceeded (HTTP 403): ...`` are
     never misclassified as transient.
+
+    Exception: explicit gateway/proxy upload-receive timeouts that intermediaries
+    mis-tag as HTTP 400 (e.g. ``provider timeout (HTTP 400): Timed out receiving
+    request body``) are classified as transient after permanent-error filtering.
     """
     err = _extract_error_text(event_or_error)
     if not err or _is_permanent_error(err):
         return False
     lowered = err.lower()
+    if lowered.startswith("aborted"):
+        return False
+    if _PROVIDER_TIMEOUT_HTTP_400_RE.match(err) is not None or (
+        any(phrase in lowered for phrase in _TRANSIENT_UPLOAD_TIMEOUT_PHRASES)
+        and _NON_400_NON_TRANSIENT_4XX_RE.search(err) is None
+    ):
+        return True
     if any(lowered.startswith(prefix) for prefix in _NON_TRANSIENT_KIND_PREFIXES):
         return False
     if _NON_TRANSIENT_4XX_HTTP_RE.search(err) is not None:
