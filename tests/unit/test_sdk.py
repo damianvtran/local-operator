@@ -1307,7 +1307,7 @@ async def test_open_session_applies_the_output_contract_through_the_session_meth
         assert contract.format == "json"
         assert contract.max_attempts == 2
         blocks = await concrete._prepare_system_blocks(commit_state=False)
-        assert any(block.startswith("Output contract:") for block in blocks)
+        assert contract.system_block() in blocks
         assert any('"required"' in block for block in blocks)
 
 

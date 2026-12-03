@@ -443,9 +443,22 @@ def test_check_errors_are_bounded() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("schema", [None, RAW_SCHEMA], ids=["format-only", "schema"])
+@pytest.mark.parametrize("fmt", ["json", "yaml", "toml"])
+def test_system_block_scopes_format_to_presentation(fmt, schema) -> None:
+    block = OutputContract(format=fmt, schema=schema).system_block()
+    assert block.startswith(
+        "Final response format (not additional task requirements):\n"
+        "Follow the task’s instructions for gathering evidence and deciding when to stop. "
+        "Once the task is done, use the format below. Do not gather more evidence merely to "
+        "satisfy this format; keep the task’s rules for unknown or unavailable information. "
+        "Do not re-read unchanged evidence to format the answer.\n"
+        f"- Format: {fmt}."
+    )
+
+
 def test_system_block_for_json_without_schema() -> None:
     block = OutputContract(format="json").system_block()
-    assert block.startswith("Output contract: the final response for this session is enforced.")
     assert "- Format: json." in block
     # Compact and unfenced: the answer is output tokens and is cache-written
     # into the next turn, so indentation is pure cost; fences are no longer

@@ -1647,79 +1647,118 @@ def _limit_cut_arguments(call: ToolCall) -> bool:
     return False
 
 
-def _error_batch_fingerprint(calls: list[ToolCall], results: list[ToolResult]) -> str | None:
-    """Recognize exact repeated failure without retaining tool output bodies.
+def _action_digest(call: ToolCall, injected_intent: bool) -> bytes:
+    # Only the execution schema can distinguish narration from a tool-owned i.
+    args = call.arguments
+    malformed = None
+    if not args and call.raw_arguments:
+        # Assembly leaves {} for both zero-argument calls and non-object/broken
+        # JSON. Preserve the latter verbatim rather than merging distinct faults.
+        try:
+            if not isinstance(json.loads(call.raw_arguments), dict):
+                malformed = call.raw_arguments
+        except json.JSONDecodeError:
+            malformed = call.raw_arguments
+    if injected_intent and INTENT_FIELD in args:
+        args = {key: value for key, value in args.items() if key != INTENT_FIELD}
+    return hashlib.sha256(
+        json.dumps([call.name, args, malformed], sort_keys=True, default=str).encode()
+    ).digest()
 
-    Calls and results are paired by position, since duplicate IDs are legal
-    input the executor diagnoses. Successful calls, skipped work, and changing
-    errors all break the streak. Intent narration is excluded: rewriting the
-    explanation while repeating the failed operation is still the same error.
-    """
-    if not calls or len(calls) != len(results) or any(not result.is_error for result in results):
-        return None
-    digest = hashlib.sha256()
-    for call, result in zip(calls, results):
-        # The two synthetic texts below are the loop's own statement that the
-        # call never ran, so they break the streak rather than counting as
-        # evidence of the model repeating itself. Both are minted by the
-        # EXECUTOR for calls it parks or skips, which is why they arrive here
-        # paired with the results they stand for.
-        #
-        # ``TRUNCATED_RESULT_TEXT`` is deliberately NOT in this tuple, although a
-        # model re-emitting a call the limit cut is no more floundering than
-        # those two. It cannot be exempted HERE: the length arm appends its
-        # placeholders to the context and never records them as results, so this
-        # function is handed that turn with calls and no results and has already
-        # returned ``None`` one guard above (``len(calls) != len(results)``)
-        # before the membership test is reachable. An entry here would therefore
-        # protect nothing while telling the next reader it was load-bearing
-        # (review round 1, F4). If the length arm ever begins pairing its
-        # placeholders with results, that ordering must be revisited with this
-        # line -- the exemption this tuple provides only works for texts the
-        # executor itself put in ``results``.
-        if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
-            return None
-        args = {key: value for key, value in call.arguments.items() if key != INTENT_FIELD}
-        digest.update(
-            json.dumps(
-                [call.name, args, call.raw_arguments if not args else None],
-                sort_keys=True,
-                default=str,
-            ).encode()
-        )
-        # ``surrogatepass``: this digests MODEL-VISIBLE error text, and a lone
-        # surrogate reaches it whenever a malformed path argument is echoed back
-        # (``read {"path": "notes\ud800.txt"}`` returns an error result carrying
-        # that very string). A plain ``.encode()`` raises ``UnicodeEncodeError``
-        # out of the turn on the first such result — the identical class of
-        # turn-killing raise the guard-area matcher had, on an input an agent can
-        # produce by accident. The digest only has to DISCRIMINATE repeated error
-        # batches, so the surrogate's own bytes serve it; the alternative of
-        # skipping the update would make two distinct errors collide.
-        digest.update(result.text.encode("utf-8", "surrogatepass"))
-    return digest.hexdigest()
+
+@dataclass(frozen=True, slots=True)
+class _Observation:
+    action: bytes
+    result: bytes
+    # A partial/fault receipt is not evidence for finishing. It must still
+    # count toward the ordinary cycle guard, whose identity excludes metadata.
+    complete: bool = field(compare=False)
+
+
+@dataclass
+class _BatchProgress:
+    error_fingerprint: str | None = None
+    unchanged: bool = False
+    warn: bool = False
+    limit: tuple[int, int] | None = None
 
 
 @dataclass
 class _NoProgressGuard:
     """Bounded streaming detector for unchanged period-1/2/3 tool cycles.
 
-    Keep only the last three digests and three lag-match counts, never output
-    bodies. A changing result breaks that lag's streak; IDs and timing do not
-    count as progress. Work is one serialization/hash plus three comparisons
-    per call, independent of run length (hashing still scales with payload size).
+    Keep bounded digest history, never output bodies. Contract advisories can
+    look further back for the same action, but cycle detection always compares
+    only the last three lags. A changing result breaks that lag's streak; IDs
+    and timing do not count as progress.
     """
 
-    history: deque[bytes] = field(default_factory=lambda: deque(maxlen=NO_PROGRESS_MAX_PERIOD))
+    history: deque[_Observation]
     matches: list[int] = field(default_factory=lambda: [0] * NO_PROGRESS_MAX_PERIOD)
     warned: bool = False
 
-    def observe(self, call: ToolCall, result: ToolResult) -> tuple[int, int]:
-        if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
+    def observe_batch(
+        self,
+        calls: list[ToolCall],
+        results: list[ToolResult],
+        injected_intents: list[bool],
+        *,
+        check_unchanged: bool,
+    ) -> _BatchProgress:
+        batch = _BatchProgress()
+        if len(calls) != len(results):
             self.reset()
-            return 1, 0
-        # Include all arguments, with canonical dictionary ordering. Content
-        # includes media content and its type, never capture provenance: a new
+            return batch
+        if not calls:
+            return batch
+        # Snapshot before observing ANY member. Repeated actions in this batch
+        # cannot support one another; the latest prior state wins over older matches.
+        previous = {obs.action: obs for obs in self.history} if check_unchanged else {}
+        batch.unchanged = bool(previous)
+        errors = hashlib.sha256() if all(r.is_error for r in results) else None
+        for call, result, injected in zip(calls, results, injected_intents, strict=True):
+            if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
+                self.reset()
+                batch.unchanged = False
+                errors = None
+                continue
+            action = _action_digest(call, injected)
+            value = self._result_digest(result)
+            if errors is not None:
+                errors.update(action)
+                errors.update(value)
+            details = result.details or {}
+            observation = _Observation(
+                action,
+                value,
+                not (
+                    result.is_error
+                    or details.get(FAULT_KEY)
+                    or details.get(OUTPUT_LIMIT_KEY)
+                    or details.get("partial_result")
+                    or details.get("__synthetic")
+                ),
+            )
+            if batch.unchanged:
+                prior = previous.get(action)
+                batch.unchanged = (
+                    observation.complete
+                    and prior is not None
+                    and prior.complete
+                    and prior.result == value
+                )
+            period, repetitions = self._observe(observation)
+            if repetitions >= NO_PROGRESS_LIMIT and batch.limit is None:
+                batch.limit = period, repetitions
+            if repetitions >= NO_PROGRESS_WARNING and not self.warned:
+                self.warned = True
+                batch.warn = True
+        batch.error_fingerprint = errors.hexdigest() if errors is not None else None
+        return batch
+
+    @staticmethod
+    def _result_digest(result: ToolResult) -> bytes:
+        # Include media content and its type, never capture provenance: a new
         # revision can still show identical pixels. Whitelist the provider's
         # media fields so future capture IDs/timestamps cannot disguise a loop.
         # Hash the inline base64 content without retaining another payload copy;
@@ -1729,8 +1768,6 @@ class _NoProgressGuard:
         # unreadable to a type checker.
         payload = json.dumps(
             [
-                call.name,
-                call.arguments,
                 result.is_error,
                 [
                     (
@@ -1750,7 +1787,9 @@ class _NoProgressGuard:
             sort_keys=True,
             default=str,
         )
-        digest = hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest()
+        return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).digest()
+
+    def _observe(self, digest: _Observation) -> tuple[int, int]:
         best = (1, 1)
         for index in range(NO_PROGRESS_MAX_PERIOD):
             period = index + 1
@@ -2744,7 +2783,16 @@ class AgentLoop:
         run_context_tokens: int | None = None
         last_error_batch: str | None = None
         repeated_error_batches = 0
-        no_progress = _NoProgressGuard()
+        no_progress = _NoProgressGuard(
+            history=deque(
+                maxlen=(
+                    NO_PROGRESS_LIMIT
+                    if config.final_response_gate is not None
+                    else NO_PROGRESS_MAX_PERIOD
+                )
+            )
+        )
+        contract_advised = False
         no_progress_recoveries = 0
         # Re-asks this run has spent on turns whose tool calls arrived with no
         # name; see ``MAX_NAMELESS_CALL_RECOVERIES``.
@@ -3720,6 +3768,7 @@ class AgentLoop:
                         empty_provider_retries = 0
 
                     tool_results: list[ToolResult] = []
+                    injected_intents: list[bool] = []
                     if stop_reason == "length":
                         # Whitespace-only prose counts as NOTHING, which is how
                         # ``rows.assistant_stop_notice`` reads the same turn:
@@ -4035,7 +4084,12 @@ class AgentLoop:
                         )
                     elif assistant.tool_calls:
                         async for event in self._execute_tool_calls(
-                            assistant.tool_calls, context, config, signal, tool_results
+                            assistant.tool_calls,
+                            context,
+                            config,
+                            signal,
+                            tool_results,
+                            injected_intents=injected_intents,
                         ):
                             yield event
                         await self._append_results(
@@ -4198,7 +4252,14 @@ class AgentLoop:
                         message=public_turn_message,
                         tool_results=public_tool_results,
                     )
-                    fingerprint = _error_batch_fingerprint(assistant.tool_calls, tool_results)
+                    progress = no_progress.observe_batch(
+                        assistant.tool_calls,
+                        tool_results,
+                        injected_intents,
+                        check_unchanged=config.final_response_gate is not None
+                        and not contract_advised,
+                    )
+                    fingerprint = progress.error_fingerprint
                     repeated_error_batches = (
                         repeated_error_batches + 1
                         if fingerprint is not None and fingerprint == last_error_batch
@@ -4245,31 +4306,21 @@ class AgentLoop:
                         new_messages.append(recovery)
                         yield _notice(_nt.repeated_tool_errors(), kind="warning")
 
-                    # Inspect executed calls across batch boundaries: a model
-                    # may emit a cycle as one batch or as several turns.
-                    recovery_needed = False
-                    if len(assistant.tool_calls) != len(tool_results):
-                        no_progress.reset()
-                    else:
-                        for call, result in zip(assistant.tool_calls, tool_results):
-                            period, repetitions = no_progress.observe(call, result)
-                            if repetitions >= NO_PROGRESS_LIMIT:
-                                yield AgentEndEvent(
-                                    messages=new_messages,
-                                    error=(
-                                        "No progress: repeated tool action or short cycle "
-                                        f"(period {period}) produced unchanged arguments "
-                                        f"and results for {repetitions} repetitions. "
-                                        "The harness stopped this repetition; re-read the "
-                                        "current state and take a different approach."
-                                    ),
-                                    generation=generation,
-                                )
-                                return
-                            if repetitions >= NO_PROGRESS_WARNING and not no_progress.warned:
-                                no_progress.warned = True
-                                recovery_needed = True
-                    if recovery_needed and no_progress_recoveries < MAX_NO_PROGRESS_RECOVERIES:
+                    if progress.limit is not None:
+                        period, repetitions = progress.limit
+                        yield AgentEndEvent(
+                            messages=new_messages,
+                            error=(
+                                "No progress: repeated tool action or short cycle "
+                                f"(period {period}) produced unchanged arguments "
+                                f"and results for {repetitions} repetitions. "
+                                "The harness stopped this repetition; re-read the "
+                                "current state and take a different approach."
+                            ),
+                            generation=generation,
+                        )
+                        return
+                    if progress.warn and no_progress_recoveries < MAX_NO_PROGRESS_RECOVERIES:
                         no_progress_recoveries += 1
                         recovery = Message.user(NO_PROGRESS_RECOVERY_PROMPT)
                         context.messages.append(recovery)
@@ -4297,6 +4348,18 @@ class AgentLoop:
                         )
                     )
                     has_more_tool_calls = bool(assistant.tool_calls) and not context.quiet_candidate
+                    if has_more_tool_calls and progress.unchanged:
+                        from local_operator.compaction.cutpoint import (
+                            RENDERED_INJECTION_KEY,
+                        )
+
+                        contract_advised = True
+                        advisory = Message.user(
+                            _chrome_prompts.UNCHANGED_BATCH_OBSERVATION,
+                            provider_payload={RENDERED_INJECTION_KEY: True},
+                        )
+                        context.messages.append(advisory)
+                        new_messages.append(advisory)
                     if has_more_tool_calls and config.on_turn_end is not None:
                         # The boundary hook fires only when the loop will
                         # CONTINUE — a terminal boundary is the post-turn
@@ -5851,6 +5914,7 @@ class AgentLoop:
         config: LoopConfig,
         signal: AbortSignal | None,
         results: list[ToolResult],
+        injected_intents: list[bool] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Resolve, validate and schedule one batch of calls.
 
@@ -5906,6 +5970,12 @@ class AgentLoop:
             seen_ids.add(call.id)
             plan.append(await self._plan_call(call, context, config))
         for index, item in enumerate(plan):
+            if injected_intents is not None:
+                # Resolve once: fallback tools need not be in context.tools, and
+                # execution can change the tool menu before results are observed.
+                injected_intents.append(
+                    item.tool is not None and intent_is_injected(item.tool.parameters)
+                )
             item.quiet_root_id = item.call.id
             item.quiet_final_root = index == len(plan) - 1
         # Announce the batch's never-run verdicts BEFORE anything executes.
