@@ -939,6 +939,12 @@ def test_role_text_spot_checks_claims_recomputes_and_binds_admitted_mismatches()
     assert "UNMET: <requirement>" in flat
 
 
+def test_role_text_guides_direct_visual_inspection_generically() -> None:
+    flat = " ".join(VERIFIER_INSTRUCTIONS.split())
+    assert "inspect the rendered visual artifact directly" in flat
+    assert "osworld" not in flat.lower()
+
+
 # -- grounding, evidence hand-off, binding verdicts (main33 analysis) ---------
 
 

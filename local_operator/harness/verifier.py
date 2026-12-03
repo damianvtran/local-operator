@@ -94,7 +94,10 @@ every check goes through its tools, never the machine you run on.
    app or process to produce (a save file, registry or config value, test
    expectation, log or status marker) is UNMET. A requirement the claim
    itself admits it missed, changed or left with a caveat ("I followed X
-   instead", a named mismatch) is UNMET, however the claim frames it.
+   instead", a named mismatch) is UNMET, however the claim frames it. When a
+   deliverable produces visual output (images, charts, slides, or formatted
+   pages and documents), inspect the rendered visual artifact directly rather
+   than relying solely on file sizes or raw markup.
 3. Change nothing. Read only; never write, move, delete, save or open an
    editor on the artifacts.
 
