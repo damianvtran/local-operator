@@ -23,6 +23,9 @@ from local_operator.evaluation.guest_worker import (
     MAX_RECOVERABLE_ERROR_RETRIES,
     GuestWorkerConfig,
     UsdSpendAdmission,
+    _is_context_recoverable_error,
+    _is_permanent_error,
+    _is_transient_upstream_error,
     _seed_config_dir,
     build_kickoff_prompt,
     build_local_verifier_inspector,
@@ -1128,8 +1131,8 @@ class TestGuestWorkerExecution:
                         messages=[],
                         error=(
                             "invalid request (HTTP 404): No endpoints found. Every candidate "
-                            "endpoint was removed during routing: Filter by Context Length "
-                            "removed all"
+                            "endpoint was removed during routing: Filter by Image Support "
+                            "removed 1 endpoint; Filter by Context Length removed all"
                         ),
                     )
                 )
@@ -1277,3 +1280,214 @@ class TestGuestWorkerExecution:
         assert outcome["final_text"] == "Completed after 429 retry"
         assert len(fake.prompts) == 2
         assert len(fake.verify_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_permanent_errors_never_retry_even_after_compaction(self, tmp_path: Path) -> None:
+        """MAJOR-1: Permanent errors (401/402/403/invalid-key/billing/refusal) must
+        NEVER retry even when compaction succeeds during or after the failing turn."""
+        from local_operator.providers.failover import ProviderError
+
+        permanent_errors = [
+            str(ProviderError(401, "Invalid API key")),
+            str(ProviderError(402, "Insufficient credits")),
+            str(ProviderError(403, "Key limit exceeded / quota exceeded")),
+            str(ProviderError(400, "Input text data may contain inappropriate content")),
+        ]
+        for idx, err_text in enumerate(permanent_errors):
+
+            def on_prompt(
+                sess: FakeSession,
+                text: str,
+                images: Sequence[ImageContent] | None,
+                *,
+                _err: str = err_text,
+            ) -> None:
+                del text, images
+                # Mid-turn compaction + post-error compaction + wire change still must not retry.
+                sess.emit_event(CompactionEndEvent(reason="mid-turn", success=True))
+                sess._wire_budget_override = 10_000_000
+                sess.emit_event(AgentEndEvent(messages=[], error=_err))
+                sess.emit_event(CompactionEndEvent(reason="context-window", success=True))
+
+            fake = FakeSession(
+                on_prompt=on_prompt,
+                on_verify=lambda **_: pytest.fail("verifier must not run on permanent error"),
+            )
+
+            @asynccontextmanager
+            async def opener(
+                spec: SessionSpec,
+                *,
+                roots: SessionRoots,
+                mode: str = "own",
+                _fake: FakeSession = fake,
+            ):
+                del spec, roots, mode
+                yield _fake
+
+            cfg = _base_config(
+                tmp_path / f"perm-{idx}", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+            )
+            outcome = await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+            assert outcome["status"] == "failed", err_text
+            assert len(fake.prompts) == 1, f"permanent error retried: {err_text}"
+
+    @pytest.mark.asyncio
+    async def test_mid_turn_compaction_before_context_error_does_not_retry_without_post_recovery(
+        self, tmp_path: Path
+    ) -> None:
+        """MAJOR-1: A mid-turn compaction BEFORE a failing AgentEndEvent does not
+        count as post-error recovery when nothing shrank after the error."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_event(CompactionEndEvent(reason="mid-turn", success=True))
+            sess.emit_event(
+                AgentEndEvent(
+                    messages=[],
+                    error="invalid request (HTTP 400): maximum context length is 128000",
+                )
+            )
+            sess.emit_event(CompactionEndEvent(reason="context-window", success=False))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier must not run on unrecovered overflow"),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "midturn", verifier_rounds=1, recoverable_retry_backoff_s=0.0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "failed"
+        assert len(fake.prompts) == 1
+
+    def test_transient_and_permanent_error_classifiers_reject_permanent_4xx(self) -> None:
+        """MAJOR-2: Rendered permanent HTTP 400/401/402/403/404 errors (including
+        ProviderError(403, quota) rendered as 'rate limit or quota exceeded (HTTP 403)')
+        must NEVER match _is_transient_upstream_error."""
+        from local_operator.providers.failover import ProviderError
+
+        non_transient = [
+            str(ProviderError(403, "Key limit exceeded / quota exceeded")),
+            str(ProviderError(403, "Quota exceeded for project", retry_after_ms=5000)),
+            str(ProviderError(401, "Invalid API key for rate_limit tier")),
+            str(ProviderError(402, "Insufficient credits")),
+            str(ProviderError(400, "Insufficient quota on account")),
+            str(ProviderError(400, "Unknown parameter: rate_limit")),
+            str(ProviderError(404, "No endpoints found for rate_limit model")),
+            str(ProviderError(429, "Insufficient quota — check your plan and billing details")),
+            "No progress: bash returned the same errors for 6 unchanged tool batches.",
+        ]
+        for err_text in non_transient:
+            assert not _is_transient_upstream_error(err_text), err_text
+            assert not _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+        assert _is_permanent_error(str(ProviderError(403, "Key limit exceeded / quota exceeded")))
+        assert _is_permanent_error(str(ProviderError(401, "Invalid API key")))
+        assert _is_permanent_error(str(ProviderError(402, "Insufficient credits")))
+        assert not _is_context_recoverable_error(str(ProviderError(401, "Invalid API key")))
+        assert not _is_context_recoverable_error(
+            str(ProviderError(403, "Key limit exceeded / quota exceeded"))
+        )
+        assert _is_context_recoverable_error(
+            str(ProviderError(400, "maximum context length is 128000"))
+        )
+        assert _is_context_recoverable_error(str(ProviderError(413, "too big")))
+        assert _is_context_recoverable_error(str(ProviderError(400, "Could not process image")))
+
+        transient = [
+            str(ProviderError(429, "temporarily rate-limited upstream")),
+            str(ProviderError(429, "Too many requests", retry_after_ms=3000)),
+            str(ProviderError(500, "Internal server error")),
+            str(ProviderError(502, "Bad gateway")),
+            str(ProviderError(503, "Service unavailable")),
+            str(ProviderError(504, "Gateway timeout")),
+            str(ProviderError(529, "Overloaded")),
+            str(ProviderError(None, "ReadTimeout", kind="timeout")),
+            str(ProviderError(None, "RemoteProtocolError: peer closed", kind="transient")),
+        ]
+        for err_text in transient:
+            assert _is_transient_upstream_error(err_text), err_text
+            assert _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+    @pytest.mark.asyncio
+    async def test_exhausted_spend_admission_skips_retry_backoff_and_continuation(
+        self, tmp_path: Path
+    ) -> None:
+        """MINOR-1: When spend is already exhausted at the end of a failing turn,
+        _prompt_with_recovery must bail immediately with zero backoff sleep and
+        zero continuation prompt."""
+        import time
+
+        admission = UsdSpendAdmission(0.50, model_label="anthropic/claude-sonnet-4-6")
+        assert not admission.is_exhausted()
+        finish = admission.admit("r-cap")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="r-cap",
+                usage=Usage(input_tokens=100, output_tokens=50, usd_cost=0.50),
+                usage_reported=True,
+            )
+        )
+        finish()
+        assert admission.is_exhausted()
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="r1",
+                    usage=Usage(input_tokens=100, output_tokens=50, usd_cost=1.00),
+                    usage_reported=True,
+                )
+            )
+            sess.emit_event(
+                AgentEndEvent(
+                    messages=[],
+                    error="rate limit or quota exceeded (HTTP 429): temporarily rate-limited",
+                )
+            )
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier must not run when budget is exhausted"),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "exhausted",
+            max_usd=0.50,
+            verifier_rounds=1,
+            recoverable_retry_backoff_s=15.0,
+        )
+        started = time.monotonic()
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"slept retry backoff despite exhausted budget: {elapsed:.2f}s"
+        assert len(fake.prompts) == 1
+        assert outcome["status"] == "budget_cap"
+        assert outcome["terminal_reason"] == "budget-cap"

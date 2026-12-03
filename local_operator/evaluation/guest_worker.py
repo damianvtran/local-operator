@@ -97,6 +97,15 @@ from local_operator.harness.verifier_evidence import (
 from local_operator.headless_print import printable_event
 from local_operator.mcp.tool_bridge import create_mcp_tool_name
 from local_operator.model.costs import _recorded_cost, cost_summary, turn_cost
+from local_operator.providers.failover import (
+    is_context_overflow,
+    is_image_rejection,
+    is_input_refusal,
+    is_rendered_auth_error,
+    is_rendered_out_of_credits_error,
+    is_request_too_large,
+    names_content_verdict,
+)
 from local_operator.redaction_shapes import is_credential_name, scrub_secrets
 from local_operator.session.compression import ArchiveError, has_transcript, iter_lines
 from local_operator.session.request_observation import RequestFinalObservation
@@ -162,18 +171,68 @@ _TRANSIENT_ERROR_CONTINUATION_PROMPT = (
     "completing the task from where you left off."
 )
 
-#: Substrings on ``AgentEndEvent.error`` that indicate a transient upstream
-#: rate-limit or gateway failure worth a bounded backoff continuation.
+#: Rendered HTTP 401/402/403 status tags that represent permanent auth/billing
+#: failures and must never be retried under any recovery path.
+_PERMANENT_AUTH_BILLING_HTTP_RE = re.compile(r"\bhttp\s+(?:401|402|403)\b", re.IGNORECASE)
+
+#: Rendered HTTP 4xx status tags that are NEVER transient upstream errors.
+#: (400/404/413/422 may still be context/size/image-recoverable via
+#: :func:`_is_context_recoverable_error`, so they are excluded only here.)
+_NON_TRANSIENT_4XX_HTTP_RE = re.compile(
+    r"\bhttp\s+(?:400|401|402|403|404|413|422)\b", re.IGNORECASE
+)
+_OTHER_NON_TRANSIENT_4XX_RE = re.compile(r"\bhttp\s+4(?!08\b|29\b)\d\d\b", re.IGNORECASE)
+
+#: Explicit transient HTTP statuses rendered by ``ProviderError.__str__``.
+_TRANSIENT_HTTP_RE = re.compile(r"\bhttp\s+(?:429|500|502|503|504|529)\b", re.IGNORECASE)
+
+#: Rendered non-retryable kind prefixes from ``ProviderError.__str__``.
+_NON_TRANSIENT_KIND_PREFIXES: tuple[str, ...] = (
+    "authentication failed",
+    "out of credits",
+    "invalid request",
+    "aborted",
+)
+
+#: Permanent auth/billing/refusal/no-progress phrases that must never retry,
+#: even when compaction succeeded during or at the end of the turn.
+_PERMANENT_ERROR_MARKERS: tuple[str, ...] = (
+    "no api key configured",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "authentication failed",
+    "out of credits",
+    "insufficient credits",
+    "insufficient_quota",
+    "insufficient quota",
+    "billing hard limit",
+    "billing_hard_limit",
+    "credit balance is too low",
+    "payment required",
+    "spending limit",
+    "account is deactivated",
+    "key limit exceeded",
+    "permission denied",
+    "no progress:",
+)
+
+#: Unstatused transient provider, transport, or stream-disconnect phrases
+#: consulted only after permanent errors and non-transient 4xx statuses are
+#: ruled out.
 _TRANSIENT_UPSTREAM_ERROR_MARKERS: tuple[str, ...] = (
-    "http 429",
+    "transient provider error",
+    "provider timeout",
+    "temporarily rate-limited",
+    "stream disconnected",
+    "connection reset",
+    "remoteprotocolerror",
+    "readtimeout",
+    "connecttimeout",
+    "server disconnected",
+    "overloaded",
     "rate limit",
     "rate_limit",
-    "temporarily rate-limited",
-    "http 502",
-    "http 503",
-    "http 504",
-    "overloaded",
-    "transient provider error",
 )
 
 #: Non-credential desktop and Python runtime variables forwarded to the stdio
@@ -596,6 +655,14 @@ class UsdSpendAdmission:
     def cap_micros(self) -> int:
         return int(self.allowance.value)
 
+    def is_exhausted(self) -> bool:
+        """Whether spend admission is already exhausted before the next ``admit()``."""
+        return (
+            self.stop is not None
+            or not self._cost_known
+            or self._recorded_micros >= self.cap_micros
+        )
+
     def admit(self, request_id: str) -> Callable[[], None]:
         if self.stop is not None:
             raise RequestAdmissionRefused(self.stop.reason)
@@ -801,15 +868,66 @@ def _turn_ended_cleanly(event: AgentEndEvent | None) -> bool:
     return reason not in {"aborted", "error", "cancelled", "budget"}
 
 
-def _is_transient_upstream_error(event: AgentEndEvent | None) -> bool:
-    """Whether ``event`` carries a transient rate-limit or upstream server error."""
-    if event is None:
+def _extract_error_text(event_or_error: AgentEndEvent | str | None) -> str:
+    """Return the rendered error string from an ``AgentEndEvent`` or raw text."""
+    if event_or_error is None:
+        return ""
+    if isinstance(event_or_error, str):
+        return event_or_error
+    err = getattr(event_or_error, "error", None)
+    return err if isinstance(err, str) else ""
+
+
+def _is_permanent_error(event_or_error: AgentEndEvent | str | None) -> bool:
+    """Whether an error is a permanent auth/billing/refusal/no-progress failure.
+
+    Permanent failures must NEVER be retried via ``context_recovered`` or
+    ``transient_upstream``, even when local compaction succeeded during or
+    after the failing turn.
+    """
+    err = _extract_error_text(event_or_error)
+    if not err:
         return False
-    err = getattr(event, "error", None)
-    if not isinstance(err, str) or not err:
+    if (
+        is_rendered_auth_error(err)
+        or is_rendered_out_of_credits_error(err)
+        or is_input_refusal(err)
+        or names_content_verdict(err)
+    ):
+        return True
+    if _PERMANENT_AUTH_BILLING_HTTP_RE.search(err) is not None:
+        return True
+    lowered = err.lower()
+    return any(marker in lowered for marker in _PERMANENT_ERROR_MARKERS)
+
+
+def _is_context_recoverable_error(event_or_error: AgentEndEvent | str | None) -> bool:
+    """Whether an error is a size/context/image refusal that shrinking context can cure."""
+    err = _extract_error_text(event_or_error)
+    if not err or _is_permanent_error(err):
+        return False
+    return is_request_too_large(err) or is_image_rejection(err) or is_context_overflow(err)
+
+
+def _is_transient_upstream_error(event_or_error: AgentEndEvent | str | None) -> bool:
+    """Whether an error is a transient rate-limit, 5xx, or transport failure.
+
+    Explicitly excludes permanent auth/billing/refusal errors and all permanent
+    HTTP 4xx statuses (400/401/402/403/404/413/422, etc.) so rendered quota or
+    request errors such as ``rate limit or quota exceeded (HTTP 403): ...`` are
+    never misclassified as transient.
+    """
+    err = _extract_error_text(event_or_error)
+    if not err or _is_permanent_error(err):
         return False
     lowered = err.lower()
-    if "http 402" in lowered or "out of credits" in lowered:
+    if any(lowered.startswith(prefix) for prefix in _NON_TRANSIENT_KIND_PREFIXES):
+        return False
+    if _NON_TRANSIENT_4XX_HTTP_RE.search(err) is not None:
+        return False
+    if _TRANSIENT_HTTP_RE.search(err) is not None:
+        return True
+    if _OTHER_NON_TRANSIENT_4XX_RE.search(err) is not None:
         return False
     return any(marker in lowered for marker in _TRANSIENT_UPSTREAM_ERROR_MARKERS)
 
@@ -1233,7 +1351,7 @@ async def run_guest_worker(
     verifier_transcript_dirs: dict[str, str] = {}
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
-    compaction_success_count = 0
+    compaction_after_error = False
     wall_fired = False
     status = "completed"
     terminal_reason = "completed"
@@ -1282,7 +1400,7 @@ async def run_guest_worker(
         try:
 
             def _on_event(event: AgentEvent) -> None:
-                nonlocal final_text, last_agent_end, compaction_success_count
+                nonlocal final_text, last_agent_end, compaction_after_error
                 if (
                     isinstance(event, MessageEndEvent)
                     and getattr(event.message, "role", None) == "assistant"
@@ -1292,6 +1410,9 @@ async def run_guest_worker(
                         final_text = text
                 elif isinstance(event, AgentEndEvent):
                     last_agent_end = event
+                    # Only compactions completing AFTER the failing AgentEndEvent
+                    # count as post-error recovery for this turn.
+                    compaction_after_error = False
                     for msg in reversed(getattr(event, "messages", None) or ()):
                         if getattr(msg, "role", None) == "assistant":
                             text = _message_text(msg)
@@ -1302,7 +1423,11 @@ async def run_guest_worker(
                     isinstance(event, CompactionEndEvent)
                     or getattr(event, "type", None) == "compaction_end"
                 ) and bool(getattr(event, "success", False)):
-                    compaction_success_count += 1
+                    if (
+                        last_agent_end is not None
+                        and _extract_stop_reason(last_agent_end) == "error"
+                    ):
+                        compaction_after_error = True
                 try:
                     projected = printable_event(event)
                 except Exception:  # noqa: BLE001 — never fail a run on event projection
@@ -1350,15 +1475,16 @@ async def run_guest_worker(
                 images: Sequence[ImageContent] | None = None,
             ) -> None:
                 """Send a prompt, continuing up to ``MAX_RECOVERABLE_ERROR_RETRIES`` times
-                when a turn fails and the session automatically compacted or tightened its
-                wire/image budget."""
-                nonlocal last_agent_end
+                when a turn fails on a recoverable size/context/image error where the
+                session compacted after the error or tightened its wire/image budget, or
+                on a transient upstream error."""
+                nonlocal last_agent_end, compaction_after_error
                 current_text = prompt_text
                 current_images = list(images) if images is not None else None
                 retries = 0
                 while True:
                     last_agent_end = None
-                    compactions_before = compaction_success_count
+                    compaction_after_error = False
                     wire_budget_before = getattr(session, "_wire_budget_override", None)
                     images_rejected_before = bool(getattr(session, "_images_rejected", False))
                     await session.prompt(current_text, images=current_images)
@@ -1371,14 +1497,16 @@ async def run_guest_worker(
                         or retries >= MAX_RECOVERABLE_ERROR_RETRIES
                     ):
                         return
+                    if _is_permanent_error(last_agent_end):
+                        return
                     wire_budget_after = getattr(session, "_wire_budget_override", None)
                     images_rejected_after = bool(getattr(session, "_images_rejected", False))
-                    context_recovered = (
-                        compaction_success_count > compactions_before
-                        or (
-                            wire_budget_after is not None
-                            and wire_budget_after != wire_budget_before
-                        )
+                    wire_budget_tightened = wire_budget_after is not None and (
+                        wire_budget_before is None or wire_budget_after < wire_budget_before
+                    )
+                    context_recovered = _is_context_recoverable_error(last_agent_end) and (
+                        compaction_after_error
+                        or wire_budget_tightened
                         or (images_rejected_after and not images_rejected_before)
                     )
                     transient_upstream = not context_recovered and _is_transient_upstream_error(
@@ -1386,16 +1514,20 @@ async def run_guest_worker(
                     )
                     if not context_recovered and not transient_upstream:
                         return
+                    if admission is not None and admission.is_exhausted():
+                        # Bail out before sleeping backoff or issuing another prompt;
+                        # admit() latches SpendStop and raises RequestAdmissionRefused.
+                        admission.admit(f"recovery-preflight-{retries}")
+                        return
                     if transient_upstream:
                         remaining_wall = max(0.0, deadline - time.monotonic())
                         backoff_s = min(float(config.recoverable_retry_backoff_s), remaining_wall)
                         if backoff_s > 0.0:
                             await asyncio.sleep(backoff_s)
-                        if (
-                            wall_fired
-                            or time.monotonic() >= deadline
-                            or (admission is not None and admission.stop is not None)
-                        ):
+                        if wall_fired or time.monotonic() >= deadline:
+                            return
+                        if admission is not None and admission.is_exhausted():
+                            admission.admit(f"recovery-post-sleep-{retries}")
                             return
                         current_text = _TRANSIENT_ERROR_CONTINUATION_PROMPT
                     else:

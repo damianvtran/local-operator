@@ -647,6 +647,15 @@ def is_model_routing_flap(exc: "ProviderError", spec: "ModelSpec") -> bool:
     if f"{spec.provider}/{spec.model_id}" not in _SERVED_SELECTORS:
         return False
     lowered = (exc.message or "").lower()
+    # Deterministic per-request refusals (OpenRouter routing filter elimination,
+    # request-too-large, image rejection) never clear by re-sending identical bytes;
+    # fail fast so Session._recover_if_request_too_large / degrade runs immediately.
+    if (
+        _ROUTING_EXHAUSTION_MARKER in lowered
+        or is_request_too_large(exc)
+        or is_image_rejection(exc)
+    ):
+        return False
     return any(marker in lowered for marker in _MODEL_ROUTING_FLAP_MARKERS)
 
 
@@ -1248,19 +1257,31 @@ _REQUEST_TOO_LARGE_MARKERS = (
     "payload too large",
 )
 
-#: OpenRouter's routing-exhaustion sentinel paired with a size/context filter.
-#: On long multimodal sessions carrying many frames and high context, OpenRouter
-#: returns HTTP 404 (``kind="request"``) listing the routing filters that
-#: eliminated every endpoint (e.g. ``Filter by Image Support removed ...; Filter
-#: by Context Length removed ...``). Requiring BOTH the routing sentinel AND one
-#: of these size/context filters keeps a pure text-only modality refusal (where
-#: only ``Filter by Image Support`` fired) out of this predicate.
+#: OpenRouter's routing-exhaustion sentinel paired with a payload or multimodal
+#: size filter. On long multimodal sessions carrying many frames and high
+#: context, OpenRouter returns HTTP 404 (``kind="request"``) listing the routing
+#: filters that eliminated every endpoint (e.g. ``Filter by Image Support
+#: removed ...; Filter by Context Length removed ...``).
+#:
+#: Direct payload/image-size filters match unconditionally alongside the
+#: sentinel. Context/token filters require ``Filter by Image`` alongside them so
+#: pure text+document sessions hitting ``Filter by Context Length`` still fall
+#: through ``Session._recover_if_request_too_large`` to
+#: ``Session._degrade_largest_document_for_context`` instead of triggering image
+#: shedding on a zero-image session. Pure modality refusals (``Filter by Image
+#: Support`` alone) and non-size filters (``Filter by Max Price``) stay excluded.
 _ROUTING_EXHAUSTION_MARKER = "every candidate endpoint was removed during routing"
-_ROUTING_SIZE_FILTER_MARKERS = (
-    "filter by context length",
-    "filter by max",
-    "filter by request",
+_ROUTING_IMAGE_FILTER_MARKER = "filter by image"
+_ROUTING_PAYLOAD_SIZE_FILTER_MARKERS = (
+    "filter by max images",
+    "filter by request size",
     "filter by payload",
+)
+_ROUTING_CONTEXT_FILTER_MARKERS = (
+    "filter by context length",
+    "filter by max prompt",
+    "filter by max tokens",
+    "filter by max context",
 )
 
 
@@ -1302,10 +1323,45 @@ def is_request_too_large(error: BaseException | str) -> bool:
         haystack = text.lower()
         if not haystack.startswith(_KIND_LABELS["request"]):
             return False
+        # Match rendered HTTP 413 from ``ProviderError.__str__`` so exception
+        # and rendered forms agree by construction (never bare "413" in body).
+        if haystack.startswith(f"{_KIND_LABELS['request']} (http 413)") or haystack.startswith(
+            f"{_KIND_LABELS['request']} (http 413,"
+        ):
+            return True
     if any(marker in haystack for marker in _REQUEST_TOO_LARGE_MARKERS):
         return True
+    if _ROUTING_EXHAUSTION_MARKER not in haystack:
+        return False
+    if any(marker in haystack for marker in _ROUTING_PAYLOAD_SIZE_FILTER_MARKERS):
+        return True
+    return _ROUTING_IMAGE_FILTER_MARKER in haystack and any(
+        marker in haystack for marker in _ROUTING_CONTEXT_FILTER_MARKERS
+    )
+
+
+def is_context_overflow(error: BaseException | str) -> bool:
+    """Did the provider refuse the request because it exceeded the context window?
+
+    Mirrors :func:`is_request_too_large` and ``Session._degrade_largest_document_for_context``:
+    accepts either :class:`ProviderError` or its rendered form, gated strictly on
+    ``kind == "request"`` (never auth, billing, quota, or 5xx errors).
+    """
+    from local_operator.incidents import CONTEXT_LENGTH_MARKERS
+
+    if isinstance(error, ProviderError):
+        if error.kind != "request":
+            return False
+        haystack = error.message.lower()
+    else:
+        text = error if isinstance(error, str) else str(error)
+        haystack = text.lower()
+        if not haystack.startswith(_KIND_LABELS["request"]):
+            return False
+    if any(marker in haystack for marker in CONTEXT_LENGTH_MARKERS):
+        return True
     return _ROUTING_EXHAUSTION_MARKER in haystack and any(
-        marker in haystack for marker in _ROUTING_SIZE_FILTER_MARKERS
+        marker in haystack for marker in _ROUTING_CONTEXT_FILTER_MARKERS
     )
 
 
