@@ -307,11 +307,11 @@ SANDBOX_PROBE = _sandbox_probe(_BWRAP_USERNS)
 SANDBOX_PROBE_FALLBACK = _sandbox_probe(_BWRAP_PRIVILEGED)
 
 #: Read-only guest snippet for ``inspect_command(image_path=...)``. Validates
-#: regular-file status before and after ``open`` (preventing FIFO hangs and
-#: TOCTOU swaps), enforces the 20 MiB file bound and image magic bytes
-#: (PNG/JPEG/GIF/WebP), optionally downscales large files in memory to fit the
-#: 64 KiB per-RPC stdout cap in a few chunks, and prints one deterministic
-#: ``OK:<total>:<sha256[:16]>:<base64_chunk>`` line.
+#: regular-file status before and after non-blocking ``os.open`` (preventing
+#: FIFO hangs and TOCTOU swaps), enforces the 20 MiB file bound and image magic
+#: bytes (PNG/JPEG/GIF/WebP), optionally downscales large files in memory to
+#: fit the 64 KiB per-RPC stdout cap in a few chunks, and prints one
+#: deterministic ``OK:<total>:<sha256[:16]>:<base64_chunk>`` line.
 _READ_IMAGE_SCRIPT = (
     "import base64,hashlib,io,os,stat,sys\n"
     "p=os.path.expanduser(sys.argv[1])\n"
@@ -332,13 +332,20 @@ _READ_IMAGE_SCRIPT = (
     "if st.st_size>lim:\n"
     " print(f'ERR:TOO_LARGE:{st.st_size}');sys.exit(0)\n"
     "try:\n"
-    " with open(p,'rb') as f:\n"
-    "  fst=os.fstat(f.fileno())\n"
+    " fd=os.open(p,os.O_RDONLY|getattr(os,'O_NONBLOCK',0))\n"
+    " try:\n"
+    "  fst=os.fstat(fd)\n"
     "  if not stat.S_ISREG(fst.st_mode):\n"
     "   print('ERR:NOT_REGULAR');sys.exit(0)\n"
     "  if fst.st_size>lim:\n"
     "   print(f'ERR:TOO_LARGE:{fst.st_size}');sys.exit(0)\n"
+    "  f=os.fdopen(fd,'rb')\n"
+    " except BaseException:\n"
+    "  os.close(fd);raise\n"
+    " with f:\n"
     "  data=f.read(lim+1)\n"
+    "except FileNotFoundError:\n"
+    " print('ERR:NOT_FOUND');sys.exit(0)\n"
     "except PermissionError:\n"
     " print('ERR:PERMISSION');sys.exit(0)\n"
     "except OSError as e:\n"
@@ -525,6 +532,9 @@ class VerifierInspector:
         self._reported: set[str] = set()
         self._inflight: set[asyncio.Task[Any]] = set()
         self._deadline: float | None = None
+        # Preserved across ``drain()`` so ``finalize_round()`` still enforces
+        # the round's envelope after ``drain()`` clears ``_deadline``.
+        self._round_deadline: float | None = None
         # Set from this round's verified observation, never from model paths.
         self.evidence: VerifierEvidence | None = None
 
@@ -536,6 +546,7 @@ class VerifierInspector:
         (``time.monotonic()``)."""
 
         self._deadline = deadline
+        self._round_deadline = deadline
 
     async def _guest(self, command: str, timeout: float) -> Any:
         """One guest call: clipped to the deadline, tracked, never cancelled."""
@@ -618,12 +629,18 @@ class VerifierInspector:
                 if ok:
                     chosen_wrapper = _BWRAP_USERNS
                     chosen_variant = "userns"
-                elif exit_code not in (0, 3):
+                elif (
+                    exit_code is not None
+                    and exit_code not in (0, 3)
+                    and not getattr(result, "timed_out", False)
+                ):
                     # ``exit_code == 3`` means ``bwrap`` is absent; ``0`` means
                     # it ran but failed behavioral enforcement (WRITABLE /
-                    # PID-SHARED / SOCKET-VISIBLE). Any other failure (e.g.
-                    # exit 1/2 when unprivileged userns is blocked) tries the
-                    # privileged wrapper within the remaining probe budget.
+                    # PID-SHARED / SOCKET-VISIBLE); ``None`` or ``timed_out``
+                    # means the probe itself timed out or errored before a shell
+                    # exit code. Any other exit (e.g. 1/2 when unprivileged
+                    # userns is blocked) tries the privileged wrapper within the
+                    # remaining probe budget.
                     remaining = float(INSPECT_MAX_TIMEOUT_S) - (time.monotonic() - probe_start)
                     if remaining >= 1.0:
                         row["fallback_attempted"] = True
@@ -668,13 +685,17 @@ class VerifierInspector:
             except Exception:  # noqa: BLE001
                 self._window_start[round_] = "0"
 
-    async def _sweep_since(self, start: str) -> list[str] | None:
+    async def _sweep_since(
+        self, start: str, *, timeout: float = float(INSPECT_MAX_TIMEOUT_S)
+    ) -> list[str] | None:
         sweep = (
             f'find "$HOME" /tmp -xdev -type f -newermt @{start} 2>/dev/null '
             "| grep -v -E '/\\.cache/|/\\.lop-ro-probe' | head -n 50"
         )
         try:
-            result = await self._guest(sweep, float(INSPECT_MAX_TIMEOUT_S))
+            result = await self._guest(sweep, timeout)
+        except _NoTimeLeft:
+            raise
         except Exception:  # noqa: BLE001 -- recorded as an unknown, never "clean"
             return None
         changed = [line for line in (result.stdout or "").splitlines() if line.strip()]
@@ -682,35 +703,7 @@ class VerifierInspector:
         self._reported.update(fresh)
         return fresh
 
-    async def finalize_round(self, round_: int) -> list[str] | None:
-        """Run the single end-of-round audit sweep when ``audit`` mode ran.
-
-        Invoked once after :meth:`drain` at the end of a verification round so
-        ``audit`` mode pays one ``find`` RPC per round instead of one after
-        every ``inspect_command``. Idempotent: consumes the round's timestamp
-        so a second call for the same round is a no-op.
-        """
-
-        if self.mode != "audit":
-            return None
-        start = self._window_start.pop(round_, None)
-        if start is None:
-            return None
-        if self._inflight:
-            if self._record is not None:
-                self._record(
-                    "verifier_audit_sweep",
-                    {
-                        "job_id": self._job_id(),
-                        "round": round_,
-                        "readonly_enforcement": "audit",
-                        "changed_files": None,
-                        "mutation_detected": None,
-                        "skipped": "detached-in-flight",
-                    },
-                )
-            return None
-        changed = await self._sweep_since(start)
+    def _emit_audit_sweep_skipped(self, round_: int, reason: str) -> None:
         if self._record is not None:
             self._record(
                 "verifier_audit_sweep",
@@ -718,11 +711,76 @@ class VerifierInspector:
                     "job_id": self._job_id(),
                     "round": round_,
                     "readonly_enforcement": "audit",
-                    "changed_files": changed,
-                    "mutation_detected": None if changed is None else bool(changed),
+                    "changed_files": None,
+                    "mutation_detected": None,
+                    "skipped": reason,
                 },
             )
-        return changed
+
+    async def finalize_round(
+        self, round_: int, *, deadline: float | None = None
+    ) -> list[str] | None:
+        """Run the single end-of-round audit sweep when ``audit`` mode ran.
+
+        Invoked once after :meth:`drain` at the end of a verification round so
+        ``audit`` mode pays one ``find`` RPC per round instead of one after
+        every ``inspect_command``. Idempotent: consumes the round's timestamp
+        so a second call for the same round is a no-op.
+
+        Enforces ``deadline`` (or the round deadline recorded by :meth:`begin`,
+        preserved across :meth:`drain`) so the sweep never extends a finish call
+        past :func:`verifier_envelope_s` / :data:`MCP_FINISH_DEADLINE_S`.
+        """
+
+        effective_deadline = self._round_deadline if deadline is None else deadline
+        try:
+            if self.mode != "audit":
+                return None
+            start = self._window_start.pop(round_, None)
+            if start is None:
+                return None
+            if self._inflight:
+                self._emit_audit_sweep_skipped(round_, "detached-in-flight")
+                return None
+            timeout = float(INSPECT_MAX_TIMEOUT_S)
+            if effective_deadline is not None:
+                room = effective_deadline - time.monotonic() - RUN_COMMAND_SLACK_S
+                if room < 1.0:
+                    self._emit_audit_sweep_skipped(round_, "deadline")
+                    return None
+                timeout = min(timeout, room)
+            # Re-arm ``_deadline`` while the sweep runs so ``_guest`` clips to
+            # the same bound and any caller ``drain()`` after mid-sweep
+            # cancellation bounds its wait to ``effective_deadline``.
+            prev_deadline = self._deadline
+            if effective_deadline is not None:
+                self._deadline = effective_deadline
+            try:
+                changed = await self._sweep_since(start, timeout=timeout)
+            except _NoTimeLeft:
+                self._deadline = prev_deadline
+                self._emit_audit_sweep_skipped(round_, "deadline")
+                return None
+            except BaseException:
+                if not self._inflight:
+                    self._deadline = prev_deadline
+                raise
+            else:
+                self._deadline = prev_deadline
+            if self._record is not None:
+                self._record(
+                    "verifier_audit_sweep",
+                    {
+                        "job_id": self._job_id(),
+                        "round": round_,
+                        "readonly_enforcement": "audit",
+                        "changed_files": changed,
+                        "mutation_detected": None if changed is None else bool(changed),
+                    },
+                )
+            return changed
+        finally:
+            self._round_deadline = None
 
     async def inspect(self, arguments: dict[str, Any]) -> tuple[str, bool]:
         """``(text, is_error)`` of one inspection; see :meth:`inspect_outcome`."""
@@ -961,14 +1019,21 @@ class VerifierInspector:
                     True,
                     True,
                 )
-            if result.exit_code != 0:
+            result_error = str(getattr(result, "error", None) or "").strip()[:300]
+            if result.exit_code != 0 or result_error:
                 stderr_preview = str(getattr(result, "stderr", "") or "").strip()[:300]
-                row.update(exit_code=result.exit_code, error="guest-nonzero", chunks=chunks)
+                row.update(
+                    exit_code=result.exit_code,
+                    error=f"guest-error: {result_error}" if result_error else "guest-nonzero",
+                    chunks=chunks,
+                )
                 self._emit(row)
-                detail = f": {stderr_preview}" if stderr_preview else ""
+                details = [part for part in (result_error, stderr_preview) if part]
+                detail = f": {'; '.join(details)}" if details else ""
+                exit_label = result.exit_code if result.exit_code is not None else "none"
                 return InspectImageOutcome(
                     f"Failed to read visual artifact {image_path!r} "
-                    f"(exit_code={result.exit_code}){detail}.",
+                    f"(exit_code={exit_label}){detail}.",
                     None,
                     True,
                     True,
@@ -1046,6 +1111,24 @@ class VerifierInspector:
             assembled.extend(chunk_bytes)
             if len(assembled) >= expected_total:
                 break
+            # Fail fast once chunk 1 (or any chunk) reveals the remaining wire
+            # bytes cannot fit in the remaining bounded chunk budget (e.g. a
+            # >5.76 MiB file on a guest without Pillow), avoiding up to 127
+            # doomed guest RPCs.
+            if (
+                len(chunk_bytes) <= _IMAGE_CHUNK_BYTES
+                and (expected_total - len(assembled))
+                > (_IMAGE_MAX_CHUNKS - chunks) * _IMAGE_CHUNK_BYTES
+            ):
+                row.update(exit_code=0, error="exceeded-chunk-limit", chunks=chunks)
+                self._emit(row)
+                return InspectImageOutcome(
+                    f"Cannot inspect image {image_path!r}: "
+                    "image exceeded the bounded transfer size.",
+                    None,
+                    True,
+                    True,
+                )
         else:
             row.update(exit_code=0, error="exceeded-chunk-limit", chunks=chunks)
             self._emit(row)

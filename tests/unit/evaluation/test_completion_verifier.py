@@ -1608,3 +1608,247 @@ async def test_inspect_image_path_respects_sandboxed_wrapper(tmp_path: Path) -> 
     assert ran[0] == SANDBOX_PROBE
     assert ran[1].startswith(_BWRAP_USERNS + " /bin/sh -c ")
     assert any(isinstance(b, ImageContent) for b in res.content)
+
+
+@pytest.mark.asyncio
+async def test_finalize_round_respects_round_deadline_after_drain() -> None:
+    """Major #1: ``finalize_round`` preserves the round deadline across
+    ``drain()`` -- skipping the sweep with ``skipped='deadline'`` when room
+    < 1 s, clipping the sweep timeout to ``room`` when tight, and clearing the
+    round deadline afterward so later unbegun calls are not clipped."""
+    import time as time_module
+
+    from local_operator.evaluation.completion_verifier import (
+        INSPECT_MAX_TIMEOUT_S,
+        RUN_COMMAND_SLACK_S,
+    )
+
+    seen: list[tuple[str, float]] = []
+
+    async def run_command(command: str, timeout_s: float) -> Any:
+        seen.append((command, timeout_s))
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        if command == "date +%s":
+            return _command_result(stdout="1700000200\n", stdout_bytes=11)
+        if command.startswith("find "):
+            return _command_result(stdout="/tmp/mutated.txt\n", stdout_bytes=17)
+        return _command_result(stdout="ok\n", stdout_bytes=3)
+
+    current_round = 1
+    events: list[tuple[str, dict[str, Any]]] = []
+    inspector = VerifierInspector(
+        run_command=run_command,
+        window=lambda: current_round,
+        record_event=lambda k, p: events.append((k, p)),
+    )
+    assert await inspector.ensure_mode() == "audit"
+
+    # Round 1: establish window start, then let the round deadline expire
+    # (room < 1 s), drain() clears _deadline, and finalize_round skips RPC.
+    inspector.begin(time_module.monotonic() + RUN_COMMAND_SLACK_S + 5.0)
+    text, is_error = await inspector.inspect({"command": "cat a"})
+    assert not is_error, text
+    inspector.begin(time_module.monotonic() + RUN_COMMAND_SLACK_S + 0.2)
+    assert await inspector.drain() == 0
+    assert await inspector.finalize_round(1) is None
+    assert [c for c, _ in seen if c.startswith("find ")] == []
+    sweep_rows = [p for k, p in events if k == "verifier_audit_sweep"]
+    assert len(sweep_rows) == 1
+    assert sweep_rows[0]["round"] == 1
+    assert sweep_rows[0]["changed_files"] is None
+    assert sweep_rows[0]["mutation_detected"] is None
+    assert sweep_rows[0]["skipped"] == "deadline"
+
+    # Round 2: tight remaining budget (room ~ 4 s < INSPECT_MAX_TIMEOUT_S=30)
+    # clips the sweep command timeout to room even after drain() clears _deadline.
+    current_round = 2
+    inspector.begin(time_module.monotonic() + RUN_COMMAND_SLACK_S + 4.0)
+    text, is_error = await inspector.inspect({"command": "cat b"})
+    assert not is_error, text
+    assert await inspector.drain() == 0
+    changed = await inspector.finalize_round(2)
+    assert changed == ["/tmp/mutated.txt"]
+    find_calls = [(c, t) for c, t in seen if c.startswith("find ")]
+    assert len(find_calls) == 1
+    assert 1.0 <= find_calls[0][1] <= 4.0, find_calls[0]
+
+    # Round 3: finalize_round cleared _round_deadline, so a subsequent direct
+    # round without begin() runs with the full INSPECT_MAX_TIMEOUT_S.
+    current_round = 3
+    text, is_error = await inspector.inspect({"command": "cat c"})
+    assert not is_error, text
+    assert await inspector.finalize_round(3) == []
+    find_calls = [(c, t) for c, t in seen if c.startswith("find ")]
+    assert len(find_calls) == 2
+    assert find_calls[1][1] == float(INSPECT_MAX_TIMEOUT_S)
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_outcome_fails_fast_when_transfer_exceeds_chunk_limit() -> None:
+    """Major #2: when chunk 1 reports a wire ``total`` exceeding the bounded
+    chunk budget (e.g. 6.2 MiB without guest Pillow), ``inspect_image_outcome``
+    fails immediately in 1 RPC instead of running 128 doomed transfers."""
+    import base64
+
+    from local_operator.evaluation.completion_verifier import (
+        _IMAGE_CHUNK_BYTES,
+        _IMAGE_MAX_CHUNKS,
+    )
+
+    oversized_total = _IMAGE_MAX_CHUNKS * _IMAGE_CHUNK_BYTES + 486_385  # ~6.25 MiB
+    chunk_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"x" * (_IMAGE_CHUNK_BYTES - 8)).decode(
+        "ascii"
+    )
+    payload = f"OK:{oversized_total}:0123456789abcdef:{chunk_b64}\n"
+    image_rpcs = 0
+
+    async def fake_guest(command: str, timeout_s: float) -> Any:
+        nonlocal image_rpcs
+        if command == SANDBOX_PROBE:
+            return _command_result(stdout=SANDBOX_TOKEN + "\n", stdout_bytes=18)
+        image_rpcs += 1
+        return _command_result(stdout=payload, stdout_bytes=len(payload))
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    inspector = VerifierInspector(
+        run_command=fake_guest,
+        window=lambda: 1,
+        record_event=lambda k, p: events.append((k, p)),
+    )
+    outcome = await inspector.inspect_image_outcome({"image_path": "/tmp/huge.png"})
+    assert outcome.is_error is True
+    assert outcome.image is None
+    assert "exceeded the bounded transfer size" in outcome.text
+    assert image_rpcs == 1
+    cmd_rows = [p for k, p in events if k == "verifier_command" and not p.get("probe")]
+    assert len(cmd_rows) == 1
+    assert cmd_rows[0]["error"] == "exceeded-chunk-limit"
+    assert cmd_rows[0]["chunks"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_code", "timed_out", "error"),
+    [
+        (None, True, None),
+        (None, False, "adapter transport failed"),
+        (124, True, None),
+    ],
+    ids=["none-timed-out", "none-error", "exit-124-timed-out"],
+)
+async def test_probe_does_not_fallback_on_none_exit_code_or_timeout(
+    exit_code: int | None, timed_out: bool, error: str | None
+) -> None:
+    """Minor #3: ``ensure_mode`` must not waste a fallback probe RPC when the
+    primary probe timed out or returned ``exit_code=None``."""
+    ran: list[str] = []
+
+    async def run_command(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        return _command_result(
+            exit_code=exit_code,
+            timed_out=timed_out,
+            error=error,
+            stdout="",
+            stdout_bytes=0,
+        )
+
+    rows: list[dict[str, Any]] = []
+    inspector = VerifierInspector(
+        run_command=run_command, window=lambda: 1, record_event=lambda _k, p: rows.append(p)
+    )
+    assert await inspector.ensure_mode() == "audit"
+    assert ran == [SANDBOX_PROBE]
+    assert "fallback_attempted" not in rows[0]
+
+
+@pytest.mark.asyncio
+async def test_read_image_script_opens_nonblocking_and_rejects_fifo_without_hanging(
+    tmp_path: Path,
+) -> None:
+    """Minor #4: ``_READ_IMAGE_SCRIPT`` opens with ``O_NONBLOCK`` and checks
+    ``os.fstat(fd)`` before ``os.fdopen``, so even a TOCTOU swap to a FIFO
+    after ``os.stat`` returns ``ERR:NOT_REGULAR`` immediately without blocking."""
+    import os
+    import subprocess
+    import sys
+
+    from local_operator.evaluation.completion_verifier import _READ_IMAGE_SCRIPT
+
+    assert "O_NONBLOCK" in _READ_IMAGE_SCRIPT
+    assert "os.fdopen" in _READ_IMAGE_SCRIPT
+
+    fifo_path = tmp_path / "sneaky.png"
+    os.mkfifo(fifo_path)
+
+    # Simulate a TOCTOU swap where os.stat() reports a regular file right
+    # before os.open() hits the writer-less FIFO: without O_NONBLOCK this hangs
+    # until timeout; with O_NONBLOCK it rejects with ERR:NOT_REGULAR at once.
+    harness = (
+        "import os, stat, types\n"
+        "os.stat = lambda _p: types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=128)\n"
+        + _READ_IMAGE_SCRIPT
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", harness, str(fifo_path), "0", "45000", "20971520", "1280", "180000"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ERR:NOT_REGULAR"
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_outcome_surfaces_result_error_when_exit_code_is_none() -> None:
+    """Minor #5: ``inspect_image_outcome`` surfaces ``result.error`` in both
+    the returned text and telemetry row when ``result.exit_code`` is ``None``
+    or non-zero."""
+    responses = iter(
+        [
+            _command_result(stdout=SANDBOX_TOKEN + "\n", stdout_bytes=18),
+            _command_result(
+                exit_code=None,
+                error="control server refused command",
+                stdout="",
+                stderr="",
+                stdout_bytes=0,
+            ),
+            _command_result(
+                exit_code=1,
+                error="wrapper killed",
+                stdout="",
+                stderr="oom",
+                stdout_bytes=0,
+                stderr_bytes=3,
+            ),
+        ]
+    )
+
+    async def fake_guest(command: str, timeout_s: float) -> Any:
+        return next(responses)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    inspector = VerifierInspector(
+        run_command=fake_guest,
+        window=lambda: 1,
+        record_event=lambda k, p: events.append((k, p)),
+    )
+    first = await inspector.inspect_image_outcome({"image_path": "/tmp/a.png"})
+    assert first.is_error is True and first.image is None
+    assert "control server refused command" in first.text
+    assert "exit_code=none" in first.text
+
+    second = await inspector.inspect_image_outcome({"image_path": "/tmp/b.png"})
+    assert second.is_error is True and second.image is None
+    assert "wrapper killed" in second.text and "oom" in second.text
+    assert "exit_code=1" in second.text
+
+    cmd_rows = [p for k, p in events if k == "verifier_command" and not p.get("probe")]
+    assert len(cmd_rows) == 2
+    assert cmd_rows[0]["exit_code"] is None
+    assert "control server refused command" in cmd_rows[0]["error"]
+    assert cmd_rows[1]["exit_code"] == 1
+    assert "wrapper killed" in cmd_rows[1]["error"]
