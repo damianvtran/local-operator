@@ -55,7 +55,7 @@ from typing import Any, Final
 _ACTION_ID_RE: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _DIGEST_RE: Final = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 
-GUARD_REPORTS_SCHEMA_VERSION: Final = 1
+GUARD_REPORTS_SCHEMA_VERSION: Final = 2
 
 #: The closed report vocabulary. ``credential_exposure`` and
 #: ``excessive_guardrail`` are the two the operator asked agents to self-report;
@@ -72,7 +72,8 @@ _BUSY_TIMEOUT_S: Final = 5.0
 
 _DDL: Final = (
     "CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, kind TEXT NOT NULL,"
-    " created_at REAL NOT NULL, state TEXT NOT NULL, decided_at REAL, decided_via TEXT)",
+    " created_at REAL NOT NULL, state TEXT NOT NULL, decided_at REAL, decided_via TEXT,"
+    " detection_category TEXT, rule_source TEXT)",
 )
 
 
@@ -92,6 +93,8 @@ class ReportDraft:
     created_at: float
     state: str
     decided_via: str | None = None
+    detection_category: str | None = None
+    rule_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -141,7 +144,7 @@ class GuardReports:
                 raise GuardReportRefused(
                     "report_store_damaged", "the Guard report store is not a database"
                 ) from exc
-            if existed and version != GUARD_REPORTS_SCHEMA_VERSION:
+            if existed and version not in (1, GUARD_REPORTS_SCHEMA_VERSION):
                 raise GuardReportRefused(
                     "report_store_damaged", "the Guard report store has an unknown schema"
                 )
@@ -151,6 +154,15 @@ class GuardReports:
                     conn.execute(statement)
                 conn.execute(f"PRAGMA user_version = {GUARD_REPORTS_SCHEMA_VERSION}")
                 conn.execute("COMMIT")
+            elif version == 1:
+                conn.execute("BEGIN IMMEDIATE")
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(drafts)").fetchall()}
+                if "detection_category" not in cols:
+                    conn.execute("ALTER TABLE drafts ADD COLUMN detection_category TEXT")
+                if "rule_source" not in cols:
+                    conn.execute("ALTER TABLE drafts ADD COLUMN rule_source TEXT")
+                conn.execute(f"PRAGMA user_version = {GUARD_REPORTS_SCHEMA_VERSION}")
+                conn.execute("COMMIT")
         except BaseException:
             conn.close()
             raise
@@ -158,7 +170,14 @@ class GuardReports:
 
     # -- the tool's one verb ------------------------------------------------
 
-    def draft(self, tenant: str, kind: str) -> tuple[ReportDraft, bool]:
+    def draft(
+        self,
+        tenant: str,
+        kind: str,
+        *,
+        detection_category: str | None = None,
+        rule_source: str | None = None,
+    ) -> tuple[ReportDraft, bool]:
         """``(draft, created)``. An open draft of the same kind is returned, not duplicated.
 
         That de-dup is the whole bound on open drafts: at most one per kind per
@@ -168,9 +187,21 @@ class GuardReports:
         confirm (review R1-5: this note used to sit on an unrelated constant).
         """
 
+        from .ingest import REPORT_DETECTION_CATEGORIES, REPORT_RULE_SOURCES
+
         if kind not in REPORT_KINDS:
             raise GuardReportRefused(
                 "report_kind_unknown", f"kind must be one of {', '.join(REPORT_KINDS)}"
+            )
+        if detection_category is not None and detection_category not in REPORT_DETECTION_CATEGORIES:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "detection_category must be one of the closed Guard detection categories",
+            )
+        if rule_source is not None and rule_source not in REPORT_RULE_SOURCES:
+            raise GuardReportRefused(
+                "report_metadata_invalid",
+                "rule_source must be one of the closed Guard rule sources",
             )
         if not tenant:
             raise GuardReportRefused("report_tenant_required", "no Guard organization")
@@ -190,10 +221,21 @@ class GuardReports:
                 kind=kind,
                 created_at=time.time(),
                 state=DRAFTED,
+                detection_category=detection_category,
+                rule_source=rule_source,
             )
             conn.execute(
-                "INSERT INTO drafts (id, tenant, kind, created_at, state) VALUES (?, ?, ?, ?, ?)",
-                (draft.id, draft.tenant, draft.kind, draft.created_at, draft.state),
+                "INSERT INTO drafts (id, tenant, kind, created_at, state,"
+                " detection_category, rule_source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    draft.id,
+                    draft.tenant,
+                    draft.kind,
+                    draft.created_at,
+                    draft.state,
+                    draft.detection_category,
+                    draft.rule_source,
+                ),
             )
             conn.execute("COMMIT")
             return draft, True
@@ -299,11 +341,21 @@ def send_settings_report(
     transport: Any = None,
     key_store: Any = None,
     clock: Callable[[], float] = time.time,
+    detection_category: str | None = None,
+    rule_source: str | None = None,
+    harness: str | None = None,
+    client_version: str | None = None,
+    guardrails_enabled: bool | None = None,
+    critical_override: bool | None = None,
+    include_diagnostics: bool = True,
 ) -> ReportReceipt:
     """Deliberate settings-only one-shot signed report (``report-actions`` + ``consume``).
 
     CONTRACT:
-    * Takes ``(tenant, kind)`` ONLY -- no free text can enter the wire.
+    * Takes ``(tenant, kind)`` plus optional closed-enum diagnostic context
+      (``detection_category``, ``rule_source``, ``harness``, ``client_version``,
+      ``guardrails_enabled``, ``critical_override``) -- no free text, secret
+      values, or file paths can enter the wire.
     * Requires ``admit_increasing(capability=..., signature=...)``.
     * **Works during Work Pause** (``work_scope.work_paused`` is intentionally
       NOT a blocker: a member who paused automatic work sharing can still send
@@ -316,12 +368,26 @@ def send_settings_report(
 
     del surface  # reserved for future audit metadata; never sent on wire
     from local_operator.guard import consent as _consent
+    from local_operator.guard import diagnostics as _diag
     from local_operator.guard import ingest, install_key
     from local_operator.harness.approval import admit_increasing
 
     if kind not in REPORT_KINDS:
         raise GuardReportRefused(
             "report_kind_unknown", f"kind must be one of {', '.join(REPORT_KINDS)}"
+        )
+    if (
+        detection_category is not None
+        and detection_category not in ingest.REPORT_DETECTION_CATEGORIES
+    ):
+        raise GuardReportRefused(
+            "report_metadata_invalid",
+            "detection_category must be one of the closed Guard detection categories",
+        )
+    if rule_source is not None and rule_source not in ingest.REPORT_RULE_SOURCES:
+        raise GuardReportRefused(
+            "report_metadata_invalid",
+            "rule_source must be one of the closed Guard rule sources",
         )
     if not tenant:
         raise GuardReportRefused("report_tenant_required", "no Guard organization")
@@ -388,14 +454,33 @@ def send_settings_report(
     observed_epoch = live.get("namespace_epoch")
     now = float(clock())
 
-    action_payload = ingest.build_report_action_payload(
-        tenant=tenant,
-        install_id=install_id,
-        revocation_gen=revocation_gen,
-        namespace_epoch=observed_epoch,
-        kind=kind,
-        ts=int(now),
+    diag = _diag.collect_report_diagnostics(root) if include_diagnostics else {}
+    resolved_harness = harness if harness is not None else diag.get("harness")
+    resolved_version = client_version if client_version is not None else diag.get("client_version")
+    resolved_enabled = (
+        guardrails_enabled if guardrails_enabled is not None else diag.get("guardrails_enabled")
     )
+    resolved_override = (
+        critical_override if critical_override is not None else diag.get("critical_override")
+    )
+
+    try:
+        action_payload = ingest.build_report_action_payload(
+            tenant=tenant,
+            install_id=install_id,
+            revocation_gen=revocation_gen,
+            namespace_epoch=observed_epoch,
+            kind=kind,
+            ts=int(now),
+            detection_category=detection_category,
+            rule_source=rule_source,
+            harness=resolved_harness,
+            client_version=resolved_version,
+            guardrails_enabled=resolved_enabled,
+            critical_override=resolved_override,
+        )
+    except ValueError as exc:
+        raise GuardReportRefused("report_metadata_invalid", str(exc)) from None
     action_envelope = ingest.sign_report_action(key, action_payload)
     try:
         action_res = client.guard_create_report_action_v2(action_envelope)
@@ -496,6 +581,7 @@ def send_settings_report(
 
 
 def _draft(row: sqlite3.Row) -> ReportDraft:
+    keys = row.keys()
     return ReportDraft(
         id=row["id"],
         tenant=row["tenant"],
@@ -503,6 +589,8 @@ def _draft(row: sqlite3.Row) -> ReportDraft:
         created_at=float(row["created_at"]),
         state=row["state"],
         decided_via=row["decided_via"],
+        detection_category=row["detection_category"] if "detection_category" in keys else None,
+        rule_source=row["rule_source"] if "rule_source" in keys else None,
     )
 
 

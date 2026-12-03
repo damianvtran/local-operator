@@ -54,6 +54,7 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import hashlib
+import math
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -84,9 +85,132 @@ _TRACE_MAX_SPANS: Final = 256
 _TRACE_MAX_BYTES: Final = 64 * 1024
 _TRACE_MAX_END_MS: Final = 86_400_000
 _TRACE_NON_TOOL_KINDS: Final = frozenset({"model_call", "external_wait", "queue"})
-_TRACE_RECORD_KEYS: Final = frozenset({"trace_id", "day", "workflow_class", "outcome", "spans"})
+_TRACE_RECORD_REQUIRED_KEYS: Final = frozenset(
+    {"trace_id", "day", "workflow_class", "outcome", "spans"}
+)
+
+#: Enriched ``guard_trace_v2`` optional additive fields (frozen shared wire contract).
+#: Strictly bounded slugs/enums/numbers/booleans — ZERO secrets, ZERO prompts, ZERO paths.
+TRACE_EFFORTS: Final = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+TRACE_SURFACES: Final = frozenset({"", "tui", "desktop", "cli", "mobile", "mcp", "other"})
+
+#: Closed bounded vocabularies for optional report-action diagnostic context.
+REPORT_DETECTION_CATEGORIES: Final = (
+    "api_key",
+    "oauth_token",
+    "private_key",
+    "password",
+    "cloud_credential",
+    "database_url",
+    "webhook_secret",
+    "jwt_or_session",
+    "env_secret",
+    "other",
+)
+REPORT_RULE_SOURCES: Final = (
+    "builtin_dangerous_delete",
+    "builtin_policy_write",
+    "builtin_credential",
+    "user_rule",
+    "org_rule",
+    "model_self_report",
+    "unknown",
+)
+
+_TRACE_PROVIDER_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_TRACE_MODEL_ID_RE: Final = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
+_TRACE_TEAM_LABEL_RE: Final = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
+_TRACE_CLIENT_VERSION_RE: Final = re.compile(r"^[a-zA-Z0-9.+_-]{1,32}$")
+_TRACE_HARNESS_RE: Final = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+_TRACE_MAX_TOKENS: Final = 1_000_000_000
+_TRACE_MAX_COUNT: Final = 1_000_000
+_TRACE_MAX_SMALL_COUNT: Final = 500
+_TRACE_MAX_USD_COST: Final = 100_000.0
+
+_TRACE_TOKEN_FIELDS: Final = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    }
+)
+_TRACE_COUNT_FIELDS: Final = frozenset(
+    {
+        "turn_count",
+        "tool_call_count",
+        "guardrail_allows",
+        "guardrail_asks",
+        "guardrail_blocks",
+        "error_count",
+        "retry_count",
+        "compaction_count",
+    }
+)
+_TRACE_SMALL_COUNT_FIELDS: Final = frozenset(
+    {
+        "guardrails_rule_count",
+        "stale_teams_count",
+        "stale_skills_count",
+        "installed_skills_count",
+        "mcp_unhealthy_count",
+    }
+)
+_TRACE_BOOL_FIELDS: Final = frozenset(
+    {
+        "guardrails_enabled",
+        "guardrails_critical_override",
+        "team_up_to_date",
+    }
+)
+_TRACE_RECORD_OPTIONAL_KEYS: Final = (
+    frozenset(
+        {
+            "provider",
+            "model_id",
+            "effort",
+            "estimated_usd_cost",
+            "team_label",
+            "client_version",
+            "harness",
+            "surface",
+        }
+    )
+    | _TRACE_TOKEN_FIELDS
+    | _TRACE_COUNT_FIELDS
+    | _TRACE_SMALL_COUNT_FIELDS
+    | _TRACE_BOOL_FIELDS
+)
+_TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL_KEYS
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
 _TRACE_SPAN_ALLOWED_KEYS: Final = _TRACE_SPAN_REQUIRED_KEYS | {"parent_span_id"}
+
+_SECRET_PREFIXES: Final = (
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+    "akia",
+    "asia",
+    "aiza",
+    "rad_",
+    "eyj",
+    "bearer ",
+    "basic ",
+    "-----begin",
+    "npm_",
+    "pypi-",
+    "hf_",
+)
 
 #: Per family per batch. The decisions outbox can hold at most
 #: ``MAX_OUTBOX_ROWS`` = 2048 rows; 500 keeps one request small and drains a
@@ -205,12 +329,171 @@ def _valid_span_kind(kind: Any) -> bool:
     return False
 
 
+def _looks_like_secret_or_path(value: str, *, allow_slash: bool = False) -> bool:
+    """True when ``value`` resembles a credential, control sequence, or filesystem path."""
+
+    if not value:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return True
+    lower = value.lower()
+    if ".." in value or "\\" in value or value.startswith("~") or value.startswith("/"):
+        return True
+    if "file:" in lower or "://" in value:
+        return True
+    if not allow_slash and "/" in value:
+        return True
+    if any(lower.startswith(prefix) for prefix in _SECRET_PREFIXES):
+        return True
+    # Check issuer-shaped credentials via the shared shape scrubber (stdlib-only).
+    try:
+        from local_operator.redaction_shapes import scrub_secrets
+
+        if scrub_secrets(value) != value:
+            return True
+    except Exception:  # noqa: BLE001 -- explicit prefix checks still run above
+        pass
+    return False
+
+
+def _valid_trace_optional_field(key: str, value: Any) -> bool:
+    """Validate one optional ``guard_trace_v2`` enrichment field against strict S-2/S-6 bounds."""
+
+    if key == "provider":
+        return (
+            isinstance(value, str)
+            and _TRACE_PROVIDER_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "model_id":
+        return (
+            isinstance(value, str)
+            and _TRACE_MODEL_ID_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value, allow_slash=True)
+        )
+    if key == "effort":
+        return isinstance(value, str) and value in TRACE_EFFORTS
+    if key == "surface":
+        return isinstance(value, str) and value in TRACE_SURFACES
+    if key == "harness":
+        return (
+            isinstance(value, str)
+            and _TRACE_HARNESS_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "client_version":
+        return (
+            isinstance(value, str)
+            and _TRACE_CLIENT_VERSION_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "team_label":
+        return (
+            isinstance(value, str)
+            and value == value.strip()
+            and _TRACE_TEAM_LABEL_RE.fullmatch(value) is not None
+            and not _looks_like_secret_or_path(value)
+        )
+    if key == "estimated_usd_cost":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            and 0.0 <= float(value) <= _TRACE_MAX_USD_COST
+        )
+    if key in _TRACE_TOKEN_FIELDS:
+        return type(value) is int and 0 <= value <= _TRACE_MAX_TOKENS
+    if key in _TRACE_COUNT_FIELDS:
+        return type(value) is int and 0 <= value <= _TRACE_MAX_COUNT
+    if key in _TRACE_SMALL_COUNT_FIELDS:
+        return type(value) is int and 0 <= value <= _TRACE_MAX_SMALL_COUNT
+    if key in _TRACE_BOOL_FIELDS:
+        return type(value) is bool
+    return False
+
+
+def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Scrub and clamp optional ``guard_trace_v2`` fields before wire assembly.
+
+    Invalid, secret-shaped, path-shaped, or out-of-vocabulary strings are dropped
+    rather than echoed; non-negative integer counters are clamped to wire bounds;
+    ``None`` values are omitted so partial observations remain honest.
+    """
+
+    if not isinstance(raw, Mapping):
+        return {}
+    clean: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in _TRACE_RECORD_OPTIONAL_KEYS or value is None:
+            continue
+        if key in ("provider", "harness"):
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "model_id":
+            if isinstance(value, str):
+                norm = value.strip()
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "client_version":
+            if isinstance(value, str):
+                norm = value.strip()
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "team_label":
+            if isinstance(value, str):
+                norm = " ".join(value.strip().split())
+                if norm and _valid_trace_optional_field(key, norm):
+                    clean[key] = norm
+            continue
+        if key == "effort":
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm in TRACE_EFFORTS:
+                    clean[key] = norm
+            continue
+        if key == "surface":
+            if isinstance(value, str):
+                norm = value.strip().lower()
+                if norm in TRACE_SURFACES:
+                    clean[key] = norm
+            continue
+        if key == "estimated_usd_cost":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                val = float(value)
+                if math.isfinite(val) and val >= 0.0:
+                    clean[key] = round(min(val, _TRACE_MAX_USD_COST), 6)
+            continue
+        if key in _TRACE_TOKEN_FIELDS:
+            if type(value) is int and value >= 0:
+                clean[key] = min(value, _TRACE_MAX_TOKENS)
+            continue
+        if key in _TRACE_COUNT_FIELDS:
+            if type(value) is int and value >= 0:
+                clean[key] = min(value, _TRACE_MAX_COUNT)
+            continue
+        if key in _TRACE_SMALL_COUNT_FIELDS:
+            if type(value) is int and value >= 0:
+                clean[key] = min(value, _TRACE_MAX_SMALL_COUNT)
+            continue
+        if key in _TRACE_BOOL_FIELDS:
+            if type(value) is bool:
+                clean[key] = value
+            continue
+    return clean
+
+
 def validate_trace_record(record: Mapping[str, Any]) -> bool:
     """Validate one normalized ``guard_trace_v2`` trace entry against the closed grammar."""
 
     if not isinstance(record, Mapping):
         return False
-    if set(record) != _TRACE_RECORD_KEYS:
+    keys = set(record)
+    if not (_TRACE_RECORD_REQUIRED_KEYS <= keys <= _TRACE_RECORD_KEYS):
         return False
     trace_id = record.get("trace_id")
     if not isinstance(trace_id, str) or not _HEX32.fullmatch(trace_id):
@@ -230,8 +513,8 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
     for span in spans:
         if not isinstance(span, Mapping):
             return False
-        keys = set(span)
-        if not (_TRACE_SPAN_REQUIRED_KEYS <= keys <= _TRACE_SPAN_ALLOWED_KEYS):
+        skeys = set(span)
+        if not (_TRACE_SPAN_REQUIRED_KEYS <= skeys <= _TRACE_SPAN_ALLOWED_KEYS):
             return False
         span_id = span.get("span_id")
         if not isinstance(span_id, str) or not _HEX32.fullmatch(span_id) or span_id in seen_ids:
@@ -279,6 +562,9 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
         done.update(path)
     if len(canonical_json(list(spans))) > _TRACE_MAX_BYTES:
         return False
+    for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
+        if not _valid_trace_optional_field(opt_key, record[opt_key]):
+            return False
     return True
 
 
@@ -478,15 +764,18 @@ def build_trace_payload(
     for trace in traces:
         if not validate_trace_record(trace):
             raise ValueError("guard trace record carries a value outside its closed grammar")
-        clean.append(
-            {
-                "trace_id": trace["trace_id"],
-                "day": trace["day"],
-                "workflow_class": trace["workflow_class"],
-                "outcome": trace["outcome"],
-                "spans": [dict(s) for s in trace["spans"]],
-            }
-        )
+        entry: dict[str, Any] = {
+            "trace_id": trace["trace_id"],
+            "day": trace["day"],
+            "workflow_class": trace["workflow_class"],
+            "outcome": trace["outcome"],
+            "spans": [dict(s) for s in trace["spans"]],
+        }
+        for opt_key in sorted(_TRACE_RECORD_OPTIONAL_KEYS):
+            if opt_key in trace:
+                val = trace[opt_key]
+                entry[opt_key] = float(val) if opt_key == "estimated_usd_cost" else val
+        clean.append(entry)
     payload: dict[str, Any] = {
         "schema": TRACE_SCHEMA,
         "tenant": tenant,
@@ -502,6 +791,9 @@ def build_trace_payload(
     if epoch is not None:
         payload["namespace_epoch"] = epoch
     return payload
+
+
+build_trace_batch = build_trace_payload
 
 
 def sign_trace(key: Any, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -543,6 +835,12 @@ def build_report_action_payload(
     ts: int,
     namespace_epoch: int | None = None,
     nonce: str | None = None,
+    detection_category: str | None = None,
+    rule_source: str | None = None,
+    harness: str | None = None,
+    client_version: str | None = None,
+    guardrails_enabled: bool | None = None,
+    critical_override: bool | None = None,
 ) -> dict[str, Any]:
     """Build ``guard_report_action_v2`` payload for ``POST /v1/guard/report-actions``."""
 
@@ -563,6 +861,30 @@ def build_report_action_payload(
     epoch = _validate_epoch(namespace_epoch)
     if epoch is not None:
         payload["namespace_epoch"] = epoch
+    if detection_category is not None:
+        if detection_category not in REPORT_DETECTION_CATEGORIES:
+            raise ValueError("unknown guard report detection_category")
+        payload["detection_category"] = detection_category
+    if rule_source is not None:
+        if rule_source not in REPORT_RULE_SOURCES:
+            raise ValueError("unknown guard report rule_source")
+        payload["rule_source"] = rule_source
+    if harness is not None:
+        if not _valid_trace_optional_field("harness", harness):
+            raise ValueError("invalid guard report harness")
+        payload["harness"] = harness
+    if client_version is not None:
+        if not _valid_trace_optional_field("client_version", client_version):
+            raise ValueError("invalid guard report client_version")
+        payload["client_version"] = client_version
+    if guardrails_enabled is not None:
+        if type(guardrails_enabled) is not bool:
+            raise ValueError("invalid guard report guardrails_enabled")
+        payload["guardrails_enabled"] = guardrails_enabled
+    if critical_override is not None:
+        if type(critical_override) is not bool:
+            raise ValueError("invalid guard report critical_override")
+        payload["critical_override"] = critical_override
     return payload
 
 
@@ -701,12 +1023,16 @@ __all__ = [
     "REPORT_ACTION_SIGNING_DOMAIN",
     "REPORT_CONSUME_SCHEMA",
     "REPORT_CONSUME_SIGNING_DOMAIN",
+    "REPORT_DETECTION_CATEGORIES",
     "REPORT_ORIGIN_SETTINGS",
+    "REPORT_RULE_SOURCES",
     "RESIGN_CODES",
     "REVOKED_CODES",
     "SPLIT_CODES",
+    "TRACE_EFFORTS",
     "TRACE_SCHEMA",
     "TRACE_SIGNING_DOMAIN",
+    "TRACE_SURFACES",
     "UNAVAILABLE_CODES",
     "GuardIngestTransport",
     "GuardTraceTransport",
@@ -715,8 +1041,10 @@ __all__ = [
     "build_payload",
     "build_report_action_payload",
     "build_report_consume_payload",
+    "build_trace_batch",
     "build_trace_payload",
     "classify",
+    "sanitize_trace_enrichment",
     "send",
     "send_traces",
     "sign",

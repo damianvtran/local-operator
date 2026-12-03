@@ -1699,6 +1699,162 @@ class RadientClient:
             json={"tenant_id": tenant_id},
         )
 
+    def get_guard_me_insights(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/me/insights``: caller's own Guard usage, health, and advisories."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        return self._guard_call(
+            "GET",
+            "me/insights",
+            action="read your Radient Guard insights",
+            params=params,
+        )
+
+    def get_guard_insights_usage(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        harness: str | None = None,
+        effort: str | None = None,
+        team: str | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/usage``: admin model, harness, and team adoption view (Q2)."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if model:
+            params["model"] = model
+        if provider:
+            params["provider"] = provider
+        if harness:
+            params["harness"] = harness
+        if effort:
+            params["effort"] = effort
+        if team:
+            params["team"] = team
+        return self._guard_call(
+            "GET",
+            "insights/usage",
+            action="read Radient Guard usage and adoption insights",
+            params=params,
+        )
+
+    def get_guard_insights_security_events(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        event_type: str | None = None,
+        severity: str | None = None,
+        harness: str | None = None,
+        limit: int | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/security-events``: admin credential/guardrail events (Q1)."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if event_type:
+            params["event_type"] = event_type
+        if severity:
+            params["severity"] = severity
+        if harness:
+            params["harness"] = harness
+        if limit is not None:
+            params["limit"] = int(limit)
+        return self._guard_call(
+            "GET",
+            "insights/security-events",
+            action="read Radient Guard security events",
+            params=params,
+        )
+
+    def get_guard_insights_diagnostics(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        account_id: str | None = None,
+        harness: str | None = None,
+        team: str | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/diagnostics``: admin harness health & advisories (Q3)."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if account_id:
+            params["account_id"] = account_id
+        if harness:
+            params["harness"] = harness
+        if team:
+            params["team"] = team
+        return self._guard_call(
+            "GET",
+            "insights/diagnostics",
+            action="read Radient Guard diagnostics and advisories",
+            params=params,
+        )
+
+    def get_guard_insights_traces(
+        self,
+        tenant_id: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        model: str | None = None,
+        provider: str | None = None,
+        harness: str | None = None,
+        team: str | None = None,
+        limit: int | None = None,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/traces``: admin work-session traces & latency breakdown."""
+
+        params: dict[str, Any] = {"tenant_id": tenant_id}
+        if from_day:
+            params["from"] = from_day
+        if to_day:
+            params["to"] = to_day
+        if model:
+            params["model"] = model
+        if provider:
+            params["provider"] = provider
+        if harness:
+            params["harness"] = harness
+        if team:
+            params["team"] = team
+        if limit is not None:
+            params["limit"] = int(limit)
+        return self._guard_call(
+            "GET",
+            "insights/traces",
+            action="read Radient Guard traces",
+            params=params,
+        )
+
     def guard_revoke(self, tenant_id: str, *, namespace_epoch: int | None = None) -> Dict[str, Any]:
         """JWT-only tenant stop. A bound action must keep its original epoch on retries."""
 
