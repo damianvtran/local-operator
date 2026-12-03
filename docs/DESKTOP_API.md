@@ -2245,12 +2245,16 @@ cursor**, independent of the inner canonical frontend `{epoch,sequence}`.
    visibility boundary for the page: truncating the page at them silently dropped
    durable rows whenever a turn was mid-flight (the steer-drain case) or the
    viewer's state predated the rows, with no `cursor_missing` to signal it.
-   Because nothing is cut, the snapshot can no longer report
-   `cursor_missing: true` — an evicted or replaced cursor is not a state this
-   frame can be in. An EMPTY page still means "reconcile through `/history`":
-   that is now exactly the case where a LIVE owner's paired state carries no
-   `history_cursor` at all (no frontend refresh or checkpoint yet), and readers
-   depend on that signal, so it is preserved deliberately rather than inferred.
+   The initial read is cursorless, but the journal can advance or be replaced
+   after that read and before the frontend sequence is captured. When an
+   opted-in local open (`open_frame=1` or `condensed=1`) detects that its page
+   no longer matches the plain journal, the frontend and sequence are still
+   authoritative; the history is `{entries: [], has_more: false,
+   cursor_missing: true}`. Do not paint it as the current end or use it to
+   infer exhaustion. Use the existing cursorless `/history` recovery. A
+   stable open needs no extra history read. An empty unflagged snapshot also
+   calls for reconciliation, for example when a live owner's state has no
+   `history_cursor` yet.
    A COLD frame (`cold: true`) carries the filled page too — the same tail
    `/history` serves — so first paint of a conversation with no live runtime
    needs no second round trip. A non-empty page beside a `cold_reason` is how a
@@ -2263,10 +2267,9 @@ cursor**, independent of the inner canonical frontend `{epoch,sequence}`.
    the classification. `no-runtime` beside `attaching: true` therefore means
    "not classified yet", not "no pid holds this conversation". The
    `frontend.replace` that follows carries the classified token or `cold:
-   false`. A cold snapshot's `cursor_missing` is always `false`: the page is
-   the unanchored tail (no `before_id`, no `through_id`), and only an anchored
-   read can find its cursor missing. This holds whether the page is empty or
-   not.
+   false`. A cold snapshot normally reports `cursor_missing: false` because
+   it has no cursor to lose; the same incomplete-page recovery applies if a
+   negotiated local snapshot's read raced its capture.
    A read waits at most `READ_FIRST_FRAME_GRACE_S` (50 ms) for its attach to an
    existing owner; a busy owner is painted cold with `attaching: true` and the
    attach carries on behind the frame, ending in a `frontend.replace` whose

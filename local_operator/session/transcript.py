@@ -1387,6 +1387,9 @@ class TranscriptPage:
     #: only if its inode/size/mtime did not change during the read. A raced page
     #: remains a legacy read but cannot borrow authority from a newer index.
     source_signature: tuple[int, int, float] | None = field(default=None, compare=False)
+    #: The descriptor can belong to a materialized archive, whose inode is not
+    #: the canonical plain journal's. Keep that distinction even on a raced read.
+    source_is_plain: bool | None = field(default=None, compare=False)
 
 
 def _page_source_signature(st: os.stat_result) -> tuple[int, int, float]:
@@ -2120,10 +2123,19 @@ def read_transcript_page(
     if before_id is not None and not found:
         tail = read_transcript_page(directory, limit=limit)
         return TranscriptPage(
-            tail.entries, tail.has_more, True, source_signature=tail.source_signature
+            tail.entries,
+            tail.has_more,
+            True,
+            source_signature=tail.source_signature,
+            source_is_plain=tail.source_is_plain,
         )
     rows = tuple(reversed(retained[:limit]))
-    return TranscriptPage(entries=rows, has_more=len(retained) > limit, source_signature=verified)
+    return TranscriptPage(
+        entries=rows,
+        has_more=len(retained) > limit,
+        source_signature=verified,
+        source_is_plain=path == Path(directory) / TRANSCRIPT_FILENAME,
+    )
 
 
 #: How far back from a needle hit the reader will look for that row's opening

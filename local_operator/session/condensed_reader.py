@@ -155,6 +155,9 @@ class CondensedPageResult:
     inline_ui: dict[str, Any] | None = None
     needs_index_refresh: bool = False
     source_signature: tuple[int, int, float] | None = None
+    # Indexed pages read the plain journal; streaming can read a materialized
+    # archive and must not compare that file's inode to the plain journal's.
+    source_is_plain: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1720,6 +1723,7 @@ def _assemble_indexed_page(
             journal_missing_ids=empty_missing,
             needs_index_refresh=needs_refresh,
             source_signature=live_source,
+            source_is_plain=True,
         )
 
     # If the live session is actively streaming/waiting and this page reaches EOF,
@@ -2268,6 +2272,7 @@ def _assemble_indexed_page(
         inline_ui=bounded.inline_ui,
         needs_index_refresh=needs_refresh,
         source_signature=live_source,
+        source_is_plain=True,
     )
 
 
@@ -2462,6 +2467,7 @@ def read_condensed_tail_streaming(
         else CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
     )
     source_sig: tuple[int, int, float] | None = None
+    source_is_plain = path == compression.plain_path(Path(directory))
 
     with path.open("rb") as handle:
         st = os.fstat(handle.fileno())
@@ -2487,6 +2493,7 @@ def read_condensed_tail_streaming(
                     journal_order_state="building" if journal_order else None,
                     needs_index_refresh=True,
                     source_signature=source_sig,
+                    source_is_plain=source_is_plain,
                 )
             anchor_start, anchor_end, anchor_entry = located
             scan_end = anchor_start
@@ -2536,6 +2543,7 @@ def read_condensed_tail_streaming(
                     journal_order_state="building" if journal_order else None,
                     needs_index_refresh=True,
                     source_signature=source_sig,
+                    source_is_plain=source_is_plain,
                 )
             scan_end = located[0]
             tail_at_eof = False
@@ -2627,6 +2635,7 @@ def read_condensed_tail_streaming(
             journal_order_state="building" if journal_order else None,
             needs_index_refresh=True,
             source_signature=source_sig,
+            source_is_plain=source_is_plain,
         )
 
     has_more = (not reached_bof) or hit_budget
@@ -2819,6 +2828,7 @@ def read_condensed_tail_streaming(
         inline_ui=bounded.inline_ui,
         needs_index_refresh=True,
         source_signature=source_sig,
+        source_is_plain=source_is_plain,
     )
 
 

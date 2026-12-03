@@ -15,17 +15,23 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import threading
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal, cast
+from urllib.parse import urlencode
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from starlette import types as asgi
 
 from local_operator.config import ConfigManager
-from local_operator.harness.types import Message, TextContent
+from local_operator.harness.types import Message, MessageEndEvent, TextContent
 from local_operator.server.models.desktop_sessions import HistoryPage
 from local_operator.server.routes import desktop_sessions
 from local_operator.server.utils.desktop_sessions import (
@@ -34,6 +40,8 @@ from local_operator.server.utils.desktop_sessions import (
 )
 from local_operator.session import index_read_model
 from local_operator.session import transcript_index as ti
+from local_operator.session.frontend_state import FrontendStateStore
+from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.transcript import (
     TRANSCRIPT_FILENAME,
     Transcript,
@@ -866,6 +874,294 @@ async def test_a_snapshot_carries_the_same_page_as_history(tmp_path: Path) -> No
         assert snapshot["runs"] == page["runs"]
         assert snapshot["runs_state"] == page["runs_state"]
         assert snapshot["head_cut"] == page["head_cut"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "condensed"),
+    [
+        pytest.param("stable", False, id="stable-raw"),
+        pytest.param("stable", True, id="stable-condensed"),
+        pytest.param("archive", False, id="stable-archive-raw"),
+        pytest.param("archive", True, id="stable-archive-condensed"),
+        pytest.param("append", False, id="append-raw"),
+        pytest.param("append", True, id="append-condensed"),
+        pytest.param("replace", False, id="replace-raw"),
+    ],
+)
+async def test_desktop_open_tail_cut(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Literal["stable", "archive", "append", "replace"],
+    condensed: bool,
+) -> None:
+    """A local opening page and its SSE watermark must describe the same durability cut."""
+
+    stable = change in ("stable", "archive")
+
+    def pair(label: str) -> list[Message]:
+        return [
+            Message(id=f"{label}-u", role="user", content=[TextContent(text=f"{label} prompt")]),
+            Message(
+                id=f"{label}-a", role="assistant", content=[TextContent(text=f"{label} answer")]
+            ),
+        ]
+
+    def ids(page: dict[str, Any]) -> list[str]:
+        return [entry["id"] for entry in page["entries"]]
+
+    def text(message: Message) -> str:
+        (content,) = message.content
+        assert isinstance(content, TextContent)
+        return content.text
+
+    async with _Harness(tmp_path) as harness, AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(harness.pool.close)
+        assert harness.client is not None
+        client = harness.client
+        base = f"/v1/desktop/sessions/{harness.session_id}"
+        writer = Transcript(harness.root / "sessions" / harness.session_id)
+        cleanup.callback(writer.close)
+        # More rows than an opening window so accepting/rejecting the cut cannot
+        # accidentally change the ordinary backward paging boundary.
+        old = [message for turn in range(60) for message in pair(f"old-{turn:02}")]
+        new = pair("new")
+        control = pair("after-capture")
+        await writer.append_messages(old)
+        if condensed and change != "archive":
+            await harness.warm()
+        if stable:
+            await writer.append_messages(new)
+        if change == "archive":
+            from local_operator.session import compression
+
+            writer.close()
+            outcome = compression.compress_session(writer.path.parent)
+            assert outcome.status == "compressed", outcome
+            assert not writer.path.exists()
+
+        params = {"open_frame": 1, "journal_order": 1, "order_ids": [old[-1].id]}
+        if condensed:
+            params["condensed"] = 1
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        disconnect = asyncio.Event()
+        snapshot_sent = asyncio.Event()
+        frames: list[dict[str, Any]] = []
+        reads: list[bool] = []
+        opening: dict[str, Any] = {}
+        pre_capture_update: int | None = None
+
+        async with harness.pool.session(harness.session_id, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None and bridge.remote_row is None
+            state = bridge._canonical_state().model_copy(update={"history_cursor": old[-1].id})
+            remote._install_frontend(state)
+            commit_and_publish: Callable[[list[Message]], Awaitable[int]] | None = None
+            if change == "append":
+                # Real owner serialization, fold and facade ingress; no socket
+                # or runtime process. Even an advanced cursor lacks durable bodies.
+                monkeypatch.setattr(
+                    remote, "_client", SimpleNamespace(connected=True, features=frozenset())
+                )
+                cleanup.callback(setattr, remote, "_client", None)
+                remote._ready_for_events = True
+                remote._note_wire_answer()
+                owner = FrontendStateStore(state)
+                cleanup.callback(
+                    owner.subscribe_updates(
+                        lambda update: remote._on_frontend_update(update.model_dump(mode="json"))
+                    )
+                )
+                callbacks: list[Callable[[MessageEndEvent], None]] = []
+
+                def subscribe(callback: Callable[[MessageEndEvent], None]) -> Callable[[], None]:
+                    callbacks.append(callback)
+                    return lambda: callbacks.remove(callback)
+
+                session = SimpleNamespace(
+                    transcript=writer, session_id=harness.session_id, subscribe=subscribe
+                )
+                cleanup.callback(
+                    ServingSessionHandle.subscribe_events(
+                        cast(ServingSessionHandle, SimpleNamespace(_session=session)),
+                        remote._on_wire_event,
+                    )
+                )
+
+                async def publish_after_write(batch: list[Message]) -> int:
+                    entries = await writer.append_messages(batch)
+                    assert [entry.id for entry in entries] == [message.id for message in batch]
+                    for message in batch:
+                        event = MessageEndEvent(message=message)
+                        owner._fold_live_event(event)
+                        for callback in callbacks:
+                            callback(event)
+                    update = owner.mutate(
+                        history_cursor=batch[-1].id, live_events=owner.state_reference().live_events
+                    )
+                    assert update is not None
+                    return bridge.sequence
+
+                commit_and_publish = publish_after_write
+
+            real_history = bridge.history
+
+            async def gated_history(**kwargs: Any) -> dict[str, Any]:
+                reads.append(bool(kwargs.get("snapshot_budget")))
+                page = await real_history(**kwargs)
+                if kwargs.get("snapshot_budget") and not ready.is_set():
+                    opening.update(page)
+                    ready.set()
+                    await release.wait()
+                return page
+
+            monkeypatch.setattr(bridge, "history", gated_history)
+
+            async def exercise_cut() -> None:
+                nonlocal pre_capture_update
+                # The actual reader has returned, but snapshot() cannot capture
+                # its watermark while this read is still at the barrier.
+                await ready.wait()
+                (subscription,) = bridge.subscribers.values()
+                assert not subscription.captured
+                opening_tail = new if stable else old[-2:]
+                assert ids(opening)[-2:] == [msg.id for msg in opening_tail]
+                assert opening["has_more"] and not opening["has_newer"]
+                assert not opening["cursor_missing"]
+                if condensed and change == "append":
+                    assert opening["condensed_state"] == "indexed"
+                    assert old[-1].id in opening["journal_ordinals"]
+                expected = old + new
+                if change == "append":
+                    assert commit_and_publish is not None
+                    before = bridge.sequence
+                    pre_capture_update = await commit_and_publish(new)
+                    assert pre_capture_update >= before + 3  # two message ends + owner update
+                    assert not subscription.captured
+                elif change == "replace":
+                    # A same-size, same-mtime swap of fixture files still changes
+                    # the source. Checking just the length or mtime isn't a fence.
+                    stat = writer.path.stat()
+                    next_source = tmp_path / "replacement.jsonl"
+                    next_source.write_bytes(writer.path.read_bytes().replace(b"old-", b"alt-"))
+                    os.utime(next_source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    next_source.replace(writer.path)
+                    after = writer.path.stat()
+                    assert (after.st_size, after.st_mtime_ns) == (stat.st_size, stat.st_mtime_ns)
+                    assert after.st_ino != stat.st_ino
+                    expected = [msg for turn in range(60) for msg in pair(f"alt-{turn:02}")]
+                release.set()
+                await snapshot_sent.wait()
+                assert [frame["type"] for frame in frames[:2]] == ["open", "snapshot"]
+                assert reads == [True], "an open spent a second history read before first paint"
+                page = frames[1]["payload"]["history"]
+                if stable:
+                    assert not page["cursor_missing"] and page == opening
+                    if change == "archive":
+                        assert not writer.path.exists(), "opening an archive must not restore it"
+                    older = await client.get(
+                        f"{base}/history",
+                        params={**params, "before_id": page.get("next_before_id") or ids(page)[0]},
+                    )
+                    assert older.status_code == 200
+                    older_page = older.json()["result"]
+                    adjacent = ids(older_page) + ids(page)
+                    assert ids(older_page) and not older_page["cursor_missing"]
+                    assert adjacent == [msg.id for msg in expected[-len(adjacent) :]]
+                    assert older_page["has_more"] is (len(adjacent) < len(expected))
+                else:
+                    repair = await client.get(f"{base}/history", params=params)
+                    assert repair.status_code == 200
+                    repaired = repair.json()["result"]
+                    assert repaired["has_more"] and not repaired["cursor_missing"]
+                    assert ids(repaired)[-2:] == [msg.id for msg in expected[-2:]]
+                    rows = repaired["entries"]
+                    for row, msg in zip(rows, expected[-len(rows) :], strict=True):
+                        assert (row["id"], row["payload"]["role"]) == (msg.id, msg.role)
+                        assert row["payload"]["content"][0]["text"] == text(msg)
+                    assert reads == [True, False], "repair must be one cursorless history read"
+                if commit_and_publish is not None:
+                    await commit_and_publish(control)
+                else:
+                    disconnect.set()
+
+            requested = False
+
+            async def receive() -> asgi.Message:
+                nonlocal requested
+                if not requested:
+                    requested = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: asgi.Message) -> None:
+                if message["type"] == "http.response.start":
+                    assert message["status"] == 200
+                elif message["type"] == "http.response.body":
+                    for line in message.get("body", b"").splitlines():
+                        if line.startswith(b"data: "):
+                            frame = json.loads(line[6:])
+                            frames.append(frame)
+                            if frame["type"] == "snapshot":
+                                snapshot_sent.set()
+                            if frame["type"] == "frontend.update":
+                                cursor = frame["payload"]["changes"].get("history_cursor")
+                                if cursor == control[-1].id:
+                                    disconnect.set()
+
+            # HTTPX buffers SSE to EOF. Drive the same authenticated ASGI route
+            # and disconnect on the client side after the assertions' last frame.
+            path = f"{base}/events"
+            scope: asgi.Scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "query_string": urlencode({**params, "frontend_replace": 1}, doseq=True).encode(),
+                "headers": [(b"authorization", f"Bearer {TOKEN}".encode())],
+            }
+            tasks = [
+                asyncio.create_task(harness.app(scope, receive, send)),
+                asyncio.create_task(exercise_cut()),
+            ]
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
+            finally:
+                release.set()
+                disconnect.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            snapshot = frames[1]
+            if change == "append":
+                assert pre_capture_update is not None and snapshot["seq"] >= pre_capture_update
+                assert snapshot["payload"]["frontend"]["live_cursor"] == new[-1].id
+                events = [
+                    frame
+                    for frame in frames[2:]
+                    if frame["type"] == "event" and frame["payload"].get("type") == "message_end"
+                ]
+                # The very same event family still carries full bodies above the
+                # watermark; the opening cut must not start replaying older ends.
+                assert len(events) == len(control)
+                for frame, msg in zip(events, control, strict=True):
+                    assert frame["seq"] > snapshot["seq"]
+                    body = frame["payload"]["message"]
+                    assert (body["id"], body["role"], body["content"][0]["text"]) == (
+                        msg.id,
+                        msg.role,
+                        text(msg),
+                    )
+            if not stable:
+                page = snapshot["payload"]["history"]
+                assert page["cursor_missing"], "opening SSE advertised a stale cut as current"
+                assert page == {"entries": [], "has_more": False, "cursor_missing": True}
 
 
 def _publish(root: Path, sid: str, index) -> None:

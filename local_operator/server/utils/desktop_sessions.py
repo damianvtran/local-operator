@@ -186,6 +186,8 @@ from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
 from local_operator.session.session_search import search_store
 from local_operator.session.temporary import RowProjector as _TemporaryRows
 from local_operator.session.transcript import (
+    TRANSCRIPT_FILENAME,
+    _page_source_signature,
     custom_type_proven_absent,
     read_entry_by_id,
     read_latest_custom,
@@ -526,6 +528,29 @@ class _WireCapture:
 
     reference: Any
     attention: dict[str, Any]
+
+
+@dataclass(slots=True)
+class _OpeningHistoryCut:
+    """Request-local source of the page, never a bridge cache or a wire field."""
+
+    signature: tuple[int, int, float] | None = None
+    source_is_plain: bool | None = None
+
+    def invalidated(self, plain: Path) -> bool:
+        if self.source_is_plain is None:
+            return False  # No local page was read (for example, a fresh draft).
+        try:
+            current = _page_source_signature(plain.stat())
+        except FileNotFoundError:
+            # A missing plain source is expected for a materialized archive,
+            # but means a previously observed plain cut no longer exists.
+            return self.source_is_plain
+        except OSError:
+            return True
+        # The resolver prefers a plain file if one has appeared since an
+        # archive read. Do not compare an archive cache inode to that file.
+        return not self.source_is_plain or current != self.signature
 
 
 def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
@@ -954,7 +979,6 @@ def _checkpoint_proven_absent(path: Path) -> bool:
         read_anchor,
         validate_anchor,
     )
-    from local_operator.session.transcript import TRANSCRIPT_FILENAME
 
     if ANCHOR_CUSTOM_TYPE != FRONTEND_CHECKPOINT_CUSTOM_TYPE:
         return False
@@ -4545,6 +4569,11 @@ class DesktopSessionBridge:
             or cursor
             or (remote is not None and (remote.is_cold or self.remote_row is not None))
         )
+        opening_cut = (
+            _OpeningHistoryCut()
+            if want_history and self.remote_row is None and (open_frame or condensed)
+            else None
+        )
 
         attention_applied_before = self._attention_applied_seq
         attention_timed_out = False
@@ -4576,6 +4605,7 @@ class DesktopSessionBridge:
                 **supplement_read_options(supplements),
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
+                _opening_cut=opening_cut,
                 **inline_ui_opt_in(inline_ui),
             )
             return page, (time.monotonic() - started) * 1000
@@ -4626,6 +4656,20 @@ class DesktopSessionBridge:
         apply_cold_asks = cold_asks is not None and self._cold_verdict()
         cold_fields = self._cold_fields()
         seq, epoch = self.sequence, self.epoch
+        # The frontend watermark can supersede events whose durable bodies
+        # committed after the page read. Verify that cut on the same loop turn
+        # as the watermark: one metadata stat, no new page read on stable opens.
+        # An outdated page cannot authorize any rows, spans, or ordinals. The
+        # existing incomplete-page envelope asks the client for its current tail
+        # without lowering the watermark or replaying old frontend events.
+        if (
+            opening_cut is not None
+            and self.remote_row is None
+            and opening_cut.invalidated(
+                self.root / "sessions" / self.session_id / TRANSCRIPT_FILENAME
+            )
+        ):
+            history = {"entries": [], "has_more": False, "cursor_missing": True}
         if on_capture is not None:
             on_capture(seq)
         state = await self._wire_state_off_loop(capture)
@@ -4776,6 +4820,7 @@ class DesktopSessionBridge:
         diff_bindings: bool,
         inline_ui: bool,
         snapshot_budget: bool,
+        opening_cut: _OpeningHistoryCut | None,
     ) -> dict[str, Any]:
         """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
 
@@ -4800,6 +4845,9 @@ class DesktopSessionBridge:
             inline_ui=inline_ui,
             snapshot_budget=snapshot_budget,
         )
+        if opening_cut is not None:
+            opening_cut.source_is_plain = result.source_is_plain
+            opening_cut.signature = result.source_signature
         if result.needs_index_refresh:
             transcript_index.start_refresh(self.root, self.session_id)
         answer: dict[str, Any] = {
@@ -4896,6 +4944,7 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         deadline: float | None = None,
         inline_ui: bool = False,
+        _opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """One page of the durable journal.
 
@@ -5036,6 +5085,7 @@ class DesktopSessionBridge:
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
                 snapshot_budget=snapshot_budget,
+                opening_cut=_opening_cut,
             )
         if open_frame:
             # A PEER'S FRAME IS BUILT BY ITS OWNER, AND THE FLAG NOW TRAVELS WITH
@@ -5110,6 +5160,7 @@ class DesktopSessionBridge:
                 # declaration is the only input.
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
+                opening_cut=_opening_cut,
                 # ONLY A CALLER-SUPPLIED DEADLINE bounds the display-only proof
                 # join: that is the snapshot's first frame. A standalone
                 # ``/history`` page keeps waiting for the join, because it is
@@ -5261,6 +5312,7 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         paint_deadline: float | None = None,
         inline_ui: bool = False,
+        opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """The paint-only, run-aligned page of ``docs/DESKTOP_API.md`` §"The open frame".
 
@@ -5547,6 +5599,11 @@ class DesktopSessionBridge:
                     collected = collected[-sum(rows for rows, _more in page_rows[:stop]) :]
                     has_more = page_rows[stop - 1][1]
                     order_pages = order_pages[:stop]
+        if opening_cut is not None and tail_read and order_pages:
+            # The first page read EOF. An appended prefix read or a later index
+            # cannot make that tail newer, and a mixed-generation page has no cut.
+            opening_cut.source_is_plain = order_pages[0].source_is_plain
+            opening_cut.signature = index_read_model.page_source(order_pages)
         # THE CUT IS APPLIED ONCE, HERE, AND IT IS THE CONTRACT ITSELF: at least
         # ``limit`` paintable rows, starting at a user row when one is in reach,
         # and exactly ``limit`` rows with ``head_reached=False`` when none is. A
