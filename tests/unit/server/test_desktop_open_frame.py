@@ -1257,6 +1257,54 @@ async def test_slow_opening_cut_does_not_hold_a_sibling_snapshot(
 
 
 @pytest.mark.asyncio
+async def test_slow_wire_build_does_not_starve_a_valid_opening_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe's slice starts when the wire build ends, not when both start.
+
+    A large roster's dump holds the GIL for hundreds of ms, so a probe running
+    beside it can only finish after it. Before the fix the 35 ms deadline ran
+    concurrently with the build and every big-session open dropped a VALID page
+    (``test_desktop_slim_job_rows`` open-record cells). Here the probe is
+    gated on the build's end, modelling that starvation deterministically.
+    """
+    from local_operator.server.utils import desktop_sessions as utils
+
+    built = threading.Event()
+    probed = threading.Event()
+    original_build = utils.DesktopSessionBridge._wire_state_off_loop
+    original_cut = utils._OpeningHistoryCut.invalidated
+
+    async def slow_build(self: Any, capture: Any) -> dict[str, Any]:
+        state = await original_build(self, capture)
+        # Far past OPENING_CUT_WAIT_S, as a 2,000-job dump is.
+        await asyncio.sleep(utils.OPENING_CUT_WAIT_S * 6)
+        built.set()
+        return state
+
+    def starved_cut(self: Any, path: Path) -> bool:
+        probed.set()
+        assert built.wait(_SCAN_HANG_S), "the build never finished"
+        return original_cut(self, path)
+
+    monkeypatch.setattr(utils.DesktopSessionBridge, "_wire_state_off_loop", slow_build)
+    monkeypatch.setattr(utils._OpeningHistoryCut, "invalidated", starved_cut)
+    async with AsyncExitStack() as stack:
+        harness = await stack.enter_async_context(_Harness(tmp_path))
+        stack.push_async_callback(harness.pool.close)
+        harness.seed(turns=3)
+        assert harness.client is not None
+        response = await harness.client.get(
+            f"/v1/desktop/sessions/{harness.session_id}",
+            params={"open_frame": 1, "journal_order": 1},
+        )
+    assert probed.is_set(), "the opening cut was never probed"
+    assert response.status_code == 200
+    page = response.json()["result"]["payload"]["history"]
+    assert page["entries"] and not page["cursor_missing"], page
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("condensed", [False, True], ids=["raw", "condensed"])
 @pytest.mark.parametrize("created", [False, True], ids=["stable-absent", "created-at-capture"])
 async def test_opening_cut_distinguishes_missing_journal_from_first_write(

@@ -458,6 +458,9 @@ ATTENTION_SNAPSHOT_WAIT_S = 0.05
 #: One metadata observation, not a second tail read. Give a contended executor
 #: a small slice of the first-frame budget; when it misses, use the ordinary
 #: cursorless repair rather than holding this or any other pane on filesystem IO.
+#: The slice is counted from the moment the concurrent wire build FINISHES, not
+#: from when both start (``_OpeningHistoryCut.settle``): it bounds how long the
+#: probe may delay the frame, never how long the build may take.
 OPENING_CUT_WAIT_S = 0.035
 
 #: Worker threads that build desktop snapshot frames (the canonical-state clone
@@ -562,10 +565,28 @@ class _OpeningHistoryCut:
         # A restored plain file or newly preferred codec invalidates the archive.
         return (name, compression.journal_file_stamp(current)) != self.archive_generation
 
-    async def check(self, directory: Path) -> bool:
+    def start(self, directory: Path) -> asyncio.Task[bool]:
+        """Begin the off-loop recheck; :meth:`settle` bounds the wait for it."""
+        return asyncio.ensure_future(asyncio.to_thread(self.invalidated, directory))
+
+    @staticmethod
+    async def settle(probe: asyncio.Task[bool]) -> bool:
+        """The probe's verdict, or invalidated when it misses its slice.
+
+        WHY THE CLOCK STARTS HERE, AFTER THE WIRE BUILD. The probe runs beside
+        ``_wire_state_off_loop``, whose dump holds the GIL for hundreds of ms on
+        a large roster (~343 ms at 2,000 jobs, ``_wire_state_of``). A deadline
+        started with the build starved the few-ms stat behind it, so every open
+        of a big session discarded a valid page (``test_desktop_slim_job_rows``
+        open-record cells: ``invalidated`` False, ``check`` timed out). Counting
+        ``OPENING_CUT_WAIT_S`` from the build's end keeps the original bound --
+        the probe never delays the frame by more than that -- without making the
+        verdict depend on roster size. A genuinely stalled probe still falls
+        back (``test_slow_opening_cut_does_not_hold_a_sibling_snapshot``).
+        """
         try:
             async with asyncio.timeout(OPENING_CUT_WAIT_S):
-                return await asyncio.to_thread(self.invalidated, directory)
+                return await probe
         except TimeoutError:
             return True
 
@@ -4680,11 +4701,13 @@ class DesktopSessionBridge:
         # a later mutation may conservatively cost a repair, but a metadata
         # stall must never block this loop or move the captured seq/epoch.
         if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
-            state, invalidated = await asyncio.gather(
-                self._wire_state_off_loop(capture),
-                opening_cut.check(self.root / "sessions" / self.session_id),
-            )
-            if invalidated:
+            probe = opening_cut.start(self.root / "sessions" / self.session_id)
+            try:
+                state = await self._wire_state_off_loop(capture)
+            except BaseException:
+                probe.cancel()  # Nobody will read the verdict; don't leak the task.
+                raise
+            if await opening_cut.settle(probe):
                 history = {"entries": [], "has_more": False, "cursor_missing": True}
         else:
             state = await self._wire_state_off_loop(capture)
