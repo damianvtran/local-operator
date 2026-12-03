@@ -43,6 +43,7 @@ exceptions); person-facing strings live in the ``tui.guard`` catalogue.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import json
 import logging
@@ -785,7 +786,12 @@ async def execute_guard(
     from local_operator.guard.reports import GuardReportRefused
 
     try:
-        return _execute(tool_call_id, params, root)
+        # Run off the session event loop: eligibility.person_client resolves OAuth via
+        # asyncio.run (which raises RuntimeError on a running loop) and the Guard HTTP
+        # client performs blocking I/O. asyncio.to_thread keeps the session/TUI loop
+        # unblocked and preserves ContextVar state (e.g., _ACTIVE_SESSION) via
+        # contextvars.copy_context().
+        return await asyncio.to_thread(_execute, tool_call_id, params, root)
     except (GuardConsentRefused, GuardReportRefused) as exc:
         damaged = exc.code.endswith("_damaged")
         return _error(

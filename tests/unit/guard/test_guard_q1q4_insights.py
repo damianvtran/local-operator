@@ -121,6 +121,7 @@ class _GuardQ1Q4Server:
         self.traces: list[dict[str, Any]] = []
         self.report_actions: list[dict[str, Any]] = []
         self.report_consumes: list[dict[str, Any]] = []
+        self.insights_receipts: list[dict[str, Any]] = []
         self.get_requests: list[tuple[str, dict[str, list[str]], str]] = []
         self.get_responses: dict[str, tuple[int, dict[str, Any]]] = {}
         self._action_seq = 0
@@ -248,6 +249,21 @@ class _GuardQ1Q4Server:
                             "result": {
                                 "receipt_id": f"rcpt_{payload['action_id']}",
                                 "committed_at": "2026-12-02T00:00:00Z",
+                            }
+                        },
+                    )
+                    return
+
+                if parsed.path == "/v1/guard/insights-receipts":
+                    with owner.lock:
+                        owner.insights_receipts.append(body)
+                    self._send(
+                        200,
+                        {
+                            "result": {
+                                "receipt_id": "rcpt_q1q4_async",
+                                "url": "https://console.radienthq.com/guard/open/rcpt_q1q4_async",
+                                "expires_at": "2026-12-03T12:10:00Z",
                             }
                         },
                     )
@@ -2053,3 +2069,194 @@ def test_wave1_m5_m5minor_b1_session_pipeline_retries_provider_error_abort_and_d
     )
     assert traces_detach == []
     assert install_id  # keep install_id used cleanly
+
+
+# ---------------------------------------------------------------------------
+# Async event-loop isolation & ContextVar preservation in execute_guard
+# ---------------------------------------------------------------------------
+
+
+def test_guard_tool_actions_run_off_running_event_loop_without_runtime_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+) -> None:
+    """execute_guard runs _execute on a worker thread so eligibility.person_client's
+    asyncio.run() call does not raise RuntimeError inside a running session event loop.
+    """
+
+    from local_operator.providers import radient_credentials
+    from local_operator.providers.auth_store import OAuthAccess
+
+    monkeypatch.setenv("RADIENT_API_BASE_URL", guard_server.base_url)
+    key_store = _MemoryKeyStore()
+    _bootstrap_org_consent(tmp_path, guard_server, key_store, role="admin")
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+
+    oauth_threads: list[threading.Thread] = []
+    oauth_loops: list[asyncio.AbstractEventLoop] = []
+
+    async def _fake_resolve_oauth(
+        config_dir: Path | None,
+        base_url: str,
+        *,
+        store: Any = None,
+    ) -> OAuthAccess:
+        del config_dir, base_url, store
+        oauth_threads.append(threading.current_thread())
+        oauth_loops.append(asyncio.get_running_loop())
+        return OAuthAccess(
+            access_token="test-jwt-q1q4",
+            credential_id=1,
+            account_id=ACCOUNT,
+        )
+
+    # Leave consent.default_transport and eligibility.person_client unpatched so
+    # every action executes eligibility.person_client's real asyncio.run(...) call.
+    monkeypatch.setattr(
+        radient_credentials,
+        "resolve_radient_oauth_access",
+        _fake_resolve_oauth,
+    )
+
+    guard_server.get_responses["/v1/guard/me/insights"] = (
+        200,
+        {
+            "result": {
+                "tenant_id": ORG_A,
+                "from": "2026-11-01",
+                "to": "2026-12-03",
+                "summary": {"sessions": 4, "cache_hit_rate": 0.72},
+                "advisories": [],
+            }
+        },
+    )
+    guard_server.get_responses["/v1/guard/insights/usage"] = (
+        200,
+        {
+            "result": {
+                "tenant_id": ORG_A,
+                "from": "2026-11-01",
+                "to": "2026-12-03",
+                "summary": {"sessions": 10, "active_members": 2},
+                "by_harness": [],
+                "by_model": [],
+                "by_member": [],
+            }
+        },
+    )
+    guard_server.get_responses["/v1/guard/insights/diagnostics"] = (
+        200,
+        {
+            "result": {
+                "tenant_id": ORG_A,
+                "from": "2026-11-01",
+                "to": "2026-12-03",
+                "summary": {"members_assessed": 2},
+                "advisories": [],
+                "members": [],
+            }
+        },
+    )
+    guard_server.get_responses["/v1/guard/insights/security-events"] = (
+        200,
+        {
+            "result": {
+                "tenant_id": ORG_A,
+                "from": "2026-11-01",
+                "to": "2026-12-03",
+                "events": [],
+                "advisories": [],
+            }
+        },
+    )
+    guard_server.get_responses["/v1/guard/insights/traces"] = (
+        200,
+        {
+            "result": {
+                "tenant_id": ORG_A,
+                "from": "2026-11-01",
+                "to": "2026-12-03",
+                "traces": [],
+            }
+        },
+    )
+
+    actions = (
+        "my_insights",
+        "usage_adoption",
+        "diagnostics",
+        "security_events",
+        "traces",
+        "open_insights",
+    )
+
+    async def _exercise_all() -> tuple[threading.Thread, asyncio.AbstractEventLoop, dict[str, Any]]:
+        loop_thread = threading.current_thread()
+        main_loop = asyncio.get_running_loop()
+        results: dict[str, Any] = {}
+        for action in actions:
+            results[action] = await guard_tool.execute_guard(
+                f"tc-loop-{action}",
+                {"action": action},
+            )
+        return loop_thread, main_loop, results
+
+    loop_thread, main_loop, results = asyncio.run(_exercise_all())
+
+    for action in actions:
+        res = results[action]
+        assert not res.is_error, f"{action} failed: {_text(res)}"
+    assert (
+        results["open_insights"].details["url"]
+        == "https://console.radienthq.com/guard/open/rcpt_q1q4_async"
+    )
+    assert len(oauth_threads) == len(actions)
+    assert all(t is not loop_thread for t in oauth_threads)
+    assert all(lp is not main_loop for lp in oauth_loops)
+    assert len(guard_server.get_requests) == 5
+    assert len(guard_server.insights_receipts) == 1
+    assert guard_server.insights_receipts[0]["tenant_id"] == ORG_A
+
+
+def test_guard_tool_worker_thread_preserves_active_session_contextvar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+) -> None:
+    """asyncio.to_thread propagates _ACTIVE_SESSION so report_draft still refuses
+    unshared sessions and permits eligible work sessions inside the worker thread.
+    """
+
+    key_store = _MemoryKeyStore()
+    _bootstrap_org_consent(tmp_path, guard_server, key_store, role="member")
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+
+    selected_team_id = _create_team(tmp_path, "ctx-selected-team")
+    WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [selected_team_id])
+
+    unshared_sid = "sess_ctx_unshared"
+    shared_sid = "sess_ctx_shared"
+    _make_session_dir(tmp_path, unshared_sid)
+    _make_session_dir(tmp_path, shared_sid)
+
+    async def _exercise_contextvar() -> tuple[Any, Any]:
+        with WR.active_work_session(tmp_path, unshared_sid):
+            unshared_res = await guard_tool.execute_guard(
+                "tc-ctx-unshared",
+                {"action": "report_draft", "kind": "credential_exposure"},
+            )
+        with WR.active_work_session(tmp_path, shared_sid, team_id=selected_team_id):
+            shared_res = await guard_tool.execute_guard(
+                "tc-ctx-shared",
+                {"action": "report_draft", "kind": "credential_exposure"},
+            )
+        return unshared_res, shared_res
+
+    unshared_res, shared_res = asyncio.run(_exercise_contextvar())
+
+    assert unshared_res.is_error
+    assert unshared_res.details["code"] == "guard_report_unshared_session"
+    assert not shared_res.is_error
+    assert shared_res.details["sent"] is False
+    assert len(reports.GuardReports(tmp_path).drafts()) == 1
