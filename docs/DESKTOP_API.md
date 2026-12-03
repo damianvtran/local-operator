@@ -2247,14 +2247,17 @@ cursor**, independent of the inner canonical frontend `{epoch,sequence}`.
    viewer's state predated the rows, with no `cursor_missing` to signal it.
    The initial read is cursorless, but the journal can advance or be replaced
    after that read and before the frontend sequence is captured. When an
-   opted-in local open (`open_frame=1` or `condensed=1`) detects that its page
-   no longer matches the plain journal, the frontend and sequence are still
-   authoritative; the history is `{entries: [], has_more: false,
-   cursor_missing: true}`. Do not paint it as the current end or use it to
-   infer exhaustion. Use the existing cursorless `/history` recovery. A
-   stable open needs no extra history read. An empty unflagged snapshot also
-   calls for reconciliation, for example when a live owner's state has no
-   `history_cursor` yet.
+   opted-in local open (`open_frame=1` or `condensed=1`) cannot confirm the
+   page against the current plain journal or canonical archive, the frontend
+   and sequence are still authoritative; history is `{entries: [], has_more:
+   false, cursor_missing: true}`. The bounded metadata check runs off the
+   serving loop after the atomic frontend capture. A change after that capture
+   can conservatively request recovery without changing the sequence or
+   discarding newer streamed events. Do not paint an incomplete page as the
+   current end or use it to infer exhaustion. Use the existing cursorless
+   `/history` recovery. A stable, proved open needs no extra history read.
+   An empty unflagged snapshot also calls for reconciliation, for example when
+   a live owner's state has no `history_cursor` yet.
    A COLD frame (`cold: true`) carries the filled page too — the same tail
    `/history` serves — so first paint of a conversation with no live runtime
    needs no second round trip. A non-empty page beside a `cold_reason` is how a

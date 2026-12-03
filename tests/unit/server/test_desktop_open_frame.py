@@ -884,6 +884,8 @@ async def test_a_snapshot_carries_the_same_page_as_history(tmp_path: Path) -> No
         pytest.param("stable", True, id="stable-condensed"),
         pytest.param("archive", False, id="stable-archive-raw"),
         pytest.param("archive", True, id="stable-archive-condensed"),
+        pytest.param("rearchive", False, id="rearchive-raw"),
+        pytest.param("rearchive", True, id="rearchive-condensed"),
         pytest.param("append", False, id="append-raw"),
         pytest.param("append", True, id="append-condensed"),
         pytest.param("replace", False, id="replace-raw"),
@@ -892,12 +894,15 @@ async def test_a_snapshot_carries_the_same_page_as_history(tmp_path: Path) -> No
 async def test_desktop_open_tail_cut(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    change: Literal["stable", "archive", "append", "replace"],
+    change: Literal["stable", "archive", "rearchive", "append", "replace"],
     condensed: bool,
 ) -> None:
     """A local opening page and its SSE watermark must describe the same durability cut."""
+    from local_operator.session import compression
 
     stable = change in ("stable", "archive")
+    archived = change in ("archive", "rearchive")
+    publishes = change in ("append", "rearchive")
 
     def pair(label: str) -> list[Message]:
         return [
@@ -928,13 +933,11 @@ async def test_desktop_open_tail_cut(
         new = pair("new")
         control = pair("after-capture")
         await writer.append_messages(old)
-        if condensed and change != "archive":
+        if condensed and not archived:
             await harness.warm()
         if stable:
             await writer.append_messages(new)
-        if change == "archive":
-            from local_operator.session import compression
-
+        if archived:
             writer.close()
             outcome = compression.compress_session(writer.path.parent)
             assert outcome.status == "compressed", outcome
@@ -958,7 +961,7 @@ async def test_desktop_open_tail_cut(
             state = bridge._canonical_state().model_copy(update={"history_cursor": old[-1].id})
             remote._install_frontend(state)
             commit_and_publish: Callable[[list[Message]], Awaitable[int]] | None = None
-            if change == "append":
+            if publishes:
                 # Real owner serialization, fold and facade ingress; no socket
                 # or runtime process. Even an advanced cursor lacks durable bodies.
                 monkeypatch.setattr(
@@ -1019,7 +1022,7 @@ async def test_desktop_open_tail_cut(
             monkeypatch.setattr(bridge, "history", gated_history)
 
             async def exercise_cut() -> None:
-                nonlocal pre_capture_update
+                nonlocal pre_capture_update, writer
                 # The actual reader has returned, but snapshot() cannot capture
                 # its watermark while this read is still at the barrier.
                 await ready.wait()
@@ -1033,12 +1036,32 @@ async def test_desktop_open_tail_cut(
                     assert opening["condensed_state"] == "indexed"
                     assert old[-1].id in opening["journal_ordinals"]
                 expected = old + new
-                if change == "append":
+                if publishes:
                     assert commit_and_publish is not None
+                    first_archive_ino: int | None = None
+                    if archived:
+                        first_archive = compression.archive_path(writer.path.parent)
+                        assert first_archive is not None
+                        first_fd = cleanup.enter_context(first_archive.open("rb"))
+                        first_archive_ino = os.fstat(first_fd.fileno()).st_ino
+                        # Real restore drops the old archive/cache, then writes plain.
+                        writer = Transcript(writer.path.parent)
+                        cleanup.callback(writer.close)
+                        assert writer.path.is_file()
                     before = bridge.sequence
                     pre_capture_update = await commit_and_publish(new)
                     assert pre_capture_update >= before + 3  # two message ends + owner update
                     assert not subscription.captured
+                    if archived:
+                        writer.close()
+                        assert (
+                            compression.compress_session(writer.path.parent).status == "compressed"
+                        )
+                        assert not writer.path.exists()
+                        second_archive = compression.archive_path(writer.path.parent)
+                        assert second_archive is not None
+                        assert first_archive_ino is not None
+                        assert second_archive.stat().st_ino != first_archive_ino
                 elif change == "replace":
                     # A same-size, same-mtime swap of fixture files still changes
                     # the source. Checking just the length or mtime isn't a fence.
@@ -1081,7 +1104,7 @@ async def test_desktop_open_tail_cut(
                         assert (row["id"], row["payload"]["role"]) == (msg.id, msg.role)
                         assert row["payload"]["content"][0]["text"] == text(msg)
                     assert reads == [True, False], "repair must be one cursorless history read"
-                if commit_and_publish is not None:
+                if change == "append" and commit_and_publish is not None:
                     await commit_and_publish(control)
                 else:
                     disconnect.set()
@@ -1139,9 +1162,10 @@ async def test_desktop_open_tail_cut(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
             snapshot = frames[1]
-            if change == "append":
+            if publishes:
                 assert pre_capture_update is not None and snapshot["seq"] >= pre_capture_update
                 assert snapshot["payload"]["frontend"]["live_cursor"] == new[-1].id
+            if change == "append":
                 events = [
                     frame
                     for frame in frames[2:]
@@ -1162,6 +1186,106 @@ async def test_desktop_open_tail_cut(
                 page = snapshot["payload"]["history"]
                 assert page["cursor_missing"], "opening SSE advertised a stale cut as current"
                 assert page == {"entries": [], "has_more": False, "cursor_missing": True}
+
+
+@pytest.mark.asyncio
+async def test_slow_opening_cut_does_not_hold_a_sibling_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed metadata probe falls back while both authenticated opens can run."""
+    from local_operator.server.utils import desktop_sessions as utils
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    probing = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    probe_thread: int | None = None
+    original = utils._OpeningHistoryCut.invalidated
+    monkeypatch.setattr(utils, "OPENING_CUT_WAIT_S", 0.15, raising=False)
+    async with AsyncExitStack() as stack:
+        harness = await stack.enter_async_context(_Harness(tmp_path))
+        stack.push_async_callback(harness.pool.close)
+        harness.seed(turns=3)
+        sibling = await harness.pool.create(str(tmp_path))
+        _write(tmp_path / "sessions" / sibling, _conversation(4))
+        slow_directory = tmp_path / "sessions" / harness.session_id
+        assert harness.client is not None
+        client = harness.client
+
+        def slow_cut(self: Any, path: Path) -> bool:
+            nonlocal probe_thread
+            # Intercept only this open's proof, not disk reads by either open.
+            if path in (slow_directory, slow_directory / TRANSCRIPT_FILENAME):
+                probe_thread = threading.get_ident()
+                loop.call_soon_threadsafe(probing.set)
+                if probe_thread != loop_thread:
+                    try:
+                        release.wait(_SCAN_HANG_S)
+                    finally:
+                        finished.set()
+                else:
+                    finished.set()  # A synchronous mutant is caught without freezing CI.
+            return original(self, path)
+
+        monkeypatch.setattr(utils._OpeningHistoryCut, "invalidated", slow_cut)
+        params = {"open_frame": 1, "journal_order": 1}
+        slow = asyncio.create_task(
+            client.get(f"/v1/desktop/sessions/{harness.session_id}", params=params)
+        )
+        try:
+            await asyncio.wait_for(probing.wait(), timeout=_SCAN_HANG_S)
+            async with asyncio.timeout(_SCAN_HANG_S):
+                usable = await client.get(f"/v1/desktop/sessions/{sibling}", params=params)
+                timed_out = await slow
+            assert probe_thread != loop_thread and not finished.is_set()
+            assert usable.status_code == timed_out.status_code == 200
+            valid = usable.json()["result"]["payload"]["history"]
+            assert valid["entries"] and not valid["cursor_missing"]
+            incomplete = timed_out.json()["result"]["payload"]["history"]
+            # The JSON snapshot models the page (unlike SSE) and retains its
+            # standard null has_newer. No stale content or order sideband survives.
+            assert incomplete == {
+                "entries": [],
+                "has_more": False,
+                "cursor_missing": True,
+                "has_newer": None,
+            }
+        finally:
+            release.set()
+            await asyncio.gather(slow, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condensed", [False, True], ids=["raw", "condensed"])
+@pytest.mark.parametrize("created", [False, True], ids=["stable-absent", "created-at-capture"])
+async def test_opening_cut_distinguishes_missing_journal_from_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, condensed: bool, created: bool
+) -> None:
+    async with AsyncExitStack() as stack:
+        harness = await stack.enter_async_context(_Harness(tmp_path))
+        stack.push_async_callback(harness.pool.close)
+        journal_dir = tmp_path / "sessions" / harness.session_id
+        assert not (journal_dir / TRANSCRIPT_FILENAME).exists()
+        original = DesktopSessionBridge.history
+
+        async def commit_first_rows(self: Any, *args: Any, **kwargs: Any) -> Any:
+            history = await original(self, *args, **kwargs)
+            if created:
+                assert not history["entries"]
+                _write(journal_dir, _conversation(1))
+            return history
+
+        monkeypatch.setattr(DesktopSessionBridge, "history", commit_first_rows)
+        assert harness.client is not None
+        params = {"open_frame": 1, "condensed": int(condensed), "journal_order": 1}
+        response = await harness.client.get(
+            f"/v1/desktop/sessions/{harness.session_id}", params=params
+        )
+        assert response.status_code == 200
+        history = response.json()["result"]["payload"]["history"]
+        assert history["entries"] == []
+        assert history["cursor_missing"] is created
 
 
 def _publish(root: Path, sid: str, index) -> None:

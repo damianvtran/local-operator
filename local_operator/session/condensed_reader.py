@@ -158,6 +158,8 @@ class CondensedPageResult:
     # Indexed pages read the plain journal; streaming can read a materialized
     # archive and must not compare that file's inode to the plain journal's.
     source_is_plain: bool | None = None
+    archive_generation: compression.ArchiveGeneration | None = None
+    source_absent: bool = False
 
 
 @dataclass(frozen=True)
@@ -2444,7 +2446,8 @@ def read_condensed_tail_streaming(
     :data:`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), and returns
     ``condensed_state="streaming"`` with ``needs_index_refresh=True``.
     """
-    path = _resolved_transcript_path(directory)
+    proof: list[compression.ArchiveReadProof] = []
+    path = _resolved_transcript_path(directory, archive_proof=proof)
     if path is None:
         return CondensedPageResult(
             entries=[],
@@ -2456,6 +2459,7 @@ def read_condensed_tail_streaming(
             condensed_state="streaming",
             journal_order_state="building" if journal_order else None,
             needs_index_refresh=False,
+            source_absent=True,
         )
 
     started = time.monotonic()
@@ -2621,6 +2625,14 @@ def read_condensed_tail_streaming(
                 if bytes_scanned >= max_bytes and scan_end > max_bytes:
                     hit_budget = True
 
+        # As with a raw page, an append/rewrite during this walk cannot certify
+        # which cut the returned bodies represent. An archived page must also
+        # match the file that the resolver actually validated or decoded.
+        end_stat = os.fstat(handle.fileno())
+        if compression.journal_file_stamp(st) != compression.journal_file_stamp(end_stat):
+            source_sig = None
+        archive_generation = proof[0].for_descriptor(end_stat) if source_sig and proof else None
+
     backward_rev.reverse()
     all_entries = backward_rev + forward_entries
     if not all_entries:
@@ -2636,6 +2648,7 @@ def read_condensed_tail_streaming(
             needs_index_refresh=True,
             source_signature=source_sig,
             source_is_plain=source_is_plain,
+            archive_generation=archive_generation,
         )
 
     has_more = (not reached_bof) or hit_budget
@@ -2829,6 +2842,7 @@ def read_condensed_tail_streaming(
         needs_index_refresh=True,
         source_signature=source_sig,
         source_is_plain=source_is_plain,
+        archive_generation=archive_generation,
     )
 
 

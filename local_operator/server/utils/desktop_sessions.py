@@ -75,7 +75,7 @@ from local_operator.server.utils.executors import run_interactive
 # one module owns the scan, its cache and its invalidation, and this adapter is
 # only the door. Imported as a module so tests can drive its decision paths off
 # the bridge without a second seam.
-from local_operator.session import index_read_model, open_trace
+from local_operator.session import compression, index_read_model, open_trace
 from local_operator.session import row_clip as _row_clip
 from local_operator.session import transcript_find, transcript_index
 
@@ -455,6 +455,11 @@ _LEASE_WARM_POLL_S = 1.0
 #: refresh keeps going and publishes an ``attention`` frame when it lands.
 ATTENTION_SNAPSHOT_WAIT_S = 0.05
 
+#: One metadata observation, not a second tail read. Give a contended executor
+#: a small slice of the first-frame budget; when it misses, use the ordinary
+#: cursorless repair rather than holding this or any other pane on filesystem IO.
+OPENING_CUT_WAIT_S = 0.035
+
 #: Worker threads that build desktop snapshot frames (the canonical-state clone
 #: plus ``sync_wire_payload``) OFF the serving event loop.
 #:
@@ -536,21 +541,33 @@ class _OpeningHistoryCut:
 
     signature: tuple[int, int, float] | None = None
     source_is_plain: bool | None = None
+    archive_generation: compression.ArchiveGeneration | None = None
+    attempted: bool = False
+    absent: bool = False
 
-    def invalidated(self, plain: Path) -> bool:
-        if self.source_is_plain is None:
-            return False  # No local page was read (for example, a fresh draft).
+    def invalidated(self, directory: Path) -> bool:
+        """Recheck the winning source without resolving or reading a journal."""
+        is_plain = self.source_is_plain is True
+        if not (self.signature if is_plain else self.archive_generation or self.absent):
+            return True  # A raced reader can't certify any returned bodies.
         try:
-            current = _page_source_signature(plain.stat())
-        except FileNotFoundError:
-            # A missing plain source is expected for a materialized archive,
-            # but means a previously observed plain cut no longer exists.
-            return self.source_is_plain
+            observed = compression.observe_transcript_source(directory, plain_only=is_plain)
         except OSError:
             return True
-        # The resolver prefers a plain file if one has appeared since an
-        # archive read. Do not compare an archive cache inode to that file.
-        return not self.source_is_plain or current != self.signature
+        if observed is None:
+            return not self.absent
+        name, current = observed
+        if is_plain:
+            return _page_source_signature(current) != self.signature
+        # A restored plain file or newly preferred codec invalidates the archive.
+        return (name, compression.journal_file_stamp(current)) != self.archive_generation
+
+    async def check(self, directory: Path) -> bool:
+        try:
+            async with asyncio.timeout(OPENING_CUT_WAIT_S):
+                return await asyncio.to_thread(self.invalidated, directory)
+        except TimeoutError:
+            return True
 
 
 def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
@@ -4656,23 +4673,21 @@ class DesktopSessionBridge:
         apply_cold_asks = cold_asks is not None and self._cold_verdict()
         cold_fields = self._cold_fields()
         seq, epoch = self.sequence, self.epoch
-        # The frontend watermark can supersede events whose durable bodies
-        # committed after the page read. Verify that cut on the same loop turn
-        # as the watermark: one metadata stat, no new page read on stable opens.
-        # An outdated page cannot authorize any rows, spans, or ordinals. The
-        # existing incomplete-page envelope asks the client for its current tail
-        # without lowering the watermark or replaying old frontend events.
-        if (
-            opening_cut is not None
-            and self.remote_row is None
-            and opening_cut.invalidated(
-                self.root / "sessions" / self.session_id / TRANSCRIPT_FILENAME
-            )
-        ):
-            history = {"entries": [], "has_more": False, "cursor_missing": True}
         if on_capture is not None:
             on_capture(seq)
-        state = await self._wire_state_off_loop(capture)
+        # The watermark can supersede events committed after the history read.
+        # Verify AFTER the atomic capture and in parallel with wire assembly:
+        # a later mutation may conservatively cost a repair, but a metadata
+        # stall must never block this loop or move the captured seq/epoch.
+        if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
+            state, invalidated = await asyncio.gather(
+                self._wire_state_off_loop(capture),
+                opening_cut.check(self.root / "sessions" / self.session_id),
+            )
+            if invalidated:
+                history = {"entries": [], "has_more": False, "cursor_missing": True}
+        else:
+            state = await self._wire_state_off_loop(capture)
         if apply_cold_asks and cold_asks is not None:
             rows, open_count = cold_asks
             snapshot = state.get("snapshot")
@@ -4846,8 +4861,11 @@ class DesktopSessionBridge:
             snapshot_budget=snapshot_budget,
         )
         if opening_cut is not None:
+            opening_cut.attempted = True
+            opening_cut.absent = result.source_absent
             opening_cut.source_is_plain = result.source_is_plain
             opening_cut.signature = result.source_signature
+            opening_cut.archive_generation = result.archive_generation
         if result.needs_index_refresh:
             transcript_index.start_refresh(self.root, self.session_id)
         answer: dict[str, Any] = {
@@ -5485,6 +5503,8 @@ class DesktopSessionBridge:
             except FileNotFoundError:
                 if collected:
                     break
+                if opening_cut is not None and tail_read:
+                    opening_cut.attempted = opening_cut.absent = True
                 # A draft's journal does not exist yet. The empty page is the
                 # documented answer (see ``history``), and the frame says its
                 # facts are unsupported rather than promising a scan of nothing.
@@ -5600,10 +5620,14 @@ class DesktopSessionBridge:
                     has_more = page_rows[stop - 1][1]
                     order_pages = order_pages[:stop]
         if opening_cut is not None and tail_read and order_pages:
-            # The first page read EOF. An appended prefix read or a later index
-            # cannot make that tail newer, and a mixed-generation page has no cut.
+            # The first page read EOF. Older contributors can only confirm its
+            # generation. Cache copies of one archive needn't share an inode.
+            opening_cut.attempted = True
             opening_cut.source_is_plain = order_pages[0].source_is_plain
             opening_cut.signature = index_read_model.page_source(order_pages)
+            archive = order_pages[0].archive_generation
+            if archive is not None and all(p.archive_generation == archive for p in order_pages):
+                opening_cut.archive_generation = archive
         # THE CUT IS APPLIED ONCE, HERE, AND IT IS THE CONTRACT ITSELF: at least
         # ``limit`` paintable rows, starting at a user row when one is in reach,
         # and exactly ``limit`` rows with ``head_reached=False`` when none is. A

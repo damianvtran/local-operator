@@ -15,6 +15,7 @@ always executes; the zstd tests are ``importorskip``-ed and run in CI's 3.14 job
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -811,6 +812,51 @@ def test_the_cache_is_reused_and_revalidated_against_the_archive(
     os.utime(archive, (time.time() + 5, time.time() + 5))
     third = compression.transcript_for_read(directory)
     assert third is not None and third.exists()
+
+
+@pytest.mark.parametrize("replace_archive", [True, False], ids=["archive", "decoded"])
+def test_cache_identity_survives_same_size_mtime_replacement(
+    tmp_path: Path, replace_archive: bool
+) -> None:
+    """The selected archive and the actual decoded file must both match the sidecar."""
+    directory = _session(_store(tmp_path), "cache-alias")
+    plain = directory / compression.PLAIN_FILENAME
+    archive = plain.with_suffix(plain.suffix + ".gz")
+    first, second = b"first archive body\n", b"other archive body\n"
+    # Stored DEFLATE blocks remove compressor-specific size differences.
+    archive.write_bytes(gzip.compress(first, compresslevel=0, mtime=0))
+    plain.unlink()
+    decoded = compression.transcript_for_read(directory, read_only=True)
+    assert decoded is not None and decoded.read_bytes() == first
+    cached_ino = decoded.stat().st_ino
+    assert compression.transcript_for_read(directory, read_only=True) == decoded
+    assert decoded.stat().st_ino == cached_ino
+
+    target = archive if replace_archive else decoded
+    replacement = target.with_name(target.name + ".replacement")
+    replacement.write_bytes(
+        gzip.compress(second, compresslevel=0, mtime=0) if replace_archive else second
+    )
+    prior = target.stat()
+    os.utime(replacement, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+    os.replace(replacement, target)
+    current = target.stat()
+    assert (current.st_size, current.st_mtime_ns) == (prior.st_size, prior.st_mtime_ns)
+    assert current.st_ino != prior.st_ino
+
+    resolved = compression.transcript_for_read(directory, read_only=True)
+    assert resolved == decoded and resolved.read_bytes() == (second if replace_archive else first)
+    proof: list[compression.ArchiveReadProof] = []
+    assert (
+        compression.transcript_for_read(directory, read_only=True, archive_proof=proof) == resolved
+    )
+    (receipt,) = proof
+    with resolved.open("rb") as handle:
+        assert receipt.for_descriptor(os.fstat(handle.fileno())) == (
+            archive.name,
+            compression.journal_file_stamp(archive.stat()),
+        )
+    assert not plain.exists()
 
 
 def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Path) -> None:
