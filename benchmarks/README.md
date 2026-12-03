@@ -6,6 +6,8 @@ reproduction references, not disposable local output.
 
 ## Self-contained kits
 
+- [Automation pipeline benchmark](automation_pipeline/README.md): 36 paired catalog extractions, citation-verified quality, model-token pricing, and a zero-spend replay.
+
 - [Harness-cost analysis](harness_cost/README.md): exploratory, single-run
   historical study of harness cost under a production-scale configuration,
   with corrections, an independent review and zero-spend regeneration. It leads
