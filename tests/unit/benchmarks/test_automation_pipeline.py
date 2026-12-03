@@ -787,6 +787,10 @@ def test_sdk_free_dry_run(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     identity = json.loads((out / "summary.json").read_text())["run_identity"]
     assert identity["lop_version"] is None and identity["claude_version"] is None
+    charts_out = tmp_path / "no-charts"
+    failure = charts_cli(out, charts_out)
+    assert failure.returncode == 1 and "complete live measurement" in failure.stderr
+    assert len(failure.stderr.splitlines()) == 1 and not charts_out.exists()
     replay = invoke("--reverify", str(out))
     assert replay.returncode == 0 and "Verified 2 measured pairs" in replay.stdout
     explicit = invoke("--dry-run", "--lop-python", str(python), "--out", str(tmp_path / "explicit"))
@@ -897,8 +901,150 @@ def test_chart_inputs_drive_render(tmp_path: Path) -> None:
     assert charts.render(tmp_path) == charts.render(charts.BUNDLE)
     summary["meta"]["model"] = "model <offline> & synthetic"
     summary["by_stratum"]["active-oss"]["fieller_upper"] = None
-    summary["primary"]["lop"]["costs"]["cache_write_1h"] = 0.01
     (tmp_path / "summary.json").write_text(json.dumps(summary))
     svg = charts.render(tmp_path)["cost-overview.svg"]
     assert b"model &lt;offline&gt; &amp; synthetic" in svg
-    assert b"no finite upper" in svg and b"1h cache writes" in svg
+    assert b"no finite upper" in svg and b"1h cache writes" not in svg
+
+
+def charts_cli(bundle: Path, out: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(arms.SERVER.parent / "charts.py"),
+            "--bundle",
+            str(bundle),
+            "--out",
+            str(out),
+            *options,
+        ],
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize(
+    "damage,diagnostic",
+    [
+        ("partial", "primary record count"),
+        ("stratum", "per-stratum record counts"),
+        ("usd", "cc usd total"),
+        ("component", "lop output total"),
+        ("incomplete", "complete live measurement"),
+    ],
+)
+def test_charts_refuse_inconsistent_receipts(tmp_path: Path, damage: str, diagnostic: str) -> None:
+    from benchmarks.automation_pipeline import charts
+
+    summary = json.loads((charts.BUNDLE / "summary.json").read_bytes())
+    rows = [
+        json.loads(line) for line in (charts.BUNDLE / "records.jsonl").read_bytes().splitlines()
+    ]
+    if damage == "partial":
+        rows.pop()
+    elif damage == "stratum":
+        rows[-1]["record"]["stratum"] = "unexpected"
+    elif damage == "usd":
+        rows[-1]["cc"]["usd"] += 1
+    elif damage == "component":
+        rows[-1]["lop"]["costs"]["output"] += 1
+    else:
+        summary["stop"] = "budget"
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    (tmp_path / "records.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    out = tmp_path / "figures"
+    proc = charts_cli(tmp_path, out)
+    assert proc.returncode == 1 and diagnostic in proc.stderr
+    assert len(proc.stderr.splitlines()) == 1 and not out.exists()
+
+
+@pytest.mark.parametrize(
+    "target", ["bundle", "summary.json", "records.jsonl", "out", "entries", "svg"]
+)
+@pytest.mark.parametrize("options", [[], ["--check"]])
+def test_charts_reject_special_paths(tmp_path: Path, target: str, options: list[str]) -> None:
+    import shutil
+
+    from benchmarks.automation_pipeline import charts
+
+    bundle = tmp_path / "bundle"
+    out = tmp_path / "figures"
+    sentinel = tmp_path / "untouched"
+    sentinel.write_text("sentinel")
+    if target == "bundle":
+        bundle.symlink_to(charts.BUNDLE, target_is_directory=True)
+    else:
+        bundle.mkdir()
+        for name in ("summary.json", "records.jsonl"):
+            if name == target:
+                (bundle / name).symlink_to(charts.BUNDLE / name)
+            else:
+                shutil.copyfile(charts.BUNDLE / name, bundle / name)
+    if target == "out":
+        out.symlink_to(tmp_path / "absent", target_is_directory=True)
+    else:
+        out.mkdir()
+        if target == "svg":
+            # Last output is dangerous: a streaming preflight would already have written two.
+            (out / "mechanism-cache.svg").symlink_to(sentinel)
+        if target == "entries":
+            (out / "stray-directory").mkdir()
+    proc = charts_cli(bundle, out, *options)
+    assert proc.returncode == 1 and "non-symlink" in proc.stderr
+    assert sentinel.read_text() == "sentinel" and not (out / "cost-overview.svg").exists()
+    assert not (tmp_path / "absent").exists()
+
+
+def test_chart_direction_ttl_and_geometry(tmp_path: Path) -> None:
+    from xml.etree import ElementTree as ET
+
+    from benchmarks.automation_pipeline import charts
+
+    s = json.loads((charts.BUNDLE / "summary.json").read_bytes())
+    rows = [
+        r
+        for line in (charts.BUNDLE / "records.jsonl").read_bytes().splitlines()
+        if (r := json.loads(line))["record"]["stratum"] != "warmup"
+    ]
+    # A genuinely higher-cost LOP arm: exchange arms, move its writes to one-hour TTL,
+    # then reprice and recompute inference rather than patching a headline in isolation.
+    for r in rows:
+        r["lop"], r["cc"] = r["cc"], r["lop"]
+        a = r["lop"]
+        for t in a["turns"]:
+            t["cache_write_1h_tokens"], t["cache_write_5m_tokens"] = t["cache_write_5m_tokens"], 0
+        a["costs"] = pricing.costs(a["turns"], pricing.RATES[pricing.DEFAULT_MODEL])
+        a["usd"] = sum(a["costs"].values())
+    s["primary"] = stats.paired(rows, n_boot=50)
+    s["by_stratum"] = {
+        k: stats.paired([r for r in rows if r["record"]["stratum"] == k], n_boot=50)
+        for k in s["by_stratum"]
+    }
+    (tmp_path / "summary.json").write_text(json.dumps(s))
+    (tmp_path / "records.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    charts_out = tmp_path / "figures"
+    proc = charts_cli(tmp_path, charts_out)
+    assert proc.returncode == 0, proc.stderr
+    tree = ET.parse(charts_out / "mechanism-cache.svg")
+    text = " ".join(tree.getroot().itertext())
+    assert f"Where the {s['primary']['ratio']-1:+.0%} cost increase shows up" in text
+    assert "write (1h)" in text and "1h cache writes" in text and "2,662 read · 24.8%" in text
+    assert tree.find(".//{*}rect[@fill='#7c3aed']") is not None
+    overview = ET.parse(charts_out / "cost-overview.svg")
+    badge = overview.find(".//{*}rect[@fill='#f1f5f9']")
+    assert badge is not None
+    plot_top = min(
+        float(line.attrib["y1"])
+        for line in overview.findall(".//{*}line")
+        if line.get("x1") == "81.00"
+    )
+    assert float(badge.attrib["y"]) + float(badge.attrib["height"]) < plot_top - 22
+    ref = ET.parse(charts.FIGURES / "cost-overview.svg")
+    for arm in ("lop", "cc"):
+        costs = json.loads((charts.BUNDLE / "summary.json").read_bytes())["primary"][arm]["costs"]
+        for key, ink in [("cache_write_5m", "#0f172a"), ("output", "#ffffff")]:
+            label = next(e for e in ref.findall(".//{*}text") if e.text == f"${costs[key]:.3f}")
+            assert label.get("fill") == ink

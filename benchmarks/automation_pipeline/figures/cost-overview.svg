@@ -6,37 +6,36 @@
 <line x1="32.00" y1="90.00" x2="928.00" y2="90.00" stroke="#e2e8f0" stroke-width="1"/>
 <text x="32.00" y="116.00" dy="0.35em" text-anchor="start" font-size="16" font-weight="bold" fill="#0f172a">Total cost by billing component</text>
 <text x="470.00" y="116.00" dy="0.35em" text-anchor="start" font-size="16" font-weight="bold" fill="#0f172a">Cost ratio vs 0.50× target (95% upper bounds)</text>
-<line x1="81.00" y1="334.00" x2="420.00" y2="334.00" stroke="#e2e8f0" stroke-width="1"/>
-<text x="68.00" y="334.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$0.00</text>
-<line x1="81.00" y1="278.00" x2="420.00" y2="278.00" stroke="#e2e8f0" stroke-width="1"/>
-<text x="68.00" y="278.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$0.60</text>
-<line x1="81.00" y1="222.00" x2="420.00" y2="222.00" stroke="#e2e8f0" stroke-width="1"/>
-<text x="68.00" y="222.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$1.20</text>
-<line x1="81.00" y1="166.00" x2="420.00" y2="166.00" stroke="#e2e8f0" stroke-width="1"/>
-<text x="68.00" y="166.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$1.80</text>
-<rect x="130.000" y="305.213" width="82.000" height="28.787" rx="0" fill="#d97706"/>
-<text x="171.00" y="319.61" dy="0.35em" text-anchor="middle" font-size="19" font-weight="bold" fill="#ffffff">$0.308</text>
-<rect x="130.000" y="269.663" width="82.000" height="35.549" rx="0" fill="#0f766e"/>
-<line x1="130.00" y1="305.21" x2="212.00" y2="305.21" stroke="#ffffff" stroke-width="1"/>
-<text x="171.00" y="287.44" dy="0.35em" text-anchor="middle" font-size="19" font-weight="bold" fill="#ffffff">$0.381</text>
-<rect x="130.000" y="258.835" width="82.000" height="10.828" rx="0" fill="#3b82f6"/>
-<line x1="130.00" y1="269.66" x2="212.00" y2="269.66" stroke="#ffffff" stroke-width="1"/>
-<rect x="130.000" y="258.776" width="82.000" height="0.059" rx="0" fill="#94a3b8"/>
-<text x="171.00" y="244.78" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">$0.806</text>
-<text x="171.00" y="353.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="normal" fill="#0f172a">local-operator</text>
-<rect x="301.000" y="223.253" width="82.000" height="110.747" rx="0" fill="#d97706"/>
-<text x="342.00" y="278.63" dy="0.35em" text-anchor="middle" font-size="19" font-weight="bold" fill="#ffffff">$1.187</text>
-<rect x="301.000" y="190.884" width="82.000" height="32.369" rx="0" fill="#0f766e"/>
-<line x1="301.00" y1="223.25" x2="383.00" y2="223.25" stroke="#ffffff" stroke-width="1"/>
-<text x="342.00" y="207.07" dy="0.35em" text-anchor="middle" font-size="19" font-weight="bold" fill="#ffffff">$0.347</text>
-<rect x="301.000" y="179.400" width="82.000" height="11.484" rx="0" fill="#3b82f6"/>
-<line x1="301.00" y1="190.88" x2="383.00" y2="190.88" stroke="#ffffff" stroke-width="1"/>
-<rect x="301.000" y="179.349" width="82.000" height="0.051" rx="0" fill="#94a3b8"/>
-<text x="342.00" y="165.35" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">$1.657</text>
-<text x="342.00" y="353.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="normal" fill="#0f172a">Claude Code</text>
-<rect x="86.000" y="145.000" width="171.000" height="57.000" rx="8" fill="#f0fdfa"/>
-<text x="171.00" y="163.00" dy="0.35em" text-anchor="middle" font-size="14" font-weight="bold" fill="#0f766e">−51.4% total · 0.4864×</text>
-<text x="171.00" y="185.00" dy="0.35em" text-anchor="middle" font-size="12" font-weight="normal" fill="#0f766e">−74.0% cache writes</text>
+<rect x="32.000" y="135.000" width="389.000" height="29.000" rx="6" fill="#f0fdfa"/>
+<text x="226.00" y="149.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="bold" fill="#0f766e">−51.4% total · 0.4864×   |   −74.0% 5m cache writes</text>
+<line x1="81.00" y1="349.00" x2="420.00" y2="349.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="68.00" y="349.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$0.00</text>
+<line x1="81.00" y1="297.00" x2="420.00" y2="297.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="68.00" y="297.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$0.60</text>
+<line x1="81.00" y1="245.00" x2="420.00" y2="245.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="68.00" y="245.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$1.20</text>
+<line x1="81.00" y1="193.00" x2="420.00" y2="193.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="68.00" y="193.00" dy="0.35em" text-anchor="end" font-size="12" font-weight="normal" fill="#475569">$1.80</text>
+<rect x="130.000" y="322.269" width="82.000" height="26.731" rx="0" fill="#d97706"/>
+<text x="171.00" y="335.63" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">$0.308</text>
+<rect x="130.000" y="289.259" width="82.000" height="33.010" rx="0" fill="#0f766e"/>
+<line x1="130.00" y1="322.27" x2="212.00" y2="322.27" stroke="#ffffff" stroke-width="1"/>
+<text x="171.00" y="305.76" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#ffffff">$0.381</text>
+<rect x="130.000" y="279.204" width="82.000" height="10.055" rx="0" fill="#3b82f6"/>
+<line x1="130.00" y1="289.26" x2="212.00" y2="289.26" stroke="#ffffff" stroke-width="1"/>
+<rect x="130.000" y="279.149" width="82.000" height="0.055" rx="0" fill="#94a3b8"/>
+<text x="171.00" y="265.15" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">$0.806</text>
+<text x="171.00" y="366.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="normal" fill="#0f172a">local-operator</text>
+<rect x="301.000" y="246.164" width="82.000" height="102.836" rx="0" fill="#d97706"/>
+<text x="342.00" y="297.58" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">$1.187</text>
+<rect x="301.000" y="216.107" width="82.000" height="30.057" rx="0" fill="#0f766e"/>
+<line x1="301.00" y1="246.16" x2="383.00" y2="246.16" stroke="#ffffff" stroke-width="1"/>
+<text x="342.00" y="231.14" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#ffffff">$0.347</text>
+<rect x="301.000" y="205.443" width="82.000" height="10.664" rx="0" fill="#3b82f6"/>
+<line x1="301.00" y1="216.11" x2="383.00" y2="216.11" stroke="#ffffff" stroke-width="1"/>
+<rect x="301.000" y="205.396" width="82.000" height="0.047" rx="0" fill="#94a3b8"/>
+<text x="342.00" y="191.40" dy="0.35em" text-anchor="middle" font-size="16" font-weight="bold" fill="#0f172a">$1.657</text>
+<text x="342.00" y="366.00" dy="0.35em" text-anchor="middle" font-size="13" font-weight="normal" fill="#0f172a">Claude Code</text>
 <rect x="32.000" y="379.000" width="9.000" height="9.000" rx="2" fill="#d97706"/>
 <text x="46.00" y="383.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">5m cache writes</text>
 <rect x="141.500" y="379.000" width="9.000" height="9.000" rx="2" fill="#0f766e"/>

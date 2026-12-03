@@ -33,7 +33,7 @@ Row = dict[str, Any]
 
 
 class Card:
-    def __init__(self, height: int, title: str, subtitle: str):
+    def __init__(self, height: int, title: str, subtitle: str, title_size: int = 25):
         self.parts = [
             f'<svg xmlns="http://www.w3.org/2000/svg" width="960" height="{height}" '
             f'viewBox="0 0 960 {height}" role="img" aria-labelledby="title desc" '
@@ -42,7 +42,7 @@ class Card:
             f'<rect x="0.5" y="0.5" width="959" height="{height-1}" fill="#ffffff" '
             'stroke="#d0d7de" stroke-width="1" rx="12"/>',
         ]
-        self.text(32, 38, title, 25, INK, bold=True)
+        self.text(32, 38, title, title_size, INK, bold=True)
         self.text(32, 68, subtitle, 14)
         self.line(32, 90, 928, 90)
 
@@ -114,7 +114,15 @@ def overview(s: Row):
     c.heading(32, 116, "Total cost by billing component")
     c.heading(470, 116, "Cost ratio vs 0.50× target (95% upper bounds)")
     limit = ceiling(max(p[a]["usd"] for a in ARMS), 0.2)
-    base, height = 334, 168
+    # The badge owns a separate strip: even a full-height bar has room for its total.
+    ratio = p["ratio"]
+    badge = f"{change(ratio)} total · {ratio:.4f}×"
+    writes = [p[a]["costs"]["cache_write_5m"] for a in ARMS]
+    if writes[1]:
+        badge += f"   |   {change(writes[0]/writes[1])} 5m cache writes"
+    c.rect(32, 135, 389, 29, PALE if ratio < 1 else "#f1f5f9", 6)
+    c.text(226, 149, badge, 13, TEAL if ratio < 1 else SLATE, "middle", True)
+    base, height = 349, 156
     for i in range(4):
         y = base - height * i / 3
         c.line(81, y, 420, y)
@@ -129,15 +137,18 @@ def overview(s: Row):
             if h >= 1 and y != base:
                 c.line(x - 41, y, x + 41, y, "#ffffff")
             if h >= 26:
-                c.text(x, y - h / 2, f"${cost:.3f}", 19, "#ffffff", "middle", True)
+                c.text(
+                    x,
+                    y - h / 2,
+                    f"${cost:.3f}",
+                    16,
+                    INK if k != "output" else "#ffffff",
+                    "middle",
+                    True,
+                )
             y -= h
         c.text(x, y - 14, f"${p[a]['usd']:.3f}", 16, INK, "middle", True)
-        c.text(x, 353, name, 13, INK, "middle")
-    c.rect(86, 145, 171, 57, PALE, 8)
-    c.text(171, 163, f"{change(p['ratio'])} total · {p['ratio']:.4f}×", 14, TEAL, "middle", True)
-    writes = [p[a]["costs"]["cache_write_5m"] for a in ARMS]
-    if writes[1]:
-        c.text(171, 185, f"{change(writes[0]/writes[1])} cache writes", 12, TEAL, "middle")
+        c.text(x, 366, name, 13, INK, "middle")
     x = 32
     for k in buckets:
         label, color = BUCKETS[k]
@@ -273,27 +284,47 @@ def mechanism(s: Row, records: list[Row]):
     # Receipts identify the shared prefix by hash, not character count.
     prefix = s["meta"]["prefix_sha256"][:12]
     tools = {event["tool"] for r in records for a in ARMS for event in r[a]["audit"]}
-    c = Card(
-        400,
-        f"Why costs drop {1-p['ratio']:.0%}: Turn-1 prompt caching & cumulative tokens",
-        f"Shared prompt prefix ({prefix}) · {len(tools)} catalog tools observed · warmup excluded",
+    delta = p["lop"]["usd"] / p["cc"]["usd"] - 1
+    subject = (
+        f"the {abs(delta):.0%} cost difference"
+        if delta < 0
+        else f"the {delta:+.0%} cost increase" if delta > 0 else "model-token costs"
     )
-    c.heading(32, 116, "Turn-1 input tokens (mean per extraction)")
-    c.heading(476, 116, f"Cumulative tokens & cost across all {len(records)} records")
-    keys = ("cache_read_tokens", "cache_write_5m_tokens")
-    pairs = [[mean(r[a]["turns"][0][k] for r in records) for k in keys] for a in ARMS]
+    has_1h = any(t["cache_write_1h_tokens"] for r in records for a in ARMS for t in r[a]["turns"])
+    c = Card(
+        450 if has_1h else 400,
+        (
+            f"Where {subject} show up: Turn-1 cache mix & cumulative tokens"
+            if not delta
+            else f"Where {subject} shows up: Turn-1 cache mix & cumulative tokens"
+        ),
+        f"Shared prompt prefix ({prefix}) · {len(tools)} catalog tools observed · warmup excluded",
+        title_size=22,
+    )
+    c.heading(32, 114, "Turn-1 input tokens")
+    c.text(32, 137, "Mean per extraction · % of all Turn-1 input", 12, MUTED)
+    c.heading(476, 114, f"Cumulative tokens & cost across all {len(records)} records")
+    components = [
+        ("cache_read_tokens", "read", BLUE),
+        ("cache_write_5m_tokens", "write (5m)", AMBER),
+        ("input_tokens", "fresh input", BUCKETS["fresh_input"][1]),
+    ]
+    if has_1h:
+        components.append(("cache_write_1h_tokens", "write (1h)", BUCKETS["cache_write_1h"][1]))
+    pairs = [[mean(r[a]["turns"][0][k] for r in records) for k, _, _ in components] for a in ARMS]
     maximum = ceiling(max(map(sum, pairs)), 2000)
-    for i, (name, (reads, writes)) in enumerate(zip(NAMES, pairs)):
-        y = 151 + i * 81
-        c.text(32, y, name, 14, INK, bold=True)
+    for i, (name, values) in enumerate(zip(NAMES, pairs)):
+        y = 160 + i * 82
+        c.text(32, y, name, 13, INK, bold=True)
         x = 32
-        for v, color in ((reads, BLUE), (writes, AMBER)):
+        for j, (v, (_, kind, color)) in enumerate(zip(values, components)):
             length = 388 * v / maximum
-            c.rect(x, y + 14, length, 18, color)
+            c.rect(x, y + 12, length, 13, color)
             x += length
-        for xx, v, color, kind in ((32, reads, BLUE, "read"), (235, writes, AMBER, "write (5m)")):
-            c.rect(xx, y + 45, 9, 9, color, 2)
-            c.text(xx + 14, y + 49, f"{v:,.0f} {kind} · {v/(reads+writes):.1%}", 12, INK)
+            xx, yy = 32 + (j % 2) * 205, y + 39 + (j // 2) * 16
+            c.rect(xx, yy - 4, 8, 8, color, 2)
+            share = f"{v/sum(values):.1%}" if sum(values) else "n/a"
+            c.text(xx + 14, yy, f"{v:,.0f} {kind} · {share}", 12, INK)
     c.line(32, 307, 420, 307)
     for i in range(4):
         xx = 32 + 388 * i / 3
@@ -309,15 +340,16 @@ def mechanism(s: Row, records: list[Row]):
     c.text(32, 353, "SDK: the static prefix is cached across extractions.", 12)
     c.text(32, 374, "Claude Code: standard single-prompt --print invocation.", 12)
     c.text(476, 144, "Each bucket scaled to its row max", 12, MUTED)
-    for i, (k, label) in enumerate(
-        (
-            ("cache_write_5m", "5m cache writes"),
-            ("cache_read", "Cache reads"),
-            ("output", "Output tokens"),
-        )
-    ):
+    buckets = [
+        ("cache_write_5m", "5m cache writes"),
+        ("cache_read", "Cache reads"),
+        ("output", "Output tokens"),
+    ]
+    if has_1h:
+        buckets.insert(1, ("cache_write_1h", "1h cache writes"))
+    for i, (k, label) in enumerate(buckets):
         vals = [sum(turn[k + "_tokens"] for r in records for turn in r[a]["turns"]) for a in ARMS]
-        y = 174 + i * 78
+        y = 174 + i * (72 if has_1h else 78)
         c.text(476, y, label, 14, INK, bold=True)
         c.rect(855, y - 12, 73, 24, PALE if vals[0] <= vals[1] else "#f1f5f9", 6)
         delta = change(vals[0] / vals[1]) if vals[1] else "n/a"
@@ -330,10 +362,47 @@ def mechanism(s: Row, records: list[Row]):
     return c.finish()
 
 
+def validate(s: Row, records: list[Row]) -> None:
+    # Summary drives the confidence panels; receipts drive the scatter and token panels.
+    # Do not publish a card that combines populations or pricing from different runs.
+    if s["run_identity"]["mode"] != "live" or s["stop"] != "complete":
+        raise ValueError("charts require a complete live measurement bundle")
+    p = s["primary"]
+    if not p["pairs"] or p["ratio"] is None or any(not p[a]["usd"] > 0 for a in ARMS):
+        raise ValueError("charts require measured pairs with positive cost on both arms")
+    if len(records) != p["pairs"]:
+        raise ValueError("primary record count does not match summary")
+    counts = Counter(r["record"]["stratum"] for r in records)
+    if dict(counts) != {k: v["pairs"] for k, v in s["by_stratum"].items()}:
+        raise ValueError("per-stratum record counts do not match summary")
+    for a in ARMS:
+        for k in ("usd", *BUCKETS):
+
+            def amount(arm: Row) -> float:
+                value = arm["usd"] if k == "usd" else arm["costs"][k]
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(f"invalid {a} {k} cost")
+                return value
+
+            if not math.isclose(
+                math.fsum(amount(r[a]) for r in records), amount(p[a]), abs_tol=1e-9, rel_tol=0
+            ):
+                raise ValueError(f"{a} {k} total does not match summary")
+    if not math.isclose(p["ratio"], p["lop"]["usd"] / p["cc"]["usd"], abs_tol=1e-9, rel_tol=0):
+        raise ValueError("cost ratio does not match arm totals")
+
+
 def render(bundle: Path) -> dict[str, bytes]:
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise ValueError(f"expected a non-symlink bundle directory: {bundle}")
+    for name in ("summary.json", "records.jsonl"):
+        path = bundle / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"expected a regular non-symlink input: {name}")
     summary = json.loads((bundle / "summary.json").read_bytes())
     with (bundle / "records.jsonl").open(encoding="utf-8") as f:
         records = [r for line in f if (r := json.loads(line))["record"]["stratum"] != "warmup"]
+    validate(summary, records)
     return {
         "cost-overview.svg": overview(summary),
         "paired-records.svg": paired(summary, records),
@@ -351,12 +420,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Compare the exact directory and bytes without writing.",
     )
     args = parser.parse_args(argv)
-    expected = render(args.bundle)
-    if args.check:
-        actual = {p.name for p in args.out.iterdir()} if args.out.is_dir() else set()
+    try:
+        return process(args.bundle, args.out, args.check)
+    except (ValueError, OSError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
+        print(f"Cannot render benchmark charts: {str(exc).splitlines()[0]}", file=sys.stderr)
+        return 1
+
+
+def process(bundle: Path, out: Path, check: bool) -> int:
+    expected = render(bundle)
+    # Preflight the entire directory before touching even the first SVG. In particular,
+    # a later broken link, FIFO or subdirectory must not leave an earlier file replaced.
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise ValueError(f"expected a non-symlink output directory: {out}")
+    actual = set()
+    if out.exists():
+        for entry in out.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                raise ValueError(f"expected a regular non-symlink output entry: {entry.name}")
+            actual.add(entry.name)
+    if check:
         failures = [f"unexpected: {name}" for name in sorted(actual - expected.keys())]
         for name, data in expected.items():
-            path = args.out / name
+            path = out / name
             if name not in actual:
                 failures.append(f"missing: {name}")
             elif not path.is_file() or path.read_bytes() != data:
@@ -366,9 +452,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"Verified {len(expected)} benchmark figures (byte-for-byte).")
     else:
-        args.out.mkdir(parents=True, exist_ok=True)
+        out.mkdir(parents=True, exist_ok=True)
         for name, data in expected.items():
-            (args.out / name).write_bytes(data)
+            (out / name).write_bytes(data)
         print(f"Generated {len(expected)} benchmark figures.")
     return 0
 

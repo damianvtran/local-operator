@@ -109,7 +109,7 @@ Cache-write pricing fails closed if a positive aggregate lacks a TTL split. Only
 
 ### What this workload measures
 
-![First-turn cache reuse and cumulative billed tokens for both harnesses.](figures/mechanism-cache.svg)
+![First-turn cache reads averaged 99.6% of input for local-operator vs 24.8% for Claude Code; 5m cache writes were 74.0% lower.](figures/mechanism-cache.svg)
 
 The shared handbook (`extraction-guide.md`), schema and worked examples precede one per-record target. The SDK can insert a render-time cache breakpoint at the static/dynamic delimiter. Both arms receive identical user text. Claude Code uses its standard single-prompt `--print` path; manually moving the handbook into `--append-system-prompt` would be a separate user-side optimization, not this treatment. Search indexes directory, upstream, registry and extension entries; release history is part of the upstream portal, and a governance page, when available, requires following a link. Portal navigation, badges and registry manifests are visible to both clients. The SDK's tool-result normalization can remove presentation markup while retaining the extracted facts and the next-hop links. Its harness overhead is another possible contributor; a paired total cannot attribute savings separately to caching, normalization or overhead. This synthetic workload is not a representative sample of the web. Longer static instructions and richer pages can change the ratio; compare live receipts rather than inferring token savings from a character reduction or a dry run.
 
