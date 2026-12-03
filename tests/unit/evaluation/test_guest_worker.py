@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from local_operator.evaluation.desktop_mcp import SERVER_NAME as DESKTOP_SERVER_NAME
 from local_operator.evaluation.guest_worker import (
     GUEST_WORKER_NATIVE_TOOLS,
+    MAX_RECOVERABLE_ERROR_RETRIES,
     GuestWorkerConfig,
     UsdSpendAdmission,
     _seed_config_dir,
@@ -33,6 +34,7 @@ from local_operator.evaluation.guest_worker import (
 from local_operator.harness.request_admission import RequestAdmissionRefused
 from local_operator.harness.types import (
     AgentEndEvent,
+    CompactionEndEvent,
     ImageContent,
     Message,
     MessageEndEvent,
@@ -88,6 +90,8 @@ class FakeSession:
         self.verify_calls: list[dict[str, Any]] = []
         self.aborted_reason: str | None = None
         self.shutdown_called = False
+        self._wire_budget_override: int | None = None
+        self._images_rejected: bool = False
 
     def subscribe(self, handler: Callable[[Any], Any]) -> Callable[[], None]:
         self._event_handlers.append(handler)
@@ -1008,3 +1012,268 @@ class TestGuestWorkerExecution:
         os.kill(os.getpid(), signal.SIGTERM)
         with pytest.raises(asyncio.CancelledError):
             await task
+
+    def test_usd_spend_admission_ignores_aborted_and_zero_token_requests(self) -> None:
+        admission = UsdSpendAdmission(1.0, model_label="unknown-provider/unknown-model-xyz")
+
+        # 1) Unsettled finish() (cancelled verifier subagent / aborted stream) must NOT poison cost.
+        finish_aborted = admission.admit("aborted-1")
+        finish_aborted()
+        assert "aborted-1" not in admission.pending
+        assert admission.stop is None
+
+        # 2) Settled with usage=None must NOT poison cost.
+        finish_none = admission.admit("none-usage-1")
+        admission.settle(RequestFinalObservation(request_id="none-usage-1", usage=None))
+        finish_none()
+        assert "none-usage-1" not in admission.pending
+
+        # 3) Settled with zero-token usage on an unpriced model must NOT poison cost.
+        finish_zero = admission.admit("zero-tokens-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="zero-tokens-1",
+                usage=Usage(
+                    input_tokens=0,
+                    output_tokens=0,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                ),
+            )
+        )
+        finish_zero()
+        assert "zero-tokens-1" not in admission.pending
+
+        # Subsequent request is still admitted cleanly.
+        finish_billed = admission.admit("billed-known-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="billed-known-1",
+                usage=Usage(input_tokens=100, output_tokens=50, usd_cost=0.25),
+                usage_reported=True,
+            )
+        )
+        finish_billed()
+
+        # 4) Positive-token settled response with unknown price STILL refuses as cost-unreported.
+        finish_unpriced = admission.admit("unpriced-positive-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="unpriced-positive-1",
+                requested_provider="unknown-provider",
+                requested_model_id="unknown-model-xyz",
+                usage=Usage(input_tokens=500, output_tokens=100),
+                usage_reported=True,
+            )
+        )
+        finish_unpriced()
+        with pytest.raises(RequestAdmissionRefused, match="cost-unreported"):
+            admission.admit("after-unpriced")
+        assert admission.stop is not None
+        assert admission.stop.reason == "cost-unreported"
+
+    def test_seeded_config_exclude_only_lists_defined_credential_vars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from local_operator.tools.shell_env import provider_credential_names
+
+        for cred in provider_credential_names():
+            monkeypatch.delenv(cred, raising=False)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-defined-only")
+        monkeypatch.delenv("UNSET_CUSTOM_API_KEY", raising=False)
+
+        cfg = _base_config(
+            tmp_path,
+            provider="openrouter",
+            model="anthropic/claude-sonnet-4-6",
+            api_key_env="UNSET_CUSTOM_API_KEY",
+        )
+        cfg_dir = Path(cfg.config_dir)
+        _seed_config_dir(cfg, cfg_dir)
+
+        raw_cfg = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
+        shell_cfg = raw_cfg["values"]["shell_environment"]
+        assert shell_cfg["mode"] == MODE_ALLOWLIST
+        assert "OPENROUTER_API_KEY" in shell_cfg["exclude"]
+        assert "UNSET_CUSTOM_API_KEY" not in shell_cfg["exclude"]
+        # Every listed exclude variable must currently exist in os.environ.
+        assert all(name in os.environ for name in shell_cfg["exclude"])
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_dir))
+        reset_policy_cache()
+        try:
+            with caplog.at_level("WARNING", logger="local_operator.tools.shell_env"):
+                policy = load_policy()
+                child = child_environment(policy)
+        finally:
+            reset_policy_cache()
+
+        assert "OPENROUTER_API_KEY" not in child
+        assert not [
+            rec for rec in caplog.records if "shell_environment.exclude names" in rec.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_recoverable_context_and_wire_budget_error_retries_and_completes(
+        self, tmp_path: Path
+    ) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            attempt = len(sess.prompts)
+            if attempt == 1:
+                assert images is not None and len(images) == 1
+                # Simulate Session._recover_if_request_too_large tightening wire budget.
+                sess._wire_budget_override = 12_000_000
+                sess.emit_event(
+                    AgentEndEvent(
+                        messages=[],
+                        error=(
+                            "invalid request (HTTP 404): No endpoints found. Every candidate "
+                            "endpoint was removed during routing: Filter by Context Length "
+                            "removed all"
+                        ),
+                    )
+                )
+                return
+            assert images is None
+            assert "automatically trimmed" in text
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Recovered and finished!")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS", findings="ok", ended_by="verdict", job_id="v1"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, verifier_rounds=1, recoverable_retry_backoff_s=0.0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["final_text"] == "Recovered and finished!"
+        assert len(fake.prompts) == 2
+        assert len(fake.verify_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_recoverable_error_retries_capped_and_non_recoverable_does_not_retry(
+        self, tmp_path: Path
+    ) -> None:
+        # 1) Repeated recoverable compactions are strictly capped at MAX_RECOVERABLE_ERROR_RETRIES.
+        def always_compacting_error(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_event(AgentEndEvent(messages=[], error="invalid request (HTTP 413): too big"))
+            sess.emit_event(CompactionEndEvent(reason="context-window", success=True))
+
+        fake_capped = FakeSession(
+            on_prompt=always_compacting_error,
+            on_verify=lambda **_: pytest.fail("verifier must not run on failed episode"),
+        )
+
+        @asynccontextmanager
+        async def opener_capped(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_capped
+
+        cfg_capped = _base_config(
+            tmp_path / "capped", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+        )
+        outcome_capped = await run_guest_worker(
+            cfg_capped,
+            session_opener=opener_capped,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_capped["status"] == "failed"
+        assert len(fake_capped.prompts) == 1 + MAX_RECOVERABLE_ERROR_RETRIES
+
+        # 2) Non-recoverable error (no compaction/wire/image/transient) does NOT retry.
+        def non_recoverable(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_event(
+                AgentEndEvent(messages=[], error="authentication failed (HTTP 401): bad key")
+            )
+            sess.emit_event(CompactionEndEvent(reason="context-window", success=False))
+
+        fake_no_retry = FakeSession(
+            on_prompt=non_recoverable,
+            on_verify=lambda **_: pytest.fail("verifier must not run on non-recoverable failure"),
+        )
+
+        @asynccontextmanager
+        async def opener_no_retry(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_retry
+
+        cfg_no_retry = _base_config(
+            tmp_path / "noretry", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+        )
+        outcome_no_retry = await run_guest_worker(
+            cfg_no_retry,
+            session_opener=opener_no_retry,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_no_retry["status"] == "failed"
+        assert len(fake_no_retry.prompts) == 1
+
+    @pytest.mark.asyncio
+    async def test_transient_429_retries_after_backoff_and_completes(self, tmp_path: Path) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_event(
+                    AgentEndEvent(
+                        messages=[],
+                        error=(
+                            "rate limit or quota exceeded (HTTP 429): "
+                            "temporarily rate-limited upstream"
+                        ),
+                    )
+                )
+                return
+            assert "transient upstream error" in text
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Completed after 429 retry")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS", findings="verified", ended_by="verdict", job_id="v-429"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, verifier_rounds=1, recoverable_retry_backoff_s=0.0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["final_text"] == "Completed after 429 retry"
+        assert len(fake.prompts) == 2
+        assert len(fake.verify_calls) == 1

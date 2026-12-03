@@ -1248,6 +1248,21 @@ _REQUEST_TOO_LARGE_MARKERS = (
     "payload too large",
 )
 
+#: OpenRouter's routing-exhaustion sentinel paired with a size/context filter.
+#: On long multimodal sessions carrying many frames and high context, OpenRouter
+#: returns HTTP 404 (``kind="request"``) listing the routing filters that
+#: eliminated every endpoint (e.g. ``Filter by Image Support removed ...; Filter
+#: by Context Length removed ...``). Requiring BOTH the routing sentinel AND one
+#: of these size/context filters keeps a pure text-only modality refusal (where
+#: only ``Filter by Image Support`` fired) out of this predicate.
+_ROUTING_EXHAUSTION_MARKER = "every candidate endpoint was removed during routing"
+_ROUTING_SIZE_FILTER_MARKERS = (
+    "filter by context length",
+    "filter by max",
+    "filter by request",
+    "filter by payload",
+)
+
 
 def is_request_too_large(error: BaseException | str) -> bool:
     """Did the provider refuse because the REQUEST BODY exceeded its cap?
@@ -1287,7 +1302,11 @@ def is_request_too_large(error: BaseException | str) -> bool:
         haystack = text.lower()
         if not haystack.startswith(_KIND_LABELS["request"]):
             return False
-    return any(marker in haystack for marker in _REQUEST_TOO_LARGE_MARKERS)
+    if any(marker in haystack for marker in _REQUEST_TOO_LARGE_MARKERS):
+        return True
+    return _ROUTING_EXHAUSTION_MARKER in haystack and any(
+        marker in haystack for marker in _ROUTING_SIZE_FILTER_MARKERS
+    )
 
 
 #: The refusal CODE. Alone it is ambiguous about the side -- the same code

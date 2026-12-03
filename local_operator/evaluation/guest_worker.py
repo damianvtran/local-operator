@@ -79,6 +79,7 @@ from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
     AgentTool,
+    CompactionEndEvent,
     ImageContent,
     MessageEndEvent,
     TextContent,
@@ -144,6 +145,36 @@ VERIFIER_WALL_HEADROOM_S = 30.0
 
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
+
+#: Maximum bounded continuation prompts issued after a turn ends in a
+#: recoverable request-size/context/image error where the session compacted or
+#: tightened its wire/image budget.
+MAX_RECOVERABLE_ERROR_RETRIES = 2
+
+_RECOVERABLE_ERROR_CONTINUATION_PROMPT = (
+    "The previous model request failed due to a request-size or routing limit "
+    "and context was automatically trimmed. Continue completing the task from "
+    "where you left off."
+)
+
+_TRANSIENT_ERROR_CONTINUATION_PROMPT = (
+    "The previous model request hit a transient upstream error. Continue "
+    "completing the task from where you left off."
+)
+
+#: Substrings on ``AgentEndEvent.error`` that indicate a transient upstream
+#: rate-limit or gateway failure worth a bounded backoff continuation.
+_TRANSIENT_UPSTREAM_ERROR_MARKERS: tuple[str, ...] = (
+    "http 429",
+    "rate limit",
+    "rate_limit",
+    "temporarily rate-limited",
+    "http 502",
+    "http 503",
+    "http 504",
+    "overloaded",
+    "transient provider error",
+)
 
 #: Non-credential desktop and Python runtime variables forwarded to the stdio
 #: ``desktop`` MCP subprocess (``McpManager`` strips env outside its minimal default set).
@@ -237,6 +268,7 @@ class GuestWorkerConfig(BaseModel):
     current_date: str | None = None
     extra_system_note: str | None = None
     mcp_ready_timeout_s: float = Field(default=30.0, gt=0.0)
+    recoverable_retry_backoff_s: float = Field(default=15.0, ge=0.0)
     python_executable: str | None = None
 
     @field_validator("instruction", "provider", "model", "cwd", "output_dir", "config_dir")
@@ -261,7 +293,13 @@ class GuestWorkerConfig(BaseModel):
             )
         return stripped
 
-    @field_validator("wall_s", "verifier_wall_s", "settle_s", "mcp_ready_timeout_s")
+    @field_validator(
+        "wall_s",
+        "verifier_wall_s",
+        "settle_s",
+        "mcp_ready_timeout_s",
+        "recoverable_retry_backoff_s",
+    )
     @classmethod
     def _validate_finite_float(cls, value: float) -> float:
         if not math.isfinite(value):
@@ -406,7 +444,13 @@ def declare_desktop_mcp_server(
 
 
 def _excluded_credential_env_names(config: GuestWorkerConfig) -> frozenset[str]:
-    """Return every credential env var name that child shells must never inherit."""
+    """Return currently-defined credential env var names child shells must never inherit.
+
+    Only variables present in ``os.environ`` are listed so
+    ``shell_environment.exclude`` does not emit repeated warnings for unset
+    provider keys; ``mode: "allowlist"`` with ``_SHELL_SAFE_INHERIT_VARS``
+    already blocks any credential variable that is not explicitly allowed.
+    """
     excluded: set[str] = set(provider_credential_names())
     if config.api_key_env:
         excluded.add(config.api_key_env)
@@ -416,7 +460,7 @@ def _excluded_credential_env_names(config: GuestWorkerConfig) -> frozenset[str]:
     for name in os.environ:
         if is_credential_shaped(name) or is_credential_name(name):
             excluded.add(name)
-    return frozenset(excluded)
+    return frozenset(name for name in excluded if name in os.environ)
 
 
 def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpDeclaration:
@@ -572,9 +616,10 @@ class UsdSpendAdmission:
         self.pending.add(request_id)
 
         def finish() -> None:
-            if request_id in self.pending:
-                self._cost_known = False
-                self.pending.discard(request_id)
+            # An unsettled request was aborted, cancelled (e.g. verifier_wall_s),
+            # or failed before completing a billed stream; clear the pending
+            # entry without poisoning future spend admission.
+            self.pending.discard(request_id)
 
         return finish
 
@@ -583,15 +628,32 @@ class UsdSpendAdmission:
         if request_id not in self.pending:
             return
         usage = observation.usage
-        cost = _recorded_cost(usage) if usage is not None else None
-        if cost is None and usage is not None:
+        if usage is None:
+            # No usage frame arrived (aborted/failed stream before billing);
+            # discard without marking session cost unknown.
+            self.pending.discard(request_id)
+            return
+        cost = _recorded_cost(usage)
+        total_tokens = (
+            int(getattr(usage, "input_tokens", 0) or 0)
+            + int(getattr(usage, "output_tokens", 0) or 0)
+            + int(getattr(usage, "cache_read_tokens", 0) or 0)
+            + int(getattr(usage, "cache_write_tokens", 0) or 0)
+        )
+        if cost is None and total_tokens <= 0:
+            # Failed/cancelled stream that emitted a zero-token usage record;
+            # nothing was billed, so keep spend admission healthy.
+            self.pending.discard(request_id)
+            return
+        if cost is None:
             provider = observation.served_provider or observation.requested_provider
             model_id = observation.served_model_id or observation.requested_model_id
             label = f"{provider}/{model_id}" if provider and model_id else self._model_label
             if label:
                 cost = turn_cost(label, usage)
         if cost is None or not math.isfinite(cost):
-            self._cost_known = False
+            if total_tokens > 0:
+                self._cost_known = False
         else:
             self._recorded_micros += Fraction(str(cost)) * 1_000_000
         self.pending.discard(request_id)
@@ -717,6 +779,10 @@ def _extract_stop_reason(event: AgentEndEvent | None) -> str | None:
     reason = getattr(event, "stop_reason", None)
     if reason is not None:
         return str(reason)
+    if getattr(event, "aborted", False):
+        return "aborted"
+    if getattr(event, "error", None):
+        return "error"
     messages = getattr(event, "messages", None) or ()
     for msg in reversed(messages):
         if getattr(msg, "role", None) == "assistant":
@@ -733,6 +799,19 @@ def _turn_ended_cleanly(event: AgentEndEvent | None) -> bool:
     if reason is None:
         return True
     return reason not in {"aborted", "error", "cancelled", "budget"}
+
+
+def _is_transient_upstream_error(event: AgentEndEvent | None) -> bool:
+    """Whether ``event`` carries a transient rate-limit or upstream server error."""
+    if event is None:
+        return False
+    err = getattr(event, "error", None)
+    if not isinstance(err, str) or not err:
+        return False
+    lowered = err.lower()
+    if "http 402" in lowered or "out of credits" in lowered:
+        return False
+    return any(marker in lowered for marker in _TRANSIENT_UPSTREAM_ERROR_MARKERS)
 
 
 def _capture_bounded_screenshot(
@@ -1154,6 +1233,7 @@ async def run_guest_worker(
     verifier_transcript_dirs: dict[str, str] = {}
     final_text = ""
     last_agent_end: AgentEndEvent | None = None
+    compaction_success_count = 0
     wall_fired = False
     status = "completed"
     terminal_reason = "completed"
@@ -1202,7 +1282,7 @@ async def run_guest_worker(
         try:
 
             def _on_event(event: AgentEvent) -> None:
-                nonlocal final_text, last_agent_end
+                nonlocal final_text, last_agent_end, compaction_success_count
                 if (
                     isinstance(event, MessageEndEvent)
                     and getattr(event.message, "role", None) == "assistant"
@@ -1218,6 +1298,11 @@ async def run_guest_worker(
                             if text:
                                 final_text = text
                             break
+                elif (
+                    isinstance(event, CompactionEndEvent)
+                    or getattr(event, "type", None) == "compaction_end"
+                ) and bool(getattr(event, "success", False)):
+                    compaction_success_count += 1
                 try:
                     projected = printable_event(event)
                 except Exception:  # noqa: BLE001 — never fail a run on event projection
@@ -1259,11 +1344,71 @@ async def run_guest_worker(
             remaining_initial = max(0.0, deadline - time.monotonic())
             wall_timer = loop.call_later(remaining_initial, _on_wall)
 
+            async def _prompt_with_recovery(
+                prompt_text: str,
+                *,
+                images: Sequence[ImageContent] | None = None,
+            ) -> None:
+                """Send a prompt, continuing up to ``MAX_RECOVERABLE_ERROR_RETRIES`` times
+                when a turn fails and the session automatically compacted or tightened its
+                wire/image budget."""
+                nonlocal last_agent_end
+                current_text = prompt_text
+                current_images = list(images) if images is not None else None
+                retries = 0
+                while True:
+                    last_agent_end = None
+                    compactions_before = compaction_success_count
+                    wire_budget_before = getattr(session, "_wire_budget_override", None)
+                    images_rejected_before = bool(getattr(session, "_images_rejected", False))
+                    await session.prompt(current_text, images=current_images)
+                    if (
+                        _turn_ended_cleanly(last_agent_end)
+                        or _extract_stop_reason(last_agent_end) != "error"
+                        or wall_fired
+                        or time.monotonic() >= deadline
+                        or (admission is not None and admission.stop is not None)
+                        or retries >= MAX_RECOVERABLE_ERROR_RETRIES
+                    ):
+                        return
+                    wire_budget_after = getattr(session, "_wire_budget_override", None)
+                    images_rejected_after = bool(getattr(session, "_images_rejected", False))
+                    context_recovered = (
+                        compaction_success_count > compactions_before
+                        or (
+                            wire_budget_after is not None
+                            and wire_budget_after != wire_budget_before
+                        )
+                        or (images_rejected_after and not images_rejected_before)
+                    )
+                    transient_upstream = not context_recovered and _is_transient_upstream_error(
+                        last_agent_end
+                    )
+                    if not context_recovered and not transient_upstream:
+                        return
+                    if transient_upstream:
+                        remaining_wall = max(0.0, deadline - time.monotonic())
+                        backoff_s = min(float(config.recoverable_retry_backoff_s), remaining_wall)
+                        if backoff_s > 0.0:
+                            await asyncio.sleep(backoff_s)
+                        if (
+                            wall_fired
+                            or time.monotonic() >= deadline
+                            or (admission is not None and admission.stop is not None)
+                        ):
+                            return
+                        current_text = _TRANSIENT_ERROR_CONTINUATION_PROMPT
+                    else:
+                        current_text = _RECOVERABLE_ERROR_CONTINUATION_PROMPT
+                    retries += 1
+                    # Do not re-attach the original frame on continuation prompts.
+                    current_images = None
+
             # Capture initial desktop screenshot before turn 1 (best-effort).
             _, initial_image, _ = _capture_bounded_screenshot(capture_fn)
             kickoff = build_kickoff_prompt(config)
             try:
-                await session.prompt(
+                await _prompt_with_recovery(
                     kickoff,
                     images=[initial_image] if initial_image is not None else None,
                 )
@@ -1340,8 +1485,7 @@ async def run_guest_worker(
                         and (admission is None or admission.stop is None)
                     ):
                         challenge = build_verdict_challenge(verdict.status, verdict.findings)
-                        last_agent_end = None
-                        await session.prompt(
+                        await _prompt_with_recovery(
                             challenge,
                             images=[screen_img] if screen_img is not None else None,
                         )

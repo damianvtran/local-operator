@@ -59,6 +59,7 @@ from local_operator.providers.failover import (
     is_fast_mode_refusal,
     is_fast_mode_refusal_for,
     is_image_rejection,
+    is_request_too_large,
     is_rotation_eligible,
     is_transient_error,
     is_usage_limit_error,
@@ -3333,6 +3334,51 @@ def test_the_rendered_form_is_gated_on_the_kind_not_on_a_guessed_status() -> Non
     transient = ProviderError(503, "Could not process image")
     assert str(transient).startswith("transient provider error")
     assert not is_image_rejection(str(transient))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed 1 endpoint; "
+        "Filter by Context Length removed 3 endpoints",
+        "No endpoints found for google/gemini-2.5-pro. Every candidate endpoint was "
+        "removed during routing: Filter by Max Output Tokens removed 2 endpoints",
+        "No endpoints found for openai/gpt-5. Every candidate endpoint was "
+        "removed during routing: Filter by Request Size removed all candidates",
+        "No endpoints found for qwen/qwen3. Every candidate endpoint was "
+        "removed during routing: Filter by Payload Size removed all candidates",
+    ],
+)
+def test_openrouter_routing_size_exhaustion_matches_is_request_too_large(message: str) -> None:
+    """OpenRouter HTTP 404 routing exhaustion mentioning a size/context filter
+    must drive graduated wire-budget recovery in both exception and rendered forms."""
+    err = ProviderError(404, message)
+    assert err.kind == "request"
+    assert is_request_too_large(err)
+    rendered = str(err)
+    assert rendered.startswith("invalid request (HTTP 404):")
+    assert is_request_too_large(rendered)
+
+
+def test_openrouter_routing_negative_controls_do_not_match_is_request_too_large() -> None:
+    """Pure modality refusals and non-request statuses (429/5xx) must NOT match."""
+    modality_only = ProviderError(
+        404,
+        "No endpoints found for text/only-model. Every candidate endpoint was "
+        "removed during routing: Filter by Image Support removed all",
+    )
+    assert not is_request_too_large(modality_only)
+    assert not is_request_too_large(str(modality_only))
+
+    size_routing_msg = (
+        "No endpoints found for m. Every candidate endpoint was removed during routing: "
+        "Filter by Context Length removed all"
+    )
+    for status in (429, 500, 503):
+        err = ProviderError(status, size_routing_msg)
+        assert not is_request_too_large(err)
+        assert not is_request_too_large(str(err))
 
 
 class TestAnIsolatedRequestCannotDegradeTheTurnBesideIt:
