@@ -45,6 +45,21 @@ python -m benchmarks.automation_pipeline.run --dry-run --limit 6 --out ../catalo
 (cd ../catalog-offline && shasum -a 256 -c SHA256SUMS)
 ```
 
+**Pin and check the reference treatments before spending.** The measurement used released local-operator 0.117.5 (base `0ae01e82fe66`, before the benchmark kit was added to the repository). Run the kit from a checkout containing this directory, but use a separate SDK environment and a pinned Claude Code executable:
+
+```sh
+uv venv ../catalog-sdk --python 3.12
+uv pip install --python ../catalog-sdk/bin/python 'local-operator[all]==0.117.5'
+npm install --prefix ../catalog-cli @anthropic-ai/claude-code@2.1.329
+SDK="$(cd ../catalog-sdk && pwd)/bin/python"
+CC="$(cd ../catalog-cli && pwd)/node_modules/.bin/claude"
+python -m benchmarks.automation_pipeline.run --lop-python "$SDK" --claude-bin "$CC" \
+  --dry-run --limit 1 --out ../catalog-version-check
+python -c 'import json; m=json.load(open("../catalog-version-check/summary.json"))["run_identity"]; print(m["lop_version"], m["claude_version"]); assert (m["lop_version"], m["claude_version"]) == ("0.117.5", "2.1.329 (Claude Code)")'
+```
+
+Use the same `--lop-python "$SDK" --claude-bin "$CC"` on the live command. The version probe and SDK worker both import the SDK from that interpreter before adding the checkout for benchmark code. Match the published corpus and prefix hashes to reproduce the workload, not the historical pre-`--reverify` runner hash.
+
 The following commands **spend money**. Set credentials outside the command line. For the Anthropic API, export `ANTHROPIC_API_KEY`; for Bedrock, use a working AWS credential chain with model invocation permissions. With an SSO profile, sign in before the run. Without an explicit AWS access key, each isolated Bedrock home links only the existing `.aws/sso` and `.aws/cli` cache directories, so normal SDK token refresh can update those shared caches. The rest of the AWS directory is not linked.
 
 ```sh
@@ -66,7 +81,7 @@ Each client receives the same target-last prompt, exact model identifier, medium
 ## Reading the evidence
 
 * `records.jsonl`: one ordered pair per line, including warmup, with run identity, output text, per-call token buckets, component prices and the server's independent audit. A parser or transport failure leaves a partial row and prevents a new pair. The CLI aggregates assistant snapshots by message ID, reconciles terminal stream usage, then checks the model total. The SDK checks turn-end usage against its request receipts. No aggregate cache creation is charged twice.
-* `summary.json`: paired and per-stratum results. Accuracy is the share of **all 14 slots** correct, including justified nulls. Grounded factual fill is correctly grounded non-null fields divided by available non-null facts. Hallucination rate is the fraction of genuinely absent slots filled (zero when there are none). These rates are averaged by project. A citation must name a page actually fetched successfully **and** listed as evidence for that field; a search hit alone is not evidence. Wrong day precision, ungrounded predictions, schema validity and completion are also reported. Missing keys never earn null credit. Boolean and integer values do not compare interchangeably.
+* `summary.json`: paired and per-stratum results. Accuracy is the share of **all 14 slots** correct, including justified nulls. Grounded factual fill is correctly grounded non-null fields divided by available non-null facts. Hallucination rate is the fraction of genuinely absent slots filled (zero when there are none). These rates are averaged by project. Every citation for a field must name a page actually fetched successfully **and** listed as evidence for that field; a search hit alone is not evidence. Wrong day precision, ungrounded predictions, schema validity and completion are also reported. Missing keys never earn null credit. Boolean and integer values do not compare interchangeably.
 * Cost is the **ratio of sums**, not the average of per-record ratios. The one-sided 95% Fieller upper endpoint solves `(mean_x - r mean_y)^2 = t(.95,n-1)^2 var(x-r y)/n` using the paired covariance. An unidentified/unbounded ratio is `null`. A seeded pairs bootstrap resamples whole records with replacement 10,000 times (seed 20261202). The 95th percentile bounds cost; the 5th percentile bounds SDK-minus-CLI quality. For hallucinations smaller is better, so the 95th percentile of that delta also matters. A single canary yields no interval. Intervals describe variability across these records; they are not simultaneous confidence guarantees or measurements of rerun variance.
 * `REPORT.md` and `SHA256SUMS`: readable verdict and file integrity. A full-batch claim requires both cost bounds at or below 0.50, nonnegative lower bounds for accuracy and fill, a nonpositive upper bound for hallucinations, and all records completed with valid schema. Inspect precision and citation defects separately. Per-stratum estimates, cache hits, calls, elapsed times and wins/ties/losses expose variation hidden by a pooled total.
 

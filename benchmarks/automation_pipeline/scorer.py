@@ -24,16 +24,13 @@ def valid_field(key: str, value: Any) -> bool:
     if key == "supported_platforms":
         return (
             isinstance(value, list)
-            and all(
-                isinstance(v, str) and v.strip().lower() in prop["items"]["enum"] for v in value
-            )
-            and len({v.strip().lower() for v in value}) == len(value)
+            and all(isinstance(v, str) and v in prop["items"]["enum"] for v in value)
+            and len(set(value)) == len(value)
         )
     return (
         isinstance(value, str)
-        and bool(value.strip())
-        and ("enum" not in prop or value.strip().lower() in prop["enum"])
-        and ("pattern" not in prop or re.fullmatch(prop["pattern"], value.strip()) is not None)
+        and ("enum" not in prop or value in prop["enum"])
+        and ("pattern" not in prop or re.fullmatch(prop["pattern"], value) is not None)
     )
 
 
@@ -91,7 +88,12 @@ def score_receipt(raw: str, truth: Row, calls: list[Row], ok: bool) -> Row:
             and isinstance(pred, str)
             and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", pred.strip()))
         )
-        supported = bool(cited & fetched & set(truth["field_sources"].get(k, [])))
+        supported = (
+            bool(cited)
+            and cited <= fetched
+            and cited <= set(truth["field_sources"].get(k, []))
+            and all(isinstance(u, str) for u in refs[k])
+        )
         drops += int(not supported)
         match = valid and supported and normalize(expected) == normalize(pred)
         correct += int(match)

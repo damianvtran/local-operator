@@ -92,21 +92,37 @@ def test_catalog() -> None:
 
 
 def test_public_catalog_content() -> None:
-    forbidden = (
-        b"/users/",
-        b"/home/",
-        b"minerva",
-        b"pergamon",
-        b"forge",
-        b"damian",
-        b"aws_profile",
-        b"sandbox",
+    import re
+    from urllib.parse import urlsplit
+
+    # Patterns (rather than literal example credentials) also work on this test itself.
+    forbidden = re.compile(
+        rb"/(?:users|home)/|[c]:\\users\\|A[K]IA|BEGIN PRIVATE [K]EY|sk-[a]nt-|x[o]xb-", re.I
     )
-    for path in arms.SERVER.parent.rglob("*"):
-        # Interpreter caches aren't kit files; inspect every other file, regardless of suffix.
-        if path.is_file() and "__pycache__" not in path.parts:
-            data = path.read_bytes().lower()
-            assert not any(term in data for term in forbidden), path.name
+    for directory in (arms.SERVER.parent, Path(__file__).parent):
+        for path in directory.rglob("*"):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            data = path.read_bytes()
+            assert not forbidden.search(data), path.name
+            if directory != arms.SERVER.parent:
+                continue
+            text = data.decode()
+            hosts = [
+                urlsplit(url).hostname
+                for url in re.findall(r"https?://[^\s\\\"'<>`)]+", text, re.I)
+            ]
+            # A scoped package pin (e.g. name@2.1.329) is not an email domain.
+            hosts.extend(
+                h
+                for h in re.findall(r"[\w.+{}%-]+@([\w{}.:-]+)", text)
+                if not re.fullmatch(r"\d+(?:\.\d+)*", h)
+            )
+            for host in hosts:
+                assert host and (host == "example.test" or host.endswith(".example.test")), (
+                    path.name,
+                    host,
+                )
 
 
 def test_wire(tmp_path: Path) -> None:
@@ -182,6 +198,15 @@ def test_citations(tmp_path: Path) -> None:
     )
     assert not scorer.score("not json", truth, audit)["completed"]
     assert scorer.score("{}", truth, audit)["eligible_accuracy"] == 0
+    assert not scorer.score(json.dumps(dict(truth, deprecation_status="ACTIVE")), truth, audit)[
+        "schema_valid"
+    ]
+    for extra in ("https://other.example.test/unknown", refs["deprecation_status"][0]):
+        polluted = dict(
+            truth, field_sources=dict(refs, license_spdx=[*refs["license_spdx"], extra])
+        )
+        result = scorer.score(json.dumps(polluted), truth, audit)
+        assert result["ungrounded_drop_count"] == 1 and result["grounded_factual_fill"] < 1
     wrong = dict(truth, field_sources=dict(refs, license_spdx=refs["deprecation_status"]))
     assert scorer.score(json.dumps(wrong), truth, audit)["ungrounded_drop_count"] == 1
 
@@ -289,7 +314,7 @@ def test_offline_cli(tmp_path: Path, flags: list[str]) -> None:
     )
     summary = json.loads((out / "summary.json").read_text())
     assert summary["run_identity"]["structured_output"] is ("--structured-output" in flags)
-    assert summary["meta"]["lop_version"] == summary["meta"]["source_version"]
+    assert summary["meta"]["lop_version"]
     primary = summary["primary"]
     assert (
         primary["pairs"] == 4
@@ -551,7 +576,7 @@ def test_native_sdk_output_contract(tmp_path: Path) -> None:
         (Path(env["LOCAL_OPERATOR_CONFIG_DIR"]) / "mcp.json").write_text(
             corpus.canonical(arms.config(tmp_path / "audit", True))
         )
-        script = """
+        script = "import sys; sys.path.append(" + repr(str(arms.ROOT)) + ")\n" + """
 import asyncio,json,sys
 from benchmarks.automation_pipeline._lop_worker import run
 from benchmarks.automation_pipeline.corpus import build_corpus,canonical
@@ -608,7 +633,16 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
         assert proc.returncode == rc and expected in proc.stdout + proc.stderr
 
     verify(reference, "36 measured pairs + warmup", 0)
-    for case in ("checksum", "score", "primary statistics"):
+    for case in (
+        "checksum",
+        "score",
+        "primary statistics",
+        "served_models",
+        "modelUsage mismatch: inputTokens",
+        "exit_status",
+        "tool_calls",
+        "audit content_bytes",
+    ):
         bundle = tmp_path / case
         shutil.copytree(reference, bundle)
         manifest = bundle / "SHA256SUMS"
@@ -616,12 +650,24 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
             manifest.write_text("0" * 64 + manifest.read_text()[64:])
         else:
             # Rehash the altered file to exercise semantic replay, not just the manifest gate.
-            path = bundle / ("records.jsonl" if case == "score" else "summary.json")
+            path = bundle / ("summary.json" if case == "primary statistics" else "records.jsonl")
             old = hashlib.sha256(path.read_bytes()).hexdigest()
             lines = path.read_text().splitlines()
-            if case == "score":
+            if case != "primary statistics":
                 row = json.loads(lines[-1])
-                row["cc"]["score"]["completed"] = False
+                cc = row["cc"]
+                if case == "score":
+                    cc["score"]["completed"] = False
+                elif case == "served_models":
+                    cc["served_models"] = ["unrelated"]
+                elif case.startswith("modelUsage"):
+                    cc["model_usage"]["inputTokens"] += 1
+                elif case == "exit_status":
+                    cc["exit_status"] = 1
+                elif case == "tool_calls":
+                    cc["tool_calls"].pop()
+                else:
+                    cc["audit"][0]["content_bytes"] += 1
                 lines[-1] = json.dumps(row)
                 path.write_text("\n".join(lines) + "\n")
             else:
@@ -631,4 +677,64 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
             manifest.write_text(
                 manifest.read_text().replace(old, hashlib.sha256(path.read_bytes()).hexdigest())
             )
-        verify(bundle, case + " mismatch", 1)
+        verify(bundle, case if "mismatch" in case else case + " mismatch", 1)
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "cache_creation",
+        "ephemeral_1h_input_tokens",
+        "cacheCreation5mInputTokens",
+        "cacheCreationEphemeral1hInputTokens",
+    ],
+)
+def test_terminal_ttl_mismatch(alias: str) -> None:
+    turns: list[corpus.Row] = [dict.fromkeys((*pricing.TOKENS, "cache_write_tokens"), 0)]
+    report: corpus.Row = dict.fromkeys(
+        ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"), 0
+    )
+    report[alias] = {"ephemeral_5m_input_tokens": 1} if alias == "cache_creation" else 1
+    with pytest.raises(ValueError, match="modelUsage mismatch"):
+        arms.reconcile_cc_usage(turns, report)
+
+
+def test_lop_interpreter_precedence(tmp_path: Path) -> None:
+    from argparse import Namespace
+
+    # A tiny installed SDK proves import identity without installing a second harness.
+    child_python = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(child_python)], check=True)
+    exe = str(child_python / "bin/python")
+    site = Path(
+        subprocess.check_output(
+            [exe, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True
+        ).strip()
+    )
+    pkg = site / "local_operator"
+    pkg.mkdir()
+    (pkg / "__init__.py").touch()
+    (pkg / "sdk.py").write_text(
+        "class Stop:\n"
+        '    def __init__(self, **kwargs): raise RuntimeError("isolated SDK selected")\n'
+        "class ApprovalPolicy:\n    declared=staticmethod(lambda tools: None)\n"
+        "SessionSpec=SessionRoots=Stop\nauxiliary_usage=open_session=None\n"
+    )
+    dist = site / "local_operator-0.0.9.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: local-operator\nVersion: 0.0.9\n")
+    opts = Namespace(
+        provider="test",
+        lop_python=exe,
+        model="mock",
+        effort="medium",
+        structured_output=False,
+        max_turns=12,
+        timeout_s=20,
+    )
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    home = tmp_path / "home"
+    assert arms.probe_lop_version(exe, cwd, arms.isolated(home, opts)) == "0.0.9"
+    with pytest.raises(RuntimeError, match="isolated SDK selected"):
+        arms.run_lop_record(opts, home, cwd, tmp_path / "audit", "offline")

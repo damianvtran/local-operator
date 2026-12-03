@@ -40,7 +40,6 @@ def isolated(home: Path, opts: Namespace) -> dict[str, str]:
         LOCAL_OPERATOR_CONFIG_DIR=str(cfg),
         LOCAL_OPERATOR_HOME=str(cfg / "agents"),
         CLAUDE_CONFIG_DIR=str(home / ".claude"),
-        PYTHONPATH=str(ROOT),
         ENABLE_TOOL_SEARCH="false",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
         CLAUDE_CODE_MAX_OUTPUT_TOKENS="128000",
@@ -111,6 +110,40 @@ def diagnostic(stderr: str, env: dict[str, str]) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in stderr).split())[-400:]
 
 
+def probe_lop_version(python: str, cwd: Path, env: dict[str, str]) -> str:
+    # Launch the same worker as a real record so the probe cannot report another install.
+    rc, text, stderr = child(
+        [python, str(SERVER.with_name("_lop_worker.py")), "--version"], cwd, env, "", 30
+    )
+    if rc:
+        raise ValueError("SDK version probe failed: " + diagnostic(stderr, env))
+    return text.strip()
+
+
+def reconcile_cc_usage(turns: list[Row], report: Row) -> None:
+    for k, source in [
+        ("input_tokens", "inputTokens"),
+        ("output_tokens", "outputTokens"),
+        ("cache_read_tokens", "cacheReadInputTokens"),
+        ("cache_write_tokens", "cacheCreationInputTokens"),
+    ]:
+        if type(report[source]) is not int or sum(t[k] for t in turns) != report[source]:
+            raise ValueError("modelUsage mismatch: " + source)
+    for ttl in ("5m", "1h"):
+        total = sum(t[f"cache_write_{ttl}_tokens"] for t in turns)
+        ephemeral = f"ephemeral_{ttl}_input_tokens"
+        # Different CLI versions have emitted nested and flat totals. Validate
+        # every spelling present; a matching alias cannot excuse a conflicting one.
+        for source, key in (
+            (report.get("cache_creation", {}), ephemeral),
+            (report, ephemeral),
+            (report, f"cacheCreation{ttl}InputTokens"),
+            (report, f"cacheCreationEphemeral{ttl}InputTokens"),
+        ):
+            if key in source and (type(source[key]) is not int or source[key] != total):
+                raise ValueError("modelUsage mismatch: " + key)
+
+
 def parse_cc(text: str, model: str, *, structured_output: bool = False) -> Row:
     messages: dict[str, Row] = {}
     allowed = acceptable_served_models(model)
@@ -170,14 +203,7 @@ def parse_cc(text: str, model: str, *, structured_output: bool = False) -> Row:
             )
         )
     report = result["modelUsage"][model]
-    for k, source in [
-        ("input_tokens", "inputTokens"),
-        ("output_tokens", "outputTokens"),
-        ("cache_read_tokens", "cacheReadInputTokens"),
-        ("cache_write_tokens", "cacheCreationInputTokens"),
-    ]:
-        if sum(t[k] for t in turns) != report[source]:
-            raise ValueError("modelUsage mismatch: " + source)
+    reconcile_cc_usage(turns, report)
     return dict(
         raw=(
             canonical(result["structured_output"])
@@ -241,7 +267,7 @@ def run_lop_record(opts: Namespace, home: Path, cwd: Path, audit: Path, task: st
     (Path(env["LOCAL_OPERATOR_CONFIG_DIR"]) / "mcp.json").write_text(canonical(config(audit, True)))
     start = time.monotonic()
     rc, text, stderr = child(
-        [opts.lop_python, "-m", "benchmarks.automation_pipeline._lop_worker"],
+        [opts.lop_python, str(SERVER.with_name("_lop_worker.py"))],
         cwd,
         env,
         canonical(
@@ -338,9 +364,7 @@ def mock(record: Row, audit: Path) -> Row:
                             )
                         )
                     )
-                    queue.extend(
-                        re.findall(r"\[Registry manifest\]\((https://[^)]+)\)", page["content"])
-                    )
+                    queue.extend(re.findall(r"\[Registry manifest\]\(([^)]+)\)", page["content"]))
                 if page["content_type"] == "application/json":
                     manifest = json.loads(page["content"])
                     for key, attr in (

@@ -4,9 +4,12 @@ import asyncio
 import json
 import os
 import sys
+import tomllib
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+import local_operator
 from local_operator.sdk import (
     ApprovalPolicy,
     SessionRoots,
@@ -14,6 +17,11 @@ from local_operator.sdk import (
     auxiliary_usage,
     open_session,
 )
+
+# Select the interpreter's SDK *before* making the benchmark checkout importable.
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+    __package__ = "benchmarks.automation_pipeline"
 
 from .arms import diagnostic
 from .corpus import Row, canonical
@@ -161,4 +169,13 @@ async def run(req: Row) -> Row:
 
 
 if __name__ == "__main__":
-    print(canonical(asyncio.run(run(json.load(sys.stdin)))))
+    if sys.argv[1:] == ["--version"]:
+        config = Path(local_operator.__file__).resolve().parents[1] / "pyproject.toml"
+        project = tomllib.loads(config.read_text()).get("project", {}) if config.is_file() else {}
+        print(
+            project["version"]
+            if project.get("name") == "local-operator"
+            else version("local-operator")
+        )
+    else:
+        print(canonical(asyncio.run(run(json.load(sys.stdin)))))

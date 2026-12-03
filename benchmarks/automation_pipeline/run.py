@@ -18,11 +18,13 @@ from .arms import (
     child,
     isolated,
     mock,
+    probe_lop_version,
+    reconcile_cc_usage,
     run_claude_code_record,
     run_lop_record,
 )
 from .corpus import Row, build_corpus, canonical, corpus_sha256
-from .pricing import COMPONENTS, DEFAULT_MODEL, RATES, costs
+from .pricing import COMPONENTS, DEFAULT_MODEL, RATES, acceptable_served_models, costs
 from .prompt import PREFIX, prompt
 from .scorer import audit_calls, score, score_receipt
 from .stats import paired
@@ -36,6 +38,8 @@ def sha(data: bytes) -> str:
 
 def reverify(bundle: Path) -> str:
     """Replay completed pairs only; verify files before interpreting any receipt."""
+    from .mcp_server import audit_result, fetch, search
+
     files = {"REPORT.md", "summary.json", "records.jsonl"}
     entries = list(bundle.iterdir())
     if {p.name for p in entries} != files | {"SHA256SUMS"} or any(
@@ -78,6 +82,54 @@ def reverify(bundle: Path) -> str:
         for arm in order:
             row = pair[arm]
             label = f"{rid}/{arm}"
+            live = identity["mode"] == "live"
+            if identity["mode"] not in ("offline", "dry_run", "live"):
+                raise ValueError("unknown receipt mode")
+            if live:
+                models = row["served_models"]
+                if (
+                    len(models) != len(row["turns"])
+                    or not models
+                    or not set(models) <= acceptable_served_models(identity["model"])
+                ):
+                    raise ValueError(label + " served_models mismatch")
+            if "model_usage" in row or (live and arm == "cc"):
+                report = row["model_usage"]
+                if "canonicalModel" in report and report[
+                    "canonicalModel"
+                ] not in acceptable_served_models(identity["model"]):
+                    raise ValueError(label + " canonicalModel mismatch")
+                reconcile_cc_usage(row["turns"], report)
+            if (
+                type(row["ok"]) is not bool
+                or type(row["exit_status"]) is not int
+                or (row["ok"] and row["exit_status"] != 0)
+            ):
+                raise ValueError(label + " exit_status mismatch")
+            if row["ok"] and not row["score"]["completed"]:
+                raise ValueError(label + " score mismatch: incomplete successful row")
+            check(
+                sum(
+                    t["cache_write_tokens"]
+                    for t in row["turns"]
+                    if not (t["cache_write_5m_tokens"] or t["cache_write_1h_tokens"])
+                ),
+                row["unsplit_cache_write_tokens"],
+                label + " unsplit cache write",
+            )
+            prefix = ("mcp__catalog_" if arm == "lop" else "mcp__catalog__") if live else ""
+            # Concurrent tool calls may reach stdio in a different order from model dispatch.
+            check(
+                sorted(row["tool_calls"]),
+                sorted(prefix + call["tool"] for call in row["audit"]),
+                label + " tool_calls",
+            )
+            for call in row["audit"]:
+                if call["tool"] not in ("search", "fetch"):
+                    raise ValueError(label + " unexpected audit tool")
+                data = (fetch if call["tool"] == "fetch" else search)(**call["args"])
+                for key, value in audit_result(data).items():
+                    check(value, call[key], label + " audit " + key)
             components = costs(
                 row["turns"], rates, cache_write_ttl_fallback=identity["cache_write_ttl_fallback"]
             )
@@ -215,19 +267,7 @@ def main() -> int:
             ),
             rates=dict(zip(COMPONENTS, rates, strict=True)),
             cache_write_ttl_fallback=o.cache_write_ttl_fallback,
-            lop_version=version(
-                [
-                    o.lop_python,
-                    "-c",
-                    "import local_operator, tomllib; from pathlib import Path; "
-                    "from importlib.metadata import version; "
-                    "p=Path(local_operator.__file__).resolve().parents[1]/'pyproject.toml'; "
-                    "project=tomllib.loads(p.read_text()).get('project',{}) "
-                    "if p.is_file() else {}; "
-                    "print(project['version'] if project.get('name')=='local-operator' else "
-                    "version('local-operator'))",
-                ]
-            ),
+            lop_version=probe_lop_version(o.lop_python, base, env),
             claude_version=version([o.claude_bin, "--version"]) if o.claude_bin else None,
         )
         with (out / "records.jsonl").open("x") as stream:

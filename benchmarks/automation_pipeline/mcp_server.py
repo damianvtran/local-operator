@@ -86,6 +86,14 @@ def fetch(url: str) -> Row:
     return dict(url=url, **PAGES[url]) if url in PAGES else dict(error="not_found", url=url)
 
 
+def audit_result(data: Row) -> Row:
+    return dict(
+        url=data.get("url"),
+        found="error" not in data and bool(data.get("results", True)),
+        content_bytes=len(data.get("content", canonical(data)).encode()),
+    )
+
+
 def serve(audit: Path | None) -> None:
     for line in sys.stdin:
         rid = None
@@ -121,9 +129,7 @@ def serve(audit: Path | None) -> None:
                                     ts=time.time(),
                                     tool=name,
                                     args=args,
-                                    url=data.get("url"),
-                                    found="error" not in data and bool(data.get("results", True)),
-                                    content_bytes=len(data.get("content", text).encode()),
+                                    **audit_result(data),
                                 )
                             ),
                             file=stream,
