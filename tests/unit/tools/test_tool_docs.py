@@ -716,7 +716,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # ratchet and their detail moved here, to the on-demand doc.
     "glob": 224,
     "grep": 472,
-    "guard": 205,
+    # Guard Q1-Q4 insights & bounded report metadata (PR #4786): adds member
+    # ``my_insights``, optional closed-enum ``detection_category``/``rule_source``,
+    # and admin-only ``security_events``/``usage_adoption``/``diagnostics``/
+    # ``traces`` filters (205 -> 408; well within the 8 KiB soft cap).
+    "guard": 408,
     # NEW (LOH-14 agent slice): the ``harness_import`` doc advertises the six
     # actions plus the preview-first/confirm/selection contract. Measured with
     # this test's canonical isolated renderer; no existing entry moved. Round-1

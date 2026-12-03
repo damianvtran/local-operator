@@ -43,8 +43,9 @@ from local_operator.session import temporary as _temp
 from . import _trace_recorder as _tr
 from . import activity as _act
 from . import decisions as _dec
+from . import diagnostics as _diag
 from . import ingest, install_key
-from .consent import GuardConsentHost
+from .consent import GuardConsentHost, guard_consent_path
 from .local_checker import VERDICT_WORK_ONLY, check_session
 from .session_scope import (
     SHARE_STATE_CHECKING,
@@ -70,7 +71,12 @@ from .v2_queue import (
     GuardV2Queue,
     QueuedV2Row,
 )
-from .work_scope import WorkScopeStore, handoff_lock
+from .work_scope import (
+    WorkScopeStore,
+    account_id_for_config,
+    handoff_lock,
+    work_scope_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,10 +91,30 @@ _OPEN_REVIEW_STATES: Final = frozenset({"open", "draft"})
 _ACTIVE_SESSION: contextvars.ContextVar[tuple[Path, str] | None] = contextvars.ContextVar(
     "guard_active_work_session", default=None
 )
+_ACTIVE_TEAM: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "guard_active_work_team", default=None
+)
 
 # Process-local refcount of sessions currently executing a live turn pipeline (S-9).
 _RUNNING_TURNS_LOCK = threading.Lock()
 _RUNNING_TURNS: dict[tuple[str, str], int] = {}
+
+# Deduplication gate for non-blocking background v2 uploads per destination.
+_FLUSH_LOCK = threading.Lock()
+_IN_FLIGHT_FLUSHES: set[tuple[str, str, str, str]] = set()
+
+
+@dataclass(frozen=True)
+class AutoWorkDestination:
+    """Resolved destination for seamless automatic selected-team Guard tracking."""
+
+    account_id: str
+    install_id: str
+    tenant_id: str
+    team_id: str
+    team_name: str
+    policy_gen: int
+    live_scopes: frozenset[str]
 
 
 def current_work_session() -> tuple[Path, str] | None:
@@ -126,13 +152,18 @@ def is_work_turn_running(config_dir: Path | str, session_id: str) -> bool:
 
 
 @contextlib.contextmanager
-def active_work_session(config_dir: Path | str, session_id: str) -> Iterator[None]:
+def active_work_session(
+    config_dir: Path | str, session_id: str, *, team_id: str | None = None
+) -> Iterator[None]:
     """Scope guardrail decisions, settled tasks, traces, and review cycles to ``session_id``."""
 
     token = _ACTIVE_SESSION.set((Path(config_dir), session_id))
+    team_token = _ACTIVE_TEAM.set(team_id or None) if team_id is not None else None
     try:
         yield
     finally:
+        if team_token is not None:
+            _ACTIVE_TEAM.reset(team_token)
         _ACTIVE_SESSION.reset(token)
 
 
@@ -218,6 +249,7 @@ class ActiveTraceBuilder:
         *,
         outcome: str = _act.TERMINAL_DONE,
         day: str | None = None,
+        enrichment: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Reduce collected monotonic spans via ``_trace_recorder._record_task_trace``."""
 
@@ -237,13 +269,15 @@ class ActiveTraceBuilder:
             spans = json.loads(raw.decode("ascii"))
         except (UnicodeDecodeError, ValueError):
             return None
-        record = {
+        record: dict[str, Any] = {
             "trace_id": uuid.uuid4().hex,
             "day": day or _dt.datetime.now(_dt.UTC).date().isoformat(),
             "workflow_class": self.workflow_class,
             "outcome": outcome,
             "spans": spans,
         }
+        if enrichment:
+            record.update(ingest.sanitize_trace_enrichment(enrichment))
         return record if ingest.validate_trace_record(record) else None
 
 
@@ -267,6 +301,8 @@ class WorkSessionBuffer:
     task_time: list[_act.TaskTimeRecord] = field(default_factory=list)
     review_cycles: list[_act.ReviewCycleRecord] = field(default_factory=list)
     traces: list[dict[str, Any]] = field(default_factory=list)
+    team_name: str = ""
+    auto_bound: bool = False
     _review_salt: str = field(default_factory=lambda: secrets.token_hex(16))
     _review_seen: dict[str, str] = field(default_factory=dict)
     _active_trace: ActiveTraceBuilder | None = None
@@ -278,6 +314,26 @@ class WorkSessionBuffer:
         self.traces.clear()
         self._review_seen.clear()
         self._active_trace = None
+
+    def drain_records(
+        self,
+    ) -> tuple[
+        list[_dec.GuardDecisionRecord],
+        list[_act.TaskTimeRecord],
+        list[_act.ReviewCycleRecord],
+        list[dict[str, Any]],
+    ]:
+        """Drain buffered turn records while keeping review-cycle attribution state."""
+
+        decisions = list(self.decisions)
+        tasks = list(self.task_time)
+        reviews = list(self.review_cycles)
+        traces = [dict(t) for t in self.traces]
+        self.decisions.clear()
+        self.task_time.clear()
+        self.review_cycles.clear()
+        self.traces.clear()
+        return decisions, tasks, reviews, traces
 
     def add_decision(self, record: _dec.GuardDecisionRecord) -> bool:
         if len(self.decisions) >= _MAX_BUFFER_DECISIONS:
@@ -353,13 +409,25 @@ class WorkSessionBuffer:
         return self._active_trace
 
     def end_trace(
-        self, *, outcome: str = _act.TERMINAL_DONE, day: str | None = None
+        self,
+        *,
+        outcome: str = _act.TERMINAL_DONE,
+        day: str | None = None,
+        enrichment: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         builder = self._active_trace
         self._active_trace = None
         if builder is None:
             return None
-        trace = builder.finalize(outcome=outcome, day=day)
+        merged: dict[str, Any] = dict(enrichment) if enrichment else {}
+        if self.team_name and "team_label" not in merged:
+            merged["team_label"] = self.team_name
+        if self.decisions:
+            counts = _diag.count_guardrail_decisions(self.decisions)
+            for key, val in counts.items():
+                if key not in merged:
+                    merged[key] = val
+        trace = builder.finalize(outcome=outcome, day=day, enrichment=merged or None)
         if trace is not None:
             self.add_trace(trace)
         return trace
@@ -367,14 +435,191 @@ class WorkSessionBuffer:
 
 _BUFFERS_LOCK = threading.RLock()
 _BUFFERS: dict[tuple[str, str], WorkSessionBuffer] = {}
+_SESSION_TEAMS: dict[tuple[str, str], str] = {}
 
 
 def _buffer_key(config_dir: Path | str, session_id: str) -> tuple[str, str]:
     return (str(Path(config_dir).resolve()), session_id)
 
 
-def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuffer | None:
-    """Return (creating if newly bound) an eligible buffer, else discard & return ``None``.
+def set_session_team(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
+    """Record the currently attached ``team_id`` for ``session_id`` (in-memory only).
+
+    Stores an explicit ``""`` sentinel when detached so live session state
+    remains authoritative over any stale ContextVar ``_ACTIVE_TEAM`` value.
+    """
+
+    key = _buffer_key(config_dir, session_id)
+    tid = str(team_id or "").strip()
+    with _BUFFERS_LOCK:
+        _SESSION_TEAMS[key] = tid
+
+
+def clear_session_team(config_dir: Path | str, session_id: str) -> None:
+    """Remove the live in-memory team entry for ``session_id`` on turn exit."""
+
+    key = _buffer_key(config_dir, session_id)
+    with _BUFFERS_LOCK:
+        _SESSION_TEAMS.pop(key, None)
+
+
+def _resolve_effective_team(
+    config_dir: Path | str, session_id: str, team_id: str | None = None
+) -> str:
+    """Resolve current team with ``_SESSION_TEAMS`` authoritative over ``_ACTIVE_TEAM`` (B-1).
+
+    When ``(config_dir, session_id)`` is present in ``_SESSION_TEAMS`` — including
+    the explicit ``""`` detach sentinel — it overrides any stale turn-start
+    ``team_id`` or ``_ACTIVE_TEAM`` ContextVar value so a mid-turn team switch
+    or detach can never leak telemetry to the old organization.
+    """
+
+    key = _buffer_key(config_dir, session_id)
+    with _BUFFERS_LOCK:
+        if key in _SESSION_TEAMS:
+            return _SESSION_TEAMS[key]
+    return str(team_id or _ACTIVE_TEAM.get() or "").strip()
+
+
+def on_session_team_changed(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
+    """Re-evaluate automatic Guard tracking when ``/team`` switches mid-session.
+
+    Switching to an unselected team or detaching (``team_id=None`` -> explicit
+    ``""`` sentinel in ``_SESSION_TEAMS``) stops collection immediately and
+    discards any auto-bound buffer so records never leak to the previous org.
+    Explicitly bound manual work sessions (``.guard-work-scope.json``) retain
+    their explicit binding.
+    """
+
+    key = _buffer_key(config_dir, session_id)
+    new_tid = str(team_id or "").strip()
+    with _BUFFERS_LOCK:
+        _SESSION_TEAMS[key] = new_tid
+        buf = _BUFFERS.get(key)
+        if buf is not None and buf.auto_bound and buf.team_id != new_tid:
+            buf.clear()
+            _BUFFERS.pop(key, None)
+
+
+def resolve_auto_work_destination(
+    config_dir: Path | str,
+    session_id: str,
+    team_id: str | None,
+) -> AutoWorkDestination | None:
+    """Resolve the single pinned org destination for an opted-in selected-team session.
+
+    Zero-cost fail-closed check (no SQLite writes, no network): returns ``None``
+    when no team is attached, Guard is not configured/consented, the org is
+    paused, the team is not selected, or privacy/temporary/seal markers exist.
+    """
+
+    tid = str(team_id or "").strip()
+    if not tid:
+        return None
+    root = Path(config_dir)
+    if not work_scope_path(root).is_file() or not guard_consent_path(root).is_file():
+        return None
+    session_dir = root / "sessions" / session_id
+    if not session_dir.is_dir() or session_dir.is_symlink():
+        return None
+    if is_session_sealed(root, session_id):
+        return None
+    if not _temp.guard_privacy_markers_absent(root, session_id, expected_session_dir=session_dir):
+        return None
+
+    account_id = account_id_for_config(root)
+    if not account_id:
+        return None
+
+    store = WorkScopeStore(root)
+    matched_tenants: list[str] = []
+    for tenant_id, rows in store.all_selections(account_id).items():
+        if any(str(row.get("team_id") or "") == tid for row in rows):
+            matched_tenants.append(tenant_id)
+    if len(matched_tenants) != 1:
+        return None
+    tenant_id = matched_tenants[0]
+
+    eligible, policy_gen, team_name = store.is_team_eligible(account_id, tenant_id, tid)
+    if not eligible:
+        return None
+
+    host = GuardConsentHost(root, transport=None, mirror=False)
+    if host.namespace_reset_pending():
+        return None
+    live = next((c for c in host.live_consents() if c["tenant"] == tenant_id), None)
+    if live is None:
+        return None
+    install_id = host.enrolled_install_id()
+    if not install_id:
+        return None
+    return AutoWorkDestination(
+        account_id=account_id,
+        install_id=install_id,
+        tenant_id=tenant_id,
+        team_id=tid,
+        team_name=team_name,
+        policy_gen=policy_gen,
+        live_scopes=frozenset(str(s) for s in live["scopes"]),
+    )
+
+
+def is_session_guard_eligible(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    team_id: str | None = None,
+) -> bool:
+    """True when ``session_id`` is an eligible Guard work session (explicit or auto-bound).
+
+    Enforces the exact same live checks as :func:`_live_buffer_for` (B-2):
+    refuses sealed sessions, fails closed on corrupt/symlinked
+    ``.guard-work-scope.json`` (never falling through to auto-bound mode), and
+    verifies live ``WorkScopeStore.is_team_eligible`` + live consent + no
+    pending namespace reset.
+    """
+
+    root = Path(config_dir)
+    session_dir = root / "sessions" / session_id
+    if not session_dir.is_dir() or session_dir.is_symlink():
+        return False
+    if is_session_sealed(root, session_id):
+        return False
+    if not _temp.guard_privacy_markers_absent(root, session_id, expected_session_dir=session_dir):
+        return False
+    if os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        binding = read_work_binding(root, session_id)
+        if binding is None:
+            return False
+        store = WorkScopeStore(root)
+        eligible, _gen, _name = store.is_team_eligible(
+            binding.account_id,
+            binding.tenant_id,
+            binding.team_id,
+            expected_policy_gen=binding.policy_gen,
+        )
+        if not eligible:
+            return False
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        if host.namespace_reset_pending():
+            return False
+        return any(c["tenant"] == binding.tenant_id for c in host.live_consents())
+    effective_team = _resolve_effective_team(root, session_id, team_id)
+    return resolve_auto_work_destination(root, session_id, effective_team) is not None
+
+
+def _live_buffer_for(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    team_id: str | None = None,
+) -> WorkSessionBuffer | None:
+    """Return (creating if eligible) a live session buffer, else discard & return ``None``.
+
+    Supports both:
+    1. Explicitly bound manual work sessions (``.guard-work-scope.json``), and
+    2. Seamless automatic selected-team sessions (attached team in
+       ``WorkScopeStore.selected_team_ids`` under an unpaused, live-consented org).
 
     Rechecks privacy markers (``.guard-private`` and ``temporary.json``),
     sealed state, and live work-scope policy on capture so any veto stops
@@ -384,13 +629,15 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
     root = Path(config_dir)
     key = _buffer_key(root, session_id)
     session_dir = root / "sessions" / session_id
+    has_work_scope_file = os.path.lexists(session_dir / WORK_SCOPE_FILENAME)
+    effective_team = _resolve_effective_team(root, session_id, team_id)
+
     # Fast-path O(1) bailout for non-Team and unshared sessions (MAJOR-7):
-    # avoid opening SQLite stores or scanning TeamRegistry when no buffer and
-    # no work-scope binding file exist. Uses ``lexists`` so symlink attacks
-    # still proceed to the fail-closed verifier below.
+    # avoid opening SQLite stores or scanning TeamRegistry when no buffer, no
+    # explicit work-scope file, and no selected-team eligibility can exist.
     with _BUFFERS_LOCK:
         has_existing_buf = key in _BUFFERS
-    if not has_existing_buf and not os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+    if not has_existing_buf and not has_work_scope_file and not effective_team:
         return None
     if not session_dir.is_dir():
         discard_session_buffer(root, session_id)
@@ -401,37 +648,59 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
         discard_session_buffer(root, session_id)
         return None
 
-    binding = read_work_binding(root, session_id)
-    if binding is None:
-        discard_session_buffer(root, session_id)
-        return None
+    if has_work_scope_file:
+        binding = read_work_binding(root, session_id)
+        if binding is None:
+            discard_session_buffer(root, session_id)
+            return None
 
-    store = WorkScopeStore(root)
-    eligible, _gen, _name = store.is_team_eligible(
-        binding.account_id,
-        binding.tenant_id,
-        binding.team_id,
-        expected_policy_gen=binding.policy_gen,
-    )
-    if not eligible:
-        discard_session_buffer(root, session_id)
-        return None
+        store = WorkScopeStore(root)
+        eligible, _gen, resolved_name = store.is_team_eligible(
+            binding.account_id,
+            binding.tenant_id,
+            binding.team_id,
+            expected_policy_gen=binding.policy_gen,
+        )
+        if not eligible:
+            discard_session_buffer(root, session_id)
+            return None
 
-    # Verify Guard consent is still live for the pinned org (never cross-org).
-    host = GuardConsentHost(root, transport=None, mirror=False)
-    if not any(c["tenant"] == binding.tenant_id for c in host.live_consents()):
-        discard_session_buffer(root, session_id)
-        return None
+        # Verify Guard consent is still live for the pinned org (never cross-org).
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        if not any(c["tenant"] == binding.tenant_id for c in host.live_consents()):
+            discard_session_buffer(root, session_id)
+            return None
+
+        target_account = binding.account_id
+        target_install = binding.install_id
+        target_tenant = binding.tenant_id
+        target_team = binding.team_id
+        target_gen = binding.policy_gen
+        target_team_name = binding.team_name or resolved_name
+        auto_bound = False
+    else:
+        dest = resolve_auto_work_destination(root, session_id, effective_team)
+        if dest is None:
+            discard_session_buffer(root, session_id)
+            return None
+        target_account = dest.account_id
+        target_install = dest.install_id
+        target_tenant = dest.tenant_id
+        target_team = dest.team_id
+        target_gen = dest.policy_gen
+        target_team_name = dest.team_name
+        auto_bound = True
 
     with _BUFFERS_LOCK:
         buf = _BUFFERS.get(key)
         if buf is not None:
             if (
-                buf.account_id != binding.account_id
-                or buf.tenant_id != binding.tenant_id
-                or buf.team_id != binding.team_id
-                or buf.policy_gen != binding.policy_gen
-                or buf.install_id != binding.install_id
+                buf.account_id != target_account
+                or buf.tenant_id != target_tenant
+                or buf.team_id != target_team
+                or buf.policy_gen != target_gen
+                or buf.install_id != target_install
+                or buf.auto_bound != auto_bound
             ):
                 buf.clear()
                 _BUFFERS.pop(key, None)
@@ -440,13 +709,17 @@ def _live_buffer_for(config_dir: Path | str, session_id: str) -> WorkSessionBuff
             buf = WorkSessionBuffer(
                 config_dir=root,
                 session_id=session_id,
-                account_id=binding.account_id,
-                install_id=binding.install_id,
-                tenant_id=binding.tenant_id,
-                team_id=binding.team_id,
-                policy_gen=binding.policy_gen,
+                account_id=target_account,
+                install_id=target_install,
+                tenant_id=target_tenant,
+                team_id=target_team,
+                policy_gen=target_gen,
+                team_name=target_team_name,
+                auto_bound=auto_bound,
             )
             _BUFFERS[key] = buf
+        elif target_team_name and not buf.team_name:
+            buf.team_name = target_team_name
         return buf
 
 
@@ -512,6 +785,9 @@ def discard_all_buffers(config_dir: Path | str | None = None) -> int:
             buf = _BUFFERS.pop(k)
             buf.clear()
             removed += 1
+        team_targets = [k for k in _SESSION_TEAMS if root_key is None or k[0] == root_key]
+        for k in team_targets:
+            _SESSION_TEAMS.pop(k, None)
     return removed
 
 
@@ -603,6 +879,7 @@ def begin_active_trace(
     workflow_class: str = _act.WORKFLOW_GENERAL,
     config_dir: Path | str | None = None,
     session_id: str | None = None,
+    team_id: str | None = None,
 ) -> ActiveTraceBuilder | None:
     """Start monotonic span capture for the active bound work session, or return ``None``."""
 
@@ -611,7 +888,7 @@ def begin_active_trace(
         if active is None:
             return None
         config_dir, session_id = active
-    buf = _live_buffer_for(config_dir, session_id)
+    buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
     if buf is None:
         return None
     return buf.begin_trace(workflow_class=workflow_class)
@@ -633,6 +910,8 @@ def end_active_trace(
     config_dir: Path | str | None = None,
     session_id: str | None = None,
     day: str | None = None,
+    enrichment: Mapping[str, Any] | None = None,
+    team_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Finalize monotonic spans for the active bound work session via ``_trace_recorder``."""
 
@@ -641,10 +920,10 @@ def end_active_trace(
         if active is None:
             return None
         config_dir, session_id = active
-    buf = _live_buffer_for(config_dir, session_id)
+    buf = _live_buffer_for(config_dir, session_id, team_id=team_id)
     if buf is None:
         return None
-    return buf.end_trace(outcome=outcome, day=day)
+    return buf.end_trace(outcome=outcome, day=day, enrichment=enrichment)
 
 
 @contextlib.contextmanager
@@ -1137,8 +1416,22 @@ class WorkV2Uploader:
                 ok_privacy = _temp.guard_privacy_markers_absent(
                     self._config_dir, row.session_id, expected_session_dir=sdir
                 )
-                ok_sealed = is_session_sealed(self._config_dir, row.session_id)
-                ok_session = bool(ok_privacy and ok_sealed)
+                # Explicitly bound manual work sessions (.guard-work-scope.json)
+                # MUST be valid and sealed via Finish before uploading — even a
+                # corrupt or symlinked binding file fails closed (B-2) rather
+                # than falling through to auto-bound mode. Seamless auto-bound
+                # selected-team sessions (no binding file) upload per settled
+                # turn without sealing (still strictly gated on privacy markers,
+                # live team selection, unpaused state, and policy_gen above).
+                if os.path.lexists(sdir / WORK_SCOPE_FILENAME):
+                    explicit_binding = read_work_binding(self._config_dir, row.session_id)
+                    ok_session = bool(
+                        ok_privacy
+                        and explicit_binding is not None
+                        and is_session_sealed(self._config_dir, row.session_id)
+                    )
+                else:
+                    ok_session = bool(ok_privacy)
                 session_ok_cache[row.session_id] = ok_session
             if not ok_session:
                 discard.append(row.id)
@@ -1203,6 +1496,245 @@ class WorkV2Uploader:
                 queue.purge_destination(account_id, tenant_id)
                 discard_buffers_for_org(self._config_dir, account_id, tenant_id)
             return
+
+
+# ---------------------------------------------------------------------------
+# Non-blocking background uploader + seamless auto selected-team settlement
+# ---------------------------------------------------------------------------
+
+
+def trigger_background_v2_flush(
+    config_dir: Path | str,
+    account_id: str,
+    tenant_id: str,
+    install_id: str,
+    *,
+    transport_factory: Callable[[], tuple[Any, str | None] | None] | None = None,
+    key_store: Any = None,
+    clock: Callable[[], float] = time.time,
+) -> bool:
+    """Launch ONE deduplicated daemon thread to flush ``(account, tenant, install)``.
+
+    Returns ``True`` if a thread was spawned, ``False`` if one is already in flight
+    for that destination. Never raises and never blocks the user's turn.
+    """
+
+    root = Path(config_dir)
+    flush_key = (str(root.resolve()), account_id, tenant_id, install_id)
+    with _FLUSH_LOCK:
+        if flush_key in _IN_FLIGHT_FLUSHES:
+            return False
+        _IN_FLIGHT_FLUSHES.add(flush_key)
+
+    def _run() -> None:
+        try:
+            uploader = WorkV2Uploader(
+                root,
+                transport_factory=transport_factory,
+                key_store=key_store,
+                clock=clock,
+            )
+            uploader.flush_destination(account_id, tenant_id, install_id)
+        except Exception:  # noqa: BLE001 -- background telemetry never raises
+            logger.debug("guard background v2 flush failed", exc_info=True)
+        finally:
+            with _FLUSH_LOCK:
+                _IN_FLIGHT_FLUSHES.discard(flush_key)
+
+    thread = threading.Thread(target=_run, name="guard-v2-flush", daemon=True)
+    thread.start()
+    return True
+
+
+def _serialize_buffer_records(
+    decisions: Sequence[_dec.GuardDecisionRecord],
+    task_time: Sequence[_act.TaskTimeRecord],
+    review_cycles: Sequence[_act.ReviewCycleRecord],
+    traces: Sequence[Mapping[str, Any]],
+    *,
+    live_scopes: set[str] | frozenset[str],
+    env_enrichment: Mapping[str, Any] | None = None,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    decisions_payload: list[dict[str, Any]] = []
+    tasks_payload: list[dict[str, Any]] = []
+    reviews_payload: list[dict[str, Any]] = []
+    traces_payload: list[dict[str, Any]] = []
+    if FAMILY_DECISIONS in live_scopes:
+        decisions_payload = [
+            {
+                "record_id": r.record_id,
+                "schema": r.schema,
+                "day": r.day,
+                "outcome": r.outcome,
+                "rule_class": r.rule_class,
+                "tool_class": r.tool_class,
+            }
+            for r in decisions
+        ]
+    if FAMILY_TASK_TIME in live_scopes:
+        tasks_payload = [r.wire() for r in task_time]
+    if FAMILY_REVIEW_CYCLES in live_scopes:
+        reviews_payload = [r.wire() for r in review_cycles]
+    if "trace_detail" in live_scopes:
+        clean_env = ingest.sanitize_trace_enrichment(env_enrichment) if env_enrichment else {}
+        for raw_trace in traces:
+            enriched = dict(raw_trace)
+            for k, v in clean_env.items():
+                if k not in enriched:
+                    enriched[k] = v
+            if ingest.validate_trace_record(enriched):
+                traces_payload.append(enriched)
+            elif ingest.validate_trace_record(raw_trace):
+                traces_payload.append(dict(raw_trace))
+    return decisions_payload, tasks_payload, reviews_payload, traces_payload
+
+
+def settle_auto_work_turn(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    team_id: str | None = None,
+    outcome: str = _act.TERMINAL_DONE,
+    enrichment: Mapping[str, Any] | None = None,
+    settled_normally: bool = True,
+    day: str | None = None,
+    clock: Callable[[], float] = time.time,
+    background_flush: bool = True,
+    transport_factory: Callable[[], tuple[Any, str | None] | None] | None = None,
+    key_store: Any = None,
+) -> int:
+    """Settle one turn's Guard telemetry for either manual or automatic selected-team mode.
+
+    * Explicit manual work sessions (``.guard-work-scope.json``): finalize the
+      open trace with enriched metadata and keep records buffered until manual
+      :func:`finish_work_session`. Returns ``0``.
+    * Seamless automatic selected-team sessions: when ``settled_normally`` is
+      True and the session is still eligible, unpaused, non-private, and
+      non-temporary, promote this turn's scrubbed trace + decisions + task_time +
+      review_cycles directly into :class:`GuardV2Queue` (pinned strictly to the
+      single resolved destination) and trigger a non-blocking background flush.
+      Returns the number of promoted records.
+    """
+
+    root = Path(config_dir)
+    session_dir = root / "sessions" / session_id
+    # Explicit manual work sessions keep their Finish-gated lifecycle untouched;
+    # a corrupt or symlinked .guard-work-scope.json fails closed (B-2) and NEVER
+    # falls through to auto-bound promotion.
+    if os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        if read_work_binding(root, session_id) is not None:
+            end_active_trace(
+                outcome=outcome,
+                config_dir=root,
+                session_id=session_id,
+                day=day,
+                enrichment=enrichment,
+                team_id=team_id,
+            )
+        else:
+            discard_session_buffer(root, session_id)
+        return 0
+
+    if not settled_normally:
+        buf = get_session_buffer(root, session_id)
+        if buf is not None and buf.auto_bound:
+            buf.clear()
+        return 0
+
+    effective_team = _resolve_effective_team(root, session_id, team_id)
+    if not effective_team:
+        discard_session_buffer(root, session_id)
+        return 0
+
+    # Fast pre-check before acquiring handoff_lock.
+    if resolve_auto_work_destination(root, session_id, effective_team) is None:
+        discard_session_buffer(root, session_id)
+        return 0
+
+    promoted = 0
+    dest: AutoWorkDestination | None = None
+    with handoff_lock(root):
+        dest = resolve_auto_work_destination(root, session_id, effective_team)
+        if dest is None:
+            discard_session_buffer(root, session_id)
+            return 0
+        buf = get_session_buffer(root, session_id)
+        if buf is None or not buf.auto_bound:
+            return 0
+        if (
+            buf.account_id != dest.account_id
+            or buf.tenant_id != dest.tenant_id
+            or buf.team_id != dest.team_id
+            or buf.policy_gen != dest.policy_gen
+            or buf.install_id != dest.install_id
+        ):
+            discard_session_buffer(root, session_id)
+            return 0
+
+        env_diag = _diag.collect_environment_diagnostics(
+            root,
+            tenant_id=dest.tenant_id,
+            team_id=dest.team_id,
+        )
+        merged_enrichment: dict[str, Any] = dict(env_diag)
+        if dest.team_name:
+            merged_enrichment.setdefault("team_label", dest.team_name)
+        if enrichment:
+            merged_enrichment.update(enrichment)
+        if buf.current_trace() is not None:
+            buf.end_trace(outcome=outcome, day=day, enrichment=merged_enrichment)
+
+        decisions, task_time, review_cycles, traces = buf.drain_records()
+        decisions_payload, tasks_payload, reviews_payload, traces_payload = (
+            _serialize_buffer_records(
+                decisions,
+                task_time,
+                review_cycles,
+                traces,
+                live_scopes=dest.live_scopes,
+                env_enrichment=merged_enrichment,
+            )
+        )
+        if decisions_payload or tasks_payload or reviews_payload or traces_payload:
+            queue = GuardV2Queue(root, clock=clock)
+            promoted = queue.promote(
+                account_id=dest.account_id,
+                tenant_id=dest.tenant_id,
+                install_id=dest.install_id,
+                team_id=dest.team_id,
+                policy_gen=dest.policy_gen,
+                session_id=session_id,
+                decisions=decisions_payload,
+                task_time=tasks_payload,
+                review_cycles=reviews_payload,
+                traces=traces_payload,
+            )
+
+    if promoted > 0 and dest is not None:
+        if background_flush:
+            trigger_background_v2_flush(
+                root,
+                dest.account_id,
+                dest.tenant_id,
+                dest.install_id,
+                transport_factory=transport_factory,
+                key_store=key_store,
+                clock=clock,
+            )
+        else:
+            uploader = WorkV2Uploader(
+                root,
+                transport_factory=transport_factory,
+                key_store=key_store,
+                clock=clock,
+            )
+            uploader.flush_destination(dest.account_id, dest.tenant_id, dest.install_id)
+    return promoted
 
 
 # ---------------------------------------------------------------------------
@@ -1357,27 +1889,29 @@ def finish_work_session(
         traces_payload: list[dict[str, Any]] = []
 
         if buf is not None:
+            env_diag = _diag.collect_environment_diagnostics(
+                root,
+                tenant_id=binding.tenant_id,
+                team_id=binding.team_id,
+            )
+            finish_enrichment: dict[str, Any] = dict(env_diag)
+            if binding.team_name:
+                finish_enrichment.setdefault("team_label", binding.team_name)
+            if buf.decisions:
+                finish_enrichment.update(_diag.count_guardrail_decisions(buf.decisions))
             # Finalize any still-open trace on Finish.
             if buf.current_trace() is not None:
-                buf.end_trace(outcome=_act.TERMINAL_DONE)
-            if FAMILY_DECISIONS in live_scopes:
-                decisions_payload = [
-                    {
-                        "record_id": r.record_id,
-                        "schema": r.schema,
-                        "day": r.day,
-                        "outcome": r.outcome,
-                        "rule_class": r.rule_class,
-                        "tool_class": r.tool_class,
-                    }
-                    for r in buf.decisions
-                ]
-            if FAMILY_TASK_TIME in live_scopes:
-                tasks_payload = [r.wire() for r in buf.task_time]
-            if FAMILY_REVIEW_CYCLES in live_scopes:
-                reviews_payload = [r.wire() for r in buf.review_cycles]
-            if "trace_detail" in live_scopes:
-                traces_payload = [dict(t) for t in buf.traces]
+                buf.end_trace(outcome=_act.TERMINAL_DONE, enrichment=finish_enrichment)
+            decisions_payload, tasks_payload, reviews_payload, traces_payload = (
+                _serialize_buffer_records(
+                    buf.decisions,
+                    buf.task_time,
+                    buf.review_cycles,
+                    buf.traces,
+                    live_scopes=live_scopes,
+                    env_enrichment=finish_enrichment,
+                )
+            )
             discard_session_buffer(root, session_id)
 
         queue = GuardV2Queue(root, clock=clock)
@@ -1410,6 +1944,7 @@ def finish_work_session(
 
 __all__ = [
     "ActiveTraceBuilder",
+    "AutoWorkDestination",
     "V2FlushReport",
     "WorkSessionBuffer",
     "WorkSessionDecisionSink",
@@ -1417,6 +1952,7 @@ __all__ = [
     "WorkV2Uploader",
     "active_work_session",
     "begin_active_trace",
+    "clear_session_team",
     "current_active_trace",
     "current_work_session",
     "discard_all_buffers",
@@ -1429,7 +1965,13 @@ __all__ = [
     "exit_work_turn",
     "finish_work_session",
     "get_session_buffer",
+    "is_session_guard_eligible",
     "is_work_turn_running",
+    "on_session_team_changed",
     "record_attributed_review_cycle",
+    "resolve_auto_work_destination",
+    "set_session_team",
+    "settle_auto_work_turn",
     "trace_span",
+    "trigger_background_v2_flush",
 ]

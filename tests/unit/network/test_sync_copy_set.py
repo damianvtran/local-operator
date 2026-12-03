@@ -463,6 +463,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "LRU spill store shared by every session on this device -- never an entry of a "
         "session directory, so no session copy carries it.",
     ),
+    "local_operator/guard/diagnostics.py": (
+        1,
+        "``HARNESS_NAME`` ('local-operator') is a Guard wire harness slug emitted in "
+        "``guard_trace_v2`` telemetry, not a session-directory path entry.",
+    ),
     # Radient Guard's install key is a per-MACHINE secret (one install's enrolment
     # credential), like auth.db and the network identity keypair: a copy on another
     # device would let it sign as this install, so it must never travel.

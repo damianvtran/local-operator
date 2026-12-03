@@ -136,12 +136,23 @@ def test_member_schema_has_no_analytics_and_recommends_self_reporting(
     tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
     assert tool is not None
     actions = tool.parameters["properties"]["action"]["enum"]
-    assert actions == ["status", "report_draft"]
-    assert "insights" not in tool.description.lower()
-    assert "insights" not in str(tool.parameters).lower()
+    assert actions == ["status", "report_draft", "my_insights"]
+    for admin_action in guard_tool.ADMIN_ACTIONS:
+        assert admin_action not in actions
+        assert admin_action not in tool.description
     assert "report_draft" in tool.description and "credential" in tool.description
-    # The schema carries no free-text field a secret could ride.
-    assert set(tool.parameters["properties"]) == {"action", "kind", "tenant"}
+    assert "my_insights" in tool.description
+    # The schema carries no free-text field a secret could ride: only closed enums,
+    # org tenant id, and YYYY-MM-DD date bounds.
+    assert set(tool.parameters["properties"]) == {
+        "action",
+        "kind",
+        "detection_category",
+        "rule_source",
+        "tenant",
+        "from_day",
+        "to_day",
+    }
     kind = tool.parameters["properties"]["kind"]
     enum = kind.get("enum") or next(b for b in kind["anyOf"] if "enum" in b)["enum"]
     assert tuple(enum) == REPORT_KINDS
@@ -154,8 +165,10 @@ def test_admin_schema_adds_open_insights(root: Path, monkeypatch: pytest.MonkeyP
     _raise_guard(root)
     tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
     assert tool is not None
-    assert "open_insights" in tool.parameters["properties"]["action"]["enum"]
-    assert "open_insights" in tool.description
+    enum_actions = tool.parameters["properties"]["action"]["enum"]
+    for admin_action in guard_tool.ADMIN_ACTIONS:
+        assert admin_action in enum_actions
+        assert admin_action in tool.description
 
 
 # -- open_insights ------------------------------------------------------------
