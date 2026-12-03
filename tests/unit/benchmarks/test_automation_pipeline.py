@@ -111,6 +111,7 @@ def test_public_catalog_content() -> None:
             hosts = [
                 urlsplit(url).hostname
                 for url in re.findall(r"https?://[^\s\\\"'<>`)]+", text, re.I)
+                if url != "http://www.w3.org/2000/svg"
             ]
             # A scoped package pin (e.g. name@2.1.329) is not an email domain.
             hosts.extend(
@@ -790,3 +791,114 @@ def test_sdk_free_dry_run(tmp_path: Path) -> None:
     assert replay.returncode == 0 and "Verified 2 measured pairs" in replay.stdout
     explicit = invoke("--dry-run", "--lop-python", str(python), "--out", str(tmp_path / "explicit"))
     assert explicit.returncode != 0 and "SDK version probe failed" in explicit.stderr
+
+
+def test_reference_figures(tmp_path: Path) -> None:
+    from xml.etree import ElementTree as ET
+
+    from benchmarks.automation_pipeline import charts
+
+    assert charts.main(["--check"]) == 0
+    # -I -S ignores the checkout, environment, site hooks and installed packages.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(charts.ROOT / "charts.py"),
+            "--bundle",
+            str(charts.BUNDLE),
+            "--out",
+            str(tmp_path),
+        ],
+        check=True,
+        cwd=tmp_path,
+        timeout=15,
+    )
+    assert charts.main(["--out", str(tmp_path), "--check"]) == 0
+    s = json.loads((charts.BUNDLE / "summary.json").read_bytes())
+    p = s["primary"]
+    rows = [
+        r
+        for line in (charts.BUNDLE / "records.jsonl").read_bytes().splitlines()
+        if (r := json.loads(line))["record"]["stratum"] != "warmup"
+    ]
+    labels = {}
+    for name, height in [("cost-overview", 440), ("paired-records", 460), ("mechanism-cache", 400)]:
+        file = name + ".svg"
+        assert (tmp_path / file).read_bytes() == (charts.FIGURES / file).read_bytes()
+        root = ET.parse(tmp_path / file).getroot()
+        ns = "{http://www.w3.org/2000/svg}"
+        assert root.tag == ns + "svg" and root.get("viewBox") == f"0 0 960 {height}"
+        assert root.get("width") == "960" and root.get("height") == str(height)
+        assert not {e.tag.split("}")[-1] for e in root.iter()} & {"script", "foreignObject"}
+        bg = root.find(ns + "rect")
+        assert bg is not None and bg.get("fill") == "#ffffff" and bg.get("rx") == "12"
+        labels[name] = " ".join(root.itertext())
+    for r in [p, *s["by_stratum"].values()]:
+        assert f"{r['ratio']:.4f}× (≤{r['fieller_upper']:.4f}×)" in labels["cost-overview"]
+    for arm in ("lop", "cc"):
+        assert f"${p[arm]['usd']:.3f}" in labels["cost-overview"]
+        for r in s["by_stratum"].values():
+            assert f"{r[arm]['wall_s']['median']:.2f}s" in labels["paired-records"]
+            assert f"${r[arm]['usd']/r['pairs']:.4f}" in labels["paired-records"]
+        for key in ("cache_read", "cache_write_5m", "output"):
+            total = sum(t[key + "_tokens"] for r in rows for t in r[arm]["turns"])
+            assert f"{total:,} tokens · ${p[arm]['costs'][key]:.3f}" in labels["mechanism-cache"]
+
+
+@pytest.mark.parametrize(
+    ("problem", "file"),
+    [
+        ("missing", "cost-overview.svg"),
+        ("mismatched", "paired-records.svg"),
+        ("unexpected", "stray.txt"),
+    ],
+)
+def test_charts_reject_directory_drift(tmp_path: Path, problem: str, file: str) -> None:
+    import shutil
+
+    from benchmarks.automation_pipeline import charts
+
+    shutil.copytree(charts.FIGURES, tmp_path, dirs_exist_ok=True)
+    if problem == "missing":
+        (tmp_path / file).unlink()
+    else:
+        (tmp_path / file).write_bytes(b"not an archived chart")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmarks.automation_pipeline.charts",
+            "--out",
+            str(tmp_path),
+            "--check",
+        ],
+        cwd=arms.ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1 and f"{problem}: {file}" in proc.stderr
+
+
+def test_chart_inputs_drive_render(tmp_path: Path) -> None:
+    from benchmarks.automation_pipeline import charts
+
+    summary = json.loads((charts.BUNDLE / "summary.json").read_bytes())
+    records = [
+        json.loads(line) for line in (charts.BUNDLE / "records.jsonl").read_bytes().splitlines()
+    ]
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    # Warmup is not a measured record, even when it is last and atypically costly.
+    warm = next(r for r in records if r["record"]["stratum"] == "warmup")
+    records.remove(warm)
+    warm["lop"]["usd"] += 100
+    (tmp_path / "records.jsonl").write_text("\n".join(map(json.dumps, [*records, warm])))
+    assert charts.render(tmp_path) == charts.render(charts.BUNDLE)
+    summary["meta"]["model"] = "model <offline> & synthetic"
+    summary["by_stratum"]["active-oss"]["fieller_upper"] = None
+    summary["primary"]["lop"]["costs"]["cache_write_1h"] = 0.01
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    svg = charts.render(tmp_path)["cost-overview.svg"]
+    assert b"model &lt;offline&gt; &amp; synthetic" in svg
+    assert b"no finite upper" in svg and b"1h cache writes" in svg

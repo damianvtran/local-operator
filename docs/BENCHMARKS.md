@@ -12,6 +12,8 @@ has not been measured there — see
 
 On a 36-record warm catalog batch, local-operator cost less on every paired extraction. The measured cost ratio was **0.4864×** (one-sided 95% upper bounds: Fieller **0.4969×**; bootstrap **0.4960×**).
 
+![Paired catalog extraction: cost composition and ratio bounds.](../benchmarks/automation_pipeline/figures/cost-overview.svg)
+
 | Warmup excluded | local-operator 0.117.5 | Claude Code 2.1.329 |
 |---|---:|---:|
 | Repriced model-token cost | $0.80597 | $1.65697 |
