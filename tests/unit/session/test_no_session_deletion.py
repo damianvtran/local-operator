@@ -5299,6 +5299,44 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes only this call's failed mkstemp .indexed.*.tmp FILE under "
         "<config_dir>/wakes/goals/; unlink refuses directories and never touches sessions/.",
     ),
+    # -- Target-resident evaluation desktop MCP server & guest worker ---------
+    (
+        "local_operator/evaluation/desktop_mcp.py::capture_screen_local",
+        "os.unlink",
+        "Removes only this call's own tempfile.mkstemp(prefix='lop-screen-', suffix='.png') "
+        "screenshot scratch FILE on scrot retry/finally; never touches sessions/.",
+        2,
+    ),
+    (
+        "local_operator/evaluation/desktop_mcp.py::DesktopMcpRuntime.ask_user",
+        "os.replace",
+        "Atomically publishes this call's sibling .<qid>.<rand>.tmp FILE onto "
+        "<ask_dir>/questions/<qid>.json in the caller-supplied ask bridge; never sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::declare_desktop_mcp_server",
+        "os.replace",
+        "Atomically publishes this call's sibling .mcp.json.<rand>.tmp FILE onto "
+        "<config_dir>/mcp.json; never touches sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::_cleanup_sensitive_files",
+        "<path>.unlink",
+        "Unlinks only fixed credential/auth filenames (_SENSITIVE_CONFIG_PATTERNS) directly "
+        "under <config_dir> after checking is_file()/is_symlink(); never directories or sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::_write_events_gzip",
+        "os.replace",
+        "Atomically publishes this call's sibling .events.<rand>.jsonl.gz.tmp FILE onto "
+        "<output_dir>/events.jsonl.gz in the episode output root; never sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::_write_outcome_json",
+        "os.replace",
+        "Atomically publishes this call's sibling .outcome.<rand>.json.tmp FILE onto "
+        "<output_dir>/outcome.json in the episode output root; never sessions/.",
+    ),
 )
 
 
