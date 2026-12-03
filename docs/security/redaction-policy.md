@@ -74,13 +74,18 @@ are masked wherever they appear on a model-visible surface:
   `code_verifier`, `oauth_token`, `oauth_verifier`, `token`, `password`,
   `passwd`, `secret`, `sig`, `signature` in any URL; and `code`, `state`,
   `nonce`, `session_state` only on a callback-shaped URL (one of the former, or
-  a `code` of 16+ characters beside `state`/`session_state`/`iss`/
-  `client_info` or under a sign-in path segment). Masked values are scrubbed
-  as exact strings (and their percent-decoded spelling, 8+ characters) from the
-  rest of that result, and those of 12+ characters are registered
-  session-wide. Key names, scheme, host, path and every other parameter
+  a `code` of 16+ characters beside `session_state`/`iss`/`client_info`,
+  beside an opaque `state` — 8+ characters, not letters only — or under a
+  sign-in path segment). Only BEARER values (the always-sensitive names and a
+  callback `code`) that pass the shared promotion gate
+  (`is_registerable_component`; no ordinary word, DNS name, path or origin)
+  are scrubbed as exact strings (and their percent-decoded spelling, 8+
+  characters) from the rest of that result, and those of 12+ characters are
+  registered session-wide; `state`/`nonce`/`session_state` and gate-refused
+  values are masked inside their URL only, so a return path, route name or
+  host in a `state` never becomes a session-wide mask. Key names, scheme, host, path and every other parameter
   (`scope`, `prompt`, `RelayState`, `redirect_uri`) stay byte-identical;
-  `?code=US&state=CA`, `?state=closed` and a URL with none of these names are
+  `?code=US&state=CA`, `?code=SUMMERSALE2026PROMO&state=CA`, `?state=closed` and a URL with none of these names are
   untouched (`local_operator/callback_url_redaction.py`, applied in
   `execute_browser`).
 * inside a JSON string that is itself JSON (`aws secretsmanager

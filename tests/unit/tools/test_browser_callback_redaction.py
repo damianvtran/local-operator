@@ -146,14 +146,16 @@ def test_scheme_less_title_trailing_period_and_markdown_link() -> None:
     assert masked.endswith("&prompt=consent). Done.")
 
 
-def test_echoes_in_other_fields_are_scrubbed_including_percent_decoded() -> None:
-    texts = ["Signed in: " + STATE + " / " + SAML.replace("%3D", "=")]
+def test_bearer_echoes_in_other_fields_are_scrubbed_including_percent_decoded() -> None:
+    texts = ["Signed in: " + SAML + " / " + SAML.replace("%3D", "=")]
     details = {
         "url": url("https://sp.example.com/acs", "?", ("SAMLResponse", SAML), ("state", STATE))
     }
-    new_texts, new_details, _ = redact_callback_payload(texts, details)
+    new_texts, new_details, values = redact_callback_payload(texts, details)
     assert new_texts == [f"Signed in: {MASK} / {MASK}"]
     assert SAML not in json.dumps(new_details)
+    # `state` is masked in its URL but is a CSRF binding, not a bearer value.
+    assert values == [SAML]
 
 
 def test_a_short_value_is_not_scrubbed_elsewhere() -> None:
@@ -292,3 +294,117 @@ def test_desktop_host_ordinary_page_result_is_unchanged(monkeypatch, page: str) 
     )
     assert result.text == raw.text
     assert result.details == raw.details
+
+
+# --- review round 1 regressions ------------------------------------------------
+
+
+def test_long_unbroken_run_is_linear() -> None:
+    """MAJOR-1: a 200 KB ``data:`` URL and a 200 KB query run cost one scan each.
+
+    Unanchored, ``_URL_TOKEN`` (and ``_PAIR``) retried at every offset of the
+    run: 32 KB took 8.7 s on the event loop. The bound has two orders of
+    magnitude of CI headroom over the measured linear cost (~10 ms).
+    """
+    import time
+
+    run = "A" * 200_000
+    text = (
+        "Clicked #go. Page: data:text/html;charset=utf-8;base64,"
+        + run
+        + " then https://example.com/?"
+        + run
+        + "&page=2 then "
+        + QUERY_CALLBACK
+    )
+    started = time.perf_counter()
+    new_texts, _details, values = redact_callback_payload([text], {"url": "data:," + run})
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5, elapsed
+    assert CODE not in new_texts[0] and STATE not in new_texts[0]
+    assert values == [CODE]
+    assert new_texts[0].count(run) == 2
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["administrators", "billing-overview-page", "app.example.com", "%2Fdashboard%2Fsettings"],
+)
+def test_callback_state_is_never_contained(state: str) -> None:
+    """MAJOR-2 / MINOR-1: a ``state`` value is masked in its URL and nowhere else.
+
+    Registering it masked later results AND tool arguments (``git checkout -b
+    <masked>``, an origin) \u2014 the #3943 over-redaction class; echo-scrubbing it
+    rewrote another link on the same page to ``https://app.example.com<masked>``.
+    """
+    callback = url("https://app.example.com/auth/callback", "?", ("code", CODE), ("state", state))
+    store = VariableStore()
+    ctx = ToolContext(cwd="/tmp", variables=store)
+    link = "https://app.example.com/dashboard/settings"
+    result = ToolResult(
+        tool_call_id="t1",
+        content=[TextContent(text=f"Page: {callback}\nLink: {link} ({state})")],
+        details={"url": callback, "title": "app.example.com/billing-overview-page"},
+    )
+    redacted = builtin._redact_browser_callbacks(result, ctx)
+    assert f"code={MASK}&state={MASK}" in redacted.text
+    assert f"Link: {link} ({state})" in redacted.text
+    assert (redacted.details or {})["title"] == "app.example.com/billing-overview-page"
+    # Later results and later tool arguments keep the value.
+    later = f"Add the user to {state}: gh api orgs/acme/teams/{state}; open https://{state}/x"
+    assert store.redact(later) == later
+    assert store.redact_arguments(f"git checkout -b {state}") == f"git checkout -b {state}"
+    # The bearer value IS contained.
+    assert CODE not in store.redact(f"Your code is {CODE}")
+
+
+@pytest.mark.parametrize("name", ["access_token", "token", "SAMLResponse"])
+@pytest.mark.parametrize("value", ["administrators", "app.example.com", "/dashboard/settings"])
+def test_a_word_or_location_under_a_bearer_name_is_masked_only_in_place(
+    name: str, value: str
+) -> None:
+    """The promotion gate also guards bearer names: ``?token=administrators``."""
+    page = url("https://app.example.com/cb", "#", (name, value))
+    store = VariableStore()
+    ctx = ToolContext(cwd="/tmp", variables=store)
+    result = ToolResult(
+        tool_call_id="t1", content=[TextContent(text=f"{page} {value}")], details={"url": page}
+    )
+    redacted = builtin._redact_browser_callbacks(result, ctx)
+    assert (redacted.details or {})["url"] == url("https://app.example.com/cb", "#", (name, MASK))
+    assert redacted.text.endswith(f" {value}")
+    assert store.redact(f"see {value}") == f"see {value}"
+
+
+def test_opaque_access_token_is_contained_for_later_reads() -> None:
+    """Positive control: a bearer value still reaches the session sink."""
+    store = VariableStore()
+    ctx = ToolContext(cwd="/tmp", variables=store)
+    page = url("https://app.example.com/cb", "#", ("access_token", TOKEN), ("scope", "openid"))
+    result = ToolResult(
+        tool_call_id="t1", content=[TextContent(text=f"Page: {page}")], details={"url": page}
+    )
+    redacted = builtin._redact_browser_callbacks(result, ctx)
+    assert TOKEN not in redacted.text + json.dumps(redacted.details)
+    assert "scope=openid" in redacted.text
+    assert TOKEN not in store.redact(f"later read: {TOKEN}")
+
+
+def test_promo_code_next_to_a_word_state_is_not_a_callback() -> None:
+    """MINOR-2: ``state=CA`` is a form field; a real callback state is opaque."""
+    promo = url(
+        "https://shop.example.com/checkout", "?", ("code", "SUMMERSALE2026PROMO"), ("state", "CA")
+    )
+    assert mask_callback_urls(promo)[0] is promo
+    real = url("https://app.example.com/", "?", ("code", CODE), ("state", STATE))
+    masked, values = mask_callback_urls(real)
+    assert masked == url("https://app.example.com/", "?", ("code", MASK), ("state", MASK))
+    assert values == [CODE, STATE]
+
+
+def test_a_value_containing_a_question_mark_is_one_pair() -> None:
+    """The anchored pair walk keeps ``?`` inside a value (as ``finditer`` did)."""
+    text = url("https://app.example.com/cb", "#", ("access_token", "ab?cd=ef12"), ("x", "1"))
+    masked, values = mask_callback_urls(text)
+    assert masked == url("https://app.example.com/cb", "#", ("access_token", MASK), ("x", "1"))
+    assert values == ["ab?cd=ef12"]
