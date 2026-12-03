@@ -1714,11 +1714,18 @@ class _NoProgressGuard:
     matches: list[int] = field(default_factory=lambda: [0] * NO_PROGRESS_MAX_PERIOD)
     warned: bool = False
 
-    def observe(self, call: ToolCall, result: ToolResult) -> tuple[int, int]:
+    def observe(
+        self, call: ToolCall, result: ToolResult, *, injected_intent: bool
+    ) -> tuple[int, int]:
         if result.text in (ABORTED_RESULT_TEXT, SKIPPED_RESULT_TEXT):
             self.reset()
             return 1, 0
-        # Include all arguments, with canonical dictionary ordering. Content
+        # Only the executor's injected, top-level narration is cosmetic. An MCP
+        # tool may own `i`, and a nested `i` is always ordinary tool data.
+        args = call.arguments
+        if injected_intent and INTENT_FIELD in args:
+            args = {key: value for key, value in args.items() if key != INTENT_FIELD}
+        # Include all functional arguments, with canonical dictionary ordering. Content
         # includes media content and its type, never capture provenance: a new
         # revision can still show identical pixels. Whitelist the provider's
         # media fields so future capture IDs/timestamps cannot disguise a loop.
@@ -1730,7 +1737,7 @@ class _NoProgressGuard:
         payload = json.dumps(
             [
                 call.name,
-                call.arguments,
+                args,
                 result.is_error,
                 [
                     (
@@ -3720,6 +3727,7 @@ class AgentLoop:
                         empty_provider_retries = 0
 
                     tool_results: list[ToolResult] = []
+                    injected_intents: list[bool] = []
                     if stop_reason == "length":
                         # Whitespace-only prose counts as NOTHING, which is how
                         # ``rows.assistant_stop_notice`` reads the same turn:
@@ -4035,7 +4043,12 @@ class AgentLoop:
                         )
                     elif assistant.tool_calls:
                         async for event in self._execute_tool_calls(
-                            assistant.tool_calls, context, config, signal, tool_results
+                            assistant.tool_calls,
+                            context,
+                            config,
+                            signal,
+                            tool_results,
+                            injected_intents=injected_intents,
                         ):
                             yield event
                         await self._append_results(
@@ -4251,8 +4264,12 @@ class AgentLoop:
                     if len(assistant.tool_calls) != len(tool_results):
                         no_progress.reset()
                     else:
-                        for call, result in zip(assistant.tool_calls, tool_results):
-                            period, repetitions = no_progress.observe(call, result)
+                        for call, result, injected in zip(
+                            assistant.tool_calls, tool_results, injected_intents, strict=True
+                        ):
+                            period, repetitions = no_progress.observe(
+                                call, result, injected_intent=injected
+                            )
                             if repetitions >= NO_PROGRESS_LIMIT:
                                 yield AgentEndEvent(
                                     messages=new_messages,
@@ -5851,6 +5868,7 @@ class AgentLoop:
         config: LoopConfig,
         signal: AbortSignal | None,
         results: list[ToolResult],
+        injected_intents: list[bool] | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Resolve, validate and schedule one batch of calls.
 
@@ -5906,6 +5924,12 @@ class AgentLoop:
             seen_ids.add(call.id)
             plan.append(await self._plan_call(call, context, config))
         for index, item in enumerate(plan):
+            if injected_intents is not None:
+                # Resolve once: fallback tools need not be in context.tools, and
+                # execution can change the tool menu before results are observed.
+                injected_intents.append(
+                    item.tool is not None and intent_is_injected(item.tool.parameters)
+                )
             item.quiet_root_id = item.call.id
             item.quiet_final_root = index == len(plan) - 1
         # Announce the batch's never-run verdicts BEFORE anything executes.

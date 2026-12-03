@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from local_operator.harness.intent import apply_intent_schema
 from local_operator.harness.loop import (
     MAX_NO_PROGRESS_RECOVERIES,
     NO_PROGRESS_LIMIT,
@@ -35,7 +36,12 @@ from tests.unit.harness.test_loop import ScriptedStream, make_config, tool_call_
 
 
 async def run_calls(
-    calls, *, results: Sequence[Sequence[Content]] | None = None, errors=False, batch_size=1
+    calls,
+    *,
+    results: Sequence[Sequence[Content]] | None = None,
+    errors=False,
+    batch_size=1,
+    parameters=None,
 ):
     """Distinct wire IDs and timings must not disguise identical observations.
 
@@ -59,7 +65,11 @@ async def run_calls(
         )
 
     tools = [
-        AgentTool(name=name, parameters={"type": "object"}, execute=execute)
+        AgentTool(
+            name=name,
+            parameters=parameters if parameters is not None else {"type": "object"},
+            execute=execute,
+        )
         for name in dict.fromkeys(name for name, _ in calls)
     ]
     turns = []
@@ -122,6 +132,33 @@ async def test_warning_boundary_and_single_nudge(period):
     assert recovery_requests[0] == period * NO_PROGRESS_WARNING
     assert nudges[0] in end.messages
     assert is_harness_chrome(nudges[0].text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["narration", "declared-i", "nested-i"])
+async def test_only_injected_intent_is_cosmetic(kind):
+    properties = {"i": {"type": "string"}} if kind == "declared-i" else {}
+    schema = apply_intent_schema({"type": "object", "properties": properties})
+    count = NO_PROGRESS_LIMIT + 2
+    calls = [
+        ("probe", {"i": f"Inspecting row {n}", "meta": {"i": n if kind == "nested-i" else 0}})
+        for n in range(count)
+    ]
+    stream, executed, nudges, end = await run_calls(calls, parameters=schema)
+    if kind == "narration":
+        assert len(nudges) == 1
+        recovery_turn = next(
+            index
+            for index, request in enumerate(stream.requests)
+            if any(m.text == NO_PROGRESS_RECOVERY_PROMPT for m in request.messages)
+        )
+        assert recovery_turn == NO_PROGRESS_WARNING
+        assert len(executed) == NO_PROGRESS_LIMIT
+        assert end.error and "No progress" in end.error
+    else:
+        assert not nudges
+        assert len(executed) == count
+        assert end.error is None
 
 
 @pytest.mark.asyncio

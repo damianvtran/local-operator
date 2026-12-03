@@ -435,8 +435,13 @@ class OutputContract:
             if clause:
                 lines.append(f"- {clause}")
             return "\n".join(lines)
+        # A serialization requirement is not a reason to reopen evidence gathering.
         lines = [
-            "Output contract: the final response for this session is enforced.",
+            "Final response format (not additional task requirements):",
+            "Follow the task’s instructions for gathering evidence and deciding when to stop. "
+            "Once the task is done, use the format below. Do not gather more evidence merely to "
+            "satisfy this format; keep the task’s rules for unknown or unavailable information. "
+            "Do not re-read unchanged evidence to format the answer.",
             f"- Format: {self.format}. The final response must be {self._payload_shape()}.",
         ]
         schema_block = self._schema_announcement()
