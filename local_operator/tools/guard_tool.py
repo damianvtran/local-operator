@@ -46,13 +46,21 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from local_operator.harness.types import AbortSignal, AgentTool, ToolContext, ToolResult
 
@@ -235,6 +243,12 @@ class GuardParams(BaseModel):
             raise ValueError("must be a valid account id")
         return trimmed
 
+    @model_validator(mode="after")
+    def _check_day_order(self) -> GuardParams:
+        if self.from_day and self.to_day and self.from_day > self.to_day:
+            raise ValueError("from_day must be on or before to_day")
+        return self
+
 
 #: Recommends self-reporting (operator ask 2): every clause changes behaviour.
 #: "Never put the value anywhere" matters because the natural next step after
@@ -362,13 +376,15 @@ def _pick_tenant(requested: str | None, candidates: list[tuple[str, str]]) -> tu
 
 
 def _sanitize_data(value: Any, *, depth: int = 0) -> Any:
-    """Recursively sanitize untrusted server strings before placing them in tool details."""
+    """Recursively sanitize untrusted server values before placing them in tool details."""
 
     if depth > 6:
         return None
     if isinstance(value, str):
         return _safe_text(value, cap=_TEXT_CAP)
-    if isinstance(value, (bool, int, float)) or value is None:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (bool, int)) or value is None:
         return value
     if isinstance(value, Mapping):
         return {
@@ -380,29 +396,62 @@ def _sanitize_data(value: Any, *, depth: int = 0) -> Any:
     return _safe_text(value, cap=_TEXT_CAP)
 
 
-def _fmt_pct(value: Any) -> str:
+def _fmt_ratio_pct(value: Any) -> str:
+    """Format a 0..1 ratio (such as ``cache_hit_rate``) as a percentage."""
+
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        pct = float(value) * 100.0 if 0.0 <= float(value) <= 1.0 else float(value)
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        pct = val * 100.0 if 0.0 <= val <= 1.0 else val
         return f"{pct:.1f}%"
+    return "n/a"
+
+
+def _fmt_pct_value(value: Any) -> str:
+    """Format a 0..100 percentage value (such as ``adoption_pct``) without rescaling."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        return f"{val:.1f}%"
     return "n/a"
 
 
 def _fmt_ms(value: Any) -> str:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return f"{int(round(float(value)))}ms"
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        return f"{int(round(val))}ms"
     return "n/a"
 
 
 def _fmt_usd(value: Any) -> str:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return f"${float(value):.2f}"
+        val = float(value)
+        if not math.isfinite(val):
+            return "n/a"
+        return f"${val:.2f}"
     return "n/a"
+
+
+def _quoted_member_label(display_name: Any, email: Any, *, fallback: str = "member") -> str:
+    """Quote untrusted member display_name as data while preserving bounded email."""
+
+    parts: list[str] = []
+    if display_name:
+        parts.append(json.dumps(_safe_text(display_name, cap=64), ensure_ascii=False))
+    if email:
+        parts.append(_safe_text(email, cap=80))
+    return " / ".join(parts) if parts else fallback
 
 
 def _format_advisories(advisories: Any) -> list[str]:
     if not isinstance(advisories, list) or not advisories:
         return []
-    lines = ["Advisories:"]
+    lines = ["Advisories (server-supplied data):"]
     for item in advisories[:_MAX_DISPLAY_ROWS]:
         if not isinstance(item, Mapping):
             continue
@@ -412,14 +461,18 @@ def _format_advisories(advisories: Any) -> list[str]:
         title = _safe_text(item.get("title") or code, cap=120)
         detail = _safe_text(item.get("detail") or "", cap=_TEXT_CAP)
         rec = _safe_text(item.get("recommended_action") or "", cap=_TEXT_CAP)
-        header = f"- [{sev}]" + (f" ({cat})" if cat else "") + f" {title}"
+        header = (
+            f"- [{sev}]"
+            + (f" ({cat})" if cat else "")
+            + f" {json.dumps(title, ensure_ascii=False)}"
+        )
         if code and code != title:
             header += f" [{code}]"
         lines.append(header)
         if detail:
-            lines.append(f"  Detail: {detail}")
+            lines.append(f"  Detail (server-supplied): {json.dumps(detail, ensure_ascii=False)}")
         if rec:
-            lines.append(f"  Recommended: {rec}")
+            lines.append(f"  Recommended (server-supplied): {json.dumps(rec, ensure_ascii=False)}")
     return lines
 
 
@@ -443,7 +496,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             if key in summary:
                 parts.append(f"{key}={summary[key]}")
         if "cache_hit_rate" in summary:
-            parts.append(f"cache_hit_rate={_fmt_pct(summary['cache_hit_rate'])}")
+            parts.append(f"cache_hit_rate={_fmt_ratio_pct(summary['cache_hit_rate'])}")
         if "estimated_usd_cost" in summary:
             parts.append(f"est_cost={_fmt_usd(summary['estimated_usd_cost'])}")
         if "median_duration_ms" in summary:
@@ -464,7 +517,7 @@ def _format_my_insights(org_name: str, data: Mapping[str, Any]) -> str:
             label = f"{prov}/{model}" if prov and not model.startswith(f"{prov}/") else model
             lines.append(
                 f"- {label}: sessions={row.get('sessions', 0)}, "
-                f"cache_hit={_fmt_pct(row.get('cache_hit_rate'))}, "
+                f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
             )
 
@@ -529,12 +582,9 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
             etype = _safe_text(ev.get("event_type") or ev.get("kind") or "event", cap=64)
             sev = _safe_text(ev.get("severity") or "", cap=16)
             when = _safe_text(ev.get("occurred_at") or ev.get("day") or "", cap=32)
-            who_parts: list[str] = []
-            if ev.get("display_name"):
-                who_parts.append(_safe_text(ev["display_name"], cap=64))
-            if ev.get("email"):
-                who_parts.append(_safe_text(ev["email"], cap=80))
-            who = " / ".join(who_parts) if who_parts else "unattributed"
+            who = _quoted_member_label(
+                ev.get("display_name"), ev.get("email"), fallback="unattributed"
+            )
             diag_bits: list[str] = []
             for fld in (
                 "detection_category",
@@ -569,7 +619,7 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
         parts: list[str] = []
         for k, v in list(summary.items())[:12]:
             if k == "cache_hit_rate":
-                parts.append(f"{k}={_fmt_pct(v)}")
+                parts.append(f"{k}={_fmt_ratio_pct(v)}")
             elif k == "estimated_usd_cost":
                 parts.append(f"{k}={_fmt_usd(v)}")
             else:
@@ -588,9 +638,9 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
             lines.append(
                 f"- {harness}: sessions={row.get('sessions', 0)}, "
                 f"members={row.get('members', 0)}, "
-                f"adoption={_fmt_pct(row.get('adoption_pct'))}, "
+                f"adoption={_fmt_pct_value(row.get('adoption_pct'))}, "
                 f"top_model={top_model}, "
-                f"cache_hit={_fmt_pct(row.get('cache_hit_rate'))}, "
+                f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}, "
                 f"p50={_fmt_ms(row.get('median_duration_ms'))}"
             )
@@ -607,8 +657,8 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
             lines.append(
                 f"- {label}: sessions={row.get('sessions', 0)}, "
                 f"members={row.get('members', 0)}, "
-                f"adoption={_fmt_pct(row.get('adoption_pct'))}, "
-                f"cache_hit={_fmt_pct(row.get('cache_hit_rate'))}, "
+                f"adoption={_fmt_pct_value(row.get('adoption_pct'))}, "
+                f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
             )
 
@@ -618,7 +668,7 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
         for row in by_member[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
                 continue
-            name = _safe_text(row.get("display_name") or row.get("email") or "member", cap=64)
+            name = _quoted_member_label(row.get("display_name"), row.get("email"))
             lines.append(
                 f"- {name}: sessions={row.get('sessions', 0)}, "
                 f"top_harness={_safe_text(row.get('top_harness') or 'n/a', cap=32)}, "
@@ -654,12 +704,7 @@ def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
         for m in members[:_MAX_DISPLAY_ROWS]:
             if not isinstance(m, Mapping):
                 continue
-            name_parts: list[str] = []
-            if m.get("display_name"):
-                name_parts.append(_safe_text(m["display_name"], cap=64))
-            if m.get("email"):
-                name_parts.append(_safe_text(m["email"], cap=80))
-            name = " / ".join(name_parts) if name_parts else "member"
+            name = _quoted_member_label(m.get("display_name"), m.get("email"))
             harnesses = m.get("harnesses")
             h_str = (
                 ",".join(_safe_text(h, cap=32) for h in harnesses[:4])
@@ -676,7 +721,7 @@ def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
                 f"stale_skills={m.get('stale_skills_count')}, "
                 f"guardrails_enabled={m.get('guardrails_enabled')}, "
                 f"critical_override={m.get('guardrails_critical_override')}, "
-                f"cache_hit={_fmt_pct(m.get('cache_hit_rate'))}, "
+                f"cache_hit={_fmt_ratio_pct(m.get('cache_hit_rate'))}, "
                 f"p50={_fmt_ms(m.get('median_duration_ms'))}, "
                 f"errors={m.get('total_errors', 0)}, "
                 f"exposures={m.get('credential_exposures', 0)}"

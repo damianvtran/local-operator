@@ -27,6 +27,7 @@ secret, path, or unbounded string can ever enter a trace or report payload.
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -225,12 +226,20 @@ def collect_skills_and_teams_freshness(
 
     try:
         from local_operator.hub_sync import provenance as prov
-        from local_operator.hub_sync.store import StatusStore, effective_state
+        from local_operator.hub_sync import store as hub_store
 
-        doc = StatusStore(root).load()
-        raw_items = doc.get("items")
-        if not isinstance(raw_items, Mapping) or not raw_items:
+        # Strictly read-only parse (m-1): never invoke StatusStore.load(), which
+        # quarantines/renames corrupt files as a write side effect.
+        doc = json.loads(status_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(doc, Mapping)
+            or doc.get("schema") != hub_store.SCHEMA
+            or not isinstance(doc.get("items"), Mapping)
+            or not doc["items"]
+        ):
             return out
+        raw_items = doc["items"]
+        effective_state = hub_store.effective_state
 
         baseline_tenants: dict[tuple[str, str], str] = {}
         try:
@@ -270,19 +279,24 @@ def collect_skills_and_teams_freshness(
             kind = str(entry.get("kind") or "")
             lid = str(entry.get("local_id") or "")
             entry_t = _entry_tenant(entry)
+            # Strict org isolation (M-1): never leak another org's hub freshness
+            # counts or active team status into a tenant-scoped trace.
+            if tenant_id and entry_t and entry_t != tenant_id:
+                continue
             if kind == "team":
                 all_teams.append(entry)
                 if tenant_id and entry_t == tenant_id:
                     tenant_teams.append(entry)
-                if team_id and lid == team_id:
+                if team_id and lid == team_id and (not tenant_id or entry_t == tenant_id):
                     active_team_entry = entry
             elif kind == "skill":
                 all_skills.append(entry)
                 if tenant_id and entry_t == tenant_id:
                     tenant_skills.append(entry)
 
-        scoped_teams = tenant_teams if tenant_teams else all_teams
-        scoped_skills = tenant_skills if tenant_skills else all_skills
+        # When scoped to tenant_id, NEVER fall back to cross-tenant/unscoped items.
+        scoped_teams = tenant_teams if tenant_id else all_teams
+        scoped_skills = tenant_skills if tenant_id else all_skills
 
         if scoped_teams:
             stale_teams = sum(1 for item in scoped_teams if effective_state(item) == "available")

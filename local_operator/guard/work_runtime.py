@@ -443,38 +443,58 @@ def _buffer_key(config_dir: Path | str, session_id: str) -> tuple[str, str]:
 
 
 def set_session_team(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
-    """Record the currently attached ``team_id`` for ``session_id`` (in-memory only)."""
+    """Record the currently attached ``team_id`` for ``session_id`` (in-memory only).
+
+    Stores an explicit ``""`` sentinel when detached so live session state
+    remains authoritative over any stale ContextVar ``_ACTIVE_TEAM`` value.
+    """
 
     key = _buffer_key(config_dir, session_id)
     tid = str(team_id or "").strip()
     with _BUFFERS_LOCK:
-        if tid:
-            _SESSION_TEAMS[key] = tid
-        else:
-            _SESSION_TEAMS.pop(key, None)
+        _SESSION_TEAMS[key] = tid
 
 
-def _get_session_team(config_dir: Path | str, session_id: str) -> str:
+def clear_session_team(config_dir: Path | str, session_id: str) -> None:
+    """Remove the live in-memory team entry for ``session_id`` on turn exit."""
+
+    key = _buffer_key(config_dir, session_id)
     with _BUFFERS_LOCK:
-        return _SESSION_TEAMS.get(_buffer_key(config_dir, session_id), "")
+        _SESSION_TEAMS.pop(key, None)
+
+
+def _resolve_effective_team(
+    config_dir: Path | str, session_id: str, team_id: str | None = None
+) -> str:
+    """Resolve current team with ``_SESSION_TEAMS`` authoritative over ``_ACTIVE_TEAM`` (B-1).
+
+    When ``(config_dir, session_id)`` is present in ``_SESSION_TEAMS`` — including
+    the explicit ``""`` detach sentinel — it overrides any stale turn-start
+    ``team_id`` or ``_ACTIVE_TEAM`` ContextVar value so a mid-turn team switch
+    or detach can never leak telemetry to the old organization.
+    """
+
+    key = _buffer_key(config_dir, session_id)
+    with _BUFFERS_LOCK:
+        if key in _SESSION_TEAMS:
+            return _SESSION_TEAMS[key]
+    return str(team_id or _ACTIVE_TEAM.get() or "").strip()
 
 
 def on_session_team_changed(config_dir: Path | str, session_id: str, team_id: str | None) -> None:
     """Re-evaluate automatic Guard tracking when ``/team`` switches mid-session.
 
-    Switching to an unselected team stops collection for subsequent turns;
-    switching to another selected team cleanly resets the auto-bound buffer
-    so records are never mixed across teams or orgs. Explicitly bound manual
-    work sessions (``.guard-work-scope.json``) retain their explicit binding.
+    Switching to an unselected team or detaching (``team_id=None`` -> explicit
+    ``""`` sentinel in ``_SESSION_TEAMS``) stops collection immediately and
+    discards any auto-bound buffer so records never leak to the previous org.
+    Explicitly bound manual work sessions (``.guard-work-scope.json``) retain
+    their explicit binding.
     """
 
     key = _buffer_key(config_dir, session_id)
     new_tid = str(team_id or "").strip()
     with _BUFFERS_LOCK:
-        if new_tid:
-            _SESSION_TEAMS[key] = new_tid
-        else:
-            _SESSION_TEAMS.pop(key, None)
+        _SESSION_TEAMS[key] = new_tid
         buf = _BUFFERS.get(key)
         if buf is not None and buf.auto_bound and buf.team_id != new_tid:
             buf.clear()
@@ -550,17 +570,41 @@ def is_session_guard_eligible(
     *,
     team_id: str | None = None,
 ) -> bool:
-    """True when ``session_id`` is an eligible Guard work session (explicit or auto-bound)."""
+    """True when ``session_id`` is an eligible Guard work session (explicit or auto-bound).
+
+    Enforces the exact same live checks as :func:`_live_buffer_for` (B-2):
+    refuses sealed sessions, fails closed on corrupt/symlinked
+    ``.guard-work-scope.json`` (never falling through to auto-bound mode), and
+    verifies live ``WorkScopeStore.is_team_eligible`` + live consent + no
+    pending namespace reset.
+    """
 
     root = Path(config_dir)
     session_dir = root / "sessions" / session_id
     if not session_dir.is_dir() or session_dir.is_symlink():
         return False
+    if is_session_sealed(root, session_id):
+        return False
     if not _temp.guard_privacy_markers_absent(root, session_id, expected_session_dir=session_dir):
         return False
-    if read_work_binding(root, session_id) is not None:
-        return True
-    effective_team = team_id or _ACTIVE_TEAM.get() or _get_session_team(root, session_id)
+    if os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        binding = read_work_binding(root, session_id)
+        if binding is None:
+            return False
+        store = WorkScopeStore(root)
+        eligible, _gen, _name = store.is_team_eligible(
+            binding.account_id,
+            binding.tenant_id,
+            binding.team_id,
+            expected_policy_gen=binding.policy_gen,
+        )
+        if not eligible:
+            return False
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        if host.namespace_reset_pending():
+            return False
+        return any(c["tenant"] == binding.tenant_id for c in host.live_consents())
+    effective_team = _resolve_effective_team(root, session_id, team_id)
     return resolve_auto_work_destination(root, session_id, effective_team) is not None
 
 
@@ -586,7 +630,7 @@ def _live_buffer_for(
     key = _buffer_key(root, session_id)
     session_dir = root / "sessions" / session_id
     has_work_scope_file = os.path.lexists(session_dir / WORK_SCOPE_FILENAME)
-    effective_team = team_id or _ACTIVE_TEAM.get() or _get_session_team(root, session_id)
+    effective_team = _resolve_effective_team(root, session_id, team_id)
 
     # Fast-path O(1) bailout for non-Team and unshared sessions (MAJOR-7):
     # avoid opening SQLite stores or scanning TeamRegistry when no buffer, no
@@ -741,6 +785,9 @@ def discard_all_buffers(config_dir: Path | str | None = None) -> int:
             buf = _BUFFERS.pop(k)
             buf.clear()
             removed += 1
+        team_targets = [k for k in _SESSION_TEAMS if root_key is None or k[0] == root_key]
+        for k in team_targets:
+            _SESSION_TEAMS.pop(k, None)
     return removed
 
 
@@ -1370,14 +1417,18 @@ class WorkV2Uploader:
                     self._config_dir, row.session_id, expected_session_dir=sdir
                 )
                 # Explicitly bound manual work sessions (.guard-work-scope.json)
-                # MUST be sealed via Finish before uploading; seamless auto-bound
-                # selected-team sessions upload per settled turn without sealing
-                # (still strictly gated on privacy markers, live team selection,
-                # unpaused state, and policy_gen above).
-                explicit_binding = read_work_binding(self._config_dir, row.session_id)
-                if explicit_binding is not None:
+                # MUST be valid and sealed via Finish before uploading — even a
+                # corrupt or symlinked binding file fails closed (B-2) rather
+                # than falling through to auto-bound mode. Seamless auto-bound
+                # selected-team sessions (no binding file) upload per settled
+                # turn without sealing (still strictly gated on privacy markers,
+                # live team selection, unpaused state, and policy_gen above).
+                if os.path.lexists(sdir / WORK_SCOPE_FILENAME):
+                    explicit_binding = read_work_binding(self._config_dir, row.session_id)
                     ok_session = bool(
-                        ok_privacy and is_session_sealed(self._config_dir, row.session_id)
+                        ok_privacy
+                        and explicit_binding is not None
+                        and is_session_sealed(self._config_dir, row.session_id)
                     )
                 else:
                     ok_session = bool(ok_privacy)
@@ -1571,16 +1622,22 @@ def settle_auto_work_turn(
     """
 
     root = Path(config_dir)
-    # Explicit manual work sessions keep their Finish-gated lifecycle untouched.
-    if read_work_binding(root, session_id) is not None:
-        end_active_trace(
-            outcome=outcome,
-            config_dir=root,
-            session_id=session_id,
-            day=day,
-            enrichment=enrichment,
-            team_id=team_id,
-        )
+    session_dir = root / "sessions" / session_id
+    # Explicit manual work sessions keep their Finish-gated lifecycle untouched;
+    # a corrupt or symlinked .guard-work-scope.json fails closed (B-2) and NEVER
+    # falls through to auto-bound promotion.
+    if os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        if read_work_binding(root, session_id) is not None:
+            end_active_trace(
+                outcome=outcome,
+                config_dir=root,
+                session_id=session_id,
+                day=day,
+                enrichment=enrichment,
+                team_id=team_id,
+            )
+        else:
+            discard_session_buffer(root, session_id)
         return 0
 
     if not settled_normally:
@@ -1589,7 +1646,7 @@ def settle_auto_work_turn(
             buf.clear()
         return 0
 
-    effective_team = team_id or _ACTIVE_TEAM.get() or _get_session_team(root, session_id)
+    effective_team = _resolve_effective_team(root, session_id, team_id)
     if not effective_team:
         discard_session_buffer(root, session_id)
         return 0
@@ -1895,6 +1952,7 @@ __all__ = [
     "WorkV2Uploader",
     "active_work_session",
     "begin_active_trace",
+    "clear_session_team",
     "current_active_trace",
     "current_work_session",
     "discard_all_buffers",

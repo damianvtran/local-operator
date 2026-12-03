@@ -187,7 +187,7 @@ _TRACE_RECORD_KEYS: Final = _TRACE_RECORD_REQUIRED_KEYS | _TRACE_RECORD_OPTIONAL
 _TRACE_SPAN_REQUIRED_KEYS: Final = frozenset({"span_id", "kind", "offset_ms", "duration_ms"})
 _TRACE_SPAN_ALLOWED_KEYS: Final = _TRACE_SPAN_REQUIRED_KEYS | {"parent_span_id"}
 
-_SECRET_PREFIXES: Final = (
+_SEGMENT_SECRET_PREFIXES: Final = (
     "sk-",
     "ghp_",
     "gho_",
@@ -204,12 +204,16 @@ _SECRET_PREFIXES: Final = (
     "aiza",
     "rad_",
     "eyj",
-    "bearer ",
-    "basic ",
     "-----begin",
     "npm_",
     "pypi-",
     "hf_",
+)
+_HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
+_SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
+_SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
+_PATH_ROOT_SEGMENTS: Final = frozenset(
+    {"users", "home", "etc", "var", "tmp", "private", "root", "windows"}
 )
 
 #: Per family per batch. The decisions outbox can hold at most
@@ -343,8 +347,25 @@ def _looks_like_secret_or_path(value: str, *, allow_slash: bool = False) -> bool
         return True
     if not allow_slash and "/" in value:
         return True
-    if any(lower.startswith(prefix) for prefix in _SECRET_PREFIXES):
+    if allow_slash and "/" in value:
+        # Reject relative filesystem paths embedded in model_id (M-2):
+        # empty segments ("a//b", "a/"), dot-prefixed segments ("foo/.ssh",
+        # "bar/.env"), and common OS root segments ("users/alice/id_rsa",
+        # "etc/passwd", "home/bob/secrets").
+        parts = value.split("/")
+        if any(not part or part.startswith(".") for part in parts):
+            return True
+        if parts[0].lower() in _PATH_ROOT_SEGMENTS:
+            return True
+    if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
+        f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
+    ):
         return True
+    # Check issuer-prefixed tokens across EVERY segment split on common delimiters
+    # (M-2: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
+    for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
+        if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
+            return True
     # Check issuer-shaped credentials via the shared shape scrubber (stdlib-only).
     try:
         from local_operator.redaction_shapes import scrub_secrets
@@ -453,13 +474,13 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         if key == "effort":
             if isinstance(value, str):
                 norm = value.strip().lower()
-                if norm in TRACE_EFFORTS:
+                if norm and norm in TRACE_EFFORTS:
                     clean[key] = norm
             continue
         if key == "surface":
             if isinstance(value, str):
                 norm = value.strip().lower()
-                if norm in TRACE_SURFACES:
+                if norm and norm in TRACE_SURFACES:
                     clean[key] = norm
             continue
         if key == "estimated_usd_cost":
