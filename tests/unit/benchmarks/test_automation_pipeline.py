@@ -642,6 +642,8 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
         "exit_status",
         "tool_calls",
         "audit content_bytes",
+        "provider",
+        "turn provider",
     ):
         bundle = tmp_path / case
         shutil.copytree(reference, bundle)
@@ -654,7 +656,8 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
             old = hashlib.sha256(path.read_bytes()).hexdigest()
             lines = path.read_text().splitlines()
             if case != "primary statistics":
-                row = json.loads(lines[-1])
+                idx = 0 if "provider" in case else -1
+                row = json.loads(lines[idx])
                 cc = row["cc"]
                 if case == "score":
                     cc["score"]["completed"] = False
@@ -662,13 +665,18 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
                     cc["served_models"] = ["unrelated"]
                 elif case.startswith("modelUsage"):
                     cc["model_usage"]["inputTokens"] += 1
+                elif case == "provider":
+                    assert cc["model_usage"]["provider"] == "bedrock"
+                    cc["model_usage"]["provider"] = "anthropic"
+                elif case == "turn provider":
+                    cc["turns"][0]["provider"] = "anthropic"
                 elif case == "exit_status":
                     cc["exit_status"] = 1
                 elif case == "tool_calls":
                     cc["tool_calls"].pop()
                 else:
                     cc["audit"][0]["content_bytes"] += 1
-                lines[-1] = json.dumps(row)
+                lines[idx] = json.dumps(row)
                 path.write_text("\n".join(lines) + "\n")
             else:
                 summary = json.loads(path.read_text())
@@ -677,7 +685,8 @@ def test_reverify_reference_and_tampering(tmp_path: Path) -> None:
             manifest.write_text(
                 manifest.read_text().replace(old, hashlib.sha256(path.read_bytes()).hexdigest())
             )
-        verify(bundle, case if "mismatch" in case else case + " mismatch", 1)
+        expected = "provider" if case == "turn provider" else case
+        verify(bundle, expected if "mismatch" in expected else expected + " mismatch", 1)
 
 
 @pytest.mark.parametrize(
@@ -738,3 +747,46 @@ def test_lop_interpreter_precedence(tmp_path: Path) -> None:
     assert arms.probe_lop_version(exe, cwd, arms.isolated(home, opts)) == "0.0.9"
     with pytest.raises(RuntimeError, match="isolated SDK selected"):
         arms.run_lop_record(opts, home, cwd, tmp_path / "audit", "offline")
+
+
+def test_sdk_free_dry_run(tmp_path: Path) -> None:
+    import os
+
+    venv = tmp_path / "stock"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    python = venv / "bin/python"
+    env = dict(os.environ, PATH=str(python.parent), PYTHONPATH="")
+    probe = subprocess.check_output(
+        [
+            python,
+            "-I",
+            "-c",
+            "from importlib.util import find_spec; print(find_spec('local_operator'))",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+    )
+    assert probe.strip() == "None"
+    cmd = [str(python), "-m", "benchmarks.automation_pipeline.run"]
+    out = tmp_path / "mock"
+    # The runner needs git for source provenance, but neither client is on PATH.
+    import shutil
+
+    git = shutil.which("git")
+    assert git
+    (python.parent / "git").symlink_to(git)
+
+    def invoke(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*cmd, *args], cwd=arms.ROOT, text=True, capture_output=True, env=env, timeout=20
+        )
+
+    result = invoke("--dry-run", "--limit", "2", "--out", str(out))
+    assert result.returncode == 0, result.stderr
+    identity = json.loads((out / "summary.json").read_text())["run_identity"]
+    assert identity["lop_version"] is None and identity["claude_version"] is None
+    replay = invoke("--reverify", str(out))
+    assert replay.returncode == 0 and "Verified 2 measured pairs" in replay.stdout
+    explicit = invoke("--dry-run", "--lop-python", str(python), "--out", str(tmp_path / "explicit"))
+    assert explicit.returncode != 0 and "SDK version probe failed" in explicit.stderr

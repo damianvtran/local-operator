@@ -58,6 +58,10 @@ def reverify(bundle: Path) -> str:
 
     summary = json.loads((bundle / "summary.json").read_text())
     identity = summary["run_identity"]
+    if identity["mode"] == "live" and not (
+        isinstance(identity.get("lop_version"), str) and identity["lop_version"].strip()
+    ):
+        raise ValueError("missing live SDK version")
     check(identity, summary["meta"], "run identity")
     check(corpus_sha256(), identity["corpus_sha256"], "corpus hash")
     check(sha(PREFIX.encode()), identity["prefix_sha256"], "prefix hash")
@@ -86,6 +90,9 @@ def reverify(bundle: Path) -> str:
             if identity["mode"] not in ("offline", "dry_run", "live"):
                 raise ValueError("unknown receipt mode")
             if live:
+                for receipt in [*row["turns"], row.get("model_usage", {})]:
+                    if "provider" in receipt:
+                        check(identity["provider"], receipt["provider"], label + " provider")
                 models = row["served_models"]
                 if (
                     len(models) != len(row["turns"])
@@ -179,7 +186,7 @@ def main() -> int:
     p.add_argument("--limit", type=int, default=36)
     p.add_argument("--strata", default=",".join(STRATA))
     p.add_argument("--budget-usd", type=float, default=None)
-    p.add_argument("--lop-python", default=sys.executable)
+    p.add_argument("--lop-python")
     p.add_argument("--claude-bin", default=shutil.which("claude"))
     p.add_argument("--out", type=Path)
     p.add_argument(
@@ -242,6 +249,22 @@ def main() -> int:
                 raise ValueError("version check failed: " + Path(cmd[0]).name)
             return text.strip()
 
+        optional_sdk = o.dry_run and o.lop_python is None
+        o.lop_python = o.lop_python or sys.executable
+        # Check in the selected interpreter and isolated cwd, not in the kit process
+        # (where the checkout itself is importable). Only absence is optional:
+        # a present but broken SDK must still fail its normal version probe.
+        sdk_absent = (
+            optional_sdk
+            and version(
+                [
+                    o.lop_python,
+                    "-c",
+                    "import importlib.util as u; print(u.find_spec('local_operator') is None)",
+                ]
+            )
+            == "True"
+        )
         meta = dict(
             structured_output=o.structured_output,
             mode="offline" if o.dry_run else "live",
@@ -267,7 +290,7 @@ def main() -> int:
             ),
             rates=dict(zip(COMPONENTS, rates, strict=True)),
             cache_write_ttl_fallback=o.cache_write_ttl_fallback,
-            lop_version=probe_lop_version(o.lop_python, base, env),
+            lop_version=None if sdk_absent else probe_lop_version(o.lop_python, base, env),
             claude_version=version([o.claude_bin, "--version"]) if o.claude_bin else None,
         )
         with (out / "records.jsonl").open("x") as stream:

@@ -60,6 +60,8 @@ python -c 'import json; m=json.load(open("../catalog-version-check/summary.json"
 
 Use the same `--lop-python "$SDK" --claude-bin "$CC"` on the live command. The version probe and SDK worker both import the SDK from that interpreter before adding the checkout for benchmark code. Match the published corpus and prefix hashes to reproduce the workload, not the historical pre-`--reverify` runner hash.
 
+A plain `--dry-run` needs neither client installed: an absent SDK or Claude Code executable is recorded as a null version. Explicit `--lop-python` and `--claude-bin` selections still require a successful version probe, including during a dry run.
+
 The following commands **spend money**. Set credentials outside the command line. For the Anthropic API, export `ANTHROPIC_API_KEY`; for Bedrock, use a working AWS credential chain with model invocation permissions. With an SSO profile, sign in before the run. Without an explicit AWS access key, each isolated Bedrock home links only the existing `.aws/sso` and `.aws/cli` cache directories, so normal SDK token refresh can update those shared caches. The rest of the AWS directory is not linked.
 
 ```sh
