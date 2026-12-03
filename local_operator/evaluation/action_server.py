@@ -97,6 +97,10 @@ DEFAULT_CALL_TIMEOUT_S: float | None = None
 
 _TEXT = "text"
 _IMAGE = "image"
+_CAPTURE_CLAIM = "capture_claim"
+#: Upper bound matching ``CapturedFrame`` in ``harness/types.py`` so every
+#: claim forwarded across the wire is guaranteed valid at the MCP bridge.
+_MAX_CAPTURE_ID_LENGTH = 256
 
 #: The remote command tool. Generic by construction: any adapter that can run
 #: a shell command on its target can back it, so nothing here names a
@@ -308,6 +312,24 @@ def _decode_object(line: bytes, what: str) -> dict[str, Any]:
     return payload
 
 
+def _validate_capture_claim(claim: Any) -> None:
+    """Validate an optional image capture claim on the UNIX socket wire."""
+
+    if not isinstance(claim, dict):
+        raise ValueError("image capture_claim must be a JSON object")
+    stream_id = claim.get("stream_id")
+    revision_id = claim.get("revision_id")
+    if (
+        not isinstance(stream_id, str)
+        or not (1 <= len(stream_id) <= _MAX_CAPTURE_ID_LENGTH)
+        or not isinstance(revision_id, str)
+        or not (1 <= len(revision_id) <= _MAX_CAPTURE_ID_LENGTH)
+    ):
+        raise ValueError(
+            "image capture_claim must carry bounded non-empty 'stream_id' and 'revision_id'"
+        )
+
+
 def _block_to_wire(block: Any) -> dict[str, Any]:
     """One content block on the wire. Harness blocks are read by attribute."""
 
@@ -319,10 +341,35 @@ def _block_to_wire(block: Any) -> dict[str, Any]:
         if isinstance(block, Mapping):
             data = block.get("data")
             mime_type = block.get("mime_type") or block.get("mimeType")
+            raw_claim = block.get(_CAPTURE_CLAIM)
         else:
             data = block.data
             mime_type = block.mime_type
-        return {"type": _IMAGE, "data": data or "", "mime_type": mime_type or "image/png"}
+            raw_claim = getattr(block, _CAPTURE_CLAIM, None)
+            if raw_claim is None:
+                captured = getattr(block, "captured_frame", None)
+                if captured is not None:
+                    raw_claim = {
+                        "stream_id": captured.stream_id,
+                        "revision_id": captured.revision_id,
+                    }
+        wire: dict[str, Any] = {
+            "type": _IMAGE,
+            "data": data or "",
+            "mime_type": mime_type or "image/png",
+        }
+        if raw_claim is not None:
+            if not isinstance(raw_claim, Mapping):
+                raise ValueError("image capture_claim must be a JSON object")
+            # Forward ONLY the producer's stream/revision claim; producer_scope
+            # is stamped by the harness at the MCP bridge, never by the wire.
+            claim = {
+                "stream_id": raw_claim.get("stream_id"),
+                "revision_id": raw_claim.get("revision_id"),
+            }
+            _validate_capture_claim(claim)
+            wire[_CAPTURE_CLAIM] = claim
+        return wire
     raise ValueError(f"unsupported content block type {block_type!r}")
 
 
@@ -334,6 +381,8 @@ def _validate_wire_block(block: Any) -> None:
     if block["type"] == _IMAGE:
         if not isinstance(block.get("data"), str) or not isinstance(block.get("mime_type"), str):
             raise ValueError("image block must carry base64 'data' and 'mime_type'")
+        if block.get(_CAPTURE_CLAIM) is not None:
+            _validate_capture_claim(block[_CAPTURE_CLAIM])
 
 
 async def forward_call(
@@ -490,9 +539,31 @@ def _to_mcp_result(blocks: Sequence[Any], *, is_error: bool):
         if block["type"] == _TEXT:
             content.append(types.TextContent(type=_TEXT, text=block["text"]))
         else:
-            content.append(
-                types.ImageContent(type=_IMAGE, data=block["data"], mime_type=block["mime_type"])
-            )
+            raw_claim = block.get(_CAPTURE_CLAIM)
+            if raw_claim is not None:
+                from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY
+
+                claim = dict(raw_claim) if isinstance(raw_claim, Mapping) else raw_claim
+                _validate_capture_claim(claim)
+                content.append(
+                    types.ImageContent(
+                        type=_IMAGE,
+                        data=block["data"],
+                        mime_type=block["mime_type"],
+                        _meta={
+                            CAPTURE_CLAIM_META_KEY: {
+                                "stream_id": claim["stream_id"],
+                                "revision_id": claim["revision_id"],
+                            }
+                        },
+                    )
+                )
+            else:
+                content.append(
+                    types.ImageContent(
+                        type=_IMAGE, data=block["data"], mime_type=block["mime_type"]
+                    )
+                )
     return types.CallToolResult(content=content, is_error=is_error)
 
 

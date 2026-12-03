@@ -209,3 +209,107 @@ async def test_the_sweep_is_journalled_for_resume(tmp_path):
     assert notices and STALE_FRAME_NOTICE in notices[0]
     assert "Image /shots/0.png" in notices[0]
     await session.dispose()
+
+
+def _mcp_screen_capture(
+    call_id: str,
+    *,
+    stream_id: str = "screen",
+    revision_id: str = "obs-0",
+    is_error: bool = False,
+) -> Message:
+    from local_operator.harness.types import CapturedFrame
+
+    return Message.tool_result(
+        ToolResult(
+            tool_call_id=call_id,
+            tool_name="mcp__episode_actions_apply_actions",
+            content=[
+                TextContent(text=f"Step: {revision_id}\nObservation ID: {revision_id}"),
+                ImageContent(
+                    data="aGVsbG8=",
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        stream_id=stream_id,
+                        revision_id=revision_id,
+                        producer_scope="mcp:sess:episode-actions:apply_actions",
+                    ),
+                ),
+            ],
+            is_error=is_error,
+        )
+    )
+
+
+def test_history_gate_accepts_non_error_captured_frames_without_browser():
+    from local_operator.session.session import _history_captured_browser_views
+
+    assert _history_captured_browser_views([_image_read("r0", "/shots/0.png")]) is False
+    assert _history_captured_browser_views([_mcp_screen_capture("m0", is_error=True)]) is False
+    assert _history_captured_browser_views([_mcp_screen_capture("m1")]) is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_captured_frame_session_sweeps_only_superseded_captures(tmp_path):
+    """MCP screen captures trigger the session sweep without any ``browser`` tool,
+    reclaiming superseded captures while protecting unstamped ``read`` images and
+    every stream's latest frame."""
+    session = make_session(tmp_path)
+    read_doc = _image_read("r0", "/docs/reference.png")
+    cam2_latest = _mcp_screen_capture("cam2-0", stream_id="cam2", revision_id="c0")
+    screens = [_mcp_screen_capture(f"m{i}", revision_id=f"obs-{i}") for i in range(4)]
+    session._context.messages.extend(
+        [
+            read_doc,
+            Message.assistant("inspected doc"),
+            cam2_latest,
+            Message.assistant("checked cam2"),
+            screens[0],
+            Message.assistant("step 0"),
+            screens[1],
+            Message.assistant("step 1"),
+            screens[2],
+            Message.assistant("step 2"),
+            screens[3],
+            Message.assistant("step 3"),
+        ]
+    )
+
+    outcome = await session._plan_compaction(respect_threshold=True)
+
+    assert getattr(outcome, "ran", None) is False
+    # Oldest two screen captures are blanked and journalled.
+    for stale in screens[:2]:
+        assert not any(isinstance(block, ImageContent) for block in stale.content)
+        assert STALE_FRAME_NOTICE in stale.text
+        assert (stale.provider_payload or {}).get("pruned") is True
+    # Unstamped read image, cam2's latest frame, and newest 2 screen frames survive.
+    for survivor in (read_doc, cam2_latest, screens[2], screens[3]):
+        assert any(isinstance(block, ImageContent) for block in survivor.content)
+        assert (survivor.provider_payload or {}).get("pruned") is None
+
+    pruned_targets = {
+        entry.payload["target"] for entry in session._transcript.entries() if entry.type == "prune"
+    }
+    assert screens[0].id in pruned_targets
+    assert screens[1].id in pruned_targets
+    assert read_doc.id not in pruned_targets
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_saver_frontier_captured_frame_does_not_sweep_unannotated_tail(tmp_path, monkeypatch):
+    """An annotated capture frozen BEFORE the Saver frontier must not flip an
+    unannotated ``read`` tail after the frontier into legacy every-image mode."""
+    session = make_session(tmp_path)
+    frozen_capture = _mcp_screen_capture("m0", revision_id="obs-0")
+    tail_reads = [_image_read(f"r{i}", f"/docs/{i}.png") for i in range(4)]
+    session._context.messages.extend([frozen_capture, *tail_reads])
+    monkeypatch.setattr(session, "_saver_frontier", lambda _history: 1)
+
+    await session._plan_compaction(respect_threshold=True)
+
+    for read_msg in tail_reads:
+        assert any(isinstance(block, ImageContent) for block in read_msg.content)
+        assert (read_msg.provider_payload or {}).get("pruned") is None
+    await session.dispose()

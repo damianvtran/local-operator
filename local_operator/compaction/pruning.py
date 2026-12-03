@@ -994,13 +994,60 @@ def _sent_prefix_end(messages: Sequence[Message]) -> int:
     return 0
 
 
-def _frame_victims(messages: Sequence[Message], keep_recent_frames: int) -> list[int]:
+class _UnsetType:
+    """Sentinel distinguishing an omitted ``reclaimable`` arg from ``None``."""
+
+
+_UNSET = _UnsetType()
+
+
+def _reclaimable_frame_positions(
+    messages: Sequence[Message],
+) -> frozenset[tuple[int, int]] | None:
+    """Superseded capture coordinates in ``messages``, or ``None`` for legacy mode.
+
+    WHY THIS SPLIT EXISTS. Legacy browser-only sessions capture screenshots
+    through ``browser`` (writing a file) and load the pixels through ``read``
+    with ``captured_frame=None``; when NO image anywhere in ``messages`` carries
+    capture provenance, returning ``None`` preserves the exact legacy
+    every-image contract. The moment any image carries ``captured_frame``
+    provenance (e.g. MCP screen-capture streams), sweeping narrows to
+    :func:`partition_captures`'s ``reclaimable`` set: unstamped tool/user
+    images (such as ``read`` on a PNG) and every stream's latest capture
+    remain PROTECTED.
+    """
+    has_annotated = any(
+        isinstance(block, ImageContent) and block.captured_frame is not None
+        for message in messages
+        for block in message.content
+    )
+    if not has_annotated:
+        return None
+    partition = partition_captures(messages)
+    return frozenset(
+        (capture.message_index, capture.content_index) for capture in partition.reclaimable
+    )
+
+
+def _frame_victims(
+    messages: Sequence[Message],
+    keep_recent_frames: int,
+    *,
+    reclaimable: Collection[tuple[int, int]] | None | _UnsetType = _UNSET,
+) -> list[int]:
     """Indices :func:`prune_stale_frames_in_place` may blank, guards aside.
 
     One definition shared by the sweep and the batch-flush ceiling (through
     :func:`stale_set`), so the ceiling counts exactly what a flush would free.
     """
-    after, _ = prune_stale_frames(messages, keep_recent_frames=keep_recent_frames)
+    resolved_reclaimable: Collection[tuple[int, int]] | None = (
+        _reclaimable_frame_positions(messages)
+        if isinstance(reclaimable, _UnsetType)
+        else reclaimable
+    )
+    after, _ = prune_stale_frames(
+        messages, keep_recent_frames=keep_recent_frames, reclaimable=resolved_reclaimable
+    )
     victims: list[int] = []
     for index in range(len(messages)):
         if after[index] is messages[index]:
@@ -1031,12 +1078,16 @@ class StaleSet:
     R2-m3).
 
     ``frames`` are stale-frame candidates (empty unless the session captured
-    browser views: the sweep's own gate). ``reads`` are superseded tool
-    results, text or image, which every session can own.
+    browser/screen views: the sweep's own gate). ``reads`` are superseded tool
+    results, text or image, which every session can own. ``reclaimable_frames``
+    narrows which image coordinates in ``frames`` are reclaimable when the
+    history carries ``captured_frame`` provenance (``None`` in legacy
+    unannotated browser mode).
     """
 
     frames: tuple[int, ...] = ()
     reads: tuple[int, ...] = ()
+    reclaimable_frames: frozenset[tuple[int, int]] | None = None
 
     def indices(self) -> list[int]:
         """Every candidate once, in history order."""
@@ -1052,17 +1103,24 @@ def stale_set(
     """The stale candidates in ``messages``, guards aside (see :class:`StaleSet`).
 
     ``frames=False`` skips the frame walk: a session that never captured a
-    browser view has no frame sweep, so its stale frames are not candidates.
-    Superseded reads use the same predicate :func:`prune_tool_outputs`
+    browser or screen view has no frame sweep, so its stale frames are not
+    candidates. Superseded reads use the same predicate :func:`prune_tool_outputs`
     blanks by, and the same token floor.
     """
-    frame_victims = _frame_victims(messages, keep_recent_frames) if frames else []
+    reclaimable = _reclaimable_frame_positions(messages) if frames else None
+    frame_victims = (
+        _frame_victims(messages, keep_recent_frames, reclaimable=reclaimable) if frames else []
+    )
     reads = [
         index
         for index in _superseded_indices(messages)
         if estimate_tokens(messages[index]) >= MIN_PRUNE_TOKENS
     ]
-    return StaleSet(frames=tuple(frame_victims), reads=tuple(reads))
+    return StaleSet(
+        frames=tuple(frame_victims),
+        reads=tuple(reads),
+        reclaimable_frames=reclaimable,
+    )
 
 
 def provider_image_limit(context_window: int | None) -> int:
@@ -1110,12 +1168,20 @@ def stale_flush_due(
     """
     if stale is None:
         stale = stale_set(messages, keep_recent_frames=keep_recent_frames)
-    victims = [messages[index] for index in stale.indices()]
-    if not victims:
+    victim_indices = stale.indices()
+    if not victim_indices:
         return False
-    stale_images = sum(
-        1 for message in victims for block in message.content if isinstance(block, ImageContent)
-    )
+    victims = [messages[index] for index in victim_indices]
+    read_indices = set(stale.reads)
+    reclaimable = stale.reclaimable_frames
+    stale_images = 0
+    for index in victim_indices:
+        message = messages[index]
+        for position, block in enumerate(message.content):
+            if not isinstance(block, ImageContent):
+                continue
+            if index in read_indices or reclaimable is None or (index, position) in reclaimable:
+                stale_images += 1
     if stale_images >= STALE_FLUSH_MAX_FRAMES:
         return True
     if stale_images:
@@ -1132,7 +1198,25 @@ def stale_flush_due(
         if images >= image_ceiling:
             return True
     if wire_bytes_trigger > 0:
-        if estimate_wire_bytes(victims) >= STALE_FLUSH_WIRE_TRIGGER_SHARE * wire_bytes_trigger:
+        if reclaimable is None:
+            wire_victims = victims
+        else:
+            wire_victims = []
+            for index in victim_indices:
+                message = messages[index]
+                if index in read_indices:
+                    wire_victims.append(message)
+                else:
+                    reclaimable_blocks: list[Content] = [
+                        block
+                        for position, block in enumerate(message.content)
+                        if isinstance(block, ImageContent) and (index, position) in reclaimable
+                    ]
+                    if reclaimable_blocks:
+                        wire_victims.append(
+                            message.model_copy(update={"content": reclaimable_blocks})
+                        )
+        if estimate_wire_bytes(wire_victims) >= STALE_FLUSH_WIRE_TRIGGER_SHARE * wire_bytes_trigger:
             return True
     text_bytes = sum(
         len(block.text.encode("utf-8"))
@@ -1466,8 +1550,13 @@ def prune_tool_outputs(
     return list(messages), changed
 
 
-def _blank_frames(message: Message) -> int:
-    """Fold ``message``'s image blocks into :data:`STALE_FRAME_NOTICE`.
+def _blank_frames(
+    message: Message,
+    *,
+    index: int = 0,
+    reclaimable: Collection[tuple[int, int]] | None = None,
+) -> int:
+    """Fold ``message``'s reclaimable image blocks into :data:`STALE_FRAME_NOTICE`.
 
     In place, like :func:`prune_tool_outputs` blanks tool outputs — the session
     owns its messages, and its prune journal persists the blanking by the
@@ -1475,19 +1564,55 @@ def _blank_frames(message: Message) -> int:
     file it came from, so the model can re-read pixels that are gone), and
     images fold to ONE notice: a message that carried three views of a surface
     reads as "a screenshot was here", not as three lines of the same
-    boilerplate. The whole content collapses to a single text block because
-    the journal replays ``message.text`` as one block (``append_prune`` →
-    ``_pruned_entry``); keeping the original text blocks and appending a notice
-    would make a resumed context differ in block structure from the live one.
+    boilerplate. When every image in ``message`` is reclaimable (the universal
+    single-frame and legacy browser cases), the whole content collapses to a
+    single text block because the journal replays ``message.text`` as one block
+    (``append_prune`` → ``_pruned_entry``); keeping the original text blocks and
+    appending a notice would make a resumed context differ in block structure
+    from the live one.
+
+    When ``reclaimable`` is given and ``message`` ALSO contains protected image
+    blocks (unstamped images or a stream's latest capture), ONLY the reclaimable
+    image blocks are replaced via :func:`_without_frames`, protected images stay
+    untouched, and ``pruned: True`` is NOT stamped (a text-only prune journal
+    row would drop surviving protected images on resume, and keeping it unmarked
+    lets a surviving latest-stream capture become reclaimable once superseded).
     Returns the number of image blocks replaced.
     """
-    dropped = sum(1 for block in message.content if isinstance(block, ImageContent))
-    text = "".join(
-        block.text for block in message.content if isinstance(block, TextContent)
-    ).strip()
-    folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
-    message.content = [TextContent(text=folded)]
-    message.provider_payload = {**_payload_of(message), "pruned": True}
+    if reclaimable is None:
+        dropped = sum(1 for block in message.content if isinstance(block, ImageContent))
+        if dropped == 0:
+            return 0
+        text = "".join(
+            block.text for block in message.content if isinstance(block, TextContent)
+        ).strip()
+        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        message.content = [TextContent(text=folded)]
+        message.provider_payload = {**_payload_of(message), "pruned": True}
+        invalidate_message_cache(message)
+        return dropped
+
+    dropped = 0
+    protected_images = 0
+    for position, block in enumerate(message.content):
+        if isinstance(block, ImageContent):
+            if (index, position) in reclaimable:
+                dropped += 1
+            else:
+                protected_images += 1
+    if dropped == 0:
+        return 0
+    if protected_images == 0:
+        text = "".join(
+            block.text for block in message.content if isinstance(block, TextContent)
+        ).strip()
+        folded = f"{text}\n{STALE_FRAME_NOTICE}" if text else STALE_FRAME_NOTICE
+        message.content = [TextContent(text=folded)]
+        message.provider_payload = {**_payload_of(message), "pruned": True}
+        invalidate_message_cache(message)
+        return dropped
+
+    message.content = _without_frames(message.content, index=index, reclaimable=reclaimable)
     invalidate_message_cache(message)
     return dropped
 
@@ -1501,6 +1626,7 @@ def prune_stale_frames_in_place(
     idle_flush_ms: int = IDLE_FLUSH_MS,
     flush: bool = False,
     victims: Sequence[int] | None = None,
+    reclaimable: Collection[tuple[int, int]] | None | _UnsetType = _UNSET,
 ) -> int:
     """Blank stale frames in place — the session-side sibling of
     :func:`prune_stale_frames`.
@@ -1522,6 +1648,12 @@ def prune_stale_frames_in_place(
       supersedes one, it has usually been sent, so frames leave in batches:
       at an idle flush, at a batch flush, or by compaction.
 
+    When ``messages`` carries ``captured_frame`` provenance on any image (e.g.
+    MCP screen captures), victim selection and blanking narrow automatically to
+    :func:`partition_captures`'s ``reclaimable`` set so unstamped images (such
+    as ``read`` on a PNG) and each stream's latest capture remain protected.
+    Legacy unannotated browser histories keep the exact pre-existing contract.
+
     Two deliberate narrowings vs the runner's primitive, each the reason this
     sibling exists. Only TOOL-result frames are candidates: the runner's
     history has no user-authored frames, while a session does, and blanking a
@@ -1541,11 +1673,16 @@ def prune_stale_frames_in_place(
     """
     if not messages:
         return 0
+    resolved_reclaimable: Collection[tuple[int, int]] | None = (
+        _reclaimable_frame_positions(messages)
+        if isinstance(reclaimable, _UnsetType)
+        else reclaimable
+    )
     # Victim selection IS the module's retention rule, read off the primitive
     # so "recent" has one definition, and shared with the batch-flush ceiling
     # so the ceiling counts exactly what a flush frees.
     if victims is None:
-        victims = _frame_victims(messages, keep_recent_frames)
+        victims = _frame_victims(messages, keep_recent_frames, reclaimable=resolved_reclaimable)
     if not victims:
         return 0
     idle = flush or (now_ms - last_activity_ms) >= idle_flush_ms
@@ -1553,11 +1690,13 @@ def prune_stale_frames_in_place(
     dropped = 0
     for index in victims:
         message = messages[index]
+        if _is_pruned(message):
+            continue
         if not idle and index < sent_end:
             # Already sent: a live cache entry may cover it. Leave the frame
             # for the idle flush, the batch flush, or compaction.
             continue
-        dropped += _blank_frames(message)
+        dropped += _blank_frames(message, index=index, reclaimable=resolved_reclaimable)
     return dropped
 
 

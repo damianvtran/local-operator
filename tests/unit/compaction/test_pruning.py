@@ -1113,3 +1113,201 @@ def test_superseded_text_reads_flush_at_the_text_ceiling():
     assert stale_flush_due(at, context_window=200_000) is True
     # Precomputed and computed agree (the session passes the former).
     assert stale_flush_due(at, stale=stale_set(at, frames=False)) is True
+
+
+def _mcp_capture(
+    call_id: str,
+    *,
+    stream_id: str = "screen",
+    revision_id: str = "obs-1",
+    producer_scope: str = "mcp:sess:episode-actions:apply_actions",
+    data: str = "aGVsbG8=",
+) -> Message:
+    return Message(
+        role="tool",
+        tool_call_id=call_id,
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[
+            TextContent(text=f"Observation ID: {revision_id}"),
+            ImageContent(
+                data=data,
+                mime_type="image/png",
+                captured_frame=CapturedFrame(
+                    stream_id=stream_id,
+                    revision_id=revision_id,
+                    producer_scope=producer_scope,
+                ),
+            ),
+        ],
+    )
+
+
+def test_annotated_capture_sweep_protects_unstamped_reads_user_pastes_and_latest_streams():
+    """In a history with ``captured_frame`` provenance, only superseded captures
+    outside ``keep_recent_frames`` are reclaimed; unstamped ``read`` images,
+    user uploads, and every stream's latest capture stay PROTECTED."""
+    from local_operator.compaction.pruning import stale_set
+
+    user_paste = Message.user(
+        "reference", images=[ImageContent(data="dXNlcg==", mime_type="image/png")]
+    )
+    unstamped_read = _frame("/docs/diagram.png")
+    cam2_latest = _mcp_capture("cam2-1", stream_id="cam2", revision_id="c1")
+    screens = [_mcp_capture(f"s-{i}", stream_id="screen", revision_id=f"obs-{i}") for i in range(4)]
+    messages = [user_paste, unstamped_read, cam2_latest, *screens]
+
+    stale = stale_set(messages, frames=True)
+    # Only screens[0] and screens[1] are superseded AND outside keep_recent_frames=2.
+    assert stale.frames == (3, 4)
+
+    dropped = prune_stale_frames_in_place(
+        messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True, victims=stale.frames
+    )
+    assert dropped == 2
+    for victim in screens[:2]:
+        assert not any(isinstance(b, ImageContent) for b in victim.content)
+        assert STALE_FRAME_NOTICE in victim.text
+        assert (victim.provider_payload or {}).get("pruned") is True
+    for survivor in (user_paste, unstamped_read, cam2_latest, screens[2], screens[3]):
+        assert any(isinstance(b, ImageContent) for b in survivor.content)
+        assert (survivor.provider_payload or {}).get("pruned") is None
+
+
+def test_mixed_message_blanks_only_reclaimable_capture_and_protects_sibling_images():
+    """A tool result carrying BOTH a superseded capture and a protected image
+    blanks only the reclaimable block, keeping the protected sibling intact."""
+    protected_unstamped = ImageContent(data="cHJvdGVjdGVk", mime_type="image/png")
+    cam2_rev1 = ImageContent(
+        data="Y2FtMi0x",
+        mime_type="image/png",
+        captured_frame=CapturedFrame(
+            stream_id="cam2",
+            revision_id="c1",
+            producer_scope="mcp:sess:episode-actions:apply_actions",
+        ),
+    )
+    screen_rev0 = ImageContent(
+        data="c2NyZWVuLTA=",
+        mime_type="image/png",
+        captured_frame=CapturedFrame(
+            stream_id="screen",
+            revision_id="obs-0",
+            producer_scope="mcp:sess:episode-actions:apply_actions",
+        ),
+    )
+    mixed_with_unstamped = Message(
+        role="tool",
+        tool_call_id="call-mixed-unstamped",
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[TextContent(text="mixed"), screen_rev0, protected_unstamped],
+    )
+    mixed_with_cam2 = Message(
+        role="tool",
+        tool_call_id="call-mixed-cam2",
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[
+            TextContent(text="dual"),
+            ImageContent(
+                data="c2NyZWVuLTE=",
+                mime_type="image/png",
+                captured_frame=CapturedFrame(
+                    stream_id="screen",
+                    revision_id="obs-1",
+                    producer_scope="mcp:sess:episode-actions:apply_actions",
+                ),
+            ),
+            cam2_rev1,
+        ],
+    )
+    newer = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(2, 5)]
+    messages = [mixed_with_unstamped, mixed_with_cam2, *newer]
+
+    dropped = prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True)
+    # screen_rev0, screen_rev1, and obs-2 were reclaimed; obs-3 and obs-4 stay in keep_recent=2.
+    assert dropped == 3
+
+    # Unstamped sibling survives intact and is NOT marked ``pruned: True`` so text-only
+    # prune replay cannot drop it on resume.
+    remaining_unstamped = [b for b in mixed_with_unstamped.content if isinstance(b, ImageContent)]
+    assert remaining_unstamped == [protected_unstamped]
+    assert any(
+        isinstance(b, TextContent) and STALE_FRAME_NOTICE in b.text
+        for b in mixed_with_unstamped.content
+    )
+    assert (mixed_with_unstamped.provider_payload or {}).get("pruned") is None
+
+    # Second sweep is idempotent when nothing new is superseded.
+    assert (
+        prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True) == 0
+    )
+
+    # Once cam2 gets a newer capture later, cam2_rev1 becomes reclaimable and mixed_with_cam2
+    # folds cleanly with ``pruned: True``.
+    messages.extend(
+        [
+            _mcp_capture("cam2-2", stream_id="cam2", revision_id="c2"),
+            _mcp_capture("s-5", revision_id="obs-5"),
+        ]
+    )
+    dropped_second = prune_stale_frames_in_place(
+        messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True
+    )
+    assert dropped_second >= 1
+    assert not any(isinstance(b, ImageContent) for b in mixed_with_cam2.content)
+    assert (mixed_with_cam2.provider_payload or {}).get("pruned") is True
+    # Unstamped image in mixed_with_unstamped STILL survives.
+    assert [b for b in mixed_with_unstamped.content if isinstance(b, ImageContent)] == [
+        protected_unstamped
+    ]
+
+
+def test_stale_flush_due_counts_only_reclaimable_captures_not_protected_images():
+    """Protected unstamped images neither pad the stale-frame count nor wire bytes."""
+    unstamped = [_frame(f"/docs/doc-{i}.png") for i in range(5)]
+    # 7 superseded captures + 2 kept = 9 captures (under STALE_FLUSH_MAX_FRAMES = 8).
+    captures = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(9)]
+    assert stale_flush_due(unstamped + captures, context_window=1_000_000) is False
+
+    # Adding an 8th superseded capture crosses STALE_FLUSH_MAX_FRAMES.
+    captures.append(_mcp_capture("s-9", revision_id="obs-9"))
+    assert stale_flush_due(unstamped + captures, context_window=1_000_000) is True
+
+    # A mixed message with a huge protected unstamped sibling and a tiny reclaimable capture
+    # must NOT falsely trip the wire-byte ceiling on the protected sibling's bytes.
+    mixed = Message(
+        role="tool",
+        tool_call_id="call-huge-protected",
+        tool_name="mcp__episode_actions_apply_actions",
+        content=[
+            TextContent(text="mixed"),
+            ImageContent(
+                data="dGlueQ==",
+                mime_type="image/png",
+                captured_frame=CapturedFrame(
+                    stream_id="screen",
+                    revision_id="obs-0",
+                    producer_scope="mcp:sess:episode-actions:apply_actions",
+                ),
+            ),
+            ImageContent(data="A" * 5_000_000, mime_type="image/png"),
+        ],
+    )
+    tail = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(1, 4)]
+    assert (
+        stale_flush_due(
+            [mixed, *tail],
+            context_window=1_000_000,
+            wire_bytes_trigger=16_000_000,
+        )
+        is False
+    )
+
+
+def test_error_captured_frame_is_never_swept():
+    """An error tool result carrying a ``captured_frame`` stays protected."""
+    failed = _mcp_capture("err-0", revision_id="obs-0")
+    failed.is_error = True
+    messages = [failed, *(_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(1, 5))]
+    dropped = prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True)
+    assert dropped == 2  # obs-1 and obs-2 reclaimed; err-0, obs-3, obs-4 survive
+    assert any(isinstance(b, ImageContent) for b in failed.content)
