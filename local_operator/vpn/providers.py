@@ -52,8 +52,83 @@ INTERNAL_ERROR_MESSAGES: dict[str, str] = {
     "cli_failed": "AWS VPN Client CLI returned an error",
 }
 
+#: Verified AWS VPN Client 6.3.3 ``MSG_*`` error keys -> allowlisted codes.
+_AWS_MSG_KEY_MAP: dict[str, str] = {
+    "MSG_PROFILE_ALREADY_CONNECTED": "ProfileAlreadyConnected",
+    "MSG_PROFILE_NOT_FOUND": "ProfileNotFound",
+    "MSG_CONNECTION_IN_PROGRESS": "ConnectionInProgress",
+    "MSG_SAML_CALLBACK_PORT_UNAVAILABLE": "SamlCallbackPortUnavailable",
+    "MSG_ROUTE_CONFLICT": "RouteConflict",
+    "MSG_MAX_CONNECTIONS_REACHED": "MaxConnectionsReached",
+    "MSG_AUTH_FAILED": "AuthFailed",
+    "MSG_AUTH_TIMEOUT": "AuthTimeout",
+    "MSG_SAML_ASSERTION_TOO_LARGE": "SamlAssertionTooLarge",
+    "MSG_CONNECT_RETRY_MAX_EXCEEDED": "ConnectRetryMaxExceeded",
+    "MSG_SESSION_TIMEOUT": "SessionTimeout",
+    "MSG_VALIDATION_ERROR": "ValidationError",
+}
+
 _AWS_ERROR_TOKEN_RE = re.compile(
     r"\b(" + "|".join(re.escape(code) for code in AWS_ERROR_MESSAGES) + r")\b"
+)
+_AWS_MSG_KEY_RE = re.compile(
+    r"\b(" + "|".join(re.escape(key) for key in _AWS_MSG_KEY_MAP) + r")\b",
+    re.IGNORECASE,
+)
+
+#: Verified AWS VPN Client 6.3.3 stderr JSON English messages -> allowlisted codes.
+#: Patterns are anchored at the start of the candidate string/line so profile
+#: names, URLs, or tokens interpolated later cannot hijack classification.
+_AWS_ENGLISH_MESSAGE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^already connected to profile\b", re.IGNORECASE), "ProfileAlreadyConnected"),
+    (re.compile(r"^profile not found\b", re.IGNORECASE), "ProfileNotFound"),
+    (
+        re.compile(
+            r"^cannot connect while (?:[^\r\n]{0,200}\s)?connection is being established\b",
+            re.IGNORECASE,
+        ),
+        "ConnectionInProgress",
+    ),
+    (
+        re.compile(
+            r"^the authentication flow could not be initiated\.\s*"
+            r"a required network resource is unavailable\b",
+            re.IGNORECASE,
+        ),
+        "SamlCallbackPortUnavailable",
+    ),
+    (
+        re.compile(
+            r"^cannot connect because network routes conflict with another profile\b",
+            re.IGNORECASE,
+        ),
+        "RouteConflict",
+    ),
+    (
+        re.compile(r"^the maximum number of connected profiles is\b", re.IGNORECASE),
+        "MaxConnectionsReached",
+    ),
+    (re.compile(r"^the provided credentials are incorrect\b", re.IGNORECASE), "AuthFailed"),
+    (re.compile(r"^the connection session has timed out\b", re.IGNORECASE), "AuthTimeout"),
+    (
+        re.compile(
+            r"^the authentication credentials exceed the maximum supported size\b",
+            re.IGNORECASE,
+        ),
+        "SamlAssertionTooLarge",
+    ),
+    (
+        re.compile(
+            r"^connection failed after reaching the maximum number of reconnection attempts\b",
+            re.IGNORECASE,
+        ),
+        "ConnectRetryMaxExceeded",
+    ),
+    (
+        re.compile(r"^the maximum connection duration has been reached\b", re.IGNORECASE),
+        "SessionTimeout",
+    ),
+    (re.compile(r"^input validation failed\b", re.IGNORECASE), "ValidationError"),
 )
 _SAFE_STATUS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,47}$")
 _MAX_ISO_TIMESTAMP_LEN = 64
@@ -88,6 +163,32 @@ def _normalize_iso_timestamp(value: Any) -> str | None:
     return parsed.isoformat()
 
 
+def _classify_aws_candidate(candidate: str) -> tuple[str, str] | None:
+    """Match one vendor error string to ``(allowlisted_code, static_message)`` ONLY."""
+    stripped = candidate.strip()
+    if not stripped:
+        return None
+    if stripped in AWS_ERROR_MESSAGES:
+        return stripped, AWS_ERROR_MESSAGES[stripped]
+    mapped = _AWS_MSG_KEY_MAP.get(stripped.upper())
+    if mapped is not None:
+        return mapped, AWS_ERROR_MESSAGES[mapped]
+    # Check anchored vendor English templates before substring token search so an
+    # interpolated profile name cannot spoof another error code.
+    for pattern, code in _AWS_ENGLISH_MESSAGE_PATTERNS:
+        if pattern.match(stripped):
+            return code, AWS_ERROR_MESSAGES[code]
+    match = _AWS_ERROR_TOKEN_RE.search(stripped)
+    if match:
+        code = match.group(1)
+        return code, AWS_ERROR_MESSAGES[code]
+    msg_match = _AWS_MSG_KEY_RE.search(stripped)
+    if msg_match:
+        code = _AWS_MSG_KEY_MAP[msg_match.group(1).upper()]
+        return code, AWS_ERROR_MESSAGES[code]
+    return None
+
+
 def _classify_aws_error(stdout: str, stderr: str) -> tuple[str, str]:
     """Map raw vendor stdout/stderr to ``(allowlisted_code, static_message)`` ONLY."""
     for text in (stderr, stdout):
@@ -98,19 +199,24 @@ def _classify_aws_error(stdout: str, stderr: str) -> tuple[str, str]:
         except json.JSONDecodeError:
             parsed = None
         if isinstance(parsed, dict):
-            for field in ("error-code", "errorCode", "code", "error", "message"):
+            for field in ("error-code", "errorCode", "code", "key", "error", "message"):
                 candidate = parsed.get(field)
                 if isinstance(candidate, str):
-                    stripped = candidate.strip()
-                    if stripped in AWS_ERROR_MESSAGES:
-                        return stripped, AWS_ERROR_MESSAGES[stripped]
-                    match = _AWS_ERROR_TOKEN_RE.search(stripped)
-                    if match:
-                        code = match.group(1)
-                        return code, AWS_ERROR_MESSAGES[code]
+                    classified = _classify_aws_candidate(candidate)
+                    if classified is not None:
+                        return classified
+        else:
+            for line in text.splitlines():
+                classified = _classify_aws_candidate(line)
+                if classified is not None:
+                    return classified
         match = _AWS_ERROR_TOKEN_RE.search(text)
         if match:
             code = match.group(1)
+            return code, AWS_ERROR_MESSAGES[code]
+        msg_match = _AWS_MSG_KEY_RE.search(text)
+        if msg_match:
+            code = _AWS_MSG_KEY_MAP[msg_match.group(1).upper()]
             return code, AWS_ERROR_MESSAGES[code]
     return "cli_failed", INTERNAL_ERROR_MESSAGES["cli_failed"]
 
