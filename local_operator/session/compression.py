@@ -898,7 +898,7 @@ class ArchiveReadProof:
 def _cached_plain(
     directory: Path, archive: Path, codec: str, *, proof: list[ArchiveReadProof] | None = None
 ) -> Path | None:
-    """The validated cache copy of ``archive``, or ``None`` (dropping a stale one)."""
+    """The validated cache copy of ``archive``, or ``None`` on a miss."""
     entry = _cache_entry_dir(directory)
     plain = entry / PLAIN_FILENAME
     meta = _read_json(entry / ".meta.json")
@@ -921,12 +921,11 @@ def _cached_plain(
                 return plain
         except OSError:
             pass
-        # A cache copy that does not match the archive is worse than none: it
-        # would serve a reader the bytes of a previous version of the file.
-        _unlink_file(plain)
-        _unlink_file(entry / ".meta.json")
-        return None
-    _unlink_file(plain)
+    # Mismatch can mean another reader has just published its verified file
+    # and has yet to publish its metadata. A reader can't delete either shared
+    # name: that would remove the new writer's file before it returns the path.
+    # A miss safely reconstructs and replaces the pair; normal eviction owns
+    # cleanup of leftovers.
     return None
 
 
@@ -1039,8 +1038,9 @@ def _materialise(
         _publish(tmp, plain)
     except (OSError, ArchiveError) as exc:
         logger.warning("transcript compression: cannot cache %s: %s", directory.name, exc)
+        # Only the private temp belongs to this attempt. An unrelated reader
+        # may already have published the shared file successfully.
         _unlink_file(tmp)
-        _unlink_file(plain)
         if isinstance(exc, ArchiveError):
             raise ArchiveCorrupt(
                 f"{archive.name}: could not be decoded into a readable copy ({codec}: {exc})"

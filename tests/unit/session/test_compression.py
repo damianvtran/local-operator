@@ -21,7 +21,9 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -858,6 +860,54 @@ def test_cache_identity_survives_same_size_mtime_replacement(
             compression.journal_file_stamp(archive.stat()),
         )
     assert not plain.exists()
+
+
+def test_cache_miss_does_not_remove_an_inflight_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """File and receipt publish separately; a third reader must not unlink the file."""
+    body = _transcript(2)
+    directory = _session(_store(tmp_path), "cache-publication", body=body)
+    assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    archive = compression.archive_path(directory)
+    assert archive is not None
+    decoded = compression.transcript_for_read(directory, read_only=True)
+    assert decoded is not None and decoded.read_bytes() == body
+    new_file, allow_receipt, saw_miss, allow_replacement = (Event() for _ in range(4))
+    original_write = compression._write_json_atomic
+    original_decode = compression._materialise
+
+    def gate_receipt(path, value):
+        if path.name == ".meta.json" and not new_file.is_set():
+            # The second writer has replaced the file, but the sidecar still
+            # describes the first writer's inode. Keep that window open.
+            new_file.set()
+            assert allow_receipt.wait(5)
+        return original_write(path, value)
+
+    def gate_replacement(*args, **kwargs):
+        saw_miss.set()
+        assert allow_replacement.wait(5)
+        return original_decode(*args, **kwargs)
+
+    monkeypatch.setattr(compression, "_write_json_atomic", gate_receipt)
+    monkeypatch.setattr(compression, "_materialise", gate_replacement)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(original_decode, directory, archive, "gzip")
+        try:
+            assert new_file.wait(5)
+            competing_reader = pool.submit(
+                compression.transcript_for_read, directory, read_only=True
+            )
+            assert saw_miss.wait(5)
+            allow_receipt.set()
+            assert writer.result(5).read_bytes() == body
+            allow_replacement.set()
+            later = competing_reader.result(5)
+            assert later is not None and later.read_bytes() == body
+        finally:
+            allow_receipt.set()
+            allow_replacement.set()
 
 
 def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Path) -> None:
