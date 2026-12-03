@@ -2423,8 +2423,10 @@ def _claude_rejects_assistant_prefill(model_id: str) -> bool:
     return family is not None and family[1] >= (4, 6)
 
 
+_OPENROUTER_CHAT_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+
 _CLAUDE_RELAY_ENDPOINTS = {
-    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "openrouter": _OPENROUTER_CHAT_ENDPOINT,
     "radient": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
     "radient-key": f"{DEFAULT_RADIENT_API_BASE_URL}/chat/completions",
 }
@@ -2957,6 +2959,47 @@ def _tool_content_openai(message: Message) -> str | list[dict[str, Any]]:
     return parts
 
 
+# JSON Schema keywords whose values are subschemas (single, map-of-schemas, or
+# array-of-schemas). Separating schema-position recursion from literal-value key
+# sorting ensures ``required`` deduplication NEVER mutates literal JSON data
+# under ``enum``, ``const``, ``default``, ``examples``, or vendor extensions.
+_SCHEMA_MAP_KEYS = frozenset(
+    {
+        "properties",
+        "patternProperties",
+        "$defs",
+        "definitions",
+        "dependentSchemas",
+        "dependencies",
+    }
+)
+_SCHEMA_OBJECT_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "contentSchema",
+    }
+)
+_SCHEMA_ARRAY_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+
+
+def _sort_json_keys(value: Any) -> Any:
+    """Recursively sort dict keys by ``str(key)`` without modifying any values or lists."""
+    if isinstance(value, Mapping):
+        return {k: _sort_json_keys(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, list):
+        return [_sort_json_keys(item) for item in value]
+    return value
+
+
 def _canonicalize_tool_schema(value: Any) -> Any:
     """Canonicalize a tool JSON Schema for byte-stable prompt-cache prefixes.
 
@@ -2971,20 +3014,55 @@ def _canonicalize_tool_schema(value: Any) -> Any:
       ``str(key)`` so wire JSON is byte-stable across turns and processes.
     - Preserves list order everywhere (never reorders ``enum``, ``anyOf``,
       ``oneOf``, ``allOf``, ``propertyOrdering``, or tool arrays).
-    - Deduplicates string entries in ``"required"`` lists preserving first-seen
-      order (mirroring Antigravity's ``jsonschema.DedupeRequired``).
+    - Deduplicates string entries in schema-level ``"required"`` lists
+      preserving first-seen order (mirroring Antigravity's
+      ``jsonschema.DedupeRequired``), while NEVER mutating literal JSON values
+      under ``enum``, ``const``, ``default``, ``examples``, or unknown/vendor
+      extension keywords.
     """
-    if isinstance(value, Mapping):
-        out: dict[Any, Any] = {}
-        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
-            if k == "required" and isinstance(v, list) and all(isinstance(x, str) for x in v):
-                out[k] = list(dict.fromkeys(v))
-            else:
+    if not isinstance(value, Mapping):
+        return _sort_json_keys(value)
+    out: dict[Any, Any] = {}
+    for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+        if k == "required" and isinstance(v, list) and all(isinstance(x, str) for x in v):
+            out[k] = list(dict.fromkeys(v))
+        elif k in _SCHEMA_MAP_KEYS and isinstance(v, Mapping):
+            out[k] = {
+                sub_k: (
+                    _canonicalize_tool_schema(sub_v)
+                    if isinstance(sub_v, Mapping)
+                    else _sort_json_keys(sub_v)
+                )
+                for sub_k, sub_v in sorted(v.items(), key=lambda kv: str(kv[0]))
+            }
+        elif k in _SCHEMA_OBJECT_KEYS and isinstance(v, Mapping):
+            out[k] = _canonicalize_tool_schema(v)
+        elif k == "items":
+            if isinstance(v, Mapping):
                 out[k] = _canonicalize_tool_schema(v)
-        return out
-    if isinstance(value, list):
-        return [_canonicalize_tool_schema(item) for item in value]
-    return value
+            elif isinstance(v, list):
+                out[k] = [
+                    (
+                        _canonicalize_tool_schema(item)
+                        if isinstance(item, Mapping)
+                        else _sort_json_keys(item)
+                    )
+                    for item in v
+                ]
+            else:
+                out[k] = _sort_json_keys(v)
+        elif k in _SCHEMA_ARRAY_KEYS and isinstance(v, list):
+            out[k] = [
+                (
+                    _canonicalize_tool_schema(item)
+                    if isinstance(item, Mapping)
+                    else _sort_json_keys(item)
+                )
+                for item in v
+            ]
+        else:
+            out[k] = _sort_json_keys(v)
+    return out
 
 
 def _tools_to_openai(tools: Sequence[AgentTool]) -> list[dict[str, Any]]:
@@ -3358,6 +3436,62 @@ def _settled_cache_target(
     return found[1] if found is not None else None
 
 
+def _effective_single_upstream(
+    provider_obj: Mapping[str, Any],
+    *,
+    provider_avoid: Sequence[str] = (),
+) -> str | None:
+    """Return the single OpenRouter upstream guaranteed by ``provider_obj``, or ``None``.
+
+    WHY: On OpenRouter, opaque ``reasoning_details`` blocks (such as Gemini 3/4
+    ``thought_signature`` ciphertext) are bound to the upstream that minted them
+    (e.g. ``Google AI Studio`` vs ``Google Vertex``). Sending an origin-bound
+    block onto a route that excludes its origin OR can fall back to another
+    upstream causes HTTP 400s or silent cache breaks.
+
+    CONSTRAINTS (fail-closed):
+    - ``only`` is OpenRouter's hard allowlist: after excluding hosts present in
+      wire ``provider_obj["ignore"]``, if exactly one upstream remains,
+      OpenRouter cannot route or fall back outside it.
+    - When ``only`` allows multiple hosts (or is absent), a single upstream is
+      guaranteed only when ``allow_fallbacks is False`` AND wire ``order``
+      (filtered to allowed non-ignored hosts) names exactly one upstream.
+    - Any candidate present in ``provider_avoid`` returns ``None``; unsent
+      ``provider_avoid`` entries never narrow a multi-host ``only`` down to one.
+    """
+    wire_ignore = {p for p in (provider_obj.get("ignore") or ()) if isinstance(p, str) and p}
+    avoid_set = {p for p in provider_avoid if isinstance(p, str) and p}
+
+    only = provider_obj.get("only")
+    order = provider_obj.get("order")
+    no_fallbacks = provider_obj.get("allow_fallbacks") is False
+
+    candidate: str | None = None
+    if isinstance(only, (list, tuple)) and only:
+        unique_allowed = list(
+            dict.fromkeys(p for p in only if isinstance(p, str) and p and p not in wire_ignore)
+        )
+        if len(unique_allowed) == 1:
+            candidate = unique_allowed[0]
+        elif len(unique_allowed) > 1 and no_fallbacks and isinstance(order, (list, tuple)):
+            allowed_set = set(unique_allowed)
+            effective_order = list(
+                dict.fromkeys(p for p in order if isinstance(p, str) and p and p in allowed_set)
+            )
+            if len(effective_order) == 1:
+                candidate = effective_order[0]
+    elif no_fallbacks and isinstance(order, (list, tuple)):
+        effective_order = list(
+            dict.fromkeys(p for p in order if isinstance(p, str) and p and p not in wire_ignore)
+        )
+        if len(effective_order) == 1:
+            candidate = effective_order[0]
+
+    if candidate is None or candidate in avoid_set:
+        return None
+    return candidate
+
+
 def _openrouter_session_id(key: str) -> str:
     """Bound a cache-lineage key to OpenRouter's 256-character ``session_id`` limit.
 
@@ -3418,8 +3552,10 @@ def _accumulate_reasoning_details(
 
     CONSTRAINTS:
     - Ignores non-list / non-dict elements defensively.
-    - Charges ``envelope.charge(...)`` on any string in ``text``, ``summary``,
-      ``data``, or ``signature`` so unbounded/looping streams remain capped.
+    - Charges ``envelope.charge(...)`` on the full compact JSON representation
+      of each incoming block BEFORE copying or retaining it, so all text,
+      ciphertext, metadata (``id``, ``type``, ``format``, ``index``), nested or
+      unknown properties, and per-block structural overhead remain bounded.
     - Deep-copies items so all fields (including unknown extra keys) survive
       verbatim without aliasing parsed SSE dicts.
     - Never concatenates opaque ``reasoning.encrypted`` ciphertext ``data``
@@ -3435,11 +3571,9 @@ def _accumulate_reasoning_details(
     for raw_item in incoming:
         if not isinstance(raw_item, Mapping):
             continue
+        encoded_item = json.dumps(raw_item, separators=(",", ":"), ensure_ascii=False, default=str)
+        envelope.charge(encoded_item)
         item = copy.deepcopy(dict(raw_item))
-        for charged_key in ("text", "summary", "data", "signature"):
-            val = item.get(charged_key)
-            if isinstance(val, str) and val:
-                envelope.charge(val)
         block_type = item.get("type")
         if block_type in ("reasoning.text", "reasoning.summary"):
             text_key = "text" if block_type == "reasoning.text" else "summary"
@@ -3801,6 +3935,124 @@ class OpenAICompatClient:
         chat_document_budget = document_budget_for_request(chat_document_form, request)
         messages = self._system_messages(request)
         wire_messages = request.wire_messages()
+        renderable_messages = _without_unrenderable_tool_calls(wire_messages)
+
+        # Resolve the effective OpenRouter ``provider`` routing block BEFORE
+        # replaying messages so upstream-bound ``reasoning_details`` (e.g.
+        # Gemini 3/4 thought signatures) are only attached when the wire route
+        # guarantees the matching upstream and cannot fall back elsewhere.
+        #
+        # Builds ONE top-level `provider` key from two independent sources —
+        # the user's configured routing preferences and the session's cache
+        # affinity pin. The `prompt_cache_key` stamp below writes a SIBLING key
+        # on this same dict, and the two must coexist rather than clobber: the
+        # cache key asks for sticky routing while a `provider` object expresses
+        # routing preferences that may override it, so a body can carry both
+        # and OpenRouter reconciles them. An empty dict is never assigned —
+        # no preference and no pin means NO `provider` key at all, which is
+        # OpenRouter's own sticky routing left untouched.
+        #
+        # DEEPCOPY, not `dict(...)`: the preferences object nests (`max_price`
+        # is a mapping), and a shallow copy shared that nested dict, so a
+        # caller mutating its own `max_price` after construction reached later
+        # request bodies. Same bug class the constructor fixed at
+        # `_openrouter_provider_preferences` (review round 1, m1); the copy
+        # also keeps the `order` list we may append below from being a live
+        # alias of the caller's configuration.
+        user_prefs = self._openrouter_provider_preferences or {}
+        provider_obj: dict[str, Any] = copy.deepcopy(dict(user_prefs)) if user_prefs else {}
+        user_has_routing = bool(user_prefs.keys() & {"order", "only", "ignore", "sort"})
+        user_has_fallbacks = "allow_fallbacks" in user_prefs
+        if (
+            (request.provider_affinity or request.provider_avoid)
+            # OPENROUTER ONLY, and this gate is load-bearing rather than
+            # cosmetic (review round 1, blocker-1). The pin rides on the
+            # ChatRequest so a retry keeps it, but that is also what the
+            # failover driver CLONES for a fallback to another model
+            # (`ChatRequest.with_model`, which also re-derives the generation
+            # bound for the new spec), and the clone keeps the
+            # affinity fields while swapping in a direct-DeepSeek/Z.AI spec.
+            # Without this check an OpenRouter host name is stamped onto a
+            # direct provider's body as `provider.order`, which is a field
+            # that provider never defined. Matching `_affinity_enabled`
+            # exactly — deliberately NOT radient, whose routing was never
+            # measured here — so the two gates cannot drift into disagreeing.
+            and request.model.provider == "openrouter"
+            and request.model.supports_prompt_cache
+            # USER CONFIGURATION WINS, and this is defence in depth: the
+            # session-level gate already refuses to pin when any of these keys
+            # is configured. An explicit `order`/`only`/`ignore`/`sort` is a
+            # routing opinion the user typed, and silently prepending a host to
+            # it — or fighting a `sort` — would make their setting mean
+            # something other than what the settings page says it means.
+            and not user_has_routing
+        ):
+            # The served DISPLAY NAME verbatim (see `StreamEndEvent.served_
+            # provider`). OpenRouter accepts it as an `order` entry and
+            # silently ignores an entry it does not recognize, so a stale or
+            # renamed host degrades to default routing rather than erroring.
+            if request.provider_affinity:
+                provider_obj["order"] = [request.provider_affinity]
+            # Verified live that the two compose: with `order` naming one host
+            # and `ignore` another, the ordered host serves every call and the
+            # ignored one is never attempted. Sorted for a byte-stable body.
+            if request.provider_avoid:
+                provider_obj["ignore"] = sorted(request.provider_avoid)
+
+        # When replaying upstream-bound ``reasoning_details`` on OpenRouter with
+        # no user routing or fallback policy configured, constrain the route to
+        # the matching single upstream (``order`` + ``allow_fallbacks: False``)
+        # so OpenRouter cannot silently fall back to a different upstream while
+        # carrying the first upstream's opaque signature. Never alters
+        # ``provider_obj`` when no eligible upstream-bound ``reasoning_details``
+        # exist or when the user configured any routing/fallback preference.
+        if (
+            request.model.provider == "openrouter"
+            and not user_has_routing
+            and not user_has_fallbacks
+        ):
+            eligible_providers: list[str] = []
+            for message in renderable_messages:
+                if message.role != "assistant" or _is_empty_assistant(message):
+                    continue
+                native = replay_items(message, request.model, endpoint, "openai-chat", scope)
+                if not native:
+                    continue
+                for item in native:
+                    details = item.get("reasoning_details")
+                    recorded_provider = item.get("served_provider")
+                    if (
+                        isinstance(details, list)
+                        and details
+                        and all(isinstance(block, dict) for block in details)
+                        and isinstance(recorded_provider, str)
+                        and recorded_provider
+                    ):
+                        eligible_providers.append(recorded_provider)
+            if eligible_providers:
+                avoid_set = {p for p in request.provider_avoid if isinstance(p, str) and p}
+                pin_target: str | None = None
+                if (
+                    isinstance(request.provider_affinity, str)
+                    and request.provider_affinity
+                    and request.provider_affinity not in avoid_set
+                    and request.provider_affinity in eligible_providers
+                ):
+                    pin_target = request.provider_affinity
+                elif not request.provider_affinity:
+                    latest_recorded = eligible_providers[-1]
+                    if latest_recorded not in avoid_set:
+                        pin_target = latest_recorded
+                if pin_target is not None:
+                    provider_obj["order"] = [pin_target]
+                    provider_obj["allow_fallbacks"] = False
+                    if avoid_set:
+                        provider_obj["ignore"] = sorted(avoid_set)
+
+        effective_single_upstream = _effective_single_upstream(
+            provider_obj, provider_avoid=request.provider_avoid
+        )
+
         # DeepSeek's thinking mode refuses the shape this builds when the echo is
         # missing (see ``ModelSpec.requires_reasoning_echo`` for what is measured
         # and what its counter-shapes are), so the fill is applied here, at the
@@ -3812,14 +4064,14 @@ class OpenAICompatClient:
         epoch_ids = _frozen_prefix_ids(request)
         epoch_entry: dict[str, Any] | None = None
         ephemeral_indices: set[int] = set()
-        for message in _without_unrenderable_tool_calls(wire_messages):
+        for message in renderable_messages:
             entry = self._replay_chat_message(
                 message,
                 request.model,
                 endpoint,
                 scope,
                 chat_document_budget,
-                provider_affinity=request.provider_affinity,
+                effective_single_upstream=effective_single_upstream,
             )
             # DeepSeek tool requests replay ALL prior native reasoning, even a
             # reasoning-only turn. Validate provenance before retaining it: a
@@ -3950,73 +4202,21 @@ class OpenAICompatClient:
             # intentionally inherit the parent's key (`cache_lineage_id`) so a
             # fork replays into the parent's warm prefix.
             body["prompt_cache_key"] = request.prompt_cache_key
-            if request.model.provider == "openrouter":
+            if (
+                request.model.provider == "openrouter"
+                and (wire_endpoint or endpoint) == _OPENROUTER_CHAT_ENDPOINT
+            ):
                 # OpenRouter activates sticky provider routing on the VERY FIRST
                 # successful request when ``session_id`` (max 256 chars) is set,
                 # even before any cache hit is observed. Without ``session_id``,
                 # sticky routing waits until after a cache hit — which hurts
                 # Gemini implicit caching where turn 1 warms the cache with
-                # ``cached_tokens == 0``. Strictly gated on OpenRouter so
+                # ``cached_tokens == 0``. Strictly gated on BOTH the OpenRouter
+                # provider and the resolved official OpenRouter endpoint so
                 # unknown top-level keys are never sent to Radient, OpenAI,
-                # DeepSeek, Ollama, or strict OpenAI-compatible servers.
+                # DeepSeek, Ollama, or custom OpenAI-compatible gateways
+                # (including ``provider="openrouter"`` with a custom ``base_url``).
                 body["session_id"] = _openrouter_session_id(request.prompt_cache_key)
-        # Builds ONE top-level `provider` key from two independent sources —
-        # the user's configured routing preferences and the session's cache
-        # affinity pin. The `prompt_cache_key` stamp above writes a SIBLING key
-        # on this same dict, and the two must coexist rather than clobber: the
-        # cache key asks for sticky routing while a `provider` object expresses
-        # routing preferences that may override it, so a body can carry both
-        # and OpenRouter reconciles them. An empty dict is never assigned —
-        # no preference and no pin means NO `provider` key at all, which is
-        # OpenRouter's own sticky routing left untouched.
-        #
-        # DEEPCOPY, not `dict(...)`: the preferences object nests (`max_price`
-        # is a mapping), and a shallow copy shared that nested dict, so a
-        # caller mutating its own `max_price` after construction reached later
-        # request bodies. Same bug class the constructor fixed at
-        # `_openrouter_provider_preferences` (review round 1, m1); the copy
-        # also keeps the `order` list we may append below from being a live
-        # alias of the caller's configuration.
-        provider_obj: dict[str, Any] = (
-            copy.deepcopy(dict(self._openrouter_provider_preferences))
-            if self._openrouter_provider_preferences
-            else {}
-        )
-        if (
-            (request.provider_affinity or request.provider_avoid)
-            # OPENROUTER ONLY, and this gate is load-bearing rather than
-            # cosmetic (review round 1, blocker-1). The pin rides on the
-            # ChatRequest so a retry keeps it, but that is also what the
-            # failover driver CLONES for a fallback to another model
-            # (`ChatRequest.with_model`, which also re-derives the generation
-            # bound for the new spec), and the clone keeps the
-            # affinity fields while swapping in a direct-DeepSeek/Z.AI spec.
-            # Without this check an OpenRouter host name is stamped onto a
-            # direct provider's body as `provider.order`, which is a field
-            # that provider never defined. Matching `_affinity_enabled`
-            # exactly — deliberately NOT radient, whose routing was never
-            # measured here — so the two gates cannot drift into disagreeing.
-            and request.model.provider == "openrouter"
-            and request.model.supports_prompt_cache
-            # USER CONFIGURATION WINS, and this is defence in depth: the
-            # session-level gate already refuses to pin when any of these keys
-            # is configured. An explicit `order`/`only`/`ignore`/`sort` is a
-            # routing opinion the user typed, and silently prepending a host to
-            # it — or fighting a `sort` — would make their setting mean
-            # something other than what the settings page says it means.
-            and not provider_obj.keys() & {"order", "only", "ignore", "sort"}
-        ):
-            # The served DISPLAY NAME verbatim (see `StreamEndEvent.served_
-            # provider`). OpenRouter accepts it as an `order` entry and
-            # silently ignores an entry it does not recognize, so a stale or
-            # renamed host degrades to default routing rather than erroring.
-            if request.provider_affinity:
-                provider_obj["order"] = [request.provider_affinity]
-            # Verified live that the two compose: with `order` naming one host
-            # and `ignore` another, the ordered host serves every call and the
-            # ignored one is never attempted. Sorted for a byte-stable body.
-            if request.provider_avoid:
-                provider_obj["ignore"] = sorted(request.provider_avoid)
         if provider_obj:
             body["provider"] = provider_obj
         if self._base_url == "https://api.openai.com/v1" and body.get("prompt_cache_key"):
@@ -4072,7 +4272,7 @@ class OpenAICompatClient:
         scope: str | None,
         document_budget_: DocumentBudget | None = None,
         *,
-        provider_affinity: str | None = None,
+        effective_single_upstream: str | None = None,
     ) -> dict[str, Any]:
         entry = _message_to_openai(
             message,
@@ -4098,18 +4298,18 @@ class OpenAICompatClient:
                     and all(isinstance(block, dict) for block in details)
                 ):
                     # On aggregators (OpenRouter), opaque signatures from one
-                    # upstream provider (e.g. Google AI Studio) must not be
-                    # replayed when the request switches to a different pinned
-                    # upstream (e.g. Vertex). Drop only ``reasoning_details``
-                    # when both names are non-empty and differ.
+                    # upstream provider (e.g. Google AI Studio) must ONLY be
+                    # replayed when the effective wire route guarantees that
+                    # exact single upstream with no cross-upstream fallback.
+                    # Non-aggregator servers that never emit ``provider``
+                    # attribution have ``recorded_provider`` absent/empty and
+                    # remain governed by ``replay_items``'s protocol/provider/
+                    # model/endpoint/credential/visible-fingerprint checks.
                     recorded_provider = item.get("served_provider")
-                    if not (
-                        isinstance(recorded_provider, str)
-                        and recorded_provider
-                        and isinstance(provider_affinity, str)
-                        and provider_affinity
-                        and recorded_provider != provider_affinity
-                    ):
+                    if isinstance(recorded_provider, str) and recorded_provider:
+                        if effective_single_upstream == recorded_provider:
+                            entry["reasoning_details"] = copy.deepcopy(details)
+                    else:
                         entry["reasoning_details"] = copy.deepcopy(details)
         return entry
 

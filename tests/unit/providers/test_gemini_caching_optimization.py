@@ -16,11 +16,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from jsonschema import Draft202012Validator
 
 from local_operator.harness.types import (
     AgentTool,
@@ -41,9 +43,10 @@ from local_operator.providers.clients import (
     AnthropicClient,
     GoogleClient,
     OpenAICompatClient,
-    ProviderError,
+    StreamOutputEnvelopeExceeded,
     _accumulate_reasoning_details,
     _canonicalize_tool_schema,
+    _effective_single_upstream,
     _google_cache_block_tail_tokens,
     _google_cache_diagnosis,
     _google_digest,
@@ -53,8 +56,10 @@ from local_operator.providers.clients import (
     _is_gemini_3_or_later,
     _openrouter_session_id,
     _StreamOutputEnvelope,
+    client_for_spec,
 )
 from local_operator.providers.replay import credential_scope
+from local_operator.session.transcript import Transcript
 
 
 @pytest.fixture(autouse=True)
@@ -336,6 +341,85 @@ def test_openrouter_session_id_omitted_without_key_or_cache_support() -> None:
     assert "prompt_cache_key" not in no_cache
 
 
+@pytest.mark.asyncio
+async def test_openrouter_session_id_gated_on_official_endpoint_and_provider() -> None:
+    """R2: ``session_id`` must be sent ONLY when BOTH provider == 'openrouter'
+    AND the resolved endpoint is official OpenRouter; a custom ``base_url``
+    under ``provider='openrouter'`` keeps ``prompt_cache_key`` but omits
+    ``session_id``."""
+    custom_spec = ModelSpec(
+        provider="openrouter",
+        model_id="google/gemini-4-neon",
+        base_url="http://127.0.0.1:9999/custom/v1",
+        supports_prompt_cache=True,
+    )
+    captured_custom: list[dict[str, Any]] = []
+
+    def custom_handler(req: httpx.Request) -> httpx.Response:
+        captured_custom.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            content=_sse_compat(
+                [
+                    {
+                        "id": "gen-custom",
+                        "choices": [
+                            {"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}
+                        ],
+                    }
+                ]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(custom_handler)) as http:
+        custom_client = client_for_spec(custom_spec, http_client=http)
+        assert isinstance(custom_client, OpenAICompatClient)
+        req = ChatRequest(
+            model=custom_spec,
+            messages=[Message.user("hi")],
+            prompt_cache_key="lineage-custom-or",
+        )
+        # Verify both direct body builder and actual POSTed wire body.
+        built_custom = custom_client._build_body(req)
+        assert built_custom["prompt_cache_key"] == "lineage-custom-or"
+        assert "session_id" not in built_custom
+
+        _ = [e async for e in custom_client.stream(req, "sk-custom")]
+        assert len(captured_custom) == 1
+        assert captured_custom[0]["prompt_cache_key"] == "lineage-custom-or"
+        assert "session_id" not in captured_custom[0]
+
+    # Official OpenRouter endpoint sends BOTH prompt_cache_key and session_id.
+    official_spec = ModelSpec(
+        provider="openrouter",
+        model_id="google/gemini-4-neon",
+        supports_prompt_cache=True,
+    )
+    official_client = client_for_spec(official_spec)
+    assert isinstance(official_client, OpenAICompatClient)
+    official_body = official_client._build_body(
+        ChatRequest(
+            model=official_spec,
+            messages=[Message.user("hi")],
+            prompt_cache_key="lineage-official-or",
+        )
+    )
+    assert official_body["prompt_cache_key"] == "lineage-official-or"
+    assert official_body["session_id"] == "lineage-official-or"
+
+    # Non-openrouter provider pointed at OpenRouter URL must NOT send session_id.
+    non_or_body = OpenAICompatClient("https://openrouter.ai/api/v1")._build_body(
+        ChatRequest(
+            model=_compat_spec("custom-compat", "google/gemini-4-neon", supports_prompt_cache=True),
+            messages=[Message.user("hi")],
+            prompt_cache_key="lineage-non-or",
+        )
+    )
+    assert non_or_body["prompt_cache_key"] == "lineage-non-or"
+    assert "session_id" not in non_or_body
+
+
 # ---------------------------------------------------------------------------
 # Part 3: Structured reasoning_details streaming, persistence, and replay
 # ---------------------------------------------------------------------------
@@ -502,12 +586,80 @@ def test_accumulate_reasoning_details_merging_rules_and_guards() -> None:
 def test_accumulate_reasoning_details_charges_stream_envelope() -> None:
     env = _StreamOutputEnvelope(1)  # 128 byte cap
     acc: list[dict[str, Any]] = []
-    with pytest.raises(ProviderError):
+    with pytest.raises(StreamOutputEnvelopeExceeded):
         _accumulate_reasoning_details(
             acc,
             [{"type": "reasoning.encrypted", "index": 0, "data": "A" * 512}],
             envelope=env,
         )
+    assert acc == []
+    assert env.bytes == 0
+
+
+def test_accumulate_reasoning_details_charges_full_json_before_retaining() -> None:
+    """R4: Full compact JSON representation (including id/metadata, nested and
+    unknown keys, and per-block overhead) is charged BEFORE copying/retaining."""
+    # 1. Oversized metadata ``id`` with tiny ``data`` must fail BEFORE mutating acc.
+    env_id = _StreamOutputEnvelope(max_tokens=4)  # 512 byte cap
+    acc_id: list[dict[str, Any]] = []
+    with pytest.raises(StreamOutputEnvelopeExceeded):
+        _accumulate_reasoning_details(
+            acc_id,
+            [{"type": "reasoning.encrypted", "index": 0, "id": "x" * 600, "data": "abcd"}],
+            envelope=env_id,
+        )
+    assert acc_id == []
+    assert env_id.bytes == 0
+
+    # 2. Metadata-only blocks (no text/summary/data/signature) must still charge.
+    env_meta = _StreamOutputEnvelope(max_tokens=4)  # 512 byte cap
+    acc_meta: list[dict[str, Any]] = []
+    with pytest.raises(StreamOutputEnvelopeExceeded):
+        _accumulate_reasoning_details(
+            acc_meta,
+            [{"type": "reasoning.meta", "id": "m" * 600}],
+            envelope=env_meta,
+        )
+    assert acc_meta == []
+
+    # Repeated tiny metadata-only blocks must eventually hit the envelope cap.
+    env_repeat = _StreamOutputEnvelope(max_tokens=4)  # 512 byte cap
+    acc_repeat: list[dict[str, Any]] = []
+    with pytest.raises(StreamOutputEnvelopeExceeded):
+        for i in range(100):
+            _accumulate_reasoning_details(
+                acc_repeat,
+                [{"type": "reasoning.meta", "index": i}],
+                envelope=env_repeat,
+            )
+    assert env_repeat.bytes <= env_repeat.limit
+
+    # 3. Large nested / unknown properties must fail BEFORE mutating acc.
+    env_nested = _StreamOutputEnvelope(max_tokens=4)  # 512 byte cap
+    acc_nested: list[dict[str, Any]] = []
+    with pytest.raises(StreamOutputEnvelopeExceeded):
+        _accumulate_reasoning_details(
+            acc_nested,
+            [{"type": "reasoning.future", "extra": {"nested_blob": "z" * 600}}],
+            envelope=env_nested,
+        )
+    assert acc_nested == []
+    assert env_nested.bytes == 0
+
+    # 4. Normal text and ciphertext blocks within budget accumulate cleanly.
+    env_ok = _StreamOutputEnvelope(max_tokens=4)  # 512 byte cap
+    acc_ok: list[dict[str, Any]] = []
+    deltas = _accumulate_reasoning_details(
+        acc_ok,
+        [
+            {"type": "reasoning.text", "index": 0, "id": "t1", "text": "hello"},
+            {"type": "reasoning.encrypted", "index": 1, "id": "e1", "data": "SIG=="},
+        ],
+        envelope=env_ok,
+    )
+    assert deltas == ["hello"]
+    assert len(acc_ok) == 2
+    assert 0 < env_ok.bytes <= env_ok.limit
 
 
 @pytest.mark.asyncio
@@ -801,6 +953,419 @@ async def test_reasoning_details_only_turn_still_persists_and_replays() -> None:
         assert "reasoning_content" not in body["messages"][1]
 
 
+@pytest.mark.parametrize(
+    ("provider_obj", "provider_avoid", "expected"),
+    [
+        ({"only": ["Google AI Studio"]}, (), "Google AI Studio"),
+        ({"only": ["Google AI Studio", "Google AI Studio"]}, (), "Google AI Studio"),
+        ({"only": ["Google AI Studio", "Google Vertex"]}, (), None),
+        # Unsent provider_avoid must NOT narrow a multi-host ``only`` down to one!
+        ({"only": ["Google AI Studio", "Google Vertex"]}, ("Google Vertex",), None),
+        # Wire ignore DOES narrow ``only`` on OpenRouter.
+        (
+            {"only": ["Google AI Studio", "Google Vertex"], "ignore": ["Google Vertex"]},
+            (),
+            "Google AI Studio",
+        ),
+        ({"only": ["Google AI Studio"], "ignore": ["Google AI Studio"]}, (), None),
+        ({"only": ["Google AI Studio"]}, ("Google AI Studio",), None),
+        (
+            {
+                "only": ["Google AI Studio", "Google Vertex"],
+                "order": ["Google AI Studio"],
+                "allow_fallbacks": False,
+            },
+            (),
+            "Google AI Studio",
+        ),
+        (
+            {
+                "only": ["Google AI Studio", "Google Vertex"],
+                "order": ["Google AI Studio"],
+                "allow_fallbacks": True,
+            },
+            (),
+            None,
+        ),
+        (
+            {
+                "only": ["Google AI Studio", "Google Vertex"],
+                "order": ["Google AI Studio", "Google Vertex"],
+                "allow_fallbacks": False,
+            },
+            (),
+            None,
+        ),
+        ({"order": ["Google AI Studio"], "allow_fallbacks": False}, (), "Google AI Studio"),
+        ({"order": ["Google AI Studio"], "allow_fallbacks": True}, (), None),
+        ({"order": ["Google AI Studio"]}, (), None),
+        (
+            {"order": ["Google AI Studio", "Google Vertex"], "allow_fallbacks": False},
+            (),
+            None,
+        ),
+        (
+            {
+                "order": ["Google AI Studio"],
+                "ignore": ["Google AI Studio"],
+                "allow_fallbacks": False,
+            },
+            (),
+            None,
+        ),
+        (
+            {"order": ["Google AI Studio"], "allow_fallbacks": False},
+            ("Google AI Studio",),
+            None,
+        ),
+        ({}, (), None),
+    ],
+)
+def test_effective_single_upstream_rules(
+    provider_obj: dict[str, Any],
+    provider_avoid: tuple[str, ...],
+    expected: str | None,
+) -> None:
+    """R1 helper: fail-closed resolution of single guaranteed OpenRouter upstream."""
+    assert _effective_single_upstream(provider_obj, provider_avoid=provider_avoid) == expected
+
+
+@pytest.mark.asyncio
+async def test_openrouter_reasoning_details_route_aware_replay_across_transcript_reload(
+    tmp_path: Path,
+) -> None:
+    """R1: Upstream-bound ``reasoning_details`` saved to a real ``Transcript``
+    and reloaded must ONLY replay when the effective wire route guarantees the
+    origin upstream without cross-upstream fallback, while preserving same-
+    upstream continuation and never overriding user routing/fallback policy."""
+
+    def _make_turn_sse(served_provider: str, sig: str, call_id: str) -> bytes:
+        return _sse_compat(
+            [
+                {
+                    "id": f"gen-{call_id}",
+                    "provider": served_provider,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "reasoning_details": [
+                                    {
+                                        "type": "reasoning.encrypted",
+                                        "index": 0,
+                                        "id": f"id-{call_id}",
+                                        "format": "google-gemini-v1",
+                                        "data": sig,
+                                    }
+                                ],
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": call_id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read",
+                                            "arguments": '{"path": "a.py"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+            ]
+        )
+
+    spec = _compat_spec("openrouter", "google/gemini-4-neon")
+    scope = credential_scope("sk-or-r1", None)
+    turn1_sse = _make_turn_sse("Google AI Studio", "AI_STUDIO_SIG==", "call_1")
+    turn2_sse = _make_turn_sse("Google Vertex", "VERTEX_SIG==", "call_2")
+
+    # Record Turn 1 from Google AI Studio and persist to a real Transcript on disk.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, content=turn1_sse, headers={"content-type": "text/event-stream"}
+            )
+        )
+    ) as http:
+        t1_client = OpenAICompatClient("https://openrouter.ai/api/v1", http_client=http)
+        t1_events = [
+            e
+            async for e in t1_client.stream(
+                ChatRequest(model=spec, messages=[Message.user("read a.py")]), "sk-or-r1"
+            )
+        ]
+
+    assistant_ai_studio = _message_from_compat_stream(t1_events)
+    tool_res_1 = Message(
+        role="tool",
+        tool_call_id="call_1",
+        tool_name="read",
+        content=[TextContent(text="print('hi')")],
+    )
+    session_dir = tmp_path / "sess-r1"
+    transcript = Transcript(session_dir)
+    try:
+        await transcript.append_messages(
+            [Message.user("read a.py"), assistant_ai_studio, tool_res_1]
+        )
+    finally:
+        transcript.close()
+
+    # Reload from disk into a fresh Transcript instance (as after process restart).
+    reloaded = Transcript(session_dir)
+    try:
+        reloaded_history = [m for m in reloaded.build_llm_history() if isinstance(m, Message)]
+    finally:
+        reloaded.close()
+    assert len(reloaded_history) == 3
+
+    expected_ai_studio_details = [
+        {
+            "type": "reasoning.encrypted",
+            "index": 0,
+            "id": "id-call_1",
+            "format": "google-gemini-v1",
+            "data": "AI_STUDIO_SIG==",
+        }
+    ]
+
+    # 1. Reloaded AI Studio turn continued with only=["Google Vertex"] -> OMITTED!
+    vertex_only_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={"only": ["Google Vertex"]},
+    )
+    body_vertex_only = vertex_only_client._build_body(
+        ChatRequest(
+            model=spec,
+            messages=reloaded_history,
+            provider_affinity="Google AI Studio",
+        ),
+        scope=scope,
+    )
+    assert body_vertex_only["provider"] == {"only": ["Google Vertex"]}
+    assert "reasoning_details" not in body_vertex_only["messages"][1]
+
+    # 2. only=["Google AI Studio"] -> REPLAYED verbatim, user config untouched.
+    ai_only_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={"only": ["Google AI Studio"]},
+    )
+    body_ai_only = ai_only_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=scope,
+    )
+    assert body_ai_only["provider"] == {"only": ["Google AI Studio"]}
+    assert body_ai_only["messages"][1]["reasoning_details"] == expected_ai_studio_details
+
+    # 3. only=["Google AI Studio", "Google Vertex"] -> OMITTED, user config untouched.
+    both_only_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={"only": ["Google AI Studio", "Google Vertex"]},
+    )
+    body_both_only = both_only_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=scope,
+    )
+    assert body_both_only["provider"] == {"only": ["Google AI Studio", "Google Vertex"]}
+    assert "reasoning_details" not in body_both_only["messages"][1]
+
+    # 4. ignore=["Google AI Studio"] -> OMITTED, user config untouched.
+    ignore_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={"ignore": ["Google AI Studio"]},
+    )
+    body_ignored = ignore_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=scope,
+    )
+    assert body_ignored["provider"] == {"ignore": ["Google AI Studio"]}
+    assert "reasoning_details" not in body_ignored["messages"][1]
+
+    # 5. provider_avoid=["Google AI Studio"] (no user prefs) -> OMITTED and NOT pinned.
+    default_client = OpenAICompatClient("https://openrouter.ai/api/v1")
+    body_avoid = default_client._build_body(
+        ChatRequest(
+            model=spec,
+            messages=reloaded_history,
+            provider_avoid=["Google AI Studio"],
+        ),
+        scope=scope,
+    )
+    assert body_avoid["provider"] == {"ignore": ["Google AI Studio"]}
+    assert "order" not in body_avoid["provider"]
+    assert "allow_fallbacks" not in body_avoid["provider"]
+    assert "reasoning_details" not in body_avoid["messages"][1]
+
+    # 6. order=["Google AI Studio"] with allow_fallbacks=True or omitted -> OMITTED, untouched.
+    for order_prefs in (
+        {"order": ["Google AI Studio"]},
+        {"order": ["Google AI Studio"], "allow_fallbacks": True},
+    ):
+        c = OpenAICompatClient(
+            "https://openrouter.ai/api/v1", openrouter_provider_preferences=order_prefs
+        )
+        b = c._build_body(ChatRequest(model=spec, messages=reloaded_history), scope=scope)
+        assert b["provider"] == order_prefs
+        assert "reasoning_details" not in b["messages"][1]
+
+    # 7. order=["Google AI Studio"] with explicit allow_fallbacks=False -> REPLAYED.
+    strict_order_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={
+            "order": ["Google AI Studio"],
+            "allow_fallbacks": False,
+        },
+    )
+    body_strict_order = strict_order_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=scope,
+    )
+    assert body_strict_order["provider"] == {
+        "order": ["Google AI Studio"],
+        "allow_fallbacks": False,
+    }
+    assert body_strict_order["messages"][1]["reasoning_details"] == expected_ai_studio_details
+
+    # 8. order=["Google AI Studio", "Google Vertex"] with allow_fallbacks=False -> OMITTED.
+    multi_order_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={
+            "order": ["Google AI Studio", "Google Vertex"],
+            "allow_fallbacks": False,
+        },
+    )
+    body_multi_order = multi_order_client._build_body(
+        ChatRequest(model=spec, messages=reloaded_history),
+        scope=scope,
+    )
+    assert body_multi_order["provider"] == {
+        "order": ["Google AI Studio", "Google Vertex"],
+        "allow_fallbacks": False,
+    }
+    assert "reasoning_details" not in body_multi_order["messages"][1]
+
+    # 9. User explicit allow_fallbacks=True alone with affinity -> user policy preserved, OMITTED.
+    allow_fb_client = OpenAICompatClient(
+        "https://openrouter.ai/api/v1",
+        openrouter_provider_preferences={"allow_fallbacks": True},
+    )
+    body_allow_fb = allow_fb_client._build_body(
+        ChatRequest(
+            model=spec,
+            messages=reloaded_history,
+            provider_affinity="Google AI Studio",
+        ),
+        scope=scope,
+    )
+    assert body_allow_fb["provider"] == {
+        "allow_fallbacks": True,
+        "order": ["Google AI Studio"],
+    }
+    assert "reasoning_details" not in body_allow_fb["messages"][1]
+
+    # 10. Same-provider default continuation (with affinity AND reloaded with affinity=None):
+    #     constrains order + allow_fallbacks=False and replays reasoning_details!
+    for affinity in ("Google AI Studio", None):
+        body_default = default_client._build_body(
+            ChatRequest(
+                model=spec,
+                messages=reloaded_history,
+                provider_affinity=affinity,
+            ),
+            scope=scope,
+        )
+        assert body_default["provider"] == {
+            "order": ["Google AI Studio"],
+            "allow_fallbacks": False,
+        }
+        assert body_default["messages"][1]["reasoning_details"] == expected_ai_studio_details
+
+    # 11. Mixed history: Turn 1 AI Studio + Turn 2 Vertex -> Turn 3 pinned to Vertex
+    #     omits Turn 1 AI Studio blob and replays Turn 2 Vertex blob!
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, content=turn2_sse, headers={"content-type": "text/event-stream"}
+            )
+        )
+    ) as http:
+        t2_client = OpenAICompatClient("https://openrouter.ai/api/v1", http_client=http)
+        t2_events = [
+            e
+            async for e in t2_client.stream(
+                ChatRequest(model=spec, messages=reloaded_history), "sk-or-r1"
+            )
+        ]
+
+    assistant_vertex = _message_from_compat_stream(t2_events)
+    tool_res_2 = Message(
+        role="tool",
+        tool_call_id="call_2",
+        tool_name="read",
+        content=[TextContent(text="print('bye')")],
+    )
+    mixed_history = [*reloaded_history, assistant_vertex, tool_res_2]
+    expected_vertex_details = [
+        {
+            "type": "reasoning.encrypted",
+            "index": 0,
+            "id": "id-call_2",
+            "format": "google-gemini-v1",
+            "data": "VERTEX_SIG==",
+        }
+    ]
+
+    for mix_client, mix_affinity, expected_provider in (
+        (
+            default_client,
+            "Google Vertex",
+            {"order": ["Google Vertex"], "allow_fallbacks": False},
+        ),
+        (
+            default_client,
+            None,
+            {"order": ["Google Vertex"], "allow_fallbacks": False},
+        ),
+        (
+            vertex_only_client,
+            None,
+            {"only": ["Google Vertex"]},
+        ),
+    ):
+        body_mixed = mix_client._build_body(
+            ChatRequest(
+                model=spec,
+                messages=mixed_history,
+                provider_affinity=mix_affinity,
+            ),
+            scope=scope,
+        )
+        assert body_mixed["provider"] == expected_provider
+        assert "reasoning_details" not in body_mixed["messages"][1]
+        assert body_mixed["messages"][3]["reasoning_details"] == expected_vertex_details
+
+    # 12. Non-reasoning_details OpenRouter requests keep provider_obj untouched (no fallbacks key).
+    plain_body = default_client._build_body(
+        ChatRequest(
+            model=spec,
+            messages=[Message.user("hello")],
+            provider_affinity="Google AI Studio",
+        ),
+        scope=scope,
+    )
+    assert plain_body["provider"] == {"order": ["Google AI Studio"]}
+    assert "allow_fallbacks" not in plain_body["provider"]
+
+    plain_no_affinity = default_client._build_body(
+        ChatRequest(model=spec, messages=[Message.user("hello")]),
+        scope=scope,
+    )
+    assert "provider" not in plain_no_affinity
+
+
 # ---------------------------------------------------------------------------
 # Part 4: Gemini 4+ hard sampling omission + canonical tool schemas
 # ---------------------------------------------------------------------------
@@ -862,6 +1427,64 @@ def test_gemini_3_and_2_5_sampling_policies_remain_intact() -> None:
     assert g25.supports_sampling_params is True
     assert g25.temperature == 1.0
     assert g25.top_p == 0.95
+
+
+def test_non_gemini_lookalikes_do_not_trigger_gemini_sampling_rejection() -> None:
+    """R5: Unanchored regexes must not misclassify non-Gemini lookalikes such
+    as ``custom/xgemini-4``; actual prefixed/suffixed Gemini 4+ ids still hard-
+    reject sampling while Gemini 3 and 2.5 retain their policies."""
+    compat = OpenAICompatClient("https://openrouter.ai/api/v1")
+
+    for lookalike in ("custom/xgemini-4", "custom/my-gemini-4-clone"):
+        cfg = configure_mod.configure_model(
+            "openrouter", lookalike, None, temperature=0.3, top_p=0.7
+        )
+        assert cfg.spec.supports_sampling_params is True
+        assert cfg.spec.temperature == 0.3
+        assert cfg.spec.top_p == 0.7
+        wire = compat._build_body(ChatRequest(model=cfg.spec, messages=[Message.user("hi")]))
+        assert wire["temperature"] == 0.3
+        assert wire["top_p"] == 0.7
+
+    # Actual prefixed/suffixed Gemini 4+ on OpenRouter -> hard rejected on wire.
+    or_g4 = configure_mod.configure_model(
+        "openrouter", "google/gemini-4-neon:nitro", None, temperature=0.3, top_p=0.7
+    )
+    assert or_g4.spec.supports_sampling_params is False
+    or_wire = compat._build_body(ChatRequest(model=or_g4.spec, messages=[Message.user("hi")]))
+    assert "temperature" not in or_wire
+    assert "top_p" not in or_wire
+
+    # Actual Vertex resource-prefixed + @version-pinned Gemini 4 -> hard rejected on wire.
+    vx_g4 = configure_mod.configure_model(
+        "google-vertex",
+        "publishers/google/models/gemini-4@001",
+        None,
+        temperature=0.3,
+        top_p=0.7,
+    )
+    assert vx_g4.spec.supports_sampling_params is False
+    vx_wire = GoogleClient(vertex=True)._build_body(
+        ChatRequest(model=vx_g4.spec, messages=[Message.user("hi")])
+    )["generationConfig"]
+    assert "temperature" not in vx_wire
+    assert "topP" not in vx_wire
+
+    # Gemini 3 preserves _OMIT_SAMPLING (defaults None, explicit rides).
+    g3_default = configure_mod.configure_model("google", "gemini-3.8-flash", None)
+    assert g3_default.spec.supports_sampling_params is True
+    assert g3_default.spec.temperature is None
+    assert g3_default.spec.top_p is None
+
+    g3_explicit = configure_mod.configure_model(
+        "google", "gemini-3.8-flash", None, temperature=0.3, top_p=0.7
+    )
+    assert g3_explicit.spec.supports_sampling_params is True
+    g3_wire = GoogleClient()._build_body(
+        ChatRequest(model=g3_explicit.spec, messages=[Message.user("hi")])
+    )["generationConfig"]
+    assert g3_wire["temperature"] == 0.3
+    assert g3_wire["topP"] == 0.7
 
 
 def test_canonicalize_tool_schema_determinism_list_order_and_required_dedupe() -> None:
@@ -951,6 +1574,98 @@ def test_canonicalize_tool_schema_determinism_list_order_and_required_dedupe() -
         assert json.dumps(body_a["tools"], sort_keys=False) == json.dumps(
             body_b["tools"], sort_keys=False
         )
+
+
+def test_canonicalize_tool_schema_preserves_literal_values_and_validation_equivalence() -> None:
+    """R3: Sorting object keys must NEVER mutate literal JSON data under
+    ``enum``, ``const``, ``default``, ``examples``, or extension keywords, while
+    still deduplicating schema-level ``required`` across all schema keywords."""
+    literal_obj = {"required": ["a", "a"], "z": 1, "a": 2}
+
+    enum_schema = {"enum": [copy.deepcopy(literal_obj)]}
+    const_schema = {"const": copy.deepcopy(literal_obj)}
+    rich_schema = {
+        "type": "object",
+        "required": ["x", "x", "enum"],
+        "default": copy.deepcopy(literal_obj),
+        "examples": [copy.deepcopy(literal_obj)],
+        "x-ext": copy.deepcopy(literal_obj),
+        "properties": {
+            "x": {
+                "type": "object",
+                "required": ["k", "k"],
+                "enum": [copy.deepcopy(literal_obj)],
+            },
+            # A property literally named "enum" is still a schema dict!
+            "enum": {
+                "type": "object",
+                "required": ["p", "p"],
+                "const": copy.deepcopy(literal_obj),
+            },
+            "arr_single": {
+                "type": "array",
+                "items": {"type": "object", "required": ["i", "i"]},
+            },
+            "arr_tuple": {
+                "type": "array",
+                "items": [{"type": "object", "required": ["t", "t"]}],
+                "prefixItems": [{"type": "object", "required": ["pf", "pf"]}],
+            },
+            "union": {
+                "anyOf": [
+                    {"type": "object", "required": ["u", "u"]},
+                    {"const": copy.deepcopy(literal_obj)},
+                ]
+            },
+        },
+        "$defs": {
+            "T": {
+                "type": "object",
+                "required": ["d", "d"],
+                "additionalProperties": False,
+            }
+        },
+    }
+
+    canon_enum = _canonicalize_tool_schema(enum_schema)
+    canon_const = _canonicalize_tool_schema(const_schema)
+    canon_rich = _canonicalize_tool_schema(rich_schema)
+
+    # Literal ``required: ["a", "a"]`` preserved verbatim everywhere (never deduplicated).
+    expected_literal = {"a": 2, "required": ["a", "a"], "z": 1}
+    assert canon_enum == {"enum": [expected_literal]}
+    assert list(canon_enum["enum"][0].keys()) == ["a", "required", "z"]
+    assert canon_const == {"const": expected_literal}
+    assert canon_rich["default"] == expected_literal
+    assert canon_rich["examples"] == [expected_literal]
+    assert canon_rich["x-ext"] == expected_literal
+    assert canon_rich["properties"]["x"]["enum"] == [expected_literal]
+    assert canon_rich["properties"]["enum"]["const"] == expected_literal
+    assert canon_rich["properties"]["union"]["anyOf"][1]["const"] == expected_literal
+
+    # Real Draft202012Validator equivalence on enum and const!
+    for orig, canon in ((enum_schema, canon_enum), (const_schema, canon_const)):
+        orig_v = Draft202012Validator(orig)
+        canon_v = Draft202012Validator(canon)
+        for sample in (
+            {"required": ["a", "a"], "z": 1, "a": 2},
+            {"required": ["a"], "z": 1, "a": 2},
+            {"required": ["a", "a"]},
+        ):
+            assert canon_v.is_valid(sample) is orig_v.is_valid(sample)
+        assert canon_v.is_valid({"required": ["a", "a"], "z": 1, "a": 2}) is True
+        assert canon_v.is_valid({"required": ["a"], "z": 1, "a": 2}) is False
+
+    # Schema-level ``required`` still deduplicates preserving order across all schema keywords.
+    assert canon_rich["required"] == ["x", "enum"]
+    assert canon_rich["properties"]["x"]["required"] == ["k"]
+    assert canon_rich["properties"]["enum"]["required"] == ["p"]
+    assert canon_rich["properties"]["arr_single"]["items"]["required"] == ["i"]
+    assert canon_rich["properties"]["arr_tuple"]["items"][0]["required"] == ["t"]
+    assert canon_rich["properties"]["arr_tuple"]["prefixItems"][0]["required"] == ["pf"]
+    assert canon_rich["properties"]["union"]["anyOf"][0]["required"] == ["u"]
+    assert canon_rich["$defs"]["T"]["required"] == ["d"]
+    assert canon_rich["$defs"]["T"]["additionalProperties"] is False
 
 
 # ---------------------------------------------------------------------------

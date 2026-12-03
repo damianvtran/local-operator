@@ -68,6 +68,11 @@ from local_operator.model.effort import (
     resolve_effort_in,
     supported_efforts,
 )
+from local_operator.model.ids import (
+    is_gemini_3_or_later,
+    is_gemini_4_or_later,
+    is_gemini_model,
+)
 from local_operator.model.ids import normalised_id as _normalised_id
 from local_operator.model.registry import (
     ModelInfo,
@@ -382,29 +387,12 @@ _REJECT_SAMPLING = _SamplingPolicy(None, None, rejects=True)
 
 _SAMPLING_POLICY: tuple[tuple[re.Pattern[str], _SamplingPolicy], ...] = (
     # -- Google ------------------------------------------------------------
-    # Gemini 4+: Google's Gemini 4 Neon/Hydrogen guides specify that
-    # temperature/top_p/top_k are fixed/ignored or rejected with HTTP 400 when
-    # out of range and instruct callers to remove them. REJECT (not OMIT) so
-    # even an explicit stored agent or request override is suppressed instead
-    # of leaking onto the wire and breaking cache prefixes or 400ing.
-    (re.compile(r"gemini-(?:[4-9]|\d{2,3})(?:[.-]\d+)?(?!\d)"), _REJECT_SAMPLING),
-    # Gemini 3+: the reported bug. "For all Gemini 3 models, we strongly
-    # recommend keeping the temperature parameter at its default value of 1.0
-    # ... Changing the temperature (setting it below 1.0) may lead to
-    # unexpected behavior, such as looping or degraded performance, particularly
-    # in complex mathematical or reasoning tasks." — and, in the migration
-    # checklist, "we recommend removing this parameter"
-    # (https://ai.google.dev/gemini-api/docs/gemini-3). 3.6+ goes further and
-    # ignores custom values outright. Omitting satisfies every one of those
-    # readings at once, including the cell we could not resolve (whether
-    # 3.1-pro honours or ignores the value).
-    (re.compile(r"gemini-(?:[3-9]|\d{2,3})(?:[.-]\d+)?(?!\d)"), _OMIT_SAMPLING),
-    # Gemini <=2.5 genuinely HONOURS the pair, so dropping it would trade a
-    # working feature for nothing — the "worse bug" the note below warns about.
-    # Seeded rather than omitted because these are the documented per-model
-    # defaults the API's own getModel reports (temperature 1.0, topP 0.95), and
-    # keeping the keys present preserves a real, tunable knob.
-    (re.compile(r"gemini"), _SamplingPolicy(1.0, 0.95)),
+    # Resolved ahead of this table via the canonical anchored helpers in
+    # ``local_operator.model.ids`` (``is_gemini_4_or_later``,
+    # ``is_gemini_3_or_later``, ``is_gemini_model``) so vendor/resource
+    # prefixes, ``:variant`` suffixes, and ``@version`` pins classify cleanly
+    # while non-Gemini lookalikes such as ``custom/xgemini-4`` are never
+    # caught by unanchored ``pattern.search``.
     # -- Anthropic ---------------------------------------------------------
     # "Models released after Claude Opus 4.6 do not support setting
     # temperature. A value of 1.0 will be accepted for backwards compatibility,
@@ -1231,7 +1219,26 @@ def build_model_spec(hosting: str, model_name: str, info: ModelInfo | None = Non
     policy: _SamplingPolicy
     if canonical in _USER_SUPPLIED_MODEL_PROVIDERS:
         policy = _OMIT_SAMPLING
-
+    elif is_gemini_4_or_later(model_name):
+        # Gemini 4+: Google's Gemini 4 Neon/Hydrogen guides specify that
+        # temperature/top_p/top_k are fixed/ignored or rejected with HTTP 400
+        # when out of range and instruct callers to remove them. REJECT (not
+        # OMIT) so even an explicit stored agent or request override is
+        # suppressed instead of leaking onto the wire and breaking cache
+        # prefixes or 400ing. Resolved via the canonical anchored recognizer in
+        # ``model.ids`` so lookalikes like ``custom/xgemini-4`` are never caught.
+        policy = _REJECT_SAMPLING
+    elif is_gemini_3_or_later(model_name):
+        # Gemini 3+: "For all Gemini 3 models, we strongly recommend keeping
+        # the temperature parameter at its default value of 1.0 ... we recommend
+        # removing this parameter" (https://ai.google.dev/gemini-api/docs/gemini-3).
+        # 3.6+ ignores custom values outright; omitting lets the default apply
+        # while explicit overrides still ride on top.
+        policy = _OMIT_SAMPLING
+    elif is_gemini_model(model_name):
+        # Gemini <=2.5 genuinely honours temperature/top_p; seeded with Google's
+        # documented per-model defaults (1.0 / 0.95) to preserve a tunable knob.
+        policy = _SamplingPolicy(1.0, 0.95)
     else:
         for pattern, matched_policy in _SAMPLING_POLICY:
             if pattern.search(lowered):
