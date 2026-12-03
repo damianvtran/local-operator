@@ -531,12 +531,12 @@ def test_probe_results_use_only_remaining_budget_and_keep_partial_verdicts(monke
 @pytest.mark.parametrize("phase", ["submit", "result"])
 def test_a_submitted_probe_must_start_before_its_deadline(monkeypatch, worker_start_ms, phase):
     class DelayedWorker(_ProbeBudget):
-        def submit(self, probe, port, timeout):
+        def submit(self, connect, port, timeout):
             self.submitted.append(self.now())
 
             def dispatch():
                 self.ms = worker_start_ms
-                return probe(port, timeout)
+                return connect(port, timeout)
 
             # Dispatch after admission, either before the caller can cancel or
             # after it has entered a wait and can collect the no-verdict result.
