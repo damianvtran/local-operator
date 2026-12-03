@@ -438,15 +438,71 @@ def _fmt_usd(value: Any) -> str:
     return "n/a"
 
 
+def _finite_number(value: Any) -> float | None:
+    """Return a finite float for non-bool numeric values, else ``None``."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if math.isfinite(val):
+            return val
+    return None
+
+
+def _safe_count(value: Any) -> str:
+    """Format a count: ``None`` -> ``'0'``, finite non-bool numeric -> int, else ``'n/a'``."""
+
+    # None preserves Go `omitempty` zero-value semantics on insight/trace payloads.
+    if value is None:
+        return "0"
+    if isinstance(value, bool):
+        return "n/a"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(round(value))) if math.isfinite(value) else "n/a"
+    return "n/a"
+
+
+def _compute_member_adoption_pct(members: Any, active_members: float | None) -> str:
+    """Derive 0..100% member adoption for rows that omit ``adoption_pct`` (e.g. ``by_model``)."""
+
+    if active_members is None or active_members <= 0:
+        return "n/a"
+    row_members = _finite_number(members)
+    if row_members is None:
+        return "n/a"
+    pct = min(100.0, max(0.0, 100.0 * row_members / active_members))
+    return _fmt_pct_value(pct)
+
+
 def _quoted_member_label(display_name: Any, email: Any, *, fallback: str = "member") -> str:
     """Quote untrusted member display_name as data while preserving bounded email."""
 
     parts: list[str] = []
     if display_name:
-        parts.append(json.dumps(_safe_text(display_name, cap=64), ensure_ascii=False))
+        name_text = _safe_text(display_name, cap=64)
+        if name_text:
+            parts.append(json.dumps(name_text, ensure_ascii=False))
     if email:
-        parts.append(_safe_text(email, cap=80))
+        email_text = _safe_text(email, cap=80)
+        if email_text:
+            parts.append(email_text)
     return " / ".join(parts) if parts else fallback
+
+
+def _member_label_from_row(row: Mapping[str, Any], *, fallback: str = "member") -> str:
+    """Resolve member attribution across ``member_*`` and ``display_name``/``email`` keys."""
+
+    # GuardSecurityEventView and GuardTraceView emit member_name/member_email,
+    # while summary/member rows emit display_name/email. Check both so live
+    # events never fall through to "unattributed" and legacy payloads still work.
+    name = row.get("member_name") or row.get("display_name")
+    if name and not _safe_text(name, cap=64):
+        name = row.get("display_name")
+    email = row.get("member_email") or row.get("email")
+    if email and not _safe_text(email, cap=80):
+        email = row.get("email")
+    return _quoted_member_label(name, email, fallback=fallback)
 
 
 def _format_advisories(advisories: Any) -> list[str]:
@@ -574,6 +630,43 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
         if parts:
             lines.append("Summary: " + ", ".join(parts))
 
+    by_guardrail = data.get("by_guardrail")
+    if isinstance(by_guardrail, list) and by_guardrail:
+        guardrail_lines: list[str] = []
+        for row in by_guardrail[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            gid_text = _safe_text(row.get("guardrail_id"), cap=96)
+            # Quote untrusted rule ids as JSON data so multi-word names stay inert.
+            gid = json.dumps(gid_text, ensure_ascii=False) if gid_text else "unknown"
+            guardrail_lines.append(
+                f"- {gid}: blocks={_safe_count(row.get('blocks'))}, "
+                f"asks={_safe_count(row.get('asks'))}, "
+                f"errors={_safe_count(row.get('errors'))}, "
+                f"total={_safe_count(row.get('total'))}"
+            )
+        if guardrail_lines:
+            lines.append(f"By guardrail ({len(by_guardrail)}):")
+            lines.extend(guardrail_lines)
+
+    by_member = data.get("by_member")
+    if isinstance(by_member, list) and by_member:
+        member_lines: list[str] = []
+        for row in by_member[:_MAX_DISPLAY_ROWS]:
+            if not isinstance(row, Mapping):
+                continue
+            who_row = _member_label_from_row(row, fallback="unattributed")
+            member_lines.append(
+                f"- {who_row}: "
+                f"credential_exposures={_safe_count(row.get('credential_exposures'))}, "
+                f"guardrail_blocks={_safe_count(row.get('guardrail_blocks'))}, "
+                f"guardrail_asks={_safe_count(row.get('guardrail_asks'))}, "
+                f"excessive_guardrail_reports={_safe_count(row.get('excessive_guardrail_reports'))}"
+            )
+        if member_lines:
+            lines.append(f"By member ({len(by_member)}):")
+            lines.extend(member_lines)
+
     events = data.get("events")
     if isinstance(events, list) and events:
         lines.append(f"Events ({len(events)}):")
@@ -583,20 +676,30 @@ def _format_security_events(org_name: str, data: Mapping[str, Any]) -> str:
             etype = _safe_text(ev.get("event_type") or ev.get("kind") or "event", cap=64)
             sev = _safe_text(ev.get("severity") or "", cap=16)
             when = _safe_text(ev.get("occurred_at") or ev.get("day") or "", cap=32)
-            who = _quoted_member_label(
-                ev.get("display_name"), ev.get("email"), fallback="unattributed"
-            )
+            who = _member_label_from_row(ev, fallback="unattributed")
             diag_bits: list[str] = []
-            for fld in (
-                "detection_category",
-                "rule_source",
-                "harness",
-                "client_version",
-                "guardrails_enabled",
-                "critical_override",
+            # Include guardrail_id/outcome/team_label/model_id from GuardSecurityEventView
+            # so guardrail_block events identify which rule fired and where.
+            # Quote untrusted free-text/rule labels as JSON data so multi-word values
+            # cannot inject unquoted text into model-facing tool output.
+            for fld, cap, quote in (
+                ("guardrail_id", 96, True),
+                ("outcome", 32, False),
+                ("detection_category", 48, False),
+                ("rule_source", 48, False),
+                ("harness", 48, False),
+                ("model_id", 96, False),
+                ("team_label", 64, True),
+                ("client_version", 48, False),
+                ("guardrails_enabled", 48, False),
+                ("critical_override", 48, False),
             ):
-                if ev.get(fld) is not None and ev.get(fld) != "":
-                    diag_bits.append(f"{fld}={_safe_text(ev[fld], cap=48)}")
+                val = ev.get(fld)
+                if val is not None and val != "":
+                    safe_val = _safe_text(val, cap=cap)
+                    if safe_val:
+                        rendered = json.dumps(safe_val, ensure_ascii=False) if quote else safe_val
+                        diag_bits.append(f"{fld}={rendered}")
             line = f"- [{sev.upper() or 'INFO'}] {etype} at {when} (member={who})"
             if diag_bits:
                 line += " | " + ", ".join(diag_bits)
@@ -648,6 +751,11 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
 
     by_model = data.get("by_model")
     if isinstance(by_model, list) and by_model:
+        # GuardUsageModelRow omits adoption_pct (only GuardUsageHarnessRow carries it),
+        # so derive member adoption % from summary.active_members when absent.
+        active_members = (
+            _finite_number(summary.get("active_members")) if isinstance(summary, Mapping) else None
+        )
         lines.append("By model:")
         for row in by_model[:_MAX_DISPLAY_ROWS]:
             if not isinstance(row, Mapping):
@@ -655,13 +763,23 @@ def _format_usage_adoption(org_name: str, data: Mapping[str, Any]) -> str:
             prov = _safe_text(row.get("provider") or "", cap=32)
             model = _safe_text(row.get("model_id") or row.get("model") or "unknown", cap=96)
             label = f"{prov}/{model}" if prov and not model.startswith(f"{prov}/") else model
-            lines.append(
-                f"- {label}: sessions={row.get('sessions', 0)}, "
-                f"members={row.get('members', 0)}, "
-                f"adoption={_fmt_pct_value(row.get('adoption_pct'))}, "
+            raw_adoption = row.get("adoption_pct")
+            if raw_adoption is not None:
+                adoption_str = _fmt_pct_value(raw_adoption)
+            else:
+                adoption_str = _compute_member_adoption_pct(row.get("members"), active_members)
+            model_line = (
+                f"- {label}: sessions={_safe_count(row.get('sessions'))}, "
+                f"members={_safe_count(row.get('members'))}, "
+                f"adoption={adoption_str}, "
                 f"cache_hit={_fmt_ratio_pct(row.get('cache_hit_rate'))}, "
                 f"est_cost={_fmt_usd(row.get('estimated_usd_cost'))}"
             )
+            if row.get("median_duration_ms") is not None:
+                p50 = _fmt_ms(row.get("median_duration_ms"))
+                if p50 != "n/a":
+                    model_line += f", p50={p50}"
+            lines.append(model_line)
 
     by_member = data.get("by_member")
     if isinstance(by_member, list) and by_member:
@@ -744,16 +862,52 @@ def _format_traces(org_name: str, data: Mapping[str, Any]) -> str:
                 continue
             day = _safe_text(tr.get("day") or "", cap=16)
             harness = _safe_text(tr.get("harness") or "unknown", cap=32)
-            model = _safe_text(tr.get("model_id") or tr.get("model") or "n/a", cap=96)
+            prov = _safe_text(tr.get("provider") or "", cap=32)
+            raw_model = _safe_text(tr.get("model_id") or tr.get("model") or "", cap=96)
+            if raw_model:
+                model = (
+                    f"{prov}/{raw_model}"
+                    if prov and not raw_model.startswith(f"{prov}/")
+                    else raw_model
+                )
+            else:
+                model = prov or "n/a"
             effort = _safe_text(tr.get("effort") or "", cap=16)
             outcome = _safe_text(tr.get("outcome") or "", cap=24)
-            lines.append(
-                f"- {day} | harness={harness}, model={model}"
-                + (f", effort={effort}" if effort else "")
-                + f", outcome={outcome}, duration={_fmt_ms(tr.get('duration_ms'))}, "
-                f"in={tr.get('input_tokens', 0)}, out={tr.get('output_tokens', 0)}, "
-                f"errors={tr.get('error_count', 0)}"
+            member = _member_label_from_row(tr, fallback="")
+            team = _safe_text(tr.get("team_label") or "", cap=64)
+            # GuardTraceView returns total_ms; fall back to duration_ms for legacy payloads.
+            duration_ms = (
+                tr.get("total_ms") if tr.get("total_ms") is not None else tr.get("duration_ms")
             )
+            parts = [f"harness={harness}", f"model={model}"]
+            if effort:
+                parts.append(f"effort={effort}")
+            if member:
+                parts.append(f"member={member}")
+            if team:
+                parts.append(f"team={json.dumps(team, ensure_ascii=False)}")
+            parts.append(f"outcome={outcome}")
+            parts.append(f"duration={_fmt_ms(duration_ms)}")
+            parts.append(f"in={_safe_count(tr.get('input_tokens'))}")
+            parts.append(f"out={_safe_count(tr.get('output_tokens'))}")
+            cache_hit_val = tr.get("cache_hit_rate")
+            if cache_hit_val is not None:
+                cache_hit = _fmt_ratio_pct(cache_hit_val)
+                if cache_hit != "n/a":
+                    parts.append(f"cache_hit={cache_hit}")
+            est_cost_val = tr.get("estimated_usd_cost")
+            if est_cost_val is not None:
+                est_cost = _fmt_usd(est_cost_val)
+                if est_cost != "n/a":
+                    parts.append(f"est_cost={est_cost}")
+            parts.append(f"errors={_safe_count(tr.get('error_count'))}")
+            blocks_num = _finite_number(tr.get("guardrail_blocks"))
+            if blocks_num is not None and blocks_num > 0:
+                blocks_int = int(blocks_num)
+                if blocks_int > 0:
+                    parts.append(f"blocks={blocks_int}")
+            lines.append(f"- {day} | " + ", ".join(parts))
     else:
         lines.append("Traces: none in this window.")
     return "\n".join(lines)
