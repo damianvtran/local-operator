@@ -845,7 +845,8 @@ def test_cache_identity_survives_same_size_mtime_replacement(
     assert current.st_ino != prior.st_ino
 
     resolved = compression.transcript_for_read(directory, read_only=True)
-    assert resolved == decoded and resolved.read_bytes() == (second if replace_archive else first)
+    assert resolved is not None and resolved == decoded
+    assert resolved.read_bytes() == (second if replace_archive else first)
     proof: list[compression.ArchiveReadProof] = []
     assert (
         compression.transcript_for_read(directory, read_only=True, archive_proof=proof) == resolved
