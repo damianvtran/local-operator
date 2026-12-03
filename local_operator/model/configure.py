@@ -382,6 +382,12 @@ _REJECT_SAMPLING = _SamplingPolicy(None, None, rejects=True)
 
 _SAMPLING_POLICY: tuple[tuple[re.Pattern[str], _SamplingPolicy], ...] = (
     # -- Google ------------------------------------------------------------
+    # Gemini 4+: Google's Gemini 4 Neon/Hydrogen guides specify that
+    # temperature/top_p/top_k are fixed/ignored or rejected with HTTP 400 when
+    # out of range and instruct callers to remove them. REJECT (not OMIT) so
+    # even an explicit stored agent or request override is suppressed instead
+    # of leaking onto the wire and breaking cache prefixes or 400ing.
+    (re.compile(r"gemini-(?:[4-9]|\d{2,3})(?:[.-]\d+)?(?!\d)"), _REJECT_SAMPLING),
     # Gemini 3+: the reported bug. "For all Gemini 3 models, we strongly
     # recommend keeping the temperature parameter at its default value of 1.0
     # ... Changing the temperature (setting it below 1.0) may lead to
