@@ -298,7 +298,7 @@ async def test_inspect_inside_the_finish_branch_does_not_deadlock(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_audit_mode_refuses_obvious_writes_and_sweeps_changes() -> None:
+async def test_audit_mode_refuses_obvious_writes_and_sweeps_once_at_round_end() -> None:
     ran: list[str] = []
 
     async def run_command(command: str, timeout_s: float) -> Any:
@@ -311,19 +311,45 @@ async def test_audit_mode_refuses_obvious_writes_and_sweeps_changes() -> None:
             return _command_result(stdout="/home/user/.config/x\n", stdout_bytes=21)
         return _command_result()
 
-    rows: list[dict[str, Any]] = []
+    events: list[tuple[str, dict[str, Any]]] = []
     inspector = VerifierInspector(
-        run_command=run_command, window=lambda: 1, record_event=lambda _k, p: rows.append(p)
+        run_command=run_command,
+        window=lambda: 1,
+        record_event=lambda k, p: events.append((k, p)),
     )
     text, refused = await inspector.inspect({"command": "echo x > /home/user/file"})
     assert refused and "looks like it writes" in text
     assert inspector.mode == "audit"
-    text, refused = await inspector.inspect({"command": "cat /home/user/file"})
-    assert not refused and "cat /home/user/file" in ran
-    last = rows[-1]
-    assert last["readonly_enforcement"] == "audit"
-    assert last["changed_files"] == ["/home/user/.config/x"] and last["mutation_detected"] is True
-    assert "-newermt @1700000000" in next(c for c in ran if c.startswith("find "))
+    # Five real inspections run ZERO per-command sweeps (N instead of 2N).
+    n_commands = 5
+    for idx in range(n_commands):
+        text, refused = await inspector.inspect({"command": f"cat /home/user/file_{idx}"})
+        assert not refused
+    assert [c for c in ran if c.startswith("find ")] == []
+    cmd_rows = [p for k, p in events if k == "verifier_command" and not p.get("probe")]
+    assert len(cmd_rows) == n_commands + 1  # 1 refused write + 5 reads
+    assert all(p["readonly_enforcement"] == "audit" for p in cmd_rows)
+    assert all(p["mutation_detected"] is None for p in cmd_rows)
+
+    # Single end-of-round sweep audits the whole round once.
+    changed = await inspector.finalize_round(1)
+    assert changed == ["/home/user/.config/x"]
+    sweeps = [c for c in ran if c.startswith("find ")]
+    assert len(sweeps) == 1 and "-newermt @1700000000" in sweeps[0]
+    # Total guest RPCs after the one-time probe and window timestamp: N + 1
+    # (N commands + 1 round-end sweep), down from 2N.
+    post_setup = [c for c in ran if c not in (SANDBOX_PROBE, "date +%s")]
+    assert len(post_setup) == n_commands + 1
+    sweep_events = [p for k, p in events if k == "verifier_audit_sweep"]
+    assert len(sweep_events) == 1
+    assert sweep_events[0]["round"] == 1
+    assert sweep_events[0]["readonly_enforcement"] == "audit"
+    assert sweep_events[0]["changed_files"] == ["/home/user/.config/x"]
+    assert sweep_events[0]["mutation_detected"] is True
+
+    # Idempotent: a second finalize_round for the same round runs no RPC.
+    assert await inspector.finalize_round(1) is None
+    assert len([c for c in ran if c.startswith("find ")]) == 1
 
 
 @pytest.mark.asyncio
@@ -477,12 +503,17 @@ def test_config_refuses_out_of_range() -> None:
     for bad in bad_values:
         with pytest.raises(ValueError):
             CompletionVerifierConfig(**bad)
-    # The request cap is derived, never an independent constant: 10 commands
+    # The request cap is derived, never an independent constant: 20 commands
     # + 4 local reads + the refused call + the verdict.
-    assert CompletionVerifierConfig(rounds=1).stamp() == {
+    cfg = CompletionVerifierConfig(rounds=1)
+    assert cfg.max_commands == 20
+    assert cfg.limits().max_commands == 20
+    assert cfg.limits().max_requests == 26
+    assert cfg.wall_s == 180.0 and cfg.wall_s <= MAX_VERIFIER_WALL_S
+    assert cfg.stamp() == {
         "rounds": 1,
-        "max_requests": 16,
-        "max_commands": 10,
+        "max_requests": 26,
+        "max_commands": 20,
         "local_tool_allowance": 4,
         "wall_s": 180.0,
     }
@@ -646,6 +677,7 @@ def test_probe_refuses_a_sandbox_that_does_not_enforce(tmp_path: Path) -> None:
     argv = (tmp_path / "argv").read_text().splitlines()
     for flag in (
         "--ro-bind",
+        "--unshare-user",
         "--unshare-net",
         "--unshare-pid",
         "--unshare-ipc",
@@ -1144,3 +1176,435 @@ async def test_a_later_pass_clears_the_unverified_unmet_report(tmp_path: Path) -
     assert (await bridge.call(DONE))["details"]["terminal"] == "finish"
     [finish] = [p for k, p in actions if k == "finish"]
     assert finish["verified"] == "PASS" and "unverified_unmet" not in finish
+
+
+# -- bwrap --unshare-user fallback, round-end audit sweep, and image_path -----
+
+
+@pytest.mark.asyncio
+async def test_probe_falls_back_from_userns_to_privileged_bwrap_and_wraps_matching_variant() -> (
+    None
+):
+    """When ``--unshare-user`` fails (e.g. setuid bwrap with userns disabled),
+    ``ensure_mode`` tries ``SANDBOX_PROBE_FALLBACK`` and wraps subsequent
+    inspections with the exact variant that passed the probe."""
+    from local_operator.evaluation.completion_verifier import (
+        _BWRAP_PRIVILEGED,
+        _BWRAP_USERNS,
+        SANDBOX_PROBE_FALLBACK,
+    )
+
+    assert "--unshare-user" in _BWRAP_USERNS
+    assert "--unshare-user" not in _BWRAP_PRIVILEGED
+    ran: list[str] = []
+
+    async def run_command(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=2, stdout="", stderr="userns disabled", stdout_bytes=0)
+        if command == SANDBOX_PROBE_FALLBACK:
+            return _command_result(stdout=SANDBOX_TOKEN + "\n", stdout_bytes=18)
+        return _command_result(stdout="ok\n", stdout_bytes=3)
+
+    rows: list[dict[str, Any]] = []
+    inspector = VerifierInspector(
+        run_command=run_command, window=lambda: 1, record_event=lambda _k, p: rows.append(p)
+    )
+    assert await inspector.ensure_mode() == "sandboxed"
+    assert ran == [SANDBOX_PROBE, SANDBOX_PROBE_FALLBACK]
+    assert rows[0]["sandbox_variant"] == "privileged"
+    assert rows[0]["fallback_attempted"] is True
+    assert rows[0]["primary_exit_code"] == 2
+    assert rows[0]["guarantees"]
+
+    text, refused = await inspector.inspect({"command": "cat /tmp/out.txt"})
+    assert not refused and "ok" in text
+    assert ran[-1] == sandboxed("cat /tmp/out.txt", wrapper=_BWRAP_PRIVILEGED)
+    assert "--unshare-user" not in ran[-1]
+    # Sandboxed mode never runs an audit sweep on finalize_round.
+    assert await inspector.finalize_round(1) is None
+    assert len(ran) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_code", "stdout"),
+    [(3, ""), (0, "WRITABLE\n"), (0, "PID-SHARED\n")],
+    ids=["missing-bwrap", "writable", "pid-shared"],
+)
+async def test_probe_does_not_fallback_when_bwrap_missing_or_isolation_failed(
+    exit_code: int, stdout: str
+) -> None:
+    ran: list[str] = []
+
+    async def run_command(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        return _command_result(exit_code=exit_code, stdout=stdout, stdout_bytes=len(stdout))
+
+    inspector = VerifierInspector(run_command=run_command, window=lambda: 1)
+    assert await inspector.ensure_mode() == "audit"
+    assert ran == [SANDBOX_PROBE]
+
+
+@pytest.mark.asyncio
+async def test_arm_completion_verifier_runs_single_audit_sweep_per_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In ``audit`` mode, ``_arm_completion_verifier`` invokes
+    ``finalize_round`` once at the end of the round rather than sweeping per
+    command."""
+    from local_operator.evaluation.session_arm import _arm_completion_verifier
+    from local_operator.harness.types import ChatRequest
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+    from tests.unit.session.test_launch_subagent import MODEL
+    from tests.unit.session.test_verify_completion import (
+        TreeStream,
+        text_turn,
+        tool_turn,
+    )
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.chdir(tmp_path)
+    ran: list[str] = []
+
+    async def run_command(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        if command == "date +%s":
+            return _command_result(stdout="1700000123\n", stdout_bytes=11)
+        if command.startswith("find "):
+            return _command_result(stdout="/tmp/touched.txt\n", stdout_bytes=17)
+        return _command_result(stdout="42\n", stdout_bytes=3)
+
+    def reply(request: ChatRequest) -> list[Any]:
+        results = [m for m in request.messages if m.role in ("tool", "toolResult")]
+        if len(results) < 3:
+            return tool_turn("inspect_command", {"command": f"cat part_{len(results)}"})
+        return text_turn("All 3 parts verified\nVERDICT: PASS")
+
+    parent = Session(
+        model=MODEL,
+        stream_fn=TreeStream(reply),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess"),
+        system_blocks_provider=lambda: ["stable"],
+    )
+    bridge = _bridge(tmp_path, max_steps=10, instruction="Check 3 parts.")
+    bridge.run_command = run_command
+    written: list[tuple[str, dict[str, Any]]] = []
+    record = SimpleNamespace(write=lambda kind, payload: written.append((kind, payload)))
+    handle = SimpleNamespace(session=parent, verifier_job_ids=set())
+    _arm_completion_verifier(
+        bridge=bridge,
+        handle=handle,  # type: ignore[arg-type]
+        record=record,  # type: ignore[arg-type]
+        config=CompletionVerifierConfig(rounds=1),
+        wall_remaining=None,
+    )
+    try:
+        reply_ = await asyncio.wait_for(bridge.call(DONE), timeout=20)
+        assert reply_["details"]["terminal"] == "finish"
+    finally:
+        await parent.dispose()
+
+    sweeps = [c for c in ran if c.startswith("find ")]
+    assert len(sweeps) == 1 and "-newermt @1700000123" in sweeps[0]
+    sweep_rows = [p for k, p in written if k == "verifier_audit_sweep"]
+    assert len(sweep_rows) == 1
+    assert sweep_rows[0]["round"] == 1
+    assert sweep_rows[0]["changed_files"] == ["/tmp/touched.txt"]
+    assert sweep_rows[0]["mutation_detected"] is True
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_path_reads_bounds_and_returns_image_content(tmp_path: Path) -> None:
+    """Real guest snippet executed through ``/bin/sh`` + Python: reads PNG,
+    JPEG, WebP, GIF, and an oversized multi-chunk PNG (> 1280px & > 45 KiB),
+    downscaling to ``IMAGE_SCREEN_MAX_EDGE`` and registering typed visual
+    evidence."""
+    import base64
+    import io
+    import random
+    import subprocess
+
+    from PIL import Image
+
+    from local_operator.harness.types import ImageContent, TextContent, ToolContext
+    from local_operator.harness.verifier import counted_host_tools
+    from local_operator.harness.verifier_evidence import VerifierEvidence
+    from local_operator.imaging import IMAGE_SCREEN_MAX_EDGE
+
+    # Build real images on disk: small PNG, JPEG, WebP, GIF, a multi-chunk
+    # 2400x1600 synthetic chart PNG (> 100 KiB raw so multi-chunk transfer
+    # exercises even without Pillow on the guest, and controller bound_screen_frame
+    # downscales to 1280px), plus a multi-megabyte noisy 2400x1600 PNG to test
+    # guest Pillow in-memory downscaling when Pillow is available on PATH.
+    png_path = tmp_path / "chart.png"
+    Image.new("RGBA", (320, 200), (20, 120, 220, 180)).save(png_path, format="PNG")
+
+    jpg_path = tmp_path / "slide.jpg"
+    Image.new("RGB", (640, 360), (200, 80, 40)).save(jpg_path, format="JPEG", quality=90)
+
+    webp_path = tmp_path / "preview.webp"
+    Image.new("RGB", (120, 90), (40, 180, 90)).save(webp_path, format="WEBP")
+
+    gif_path = tmp_path / "anim.gif"
+    Image.new("P", (80, 60)).save(gif_path, format="GIF")
+
+    big_path = tmp_path / "oversized_report.png"
+    # Horizontal gradient + subtle stripes: > 60 KiB PNG (2+ chunks raw) yet
+    # well under the non-Pillow transfer cap, exercising raw multi-chunk + controller downscale.
+    row = bytes(c for x in range(2400) for c in ((x * 7) % 256, (x * 13) % 256, (x * 29) % 256))
+    big_bytes = bytearray()
+    for y in range(1600):
+        shift = (y * 19) % 2400
+        big_bytes.extend(row[shift * 3 :] + row[: shift * 3])
+    Image.frombytes("RGB", (2400, 1600), bytes(big_bytes)).save(big_path, format="PNG")
+    assert big_path.stat().st_size > 60_000
+
+    huge_noisy_path = tmp_path / "huge_noisy_report.png"
+    rng = random.Random(42)
+    Image.frombytes("RGB", (2400, 1600), rng.randbytes(2400 * 1600 * 3)).save(
+        huge_noisy_path, format="PNG"
+    )
+    assert huge_noisy_path.stat().st_size > 6_000_000
+
+    ran: list[str] = []
+    guest_env: dict[str, str] = {}
+
+    async def local_sh_guest(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        if command == SANDBOX_PROBE:
+            # Exercise real audit-mode execution of the Python snippet on this host.
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        proc = subprocess.run(
+            ["/bin/sh", "-c", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            env=guest_env or None,
+        )
+        # Mirror _make_run_command's 64 KiB stdout cap to prove every chunk fits.
+        assert len(proc.stdout.encode("utf-8")) <= 64 * 1024
+        return _command_result(
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            stdout_bytes=len(proc.stdout.encode("utf-8")),
+            stderr_bytes=len(proc.stderr.encode("utf-8")),
+        )
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    inspector = VerifierInspector(
+        run_command=local_sh_guest,
+        window=lambda: 1,
+        record_event=lambda k, p: events.append((k, p)),
+    )
+    typed = VerifierEvidence(required_modalities=frozenset({"image"}))
+    [tool], used = counted_host_tools(
+        [inspector.tool()],
+        limit=10,
+        on_call=lambda _c: None,
+        on_exhausted=lambda: None,
+        on_result=typed.record_result,
+    )
+    ctx = ToolContext()
+
+    for path, expected_size in (
+        (png_path, (320, 200)),
+        (jpg_path, (640, 360)),
+        (webp_path, (120, 90)),
+        (gif_path, (80, 60)),
+    ):
+        res = await tool.execute("img", {"image_path": str(path)}, None, None, ctx)
+        assert not res.is_error, res.content
+        texts = [b.text for b in res.content if isinstance(b, TextContent)]
+        images = [b for b in res.content if isinstance(b, ImageContent)]
+        assert len(images) == 1
+        assert any(
+            f"Visual artifact: {path} ({expected_size[0]}x{expected_size[1]})" in t for t in texts
+        ), texts
+        with Image.open(io.BytesIO(base64.b64decode(images[0].data))) as decoded:
+            assert decoded.size == expected_size
+
+    # Oversized 2400x1600 image must be downscaled to IMAGE_SCREEN_MAX_EDGE (1280).
+    big_res = await tool.execute("big", {"image_path": str(big_path)}, None, None, ctx)
+    assert not big_res.is_error, big_res.content
+    big_images = [b for b in big_res.content if isinstance(b, ImageContent)]
+    assert len(big_images) == 1
+    with Image.open(io.BytesIO(base64.b64decode(big_images[0].data))) as decoded:
+        assert max(decoded.size) == IMAGE_SCREEN_MAX_EDGE
+        w, h = decoded.size
+    big_texts = [b.text for b in big_res.content if isinstance(b, TextContent)]
+    assert any(f"Visual artifact: {big_path} ({w}x{h})" in t for t in big_texts), big_texts
+
+    # Multi-megabyte (> 6 MiB) noisy 2400x1600 PNG on a Pillow-capable guest:
+    # in-memory guest downscale keeps chunk count small and fits 64 KiB/RPC.
+    import os
+    import sys
+
+    venv_bin = str(Path(sys.executable).parent)
+    guest_env["PATH"] = f"{venv_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+    huge_res = await tool.execute("huge", {"image_path": str(huge_noisy_path)}, None, None, ctx)
+    assert not huge_res.is_error, huge_res.content
+    huge_images = [b for b in huge_res.content if isinstance(b, ImageContent)]
+    assert len(huge_images) == 1
+    with Image.open(io.BytesIO(base64.b64decode(huge_images[0].data))) as decoded:
+        assert max(decoded.size) == IMAGE_SCREEN_MAX_EDGE
+    assert used() == 6
+    # Typed evidence automatically registered each returned ImageContent block.
+    image_refs = [eid for eid, item in typed.registry.items() if item.modality == "image"]
+    assert len(image_refs) == 6
+    # Tool schema & description advertise image_path clearly.
+    schema = inspector.tool().parameters
+    assert "image_path" in schema["properties"]
+    assert "image_path" in inspector.tool().description
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_path_negative_cases_and_mutual_exclusivity(tmp_path: Path) -> None:
+    """Missing file, non-image file, empty file, directory, >20 MiB file,
+    corrupt PNG, and invalid/mutually-exclusive argument combinations."""
+    import subprocess
+
+    from local_operator.evaluation.completion_verifier import MAX_IMAGE_FILE_BYTES
+    from local_operator.harness.types import ImageContent, TextContent, ToolContext
+    from local_operator.harness.verifier import (
+        NOT_DISPATCHED_DETAIL,
+        counted_host_tools,
+    )
+    from local_operator.harness.verifier_evidence import (
+        VerifierEvidence,
+        VerifierEvidenceItem,
+    )
+
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text("not an image", encoding="utf-8")
+    empty_file = tmp_path / "empty.png"
+    empty_file.write_bytes(b"")
+    corrupt_png = tmp_path / "corrupt.png"
+    corrupt_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"garbage-bytes")
+    subdir = tmp_path / "folder.png"
+    subdir.mkdir()
+    huge_file = tmp_path / "huge.png"
+    with huge_file.open("wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+        fh.truncate(MAX_IMAGE_FILE_BYTES + 1)
+
+    ran: list[str] = []
+
+    async def local_sh_guest(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        if command == SANDBOX_PROBE:
+            return _command_result(exit_code=3, stdout="", stdout_bytes=0)
+        proc = subprocess.run(
+            ["/bin/sh", "-c", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return _command_result(
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            stdout_bytes=len(proc.stdout.encode("utf-8")),
+            stderr_bytes=len(proc.stderr.encode("utf-8")),
+        )
+
+    window_open = True
+    inspector = VerifierInspector(
+        run_command=local_sh_guest, window=lambda: 1 if window_open else None
+    )
+    inspector.evidence = VerifierEvidence(
+        items=(VerifierEvidenceItem("frame:0", TextContent(text="ok")),)
+    )
+    [tool], used = counted_host_tools(
+        [inspector.tool()],
+        limit=10,
+        on_call=lambda _c: None,
+        on_exhausted=lambda: None,
+    )
+    ctx = ToolContext()
+
+    # Mutually exclusive & invalid argument combos must NOT be dispatched or charged.
+    for bad_args in (
+        {"command": "ls", "image_path": str(txt_file)},
+        {"image_path": str(txt_file), "artifact_id": "frame:0"},
+        {"command": "ls", "artifact_id": "frame:0"},
+        {"command": "ls", "image_path": str(txt_file), "artifact_id": "frame:0"},
+        {"image_path": ""},
+        {"image_path": "   "},
+        {"image_path": "/tmp/bad\x00.png"},
+        {"image_path": str(txt_file), "timeout_s": 0},
+        {"image_path": str(txt_file), "extra": 1},
+    ):
+        res = await tool.execute("bad", bad_args, None, None, ctx)
+        assert res.is_error, bad_args
+        assert res.details == {NOT_DISPATCHED_DETAIL: True}, bad_args
+    assert used() == 0 and ran == []
+
+    # Outside the verification window: refused and not dispatched.
+    window_open = False
+    outside = await tool.execute("out", {"image_path": str(txt_file)}, None, None, ctx)
+    assert outside.is_error and outside.details == {NOT_DISPATCHED_DETAIL: True}
+    assert used() == 0 and ran == []
+    window_open = True
+
+    # Guest-side negative cases: dispatched (counted), never return ImageContent.
+    cases = [
+        (tmp_path / "missing.png", "file not found"),
+        (txt_file, "unrecognized image format"),
+        (empty_file, "file is empty"),
+        (subdir, "not a regular file"),
+        (huge_file, "20 MiB limit"),
+        (corrupt_png, "Cannot inspect image"),
+    ]
+    for path, expected_msg in cases:
+        res = await tool.execute("neg", {"image_path": str(path)}, None, None, ctx)
+        assert res.is_error, path
+        assert res.details is None, path  # dispatched to guest -> counted
+        assert not any(isinstance(b, ImageContent) for b in res.content)
+        texts = " ".join(b.text for b in res.content if isinstance(b, TextContent))
+        assert expected_msg in texts, (path, texts)
+    assert used() == len(cases)
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_path_respects_sandboxed_wrapper(tmp_path: Path) -> None:
+    """In ``sandboxed`` mode, ``image_path`` wraps the guest read command in
+    the exact bwrap wrapper that passed ``ensure_mode``."""
+    import base64
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    from local_operator.evaluation.completion_verifier import _BWRAP_USERNS
+    from local_operator.harness.types import ImageContent, ToolContext
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(buf, format="PNG")
+    raw = buf.getvalue()
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    b64 = base64.b64encode(raw).decode("ascii")
+    payload = f"OK:{len(raw)}:{digest}:{b64}\n"
+    ran: list[str] = []
+
+    async def fake_guest(command: str, timeout_s: float) -> Any:
+        ran.append(command)
+        if command == SANDBOX_PROBE:
+            return _command_result(stdout=SANDBOX_TOKEN + "\n", stdout_bytes=18)
+        return _command_result(stdout=payload, stdout_bytes=len(payload))
+
+    inspector = VerifierInspector(run_command=fake_guest, window=lambda: 1)
+    res = await inspector.tool().execute(
+        "s1", {"image_path": "/home/user/Desktop/chart.png"}, None, None, ToolContext()
+    )
+    assert not res.is_error, res.content
+    assert ran[0] == SANDBOX_PROBE
+    assert ran[1].startswith(_BWRAP_USERNS + " /bin/sh -c ")
+    assert any(isinstance(b, ImageContent) for b in res.content)

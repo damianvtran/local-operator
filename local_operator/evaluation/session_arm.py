@@ -5791,6 +5791,9 @@ def _arm_completion_verifier(
             # awaited, never cancelled -- a cancelled adapter RPC poisons the
             # session (live ``t31v-t003``: the worker's next command failed).
             await inspector.drain()
+            # In audit mode, sweep once for unexpected file modifications across
+            # the whole verification round rather than after every inspect call.
+            await inspector.finalize_round(round_)
         state["verdicts"].append(
             {
                 "round": round_,
