@@ -67,6 +67,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
@@ -3046,6 +3047,95 @@ _WIRE_BUDGET_RATCHET = 0.75
 #: the floor the ladder hands over to the sticky image degrade instead, which
 #: at least says plainly that images are gone.
 _WIRE_BUDGET_FLOOR = 4_000_000
+
+#: Minimum and maximum plausible request-body byte ceilings accepted from a
+#: provider HTTP 413 message (64 KiB .. 1 GiB). Rejects absurd figures such as
+#: error codes, port numbers, or multi-terabyte artifacts while covering every
+#: real API/proxy body cap.
+_PROVIDER_BYTE_LIMIT_MIN_BYTES = 65_536
+_PROVIDER_BYTE_LIMIT_MAX_BYTES = 1_073_741_824
+
+#: Safety headroom applied when snapping the session wire budget to a provider-
+#: reported byte ceiling so JSON/base64/header framing never trips the same cap
+#: on the next turn.
+_WIRE_BUDGET_SNAP_HEADROOM = 0.90
+
+_PROVIDER_BYTE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "byte": 1,
+    "bytes": 1,
+    "kib": 1024,
+    "mib": 1024 * 1024,
+    "gib": 1024 * 1024 * 1024,
+    "kb": 1_000,
+    "mb": 1_000_000,
+    "gb": 1_000_000_000,
+}
+
+# Quantity token: optional thousands commas or decimal fraction followed by an
+# explicit byte/binary/decimal unit. Lookbehind rejects negative numbers and
+# version/identifier prefixes (e.g. ``-8 MiB``, ``v1.8 MiB``, ``foo10MB``).
+_PROVIDER_BYTE_QTY_PATTERN = (
+    r"(?<![-\w.])"
+    r"(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?P<unit>bytes?|kib|mib|gib|kb|mb|gb)\b"
+)
+
+# Prefix ceiling context: ceiling verb/noun + bounded size/body/payload/grammar
+# connectors + quantity (e.g. ``maximum size of 8388608 bytes``, ``limit of
+# 8388608 bytes``, ``exceeds 10485760 bytes``, ``exceeds the 8 MiB limit``,
+# ``max body size 16 MiB``, ``exceeds 10 MB``, ``limit: 4.5 MB``).
+_PROVIDER_BYTE_PREFIX_CONNECTOR = (
+    r"(?:the|a|an|of|to|is|be|at|in|for|by|"
+    r"request|http|api|body|payload|entity|content|message|upload|input|file|"
+    r"size|length|limit|max|maximum|allowed|configured|permitted|supported|accepted|total)"
+)
+_PROVIDER_BYTE_LIMIT_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:max(?:imum)?|limit(?:ed)?|exceed(?:s|ed|ing)?|cap|ceiling|at\s+most|up\s+to)"
+    r"(?:[\s_:=(\-/]+" + _PROVIDER_BYTE_PREFIX_CONNECTOR + r"){0,6}"
+    r"(?:\s+-\s+|[\s_:=(\/]+)" + _PROVIDER_BYTE_QTY_PATTERN,
+    re.IGNORECASE,
+)
+
+# Suffix ceiling context: quantity followed immediately by an optional
+# request/body/payload/size noun and a ceiling noun (e.g. ``8 MiB limit``,
+# ``16 MiB body limit``, ``10 MB max``, ``10 MB payload cap``).
+_PROVIDER_BYTE_LIMIT_SUFFIX_RE = re.compile(
+    _PROVIDER_BYTE_QTY_PATTERN
+    + r"(?:[\s\-]+(?:request|body|payload|entity|content|upload|size)){0,2}"
+    + r"[\s\-]+(?:limit|max(?:imum)?|cap)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_provider_request_byte_limit(error_text: str) -> int | None:
+    """Parse an explicit provider request-body byte limit from a 413 error string.
+
+    Supports bytes (``bytes``/``byte``), binary units (``KiB``, ``MiB``, ``GiB``),
+    and decimal units (``KB``, ``MB``, ``GB``) only when adjacent to explicit
+    ceiling/limit context (e.g. ``maximum size of 8388608 bytes``, ``exceeds the
+    8 MiB limit``, ``max body size 16 MiB``, ``limit: 4.5 MB``). Rejects values
+    outside ``[64 KiB, 1 GiB]`` so unrelated figures never distort the budget.
+    """
+    if not error_text:
+        return None
+    candidates: list[int] = []
+    for pattern in (_PROVIDER_BYTE_LIMIT_PREFIX_RE, _PROVIDER_BYTE_LIMIT_SUFFIX_RE):
+        for match in pattern.finditer(error_text):
+            raw_num = match.group("num").replace(",", "")
+            if len(raw_num) > 20:
+                continue
+            unit = match.group("unit").lower()
+            multiplier = _PROVIDER_BYTE_UNIT_MULTIPLIERS.get(unit)
+            if multiplier is None:
+                continue
+            try:
+                parsed = int(Decimal(raw_num) * multiplier)
+            except (InvalidOperation, ValueError, OverflowError):
+                continue
+            if _PROVIDER_BYTE_LIMIT_MIN_BYTES <= parsed <= _PROVIDER_BYTE_LIMIT_MAX_BYTES:
+                candidates.append(parsed)
+    return min(candidates) if candidates else None
 
 
 def _idle_cache_ttl_from_usage(usage: Any) -> float | None:
@@ -7563,7 +7653,17 @@ class Session:
             for message in rendered
             if any(isinstance(block, ImageContent) for block in message.content)
         )
-        tightened = max(int(budget * _WIRE_BUDGET_RATCHET), _WIRE_BUDGET_FLOOR)
+        ratcheted = int(budget * _WIRE_BUDGET_RATCHET)
+        parsed_limit = _parse_provider_request_byte_limit(str(error))
+        if parsed_limit is not None:
+            # Snap directly under the provider-reported ceiling (with 10%
+            # framing headroom) instead of burning multiple 25% ratchet turns
+            # to converge, while keeping ``min(ratcheted, snapped)`` so a
+            # repeat 413 at the snapped budget still ratchets strictly down.
+            snapped = int(parsed_limit * _WIRE_BUDGET_SNAP_HEADROOM)
+            tightened = max(min(ratcheted, snapped), _WIRE_BUDGET_FLOOR)
+        else:
+            tightened = max(ratcheted, _WIRE_BUDGET_FLOOR)
 
         # Two INDEPENDENT ways to have nothing left to buy, and either one on
         # its own is terminal — joining them with ``and`` is the round 1
