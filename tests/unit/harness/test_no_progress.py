@@ -363,7 +363,7 @@ async def test_distinct_unparsed_arguments_break_error_streak(pattern):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "names,states,batch,contract,note_at",
+    "actions,states,batch,contract,note_at",
     [
         ("aaa", ["pending", "pending", "ready"], 1, True, 2),
         ("aaa", ["pending", "running", "pending"], 1, True, None),
@@ -371,22 +371,45 @@ async def test_distinct_unparsed_arguments_break_error_streak(pattern):
         ("abac", ["x"] * 4, 2, True, None),
         ("abab", ["x", "x", "x", "y"], 2, True, None),
         ("aa", ["x"] * 2, 2, True, None),
-        ("abcda", ["x"] * 5, 1, True, None),
+        ("abcda", ["x"] * 5, 1, True, 5),
+        # A different URL is a different action even with byte-identical output.
+        # Only the final fetch matches the first, across four intervening calls.
+        (
+            [
+                ("fetch", {"url": "https://example.org/"}),
+                ("fetch", {"url": "https://example.org/#releases"}),
+                "search",
+                "read",
+                "list",
+                ("fetch", {"url": "https://example.org/"}),
+            ],
+            ["x"] * 6,
+            1,
+            True,
+            6,
+        ),
+        (
+            ["first", *(f"probe{i}" for i in range(NO_PROGRESS_LIMIT)), "first"],
+            ["x"] * (NO_PROGRESS_LIMIT + 2),
+            1,
+            True,
+            None,
+        ),
         ("aaa", ["x"] * 3, 1, False, None),
         ("aa", ["aborted"] * 2, 1, True, None),
     ],
 )
-async def test_contract_advisory_at_continuation(names, states, batch, contract, note_at):
+async def test_contract_advisory_at_continuation(actions, states, batch, contract, note_at):
     from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
 
     stream, executed, _, end = await run_calls(
-        [(name, {}) for name in names],
+        [(action, {}) if isinstance(action, str) else action for action in actions],
         results=[[TextContent(text=s)] for s in states],
         batch_size=batch,
         contract=contract,
     )
-    assert len(executed) == len(names) and end.error is None
-    assert len(stream.requests) == 1 + len(names) // batch
+    assert len(executed) == len(actions) and end.error is None
+    assert len(stream.requests) == 1 + len(actions) // batch
     notes = advisories(end.messages)
     assert len(notes) == int(note_at is not None)
     if note_at is not None:

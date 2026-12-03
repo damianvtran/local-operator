@@ -1687,15 +1687,13 @@ class _BatchProgress:
 class _NoProgressGuard:
     """Bounded streaming detector for unchanged period-1/2/3 tool cycles.
 
-    Keep only the last three digest pairs and three lag-match counts, never output
-    bodies. A changing result breaks that lag's streak; IDs and timing do not
-    count as progress. Work is one hash per action and result plus three lag comparisons
-    per call, independent of run length (hashing still scales with payload size).
+    Keep bounded digest history, never output bodies. Contract advisories can
+    look further back for the same action, but cycle detection always compares
+    only the last three lags. A changing result breaks that lag's streak; IDs
+    and timing do not count as progress.
     """
 
-    history: deque[_Observation] = field(
-        default_factory=lambda: deque(maxlen=NO_PROGRESS_MAX_PERIOD)
-    )
+    history: deque[_Observation]
     matches: list[int] = field(default_factory=lambda: [0] * NO_PROGRESS_MAX_PERIOD)
     warned: bool = False
 
@@ -2785,7 +2783,15 @@ class AgentLoop:
         run_context_tokens: int | None = None
         last_error_batch: str | None = None
         repeated_error_batches = 0
-        no_progress = _NoProgressGuard()
+        no_progress = _NoProgressGuard(
+            history=deque(
+                maxlen=(
+                    NO_PROGRESS_LIMIT
+                    if config.final_response_gate is not None
+                    else NO_PROGRESS_MAX_PERIOD
+                )
+            )
+        )
         contract_advised = False
         no_progress_recoveries = 0
         # Re-asks this run has spent on turns whose tool calls arrived with no
