@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -16,23 +17,38 @@ import pytest
 from PIL import Image
 
 from local_operator.evaluation.desktop_mcp import (
+    _KEY_ALIASES,
+    _VALID_KEYS,
     ASK_USER_TOOL,
     DESKTOP_ACTIONS_TOOL,
     DESKTOP_CROP_STREAM_ID,
     DESKTOP_INSPECT_REGION_TOOL,
     DESKTOP_STREAM_ID,
     DESKTOP_UI_TREE_TOOL,
+    MAX_HOTKEY_KEYS,
+    MAX_SCROLL_DELTA,
+    MAX_TYPE_CHARS,
     START_SERVICE_TOOL,
     DefaultServiceLauncher,
     DesktopMcpRuntime,
+    PyAutoGUIActionExecutor,
+    _set_x11_clipboard,
     build_mcp_server,
+    capture_screen_http,
+    fetch_a11y_http,
     format_ui_tree,
     normalize_key_name,
     offered_tool_names,
+    validate_service_prefix,
 )
 from local_operator.evaluation.protocol import FrameGeometry, FrameSize
-from local_operator.imaging import IMAGE_SCREEN_MAX_EDGE
-from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY, _capture_claim_of
+from local_operator.harness.types import ImageContent
+from local_operator.imaging import IMAGE_MAX_BYTES, IMAGE_SCREEN_MAX_EDGE
+from local_operator.mcp.tool_bridge import (
+    CAPTURE_CLAIM_META_KEY,
+    _capture_claim_of,
+    format_mcp_result,
+)
 
 
 def _make_png(
@@ -63,8 +79,8 @@ class FakeExecutor:
     def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
         self.calls.append(("click", {"x": x, "y": y, "button": button, "clicks": clicks}))
 
-    def move(self, x: int, y: int) -> None:
-        self.calls.append(("move", {"x": x, "y": y}))
+    def move_pointer(self, x: int, y: int) -> None:
+        self.calls.append(("move_pointer", {"x": x, "y": y}))
 
     def drag(
         self,
@@ -262,7 +278,7 @@ class TestDesktopActions:
             "click",
             "click",
             "click",
-            "move",
+            "move_pointer",
             "drag",
             "scroll",
             "type_text",
@@ -310,6 +326,97 @@ class TestDesktopActions:
         assert normalize_key_name("Escape") == "esc"
         assert normalize_key_name("Page_Down") == "pagedown"
         assert normalize_key_name("a") == "a"
+        assert normalize_key_name(" ") == "space"
+        assert normalize_key_name("+") == "+"
+        assert normalize_key_name("plus") == "+"
+        # Every alias target must belong to the canonical valid key set.
+        assert set(_KEY_ALIASES.values()).issubset(_VALID_KEYS)
+
+        with pytest.raises(ValueError, match="hotkey"):
+            normalize_key_name("ctrl+s")
+        with pytest.raises(ValueError, match="unknown key"):
+            normalize_key_name("totally_bogus_key")
+
+    @pytest.mark.asyncio
+    async def test_space_key_action_and_input_validation_bounds(self) -> None:
+        png = _make_png(1920, 1080)
+        executor = FakeExecutor()
+        runtime = DesktopMcpRuntime(
+            capture_screen=lambda: png, action_executor=executor, settle_s=0.0
+        )
+
+        # Space character key must normalize to "space" instead of failing strip().
+        blocks, is_error = await runtime.desktop_actions(
+            {
+                "actions": [
+                    {"type": "key", "key": " "},
+                    {"type": "hotkey", "keys": ["ctrl", " "]},
+                ]
+            }
+        )
+        assert not is_error
+        assert executor.calls == [
+            ("press_key", {"key": "space"}),
+            ("hotkey", {"keys": ["ctrl", "space"]}),
+        ]
+
+        # Compound chord in single key rejected with hotkey guidance.
+        err_blocks, err = await runtime.desktop_actions(
+            {"actions": [{"type": "key", "key": "ctrl+s"}]}
+        )
+        assert err and "hotkey" in err_blocks[0]["text"]
+
+        # Unknown key rejected.
+        err_blocks, err = await runtime.desktop_actions(
+            {"actions": [{"type": "key", "key": "bogus_key_xyz"}]}
+        )
+        assert err and "unknown key" in err_blocks[0]["text"]
+
+        # Hotkey count cap enforced.
+        err_blocks, err = await runtime.desktop_actions(
+            {"actions": [{"type": "hotkey", "keys": ["a"] * (MAX_HOTKEY_KEYS + 1)}]}
+        )
+        assert err and "too many keys" in err_blocks[0]["text"]
+
+        # Scroll runaway delta rejected.
+        err_blocks, err = await runtime.desktop_actions(
+            {"actions": [{"type": "scroll", "delta_y": -(MAX_SCROLL_DELTA + 1)}]}
+        )
+        assert err and str(MAX_SCROLL_DELTA) in err_blocks[0]["text"]
+
+        # Type runaway text length and duration rejected.
+        err_blocks, err = await runtime.desktop_actions(
+            {"actions": [{"type": "type", "text": "x" * (MAX_TYPE_CHARS + 1)}]}
+        )
+        assert err and str(MAX_TYPE_CHARS) in err_blocks[0]["text"]
+
+        err_blocks, err = await runtime.desktop_actions(
+            {"actions": [{"type": "type", "text": "x" * 500, "interval": 1.0}]}
+        )
+        assert err and "estimated typing duration" in err_blocks[0]["text"]
+
+    def test_clipboard_timeout_falls_back_to_xsel_and_hscroll_error(self) -> None:
+        # m1: xclip timeout falls back to xsel cleanly.
+        xsel_ok = MagicMock(returncode=0)
+        with (
+            patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch(
+                "subprocess.run",
+                side_effect=[subprocess.TimeoutExpired(cmd="xclip", timeout=5.0), xsel_ok],
+            ) as mock_run,
+        ):
+            _set_x11_clipboard("hello clipboard")
+            assert mock_run.call_count == 2
+            assert mock_run.call_args_list[0][0][0][0] == "xclip"
+            assert mock_run.call_args_list[1][0][0][0] == "xsel"
+
+        # m5: missing pyautogui.hscroll raises instead of scrolling vertically.
+        fake_pg = MagicMock(spec=["moveTo", "scroll"])
+        executor = PyAutoGUIActionExecutor()
+        with patch.object(executor, "_pyautogui", return_value=fake_pg):
+            with pytest.raises(RuntimeError, match="hscroll"):
+                executor.scroll(100, 100, delta_x=5, delta_y=0)
+            fake_pg.scroll.assert_not_called()
 
 
 class TestDesktopInspectRegion:
@@ -385,6 +492,39 @@ class TestDesktopInspectRegion:
         )
         assert err
         assert "must both be > 0" in err_blocks[0]["text"]
+
+    def test_dense_noisy_crop_stays_within_image_max_bytes_and_survives_tool_bridge(self) -> None:
+        # M2: uniform random noise 1920x1080 PNG produces a >4 MiB raw PNG crop;
+        # desktop_inspect_region must enforce IMAGE_MAX_BYTES and emit the real
+        # media_type so tool_bridge.format_mcp_result preserves the ImageContent.
+        rng = Image.frombytes("RGB", (1920, 1080), os.urandom(1920 * 1080 * 3))
+        buf = io.BytesIO()
+        rng.save(buf, format="PNG")
+        noisy_png = buf.getvalue()
+
+        runtime = DesktopMcpRuntime(
+            capture_screen=lambda: noisy_png, action_executor=FakeExecutor(), settle_s=0.0
+        )
+        blocks, is_error = runtime.desktop_inspect_region(
+            {"x": 0, "y": 0, "width": 854, "height": 720}
+        )
+        assert not is_error
+        img_block = blocks[1]
+        decoded = base64.b64decode(img_block["data"])
+        assert len(decoded) <= IMAGE_MAX_BYTES
+        assert img_block["mime_type"] in {"image/png", "image/jpeg"}
+
+        from local_operator.evaluation.desktop_mcp import _blocks_to_mcp_result
+
+        mcp_result = _blocks_to_mcp_result(blocks, is_error=False)
+        tool_result = format_mcp_result(
+            mcp_result,
+            tool_call_id="call-noisy-crop",
+            tool_name="mcp__desktop_inspect_region",
+        )
+        image_contents = [block for block in tool_result.content if isinstance(block, ImageContent)]
+        assert len(image_contents) == 1
+        assert image_contents[0].mime_type == img_block["mime_type"]
 
 
 class TestDesktopUiTree:
@@ -489,6 +629,67 @@ class TestDesktopUiTree:
         assert not is_error
         assert "not configured" in blocks[0]["text"]
 
+    def test_role_attribute_active_window_offscreen_filter_and_doctype_rejection(self) -> None:
+        # M4: active window detection must honor role="frame" attribute, filter
+        # nodes past right/bottom native bounds, and reject XML DOCTYPE/ENTITY.
+        xml_with_role_attr = """<?xml version="1.0"?>
+<desktop>
+  <accessible role="frame" name="Inactive App" states="showing visible"
+              x="0" y="0" width="1920" height="1080">
+    <accessible role="push-button" name="BG Only" states="showing visible"
+                x="100" y="100" width="120" height="40"/>
+  </accessible>
+  <accessible role="frame" name="Active App" states="showing visible active"
+              x="0" y="0" width="1920" height="1080">
+    <accessible role="push-button" name="Visible OK" states="showing visible"
+                x="300" y="150" width="150" height="60"/>
+    <accessible role="push-button" name="Off Right" states="showing visible"
+                x="3500" y="200" width="120" height="40"/>
+    <accessible role="push-button" name="Off Bottom" states="showing visible"
+                x="200" y="1500" width="120" height="40"/>
+  </accessible>
+</desktop>
+"""
+        geom = FrameGeometry(
+            native=FrameSize(width=1920, height=1080),
+            model_visible=FrameSize(width=1280, height=720),
+        )
+        rendered = format_ui_tree(xml_with_role_attr, geometry=geom, active_window_only=True)
+        assert "active_window" in rendered
+        assert '"Visible OK"' in rendered
+        assert "BG Only" not in rendered
+        assert "Off Right" not in rendered
+        assert "Off Bottom" not in rendered
+
+        xxe_xml = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "boom">]><desktop>&x;</desktop>'
+        with pytest.raises(ValueError, match="DOCTYPE"):
+            format_ui_tree(xxe_xml, geometry=geom)
+
+        runtime = DesktopMcpRuntime(
+            capture_screen=lambda: _make_png(1280, 720),
+            a11y_fetcher=lambda: xxe_xml,
+            action_executor=FakeExecutor(),
+        )
+        err_blocks, is_err = runtime.desktop_ui_tree({})
+        assert is_err and "DOCTYPE" in err_blocks[0]["text"]
+
+    def test_http_helpers_reject_non_http_schemes_and_oversize_screenshots(self) -> None:
+        # m3: file:// and non-http schemes rejected before opening.
+        with pytest.raises(ValueError, match="http:// or https://"):
+            capture_screen_http("file:///etc/passwd")
+        with pytest.raises(ValueError, match="http:// or https://"):
+            fetch_a11y_http("ftp://example.com/a11y")
+
+        # Oversize screenshot payload capped cleanly.
+        fake_resp = MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = b"x" * (50 * 1024 * 1024 + 1)
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = None
+        with patch("urllib.request.urlopen", return_value=fake_resp):
+            with pytest.raises(RuntimeError, match="exceeded"):
+                capture_screen_http("http://127.0.0.1:5000/screenshot")
+
 
 class TestStartServiceAndAskUser:
     def test_start_service_validation_and_dispatch(self, tmp_path: Path) -> None:
@@ -556,10 +757,21 @@ class TestStartServiceAndAskUser:
             assert f"--working-directory={tmp_path}" in argv
             assert "--property=Type=exec" in argv
 
-        # Case 2: systemd-run reports bus unavailable -> falls back cleanly to Popen.
+        # Case 2: systemd-run reports bus unavailable -> falls back cleanly to Popen
+        # and strips credential-shaped env vars (M1).
         bus_err = MagicMock(returncode=1, stderr="Failed to connect to bus: No medium found")
         fake_popen = MagicMock(pid=42424)
         with (
+            patch.dict(
+                os.environ,
+                {
+                    "DISPLAY": ":99",
+                    "ANTHROPIC_API_KEY": "sk-ant-leak-test",
+                    "DEEPSEEK_API_KEY": "sk-ds-leak-test",
+                    "CUSTOM_SECRET_TOKEN": "tok-leak-test",
+                },
+                clear=False,
+            ),
             patch("shutil.which", return_value="/usr/bin/systemd-run"),
             patch("subprocess.run", return_value=bus_err),
             patch("subprocess.Popen", return_value=fake_popen) as mock_popen,
@@ -569,6 +781,21 @@ class TestStartServiceAndAskUser:
             assert res["backend"] == "popen"
             assert res["pid"] == 42424
             assert mock_popen.call_args.kwargs["start_new_session"] is True
+            spawned_env = mock_popen.call_args.kwargs["env"]
+            assert spawned_env["DISPLAY"] == ":99"
+            assert "ANTHROPIC_API_KEY" not in spawned_env
+            assert "DEEPSEEK_API_KEY" not in spawned_env
+            assert "CUSTOM_SECRET_TOKEN" not in spawned_env
+
+        # m2: service_prefix validated against systemd-safe pattern.
+        assert validate_service_prefix("lop-svc") == "lop-svc"
+        for bad_prefix in ("", "--bad-flag", "bad prefix", "../etc"):
+            with pytest.raises(ValueError, match="service_prefix"):
+                DesktopMcpRuntime(
+                    capture_screen=lambda: _make_png(640, 480),
+                    action_executor=FakeExecutor(),
+                    service_prefix=bad_prefix,
+                )
 
     @pytest.mark.asyncio
     async def test_ask_user_gating_roundtrip_error_and_timeout(self, tmp_path: Path) -> None:

@@ -37,8 +37,10 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import time
+import urllib.parse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -46,10 +48,15 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_operator import sdk
 from local_operator.evaluation.adapters.api import bound_screen_frame
+from local_operator.evaluation.completion_verifier import (
+    INSPECT_OUTPUT_CHARS,
+    obvious_write,
+)
 from local_operator.evaluation.desktop_mcp import (
     ASK_USER_TOOL,
     DEFAULT_SERVICE_PREFIX,
@@ -64,16 +71,24 @@ from local_operator.evaluation.desktop_mcp import (
     capture_screen_http,
     capture_screen_local,
     offered_tool_names,
+    validate_service_prefix,
 )
 from local_operator.evaluation.receipts import CappedAllowance
 from local_operator.harness.request_admission import RequestAdmissionRefused
 from local_operator.harness.types import (
     AgentEndEvent,
     AgentEvent,
+    AgentTool,
     ImageContent,
     MessageEndEvent,
+    TextContent,
+    ToolResult,
 )
-from local_operator.harness.verifier import VerifierLimits, build_verdict_challenge
+from local_operator.harness.verifier import (
+    NOT_DISPATCHED_DETAIL,
+    VerifierLimits,
+    build_verdict_challenge,
+)
 from local_operator.harness.verifier_evidence import (
     VerifierEvidence,
     VerifierEvidenceItem,
@@ -82,8 +97,16 @@ from local_operator.headless_print import printable_event
 from local_operator.mcp.tool_bridge import create_mcp_tool_name
 from local_operator.model.costs import _recorded_cost, cost_summary, turn_cost
 from local_operator.redaction_shapes import is_credential_name, scrub_secrets
+from local_operator.session.compression import ArchiveError, has_transcript, iter_lines
 from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
+from local_operator.tools.shell_env import (
+    MODE_ALLOWLIST,
+    ShellEnvironmentPolicy,
+    child_environment,
+    is_credential_shaped,
+    provider_credential_names,
+)
 
 #: Native local-operator tools granted to the target-resident desktop worker.
 #: Deliberately excludes host-only and interactive-only tools such as
@@ -122,8 +145,49 @@ VERIFIER_WALL_HEADROOM_S = 30.0
 #: Bounded shutdown timeout when draining owned child/subagent work at exit.
 DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
 
+#: Non-credential desktop and Python runtime variables forwarded to the stdio
+#: ``desktop`` MCP subprocess (``McpManager`` strips env outside its minimal default set).
+_DESKTOP_MCP_PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE",
+    "LANG",
+    "LC_ALL",
+    "PYTHONPATH",
+)
+
+#: Safe desktop and shell environment variables allowed into model ``bash``/``eval``
+#: and verifier inspection child processes (strictly excluding provider API keys).
+_SHELL_SAFE_INHERIT_VARS: tuple[str, ...] = (
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TERM",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+)
+
+#: Bounds for the verifier's read-only local ``inspect_target`` host tool.
+_VERIFIER_INSPECT_DEFAULT_TIMEOUT_S = 15
+_VERIFIER_INSPECT_MAX_TIMEOUT_S = 30
+_VERIFIER_INSPECT_MAX_COMMAND_CHARS = 8192
+_VERIFIER_INSPECT_MAX_IMAGE_BYTES = 50 * 1024 * 1024
+
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
+# Use "_AUTH" rather than "AUTH" so XAUTHORITY is never misclassified as a secret.
+_SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "_AUTH")
 
 #: Sensitive filenames under ``config_dir`` removed in ``finally`` so an
 #: inference credential or temporary auth artifact never outlives the worker.
@@ -159,6 +223,7 @@ class GuestWorkerConfig(BaseModel):
     config_dir: str = Field(min_length=1)
     agent_home: str | None = None
     allow_volatile: bool = True
+    allow_ambient: bool = True
     wall_s: float = Field(default=3600.0, gt=0.0)
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=2, ge=0, le=2)
@@ -202,6 +267,24 @@ class GuestWorkerConfig(BaseModel):
         if not math.isfinite(value):
             raise ValueError("numeric timing field must be finite")
         return value
+
+    @field_validator("service_prefix")
+    @classmethod
+    def _validate_service_prefix(cls, value: str) -> str:
+        return validate_service_prefix(value)
+
+    @field_validator("screenshot_url", "a11y_url")
+    @classmethod
+    def _validate_http_endpoint(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = urllib.parse.urlsplit(stripped)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"endpoint URL must use http:// or https:// scheme (got {value!r})")
+        return stripped
 
     @field_validator("max_usd")
     @classmethod
@@ -270,16 +353,24 @@ def declare_desktop_mcp_server(
         create_mcp_tool_name(DESKTOP_SERVER_NAME, tool_name) for tool_name in enabled_tools
     )
 
+    # Forward only non-credential desktop/runtime env vars so McpManager's
+    # restricted stdio default env preserves X11/Wayland/D-Bus/locale/PYTHONPATH
+    # without ever exposing provider API keys to the MCP server subprocess.
+    passthrough_env = {
+        name: os.environ[name] for name in _DESKTOP_MCP_PASSTHROUGH_ENV_VARS if os.environ.get(name)
+    }
+
     entry: dict[str, Any] = {
         "type": "stdio",
         "command": executable,
         "args": args,
+        "env": passthrough_env,
         "preloadTools": True,
         "enabledTools": list(enabled_tools),
         # Allow worker subagents to inspect the desktop when helpful;
         # Session.verify_completion independently applies verifier_ceiling,
-        # which withdraws all MCP tools and keeps the verifier strictly local
-        # read-only (read/glob/grep/write-confined bash).
+        # which withdraws all MCP tools and runs the verifier exclusively
+        # through its read-only local inspect_target host tool.
         "ownTurnOnly": False,
         "timeout": DESKTOP_MCP_TIMEOUT_MS,
     }
@@ -314,21 +405,58 @@ def declare_desktop_mcp_server(
     )
 
 
+def _excluded_credential_env_names(config: GuestWorkerConfig) -> frozenset[str]:
+    """Return every credential env var name that child shells must never inherit."""
+    excluded: set[str] = set(provider_credential_names())
+    if config.api_key_env:
+        excluded.add(config.api_key_env)
+    standard_env = _provider_standard_key_env(config.provider)
+    if standard_env:
+        excluded.add(standard_env)
+    for name in os.environ:
+        if is_credential_shaped(name) or is_credential_name(name):
+            excluded.add(name)
+    return frozenset(excluded)
+
+
 def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpDeclaration:
     """Prepare the isolated ``LOCAL_OPERATOR_CONFIG_DIR`` before opening a session."""
     config_dir.mkdir(parents=True, exist_ok=True)
     declaration = declare_desktop_mcp_server(config, config_dir=config_dir)
 
     config_yml = config_dir / "config.yml"
+    excluded_creds = sorted(_excluded_credential_env_names(config))
+    shell_env_block = {
+        "mode": MODE_ALLOWLIST,
+        "inherit": list(_SHELL_SAFE_INHERIT_VARS),
+        "exclude": excluded_creds,
+    }
     if not config_yml.exists():
-        # Minimal valid config so ConfigManager never falls back to ambient defaults.
-        config_yml.write_text(
-            "values:\n"
-            f"  hosting: {json.dumps(config.provider)}\n"
-            f"  model_name: {json.dumps(config.model)}\n"
-            "  auto_save_conversation: false\n",
-            encoding="utf-8",
-        )
+        # Minimal valid config with strict shell_environment allowlist so
+        # ConfigManager never falls back to ambient defaults and bash/eval
+        # children never inherit provider API keys.
+        doc: dict[str, Any] = {
+            "values": {
+                "hosting": config.provider,
+                "model_name": config.model,
+                "auto_save_conversation": False,
+                "shell_environment": shell_env_block,
+            }
+        }
+        config_yml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    else:
+        try:
+            existing = yaml.safe_load(config_yml.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — preserve unreadable custom file untouched
+            existing = None
+        if isinstance(existing, dict):
+            values = existing.get("values")
+            if not isinstance(values, dict):
+                values = {}
+                existing["values"] = values
+            if "shell_environment" not in values:
+                values["shell_environment"] = shell_env_block
+                config_yml.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
 
     if config.extra_system_note and config.extra_system_note.strip():
         (config_dir / "system_prompt.md").write_text(
@@ -489,8 +617,10 @@ def _collect_secret_values(api_key_env: str | None) -> list[str]:
     for name, value in os.environ.items():
         if not value:
             continue
-        if is_credential_name(name) or (
-            len(value) >= 8 and any(marker in name.upper() for marker in _SECRET_ENV_MARKERS)
+        if (
+            is_credential_name(name)
+            or is_credential_shaped(name)
+            or (len(value) >= 8 and any(marker in name.upper() for marker in _SECRET_ENV_MARKERS))
         ):
             _add(value)
     return secrets
@@ -509,8 +639,9 @@ def _provider_standard_key_env(provider: str) -> str | None:
 def _bridge_provider_api_key(config: GuestWorkerConfig) -> tuple[str | None, str | None]:
     """Bridge a custom ``api_key_env`` onto the provider's standard env var temporarily.
 
-    Returns ``(bridged_env_name, previous_value)`` so ``finally`` restores the
-    exact prior environment state.
+    Explicit ``config.api_key_env`` overrides any pre-existing ``standard_env``
+    value for the duration of the run; ``finally`` restores the exact prior
+    environment state via :func:`_restore_bridged_env`.
     """
     if not config.api_key_env:
         return None, None
@@ -519,8 +650,6 @@ def _bridge_provider_api_key(config: GuestWorkerConfig) -> tuple[str | None, str
         return None, None
     standard_env = _provider_standard_key_env(config.provider)
     if not standard_env or standard_env == config.api_key_env:
-        return None, None
-    if os.environ.get(standard_env):
         return None, None
     previous = os.environ.get(standard_env)
     os.environ[standard_env] = value
@@ -629,28 +758,318 @@ def _capture_bounded_screenshot(
     return raw_bytes, img, summary
 
 
+def build_local_verifier_inspector(
+    *,
+    cwd: Path,
+    excluded_env_names: frozenset[str],
+    secrets: Sequence[str],
+    deadline: float | None = None,
+) -> AgentTool:
+    """Build the read-only local ``inspect_target`` host tool for ``Session.verify_completion``.
+
+    Passed via ``host_tools=[...]`` so ``counted_host_tools`` enforces
+    ``config.verifier_max_commands`` and ``typed_evidence.record_result`` stamps
+    ``Evidence ID: inspection-N`` receipts for both text and image inspections.
+    """
+    shell_policy = ShellEnvironmentPolicy(
+        mode=MODE_ALLOWLIST,
+        inherit=_SHELL_SAFE_INHERIT_VARS,
+        exclude=excluded_env_names,
+    )
+    shell_bin = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+
+    async def execute(  # type: ignore[no-untyped-def]
+        tool_call_id, args, signal=None, on_update=None, context=None
+    ):
+        del signal, on_update, context
+        arguments = dict(args or {})
+        unknown = set(arguments) - {"command", "image_path", "timeout_s"}
+        has_command = "command" in arguments and arguments["command"] is not None
+        has_image = "image_path" in arguments and arguments["image_path"] is not None
+
+        if unknown or (has_command == has_image):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[
+                    TextContent(
+                        text=(
+                            "Invalid arguments: supply either 'command' (with optional integer "
+                            "'timeout_s' 1-30) OR 'image_path' alone."
+                        )
+                    )
+                ],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True},
+            )
+
+        if deadline is not None and time.monotonic() >= deadline:
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[
+                    TextContent(
+                        text=(
+                            "No time left for another inspection: return your JSON assessment "
+                            "object now from what you have already observed."
+                        )
+                    )
+                ],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True},
+            )
+
+        if has_image:
+            if "timeout_s" in arguments:
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name="inspect_target",
+                    content=[
+                        TextContent(
+                            text="Invalid arguments: 'timeout_s' cannot be used with 'image_path'."
+                        )
+                    ],
+                    is_error=True,
+                    details={NOT_DISPATCHED_DETAIL: True},
+                )
+            raw_path = arguments["image_path"]
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name="inspect_target",
+                    content=[TextContent(text="'image_path' must be a non-empty file path.")],
+                    is_error=True,
+                    details={NOT_DISPATCHED_DETAIL: True},
+                )
+            candidate = Path(raw_path.strip()).expanduser()
+            if not candidate.is_absolute():
+                candidate = cwd / candidate
+            try:
+                stat = candidate.stat()
+                if not candidate.is_file():
+                    raise FileNotFoundError(str(candidate))
+                if stat.st_size > _VERIFIER_INSPECT_MAX_IMAGE_BYTES:
+                    return ToolResult(
+                        tool_call_id=tool_call_id,
+                        tool_name="inspect_target",
+                        content=[
+                            TextContent(
+                                text=(
+                                    f"Image file exceeds {_VERIFIER_INSPECT_MAX_IMAGE_BYTES} "
+                                    f"bytes limit: {candidate}"
+                                )
+                            )
+                        ],
+                        is_error=True,
+                        details={NOT_DISPATCHED_DETAIL: True},
+                    )
+                raw_bytes = candidate.read_bytes()
+                bounded = bound_screen_frame(raw_bytes)
+            except Exception as error:  # noqa: BLE001 — non-dispatched file/image error
+                return ToolResult(
+                    tool_call_id=tool_call_id,
+                    tool_name="inspect_target",
+                    content=[
+                        TextContent(
+                            text=scrub_secrets(
+                                f"Unable to inspect image {raw_path!r}: "
+                                f"{type(error).__name__}: {error}",
+                                secrets,
+                            )
+                        )
+                    ],
+                    is_error=True,
+                    details={NOT_DISPATCHED_DETAIL: True},
+                )
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[
+                    ImageContent(
+                        data=base64.b64encode(bounded.payload).decode("ascii"),
+                        mime_type=bounded.media_type,
+                    )
+                ],
+                is_error=False,
+            )
+
+        # Read-only shell inspection path.
+        command = arguments.get("command")
+        timeout = arguments.get("timeout_s", _VERIFIER_INSPECT_DEFAULT_TIMEOUT_S)
+        if (
+            not isinstance(command, str)
+            or not command.strip()
+            or type(timeout) is not int
+            or not 1 <= timeout <= _VERIFIER_INSPECT_MAX_TIMEOUT_S
+        ):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[
+                    TextContent(
+                        text=(
+                            "Invalid arguments: supply a non-empty 'command' and an integer "
+                            f"'timeout_s' between 1 and {_VERIFIER_INSPECT_MAX_TIMEOUT_S}."
+                        )
+                    )
+                ],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True},
+            )
+        if len(command) > _VERIFIER_INSPECT_MAX_COMMAND_CHARS:
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[TextContent(text="Refused: command is too long.")],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True},
+            )
+        if obvious_write(command):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="inspect_target",
+                content=[
+                    TextContent(
+                        text=(
+                            "Refused: that command looks like it writes or changes state. "
+                            "Only read the deliverable."
+                        )
+                    )
+                ],
+                is_error=True,
+                details={NOT_DISPATCHED_DETAIL: True},
+            )
+
+        effective_timeout = float(timeout)
+        if deadline is not None:
+            effective_timeout = min(effective_timeout, max(0.5, deadline - time.monotonic()))
+
+        clean_env = child_environment(shell_policy)
+        proc = await asyncio.create_subprocess_exec(
+            shell_bin,
+            "-c",
+            command,
+            cwd=str(cwd),
+            env=clean_env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout_raw, stderr_raw = await asyncio.wait_for(
+                proc.communicate(), timeout=effective_timeout
+            )
+        except asyncio.TimeoutError:
+            timed_out = True
+            _terminate_process_group(proc.pid)
+            try:
+                stdout_raw, stderr_raw = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except Exception:  # noqa: BLE001 — best-effort drain after kill
+                stdout_raw, stderr_raw = b"", b""
+        except BaseException:
+            _terminate_process_group(proc.pid)
+            try:
+                await proc.wait()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+        stdout_text = scrub_secrets(stdout_raw.decode("utf-8", errors="replace"), secrets)
+        stderr_text = scrub_secrets(stderr_raw.decode("utf-8", errors="replace"), secrets)
+        if len(stdout_text) > INSPECT_OUTPUT_CHARS:
+            stdout_text = (
+                stdout_text[:INSPECT_OUTPUT_CHARS] + f"\n[TRUNCATED: {len(stdout_text)} chars]"
+            )
+        if len(stderr_text) > INSPECT_OUTPUT_CHARS:
+            stderr_text = (
+                stderr_text[:INSPECT_OUTPUT_CHARS] + f"\n[TRUNCATED: {len(stderr_text)} chars]"
+            )
+        exit_label = "none" if timed_out or proc.returncode is None else str(proc.returncode)
+        text = (
+            f"exit_code: {exit_label}\n"
+            f"timed_out: {str(timed_out).lower()}\n"
+            f"stdout:\n{stdout_text}\n"
+            f"stderr:\n{stderr_text}\n"
+        )
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="inspect_target",
+            content=[TextContent(text=text)],
+            is_error=False,
+        )
+
+    return AgentTool(
+        name="inspect_target",
+        label="Inspect target",
+        description=(
+            "Run a READ-ONLY inspection on the target desktop machine. Pass 'command' to run a "
+            "read-only shell command (cat, ls, python3 -c to read a file, pdftotext, sqlite3 "
+            "SELECT, etc.) with optional timeout_s (1-30), OR pass 'image_path' alone to inspect "
+            "a local image file visually. Never modify files or state. Successful calls return "
+            "Evidence IDs (inspection-N) you can cite in your JSON assessment."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Read-only shell command to run inside the target workspace.",
+                },
+                "image_path": {
+                    "type": "string",
+                    "description": (
+                        "Local image file path to inspect visually (mutually exclusive with "
+                        "'command' and 'timeout_s')."
+                    ),
+                },
+                "timeout_s": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _VERIFIER_INSPECT_MAX_TIMEOUT_S,
+                    "description": (
+                        "Command timeout in seconds (1-"
+                        f"{_VERIFIER_INSPECT_MAX_TIMEOUT_S}, default "
+                        f"{_VERIFIER_INSPECT_DEFAULT_TIMEOUT_S})."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+        approval_tier="read",
+        execute=execute,
+    )
+
+
+def _terminate_process_group(pid: int | None) -> None:
+    """Best-effort SIGKILL of an inspect child's process group."""
+    if pid is None or pid <= 0:
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def _copy_scrubbed_verifier_transcripts(
     output_dir: Path,
     transcript_dirs: Mapping[str, str],
     secrets: Sequence[str],
 ) -> dict[str, str]:
-    """Copy verifier child ``transcript.jsonl`` files into ``output_dir/verifier/``, scrubbed."""
+    """Copy verifier child transcripts (plain or compressed) into ``output_dir/verifier/``."""
     copied: dict[str, str] = {}
     for job_id, directory in sorted(transcript_dirs.items()):
-        source = Path(directory) / "transcript.jsonl"
+        source_dir = Path(directory)
         target = output_dir / "verifier" / f"{job_id}.jsonl"
         try:
-            if not source.is_file():
+            if not has_transcript(source_dir):
                 continue
+            lines = [scrub_secrets(line, secrets) for line in iter_lines(source_dir)]
             target.parent.mkdir(parents=True, exist_ok=True)
-            with (
-                source.open("r", encoding="utf-8", errors="replace") as src,
-                target.open("w", encoding="utf-8") as dst,
-            ):
-                for line in src:
-                    dst.write(scrub_secrets(line, secrets))
+            target.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
             copied[job_id] = str(target.relative_to(output_dir))
-        except OSError:
+        except (OSError, ArchiveError):
             continue
     return copied
 
@@ -751,6 +1170,7 @@ async def run_guest_worker(
     try:
         bridged_env_name, bridged_env_prev = _bridge_provider_api_key(config)
         secrets = _collect_secret_values(config.api_key_env)
+        excluded_creds = _excluded_credential_env_names(config)
         _seed_config_dir(config, config_dir)
 
         tool_surface = guest_worker_tool_surface(ask_enabled=bool(config.ask_dir))
@@ -767,6 +1187,7 @@ async def run_guest_worker(
             agent_home=agent_home,
             cwd=cwd,
             allow_volatile=config.allow_volatile,
+            allow_ambient=config.allow_ambient,
         )
 
         opener = session_opener or sdk.open_session
@@ -868,22 +1289,36 @@ async def run_guest_worker(
                         break
 
                     _, screen_img, obs_summary = _capture_bounded_screenshot(capture_fn)
-                    typed_evidence: VerifierEvidence | None = None
-                    if screen_img is not None:
-                        typed_evidence = VerifierEvidence(
-                            items=(VerifierEvidenceItem("frame:final_screen", screen_img),),
-                            required_modalities=frozenset({"image"}),
-                        )
+                    evidence_items: tuple[VerifierEvidenceItem, ...] = (
+                        (VerifierEvidenceItem("frame:final_screen", screen_img),)
+                        if screen_img is not None
+                        else ()
+                    )
+                    # Leave required_modalities empty so text-only, visual-only, and
+                    # mixed visual+text verifications all converge cleanly while
+                    # assess_completion still requires every MET row to cite an
+                    # Evidence ID matching its declared modality.
+                    typed_evidence = VerifierEvidence(
+                        items=evidence_items,
+                        required_modalities=frozenset(),
+                    )
 
                     round_wall_s = min(
                         float(config.verifier_wall_s),
                         max(1.0, remaining - VERIFIER_WALL_HEADROOM_S),
+                    )
+                    inspector_tool = build_local_verifier_inspector(
+                        cwd=cwd,
+                        excluded_env_names=excluded_creds,
+                        secrets=secrets,
+                        deadline=time.monotonic() + round_wall_s,
                     )
                     verdict = await session.verify_completion(
                         request=config.instruction,
                         claim=final_text,
                         observation=obs_summary,
                         typed_evidence=typed_evidence,
+                        host_tools=[inspector_tool],
                         limits=VerifierLimits(
                             max_commands=config.verifier_max_commands,
                             wall_s=round_wall_s,
@@ -930,15 +1365,17 @@ async def run_guest_worker(
             if event_unsubscribe is not None:
                 event_unsubscribe()
                 event_unsubscribe = None
-            await context.__aexit__(None, None, None)
-            # Detach request observer and admission AFTER context exit so
-            # cancellation/shutdown finals arriving during disposal are counted.
-            if request_unsubscribe is not None:
-                request_unsubscribe()
-                request_unsubscribe = None
-            if admission_uninstall is not None:
-                admission_uninstall()
-                admission_uninstall = None
+            try:
+                await context.__aexit__(None, None, None)
+            finally:
+                # Detach request observer and admission AFTER context exit so
+                # cancellation/shutdown finals arriving during disposal are counted.
+                if request_unsubscribe is not None:
+                    request_unsubscribe()
+                    request_unsubscribe = None
+                if admission_uninstall is not None:
+                    admission_uninstall()
+                    admission_uninstall = None
 
         if wall_fired:
             status = "wall_timeout"
@@ -949,61 +1386,95 @@ async def run_guest_worker(
         elif not _turn_ended_cleanly(last_agent_end):
             status = "failed"
             terminal_reason = _extract_stop_reason(last_agent_end) or "turn-error"
+    except (asyncio.CancelledError, KeyboardInterrupt) as cancel_err:
+        status = "cancelled"
+        terminal_reason = type(cancel_err).__name__
+        error_diagnostic = f"{type(cancel_err).__name__}: {cancel_err}"
+        raise
     except Exception as error:  # noqa: BLE001 — record failed outcome durably
         status = "failed"
         terminal_reason = type(error).__name__
         error_diagnostic = f"{type(error).__name__}: {error}"
+    except BaseException as fatal_err:
+        status = "cancelled"
+        terminal_reason = type(fatal_err).__name__
+        error_diagnostic = f"{type(fatal_err).__name__}: {fatal_err}"
+        raise
     finally:
-        # Capture final desktop screenshot before restoring/cleaning config.
-        raw_final, _, _ = _capture_bounded_screenshot(capture_fn)
-        if raw_final is not None:
-            try:
-                final_screen_path = output_dir / "final_screen.png"
-                final_screen_path.write_bytes(raw_final)
-                final_screen_rel = final_screen_path.name
-            except OSError:
-                final_screen_rel = None
+        try:
+            # Capture final desktop screenshot before restoring/cleaning config.
+            raw_final, _, _ = _capture_bounded_screenshot(capture_fn)
+            if raw_final is not None:
+                try:
+                    final_screen_path = output_dir / "final_screen.png"
+                    final_screen_path.write_bytes(raw_final)
+                    final_screen_rel = final_screen_path.name
+                except OSError:
+                    final_screen_rel = None
 
-        events_file = _write_events_gzip(output_dir, event_rows, secrets)
-        copied_transcripts = _copy_scrubbed_verifier_transcripts(
-            output_dir, verifier_transcript_dirs, secrets
-        )
+            events_file = _write_events_gzip(output_dir, event_rows, secrets)
+            copied_transcripts = _copy_scrubbed_verifier_transcripts(
+                output_dir, verifier_transcript_dirs, secrets
+            )
 
-        estimated_usd, estimated_unknown = cost_summary(
-            request_usages, model_label=model_label, recorded_only=False
-        )
-        recorded_usd, _ = cost_summary(request_usages, model_label=model_label, recorded_only=True)
+            estimated_usd, estimated_unknown = cost_summary(
+                request_usages, model_label=model_label, recorded_only=False
+            )
+            recorded_usd, _ = cost_summary(
+                request_usages, model_label=model_label, recorded_only=True
+            )
 
-        elapsed_s = round(time.monotonic() - started_monotonic, 3)
-        outcome: dict[str, Any] = {
-            "status": status,
-            "terminal_reason": terminal_reason,
-            "provider": config.provider,
-            "model": config.model,
-            "reasoning_effort": config.reasoning_effort,
-            "elapsed_s": elapsed_s,
-            "requests": request_count,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_read_tokens": cache_read_tokens,
-            "cache_write_tokens": cache_write_tokens,
-            "reasoning_tokens": reasoning_tokens,
-            "estimated_usd_cost": estimated_usd,
-            "recorded_usd_cost": recorded_usd,
-            "cost_unknown": estimated_unknown,
-            "max_usd": config.max_usd,
-            "final_text": final_text,
-            "verifier_verdicts": verifier_verdicts,
-            "verifier_transcripts": copied_transcripts,
-            "final_screen": final_screen_rel,
-            "events_file": events_file,
-            "error": error_diagnostic,
-        }
-        _write_outcome_json(output_dir, outcome, secrets)
-        _cleanup_sensitive_files(config_dir)
-        _restore_bridged_env(bridged_env_name, bridged_env_prev)
+            elapsed_s = round(time.monotonic() - started_monotonic, 3)
+            outcome: dict[str, Any] = {
+                "status": status,
+                "terminal_reason": terminal_reason,
+                "provider": config.provider,
+                "model": config.model,
+                "reasoning_effort": config.reasoning_effort,
+                "elapsed_s": elapsed_s,
+                "requests": request_count,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "cache_write_tokens": cache_write_tokens,
+                "reasoning_tokens": reasoning_tokens,
+                "estimated_usd_cost": estimated_usd,
+                "recorded_usd_cost": recorded_usd,
+                "cost_unknown": estimated_unknown,
+                "max_usd": config.max_usd,
+                "final_text": final_text,
+                "verifier_verdicts": verifier_verdicts,
+                "verifier_transcripts": copied_transcripts,
+                "final_screen": final_screen_rel,
+                "events_file": events_file,
+                "error": error_diagnostic,
+            }
+            _write_outcome_json(output_dir, outcome, secrets)
+        finally:
+            # Always clean sensitive files and restore bridged env vars even if
+            # artifact persistence raised an I/O error.
+            _cleanup_sensitive_files(config_dir)
+            _restore_bridged_env(bridged_env_name, bridged_env_prev)
 
     return scrub_object(outcome, secrets)
+
+
+async def _run_with_sigterm(config: GuestWorkerConfig) -> dict[str, Any]:
+    """Run ``run_guest_worker`` while translating POSIX ``SIGTERM`` into task cancellation."""
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    installed = False
+    if task is not None and hasattr(signal, "SIGTERM"):
+        try:
+            loop.add_signal_handler(signal.SIGTERM, task.cancel)
+            installed = True
+        except (NotImplementedError, RuntimeError, ValueError):
+            installed = False
+    try:
+        return await run_guest_worker(config)
+    finally:
+        if installed:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1025,7 +1496,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as error:  # noqa: BLE001 — clean CLI error exit
         print(f"guest_worker: invalid config: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
-    outcome = asyncio.run(run_guest_worker(config))
+    try:
+        outcome = asyncio.run(_run_with_sigterm(config))
+    except asyncio.CancelledError:
+        return 143
+    except KeyboardInterrupt:
+        return 130
     if outcome.get("status") == "completed":
         return 0
     if outcome.get("status") in {"wall_timeout", "budget_cap"}:

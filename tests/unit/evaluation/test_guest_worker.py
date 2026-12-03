@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import pytest
+import yaml
 from PIL import Image
 from pydantic import ValidationError
 
@@ -21,7 +22,9 @@ from local_operator.evaluation.guest_worker import (
     GUEST_WORKER_NATIVE_TOOLS,
     GuestWorkerConfig,
     UsdSpendAdmission,
+    _seed_config_dir,
     build_kickoff_prompt,
+    build_local_verifier_inspector,
     declare_desktop_mcp_server,
     guest_worker_tool_surface,
     load_config,
@@ -34,13 +37,29 @@ from local_operator.harness.types import (
     Message,
     MessageEndEvent,
     TextContent,
+    ToolContext,
     Usage,
 )
-from local_operator.harness.verifier import VerifierLimits, VerifierVerdict
-from local_operator.harness.verifier_evidence import VerifierEvidence
+from local_operator.harness.verifier import (
+    NOT_DISPATCHED_DETAIL,
+    VerifierLimits,
+    VerifierVerdict,
+    counted_host_tools,
+)
+from local_operator.harness.verifier_evidence import (
+    VerifierEvidence,
+    VerifierEvidenceItem,
+    assess_completion,
+)
 from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
 from local_operator.tools.registry import TOOL_BUILDERS
+from local_operator.tools.shell_env import (
+    MODE_ALLOWLIST,
+    child_environment,
+    load_policy,
+    reset_policy_cache,
+)
 
 
 def _png_bytes(
@@ -118,6 +137,7 @@ class FakeSession:
         claim: str,
         observation: str | None = None,
         typed_evidence: VerifierEvidence | None = None,
+        host_tools: Sequence[Any] = (),
         limits: VerifierLimits | None = None,
         **kwargs: Any,
     ) -> VerifierVerdict:
@@ -127,6 +147,7 @@ class FakeSession:
                 "claim": claim,
                 "observation": observation,
                 "typed_evidence": typed_evidence,
+                "host_tools": list(host_tools),
                 "limits": limits,
                 **kwargs,
             }
@@ -137,6 +158,7 @@ class FakeSession:
             claim=claim,
             observation=observation,
             typed_evidence=typed_evidence,
+            host_tools=host_tools,
             limits=limits,
         )
         if asyncio.iscoroutine(result):
@@ -355,12 +377,14 @@ class TestGuestWorkerExecution:
             claim: str,
             observation: str | None,
             typed_evidence: VerifierEvidence | None,
+            host_tools: Sequence[Any] = (),
             limits: VerifierLimits | None,
         ) -> VerifierVerdict:
             assert request == "Create a summary file in ~/Documents/report.txt"
             assert typed_evidence is not None
-            assert typed_evidence.required_modalities == frozenset({"image"})
+            assert typed_evidence.required_modalities == frozenset()
             assert len(typed_evidence.images) == 1
+            assert [tool.name for tool in host_tools] == ["inspect_target"]
             assert limits is not None and limits.max_commands == 15
             return VerifierVerdict(
                 status="PASS",
@@ -409,6 +433,7 @@ class TestGuestWorkerExecution:
         assert spec.approvals == ApprovalPolicy.auto()
         assert spec.tools == guest_worker_tool_surface(ask_enabled=False)
         assert roots.cwd_path == tmp_path.resolve()
+        assert roots.allow_ambient is True
 
         assert fake.shutdown_called is True
         assert len(fake.prompts) == 1
@@ -596,3 +621,390 @@ class TestGuestWorkerExecution:
         finish()
         with pytest.raises(RequestAdmissionRefused, match="budget-cap"):
             admission.admit("direct-2")
+
+    def test_mcp_declaration_forwards_desktop_env_and_never_api_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B1: declare_desktop_mcp_server forwards desktop/runtime env vars only.
+        monkeypatch.setenv("DISPLAY", ":99")
+        monkeypatch.setenv("XAUTHORITY", "/home/user/.Xauthority")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        monkeypatch.setenv("LANG", "en_US.UTF-8")
+        monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+        monkeypatch.setenv("PYTHONPATH", "/opt/lop-checkout")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-forward")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-never-forward")
+        monkeypatch.setenv("CUSTOM_INFERENCE_KEY", "sk-custom-never-forward")
+
+        cfg = _base_config(tmp_path, api_key_env="CUSTOM_INFERENCE_KEY")
+        decl = declare_desktop_mcp_server(cfg, config_dir=Path(cfg.config_dir))
+        parsed = json.loads(decl.config_path.read_text(encoding="utf-8"))
+        env = parsed["mcpServers"][DESKTOP_SERVER_NAME]["env"]
+
+        assert env == {
+            "DISPLAY": ":99",
+            "XAUTHORITY": "/home/user/.Xauthority",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "XDG_SESSION_TYPE": "x11",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "en_US.UTF-8",
+            "PYTHONPATH": "/opt/lop-checkout",
+        }
+        for forbidden in ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "CUSTOM_INFERENCE_KEY"):
+            assert forbidden not in env
+
+    def test_seeded_config_enforces_shell_environment_allowlist_and_excludes_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M1: seeded config.yml puts bash/eval in allowlist mode, keeping desktop
+        # vars while stripping all provider API keys and config.api_key_env.
+        monkeypatch.setenv("DISPLAY", ":99")
+        monkeypatch.setenv("XAUTHORITY", "/home/user/.Xauthority")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-leak-guard")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-leak-guard")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-leak-guard")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-leak-guard")
+        monkeypatch.setenv("CUSTOM_PROVIDER_KEY", "sk-custom-leak-guard")
+
+        cfg = _base_config(tmp_path, api_key_env="CUSTOM_PROVIDER_KEY")
+        cfg_dir = Path(cfg.config_dir)
+        _seed_config_dir(cfg, cfg_dir)
+
+        raw_cfg = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
+        shell_cfg = raw_cfg["values"]["shell_environment"]
+        assert shell_cfg["mode"] == MODE_ALLOWLIST
+        assert "DISPLAY" in shell_cfg["inherit"]
+        assert "XAUTHORITY" in shell_cfg["inherit"]
+        assert "CUSTOM_PROVIDER_KEY" in shell_cfg["exclude"]
+        assert "ANTHROPIC_API_KEY" in shell_cfg["exclude"]
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_dir))
+        reset_policy_cache()
+        try:
+            policy = load_policy()
+            child = child_environment(policy, parent=dict(os.environ))
+        finally:
+            reset_policy_cache()
+
+        assert child.get("DISPLAY") == ":99"
+        assert child.get("XAUTHORITY") == "/home/user/.Xauthority"
+        for secret_key in (
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "CUSTOM_PROVIDER_KEY",
+        ):
+            assert secret_key not in child
+
+    @pytest.mark.asyncio
+    async def test_verifier_local_inspector_enforces_budget_and_passes_text_and_visual(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B3: inspect_target works with counted_host_tools + VerifierEvidence so
+        # text-only, visual-only, and mixed visual+text requirements all return PASS,
+        # command budget is enforced, writes are refused without charging budget,
+        # and provider credentials never leak into inspect commands.
+        (tmp_path / "report.txt").write_text("Total sum: 42\n", encoding="utf-8")
+        chart_path = tmp_path / "chart.png"
+        chart_path.write_bytes(_png_bytes(640, 480, color=(40, 120, 200)))
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-inspector-secret")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-inspector-secret")
+
+        screen_img = ImageContent(
+            data=__import__("base64").b64encode(_png_bytes(640, 480)).decode("ascii"),
+            mime_type="image/png",
+        )
+        typed_evidence = VerifierEvidence(
+            items=(VerifierEvidenceItem("frame:final_screen", screen_img),),
+            required_modalities=frozenset(),
+        )
+        inspector = build_local_verifier_inspector(
+            cwd=tmp_path,
+            excluded_env_names=frozenset({"ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"}),
+            secrets=("sk-ant-inspector-secret", "sk-ds-inspector-secret"),
+        )
+        exhausted = {"hit": False}
+        wrapped, count_fn = counted_host_tools(
+            [inspector],
+            limit=2,
+            on_call=lambda _c: None,
+            on_exhausted=lambda: exhausted.__setitem__("hit", True),
+            on_result=typed_evidence.record_result,
+        )
+        tool = wrapped[0]
+        ctx = ToolContext(cwd=str(tmp_path))
+
+        # 1) Write attempt refused without charging the command budget.
+        write_res = await tool.execute(
+            "c0", {"command": "echo hacked > report.txt"}, None, None, ctx
+        )
+        assert write_res.is_error is True
+        assert write_res.details and write_res.details.get(NOT_DISPATCHED_DETAIL) is True
+        assert count_fn() == 0
+
+        # 2) Read-only shell command stamps inspection-1 (text) and hides API keys.
+        read_res = await tool.execute(
+            "c1",
+            {"command": "cat report.txt; printf 'KEY=%s' \"${ANTHROPIC_API_KEY:-CLEAN}\""},
+            None,
+            None,
+            ctx,
+        )
+        assert read_res.is_error is False
+        assert count_fn() == 1
+        assert "inspection-1" in typed_evidence.registry
+        assert typed_evidence.registry["inspection-1"].modality == "text"
+        joined = "\n".join(getattr(b, "text", "") for b in read_res.content)
+        assert "Total sum: 42" in joined
+        assert "KEY=CLEAN" in joined
+        assert "sk-ant-inspector-secret" not in joined
+
+        # 3) Local image inspection stamps inspection-2 (image) via bound_screen_frame.
+        img_res = await tool.execute("c2", {"image_path": "chart.png"}, None, None, ctx)
+        assert img_res.is_error is False
+        assert count_fn() == 2
+        assert "inspection-2" in typed_evidence.registry
+        assert typed_evidence.registry["inspection-2"].modality == "image"
+
+        # 4) Third call hits max_commands=2 cap and is refused cleanly.
+        cap_res = await tool.execute("c3", {"command": "ls"}, None, None, ctx)
+        assert cap_res.is_error is True
+        assert exhausted["hit"] is True
+
+        # 5) Text-only assessment PASSes cleanly.
+        text_only_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "report.txt records total 42",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["inspection-1"],
+                        "findings": "Observed 'Total sum: 42' in report.txt.",
+                    }
+                ]
+            }
+        )
+        status_text, findings_text = assess_completion(text_only_json, typed_evidence)
+        assert status_text == "PASS", findings_text
+
+        # 6) Mixed visual + text assessment PASSes cleanly.
+        mixed_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "Desktop displays app window",
+                        "status": "MET",
+                        "modality": "image",
+                        "evidence_ids": ["frame:final_screen", "inspection-2"],
+                        "findings": "Verified screen and generated chart.",
+                    },
+                    {
+                        "requirement": "report.txt records total 42",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["inspection-1"],
+                        "findings": "Observed 'Total sum: 42' in report.txt.",
+                    },
+                ]
+            }
+        )
+        status_mixed, findings_mixed = assess_completion(mixed_json, typed_evidence)
+        assert status_mixed == "PASS", findings_mixed
+
+        # 7) Mismatched modality (text claim citing only image ID) still fails closed!
+        mismatch_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "report.txt records total 42",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["frame:final_screen"],
+                        "findings": "Claimed from screenshot only.",
+                    }
+                ]
+            }
+        )
+        status_bad, findings_bad = assess_completion(mismatch_json, typed_evidence)
+        assert status_bad == "INCONCLUSIVE"
+        assert "cites no text evidence" in findings_bad
+
+    @pytest.mark.asyncio
+    async def test_cancellation_records_cancelled_status_and_cleans_up_even_on_io_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M3 + m4: cancellation writes status="cancelled" (never "completed"),
+        # explicit api_key_env overrides pre-existing ANTHROPIC_API_KEY and restores it,
+        # and cleanup runs even if artifact persistence raises OSError.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-preexisting-ambient")
+        monkeypatch.setenv("OVERRIDE_KEY", "sk-override-secret-value")
+
+        started = asyncio.Event()
+        seen_env_during_prompt: dict[str, str | None] = {}
+
+        async def on_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del sess, text, images
+            seen_env_during_prompt["ANTHROPIC_API_KEY"] = os.environ.get("ANTHROPIC_API_KEY")
+            started.set()
+            await asyncio.sleep(30.0)
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path,
+            api_key_env="OVERRIDE_KEY",
+            allow_ambient=False,
+            verifier_rounds=0,
+        )
+        cfg_dir = Path(cfg.config_dir)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "credentials.env").write_text("SECRET=1\n", encoding="utf-8")
+
+        task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        )
+        await started.wait()
+        assert seen_env_during_prompt["ANTHROPIC_API_KEY"] == "sk-override-secret-value"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Outcome persisted as cancelled, never completed!
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+        # Sensitive file removed and pre-existing ANTHROPIC_API_KEY restored!
+        assert not (cfg_dir / "credentials.env").exists()
+        assert os.environ.get("ANTHROPIC_API_KEY") == "sk-preexisting-ambient"
+
+        # Cleanup still runs even when _write_outcome_json raises OSError!
+        (cfg_dir / "auth.json").write_text('{"token":"x"}\n', encoding="utf-8")
+
+        def ok_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="done")], stop_reason="stop")
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake2 = FakeSession(on_prompt=ok_prompt)
+
+        @asynccontextmanager
+        async def opener2(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake2
+
+        with pytest.raises(OSError, match="disk full"):
+            monkeypatch.setattr(
+                "local_operator.evaluation.guest_worker._write_outcome_json",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+            )
+            await run_guest_worker(
+                cfg,
+                session_opener=opener2,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        assert not (cfg_dir / "auth.json").exists()
+        assert os.environ.get("ANTHROPIC_API_KEY") == "sk-preexisting-ambient"
+
+    @pytest.mark.asyncio
+    async def test_archive_aware_verifier_transcript_copy_and_config_validators(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B4: compressed verifier transcript (transcript.jsonl.gz) is read via
+        # compression.iter_lines and scrubbed into output_dir/verifier/<job_id>.jsonl.
+        secret_value = "sk-ant-archive-canary-987654"
+        monkeypatch.setenv("ARCHIVE_SECRET_KEY", secret_value)
+
+        verifier_dir = tmp_path / "ver-compressed-session"
+        verifier_dir.mkdir()
+        with gzip.open(verifier_dir / "transcript.jsonl.gz", "wt", encoding="utf-8") as gz:
+            gz.write(json.dumps({"role": "assistant", "text": f"saw {secret_value}"}) + "\n")
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done")], stop_reason="stop")
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS",
+                findings="ok",
+                ended_by="verdict",
+                job_id="ver-gz-1",
+                transcript_dir=str(verifier_dir),
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, api_key_env="ARCHIVE_SECRET_KEY", verifier_rounds=1)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        copied = Path(cfg.output_dir) / "verifier" / "ver-gz-1.jsonl"
+        assert copied.is_file()
+        content = copied.read_text(encoding="utf-8")
+        assert "saw " in content
+        assert secret_value not in content
+        assert outcome["verifier_transcripts"] == {"ver-gz-1": "verifier/ver-gz-1.jsonl"}
+
+        # m2 + m3: service_prefix and endpoint URL scheme validation on config.
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, service_prefix="--bad-prefix")
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, screenshot_url="file:///etc/passwd")
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, a11y_url="ftp://127.0.0.1/a11y")
+
+    @pytest.mark.asyncio
+    async def test_sigterm_handler_cancels_guest_worker_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M3: _run_with_sigterm translates POSIX SIGTERM into task cancellation
+        # so finally writes status="cancelled" and runs cleanup.
+        import signal
+
+        from local_operator.evaluation.guest_worker import _run_with_sigterm
+
+        started = asyncio.Event()
+
+        async def blocking_worker(cfg: GuestWorkerConfig) -> dict[str, Any]:
+            del cfg
+            started.set()
+            await asyncio.sleep(30.0)
+            return {"status": "completed"}
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.run_guest_worker", blocking_worker
+        )
+        cfg = _base_config(tmp_path, verifier_rounds=0)
+
+        task = asyncio.create_task(_run_with_sigterm(cfg))
+        await started.wait()
+        os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(asyncio.CancelledError):
+            await task

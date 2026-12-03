@@ -1672,6 +1672,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         1,
         "an evaluation supervisor's rescue file",
     ),
+    # ---- target-resident desktop MCP identifiers (never session directory entries) ----
+    "local_operator/evaluation/desktop_mcp.py": (
+        2,
+        "``SERVER_NAME`` ('desktop', MCP server key in mcp.json) and "
+        "``DEFAULT_SERVICE_PREFIX`` ('lop-svc', systemd --user unit prefix for "
+        "start_service): process/service identifiers, never entries of a session directory",
+    ),
     # ---- the session arm's record root (caller-supplied, never a session entry) ----
     "local_operator/evaluation/record_sink.py": (
         1,

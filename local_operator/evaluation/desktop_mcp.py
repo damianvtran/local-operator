@@ -40,9 +40,11 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,9 +52,15 @@ from typing import Any, Protocol, TypeGuard
 
 from local_operator.evaluation.adapters.api import bound_screen_frame
 from local_operator.evaluation.protocol import FrameGeometry, FrameSize
-from local_operator.imaging import IMAGE_SCREEN_MAX_EDGE
+from local_operator.imaging import (
+    IMAGE_MAX_BYTES,
+    IMAGE_SCREEN_MAX_EDGE,
+    bound_image_for_model,
+)
 from local_operator.mcp.tool_bridge import CAPTURE_CLAIM_META_KEY
 from local_operator.media import sniff_image
+from local_operator.redaction_shapes import is_credential_name
+from local_operator.tools.shell_env import is_credential_shaped
 
 #: Default MCP server name declared in ``mcp.json``.
 SERVER_NAME = "desktop"
@@ -77,10 +85,17 @@ MAX_ACTION_BATCH_SIZE = 64
 MAX_WAIT_SECONDS = 30.0
 MAX_DRAG_DURATION_S = 10.0
 MAX_TYPE_INTERVAL_S = 1.0
+MAX_TYPE_CHARS = 10_000
+MAX_TYPE_DURATION_S = 200.0
+MAX_PASTE_CHARS = 100_000
+MAX_HOTKEY_KEYS = 8
+MAX_SCROLL_DELTA = 500
 MAX_ASK_QUESTION_CHARS = 16000
-MAX_A11Y_XML_BYTES = 16 * 1024 * 1024
+MAX_A11Y_XML_BYTES = 10 * 1024 * 1024
+MAX_SCREENSHOT_BYTES = 50 * 1024 * 1024
 
 _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_SERVICE_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _COORD_PAIR_RE = re.compile(r"^\s*\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$")
 
 _PASSTHROUGH_ENV_VARS = (
@@ -89,6 +104,10 @@ _PASSTHROUGH_ENV_VARS = (
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
+    "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE",
+    "LANG",
+    "LC_ALL",
 )
 
 _SUPPORTED_ACTIONS = frozenset(
@@ -162,7 +181,94 @@ _KEY_ALIASES: dict[str, str] = {
     "colon": ":",
     "bracketleft": "[",
     "bracketright": "]",
+    "iso_left_tab": "tab",
+    "caps_lock": "capslock",
+    "num_lock": "numlock",
+    "scroll_lock": "scrolllock",
+    "print_screen": "printscreen",
+    "kp_add": "add",
+    "kp_subtract": "subtract",
+    "kp_multiply": "multiply",
+    "kp_divide": "divide",
+    "grave": "`",
+    "asciitilde": "~",
+    "apostrophe": "'",
+    "quotedbl": '"',
 }
+
+# Canonical pyautogui-compatible key names: every single printable ASCII key
+# plus standard navigation, editing, modifier, function, numpad, and media keys.
+_VALID_KEYS: frozenset[str] = frozenset(chr(code) for code in range(33, 127)) | frozenset(
+    {
+        "enter",
+        "esc",
+        "tab",
+        "space",
+        "backspace",
+        "delete",
+        "insert",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "up",
+        "down",
+        "left",
+        "right",
+        "ctrl",
+        "ctrlleft",
+        "ctrlright",
+        "alt",
+        "altleft",
+        "altright",
+        "shift",
+        "shiftleft",
+        "shiftright",
+        "win",
+        "winleft",
+        "winright",
+        "option",
+        "optionleft",
+        "optionright",
+        "fn",
+        "capslock",
+        "numlock",
+        "scrolllock",
+        "printscreen",
+        "prtsc",
+        "prtscr",
+        "pause",
+        "apps",
+        "menu",
+        "clear",
+        "help",
+        "select",
+        "execute",
+        "print",
+        "playpause",
+        "nexttrack",
+        "prevtrack",
+        "stop",
+        "volumedown",
+        "volumeup",
+        "volumemute",
+        "browserback",
+        "browserforward",
+        "browserrefresh",
+        "browserhome",
+        "browsersearch",
+        "browserstop",
+        "browserfavorites",
+        "add",
+        "subtract",
+        "multiply",
+        "divide",
+        "decimal",
+        "separator",
+        *(f"num{i}" for i in range(10)),
+        *(f"f{i}" for i in range(1, 25)),
+    }
+)
 
 # Roles that are almost always structural noise unless they carry explicit text/name.
 _CONTAINER_ROLES = frozenset(
@@ -244,7 +350,7 @@ class ActionExecutor(Protocol):
 
     def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None: ...
 
-    def move(self, x: int, y: int) -> None: ...
+    def move_pointer(self, x: int, y: int) -> None: ...
 
     def drag(
         self,
@@ -281,15 +387,48 @@ class ServiceLauncher(Protocol):
     def launch(self, *, unit_name: str, cwd: str, command: str) -> dict[str, Any]: ...
 
 
+def validate_service_prefix(prefix: str) -> str:
+    """Validate that ``prefix`` is systemd-safe and cannot inject CLI flags."""
+    if not isinstance(prefix, str) or not _SERVICE_PREFIX_RE.match(prefix):
+        raise ValueError(
+            "service_prefix must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ " f"(got {prefix!r})"
+        )
+    return prefix
+
+
+def _validate_http_url(url: str, *, label: str) -> str:
+    """Restrict HTTP helper endpoints strictly to ``http://`` or ``https://``."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"{label} URL must use http:// or https:// scheme (got {url!r})")
+    return url
+
+
+def _is_credential_env_name(name: str) -> bool:
+    """Whether an env var name should be stripped before spawning detached services."""
+    return is_credential_shaped(name) or is_credential_name(name)
+
+
 def normalize_key_name(key: str) -> str:
-    """Normalize X11 / common model key names into pyautogui key identifiers."""
+    """Normalize and validate X11 / common model key names into pyautogui identifiers."""
+    if key == " ":
+        return "space"
     cleaned = key.strip()
     if not cleaned:
         raise ValueError("key must be a non-empty string")
+    if len(cleaned) > 1 and "+" in cleaned:
+        raise ValueError(
+            f"compound key chord {key!r} is not valid as a single key; "
+            "use action type 'hotkey' with a list of separate keys (e.g. ['ctrl', 's'])"
+        )
     lowered = cleaned.lower()
-    if lowered in _KEY_ALIASES:
-        return _KEY_ALIASES[lowered]
-    return lowered
+    normalized = _KEY_ALIASES.get(lowered, lowered)
+    if normalized not in _VALID_KEYS:
+        raise ValueError(
+            f"unknown key {key!r} (normalized {normalized!r}); "
+            "supply a valid key name or single printable character"
+        )
+    return normalized
 
 
 def _set_x11_clipboard(text: str) -> None:
@@ -307,14 +446,21 @@ def _set_x11_clipboard(text: str) -> None:
         # Redirect stdout/stderr to DEVNULL: xclip forks a background clipboard
         # owner that inherits open pipes, which would make capture_output=True
         # hang until the timeout expires.
-        completed = subprocess.run(
-            argv,
-            input=payload,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5.0,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                argv,
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            last_error = f"{argv[0]} timed out"
+            continue
+        except OSError as error:
+            last_error = f"{argv[0]} failed: {error}"
+            continue
         if completed.returncode == 0:
             return
         last_error = f"{argv[0]} exited {completed.returncode}"
@@ -334,7 +480,7 @@ class PyAutoGUIActionExecutor:
         pg = self._pyautogui()
         pg.click(x=x, y=y, clicks=clicks, button=button)
 
-    def move(self, x: int, y: int) -> None:
+    def move_pointer(self, x: int, y: int) -> None:
         pg = self._pyautogui()
         pg.moveTo(x=x, y=y)
 
@@ -369,7 +515,10 @@ class PyAutoGUIActionExecutor:
             if hasattr(pg, "hscroll"):
                 pg.hscroll(delta_x, x=x, y=y)
             else:
-                pg.scroll(delta_x, x=x, y=y)
+                raise RuntimeError(
+                    "horizontal scroll (delta_x) requires pyautogui.hscroll, which is "
+                    "unavailable in this environment"
+                )
 
     def type_text(self, text: str, *, interval: float = 0.02) -> None:
         pg = self._pyautogui()
@@ -446,7 +595,11 @@ class DefaultServiceLauncher:
                         f"systemd-run failed (exit {completed.returncode}): {stderr or 'no output'}"
                     )
 
-        child_env = dict(os.environ)
+        # Strip credential-shaped env vars before spawning detached services so
+        # provider API keys never leak into background servers.
+        child_env = {
+            key: value for key, value in os.environ.items() if not _is_credential_env_name(key)
+        }
         child_env.update(passthrough)
         proc = subprocess.Popen(
             [shell_bin, "-c", command],
@@ -487,16 +640,19 @@ def _is_systemd_unavailable(stderr_lower: str) -> bool:
 
 
 def capture_screen_http(url: str, *, timeout_s: float = 15.0) -> bytes:
-    """Fetch raw screenshot PNG bytes from an HTTP GET endpoint."""
+    """Fetch raw screenshot PNG bytes from an HTTP(S) GET endpoint."""
+    _validate_http_url(url, label="screenshot")
     request = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             status = getattr(response, "status", 200)
             if status != 200:
                 raise RuntimeError(f"screenshot endpoint returned HTTP {status}")
-            payload = response.read()
+            payload = response.read(MAX_SCREENSHOT_BYTES + 1)
     except urllib.error.URLError as error:
         raise RuntimeError(f"screenshot request to {url!r} failed: {error}") from error
+    if len(payload) > MAX_SCREENSHOT_BYTES:
+        raise RuntimeError(f"screenshot payload exceeded {MAX_SCREENSHOT_BYTES} bytes limit")
     if not payload:
         raise RuntimeError(f"screenshot endpoint {url!r} returned empty body")
     return payload
@@ -557,7 +713,8 @@ def capture_screen_local() -> bytes:
 
 
 def fetch_a11y_http(url: str, *, timeout_s: float = 15.0) -> str:
-    """Fetch AT-SPI XML from an HTTP GET endpoint returning ``{\"AT\": \"<xml>\"}`` or XML."""
+    """Fetch AT-SPI XML from an HTTP(S) GET endpoint returning ``{\"AT\": \"<xml>\"}`` or XML."""
+    _validate_http_url(url, label="accessibility")
     request = urllib.request.Request(url, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
@@ -684,13 +841,34 @@ def _is_visible_showing(attrs: Mapping[str, str], states: set[str]) -> bool:
     return True
 
 
-def _is_active_window(role: str, attrs: Mapping[str, str], states: set[str]) -> bool:
+def _is_active_window(attrs: Mapping[str, str], states: set[str]) -> bool:
     active = _parse_bool_attr(attrs, "active")
-    if active is True or "active" in states:
-        return True
-    if role in _WINDOW_ROLES and active is True:
-        return True
-    return False
+    return active is True or "active" in states
+
+
+def _parse_xml_safely(xml_text: str) -> ET.Element:
+    """Parse XML while forbidding DOCTYPE and entity declarations (XXE/billion-laughs defense).
+
+    Validates via ``xml.parsers.expat`` before ``ET.fromstring`` because CPython's
+    C-accelerated ``ET.XMLParser`` does not expose ``.parser`` on Python 3.12+.
+    """
+    validator = expat.ParserCreate()
+
+    def _forbid_doctype(*_args: Any) -> None:
+        raise ValueError("XML DOCTYPE/entity declarations are forbidden")
+
+    def _forbid_external_entity(*_args: Any) -> int:
+        raise ValueError("XML DOCTYPE/entity declarations are forbidden")
+
+    validator.StartDoctypeDeclHandler = _forbid_doctype
+    validator.EntityDeclHandler = _forbid_doctype
+    validator.UnparsedEntityDeclHandler = _forbid_doctype
+    validator.ExternalEntityRefHandler = _forbid_external_entity
+    try:
+        validator.Parse(xml_text.encode("utf-8"), True)
+    except expat.ExpatError as error:
+        raise ET.ParseError(str(error)) from error
+    return ET.fromstring(xml_text)
 
 
 def _compact_inline(text: str, *, max_len: int = 120) -> str:
@@ -718,7 +896,7 @@ def format_ui_tree(
         return _enforce_max_chars("UI tree is empty (no accessibility nodes returned).", max_chars)
 
     try:
-        root = ET.fromstring(xml_text)
+        root = _parse_xml_safely(xml_text)
     except ET.ParseError as error:
         return _enforce_max_chars(f"Failed to parse accessibility XML: {error}", max_chars)
 
@@ -727,10 +905,10 @@ def format_ui_tree(
     if active_window_only:
         active_windows: list[ET.Element] = []
         for elem in root.iter():
-            role = _strip_ns(elem.tag).lower()
             attrs = _clean_attrs(elem)
+            role = (attrs.get("role") or _strip_ns(elem.tag)).strip().lower()
             states = _parse_states(attrs)
-            if role in _WINDOW_ROLES and _is_active_window(role, attrs, states):
+            if role in _WINDOW_ROLES and _is_active_window(attrs, states):
                 active_windows.append(elem)
         if active_windows:
             search_roots = active_windows
@@ -762,6 +940,10 @@ def format_ui_tree(
             if nw <= 0 or nh <= 0:
                 continue
             if nx + nw <= 0 or ny + nh <= 0:
+                continue
+            if geometry is not None and (
+                nx >= geometry.native.width or ny >= geometry.native.height
+            ):
                 continue
 
             name = _compact_inline(attrs.get("name", ""))
@@ -886,13 +1068,14 @@ class DesktopMcpRuntime:
             raise ValueError("ask_timeout_s must be positive")
         if ask_poll_s <= 0 or not math.isfinite(ask_poll_s):
             raise ValueError("ask_poll_s must be positive")
+        validated_prefix = validate_service_prefix(service_prefix)
 
         self._capture_screen: ScreenCaptureFn = capture_screen or capture_screen_local
         self._a11y_fetcher: A11yFetchFn | None = a11y_fetcher
         self._executor: ActionExecutor = action_executor or PyAutoGUIActionExecutor()
         self._service_launcher: ServiceLauncher = service_launcher or DefaultServiceLauncher()
         self._ask_dir: Path | None = Path(ask_dir) if ask_dir is not None else None
-        self._service_prefix: str = service_prefix
+        self._service_prefix: str = validated_prefix
         self._settle_s: float = float(settle_s)
         self._ask_timeout_s: float = float(ask_timeout_s)
         self._ask_poll_s: float = float(ask_poll_s)
@@ -1179,12 +1362,22 @@ class DesktopMcpRuntime:
                     f"action #{index} (scroll): at least one of 'delta_x' or 'delta_y' "
                     "must be non-zero"
                 )
+            if abs(dx_i) > MAX_SCROLL_DELTA or abs(dy_i) > MAX_SCROLL_DELTA:
+                raise ValueError(
+                    f"action #{index} (scroll): |delta_x| and |delta_y| must be <= "
+                    f"{MAX_SCROLL_DELTA} (got delta_x={dx_i}, delta_y={dy_i})"
+                )
             return action_type, {"x": nx, "y": ny, "delta_x": dx_i, "delta_y": dy_i}
 
         if action_type == "type":
             text = raw.get("text")
             if not isinstance(text, str) or not text:
                 raise ValueError(f"action #{index} (type): 'text' must be a non-empty string")
+            if len(text) > MAX_TYPE_CHARS:
+                raise ValueError(
+                    f"action #{index} (type): 'text' length {len(text)} exceeds max "
+                    f"{MAX_TYPE_CHARS} characters; use 'paste_text' or split into smaller chunks"
+                )
             interval = raw.get("interval", 0.02)
             if (
                 not _is_finite_number(interval)
@@ -1195,31 +1388,55 @@ class DesktopMcpRuntime:
                     f"action #{index} (type): 'interval' must be between 0 and "
                     f"{MAX_TYPE_INTERVAL_S}"
                 )
+            if len(text) * float(interval) > MAX_TYPE_DURATION_S:
+                raise ValueError(
+                    f"action #{index} (type): estimated typing duration "
+                    f"({len(text) * float(interval):.1f}s) exceeds max {MAX_TYPE_DURATION_S:g}s; "
+                    "reduce 'interval' or use 'paste_text'"
+                )
             return action_type, {"text": text, "interval": float(interval)}
 
         if action_type == "paste_text":
             text = raw.get("text")
             if not isinstance(text, str) or not text:
                 raise ValueError(f"action #{index} (paste_text): 'text' must be a non-empty string")
+            if len(text) > MAX_PASTE_CHARS:
+                raise ValueError(
+                    f"action #{index} (paste_text): 'text' length {len(text)} exceeds max "
+                    f"{MAX_PASTE_CHARS} characters"
+                )
             return action_type, {"text": text}
 
         if action_type == "key":
             key = raw.get("key")
-            if not isinstance(key, str) or not key.strip():
+            if not isinstance(key, str) or (key != " " and not key.strip()):
                 raise ValueError(f"action #{index} (key): 'key' must be a non-empty string")
-            return action_type, {"key": normalize_key_name(key)}
+            try:
+                normalized = normalize_key_name(key)
+            except ValueError as error:
+                raise ValueError(f"action #{index} (key): {error}") from error
+            return action_type, {"key": normalized}
 
         if action_type == "hotkey":
             keys = raw.get("keys")
             if (
                 not isinstance(keys, list)
                 or not keys
-                or not all(isinstance(k, str) and k.strip() for k in keys)
+                or not all(isinstance(k, str) and (k == " " or k.strip()) for k in keys)
             ):
                 raise ValueError(
                     f"action #{index} (hotkey): 'keys' must be a non-empty list of key strings"
                 )
-            return action_type, {"keys": [normalize_key_name(k) for k in keys]}
+            if len(keys) > MAX_HOTKEY_KEYS:
+                raise ValueError(
+                    f"action #{index} (hotkey): too many keys ({len(keys)} > max "
+                    f"{MAX_HOTKEY_KEYS})"
+                )
+            try:
+                normalized_keys = [normalize_key_name(k) for k in keys]
+            except ValueError as error:
+                raise ValueError(f"action #{index} (hotkey): {error}") from error
+            return action_type, {"keys": normalized_keys}
 
         raise ValueError(f"action #{index}: unhandled action type {action_type!r}")
 
@@ -1237,7 +1454,7 @@ class DesktopMcpRuntime:
         elif action_type == "middle_click":
             self._executor.click(params["x"], params["y"], button="middle", clicks=1)
         elif action_type == "move":
-            self._executor.move(params["x"], params["y"])
+            self._executor.move_pointer(params["x"], params["y"])
         elif action_type == "drag":
             self._executor.drag(
                 params["start_x"],
@@ -1316,10 +1533,8 @@ class DesktopMcpRuntime:
                 target_h = max(1, round(native_crop_h * ratio))
                 crop = crop.resize((target_w, target_h), Image.Resampling.LANCZOS)
                 capped = True
-            out_w, out_h = crop.size
-            out_buf = io.BytesIO()
-            crop.save(out_buf, format="PNG")
-            crop_bytes = out_buf.getvalue()
+            crop_bytes, media_type, out_w, out_h, byte_capped = _encode_crop_within_max_bytes(crop)
+            capped = capped or byte_capped
 
         crop_sha = hashlib.sha256(crop_bytes).hexdigest()
         self._crop_seq += 1
@@ -1330,7 +1545,7 @@ class DesktopMcpRuntime:
         summary = (
             f"Region crop: requested model_visible=({req_x:g},{req_y:g},{req_w:g}×{req_h:g}) "
             f"-> native=({left},{top},{native_crop_w}×{native_crop_h}), "
-            f"output={out_w}×{out_h} ({scale_note}), "
+            f"output={out_w}×{out_h} ({scale_note}, {media_type}, {len(crop_bytes)} bytes), "
             f"frame model_visible={geom.model_visible.width}×{geom.model_visible.height}, "
             f"native={geom.native.width}×{geom.native.height}."
         )
@@ -1339,7 +1554,7 @@ class DesktopMcpRuntime:
             {
                 "type": "image",
                 "data": base64.b64encode(crop_bytes).decode("ascii"),
-                "mime_type": "image/png",
+                "mime_type": media_type,
                 "meta": {
                     CAPTURE_CLAIM_META_KEY: {
                         "stream_id": DESKTOP_CROP_STREAM_ID,
@@ -1394,12 +1609,15 @@ class DesktopMcpRuntime:
             except Exception:  # noqa: BLE001 — degrade gracefully to native coords
                 geometry = None
 
-        rendered = format_ui_tree(
-            xml_text,
-            geometry=geometry,
-            active_window_only=active_window_only,
-            max_chars=max_chars,
-        )
+        try:
+            rendered = format_ui_tree(
+                xml_text,
+                geometry=geometry,
+                active_window_only=active_window_only,
+                max_chars=max_chars,
+            )
+        except ValueError as error:
+            return _error_blocks(f"invalid accessibility XML: {error}"), True
         return [{"type": "text", "text": rendered}], False
 
     def start_service(self, arguments: Mapping[str, Any]) -> tuple[list[dict[str, Any]], bool]:
@@ -1515,6 +1733,69 @@ class DesktopMcpRuntime:
                     True,
                 )
             await asyncio.sleep(min(self._ask_poll_s, remaining))
+
+
+def _encode_crop_within_max_bytes(crop: Any) -> tuple[bytes, str, int, int, bool]:
+    """Encode a Pillow crop strictly within ``IMAGE_MAX_BYTES`` so ``tool_bridge`` keeps it.
+
+    Preserves lossless 1:1 PNG whenever it already fits ``IMAGE_MAX_BYTES``;
+    otherwise steps down through :func:`bound_image_for_model` (JPEG quality 85),
+    then lower JPEG quality rungs, and finally gentle downscaling for worst-case
+    high-entropy crops.
+    """
+    from PIL import Image
+
+    out_buf = io.BytesIO()
+    crop.save(out_buf, format="PNG")
+    raw_png = out_buf.getvalue()
+    out_w, out_h = crop.size
+    if len(raw_png) <= IMAGE_MAX_BYTES:
+        return raw_png, "image/png", int(out_w), int(out_h), False
+
+    info = sniff_image(raw_png)
+    if info is not None:
+        payload, media_type, _ = bound_image_for_model(
+            raw_png, info, max_edge=IMAGE_SCREEN_MAX_EDGE
+        )
+        if len(payload) <= IMAGE_MAX_BYTES:
+            bound_info = sniff_image(payload)
+            bw = bound_info.width if bound_info and bound_info.width else out_w
+            bh = bound_info.height if bound_info and bound_info.height else out_h
+            return payload, media_type, int(bw), int(bh), (bw, bh) != (out_w, out_h)
+
+    # Pathological dense noise: flatten alpha if needed, step down JPEG quality,
+    # then shrink dimensions until strictly <= IMAGE_MAX_BYTES.
+    working = crop
+    if working.mode in ("RGBA", "LA"):
+        flat_mode = "RGB" if working.mode == "RGBA" else "L"
+        fill = (255, 255, 255) if flat_mode == "RGB" else 255
+        flat = Image.new(flat_mode, working.size, fill)
+        flat.paste(working, mask=working.getchannel("A"))
+        working = flat
+    elif working.mode not in ("RGB", "L"):
+        working = working.convert("RGB")
+
+    for quality in (75, 65, 55, 45, 35):
+        buf = io.BytesIO()
+        working.save(buf, format="JPEG", quality=quality)
+        candidate = buf.getvalue()
+        if len(candidate) <= IMAGE_MAX_BYTES:
+            return candidate, "image/jpeg", int(working.width), int(working.height), False
+
+    resized = working
+    while max(resized.size) > 64:
+        next_w = max(1, round(resized.width * 0.8))
+        next_h = max(1, round(resized.height * 0.8))
+        resized = resized.resize((next_w, next_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="JPEG", quality=65)
+        candidate = buf.getvalue()
+        if len(candidate) <= IMAGE_MAX_BYTES:
+            return candidate, "image/jpeg", int(resized.width), int(resized.height), True
+
+    buf = io.BytesIO()
+    resized.save(buf, format="JPEG", quality=35)
+    return buf.getvalue(), "image/jpeg", int(resized.width), int(resized.height), True
 
 
 def _error_blocks(message: str) -> list[dict[str, Any]]:
