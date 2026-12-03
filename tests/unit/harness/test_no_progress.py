@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from local_operator.harness.chrome_prompts import UNCHANGED_BATCH_OBSERVATION
 from local_operator.harness.intent import apply_intent_schema
 from local_operator.harness.loop import (
     MAX_NO_PROGRESS_RECOVERIES,
@@ -20,6 +21,7 @@ from local_operator.harness.loop import (
 )
 from local_operator.harness.rows import is_harness_chrome
 from local_operator.harness.types import (
+    FAULT_KEY,
     AgentEndEvent,
     AgentTool,
     CapturedFrame,
@@ -32,6 +34,7 @@ from local_operator.harness.types import (
     TextContent,
     ToolResult,
 )
+from local_operator.output_contract import OutputContract
 from tests.unit.harness.test_loop import ScriptedStream, make_config, tool_call_delta
 
 
@@ -42,6 +45,9 @@ async def run_calls(
     errors=False,
     batch_size=1,
     parameters=None,
+    contract=False,
+    details=None,
+    **config_options,
 ):
     """Distinct wire IDs and timings must not disguise identical observations.
 
@@ -61,6 +67,7 @@ async def run_calls(
             tool_call_id=tool_call_id,
             content=content,
             is_error=errors,
+            details=details[index] if details else None,
             duration_s=index / 1000,
         )
 
@@ -76,18 +83,34 @@ async def run_calls(
     for start in range(0, len(calls), batch_size):
         turns.append(
             [
-                tool_call_delta(index, id=f"call-{start + index}", name=name, args=json.dumps(args))
+                tool_call_delta(
+                    index,
+                    id=f"call-{start + index}",
+                    name=name,
+                    args=args if isinstance(args, str) else json.dumps(args),
+                )
                 for index, (name, args) in enumerate(calls[start : start + batch_size])
             ]
             + [StreamEndEvent(stop_reason="tool_calls")]
         )
-    turns.append([StreamTextDelta(delta="Finished."), StreamEndEvent(stop_reason="stop")])
+    turns.append(
+        [
+            StreamTextDelta(delta='{"status":"ready"}' if contract else "Finished."),
+            StreamEndEvent(stop_reason="stop"),
+        ]
+    )
     stream = ScriptedStream(turns)
     context = LoopContext(system_blocks=["Test repetition recovery"], tools=tools)
     events = [
         event
         async for event in AgentLoop().run(
-            [Message.user("Exercise the tools")], context, make_config(stream)
+            [Message.user("Exercise the tools")],
+            context,
+            make_config(
+                stream,
+                final_response_gate=OutputContract(format="json") if contract else None,
+                **config_options,
+            ),
         )
     ]
     nudges = [
@@ -310,3 +333,134 @@ async def test_existing_all_error_limit_wins_before_success_guard():
     _, _, nudges, end = await run_calls(cycle(1, NO_PROGRESS_WARNING))
     assert len(nudges) == 1
     assert end.error is None
+
+
+def advisories(messages):
+    return [m for m in messages if isinstance(m, Message) and m.text == UNCHANGED_BATCH_OBSERVATION]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False])
+async def test_error_guard_uses_execution_schema(declared):
+    count = NO_PROGRESS_LIMIT + 1
+    schema = apply_intent_schema(
+        {"type": "object", "properties": {"i": {"type": "string"}} if declared else {}}
+    )
+    calls = [("probe", {"i": str(i), **({"fixed": 1} if declared else {})}) for i in range(count)]
+    _, executed, _, end = await run_calls(calls, errors=True, parameters=schema)
+    assert len(executed) == (count if declared else REPEATED_TOOL_ERROR_LIMIT)
+    assert (end.error is None) == declared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pattern", ["[{}]", "!{}"])
+async def test_distinct_unparsed_arguments_break_error_streak(pattern):
+    _, executed, _, end = await run_calls(
+        [("probe", pattern.format(i)) for i in range(NO_PROGRESS_LIMIT + 1)]
+    )
+    assert not executed and end.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names,states,batch,contract,note_at",
+    [
+        ("aaa", ["pending", "pending", "ready"], 1, True, 2),
+        ("aaa", ["pending", "running", "pending"], 1, True, None),
+        ("ababab", ["x"] * 6, 2, True, 2),
+        ("abac", ["x"] * 4, 2, True, None),
+        ("abab", ["x", "x", "x", "y"], 2, True, None),
+        ("aa", ["x"] * 2, 2, True, None),
+        ("abcda", ["x"] * 5, 1, True, None),
+        ("aaa", ["x"] * 3, 1, False, None),
+        ("aa", ["aborted"] * 2, 1, True, None),
+    ],
+)
+async def test_contract_advisory_at_continuation(names, states, batch, contract, note_at):
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+    stream, executed, _, end = await run_calls(
+        [(name, {}) for name in names],
+        results=[[TextContent(text=s)] for s in states],
+        batch_size=batch,
+        contract=contract,
+    )
+    assert len(executed) == len(names) and end.error is None
+    assert len(stream.requests) == 1 + len(names) // batch
+    notes = advisories(end.messages)
+    assert len(notes) == int(note_at is not None)
+    if note_at is not None:
+        (note,) = notes
+        assert (
+            is_harness_chrome(note.text) and (note.provider_payload or {})[RENDERED_INJECTION_KEY]
+        )
+        assert [i for i, r in enumerate(stream.requests) if note in r.messages] == list(
+            range(note_at, len(stream.requests))
+        )
+        rows = stream.requests[note_at].messages
+        assert rows[rows.index(note) - 1].role == "tool"
+        assert stream.requests[note_at].tools
+    if states[-1] == "ready":
+        result, answer = end.messages[-2:]
+        assert isinstance(result, Message) and result.text == "ready"
+        assert isinstance(answer, Message) and answer.text == '{"status":"ready"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second",
+    [({"partial_result": True}, {}), ({}, {"__synthetic": True}), ({}, {FAULT_KEY: "aborted"})],
+)
+async def test_incomplete_receipt_is_not_contract_evidence(first, second):
+    _, _, _, end = await run_calls(cycle(1, 2), contract=True, details=[first, second])
+    assert end.error is None
+    assert not advisories(end.messages)
+
+
+@pytest.mark.asyncio
+async def test_contract_keeps_error_and_global_recovery_budgets():
+    _, executed, _, end = await run_calls(
+        cycle(1, REPEATED_TOOL_ERROR_LIMIT), contract=True, errors=True
+    )
+    assert len(executed) == REPEATED_TOOL_ERROR_LIMIT and end.error
+    assert not advisories(end.messages)
+    _, _, nudges, end = await run_calls(cycle(1, NO_PROGRESS_LIMIT), contract=True)
+    assert len(nudges) == 1 and end.error and str(NO_PROGRESS_LIMIT) in end.error
+    assert len(advisories(end.messages)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_early_advisory_ignores_capture_provenance_only(changed):
+    stream, _, _, end = await run_calls(
+        cycle(1, 2),
+        contract=True,
+        results=[
+            captured_image(),
+            captured_image(revision=2, data=b"different" if changed else b"same image"),
+        ],
+    )
+    assert end.error is None
+    assert bool(advisories(stream.requests[2].messages)) != changed
+
+
+@pytest.mark.asyncio
+async def test_steering_resets_advisory_comparison():
+    steering = []
+
+    def after_batch(messages):
+        if sum(m.role == "tool" for m in messages) == 1:
+            steering.append(Message.user("Please check the next state"))
+
+    async def drain():
+        pending = steering[:]
+        steering.clear()
+        return pending
+
+    stream, _, _, end = await run_calls(
+        cycle(1, 3), contract=True, on_turn_end=after_batch, get_steering_messages=drain
+    )
+    assert end.error is None
+    assert any(m.text == "Please check the next state" for m in stream.requests[1].messages)
+    assert not advisories(stream.requests[2].messages)
+    assert advisories(stream.requests[3].messages)

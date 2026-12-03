@@ -170,6 +170,8 @@ def harness_chrome_prompts() -> tuple[str, ...]:
       are hidden on display but remain in the transcript and model context.
     - ``NO_PROGRESS_RECOVERY_PROMPT`` — the steer after unchanged tool calls
       repeat; persisted so replay records the harness intervention.
+    - ``UNCHANGED_BATCH_OBSERVATION`` — a model-only reminder under an active
+      output contract, after an entire successful tool batch repeated prior results.
     - ``WORDLESS_STOP_RECOVERY_PROMPT`` — the re-ask after a turn arrived with
       no text and no tool calls on a clean stop; the live run showed a notice
       instead.
@@ -218,6 +220,7 @@ def harness_chrome_prompts() -> tuple[str, ...]:
         NAMELESS_CALL_RECOVERY_PROMPT,
         NO_PROGRESS_RECOVERY_PROMPT,
         REPEATED_TOOL_ERRORS_RECOVERY_PROMPT,
+        UNCHANGED_BATCH_OBSERVATION,
         WORDLESS_STOP_RECOVERY_PROMPT,
     )
     from local_operator.session.goal_loop import LOOP_PROMPT
@@ -237,6 +240,7 @@ def harness_chrome_prompts() -> tuple[str, ...]:
         DEGENERATE_STREAM_RECOVERY_PROMPT,
         MISSING_ARGUMENTS_RECOVERY_PROMPT,
         REPEATED_TOOL_ERRORS_RECOVERY_PROMPT,
+        UNCHANGED_BATCH_OBSERVATION,
     )
 
 
