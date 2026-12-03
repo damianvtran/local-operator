@@ -7790,3 +7790,108 @@ async def test_a_refused_env_override_never_launches_the_adapter(
         if line.strip()
     ]
     assert "reset" not in kinds, kinds
+
+
+class TestObservationCaptureClaims:
+    """Screen-capture observations emitted by ``ActionBridge`` carry capture claims."""
+
+    @pytest.mark.asyncio
+    async def test_action_bridge_stamps_screen_claim_and_round_trips_to_captured_frame(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.evaluation.action_server import (
+            SERVER_NAME,
+            _to_mcp_result,
+            decode_response,
+            encode_response,
+        )
+        from local_operator.evaluation.runner.action_tool import ACTION_TOOL_NAME
+        from local_operator.evaluation.session_arm import _with_screen_capture_claims
+        from local_operator.harness.types import CapturedFrame
+        from local_operator.mcp.tool_bridge import (
+            capture_producer_scope,
+            format_mcp_result,
+        )
+
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        obs0 = _observation(frames=(_frame(artifacts, PNG),))
+        obs1 = _observation(
+            sequence=1,
+            text="screen B",
+            frames=(
+                _frame(artifacts, PNG),
+                _frame(artifacts, PNG).model_copy(update={"frame_id": "frame-1"}),
+            ),
+        )
+
+        async def execute(batch: Any) -> ExecuteResult:
+            del batch
+            return _result(input_observation=obs0, output_observation=obs1)
+
+        renderer = ObservationRenderer(artifact_root=artifacts)
+        bridge = ActionBridge(
+            endpoint=tmp_path / "b.sock",
+            surface=ActionSurface(),
+            render=renderer.render,
+            execute=execute,
+            max_steps=5,
+            completion_gate=True,
+        )
+        bridge.arm(obs0)
+
+        # Prompt-side initial blocks stay harness ImageContent instances without a fake scope.
+        _, prompt_images = split_prompt_content(bridge.initial_blocks)
+        assert len(prompt_images) == 1
+        assert prompt_images[0].captured_frame is None
+
+        # Normal action execution stamps distinct streams for multi-frame observations.
+        reply = await bridge.call({"actions": [{"kind": "wait", "duration_ms": 50}]})
+        wire = decode_response(encode_response(**reply))
+        mcp_res = _to_mcp_result(wire["content"], is_error=wire["is_error"])
+        scope = capture_producer_scope(SERVER_NAME, ACTION_TOOL_NAME, "sess-obs")
+        formatted = format_mcp_result(mcp_res, producer_scope=scope)
+        images = [block for block in formatted.content if isinstance(block, ImageContent)]
+        assert len(images) == 2
+        assert images[0].captured_frame == CapturedFrame(
+            stream_id="screen",
+            revision_id=obs1.observation_id,
+            producer_scope="mcp:sess-obs:episode-actions:apply_actions",
+        )
+        assert images[1].captured_frame == CapturedFrame(
+            stream_id="screen:1",
+            revision_id=obs1.observation_id,
+            producer_scope="mcp:sess-obs:episode-actions:apply_actions",
+        )
+
+        # Completion challenge re-attaching the current screen also carries a capture claim.
+        bridge.fold(TurnEndEvent())
+        challenge = await bridge.call(
+            {"actions": [{"kind": "finish", "status": "done", "reason": "done"}]}
+        )
+        assert challenge["details"]["terminal"] == "completion-challenged"
+        challenge_wire = decode_response(encode_response(**challenge))
+        challenge_images = [
+            block for block in challenge_wire["content"] if block["type"] == "image"
+        ]
+        assert len(challenge_images) == 2
+        assert challenge_images[0]["capture_claim"] == {
+            "stream_id": "screen",
+            "revision_id": obs1.observation_id,
+        }
+        assert challenge_images[1]["capture_claim"] == {
+            "stream_id": "screen:1",
+            "revision_id": obs1.observation_id,
+        }
+
+        # Overlong or empty observation IDs remain safely bounded to CapturedFrame limits.
+        bounded = _with_screen_capture_claims(
+            [ImageContent(data=base64.b64encode(PNG).decode("ascii"), mime_type="image/png")],
+            "x" * 400,
+        )
+        assert len(bounded[0]["capture_claim"]["revision_id"]) == 256
+        fallback = _with_screen_capture_claims(
+            [ImageContent(data=base64.b64encode(PNG).decode("ascii"), mime_type="image/png")],
+            "   ",
+        )
+        assert fallback[0]["capture_claim"]["revision_id"] == "unknown"

@@ -409,3 +409,157 @@ async def test_a_long_run_on_a_200k_model_stays_under_the_image_limit(tmp_path):
     # the run far below it (8 stale + 2 retained at most).
     assert max(stream.frames_sent) <= 90
     assert max(stream.frames_sent) <= 10
+
+
+@pytest.mark.asyncio
+async def test_mcp_screen_captures_batch_flush_without_premature_snapcompact_and_protect_reads(
+    tmp_path,
+):
+    """End-to-end OSWorld-shaped MCP screen-capture loop: 16 large captured frames
+    (~1.2 MB each, ~19.2 MB unpruned > 16 MB wire trigger) plus an unstamped
+    ``read`` image and a user upload, with NO ``browser`` tool calls.
+
+    Proves:
+    1. ``_history_captured_browser_views`` enables the sweep on ``captured_frame``
+       without requiring ``tool_name == "browser"``;
+    2. ``stale_flush_due`` + ``prune_stale_frames_in_place`` flush superseded
+       screen frames in clean batches so zero premature ``snapcompact`` passes fire;
+    3. The unstamped ``read`` PNG and the user-uploaded PNG stay PROTECTED through
+       the final request.
+    """
+    from local_operator.harness.types import CapturedFrame
+
+    total_steps = 16
+    screen_payload = base64.b64encode(b"S" * 900_000).decode("ascii")  # ~1.2 MB base64 per frame
+    doc_payload = base64.b64encode(b"DOC-PNG-PROTECTED" * 64).decode("ascii")
+    user_payload = base64.b64encode(b"USER-UPLOAD-PROTECTED" * 64).decode("ascii")
+    scope = "mcp:sess-osworld:episode-actions:apply_actions"
+
+    async def execute_action(tool_call_id, args, signal, on_update, context):
+        step = args["step"]
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="mcp__episode_actions_apply_actions",
+            content=[
+                TextContent(text=f"Step: {step}\nObservation ID: obs-{step}"),
+                ImageContent(
+                    data=screen_payload,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        stream_id="screen",
+                        revision_id=f"obs-{step}",
+                        producer_scope=scope,
+                    ),
+                ),
+            ],
+        )
+
+    async def execute_read(tool_call_id, args, signal, on_update, context):
+        path = args["path"]
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            tool_name="read",
+            content=[
+                TextContent(text=f"Image {path} (image/png, 800x600)"),
+                ImageContent(data=doc_payload, mime_type="image/png"),
+            ],
+            details={"path": path, "mime_type": "image/png"},
+        )
+
+    action_tool = AgentTool(
+        name="mcp__episode_actions_apply_actions",
+        parameters={"type": "object", "properties": {"step": {"type": "integer"}}},
+        execute=execute_action,
+    )
+    read_tool = AgentTool(
+        name="read",
+        parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+        execute=execute_read,
+    )
+
+    class McpScreenStream:
+        def __init__(self) -> None:
+            self.requests: list[ChatRequest] = []
+            self.sent: list[tuple[list[str], int]] = []
+            self.frames_sent: list[int] = []
+            self.final_images: list[ImageContent] = []
+
+        def __call__(self, request: ChatRequest, signal: Any):
+            self.requests.append(request)
+            if request.purpose == "turn":
+                self.sent.append(_encoded_messages(request))
+                images = [
+                    block
+                    for message in request.messages
+                    for block in message.content
+                    if isinstance(block, ImageContent)
+                ]
+                self.frames_sent.append(len(images))
+                self.final_images = images
+            index = len(self.requests) - 1
+            usage = Usage(input_tokens=10, output_tokens=5, context_tokens=30_000 + index)
+
+            async def gen():
+                if request.purpose != "turn":
+                    yield StreamTextDelta(delta="summary")
+                    yield StreamEndEvent(stop_reason="stop", usage=usage)
+                    return
+                if index == 0:
+                    yield StreamToolCallDelta(
+                        index=0,
+                        id="call-read-doc",
+                        name="read",
+                        argument_delta=json.dumps({"path": "/docs/spec.png"}),
+                    )
+                    yield StreamEndEvent(stop_reason="toolUse", usage=usage)
+                elif index <= total_steps:
+                    yield StreamToolCallDelta(
+                        index=0,
+                        id=f"call-act-{index}",
+                        name="mcp__episode_actions_apply_actions",
+                        argument_delta=json.dumps({"step": index}),
+                    )
+                    yield StreamEndEvent(stop_reason="toolUse", usage=usage)
+                else:
+                    yield StreamTextDelta(delta="finished")
+                    yield StreamEndEvent(stop_reason="stop", usage=usage)
+
+            return gen()
+
+    stream = McpScreenStream()
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=[action_tool, read_tool],
+        transcript=Transcript(tmp_path / "sess-mcp"),
+        system_blocks_provider=lambda: ["stable instructions", "inventory", "env", "skills"],
+        compaction_settings=CompactionSettings(wire_bytes_trigger=16_000_000),
+    )
+    try:
+        await session.prompt(
+            "Complete the desktop task.",
+            images=[ImageContent(data=user_payload, mime_type="image/png")],
+        )
+    finally:
+        await session.dispose()
+
+    # Zero compaction/snapcompact passes fired despite 16 x ~1.2 MB (>16 MB total) frames.
+    assert all(req.purpose == "turn" for req in stream.requests)
+    assert not any(entry.type == "compaction" for entry in session._transcript.entries())
+
+    # Batch flushes bounded resident frames well below 16 + 2 = 18.
+    assert max(stream.frames_sent) < 10
+    broken = _divergences(stream.sent)
+    assert len(broken) >= 1, "expected at least one batch flush across 16 large frames"
+    assert len(broken) < total_steps // 2, f"expected batch flushes, not per-turn breaks: {broken}"
+
+    # Unstamped read image, user upload, and the latest screen capture all survive intact.
+    final_data = [img.data for img in stream.final_images]
+    assert user_payload in final_data, "user upload must stay protected"
+    assert doc_payload in final_data, "unstamped read image must stay protected"
+    final_screen_revs = [
+        img.captured_frame.revision_id
+        for img in stream.final_images
+        if img.captured_frame is not None
+    ]
+    assert f"obs-{total_steps}" in final_screen_revs

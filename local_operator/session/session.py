@@ -3299,25 +3299,8 @@ def _resumed_cache_diagnostics_id(transcript: Transcript) -> str | None:
     return newest_cache_diagnostics_id(entries)
 
 
-def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
-    """Whether this rendered history shows the session capturing browser views.
-
-    The gate for the stale-frame sweep, and deliberately narrow: a browser
-    result counts only when it WROTE a screenshot — ``details`` carries both
-    the file path and the byte count, the shape both browser hosts return
-    from a capture. The sweep's claim ("an older frame is superseded by a
-    newer view of the same surface") only holds for a session that captured
-    surfaces; a session that never did is left byte-identical, and a session
-    that merely browsed without capturing keeps its frames too — whatever
-    images it holds are neither browser views nor superseded by one.
-
-    Read off the history rather than a session flag because the property IS
-    historical: a session that starts driving a browser mid-conversation
-    (measured on this fleet: an ordinary chat for hundreds of turns, then a
-    screen) becomes sweep-eligible on the turn the first capture lands, with
-    no config change — the same reason the runner's byte-backed variant keys
-    on observed pressure rather than a static kind.
-    """
+def _history_has_browser_screenshots(messages: Sequence[Message]) -> bool:
+    """Whether ``messages`` has a non-error ``browser`` screenshot write."""
     for message in messages:
         if not isinstance(message, Message) or message.is_error:
             continue
@@ -3332,6 +3315,52 @@ def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
         ):
             return True
     return False
+
+
+def _history_has_captured_frames(messages: Sequence[Message]) -> bool:
+    """Whether ``messages`` carries a non-error image with capture provenance."""
+    for message in messages:
+        if not isinstance(message, Message) or message.is_error:
+            continue
+        if any(
+            isinstance(block, ImageContent) and block.captured_frame is not None
+            for block in message.content
+        ):
+            return True
+    return False
+
+
+def _history_captured_browser_views(messages: Sequence[Message]) -> bool:
+    """Whether this rendered history shows the session capturing screen/browser views.
+
+    The gate for the stale-frame sweep, and deliberately narrow: a session
+    qualifies when EITHER:
+
+    - a non-error ``browser`` result WROTE a screenshot — ``details`` carries
+      both the file path and the byte count, the shape both browser hosts
+      return from a capture (legacy browser-only sessions whose screenshots
+      re-enter context through ``read`` without capture provenance); OR
+    - any non-error message carries an :class:`ImageContent` with harness-
+      stamped ``captured_frame`` provenance (e.g. MCP computer-use /
+      screen-capture streams).
+
+    The sweep's claim ("an older frame is superseded by a newer view of the
+    same surface") only holds for a session that captured surfaces; a session
+    that never did is left byte-identical, and a session that merely browsed
+    without capturing keeps its frames too — whatever images it holds are
+    neither captured views nor superseded by one. When ``captured_frame``
+    provenance is present, the sweep itself narrows via
+    ``compaction.pruning.partition_captures`` so unstamped tool/user images
+    and each stream's latest capture stay protected.
+
+    Read off the history rather than a session flag because the property IS
+    historical: a session that starts driving a screen or browser
+    mid-conversation (measured on this fleet: an ordinary chat for hundreds of
+    turns, then a screen) becomes sweep-eligible on the turn the first capture
+    lands, with no config change — the same reason the runner's byte-backed
+    variant keys on observed pressure rather than a static kind.
+    """
+    return _history_has_browser_screenshots(messages) or _history_has_captured_frames(messages)
 
 
 def _fit_frames_to_budget(
@@ -34013,7 +34042,6 @@ class Session:
         """
         now_ms = int(time.time() * 1000)
         last_ms = self._last_provider_request_ms
-        frames = _history_captured_browser_views(llm_history)
         # RADIENT SAVER (contract §7): while Saver is reducing the request, both
         # sweeps act only on messages at or after the chain's frontier. Rows
         # before it are already frozen into epochs: blanking one saves nothing on
@@ -34032,6 +34060,17 @@ class Session:
         # unspliced (R-2).
         frontier = self._saver_frontier(llm_history)
         swept = llm_history[frontier:] if frontier else llm_history
+        # When Saver froze earlier epochs (``frontier > 0``), legacy browser
+        # screenshots may sit before the frontier while ``read`` frames sit
+        # after it; capture-provenance frames must be present in ``swept``
+        # itself so an annotated frame in the frozen prefix cannot flip an
+        # unannotated tail into legacy every-image mode.
+        if frontier:
+            frames = _history_has_browser_screenshots(llm_history) or _history_has_captured_frames(
+                swept
+            )
+        else:
+            frames = _history_captured_browser_views(llm_history)
         flush = False
         stale: Any = None
         compute: Any = getattr(compaction_api, "stale_set", None)
