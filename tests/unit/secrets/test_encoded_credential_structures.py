@@ -20,6 +20,7 @@ import base64
 import hashlib
 import json
 import sys
+import threading
 import time
 import urllib.parse
 from typing import TYPE_CHECKING, Any, cast
@@ -908,8 +909,8 @@ def _secret_rule_cpu_seconds(scrub: Any, text: str, control: str) -> tuple[float
     order alternating so neither text always runs first or second, and the
     minimum of each. On that same rig, in the same process, this read took/base
     1.34-1.65 and took/limit at most 0.44, red 0/12. The limit itself is
-    unchanged; ``test_the_secret_rule_guard_fails_a_quadratic_rule`` keeps
-    proving it can still go red.
+    unchanged; ``test_the_timing_guard_compares_min_thread_cpu_against_its_bound``
+    pins that it still goes red at and above the bound (on a fake clock).
     """
     took_best = base_best = float("inf")
     for round_index in range(_SECRET_RULE_ROUNDS):
@@ -930,8 +931,8 @@ def _secret_rule_cpu_seconds(scrub: Any, text: str, control: str) -> tuple[float
 def _assert_secret_rule_linear(scrub: Any = None) -> None:
     """The Q2 guard: a Secret after many concatenated objects costs ~a linear pass.
 
-    A helper so the mutation control runs this exact guard against a rule made
-    quadratic. ``scrub`` defaults to ``scrub_shapes`` looked up at call time.
+    A helper so the fake-clock comparator test runs this exact guard. ``scrub``
+    defaults to ``scrub_shapes`` looked up at call time.
     """
     scrub = scrub or scrub_shapes
     text = _CONCATENATED_CONFIGMAP * _CONCATENATED_COPIES + secret_yaml()
@@ -971,15 +972,22 @@ def _python_calls(scrub: Any, text: str) -> int:
     the code and the input only — no clock, so no host-speed dependence. The
     tool slot is whichever is free: coverage (``core = "sysmon"``) holds 1 and
     ``tests/ci_test_cache.py`` takes one of 4/3/2.
+
+    ONLY THIS THREAD. ``sys.monitoring`` dispatches per interpreter, so the
+    callback also fires for every other live thread; a burst landing in one
+    sample flipped both verdicts (review of #4806, round 1). The measuring
+    thread's id is captured before events are enabled and the rest are dropped.
     """
     monitoring = sys.monitoring
     tool = next((slot for slot in (3, 4, 2, 0, 5) if monitoring.get_tool(slot) is None), None)
     assert tool is not None, "no free sys.monitoring tool slot"
     calls = 0
+    measuring = threading.get_ident()
 
     def on_call(*_: Any) -> None:
         nonlocal calls
-        calls += 1
+        if threading.get_ident() == measuring:
+            calls += 1
 
     monitoring.use_tool_id(tool, "secret-rule-scaling")
     try:
@@ -1061,6 +1069,72 @@ def test_the_secret_rule_guard_fails_a_quadratic_rule(monkeypatch: pytest.Monkey
     )
     with pytest.raises(AssertionError, match="superlinear secret rule"):
         _assert_secret_rule_scales_linearly()
+
+
+def _scrub_with_off_thread_burst(scrub: Any, at: int, burst: int) -> tuple[Any, threading.Thread]:
+    """``scrub`` that, on its ``at``-th call, waits out ``burst`` calls on another thread.
+
+    Two ``Event``s place the burst exactly inside that sample, while the counter
+    is armed. The main thread's own Event calls are the same whatever ``burst``
+    is, so any difference in the count is the other thread leaking in.
+    """
+    go, done = threading.Event(), threading.Event()
+    seen = 0
+
+    def worker() -> None:
+        go.wait()
+        for _ in range(burst):
+            len(())
+        done.set()
+
+    thread = threading.Thread(target=worker, name="off-thread-burst", daemon=True)
+    thread.start()
+
+    def bursting(text: str) -> Any:
+        nonlocal seen
+        if seen == at:
+            go.set()
+            assert done.wait(30), "the off-thread burst never finished"
+        seen += 1
+        return scrub(text)
+
+    return bursting, thread
+
+
+@pytest.mark.parametrize(
+    ("stand_in", "at", "burst"),
+    [
+        # 0 is the warm-up; then N Secret, N control, 2N Secret, 2N control.
+        (False, 3, 40_000),  # unguarded: real rule read 3.30x and failed
+        (True, 1, 20_000),  # unguarded: the stand-in passed
+    ],
+)
+def test_the_scaling_guard_ignores_calls_on_other_threads(
+    monkeypatch: pytest.MonkeyPatch, stand_in: bool, at: int, burst: int
+) -> None:
+    from local_operator import redaction_shapes
+
+    small = _CONCATENATED_CONFIGMAP * 3 + secret_yaml()
+    quiet, quiet_thread = _scrub_with_off_thread_burst(scrub_shapes, 0, 0)
+    noisy, noisy_thread = _scrub_with_off_thread_burst(scrub_shapes, 0, burst)
+    assert _python_calls(noisy, small) == _python_calls(quiet, small)
+
+    if stand_in:
+        monkeypatch.setattr(
+            redaction_shapes,
+            "_yaml_mapping_is_secret",
+            _quadratic_secret_ownership(redaction_shapes),
+        )
+    guarded, guarded_thread = _scrub_with_off_thread_burst(scrub_shapes, at, burst)
+    if stand_in:
+        with pytest.raises(AssertionError, match="superlinear secret rule"):
+            _assert_secret_rule_scales_linearly(guarded)
+    else:
+        _assert_secret_rule_scales_linearly(guarded)
+
+    for thread in (quiet_thread, noisy_thread, guarded_thread):
+        thread.join(5)
+        assert not thread.is_alive(), f"{thread.name} leaked"
 
 
 @pytest.mark.parametrize(
