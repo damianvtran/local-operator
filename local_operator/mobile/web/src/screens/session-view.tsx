@@ -39,7 +39,6 @@ import { PendingCard } from "../components/pending-card";
 import { SubagentsPanel } from "../components/subagents-panel";
 import { TodosPanel } from "../components/todos-panel";
 import { Transcript, TranscriptSkeleton } from "../components/transcript";
-import { WorkingLine } from "../components/working-line";
 import { SessionHealthControl, useResume } from "../components/session-health";
 import { sessionHealth } from "../lib/session-health";
 import { AboveComposerStack } from "../components/above-composer";
@@ -1050,18 +1049,7 @@ export function SessionScreen({
 						   row lands on the bottom edge, so a top-stacked skeleton here would
 						   swap top → bottom at the first row, the same jump D1 removed. */
 						emptyContent={projection.streaming ? <TranscriptSkeleton /> : undefined}
-						/* Stay a fixed-height sibling of the scroller: the turn's Stop
-						   must remain reachable above the composer while reading history. */
-						renderAfterScroller={(activeToolGroup) => projection.streaming ? (
-							<div className="shrink-0">
-								<WorkingLine
-									activity={projection.activity}
-									startedS={projection.activity_started_s}
-									stopPid={sessionId}
-									yieldActivity={activeToolGroup}
-								/>
-							</div>
-						) : null}
+						/* The transcript presents inline intent; the composer owns the fixed Stop. */
 					/>
 				</AskChipHostProvider>
 			)}

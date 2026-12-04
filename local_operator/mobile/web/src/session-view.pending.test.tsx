@@ -103,7 +103,7 @@ function projection(pending: PendingRequest | null): SessionProjection {
 
 const { sendCommand } = await import("./api");
 
-it("pauses the tool bar at an approval or outage without closing the turn (R-MAJOR-1)", () => {
+it("keeps one composer Stop and preserves inline intent through approvals and outages", async () => {
 	const prompt: TranscriptEntry = {
 		id: "prompt", kind: "user", text: "Build", final: true,
 		tool_call_id: "", tool_name: "", tool_state: "done", summary: "", intent: "",
@@ -113,23 +113,36 @@ it("pauses the tool bar at an approval or outage without closing the turn (R-MAJ
 		...prompt, id: "call", kind: "tool", text: "", tool_call_id: "c1",
 		tool_name: "bash", tool_state: "running", summary: "pnpm build", intent: "Building bundle",
 	};
-	const live = { ...projection(null), streaming: true, transcript: [prompt, call] };
-	slot = { projection: live, connected: true };
+	const live = { ...projection(null), streaming: true, activity: "Building bundle", transcript: [prompt, call] };
+	slot = { projection: { ...live, transcript: [prompt] }, connected: true };
 	const { container, rerender } = render(<SessionScreen sessionId="s1" />);
 	const active = () => container.querySelector("[data-tool-group-active]");
 	const label = () => container.querySelector(".lo-intent-shimmer-base")?.textContent;
-	const stop = container.querySelector("[data-working-stop]");
+	const stops = () => screen.queryAllByRole("button", { name: /^stop/i });
+	// Until the first tool arrives, the header still reports the turn as running.
+	expect(active()).toBeNull();
+	expect(screen.getByRole("button", { name: /live · working/i })).toBeTruthy();
+
+	slot.projection = live;
+	rerender(<SessionScreen sessionId="s1" />);
 	expect(active()).not.toBeNull();
-	expect(container.querySelector("[data-working-yielded]")).not.toBeNull();
-	expect(stop).not.toBeNull();
-	expect(stop?.closest(".lo-scroll")).toBeNull();
+	expect(label()).toBe("Building bundle");
+	// The only Stop belongs to the composer and stays reachable while reading history.
+	expect(stops()).toHaveLength(1);
+	const [stop] = stops();
+	expect(stop.getAttribute("data-role")).toBe("stop");
+	expect(stop.closest(".lo-scroll")).toBeNull();
+	expect(container.querySelector("[data-working-stop]")).toBeNull();
 
 	const approval: PendingRequest = { ...pendingQuestion(0, 1), kind: "approval" };
 	slot.projection = { ...live, pending: approval, transcript: [prompt, { ...call, intent: "" }] };
 	rerender(<SessionScreen sessionId="s1" />);
 	expect(active()).toBeNull();
 	expect(label()).toBe("Working");
-	expect(container.querySelector("[data-working-yielded]")).toBeNull();
+	expect(screen.getByRole("button", { name: /^approve$/i }).hasAttribute("disabled")).toBe(false);
+	expect(screen.getByRole("button", { name: /^deny$/i }).hasAttribute("disabled")).toBe(false);
+	expect(stops()).toEqual([stop]);
+	expect(container.querySelector("[data-working-stop]")).toBeNull();
 
 	// The last accepted frame can be in a gap between calls when transport drops.
 	const completedCall = { ...call, tool_state: "done" as const };
@@ -142,6 +155,15 @@ it("pauses the tool bar at an approval or outage without closing the turn (R-MAJ
 	slot = { projection: { ...live, streaming: false, transcript: [prompt, completedCall, answer] }, connected: true };
 	rerender(<SessionScreen sessionId="s1" />);
 	expect(label()).toBe("Ran 1 command");
+	expect(stops()).toHaveLength(0);
+	expect(container.querySelector("[data-working-stop]")).toBeNull();
+
+	const followUp = { ...prompt, id: "follow-up", text: "Build again" };
+	slot.projection = { ...live, transcript: [prompt, completedCall, answer, followUp] };
+	rerender(<SessionScreen sessionId="s1" />);
+	fireEvent.click(screen.getByRole("button", { name: /^stop/i }));
+	await waitFor(() => expect(sendCommand).toHaveBeenCalledExactlyOnceWith("s1", { op: "abort" }));
+	expect(screen.getByRole("button", { name: /^stopping$/i }).getAttribute("aria-busy")).toBe("true");
 });
 
 afterEach(() => {
