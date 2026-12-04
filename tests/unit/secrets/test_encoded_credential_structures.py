@@ -17,6 +17,7 @@ not itself credential-shaped in a transcript that reads it.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import sys
@@ -40,6 +41,8 @@ from local_operator.redaction_shapes import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from local_operator.session.session import Session
 
 PASSWORD = "Zx9fake" + "Passw0rdQ"
@@ -1071,34 +1074,51 @@ def test_the_secret_rule_guard_fails_a_quadratic_rule(monkeypatch: pytest.Monkey
         _assert_secret_rule_scales_linearly()
 
 
-def _scrub_with_off_thread_burst(scrub: Any, at: int, burst: int) -> tuple[Any, threading.Thread]:
+@contextlib.contextmanager
+def _off_thread_burst(scrub: Any, at: int, burst: int) -> Iterator[Any]:
     """``scrub`` that, on its ``at``-th call, waits out ``burst`` calls on another thread.
 
-    Two ``Event``s place the burst exactly inside that sample, while the counter
-    is armed. The main thread's own Event calls are the same whatever ``burst``
-    is, so any difference in the count is the other thread leaking in.
+    The handshake is two pre-acquired NATIVE locks, so the measuring thread
+    makes exactly two counted calls in that sample (``go.release()`` and one
+    bounded ``done.acquire()``) whichever thread gets there first. ``Event``
+    would not do: its ``set``/``wait`` take different Python paths depending
+    on whether the other side has parked yet (1,781 vs 1,770 calls for zero
+    bursts, #4806 round 2). Exiting always unblocks and joins the worker, also
+    when the scrub raises before the burst.
     """
-    go, done = threading.Event(), threading.Event()
+    go, done = threading.Lock(), threading.Lock()
+    go.acquire()
+    done.acquire()
+    released = cancelled = False
     seen = 0
 
     def worker() -> None:
-        go.wait()
-        for _ in range(burst):
-            len(())
-        done.set()
+        go.acquire()
+        if not cancelled:
+            for _ in range(burst):
+                len(())
+        done.release()
 
     thread = threading.Thread(target=worker, name="off-thread-burst", daemon=True)
     thread.start()
 
     def bursting(text: str) -> Any:
-        nonlocal seen
+        nonlocal released, seen
         if seen == at:
-            go.set()
-            assert done.wait(30), "the off-thread burst never finished"
+            released = True
+            go.release()
+            assert done.acquire(True, 30), "the off-thread burst never finished"
         seen += 1
         return scrub(text)
 
-    return bursting, thread
+    try:
+        yield bursting
+    finally:
+        if not released:
+            cancelled = True
+            go.release()
+        thread.join(5)
+        assert not thread.is_alive(), "the off-thread burst worker leaked"
 
 
 @pytest.mark.parametrize(
@@ -1115,9 +1135,11 @@ def test_the_scaling_guard_ignores_calls_on_other_threads(
     from local_operator import redaction_shapes
 
     small = _CONCATENATED_CONFIGMAP * 3 + secret_yaml()
-    quiet, quiet_thread = _scrub_with_off_thread_burst(scrub_shapes, 0, 0)
-    noisy, noisy_thread = _scrub_with_off_thread_burst(scrub_shapes, 0, burst)
-    assert _python_calls(noisy, small) == _python_calls(quiet, small)
+    with _off_thread_burst(scrub_shapes, 0, 0) as quiet:
+        quiet_calls = _python_calls(quiet, small)
+    with _off_thread_burst(scrub_shapes, 0, burst) as noisy:
+        noisy_calls = _python_calls(noisy, small)
+    assert noisy_calls == quiet_calls
 
     if stand_in:
         monkeypatch.setattr(
@@ -1125,16 +1147,22 @@ def test_the_scaling_guard_ignores_calls_on_other_threads(
             "_yaml_mapping_is_secret",
             _quadratic_secret_ownership(redaction_shapes),
         )
-    guarded, guarded_thread = _scrub_with_off_thread_burst(scrub_shapes, at, burst)
-    if stand_in:
-        with pytest.raises(AssertionError, match="superlinear secret rule"):
+    with _off_thread_burst(scrub_shapes, at, burst) as guarded:
+        if stand_in:
+            with pytest.raises(AssertionError, match="superlinear secret rule"):
+                _assert_secret_rule_scales_linearly(guarded)
+        else:
             _assert_secret_rule_scales_linearly(guarded)
-    else:
-        _assert_secret_rule_scales_linearly(guarded)
 
-    for thread in (quiet_thread, noisy_thread, guarded_thread):
-        thread.join(5)
-        assert not thread.is_alive(), f"{thread.name} leaked"
+
+def test_the_off_thread_burst_releases_its_worker_when_the_scrub_raises() -> None:
+    def failing(text: str) -> str:
+        raise ValueError("scrub failed before the burst")
+
+    with pytest.raises(ValueError, match="before the burst"):
+        with _off_thread_burst(failing, 5, 1_000) as bursting:
+            bursting("kind: Secret\n")
+    assert not [t for t in threading.enumerate() if t.name == "off-thread-burst"]
 
 
 @pytest.mark.parametrize(
