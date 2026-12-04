@@ -1314,7 +1314,9 @@ def test_key_protection_reads_unavailable_with_no_key_and_no_anchor(tmp_path, mo
         (True, "none", "no_key"),
         (False, "none", "no_anchor"),
         (True, "refuse", "backend_unavailable"),
-        (False, "refuse", "backend_unavailable"),
+        # No anchor names the cause even when the backend is broken too: the
+        # anchor is checked before any backend loads (or prompts).
+        (False, "refuse", "no_anchor"),
     ],
 )
 def test_sign_release_names_a_closed_reason(rig, monkeypatch, anchored, load, reason) -> None:
@@ -1324,8 +1326,10 @@ def test_sign_release_names_a_closed_reason(rig, monkeypatch, anchored, load, re
     config_dir, _store, _owner = rig
     if not anchored:
         _unstage_anchor(config_dir)
+    loads: list[str] = []
 
     def load_signer(**_kw: Any) -> Any:
+        loads.append(load)
         if load == "refuse":
             raise KeyBackendError("/a/private/path: helper is not executable")
         return None
@@ -1335,11 +1339,19 @@ def test_sign_release_names_a_closed_reason(rig, monkeypatch, anchored, load, re
         hr.sign_release(config_dir, b"m")
     assert raised.value.reason == reason
     assert str(raised.value) == reason  # never the backend's text (it can carry paths)
+    assert loads == ([load] if anchored else [])
 
 
 def test_release_signing_reason_is_closed() -> None:
     with pytest.raises(ValueError):
         hr.ReleaseSigningUnavailable("/Users/someone/.local-operator")
+
+
+def test_release_signing_reason_is_required() -> None:
+    """No silent default: every raise site names its closed reason."""
+
+    with pytest.raises(TypeError):
+        hr.ReleaseSigningUnavailable()  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("word", ["deliver", "discard"])
@@ -1348,18 +1360,26 @@ def test_a_refused_signature_logs_one_closed_line_and_answers_409(
 ) -> None:
     import logging
 
+    from local_operator.logger import _get_log_level
     from local_operator.operator import sign
 
     config_dir, _store, owner, call = api
     _screen(config_dir, owner, Runner(NEW_WORK))
     _unstage_anchor(config_dir)
     monkeypatch.setattr(sign, "load_signer", lambda **_kw: None)
-    with caplog.at_level(logging.INFO, logger=hr.logger.name):
+    # The desktop sets no LOG_LEVEL: configure_serve_logging() then holds the
+    # root at this threshold, and an INFO refusal line is never written.
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
+    serve_root_level = _get_log_level()
+    assert serve_root_level == logging.WARNING
+    with caplog.at_level(serve_root_level, logger=hr.logger.name):
         out = call("POST", f"/v1/desktop/team-bridge/holds/{MESSAGE_ID}/{word}", json=_body())
     assert out.status_code == 409
     assert out.json()["detail"]["code"] == "release_signing_unavailable"
-    lines = [r.getMessage() for r in caplog.records if r.name == hr.logger.name]
+    records = [r for r in caplog.records if r.name == hr.logger.name]
+    lines = [r.getMessage() for r in records]
     assert lines == [f"bridge: owner release code=signing_unavailable word={word} reason=no_anchor"]
+    assert records[0].levelno >= serve_root_level
     for secret in (MESSAGE_ID, CONVERSATION_ID, "acc_recv", str(config_dir)):
         assert secret not in lines[0]
     assert _count(config_dir, "owner_releases") == 0

@@ -679,15 +679,18 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     )
 
     root = Path(config_dir)
+    # The anchor is checked before any key backend loads: without it no
+    # signature could verify on consume, so a broken backend must not mask the
+    # cause (`lop operator init`) as ``backend_unavailable``, nor prompt for a
+    # gesture whose release would be refused anyway.
+    if anchor_spki(root)[0] is None:
+        raise ReleaseSigningUnavailable("no_anchor")
     try:
         signer = load_signer(config_root=root, backend_name=resolve_backend_name(root))
     except KeyBackendError as exc:
         raise ReleaseSigningUnavailable("backend_unavailable") from exc
     if signer is None:
-        # Both need `lop operator init`; the anchor is named first because
-        # without it even a key that signed would never verify on consume.
-        no_anchor = anchor_spki(root)[0] is None
-        raise ReleaseSigningUnavailable("no_anchor" if no_anchor else "no_key")
+        raise ReleaseSigningUnavailable("no_key")
     try:
         signed = sign_message(signer, message, timeout=None)
     except KeyBackendError as exc:
@@ -737,15 +740,19 @@ def release_matches_decision(release: Mapping[str, Any], decision: Mapping[str, 
     return str(decision.get("hold_code") or "") in RELEASABLE_HOLD_CODES
 
 
-def log_release(code: str) -> None:
-    """ONE closed-code line per release event; no id, label or hash (DESIGN §2.2)."""
+def log_release(code: str, *, level: int = logging.INFO) -> None:
+    """ONE closed-code line per release event; no id, label or hash (DESIGN §2.2).
 
-    logger.info("bridge: owner release code=%s", code)
+    A refusal the owner must act on passes ``level=logging.WARNING``: a serve
+    host without ``LOG_LEVEL`` (the desktop's) drops INFO at the root.
+    """
+
+    logger.log(level, "bridge: owner release code=%s", code)
 
 
 #: Why no release signature was produced, closed so it may reach a log line:
-#: ``no_anchor`` (no key and no operator anchor), ``no_key`` (an anchor but no
-#: key here), ``backend_unavailable`` (the key backend refused: a helper that
+#: ``no_anchor`` (no operator anchor, whatever key exists), ``no_key`` (an
+#: anchor but no key here), ``backend_unavailable`` (the key backend refused: a helper that
 #: cannot run, an unreadable key, a cancelled or failed gesture).
 RELEASE_SIGNING_REASONS = frozenset({"no_anchor", "no_key", "backend_unavailable"})
 
@@ -753,7 +760,7 @@ RELEASE_SIGNING_REASONS = frozenset({"no_anchor", "no_key", "backend_unavailable
 class ReleaseSigningUnavailable(Exception):
     """No operator key could sign (absent, unreadable, or the gesture failed)."""
 
-    def __init__(self, reason: str = "backend_unavailable") -> None:
+    def __init__(self, reason: str) -> None:
         if reason not in RELEASE_SIGNING_REASONS:
             raise ValueError("unknown release signing reason")
         super().__init__(reason)
