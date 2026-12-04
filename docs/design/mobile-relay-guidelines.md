@@ -109,6 +109,10 @@ static replay, an old screenshot or an intended interaction as current live proo
   layers until one edge looks heavier. Measure content bounds and control centers,
   not only declared CSS padding. Keep model/cwd and required actions usable in
   narrow and short viewports without hiding text below the keyboard.
+- A running turn has one Stop in the composer. If the primary slot is showing
+  Steer, Connecting or a recording action, put the guarded 44 × 44 Stop on the
+  leading side of the mic/primary pair with an 8 px gap. Do not move those targets
+  or bring back a separate status strip to carry the action.
 - Anything stacked between the transcript and the composer (the pending card,
   the status tray, any future strip) goes inside the one above-composer slot,
   `ABOVE_COMPOSER_STACK` in `components/above-composer.tsx`: one 8 px gap between

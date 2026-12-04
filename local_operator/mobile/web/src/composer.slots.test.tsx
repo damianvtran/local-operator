@@ -1,10 +1,9 @@
 // @vitest-environment happy-dom
 //
-// THE ACTION CLUSTER AS ONE PAIR OF FIXED SLOTS, driven through the real Composer:
-// [A: mic][B: primary], where B holds exactly one of send / steer / stop. happy-dom
-// does no layout, so pixel positions are browser-measured on the PR; what is
-// pinnable here is the structure that makes them true: slot order, one occupant
-// in B, the reserved mic box, the keyed-per-role buttons, and the Stop guard.
+// THE PINNED MIC AND PRIMARY SLOTS, driven through the real Composer. happy-dom
+// does no layout, so pixel positions are browser-measured on the PR; here we pin
+// the order [optional Stop][mic][primary], the reserved mic box, the keyed
+// primary, and the Stop guard.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +21,7 @@ vi.mock("./api", async (importOriginal) => {
 		getCommands: vi.fn(async () => ({ commands: [] })),
 		getSkills: vi.fn(async () => ({ skills: [] })),
 		getModels: vi.fn(async () => ({ models: [] })),
+		getDirectories: vi.fn(async () => ({ home: "/Users/tester", recent: [], tmp: "" })),
 		sendCommand: vi.fn(async () => ({ ok: true, detail: "" })),
 	};
 });
@@ -67,6 +67,7 @@ afterEach(() => {
 	resetTurnStopForTests();
 	vi.useRealTimers();
 	vi.clearAllMocks();
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: undefined });
 });
@@ -91,11 +92,33 @@ describe("slot B holds exactly one primary control", () => {
 		expect(screen.queryByRole("button", { name: "steer" })).toBeNull();
 	});
 
-	it("working + text: steer alone, never beside a stop", () => {
-		mount(true);
-		fireEvent.change(screen.getByPlaceholderText("Steer the agent…"), { target: { value: "also this" } });
-		expect(roles()).toEqual(["steer"]);
-		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
+	it("working + text: Stop stays reachable without sending or clearing the draft", async () => {
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		const { setStreaming } = mount(false);
+		const mic = screen.getByRole("button", { name: "start voice input" });
+		const field = screen.getByRole<HTMLTextAreaElement>("textbox");
+		fireEvent.change(field, { target: { value: "also this" } });
+		setStreaming(true);
+		const stop = screen.getByRole("button", { name: "stop" });
+		const steer = screen.getByRole("button", { name: "steer" });
+		expect([...cluster().children]).toEqual([stop, mic, steer]);
+		expect(stop.className).toContain("size-11");
+		expect(document.querySelector("[data-working-stop]")).toBeNull();
+
+		now.mockReturnValue(1_000 + GUARD_MS - 1);
+		fireEvent.click(stop, { detail: 1 });
+		expect(api.sendCommand).not.toHaveBeenCalled();
+		now.mockReturnValue(1_000 + GUARD_MS);
+		await act(async () => { fireEvent.click(stop, { detail: 1 }); });
+		const stopping = screen.getByRole("button", { name: "stopping" });
+		expect(stopping.getAttribute("aria-busy")).toBe("true");
+		expect(stopping.getAttribute("aria-disabled")).toBe("true");
+		await act(async () => { fireEvent.click(stopping); });
+		expect(api.sendCommand).toHaveBeenCalledExactlyOnceWith("p1", { op: "abort" });
+		expect(field.value).toBe("also this");
+		setStreaming(false);
+		expect(screen.queryByRole("button", { name: /^stop(ping)?$/i })).toBeNull();
+		expect(cluster().firstElementChild).toBe(mic);
 	});
 
 	it("the mic precedes the primary slot and is the same size class", () => {
@@ -152,6 +175,18 @@ describe("the Stop guard", () => {
 		expect(api.sendCommand).toHaveBeenCalledWith("p1", { op: "abort" });
 	});
 
+	it("shows an abort failure and offers Stop again without clearing a draft", async () => {
+		vi.mocked(api.sendCommand).mockRejectedValueOnce(new Error("relay unavailable"));
+		mount(true);
+		const field = screen.getByRole<HTMLTextAreaElement>("textbox");
+		fireEvent.change(field, { target: { value: "keep editing" } });
+		await act(async () => { fireEvent.click(screen.getByRole("button", { name: "stop" })); });
+		expect(screen.getByText("relay unavailable")).toBeTruthy();
+		expect(roles()).toEqual(["stop", "steer"]);
+		expect(field.value).toBe("keep editing");
+		expect(api.sendCommand).toHaveBeenCalledExactlyOnceWith("p1", { op: "abort" });
+	});
+
 	it("never guards keyboard activation", async () => {
 		const nowSpy = vi.spyOn(performance, "now");
 		nowSpy.mockReturnValue(1000);
@@ -183,12 +218,18 @@ describe("slot B is locked while a send is in flight", () => {
 		mount(true);
 		fireEvent.change(screen.getByPlaceholderText("Steer the agent…"), { target: { value: "redirect" } });
 		await act(async () => { fireEvent.click(screen.getByRole("button", { name: "steer" })); });
-		// The box has been cleared by the send, so alive && empty would read as Stop: the lock must hold.
-		await vi.waitFor(() => expect(roles()).toEqual(["connecting"]));
-		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
-		expect((screen.getByRole("button", { name: "Connecting" }) as HTMLButtonElement).disabled).toBe(true);
+		// The box is cleared by the send, but the same secondary Stop stays reachable while primary is locked.
+		await vi.waitFor(() => expect(roles()).toEqual(["stop", "connecting"]));
+		const connecting = screen.getByRole<HTMLButtonElement>("button", { name: "Connecting" });
+		expect(connecting.disabled).toBe(true);
+		await act(async () => { fireEvent.click(screen.getByRole("button", { name: "stop" })); });
+		expect(api.sendCommand).toHaveBeenCalledTimes(2);
+		expect(api.sendCommand).toHaveBeenLastCalledWith("p1", { op: "abort" });
+		expect(screen.getByRole("button", { name: "Connecting" })).toBe(connecting);
 		await act(async () => { settle({ ok: true, detail: "" }); });
-		await vi.waitFor(() => expect(roles()).toEqual(["stop"]));
+		await vi.waitFor(() => expect(roles()).toEqual(["stopping"]));
+		await act(async () => { fireEvent.click(screen.getByRole("button", { name: "stopping" })); });
+		expect(api.sendCommand).toHaveBeenCalledTimes(2);
 	});
 });
 

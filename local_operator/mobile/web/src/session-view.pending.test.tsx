@@ -48,7 +48,6 @@ vi.mock("./store", async (importOriginal) => {
 		   unmounts exercises the effect's cleanup path rather than a no-op
 		   (review round 2, N2-1). */
 		retainSessionListStream: vi.fn(() => () => {}),
-		useDraft: vi.fn(() => ["", () => {}]),
 	};
 });
 
@@ -102,6 +101,7 @@ function projection(pending: PendingRequest | null): SessionProjection {
 }
 
 const { sendCommand } = await import("./api");
+const { getDraft } = await import("./store");
 
 it("keeps one composer Stop and preserves inline intent through approvals and outages", async () => {
 	const prompt: TranscriptEntry = {
@@ -161,9 +161,18 @@ it("keeps one composer Stop and preserves inline intent through approvals and ou
 	const followUp = { ...prompt, id: "follow-up", text: "Build again" };
 	slot.projection = { ...live, transcript: [prompt, completedCall, answer, followUp] };
 	rerender(<SessionScreen sessionId="s1" />);
-	fireEvent.click(screen.getByRole("button", { name: /^stop/i }));
+	const field = screen.getByRole<HTMLTextAreaElement>("textbox");
+	fireEvent.change(field, { target: { value: "Keep this draft" } });
+	expect(stops()).toHaveLength(1);
+	const [secondary] = stops();
+	const steer = screen.getByRole("button", { name: /^steer$/i });
+	expect(secondary.parentElement).toBe(steer.parentElement);
+	expect(container.querySelector("[data-working-stop]")).toBeNull();
+	fireEvent.click(secondary);
 	await waitFor(() => expect(sendCommand).toHaveBeenCalledExactlyOnceWith("s1", { op: "abort" }));
 	expect(screen.getByRole("button", { name: /^stopping$/i }).getAttribute("aria-busy")).toBe("true");
+	expect(field.value).toBe("Keep this draft");
+	expect(getDraft("s1")).toBe("Keep this draft");
 });
 
 afterEach(() => {

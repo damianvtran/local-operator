@@ -853,8 +853,8 @@ export function SessionScreen({
 
 	   The projection arrives over SSE, so the first frames of a cold open have
 	   no session data at all. This branch used to paint a header and one centred
-	   sentence, then mount the header, the transcript, the working line and the
-	   composer in a single commit when the projection landed — a full-layout
+	   sentence, then mount the header, transcript and composer in a single
+	   commit when the projection landed — a full-layout
 	   swap in which the composer APPEARED rather than being filled. Reserve the
 	   column instead: the same header row, the same transcript box (`flex-1`,
 	   holding a status line instead of rows) and the composer's box
