@@ -219,16 +219,19 @@ describe("AgentConversation", () => {
 		await waitFor(() =>
 			expect(screen.getByRole("button", { name: "Open parent to steer" })).toBeTruthy(),
 		);
+		// The child is read-only: the composer actions belong to the parent route.
+		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
 		fireEvent.click(screen.getByRole("button", { name: "Open parent to steer" }));
 		expect(location.hash).toBe("#/s/root");
 		const composer = screen.getByPlaceholderText("Steer the agent…");
-		/* Streaming with an empty box: the primary slot is STOP, and there is no
-		   steer disc at all (send/steer/stop share one slot). */
-		expect(screen.getByRole("button", { name: "stop" })).toBeTruthy();
+		const primaryStop = screen.getByRole("button", { name: "stop" });
+		expect(primaryStop.parentElement?.lastElementChild).toBe(primaryStop);
 		expect(screen.queryByRole("button", { name: "steer" })).toBeNull();
 		fireEvent.change(composer, { target: { value: "Please report back once" } });
 		const steer = screen.getByRole("button", { name: "steer" });
-		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
+		const secondaryStop = screen.getByRole("button", { name: "stop" });
+		expect(steer.parentElement?.firstElementChild).toBe(secondaryStop);
+		expect(steer.parentElement?.lastElementChild).toBe(steer);
 		fireEvent.click(steer);
 
 		await waitFor(() => expect(sendCommand).toHaveBeenCalledOnce());

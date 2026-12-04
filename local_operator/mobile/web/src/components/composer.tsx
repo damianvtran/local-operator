@@ -667,22 +667,12 @@ function composerPlaceholder(streaming: boolean): string {
    Total height fits: 6 + 52 + 44 + 44 + 2 = 148 px, against 152 before. */
 const COMPOSER_SHELL =
 	"lo-composer mx-2 mb-[max(env(safe-area-inset-bottom),0.5rem)] flex flex-col rounded-frame bg-elevated px-2 pt-2 pb-0.5";
-/* THE RIGHT-SIDE CONTROL CLUSTER, one shared constant for the real composer and
-   the first-paint frame. It is TWO FIXED 44 px SLOTS, [A: mic][B: primary], and
-   nothing in it ever reflows: slot B holds exactly one of send / steer / stop
-   (`primaryRole`), so stop is never drawn beside send, and slot A keeps its box
-   while the daemon's capability answer is unknown. A tap aimed at the mic can
-   therefore never land on another control because a turn started or ended
-   under the finger (operator report: the dictation button sat left of stop and
-   slid left every time one appeared).
-
-   8 px BETWEEN THE SLOTS, in every state. It was 2 px (operator finding A) when
-   stop and send were the pair; the slots now hold different kinds of action
-   (dictate / send), a reflex tap on one is the hazard the cluster exists to
-   remove, and 8 px is the gutter the model/effort chips below already use as
-   their own grid step. Cluster = 44 + 8 + 44 = 96 px with the mic, 44 px
-   without it. `ms-auto` holds the cluster at the inline end of its line now
-   that the meta facts have a line of their own. */
+/* THE RIGHT-SIDE CONTROL CLUSTER, shared with the first-paint frame. Keep the
+   44 px mic and primary slots pinned to the inline end: `ms-auto` absorbs a
+   secondary Stop on their leading side, so the mic and primary cannot slide
+   under a finger as turn/draft state changes. Hold the mic's box while its
+   capability is unknown. The 8 px slot gutter separates unlike actions and
+   leaves room for another 44 px target without crowding the attach control. */
 const COMPOSER_ACTION_CLUSTER = "ms-auto flex shrink-0 items-center gap-2";
 /* A fixed 44 px glyph slot. It was `flex-1 min-w-0`, which let the meta line
    squeeze it to 2 px at 320 while the 44 px chip inside kept its width — the
@@ -697,7 +687,8 @@ const COMPOSER_FIELD_BOX =
 	"order-first flex min-h-11 w-full min-w-0 basis-full items-end px-1.5 py-1.5";
 const COMPOSER_FIELD =
 	"lo-scroll max-h-33 min-h-11 w-full resize-none bg-transparent text-[16px] leading-[1.4] text-ink outline-none placeholder:text-ink-muted";
-const COMPOSER_ROUND = "flex size-11 shrink-0 items-center justify-center rounded-full";
+const COMPOSER_TOUCH_TARGET = "flex size-11 shrink-0 items-center justify-center";
+const COMPOSER_ROUND = cn(COMPOSER_TOUCH_TARGET, "rounded-full");
 /* The attach control opens the row, so its GLYPH is the row's first pixel of ink:
    44 px round box, 18 px glyph → 13 px of centring. `-ms-1.5` (6 px) moves the box
    so that glyph lands on the text column at 15 px. The band still starts 2 px
@@ -739,8 +730,8 @@ const COMPOSER_CHIP = (accent: boolean) =>
 
     WHY IT EXISTS. `SessionScreen` used to paint a header and one status
     sentence until the projection arrived, then mount the whole column in a
-    single commit: the composer, the working line and the transcript all
-    appeared at once, and everything below the header MOVED. The reserved frame
+    single commit: the composer and transcript appeared at once, and
+    everything below the header MOVED. The reserved frame
     keeps the column's geometry fixed so that arrival is a content fill.
 
     INERT ON PURPOSE, and it is not a second composer: there is no draft, no
@@ -798,12 +789,43 @@ export function ComposerFrame() {
 	</div>;
 }
 
-/* SLOT B: the primary disc. ONE component per role, keyed by the caller, so each
-   role is its own DOM button (see `primaryRole`). Stop is the destructive role
-   and takes the 500 ms arrival guard (`pressIsReflex`): a pointer press in the
-   first half second after the disc BECAME Stop is a reflex from the tap that
-   just sent, not a decision to kill the turn. The swallowed press does not
-   disable the button, so focus and the pressed look are unchanged. */
+/* Both Stop positions use the 500 ms pointer arrival guard. A pointer press
+   immediately after Stop appears can be a reflex, not a decision to interrupt.
+   Do not disable the control during the guard: keyboard activation still works. */
+function TurnStopButton({ busy, arrivedAt, onStop, onFocusChange, secondary = false }: {
+	busy: boolean;
+	arrivedAt: () => number;
+	onStop: () => void;
+	onFocusChange: (focused: boolean) => void;
+	secondary?: boolean;
+}) {
+	return (
+		<button
+			type="button"
+			data-role={busy ? "stopping" : "stop"}
+			aria-label={messageRuntime.t(busy ? "relay.composer.action.stopping" : "relay.composer.action.stop")}
+			aria-busy={busy || undefined}
+			aria-disabled={busy || undefined}
+			onClick={(event) => {
+				if (busy || pressIsReflex(arrivedAt(), performance.now(), event.detail)) return;
+				onStop();
+			}}
+			onFocus={() => onFocusChange(true)}
+			onBlur={() => onFocusChange(false)}
+			className={cn(
+				COMPOSER_TOUCH_TARGET,
+				secondary ? "rounded-sm" : "rounded-full",
+				"bg-danger-wash text-danger active:bg-danger-wash",
+				busy ? "opacity-60" : "",
+			)}
+		>
+			<span aria-hidden>{busy ? "…" : "■"}</span>
+		</button>
+	);
+}
+
+/* Slot B has one occupant, keyed by role so a press cannot finish on a
+   different action after React updates the composer. */
 function PrimaryButton({
 	role,
 	arrivedAt,
@@ -826,34 +848,13 @@ function PrimaryButton({
 		onBlur: () => onFocusChange(false),
 	};
 	if (role === "stop" || role === "stopping") {
-		const busy = role === "stopping";
-		return (
-			<button
-				type="button"
-				data-role={role}
-				aria-label={messageRuntime.t(busy ? "relay.composer.action.stopping" : "relay.composer.action.stop")}
-				aria-busy={busy || undefined}
-				onClick={(event) => {
-					if (busy) return;
-					if (pressIsReflex(arrivedAt(), performance.now(), event.detail)) return;
-					onStop();
-				}}
-				{...focus}
-				className={cn(
-					COMPOSER_ROUND,
-					"bg-danger-wash text-danger active:bg-danger-wash",
-					busy ? "opacity-60" : "",
-				)}
-			>
-				<span aria-hidden>{busy ? "…" : "■"}</span>
-			</button>
-		);
+		return <TurnStopButton busy={role === "stopping"} arrivedAt={arrivedAt} onStop={onStop} onFocusChange={onFocusChange} />;
 	}
 	if (role === "send-recording-busy") {
 		/* The press was taken: a static disc that still names what it was, inert.
 		   `aria-disabled` + a no-op rather than `disabled`, so the disc keeps its
-		   accent look instead of the sunken disabled one (the working line's Stop
-		   does the same). It is a fresh button (keyed by role), so a press that
+		   accent look instead of the sunken disabled one. It is a fresh button
+		   (keyed by role), so a press that
 		   began on the role before it cannot complete here; focus is handed to the
 		   field by the role-change effect. Slot A carries the one spinner. */
 		return (
@@ -1133,8 +1134,8 @@ export function Composer({
 	   failure is shown): the Retry press removes the button that had focus, and
 	   focus must land here rather than fall to <body>. */
 	const dictationRowRef = useRef<HTMLDivElement>(null);
-	/* THE PRIMARY SLOT'S ROLE (slot B of the action cluster). One occupant, so
-	   send / steer / stop are never drawn together; see `primaryRole`. */
+	/* THE PRIMARY SLOT'S ROLE (slot B of the action cluster). One occupant;
+	   recording and in-flight sends keep their precedence in `primaryRole`. */
 	const [dictation, setDictation] = useState<DictationState>("idle");
 	/* The transient outcome line (added / empty / discarded); lives in the same
 	   status row as the live states so nothing moves between them (D3). */
@@ -1160,22 +1161,27 @@ export function Composer({
 		dictation,
 		sendRecording,
 	});
-	/* When the role last ARRIVED in the slot, for the Stop guard. A ref written in a
-	   layout effect: it is read only from a click handler, never during render. */
+	const showSecondaryStop = projection.streaming && role !== "stop" && role !== "stopping";
+	/* Stamp each Stop's arrival after commit, before it can be tapped. A primary
+	   role change (e.g. Steer → Connecting) does not re-arm an already visible
+	   secondary Stop. */
 	const arrivalRef = useRef<Arrival | null>(null);
-	const slotFocusedRef = useRef(false);
+	const secondaryArrivalRef = useRef(0);
 	useLayoutEffect(() => {
-		const before = arrivalRef.current?.role;
+		if (showSecondaryStop && !stopping) secondaryArrivalRef.current = performance.now();
+	}, [pid, showSecondaryStop, stopping]);
+	const slotFocusedRef = useRef(false);
+	const onActionFocus = (focused: boolean) => { slotFocusedRef.current = focused; };
+	useLayoutEffect(() => {
 		arrivalRef.current = trackArrival(arrivalRef.current, role, performance.now());
-		/* A focused button that unmounted on the role flip drops focus to <body>,
-		   which closes a hardware keyboard's place in the form. Hand it to the
-		   field instead. A finger tap never focuses a button on iOS, so this does
-		   not raise the soft keyboard for touch users. */
-		if (before && before !== role && slotFocusedRef.current && document.activeElement === document.body) {
+		/* A focused action that unmounted drops focus to <body>. Hand it to the
+		   field so keyboard users keep their place. A finger tap does not focus
+		   a button on iOS, so this does not raise the soft keyboard for touch. */
+		if (slotFocusedRef.current && document.activeElement === document.body) {
 			textareaRef.current?.focus();
 			slotFocusedRef.current = false;
 		}
-	}, [role]);
+	}, [role, showSecondaryStop]);
 	const fileInputRef = useRef<HTMLInputElement>(null);
 	/* The composer's own wrapper, which holds the tray AND the card: the arrow
 	   keys are routed here so the tray stays a pure list (see `trayRows`). */
@@ -2594,9 +2600,9 @@ export function Composer({
 		}
 	};
 
-	/* The stop goes through the shared per-session latch (`lib/turn-stop`), so this
-	   disc and the working line's Stop show the pressed state together and a
-	   second tap is not a second abort. */
+	/* Both Stop positions use the same latch. If the primary role flips while
+	   the abort is pending, the other position still shows Stopping and cannot
+	   send a second abort. Stop never edits the draft or the current take. */
 	const abort = async () => {
 		const failure = await stopTurn(pid);
 		if (failure !== null) setError(failure);
@@ -3272,13 +3278,19 @@ export function Composer({
 					<SessionStatus projection={projection} compact short={short} mode={foot.level >= 2 ? "hidden" : foot.level === 1 ? "short" : "full"} />
 				</div>
 
-				{/* THE ACTION CLUSTER: two fixed 44 px slots, [A: mic][B: primary]. Slot B
-				    holds ONE of send / steer / stop / connecting (`primaryRole`), each a
-				    separately KEYED button: a press that began on one role can never
-				    complete as a click on another, because the old element unmounts
-				    when the role flips. Nothing in the row changes width with the turn,
-				    so a tap aimed at the mic cannot land on stop. */}
+				{/* Show exactly one Stop while streaming. When the pinned primary
+				    slot has another job, Stop grows the cluster to its leading side.
+				    Keep the primary keyed so a press cannot finish on another role. */}
 				<div className={COMPOSER_ACTION_CLUSTER} data-testid="composer-actions">
+					{showSecondaryStop ? (
+						<TurnStopButton
+							secondary
+							busy={stopping}
+							arrivedAt={() => secondaryArrivalRef.current}
+							onStop={() => void abort()}
+							onFocusChange={onActionFocus}
+						/>
+					) : null}
 					{micSlotState === "reserved" ? (
 						/* The daemon has not said whether dictation exists yet. The box is
 						   held, empty and inert, so the answer arriving moves nothing. */
@@ -3299,7 +3311,7 @@ export function Composer({
 						}
 						onSend={() => (role === "send-recording" ? sendRecordingPress() : void send(text))}
 						onStop={() => void abort()}
-						onFocusChange={(focused) => { slotFocusedRef.current = focused; }}
+						onFocusChange={onActionFocus}
 					/>
 				</div>
 			</div>
