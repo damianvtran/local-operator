@@ -1,17 +1,19 @@
 # OSWorld 2.1 (offline-82) Benchmark Results — 2026-12
 
-Complete, zero-exclusion evaluation of stock **`local-operator`** across all **82/82** tasks in the pinned OSWorld 2.1 offline split (`offline (test_v2_offline_no_internet.json)`, manifest SHA-256 `a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257`) using three open-weight frontier models (**246 total scored episodes**, **$496.40** total logged model-token spend).
+Complete, zero-exclusion evaluation of stock **`local-operator`** across all **82/82** tasks in the pinned OSWorld 2.1 offline split (`offline (test_v2_offline_no_internet.json)`, manifest SHA-256 `a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257`) using three model configurations (**246 total scored episodes**, **$496.40** total in recorded model-cost estimates).
 
 > **Primary data artifact:** Every headline number, comparison row, pilot aggregate, and per-task entry below is derived directly from [`results_v21_offline82_2026_12.json`](results_v21_offline82_2026_12.json) (generated `2026-12-04` UTC) and its embedded official XLANG leaderboard snapshot (`updatedAt: 2026-12-01`, 57 rows). For the scoring contract (`binary=1` only on exact upstream `1.0`), apparatus rules, and historical v2.0/v2.1 campaign records, see [`README.md`](README.md), [`TAKEOVER_V21_2026_10_25.md`](TAKEOVER_V21_2026_10_25.md), and [`BASELINE_V21_O37_2026_11_20.md`](BASELINE_V21_O37_2026_11_20.md).
 
 ## 1. Executive Summary & Key Takeaways
 
-On long-horizon real-desktop workflows, `local-operator` establishes a **Pareto-superior cost-to-accuracy frontier** using strictly open-weight models and zero task-specific prompts or heuristics:
+**This is a descriptive baseline, not a matched-harness comparison or a leaderboard submission.** All 82 task IDs are represented in each arm. Some episodes stopped early or used an infrastructure replay; the selected scored bundle is not a first-attempt-only experiment. The arms differ in model, route, release, limits, and configuration. The external references differ in some or all of these, and in evaluation population. Do not use the charts to infer a cost or accuracy gain caused by Local Operator.
 
-- **`DeepSeek-V4.1-Flash-1017` — 60.0× lower cost than `GPT-5.6 Sol (max)` with +3.61 pp higher binary accuracy:** Scores **31.71%** strict binary (26/82) and **64.19%** mean partial for **$18.62 total** across all 82 tasks (**$0.23/task mean**, **$0.20 median**, **96.86%** weighted prompt cache hit rate), versus official `GPT-5.6 Sol (max)` at 28.10% binary / 64.13% partial for $1,116.72 ($13.62/task on `v2026.08.08 offline`). Against `Sai w/ Claude Opus 5` ($14.34/task on `v2.1 full`), that is **63.1× lower cost per task**.
-- **`Kimi K3.1 Pro` (`v0.117.13`, single clean pass, 0 transport/413/VM provisioning errors — no infra replay wave required) — beats `Claude Opus 5 (medium)` on the exact same `v2.1 offline` split at 5.0× lower cost than `Sai w/ Claude Opus 5`:** Scores **37.80%** strict binary (31/82) and **68.19%** mean partial at **$2.86/task mean** (**$2.01 median**, $234.44 logged total, **92.85%** cache hit rate; see Section 5.1 for the `task_048` unlogged-telemetry upper bound and Section 5.2 for `task_019` upstream OpenRouter HTTP 429 and `task_048` `missing_outcome`). On the exact same `v2.1 offline` split, this exceeds official `Claude Opus 5 (medium)` (37.18% binary / 66.25% partial, +0.62 pp binary / +1.94 pp partial) and `Claude Opus 5 (xhigh)` (34.67% binary), while costing **5.0× less per task** than `Sai w/ Claude Opus 5` ($14.34/task, 41.67% on `v2.1 full`) and **4.8× less** (+9.70 pp binary) than `GPT-5.6 Sol (max)`.
-- **`MuseSpark 1.3 ($6 cap)` — matched open-weight parity under a hard spend cap:** Scores **31.71%** strict binary (26/82) and **61.90%** mean partial at **$2.97/task** ($243.35 total, **96.58%** cache hit rate). Eleven tasks hit the `$6.00` cap mid-flight; across the **65/82** uncapped completed tasks, the non-headline completed-only diagnostic reaches **38.46%** binary (25/65) and **71.00%** partial — tracking XLANG's uncapped official `MuseSpark 1.3 (max)` (39.25% binary / 69.56% partial on `v2.1 full`).
-- **Cross-model oracle union (non-headline upper bound):** Taking the best per-task outcome across the three open-weight arms yields **38/82 (46.34%)** binary and **78.84%** mean partial (18 tasks passed by all three arms; 5 unique to Kimi, 4 unique to MuseSpark, 2 unique to DeepSeek).
+- **Kimi K3.1 Pro** was the highest scoring local arm: **31/82 (37.80%)** binary, **68.19%** mean partial, **$234.44** in recorded model-cost estimates. One scored episode is missing its usage receipt.
+- **DeepSeek V4.1 Flash 1017** was the least expensive recorded local arm: **26/82 (31.71%)** binary, **64.19%** mean partial, **$18.62** in recorded model-cost estimates. One scored episode is missing its usage receipt.
+- **MuseSpark 1.3** reached **26/82 (31.71%)** binary and **61.90%** mean partial, with **$243.35** in recorded model-cost estimates and 11 spend-cap exits. Its 65 normally completed episodes are a selected diagnostic subset, not evidence of parity with the upstream full-split arm.
+- **Post-hoc oracle**: picking the best outcome per task across three arms yields **38/82 (46.34%)** binary and **78.84%** mean partial. This is not an executable single-policy result.
+
+The proposed [matched-model methodology](v2.1/matched-offline82/PROTOCOL.md) targets Sonnet 5.5 vs. Claude Code and GPT-6.2 Sol vs. Codex. Neither OSWorld comparison was run here.
 
 ### Complete 82/82 Arm Summary (`v2.1 offline`, zero tasks excluded)
 
@@ -26,34 +28,34 @@ On long-horizon real-desktop workflows, `local-operator` establishes a **Pareto-
 
 ### Visual Summary
 
-![OSWorld 2.1 Cost vs. Binary Accuracy Pareto Frontier](figures/osworld21-pareto-cost-accuracy.svg)
+![Recorded model cost and binary accuracy of the three Local Operator arms](figures/osworld21-pareto-cost-accuracy.svg)
 
 ![OSWorld 2.1 Binary Accuracy and Mean Partial Score Comparison](figures/osworld21-leaderboard-comparison.svg)
 
-## 2. Complete Comparison Against Official OSWorld 2.1 Leaderboard
+## 2. Published Reference Scores
 
-Reference entries below come from the sealed XLANG leaderboard snapshot embedded in [`results_v21_offline82_2026_12.json`](results_v21_offline82_2026_12.json) (`updatedAt: 2026-12-01`, 57 total rows, source `https://osworld-v2.xlang.ai/static/data/leaderboard/official-results.json?v=leaderboard-minimax-m31-flash-v11`). Because published entries span multiple splits (`v2.1 offline` = 82 tasks, `v2.1 full` = 108 tasks, `v2026.08.08 offline` = 82 tasks, `v2026.08.08 full` = 108 tasks) and differ in binary thresholds and model classes, every row carries its exact release, split, type, and disclosed cost.
+Selected reference rows come from the [embedded XLANG snapshot](results_v21_offline82_2026_12.json) (`2026-12-01`, 57 rows). Release and split are labels from the snapshot, not independent verification of per-row task IDs, scored denominators, aggregation, or conditions. Nominal v2.1 sizes are 82 offline and 108 full. The snapshot mixes official e2e evaluations and self-reported entries. Reported scores and disclosed total estimates describe those evaluations only.
 
 ### 2.1 Accuracy & Partial Score Comparison (Split-Disclosed)
 
-| System / Model | Type | Release & Split | Reasoning / Setting | Binary Accuracy | Mean Partial | Avg Cost / Task | Notes |
-| --- | --- | --- | --- | ---: | ---: | ---: | --- |
-| Claude Opus 5 (max) | Official e2e | `v2.1 offline` (82) | max · batch tool | 48.65% | 79.20% | Undisclosed | Same offline split |
-| NVIDIA NOCA w/ Claude Opus 5.5 | Self-reported agent | `v2.1 full` (108) | max planner/assessor, high exec | 44.44% | 83.00% | Undisclosed | GUI + terminal + a11y |
-| Darwinx w/ Claude Opus 4.8 | Agent | `v2.1 full` (108) | max (no thinking) · 450 steps | 44.44% | 75.97% | Undisclosed | Binary threshold `>= 0.99` (`MiniMax M3.1 Flash`: `>= 0.999999`; `local-operator` & others: exact `1.0`) |
-| Claude Opus 5 (max) | Official e2e | `v2.1 full` (108) | max · batch tool | 44.33% | 77.67% | Undisclosed | Full 108 split |
-| Sai w/ Claude Opus 5 | Agent | `v2.1 full` (108) | max · 500 steps | 41.67% | 79.38% | $14.34 | $1,548.72 total (108 tasks) |
-| Claude Opus 5 (high) | Official e2e | `v2.1 offline` (82) | high · batch tool | 39.74% | 70.55% | Undisclosed | Same offline split |
-| MuseSpark 1.3 (max) | Official e2e | `v2.1 full` (108) | max · batch tool | 39.25% | 69.56% | Undisclosed | Open-weight reference (uncapped) |
-| **`local-operator` · Kimi K3.1 Pro** | Open-weight agent | **`v2.1 offline` (82)** | max · stock hybrid (`v0.117.13`) | 37.80% | 68.19% | **$2.86** | **31/82 strict** · 0 transport/413/VM provisioning errors (no infra replay wave; §5.1–5.2 note `task_019` 429 & `task_048` `missing_outcome`) · 5.0× cheaper than Sai |
-| Claude Opus 5 (medium) | Official e2e | `v2.1 offline` (82) | medium · batch tool | 37.18% | 66.25% | Undisclosed | Same offline split |
-| Claude Opus 5 (xhigh) | Official e2e | `v2.1 offline` (82) | xhigh · batch tool | 34.67% | 72.03% | Undisclosed | Same offline split |
-| **`local-operator` · DeepSeek-V4.1-Flash-1017** | Open-weight agent | **`v2.1 offline` (82)** | max · stock hybrid (`v0.117.10`) | 31.71% | 64.19% | **$0.23** | **26/82 strict** · $18.62 total · 60× cheaper than GPT-5.6 Sol max |
-| **`local-operator` · MuseSpark 1.3 ($6 cap)** | Open-weight agent | **`v2.1 offline` (82)** | max · stock hybrid (`v0.117.10`) | 31.71% | 61.90% | **$2.97** | **26/82 strict** · 11 tasks hit $6 cap mid-flight |
-| GPT-5.6 Sol (max) | Official e2e | `v2026.08.08 offline` (82) | max · batch tool | 28.10% | 64.13% | $13.62 | $1,116.72 total (82 tasks) |
-| MiniMax M3.1 Flash | Self-reported e2e | `v2026.08.08 full` (108) | adaptive · batch tool | 26.85% | 62.01% | Undisclosed | 2-run average; binary threshold `>= 0.999999` (XLANG metadata) |
-| Claude Opus 5 (low) | Official e2e | `v2.1 offline` (82) | low · batch tool | 22.08% | 60.34% | Undisclosed | Same offline split |
-| MuseSpark 1.2 (xhigh) | E2E | `v2.1 full` (108) | xhigh · batch tool | 15.84% | 44.08% | Undisclosed | Prior MuseSpark generation |
+| System / Model | Type | Release & Split | Reasoning / Setting | Binary Accuracy | Mean Partial | Notes |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| Claude Opus 5 (max) | Official e2e | `v2.1 offline` | max · batch tool | 48.65% | 79.20% | Labeled v2.1 offline |
+| NVIDIA NOCA w/ Claude Opus 5.5 | Self-reported agent | `v2.1 full` | max planner/assessor, high exec | 44.44% | 83.00% | GUI + terminal + a11y |
+| Darwinx w/ Claude Opus 4.8 | Agent | `v2.1 full` | max (no thinking) · 450 steps | 44.44% | 75.97% | Binary threshold `>= 0.99` |
+| Claude Opus 5 (max) | Official e2e | `v2.1 full` | max · batch tool | 44.33% | 77.67% | Labeled v2.1 full |
+| Sai w/ Claude Opus 5 | Agent | `v2.1 full` | max · 500 steps | 41.67% | 79.38% | $1,548.72 total (reported estimate) |
+| Claude Opus 5 (high) | Official e2e | `v2.1 offline` | high · batch tool | 39.74% | 70.55% | Labeled v2.1 offline |
+| MuseSpark 1.3 (max) | Official e2e | `v2.1 full` | max · batch tool | 39.25% | 69.56% | Same model family label; different split |
+| **`local-operator` · Kimi K3.1 Pro** | Local arm | **`v2.1 offline` (82)** | max · stock hybrid (`v0.117.13`) | 37.80% | 68.19% | **31/82 strict** |
+| Claude Opus 5 (medium) | Official e2e | `v2.1 offline` | medium · batch tool | 37.18% | 66.25% | Labeled v2.1 offline |
+| Claude Opus 5 (xhigh) | Official e2e | `v2.1 offline` | xhigh · batch tool | 34.67% | 72.03% | Labeled v2.1 offline |
+| **`local-operator` · DeepSeek-V4.1-Flash-1017** | Local arm | **`v2.1 offline` (82)** | max · stock hybrid (`v0.117.10`) | 31.71% | 64.19% | **26/82 strict** · $18.62 total |
+| **`local-operator` · MuseSpark 1.3 ($6 cap)** | Local arm | **`v2.1 offline` (82)** | max · stock hybrid (`v0.117.10`) | 31.71% | 61.90% | **26/82 strict** · 11 tasks hit $6 cap mid-flight |
+| GPT-5.6 Sol (max) | Official e2e | `v2026.08.08 offline` | max · batch tool | 28.10% | 64.13% | $1,116.72 total (reported estimate) |
+| MiniMax M3.1 Flash | Self-reported e2e | `v2026.08.08 full` | adaptive · batch tool | 26.85% | 62.01% | 2-run average; binary threshold `>= 0.999999` (XLANG metadata) |
+| Claude Opus 5 (low) | Official e2e | `v2.1 offline` | low · batch tool | 22.08% | 60.34% | Labeled v2.1 offline |
+| MuseSpark 1.2 (xhigh) | E2E | `v2.1 full` | xhigh · batch tool | 15.84% | 44.08% | Prior MuseSpark generation |
 
 ### 2.2 Strict All-82 vs. Completed-Only Diagnostics (Non-Headline)
 
@@ -67,50 +69,28 @@ To prevent any ambiguity between headline accuracy and post-hoc filtering, compl
 
 Notice two small details in the non-completed tasks: on `DeepSeek-V4.1-Flash-1017`, two non-completed tasks (`task_030` wall timeout and `task_063` failed after finishing work) still satisfied the evaluator at exact `1.0` (so strict `26/82` includes 2 passes outside the 63 completed tasks); similarly on `MuseSpark 1.3 ($6 cap)`, `task_046` passed at exact `1.0` despite hitting wall timeout (so strict `26/82` = `25` completed passes + `1` wall-timeout pass).
 
-### 2.3 Cost-Disclosed Leaderboard Rows (Pareto Frontier)
+### 2.3 Model-Cost Estimates
 
-Most official v2.1 rows omit API spend (`estimatedCostUsd: null`). Table 2.3 lists all **14** cost-disclosed `500`-step rows from the 2026-12-01 XLANG snapshot (omitting the 13 lower step-budget `150`/`300`-step v2.0 paper ablation rows, all strictly Pareto-dominated at `<= 13.0%` binary and `>= $0.80/task`); across the entire cost-disclosed snapshot, `local-operator` occupies the full low- and mid-cost Pareto frontier:
+The cost figure plots the local arms only. Per-task estimates divide the sum of the recorded task-row estimates by 82; missing usage for two rows has not been inferred. The linked snapshot preserves external cost estimates where disclosed, including the older GPT-5.6 Sol runs. Different prices, releases, task splits, budget policies and accounting coverage make a cross-harness cost ratio inappropriate here.
 
-| System / Model | Release & Split | Reasoning / Budget | Binary | Partial | Total Est. Cost | Avg Cost / Task | Cost Ratio vs. DeepSeek-V4.1-Flash | Cost Ratio vs. Kimi K3.1 Pro |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`local-operator` · DeepSeek-V4.1-Flash-1017** | `v2.1 offline` (82) | max · stock hybrid | 31.71% | 64.19% | $18.62 | $0.23 | 1.0× | 0.08× |
-| **`local-operator` · Kimi K3.1 Pro** | `v2.1 offline` (82) | max · stock hybrid | 37.80% | 68.19% | $234.44 | $2.86 | 12.6× | 1.00× |
-| **`local-operator` · MuseSpark 1.3 ($6 cap)** | `v2.1 offline` (82) | max · $6 cap | 31.71% | 61.90% | $243.35 | $2.97 | 13.1× | 1.04× |
-| Sai w/ Claude Opus 5 | `v2.1 full` (108) | max · 500 steps | 41.67% | 79.38% | $1,548.72 | $14.34 | 63.1× | 5.02× |
-| GPT-5.6 Sol (max) | `v2026.08.08 offline` (82) | max · batch tool | 28.10% | 64.13% | $1,116.72 | $13.62 | 60.0× | 4.76× |
-| GPT-5.6 Sol (xhigh) | `v2026.08.08 offline` (82) | xhigh · batch tool | 24.63% | 60.60% | $849.96 | $10.37 | 45.6× | 3.63× |
-| GPT-5.6 Sol (high) | `v2026.08.08 offline` (82) | high · batch tool | 20.00% | 56.03% | $679.32 | $8.28 | 36.5× | 2.90× |
-| GPT-5.6 Sol (medium) | `v2026.08.08 offline` (82) | medium · batch tool | 17.56% | 49.01% | $379.08 | $4.62 | 20.4× | 1.62× |
-| GPT-5.6 Sol (low) | `v2026.08.08 offline` (82) | low · batch tool | 7.32% | 29.63% | $189.00 | $2.30 | 10.1× | 0.81× |
-| GPT-5.6 Sol (none) | `v2026.08.08 offline` (82) | none · batch tool | 3.41% | 16.43% | $96.12 | $1.17 | 5.2× | 0.41× |
-| Claude Opus 4.7 (max, paper 500-step) | v2.0 paper (108) | standard · 500 steps | 13.90% | 49.10% | $3,870.00 | $35.83 | 157.8× | 12.53× |
-| GPT-5.5 (xhigh, paper 500-step) | v2.0 paper (108) | batch tool · 500 steps | 13.00% | 49.50% | $2,750.00 | $25.46 | 112.1× | 8.91× |
-| Claude Sonnet 4.6 (medium, paper 500-step) | v2.0 paper (108) | standard · 500 steps | 9.30% | 33.90% | $1,550.00 | $14.35 | 63.2× | 5.02× |
-| Claude Sonnet 4.6 (max, paper 500-step) | v2.0 paper (108) | standard · 500 steps | 8.30% | 41.50% | $2,410.00 | $22.31 | 98.3× | 7.81× |
-| MiniMax M3 (enabled, paper 500-step) | v2.0 paper (108) | standard · 500 steps | 4.60% | 22.30% | $258.78 | $2.40 | 10.6× | 0.84× |
-| Kimi 2.6 (enabled, paper 500-step) | v2.0 paper (108) | standard · 500 steps | 4.60% | 22.10% | $708.00 | $6.56 | 28.9× | 2.29× |
-| Qwen 3.7-Plus (thinking, paper 500-step) | v2.0 paper (108) | standard · 500 steps | 2.80% | 21.50% | $411.56 | $3.81 | 16.8× | 1.33× |
+## 3. Runtime and Harness Changes
 
-*Per-task derivation:* `Sai w/ Claude Opus 5` reports `costPerTaskUsd: 14.34` (`$1,548.72 / 108`) directly. `GPT-5.6 Sol` offline rows report total `estimatedCostUsd` across the 82-task offline split (divided by 82 above); historical 500-step paper rows report total `estimatedCostUsd` across the 108-task full corpus (divided by 108 above).
+The [target-resident worker](../../../local_operator/evaluation/guest_worker.py) uses the shared SDK `Session` runtime inside the Ubuntu guest. The measured hybrid configuration combines native shell/file tools with [desktop MCP](../../../local_operator/evaluation/desktop_mcp.py), screenshot and accessibility-tree input, and optional completion verification. The model cannot grade its own result. The experiment does not isolate the effect of enabling any one capability.
 
-## 3. Architecture & Generalizable Harness Engineering Attribution
+| Release / PR | Change |
+| --- | --- |
+| [#4783](https://github.com/damianvtran/local-operator/pull/4783) | Generalized stale visual-frame pruning for captured-frame streams. |
+| [#4784](https://github.com/damianvtran/local-operator/pull/4784) | Added visual verifier inspection, isolation and spend checks. |
+| [#4785](https://github.com/damianvtran/local-operator/pull/4785) | Added target-resident desktop MCP and the SDK guest worker. |
+| [#4794](https://github.com/damianvtran/local-operator/pull/4794) | Release `v0.117.10`, used for DeepSeek and MuseSpark. |
+| [#4800](https://github.com/damianvtran/local-operator/pull/4800) | Updated request size handling, worker retries and WIP checkpoint behavior. |
+| [#4801](https://github.com/damianvtran/local-operator/pull/4801) | Release `v0.117.13`, used for Kimi with a configured 140k compaction threshold. |
 
-Every result in this report was produced by **stock `local-operator` running natively inside the target Ubuntu VM** (target-resident hybrid runtime) — combining standard shell/file/code execution with desktop GUI inspection and actuation over a local MCP server, without task-specific prompts, hand-crafted app wrappers, or benchmark-only shortcuts.
+These changes are implemented outside task-specific adapters, but neither a cache-hit rate nor a cross-model score difference measures their isolated effect on OSWorld or another interface. Measure that with a same-configuration feature on/off ablation.
 
-| Release / PR | Commit | Subsystem | Generalizable Improvement | Observed Benchmark Impact |
-| --- | --- | --- | --- | --- |
-| **PR #4783** | `6ace199282a0` | `compaction/pruning.py`, `session/session.py`, `evaluation/*` | Generalized stale visual frame sweeping to `captured_frame` streams and stamped evaluation captures while preserving the cached prompt prefix. | Sustained **92.85%–96.86%** weighted prompt cache hit rates across 130–201 average requests/task; prevented visual context blow-up. |
-| **PR #4784** | `b5afa553158e` | `evaluation/completion_verifier.py`, `harness/verifier.py`, `scripts/run_episode.py` | Upgraded completion verifier with visual inspection, `bwrap` user-namespace isolation, per-round frame sweeps, and hard `--max-usd` spend enforcement. | Caught unfinished UI/file state before declaring completion and enforced exact per-episode spend caps (`$6` on MuseSpark, `$10` on Kimi/DeepSeek). |
-| **PR #4785** | `11311a3ac4bc` | `evaluation/desktop_mcp.py`, `evaluation/guest_worker.py` | Added target-resident desktop MCP server and SDK guest worker running inside the guest OS alongside stock `local-operator`. | Eliminated host-to-guest RPC serialization overhead and enabled seamless CLI + GUI hybrid execution inside one native agent loop. |
-| **PR #4794** (`v0.117.10`) | `2c029a21cc96` | Release cut | Shipped PRs #4783–#4785 as `v0.117.10`. | Executed complete 82/82 arms for `DeepSeek-V4.1-Flash-1017` (`31.71%` at `$0.23/task`) and `MuseSpark 1.3 ($6 cap)` (`31.71%` / `38.46%` uncapped). |
-| **PR #4800** | `651af14a0fdc` | `session/session.py`, `evaluation/guest_worker.py`, `harness/wip_checkpoint.py` | Snapped HTTP 413 wire-payload budget before hitting provider request limits, hardened guest-worker retries, and quieted non-git WIP checkpoint clearing. | Eliminated transport/413/VM provisioning errors completely: `Kimi K3.1 Pro` ran all 82 tasks with **0 transport/413/VM provisioning errors (no infra replay wave required)**; the only non-loop runner/upstream exits were `task_019` (upstream OpenRouter HTTP 429) and `task_048` (`status="error"`, `terminal_reason="missing_outcome"`). |
-| **PR #4801** (`v0.117.13`) | `dd5b339ccfad` | Release cut + `compaction_threshold_tokens=140000` | Shipped PR #4800 as `v0.117.13`, paired with `140,000`-token proactive compaction threshold on long trajectories. | Delivered single-clean-pass `Kimi K3.1 Pro` result: **37.80%** strict binary, **68.19%** partial, mean input tokens reduced to **8,107,416** (vs. 18,654,922 on DeepSeek / 13,641,790 on MuseSpark). |
+## 4. Exploratory Model and Configuration Pilots
 
-**Why these changes transfer directly to everyday `local-operator` use:** None of these six PRs contain OSWorld task IDs, application-specific heuristics, or benchmark prompt templates. Stale-frame sweeping keeps long browser/desktop automation sessions fast and cheap for every user; wire-budget snapping prevents 413 crashes in long coding or multimodal sessions; `compaction_threshold_tokens=140000` caps runaway context growth; and visual completion verification improves end-of-turn reliability on any desktop or UI workflow.
-
-## 4. Ablations & Model Screening Pilots
-
-Before committing compute to full 82-task runs, five bounded screening and compaction-ablation waves were executed and recorded in `ablation_and_screening_pilots`:
+Before committing compute to full 82-task runs, five bounded screening and diagnostic waves were executed and recorded in `ablation_and_screening_pilots`:
 
 | Pilot / Probe Wave | Tasks (`n`) | Strict Binary | Mean Partial | Completed (`n`) | Completed Binary / Partial | Total Cost | Mean / Med Cost | Mean Wall | Mean Reqs | Cache Hit | Non-Completed Breakdown |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -123,20 +103,20 @@ Before committing compute to full 82-task runs, five bounded screening and compa
 **Key pilot takeaways:**
 
 1. **Model selection for `v0.117.13` (`pilot5-kimi31-v1` vs. `pilot5-glm54-v1`):** On the matched 5-task screening slice, `pilot5-kimi31-v1` (`Kimi K3.1 Pro`) completed **5/5** tasks with **60.00%** binary (3/5) and **93.04%** mean partial at **$1.45/task** mean (mean wall 1025.1 s), whereas `pilot5-glm54-v1` scored 20.00% binary (1/5) and 51.32% partial at $4.04/task with 1 failed episode. Similarly, `pilot10-hy4-v1` trailed at 20.00% binary / 45.69% partial with 3 wall timeouts. `Kimi K3.1 Pro` was therefore promoted to the full 82-task `v0.117.13` run.
-2. **Compaction ablation (`probe-compact-muse13` and `task_081`):** On the baseline `musespark-1.3-cap6` arm (without a 140k compaction threshold), `task_081` exhausted its `$6.00` cap at **`$6.01`** (`$6.0114`, `29.7M` input tokens) with **`0.0000`** partial score. In the 4-task `probe-compact-muse13` compaction probe (aggregate stored in the JSON: `0/4` binary, `43.00%` overall partial, `3/4` completed at `57.33%` partial, `$27.90` total across 4 hard tasks), the campaign probe ledger recorded `task_081` dropping from **`$6.01` → `$3.21`** while improving partial completion from **`0.00` → `0.75`** (*provenance note:* the sealed JSON stores only the 4-task probe aggregate for `probe-compact-muse13`, not per-task probe rows; the `$3.21` / `0.75` pair is reported transparently from the campaign probe ledger). Promoting `compaction_threshold_tokens=140000` to the full `Kimi K3.1 Pro` arm held mean input tokens to 8,107,416 across all 82 tasks and lifted `task_081` to `0.9000` partial (completed, `$7.92`, `95.91%` cache hit).
+2. **Compaction diagnostic (`probe-compact-muse13` and `task_081`):** On the baseline `musespark-1.3-cap6` arm (without a 140k compaction threshold), `task_081` exhausted its `$6.00` cap at **`$6.01`** (`$6.0114`, `29.7M` input tokens) with **`0.0000`** partial score. In the 4-task `probe-compact-muse13` compaction probe (aggregate stored in the JSON: `0/4` binary, `43.00%` overall partial, `3/4` completed at `57.33%` partial, `$27.90` total across 4 hard tasks), the campaign probe ledger recorded `task_081` dropping from **`$6.01` → `$3.21`** while improving partial completion from **`0.00` → `0.75`** (*provenance note:* the sealed JSON stores only the 4-task probe aggregate for `probe-compact-muse13`, not per-task probe rows; the `$3.21` / `0.75` pair is reported transparently from the campaign probe ledger). The screening observations are not a controlled estimate of the compaction effect: run limits, versions or models changed as well.
 
 ## 5. Honest Limitations, Split Caveats & Failure Taxonomy
 
-### 5.1 Split, Model-Class & Accounting Caveats
+### 5.1 Split and Accounting Caveats
 
-- **Offline (82) vs. Full (108) split:** All three `local-operator` arms evaluate the complete 82-task `v2.1 offline` manifest (`test_v2_offline_no_internet.json`). The 26 live-internet tasks in `v2.1 full` (108 tasks) were not run here, so comparisons against `v2.1 full` entries (`Sai`, `NOCA`, `Darwinx`, `MuseSpark 1.3 max`) and `v2026.08.08` entries (`GPT-5.6 Sol`, `MiniMax M3.1 Flash`) are cross-split references, not matched-corpus ties. Only `Claude Opus 5` (`v2.1 offline`) shares the exact 82-task offline split. Note that `v2.1 offline` is **not** fixture-free: it includes the self-hosted GitLab task `task_026`, which was executed and scored on all three arms (`partial`: Kimi `0.4894`, DeepSeek `0.5000`, MuseSpark `0.5000`).
-- **Open-weight models only:** Every `local-operator` arm used open-weight models via OpenRouter or DeepSeek direct. Closed Western frontier APIs (`Claude Opus 5`, `GPT-5.6 Sol`) were not run inside `local-operator` in this campaign, so this report does not claim to beat `Claude Opus 5 (max)` on raw headline accuracy (`48.65%` vs. `37.80%` on `v2.1 offline`).
-- **Cost accounting boundary & `task_048` unlogged-telemetry sensitivity:** Reported costs reflect model-token API spend tracked by the runner across the final scored 82-task bundle per arm. They exclude AWS EC2 `m5.2xlarge` instance compute, scorer-side overhead, and prior screening pilots or `v0.117.10` infra replays. Notably, the `v0.117.13` `Kimi K3.1 Pro` arm required **zero** infra replays (`full82-kimi31-v1` + `gitlab-026-kimi31` only, with **0 transport/413/VM provisioning errors**; `task_019` hit an upstream OpenRouter HTTP 429 and `task_048` exited with `status="error"`, `terminal_reason="missing_outcome"`).
-  - *Unlogged telemetry on `task_048` (`missing_outcome`):* `task_048` exited with `status="error"`, `terminal_reason="missing_outcome"` after `5,895.0 s` on `Kimi K3.1 Pro` and `4,092.9 s` (`4092.87 s`) on `DeepSeek-V4.1-Flash-1017`, so `outcome.json` was not written and logged spend/requests/tokens are `$0.00` / `0` / `0`. Even under a worst-case conservative upper-bound sensitivity crediting the full per-task `$10.00` `max_usd_cap` to `task_048`, `Kimi K3.1 Pro` total spend is **`<= $244.44`** (**`<= $2.98/task`**, still **`>= 4.8×` cheaper** than `Sai w/ Claude Opus 5` `$14.34/task`), and `DeepSeek-V4.1-Flash-1017` total spend is **`<= $28.62`** (**`<= $0.35/task`**, still **`>= 39.0×` cheaper** than `GPT-5.6 Sol (max)` `$1,116.72`; or **`<= $19.05`** / **`58.6×` cheaper** crediting DeepSeek's p90 task cost of `$0.43`).
+- **Suite and route scope:** The 26 online-only tasks were not evaluated. Offline still includes the self-hosted GitLab fixture (`task_026`). The three recorded runs used OpenRouter or DeepSeek direct; see §6 for route and replay configuration. The provider model label alone does not establish the released weights, exact checkpoint, or serving equivalence with a leaderboard row.
+- **Cost boundary:** The JSON’s per-task `cost_usd` was exported from runner estimates for the selected scored rows, not reconciled to a provider invoice. It does not include EC2, external scoring/simulation, or alternate/earlier attempts not selected into the bundle. The local models’ API price differences alone prevent attributing the cost gap to the harness.
+- **Unknown spend:** `task_048` lacks a final usage outcome on Kimi (5,895.0 s) and DeepSeek (4,092.87 s). The zero-filled cost/token fields mean *unrecorded*, not free. If each episode had used an extra $10 of model spend, the totals would be $244.44 and $28.62 respectively; this is an illustrative sensitivity case, **not a bound**. Other rows recorded spend above their configured stopping threshold.
+- **Score boundary:** Exact `1.0` defines a pass here; percentage similarities to external rows are descriptive. Published counts, retries, task versions, budgets and threshold differences matter. No same-model system treatment was compared under controlled conditions in these results.
 
 ### 5.2 Exact Non-Completed Breakdown per Arm
 
-| Arm | Completed | Failed (`error`) | Missing Outcome (`error`) | Wall Timeout | Hard Budget Cap | Exact Non-Completed Task IDs & Causes |
+| Arm | Completed | Failed (`error`) | Missing Outcome (`error`) | Wall Timeout | Spend-Cap Exit | Exact Non-Completed Task IDs & Causes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **Kimi K3.1 Pro** (`10` non-completed) | 72 | 5 | 1 | 2 | 2 | `failed` (5): 1 upstream OpenRouter HTTP 429 (`019`) + 4 `No progress` repeated tool-arg loop aborts (`047`, `053`, `060`, `070`); `missing_outcome` (1): `048`; `wall_timeout` at 5,400 s (2): `056`, `108`; `$10` `budget_cap` (2): `067`, `079`. |
 | **DeepSeek-V4.1-Flash-1017** (`19` non-completed) | 63 | 6 | 1 | 12 | 0 | `wall_timeout` at 3,600 s (12): `030, 042, 054, 056, 057, 058, 064, 090, 094, 103, 106, 108` (`030` still passed `1.0`); `failed` (6): `019, 047, 060, 063, 101, 102` (`063` still passed `1.0`); `missing_outcome` (1): `048`. |
@@ -165,8 +145,8 @@ Across all three arms, strict exact-`1.0` scoring leaves substantial near-miss m
 
 1. **Transient provider 429 retry/backoff with jitter:** Recovers upstream rate-limit aborts like Kimi `task_019` (`$0.11`, 0.00 partial) without wasting an episode.
 2. **Progressive recovery before `No progress` hard abort:** Four Kimi tasks (`047`, `053`, `060`, `070`) aborted on repeated tool arguments; injecting a structured reflection/re-plan nudge before terminating can break stuck tool loops in everyday CLI and desktop sessions alike.
-3. **Last-mile checklist verification on near-complete outputs:** Six Kimi tasks landed between `0.960` and `0.995` partial (`024=0.9948`, `105=0.9860`, `080=0.9846`, `008=0.9725`, `091=0.9635`, `084=0.9600`). Sharpening the completion verifier's structured check against explicit user constraints (file paths, formatting, exact counts) directly converts near-misses into exact completions.
-4. **Graceful outcome sealing on wall/budget boundaries:** Ensures `task_048`-class `missing_outcome` errors always flush partial telemetry and final state cleanly.
+3. **Last-mile checklist verification on near-complete outputs:** Six Kimi tasks landed between `0.960` and `0.995` partial (`024=0.9948`, `105=0.9860`, `080=0.9846`, `008=0.9725`, `091=0.9635`, `084=0.9600`). Sharpening the completion verifier's structured check against explicit user constraints (file paths, formatting, exact counts) could help with last-mile omissions; these rows do not establish which would convert.
+4. **Graceful outcome sealing on wall/budget boundaries:** Would reduce lost evidence; hard kills and failed storage still require separate partial usage receipts.
 
 ## 6. Reproducibility & Provenance Pins
 
@@ -194,7 +174,7 @@ Across all three arms, strict exact-`1.0` scoring leaves substantial near-miss m
 | `compaction_threshold_tokens` | `140000` | `null` (default) | `null` (default) |
 | Verifier Rounds / Wall Budget | `2` rounds / `300 s` | `2` rounds / `180 s` | `2` rounds / `180 s` |
 | Episode Wall Cap (`wall_s_cap`) | `5400 s` | `3600 s` | `3600 s` |
-| Hard Spend Cap (`max_usd_cap`) | `$10.00` | `$10.00` | `$6.00` |
+| Configured Spend Stop (`max_usd_cap`) | `$10.00` | `$10.00` | `$6.00` |
 | Recorded Wave(s) | `full82-kimi31-v1`, `gitlab-026-kimi31` | `full82-ds1017-v1`, `clock-fix-002-v2`, `replay-ds1017-infra`, `replay-ds1017-094`, `replay-ds1017-047-048-v2`, `gitlab-026-ds1017` | `pilot10-muse13-v1`, `full82-muse13-v1`, `replay-muse13-infra`, `replay-muse13-056`, `gitlab-026-muse13` |
 
 ## 7. Per-Task Results Appendix (All 82 Tasks)
@@ -288,6 +268,6 @@ Across all three arms, strict exact-`1.0` scoring leaves substantial near-miss m
 | `task_108` | 0 | 0.0000 | $6.6202 | `wall_timeout` | 0 | 0.0000 | $0.4176 | `wall_timeout` | 0 | 0.4750 | $6.0085 | `budget_cap` |
 | **Summary (82/82)** | **31/82 (37.80%)** | **68.19%** | **$234.44** | 72 ok | **26/82 (31.71%)** | **64.19%** | **$18.62** | 63 ok | **26/82 (31.71%)** | **61.90%** | **$243.35** | 65 ok |
 
-*Appendix notes:* (1) On `task_084`, both `DeepSeek-V4.1-Flash-1017` (`completed`) and `MuseSpark 1.3 ($6 cap)` (`budget_cap`) scored exact `partial = 0.99999` (`< 1.0`, rounding to `1.0000` at 4 decimal places), so both remain strict `binary = 0` under exact `== 1.0` scoring. (2) `MuseSpark 1.3 ($6 cap)` `task_084` exited with `status="budget_cap"` (`terminal_reason="budget-cap"`) at `$5.0194` recorded spend under the arm's nominal `$6.00` spend cap (whereas the other 10 capped MuseSpark tasks recorded `$6.0056–$6.0984`). (3) `task_048` on Kimi (`5,895.0 s`) and DeepSeek (`4,092.9 s`) exited with `status="error"`, `terminal_reason="missing_outcome"`, leaving logged cost at `$0.0000` (see Section 5.1 for upper-bound cost sensitivity).
+*Appendix notes:* (1) On `task_084`, both `DeepSeek-V4.1-Flash-1017` (`completed`) and `MuseSpark 1.3 ($6 cap)` (`budget_cap`) scored exact `partial = 0.99999` (`< 1.0`, rounding to `1.0000` at 4 decimal places), so both remain strict `binary = 0` under exact `== 1.0` scoring. (2) `MuseSpark 1.3 ($6 cap)` `task_084` exited with `status="budget_cap"` (`terminal_reason="budget-cap"`) at `$5.0194` recorded spend under the arm's nominal `$6.00` spend cap (whereas the other 10 capped MuseSpark tasks recorded `$6.0056–$6.0984`). (3) `task_048` on Kimi (`5,895.0 s`) and DeepSeek (`4,092.9 s`) exited with `status="error"`, `terminal_reason="missing_outcome"`, leaving logged cost at `$0.0000` (see Section 5.1 for the missing-usage sensitivity case).
 
 </details>
