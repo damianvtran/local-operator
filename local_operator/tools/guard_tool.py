@@ -96,6 +96,10 @@ _TEAM_RE = re.compile(r"^[a-zA-Z0-9 _.-]{1,64}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
 _ACCOUNT_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
 
+# Matches agent-server ``guardTraceMaxLimit = 50`` and user-console ``MAX_TRACES_LIMIT = 50``;
+# higher limits fail with HTTP 400 ``guard_invalid_request``.
+_MAX_TRACES_LIMIT = 50
+
 DetectionCategoryLiteral = Literal[
     "api_key",
     "oauth_token",
@@ -164,7 +168,11 @@ class GuardParams(BaseModel):
     model: str | None = Field(default=None, description="Admin filter: model id slug.")
     provider: str | None = Field(default=None, description="Admin filter: provider slug.")
     harness: str | None = Field(
-        default=None, description="Admin filter: harness slug (e.g. local-operator, claude-code)."
+        default=None,
+        description=(
+            "Admin filter (usage_adoption, diagnostics, traces): harness slug "
+            "(e.g. local-operator, claude-code)."
+        ),
     )
     effort: EffortLiteral | None = Field(
         default=None, description="Admin filter: reasoning effort."
@@ -176,11 +184,12 @@ class GuardParams(BaseModel):
     severity: SeverityLiteral | None = Field(
         default=None, description="Admin filter (security_events): severity."
     )
-    account_id: str | None = Field(
-        default=None, description="Admin filter (diagnostics): member account id."
-    )
+    account_id: str | None = Field(default=None, description="Admin filter: member account id.")
     limit: int | None = Field(
-        default=None, ge=1, le=200, description="Admin filter: maximum rows to return (1-200)."
+        default=None,
+        ge=1,
+        le=200,
+        description="Admin filter: maximum rows to return (security_events: 1-200, traces: 1-50).",
     )
 
     @field_validator("from_day", "to_day")
@@ -248,6 +257,19 @@ class GuardParams(BaseModel):
     def _check_day_order(self) -> GuardParams:
         if self.from_day and self.to_day and self.from_day > self.to_day:
             raise ValueError("from_day must be on or before to_day")
+        return self
+
+    @model_validator(mode="after")
+    def _check_action_filters(self) -> GuardParams:
+        # Enforce agent-server's closed per-endpoint query contract locally so callers
+        # receive an actionable validation error instead of an opaque HTTP 400.
+        if self.action == "traces" and self.limit is not None and self.limit > _MAX_TRACES_LIMIT:
+            raise ValueError(f"limit for traces must be between 1 and {_MAX_TRACES_LIMIT}")
+        if self.action == "security_events" and self.harness is not None:
+            raise ValueError(
+                "harness filter is not supported for security_events "
+                "(supported: from_day, to_day, event_type, severity, account_id, limit)"
+            )
         return self
 
 
@@ -1072,7 +1094,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     to_day=params.to_day,
                     event_type=params.event_type,
                     severity=params.severity,
-                    harness=params.harness,
+                    account_id=params.account_id,
                     limit=params.limit,
                 ),
                 formatter=_format_security_events,
@@ -1089,6 +1111,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     tenant,
                     from_day=params.from_day,
                     to_day=params.to_day,
+                    account_id=params.account_id,
                     model=params.model,
                     provider=params.provider,
                     harness=params.harness,
@@ -1127,9 +1150,11 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                 tenant,
                 from_day=params.from_day,
                 to_day=params.to_day,
+                account_id=params.account_id,
                 model=params.model,
                 provider=params.provider,
                 harness=params.harness,
+                effort=params.effort,
                 team=params.team,
                 limit=params.limit,
             ),

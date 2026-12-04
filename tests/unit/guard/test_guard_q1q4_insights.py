@@ -1130,33 +1130,50 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
         ORG_A,
         from_day="2026-11-01",
         to_day="2026-12-01",
+        account_id="acct_42",
         model="claude-opus-4-6",
         provider="anthropic",
         harness="local-operator",
         effort="high",
         team="Platform",
+        workflow_class="coder",
     ) == {"by_harness": []}
     assert client.get_guard_insights_security_events(
         ORG_A,
+        from_day="2026-11-01",
+        to_day="2026-12-01",
         event_type="credential_exposure",
         severity="critical",
-        harness="local-operator",
+        guardrail_id="org_rule_secret_guard",
+        account_id="acct_42",
         limit=25,
     ) == {"events": [], "advisories": []}
     assert client.get_guard_insights_diagnostics(
         ORG_A,
+        from_day="2026-11-01",
+        to_day="2026-12-01",
         account_id="acct_42",
         harness="claude-code",
         team="Platform",
     ) == {"members": [], "advisories": []}
     assert client.get_guard_insights_traces(
         ORG_A,
+        from_day="2026-11-01",
+        to_day="2026-12-01",
+        account_id="acct_42",
         model="gpt-5.4",
         provider="openai",
         harness="codex",
+        effort="high",
         team="Platform",
+        workflow_class="coder",
         limit=10,
     ) == {"traces": []}
+
+    # security-events rejects unsupported harness parameter at the client signature boundary.
+    sec_fn: Any = client.get_guard_insights_security_events
+    with pytest.raises(TypeError):
+        sec_fn(ORG_A, harness="local-operator")
 
     paths = [p for p, _qs, _auth in guard_server.get_requests]
     assert paths == [
@@ -1166,17 +1183,236 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
         "/v1/guard/insights/diagnostics",
         "/v1/guard/insights/traces",
     ]
-    # Verify query params and Bearer auth on every call.
+    # Assert the EXACT full query-parameter dict and Bearer auth on every endpoint.
     assert guard_server.get_requests[0][1] == {
         "tenant_id": [ORG_A],
         "from": ["2026-11-01"],
         "to": ["2026-12-01"],
     }
-    assert guard_server.get_requests[1][1]["harness"] == ["local-operator"]
-    assert guard_server.get_requests[2][1]["limit"] == ["25"]
-    assert guard_server.get_requests[3][1]["account_id"] == ["acct_42"]
-    assert guard_server.get_requests[4][1]["limit"] == ["10"]
+    usage_qs = guard_server.get_requests[1][1]
+    assert usage_qs == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-11-01"],
+        "to": ["2026-12-01"],
+        "account_id": ["acct_42"],
+        "model_id": ["claude-opus-4-6"],
+        "provider": ["anthropic"],
+        "harness": ["local-operator"],
+        "effort": ["high"],
+        "team_label": ["Platform"],
+        "workflow_class": ["coder"],
+    }
+    assert "model" not in usage_qs and "team" not in usage_qs
+
+    sec_qs = guard_server.get_requests[2][1]
+    assert sec_qs == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-11-01"],
+        "to": ["2026-12-01"],
+        "event_type": ["credential_exposure"],
+        "severity": ["critical"],
+        "guardrail_id": ["org_rule_secret_guard"],
+        "account_id": ["acct_42"],
+        "limit": ["25"],
+    }
+    assert "harness" not in sec_qs
+
+    diag_qs = guard_server.get_requests[3][1]
+    assert diag_qs == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-11-01"],
+        "to": ["2026-12-01"],
+        "account_id": ["acct_42"],
+        "harness": ["claude-code"],
+        "team": ["Platform"],
+    }
+
+    traces_qs = guard_server.get_requests[4][1]
+    assert traces_qs == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-11-01"],
+        "to": ["2026-12-01"],
+        "account_id": ["acct_42"],
+        "model_id": ["gpt-5.4"],
+        "provider": ["openai"],
+        "harness": ["codex"],
+        "effort": ["high"],
+        "team_label": ["Platform"],
+        "workflow_class": ["coder"],
+        "limit": ["10"],
+    }
+    assert "model" not in traces_qs and "team" not in traces_qs
     assert all(auth == "Bearer test-jwt-q1q4" for _p, _qs, auth in guard_server.get_requests)
+
+
+def test_guard_tool_insights_query_param_contract_and_local_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    guard_server: _GuardQ1Q4Server,
+) -> None:
+    """Guard tool validates closed per-endpoint filters locally and sends exact wire keys."""
+
+    key_store = _MemoryKeyStore()
+    _bootstrap_org_consent(tmp_path, guard_server, key_store, role="admin")
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(C, "default_transport", lambda _root: guard_server.client())
+
+    assert guard_tool._MAX_TRACES_LIMIT == 50
+    assert guard_tool._MAX_DISPLAY_ROWS == 25
+
+    tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
+    assert tool is not None
+    props = tool.parameters["properties"]
+    assert props["account_id"]["description"] == "Admin filter: member account id."
+    assert props["limit"]["description"] == (
+        "Admin filter: maximum rows to return (security_events: 1-200, traces: 1-50)."
+    )
+    assert props["harness"]["description"] == (
+        "Admin filter (usage_adoption, diagnostics, traces): harness slug "
+        "(e.g. local-operator, claude-code)."
+    )
+
+    guard_server.get_responses["/v1/guard/insights/security-events"] = (
+        200,
+        {"result": {"tenant_id": ORG_A, "events": []}},
+    )
+    guard_server.get_responses["/v1/guard/insights/usage"] = (
+        200,
+        {"result": {"tenant_id": ORG_A, "by_harness": [], "by_model": []}},
+    )
+    guard_server.get_responses["/v1/guard/insights/diagnostics"] = (
+        200,
+        {"result": {"tenant_id": ORG_A, "members": []}},
+    )
+    guard_server.get_responses["/v1/guard/insights/traces"] = (
+        200,
+        {"result": {"tenant_id": ORG_A, "traces": []}},
+    )
+
+    # Local refusals before any network request.
+    for bad_limit in (51, 200):
+        bad_tr = _run_tool({"action": "traces", "limit": bad_limit})
+        assert bad_tr.is_error
+        assert "limit for traces must be between 1 and 50" in _text(bad_tr)
+
+    bad_sec = _run_tool({"action": "security_events", "harness": "local-operator"})
+    assert bad_sec.is_error
+    assert (
+        "harness filter is not supported for security_events "
+        "(supported: from_day, to_day, event_type, severity, account_id, limit)"
+    ) in _text(bad_sec)
+    assert guard_server.get_requests == []
+
+    # Valid boundary & full-filter queries pass and emit exact closed-grammar query params.
+    tr_max = _run_tool({"action": "traces", "limit": 50})
+    assert not tr_max.is_error
+    assert guard_server.get_requests[-1][0] == "/v1/guard/insights/traces"
+    assert guard_server.get_requests[-1][1] == {"tenant_id": [ORG_A], "limit": ["50"]}
+
+    sec_ok = _run_tool(
+        {
+            "action": "security_events",
+            "from_day": "2026-12-01",
+            "to_day": "2026-12-04",
+            "event_type": "guardrail_block",
+            "severity": "high",
+            "account_id": "acct_42",
+            "limit": 200,
+        }
+    )
+    assert not sec_ok.is_error
+    assert guard_server.get_requests[-1][0] == "/v1/guard/insights/security-events"
+    assert guard_server.get_requests[-1][1] == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-12-01"],
+        "to": ["2026-12-04"],
+        "event_type": ["guardrail_block"],
+        "severity": ["high"],
+        "account_id": ["acct_42"],
+        "limit": ["200"],
+    }
+    assert "harness" not in guard_server.get_requests[-1][1]
+
+    usage_ok = _run_tool(
+        {
+            "action": "usage_adoption",
+            "from_day": "2026-12-01",
+            "to_day": "2026-12-04",
+            "account_id": "acct_42",
+            "model": "claude-opus-4-6",
+            "provider": "anthropic",
+            "harness": "local-operator",
+            "effort": "high",
+            "team": "Platform",
+        }
+    )
+    assert not usage_ok.is_error
+    assert guard_server.get_requests[-1][0] == "/v1/guard/insights/usage"
+    assert guard_server.get_requests[-1][1] == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-12-01"],
+        "to": ["2026-12-04"],
+        "account_id": ["acct_42"],
+        "model_id": ["claude-opus-4-6"],
+        "provider": ["anthropic"],
+        "harness": ["local-operator"],
+        "effort": ["high"],
+        "team_label": ["Platform"],
+    }
+    assert "model" not in guard_server.get_requests[-1][1]
+    assert "team" not in guard_server.get_requests[-1][1]
+
+    traces_ok = _run_tool(
+        {
+            "action": "traces",
+            "from_day": "2026-12-01",
+            "to_day": "2026-12-04",
+            "account_id": "acct_42",
+            "model": "gpt-5.4",
+            "provider": "openai",
+            "harness": "codex",
+            "effort": "medium",
+            "team": "Platform",
+            "limit": 25,
+        }
+    )
+    assert not traces_ok.is_error
+    assert guard_server.get_requests[-1][0] == "/v1/guard/insights/traces"
+    assert guard_server.get_requests[-1][1] == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-12-01"],
+        "to": ["2026-12-04"],
+        "account_id": ["acct_42"],
+        "model_id": ["gpt-5.4"],
+        "provider": ["openai"],
+        "harness": ["codex"],
+        "effort": ["medium"],
+        "team_label": ["Platform"],
+        "limit": ["25"],
+    }
+    assert "model" not in guard_server.get_requests[-1][1]
+    assert "team" not in guard_server.get_requests[-1][1]
+
+    diag_ok = _run_tool(
+        {
+            "action": "diagnostics",
+            "from_day": "2026-12-01",
+            "to_day": "2026-12-04",
+            "account_id": "acct_42",
+            "harness": "local-operator",
+            "team": "Platform",
+        }
+    )
+    assert not diag_ok.is_error
+    assert guard_server.get_requests[-1][0] == "/v1/guard/insights/diagnostics"
+    assert guard_server.get_requests[-1][1] == {
+        "tenant_id": [ORG_A],
+        "from": ["2026-12-01"],
+        "to": ["2026-12-04"],
+        "account_id": ["acct_42"],
+        "harness": ["local-operator"],
+        "team": ["Platform"],
+    }
 
 
 def test_guard_tool_member_my_insights_and_admin_action_refusal(
@@ -2068,6 +2304,165 @@ def test_wave1_m5_m5minor_b1_session_pipeline_retries_provider_error_abort_and_d
         ),
     )
     assert traces_detach == []
+    assert install_id  # keep install_id used cleanly
+
+
+def test_guard_session_pipeline_excludes_guardrail_denials_from_error_count(
+    tmp_path: Path, guard_server: _GuardQ1Q4Server
+) -> None:
+    """Pre-execution guardrail blocks / user denials (FAULT_DENIED) must not increment
+    trace error_count, while genuine tool errors and provider errors still do."""
+
+    from local_operator.harness.loop import FAULT_DENIED
+    from local_operator.harness.types import (
+        FAULT_KEY,
+        AgentEndEvent,
+        AgentStartEvent,
+        Message,
+        ModelSpec,
+        TextContent,
+        ToolExecutionEndEvent,
+        ToolResult,
+    )
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    key_store = _MemoryKeyStore()
+    install_id = _bootstrap_org_consent(tmp_path, guard_server, key_store, tenant_id=ORG_A)
+    team_id = _create_team(tmp_path, "denial-error-team", label="Denial Error Team")
+    team_obj = TeamRegistry(tmp_path).get_team(team_id)
+    assert team_obj is not None
+    WS.WorkScopeStore(tmp_path).set_selected_teams(ACCOUNT, ORG_A, [team_id])
+
+    model = ModelSpec(
+        provider="openai",
+        model_id="gpt-5.4",
+        reasoning_effort="medium",
+    )
+
+    def _run_pipeline_scenario(sid: str, events: list[Any]) -> tuple[Session, list[dict[str, Any]]]:
+        sdir = _make_session_dir(tmp_path, sid)
+        sess = Session(
+            model=model,
+            stream_fn=lambda _req, _sig: iter(()),  # type: ignore[arg-type]
+            tools=[],
+            transcript=Transcript(sdir),
+            system_blocks_provider=lambda: ["stable", "env"],
+            session_id=sid,
+        )
+        sess._config_dir = tmp_path
+        sess.attach_team(team_obj)
+
+        async def _fake_run(*_args: Any, **_kwargs: Any) -> Any:
+            builder = WR.current_active_trace()
+            span = builder.start_span(tr._SpanKind.MODEL_CALL) if builder is not None else None
+            time.sleep(0.002)
+            for ev in events:
+                yield ev
+            if span is not None and builder is not None:
+                builder.end_span(span)
+
+        sess._loop.run = _fake_run  # type: ignore[method-assign]
+        captured_traces: list[dict[str, Any]] = []
+        orig_settle = WR.settle_auto_work_turn
+
+        def _sync_settle(*args: Any, **kwargs: Any) -> int:
+            kwargs["background_flush"] = False
+            kwargs["transport_factory"] = lambda: (guard_server.client(), ACCOUNT)
+            kwargs["key_store"] = key_store
+            before = len(guard_server.traces)
+            n = orig_settle(*args, **kwargs)
+            for batch in guard_server.traces[before:]:
+                captured_traces.extend(batch["payload"]["traces"])
+            return n
+
+        WR.settle_auto_work_turn = _sync_settle  # type: ignore[assignment]
+        try:
+            asyncio.run(sess._run_turn_pipeline([Message.user("hi")]))
+        finally:
+            WR.settle_auto_work_turn = orig_settle  # type: ignore[assignment]
+        return sess, captured_traces
+
+    denied_event = ToolExecutionEndEvent(
+        tool_call_id="tc_denied",
+        tool_name="bash",
+        result=ToolResult(
+            tool_call_id="tc_denied",
+            tool_name="bash",
+            content=[TextContent(text="BLOCKED by guardrail: dangerous command")],
+            is_error=True,
+            details={FAULT_KEY: FAULT_DENIED},
+        ),
+        is_error=True,
+    )
+    tool_err_event = ToolExecutionEndEvent(
+        tool_call_id="tc_tool_err",
+        tool_name="bash",
+        result=ToolResult(
+            tool_call_id="tc_tool_err",
+            tool_name="bash",
+            content=[TextContent(text="exit code 1")],
+            is_error=True,
+            details={"exit_code": 1},
+        ),
+        is_error=True,
+    )
+    tool_ok_event = ToolExecutionEndEvent(
+        tool_call_id="tc_ok",
+        tool_name="read",
+        result=ToolResult(
+            tool_call_id="tc_ok",
+            tool_name="read",
+            content=[TextContent(text="ok")],
+            is_error=False,
+            details={},
+        ),
+        is_error=False,
+    )
+
+    # 1. Pure guardrail block / user denial -> error_count == 0 (still sets guard_refused latch).
+    sess_denied, traces_denied = _run_pipeline_scenario(
+        "sess_guard_denial_only",
+        [
+            AgentStartEvent(),
+            denied_event,
+            AgentEndEvent(messages=[Message.assistant("stopped")]),
+        ],
+    )
+    assert len(traces_denied) == 1
+    assert traces_denied[0]["error_count"] == 0
+    assert traces_denied[0]["tool_call_count"] == 1
+    assert traces_denied[0]["outcome"] == act.TERMINAL_DONE
+    assert sess_denied._todo_terminal_guard_refused is True
+
+    # 2. Guardrail denial + real tool error + successful tool -> only real tool error counted (1).
+    _sess_mixed, traces_mixed = _run_pipeline_scenario(
+        "sess_guard_denial_and_tool_err",
+        [
+            AgentStartEvent(),
+            denied_event,
+            tool_err_event,
+            tool_ok_event,
+            AgentEndEvent(messages=[Message.assistant("done")]),
+        ],
+    )
+    assert len(traces_mixed) == 1
+    assert traces_mixed[0]["error_count"] == 1
+    assert traces_mixed[0]["tool_call_count"] == 3
+    assert traces_mixed[0]["outcome"] == act.TERMINAL_DONE
+
+    # 3. Guardrail denial + provider error -> only provider error counted (1), outcome dropped.
+    _sess_prov, traces_prov = _run_pipeline_scenario(
+        "sess_guard_denial_and_provider_err",
+        [
+            AgentStartEvent(),
+            denied_event,
+            AgentEndEvent(messages=[], error="provider 503 overloaded", aborted=False),
+        ],
+    )
+    assert len(traces_prov) == 1
+    assert traces_prov[0]["error_count"] == 1
+    assert traces_prov[0]["outcome"] == act.TERMINAL_DROPPED
     assert install_id  # keep install_id used cleanly
 
 

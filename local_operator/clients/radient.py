@@ -1726,21 +1726,27 @@ class RadientClient:
         *,
         from_day: str | None = None,
         to_day: str | None = None,
+        account_id: str | None = None,
         model: str | None = None,
         provider: str | None = None,
         harness: str | None = None,
         effort: str | None = None,
         team: str | None = None,
+        workflow_class: str | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/usage``: admin model, harness, and team adoption view (Q2)."""
 
+        # Closed server query grammar (agent-server usageFixedParams): wire keys are
+        # ``model_id`` and ``team_label`` (not ``model``/``team``); unknown keys 400.
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if from_day:
             params["from"] = from_day
         if to_day:
             params["to"] = to_day
+        if account_id:
+            params["account_id"] = account_id
         if model:
-            params["model"] = model
+            params["model_id"] = model
         if provider:
             params["provider"] = provider
         if harness:
@@ -1748,7 +1754,9 @@ class RadientClient:
         if effort:
             params["effort"] = effort
         if team:
-            params["team"] = team
+            params["team_label"] = team
+        if workflow_class:
+            params["workflow_class"] = workflow_class
         return self._guard_call(
             "GET",
             "insights/usage",
@@ -1764,11 +1772,15 @@ class RadientClient:
         to_day: str | None = None,
         event_type: str | None = None,
         severity: str | None = None,
-        harness: str | None = None,
+        guardrail_id: str | None = None,
+        account_id: str | None = None,
         limit: int | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/security-events``: admin credential/guardrail events (Q1)."""
 
+        # Closed server query grammar (agent-server securityEventsFixedParams):
+        # ``harness`` is rejected with HTTP 400 ``guard_invalid_param``; filter by
+        # ``guardrail_id`` / ``account_id`` instead.
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if from_day:
             params["from"] = from_day
@@ -1778,8 +1790,10 @@ class RadientClient:
             params["event_type"] = event_type
         if severity:
             params["severity"] = severity
-        if harness:
-            params["harness"] = harness
+        if guardrail_id:
+            params["guardrail_id"] = guardrail_id
+        if account_id:
+            params["account_id"] = account_id
         if limit is not None:
             params["limit"] = int(limit)
         return self._guard_call(
@@ -1825,27 +1839,38 @@ class RadientClient:
         *,
         from_day: str | None = None,
         to_day: str | None = None,
+        account_id: str | None = None,
         model: str | None = None,
         provider: str | None = None,
         harness: str | None = None,
+        effort: str | None = None,
         team: str | None = None,
+        workflow_class: str | None = None,
         limit: int | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/traces``: admin work-session traces & latency breakdown."""
 
+        # Closed server query grammar (agent-server tracesFixedParams): wire keys are
+        # ``model_id`` and ``team_label`` (not ``model``/``team``); unknown keys 400.
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if from_day:
             params["from"] = from_day
         if to_day:
             params["to"] = to_day
+        if account_id:
+            params["account_id"] = account_id
         if model:
-            params["model"] = model
+            params["model_id"] = model
         if provider:
             params["provider"] = provider
         if harness:
             params["harness"] = harness
+        if effort:
+            params["effort"] = effort
         if team:
-            params["team"] = team
+            params["team_label"] = team
+        if workflow_class:
+            params["workflow_class"] = workflow_class
         if limit is not None:
             params["limit"] = int(limit)
         return self._guard_call(
