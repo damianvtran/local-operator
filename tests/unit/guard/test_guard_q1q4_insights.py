@@ -1136,6 +1136,7 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
         harness="local-operator",
         effort="high",
         team="Platform",
+        workflow_class="coder",
     ) == {"by_harness": []}
     assert client.get_guard_insights_security_events(
         ORG_A,
@@ -1165,6 +1166,7 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
         harness="codex",
         effort="high",
         team="Platform",
+        workflow_class="coder",
         limit=10,
     ) == {"traces": []}
 
@@ -1198,6 +1200,7 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
         "harness": ["local-operator"],
         "effort": ["high"],
         "team_label": ["Platform"],
+        "workflow_class": ["coder"],
     }
     assert "model" not in usage_qs and "team" not in usage_qs
 
@@ -1235,6 +1238,7 @@ def test_radient_client_q1q4_insight_endpoints_wire_paths_and_params(
         "harness": ["codex"],
         "effort": ["high"],
         "team_label": ["Platform"],
+        "workflow_class": ["coder"],
         "limit": ["10"],
     }
     assert "model" not in traces_qs and "team" not in traces_qs

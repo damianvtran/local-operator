@@ -1732,6 +1732,7 @@ class RadientClient:
         harness: str | None = None,
         effort: str | None = None,
         team: str | None = None,
+        workflow_class: str | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/usage``: admin model, harness, and team adoption view (Q2)."""
 
@@ -1754,6 +1755,8 @@ class RadientClient:
             params["effort"] = effort
         if team:
             params["team_label"] = team
+        if workflow_class:
+            params["workflow_class"] = workflow_class
         return self._guard_call(
             "GET",
             "insights/usage",
@@ -1842,6 +1845,7 @@ class RadientClient:
         harness: str | None = None,
         effort: str | None = None,
         team: str | None = None,
+        workflow_class: str | None = None,
         limit: int | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/traces``: admin work-session traces & latency breakdown."""
@@ -1865,6 +1869,8 @@ class RadientClient:
             params["effort"] = effort
         if team:
             params["team_label"] = team
+        if workflow_class:
+            params["workflow_class"] = workflow_class
         if limit is not None:
             params["limit"] = int(limit)
         return self._guard_call(
