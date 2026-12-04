@@ -184,6 +184,46 @@ def test_configure_model_anthropic_spec(mock_credential_manager):
     assert config.temperature is None
 
 
+def test_configure_model_anthropic_and_openai_base_url_env_overrides(
+    mock_credential_manager, monkeypatch
+):
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    assert (
+        configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+        == "https://api.anthropic.com"
+    )
+    assert (
+        configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+        == "https://api.openai.com/v1"
+    )
+
+    # Valid http/https overrides take effect with trailing slash stripped.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:41234/")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1/")
+    assert (
+        configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+        == "http://127.0.0.1:41234"
+    )
+    assert (
+        configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+        == "https://proxy.example.com/v1"
+    )
+
+    # Non-http(s) or malformed strings are strictly ignored; defaults remain intact.
+    for bad in ("file:///etc/passwd", "ftp://proxy.local", "not-a-url", "   ", "http://bad url"):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", bad)
+        monkeypatch.setenv("OPENAI_BASE_URL", bad)
+        assert (
+            configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+
+
 def test_configure_model_kimi_base_url(mock_credential_manager):
     config = configure_model("kimi", "moonshot-v1-8k", mock_credential_manager)
     assert config.spec.base_url == "https://api.moonshot.cn/v1"

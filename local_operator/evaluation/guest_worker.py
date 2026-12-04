@@ -49,7 +49,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -355,6 +355,10 @@ class GuestWorkerConfig(BaseModel):
     mcp_ready_timeout_s: float = Field(default=30.0, gt=0.0)
     recoverable_retry_backoff_s: float = Field(default=15.0, ge=0.0)
     python_executable: str | None = None
+    tool_surface_mode: Literal["stock", "mcp_only"] = "stock"
+    raw_instruction_only: bool = False
+    base_url: str | None = None
+    openai_api: Literal["responses", "chat_completions"] | None = None
 
     @field_validator("instruction", "provider", "model", "cwd", "output_dir", "config_dir")
     @classmethod
@@ -396,7 +400,7 @@ class GuestWorkerConfig(BaseModel):
     def _validate_service_prefix(cls, value: str) -> str:
         return validate_service_prefix(value)
 
-    @field_validator("screenshot_url", "a11y_url")
+    @field_validator("screenshot_url", "a11y_url", "base_url")
     @classmethod
     def _validate_http_endpoint(cls, value: str | None) -> str | None:
         if value is None:
@@ -404,6 +408,10 @@ class GuestWorkerConfig(BaseModel):
         stripped = value.strip()
         if not stripped:
             return None
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+            raise ValueError(
+                f"endpoint URL must not contain whitespace/control chars (got {value!r})"
+            )
         parsed = urllib.parse.urlsplit(stripped)
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
             raise ValueError(f"endpoint URL must use http:// or https:// scheme (got {value!r})")
@@ -435,12 +443,20 @@ def load_config(path: str | Path) -> GuestWorkerConfig:
     return GuestWorkerConfig.model_validate(data)
 
 
-def guest_worker_tool_surface(*, ask_enabled: bool) -> tuple[str, ...]:
+def guest_worker_tool_surface(
+    *,
+    ask_enabled: bool,
+    mode: Literal["stock", "mcp_only"] = "stock",
+) -> tuple[str, ...]:
     """Return the exact ``SessionSpec.tools`` inventory for a guest worker run."""
     mcp_tools = tuple(
         create_mcp_tool_name(DESKTOP_SERVER_NAME, tool_name)
         for tool_name in offered_tool_names(ask_enabled=ask_enabled)
     )
+    if mode == "mcp_only":
+        return mcp_tools
+    if mode != "stock":
+        raise ValueError(f"unsupported tool_surface_mode: {mode!r}")
     return (*GUEST_WORKER_NATIVE_TOOLS, *mcp_tools)
 
 
@@ -551,6 +567,10 @@ def _excluded_credential_env_names(config: GuestWorkerConfig) -> frozenset[str]:
     standard_env = _provider_standard_key_env(config.provider)
     if standard_env:
         excluded.add(standard_env)
+    # Keep bridged SDK proxy URL env vars out of untrusted model/verifier shells.
+    base_url_env = _provider_base_url_env(config.provider)
+    if config.base_url and base_url_env:
+        excluded.add(base_url_env)
     for name in os.environ:
         if is_credential_shaped(name) or is_credential_name(name):
             excluded.add(name)
@@ -569,6 +589,7 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
         "inherit": list(_SHELL_SAFE_INHERIT_VARS),
         "exclude": excluded_creds,
     }
+    effective_openai_api = _effective_openai_api_mode(config)
     if not config_yml.exists():
         # Minimal valid config with strict shell_environment allowlist so
         # ConfigManager never falls back to ambient defaults and bash/eval
@@ -583,6 +604,8 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
             values["compaction"] = {
                 "threshold_tokens": int(config.compaction_threshold_tokens),
             }
+        if effective_openai_api is not None:
+            values["providers"] = {"openai": {"api": effective_openai_api}}
         doc: dict[str, Any] = {"values": values}
         config_yml.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     else:
@@ -613,6 +636,20 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
                 if type(existing_threshold) is not int or existing_threshold != threshold:
                     compaction_block["threshold_tokens"] = threshold
                     changed = True
+            if effective_openai_api is not None:
+                providers_block = values.get("providers")
+                if not isinstance(providers_block, dict):
+                    providers_block = {}
+                    values["providers"] = providers_block
+                    changed = True
+                openai_block = providers_block.get("openai")
+                if not isinstance(openai_block, dict):
+                    openai_block = {}
+                    providers_block["openai"] = openai_block
+                    changed = True
+                if openai_block.get("api") != effective_openai_api:
+                    openai_block["api"] = effective_openai_api
+                    changed = True
             if changed:
                 config_yml.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
 
@@ -626,6 +663,8 @@ def _seed_config_dir(config: GuestWorkerConfig, config_dir: Path) -> DesktopMcpD
 
 def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
     """Build the generic, benchmark-agnostic desktop-agent kickoff prompt."""
+    if config.raw_instruction_only:
+        return config.instruction
     actions_tool = create_mcp_tool_name(DESKTOP_SERVER_NAME, DESKTOP_ACTIONS_TOOL)
     inspect_tool = create_mcp_tool_name(DESKTOP_SERVER_NAME, DESKTOP_INSPECT_REGION_TOOL)
     ui_tree_tool = create_mcp_tool_name(DESKTOP_SERVER_NAME, DESKTOP_UI_TREE_TOOL)
@@ -818,6 +857,43 @@ def _provider_standard_key_env(provider: str) -> str | None:
         if detail.id == provider and detail.requiredCredentials:
             return str(detail.requiredCredentials[0])
     return None
+
+
+def _provider_base_url_env(provider: str) -> str | None:
+    """Return the SDK base-URL env var for ``provider``, if supported."""
+    from local_operator.providers.registry import credential_provider_id
+
+    canonical = credential_provider_id(provider)
+    if canonical == "anthropic":
+        return "ANTHROPIC_BASE_URL"
+    if canonical == "openai":
+        return "OPENAI_BASE_URL"
+    return None
+
+
+def _effective_openai_api_mode(
+    config: GuestWorkerConfig,
+) -> Literal["responses", "chat_completions"] | None:
+    """Resolve explicit or proxy-implied OpenAI API wire mode for config seeding."""
+    if config.openai_api is not None:
+        return config.openai_api
+    from local_operator.providers.registry import credential_provider_id
+
+    if credential_provider_id(config.provider) == "openai" and config.base_url:
+        return "responses"
+    return None
+
+
+def _bridge_provider_base_url(config: GuestWorkerConfig) -> tuple[str | None, str | None]:
+    """Bridge ``config.base_url`` onto ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL``."""
+    if not config.base_url:
+        return None, None
+    env_name = _provider_base_url_env(config.provider)
+    if not env_name:
+        raise ValueError(f"base_url override is not supported for provider {config.provider!r}")
+    previous = os.environ.get(env_name)
+    os.environ[env_name] = config.base_url.rstrip("/")
+    return env_name, previous
 
 
 def _bridge_provider_api_key(config: GuestWorkerConfig) -> tuple[str | None, str | None]:
@@ -1510,6 +1586,8 @@ async def run_guest_worker(
 
     bridged_env_name: str | None = None
     bridged_env_prev: str | None = None
+    bridged_base_url_env_name: str | None = None
+    bridged_base_url_env_prev: str | None = None
     secrets = _collect_secret_values(config.api_key_env)
 
     event_rows: list[dict[str, Any]] = []
@@ -1542,11 +1620,15 @@ async def run_guest_worker(
 
     try:
         bridged_env_name, bridged_env_prev = _bridge_provider_api_key(config)
+        bridged_base_url_env_name, bridged_base_url_env_prev = _bridge_provider_base_url(config)
         secrets = _collect_secret_values(config.api_key_env)
         excluded_creds = _excluded_credential_env_names(config)
         _seed_config_dir(config, config_dir)
 
-        tool_surface = guest_worker_tool_surface(ask_enabled=bool(config.ask_dir))
+        tool_surface = guest_worker_tool_surface(
+            ask_enabled=bool(config.ask_dir),
+            mode=config.tool_surface_mode,
+        )
         spec = SessionSpec(
             hosting=config.provider,
             model=config.model,
@@ -1921,6 +2003,7 @@ async def run_guest_worker(
             # Always clean sensitive files and restore bridged env vars even if
             # artifact persistence raised an I/O error.
             _cleanup_sensitive_files(config_dir)
+            _restore_bridged_env(bridged_base_url_env_name, bridged_base_url_env_prev)
             _restore_bridged_env(bridged_env_name, bridged_env_prev)
 
     return scrub_object(outcome, secrets)

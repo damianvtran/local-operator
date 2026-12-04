@@ -28,6 +28,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
@@ -3527,6 +3528,14 @@ def configure_model(
         base_url = env_config.radient_api_base_url
         if base_url:
             spec = spec.model_copy(update={"base_url": base_url})
+    elif canonical == "anthropic":
+        override_url = _validated_http_base_url(os.environ.get("ANTHROPIC_BASE_URL"))
+        if override_url:
+            spec = spec.model_copy(update={"base_url": override_url})
+    elif canonical == "openai":
+        override_url = _validated_http_base_url(os.environ.get("OPENAI_BASE_URL"))
+        if override_url:
+            spec = spec.model_copy(update={"base_url": override_url})
 
     # Adopting a spec is the FIRST moment a process knows it is a test surface,
     # and it is earlier than any stream (the wire client is built per request,
@@ -3566,6 +3575,24 @@ def configure_model(
         seed=seed,
         spec=spec,
     )
+
+
+def _validated_http_base_url(raw: str | None) -> str | None:
+    """Return a stripped ``http(s)`` base URL without trailing slash, or ``None``.
+
+    Used for ``ANTHROPIC_BASE_URL`` / ``OPENAI_BASE_URL`` SDK overrides so
+    malformed or non-HTTP(S) env values are ignored rather than altering
+    default :class:`ModelSpec` endpoints.
+    """
+    if not raw:
+        return None
+    stripped = raw.strip()
+    if not stripped or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        return None
+    parsed = urllib.parse.urlsplit(stripped)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return stripped.rstrip("/")
 
 
 OPENAI_USE_MAX_CONTEXT_WINDOW = True
