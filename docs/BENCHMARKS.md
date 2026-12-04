@@ -4,9 +4,12 @@ Measurable evidence for the harness's fixed cost and its per-task workload.
 Run these with a real provider key; they hit the live API.
 
 This document measures the *harness*. For the external computer-use benchmark
-— the OSWorld 2.0 apparatus, its sandbox, its evidence rules, and what has and
-has not been measured there — see
-[`docs/benchmarks/osworld_2/README.md`](benchmarks/osworld_2/README.md).
+— the OSWorld 2.0/2.1 apparatus, its sandbox, and its evidence rules — see
+[`docs/benchmarks/osworld_2/README.md`](benchmarks/osworld_2/README.md). For
+the completed **82/82** OSWorld 2.1 multi-model offline benchmark results
+(Pareto cost-accuracy charts, official XLANG leaderboard comparison, and full
+per-task data), see
+[`docs/benchmarks/osworld_2/RESULTS_V21_OFFLINE82_2026_12.md`](benchmarks/osworld_2/RESULTS_V21_OFFLINE82_2026_12.md).
 
 ## Automation pipeline cost (`benchmarks/automation_pipeline`)
 
