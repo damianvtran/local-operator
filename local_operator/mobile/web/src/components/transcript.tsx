@@ -55,7 +55,9 @@ import {
 	composeCondensedEntries,
 	isCalmAskTool,
 	probeNewestTurn,
+	stepPendingClock,
 	type CondenseEntry,
+	type PendingTurnClock,
 } from "../lib/condense-view";
 import { CalmReceiptBar, InlineChevron, PendingTurnBar, TurnBar } from "./condense-rows";
 import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
@@ -595,6 +597,52 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 	}
 }
 
+function CondensedRows({
+	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
+}: {
+	items: readonly CondenseEntry[];
+	liveTextIds: ReadonlySet<string>;
+	pid: string;
+	overlayFor: (entry: TranscriptEntry) => readonly AssistantPart[] | undefined;
+	supplements: Record<string, SupplementBeat>;
+	supplementLive: (beat: SupplementBeat) => boolean;
+	openRuns: ReadonlySet<string>;
+	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => void;
+	activeFallbackElapsedS?: number | null;
+	/** The pending bar's clock, for the ONE grouped bar that replaced it (`stepPendingClock`). */
+	pendingSeed?: { key: string; elapsedS: number } | null;
+	insideGroup?: boolean;
+}) {
+	return items.map((item) => {
+		if (item.kind === "row") {
+			const beat = supplements[item.entry.id];
+			const showBeat = beat && item.entry.kind === "assistant" && !item.condensed;
+			return <RowBoundary key={item.key}>
+				<div data-completion-anchor={item.entry.id} data-completion-complete={item.entry.final && item.entry.text_complete === true ? "true" : "false"}>
+					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
+				</div>
+				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
+			</RowBoundary>;
+		}
+		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
+			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} insideGroup />;
+		const seeded = pendingSeed !== null && pendingSeed.key === item.key;
+		return (
+			<TurnBar
+				key={item.key}
+				entry={item}
+				pid={pid}
+				open={openRuns.has(item.segment.key)}
+				activeFallbackElapsedS={seeded ? Math.max(activeFallbackElapsedS ?? 0, pendingSeed.elapsedS) : activeFallbackElapsedS}
+				inheritsPendingClock={seeded}
+				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
+			>
+				{children}
+			</TurnBar>
+		);
+	});
+}
+
 /** The row for one command that is in flight — what the user just sent.
  *
  * It exists because the receipt is not instant: before it, the user's words were
@@ -613,52 +661,10 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
  * the caption. The edge is the settled row's own, so reconciliation is the
  * caption leaving, not a box changing.
  *
- * It carries NO spinner and no shimmer. `WorkingLine` is this surface's ONE
- * in-progress animation (D25), and a second one per row is exactly the
- * competing-patterns defect that rule exists for — so the pending state is said
- * in words and ink, not in motion. */
-function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, insideGroup = false,
-}: {
-	items: readonly CondenseEntry[];
-	liveTextIds: ReadonlySet<string>;
-	pid: string;
-	overlayFor: (entry: TranscriptEntry) => readonly AssistantPart[] | undefined;
-	supplements: Record<string, SupplementBeat>;
-	supplementLive: (beat: SupplementBeat) => boolean;
-	openRuns: ReadonlySet<string>;
-	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => void;
-	activeFallbackElapsedS?: number | null;
-	insideGroup?: boolean;
-}) {
-	return items.map((item) => {
-		if (item.kind === "row") {
-			const beat = supplements[item.entry.id];
-			const showBeat = beat && item.entry.kind === "assistant" && !item.condensed;
-			return <RowBoundary key={item.key}>
-				<div data-completion-anchor={item.entry.id} data-completion-complete={item.entry.final && item.entry.text_complete === true ? "true" : "false"}>
-					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
-				</div>
-				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
-			</RowBoundary>;
-		}
-		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
-			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} insideGroup />;
-		return (
-			<TurnBar
-				key={item.key}
-				entry={item}
-				pid={pid}
-				open={openRuns.has(item.segment.key)}
-				activeFallbackElapsedS={activeFallbackElapsedS}
-				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
-			>
-				{children}
-			</TurnBar>
-		);
-	});
-}
-
+ * It carries NO spinner and no shimmer. The turn bar (`PendingTurnBar`, then
+ * the grouped bar) is a live main-session turn's ONE in-progress animation, and
+ * a second one per row is exactly the competing-patterns defect that rule exists
+ * for — so the pending state is said in words and ink, not in motion. */
 function PendingEchoRow({ echo, streaming }: { echo: PendingEcho; streaming: boolean }) {
 	const count = echo.imageCount;
 	const attachments = count > 0 ? (
@@ -1048,8 +1054,9 @@ export function Transcript({
 		() => new Map(),
 	);
 	const heldRowsRef = useRef<import("../lib/condense-rows").Row[]>([]);
-	/* The pre-first-row bar's clock, per turn opener (see `showThinkingBar`). */
-	const thinkingClockRef = useRef<{ turn: string; startMs: number; handoffS: number | null } | null>(null);
+	/* The pre-first-row bar's clock and its one-shot hand-off latch, per turn
+	   opener (see `stepPendingClock`). */
+	const thinkingClockRef = useRef<PendingTurnClock | null>(null);
 	const watchedRunRef = useRef<string | null>(null);
 	const [watchedRunId, setWatchedRunId] = useState<string | null>(null);
 	const latchSeenRef = useRef<{ seen: boolean; tailId: string | null }>({ seen: false, tailId: null });
@@ -1341,34 +1348,28 @@ export function Transcript({
 	   nothing after it that can carry liveness shows the turn bar's own first
 	   state (`PendingTurnBar`); the moment a tool/text row exists the real bar (or
 	   the text) takes over in the same slot, and exactly one of them is mounted -
-	   never both. It yields to a pending approval/ask and to an outage
-	   (`activeBlocked`, the same gate that stills the grouped bar), and to any
-	   active grouped bar (e.g. above a delivered steer row). */
+	   never both. It yields to any active grouped bar (e.g. above a delivered
+	   steer row). It does NOT yield to an outage or a pending approval/ask: the
+	   grouped bar stays mounted and stilled there, so this one does too (same
+	   box, shimmer stopped, clock hidden). Unmounting it dropped 52 px out of the
+	   column and brought them back on reconnect, which moved the user's bubble. */
 	const newestTurn = liveThinkingBar ? probeNewestTurn(condensed.entries) : null;
-	const showThinkingBar =
-		newestTurn !== null && !newestTurn.hasCarrier && streaming && !activeBlocked && !condensed.hasActiveToolGroup;
-	/* The clock must survive the handoff. The grouped bar seeds its own clock from
-	   the projection's PHASE age, which restarts at the first tool, so without
-	   this a bar reading 18 s would become one reading 2 s. The start is held per
-	   turn opener (an outage or approval that hides the bar mid-wait keeps it), and
-	   the elapsed at the handoff is frozen once and fed to the grouped bar as the
-	   seed it already understands. Idempotent writes only: a re-render or a strict
-	   double render cannot move it. */
-	let handoffSeedS = 0;
-	if (newestTurn !== null) {
-		const clock = thinkingClockRef.current;
-		if (showThinkingBar && clock?.turn !== newestTurn.turnKey) {
-			const phaseAgeS = activeFallbackElapsedS !== null && Number.isFinite(activeFallbackElapsedS) && activeFallbackElapsedS > 0
-				? activeFallbackElapsedS : 0;
-			thinkingClockRef.current = { turn: newestTurn.turnKey, startMs: Date.now() - Math.round(phaseAgeS * 1000), handoffS: null };
-		} else if (clock !== null && clock.turn === newestTurn.turnKey && newestTurn.hasCarrier && streaming) {
-			clock.handoffS ??= Math.max(0, Math.floor((Date.now() - clock.startMs) / 1000));
-			handoffSeedS = clock.handoffS;
-		}
-	}
-	const barFallbackElapsedS = handoffSeedS > 0
-		? Math.max(activeFallbackElapsedS ?? 0, handoffSeedS)
-		: activeFallbackElapsedS;
+	const showThinkingBar = newestTurn !== null && !newestTurn.hasCarrier && streaming && !condensed.hasActiveToolGroup;
+	/* The clock must survive the handoff, to the ONE bar that replaces the pending
+	   bar and to no other: see `stepPendingClock` for the latch and when it is
+	   spent. Idempotent writes only: a re-render or a strict double render cannot
+	   move it. */
+	const pendingStep = stepPendingClock(thinkingClockRef.current, {
+		newest: newestTurn,
+		showBar: showThinkingBar,
+		streaming,
+		blocked: activeBlocked,
+		phaseAgeS: activeFallbackElapsedS !== null && Number.isFinite(activeFallbackElapsedS) ? activeFallbackElapsedS : 0,
+		nowMs: Date.now(),
+		entries: condensed.entries,
+	});
+	thinkingClockRef.current = pendingStep.clock;
+	const pendingSeed = pendingStep.seed;
 	const visibleItems = condensed.entries.slice(-windowSize);
 	const hiddenCount = Math.max(0, condensed.entries.length - visibleItems.length);
 	const groupsByFirstId = new Map(groups.map((group) => [group.rowIds[0], group]));
@@ -1955,9 +1956,9 @@ export function Transcript({
 						</RowBoundary>;
 					}
 					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={barFallbackElapsedS} />;
+						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} />;
 				})}
-				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} /> : null}
+				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} stilled={activeBlocked} /> : null}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
 				{/* After the last projected row, because that is where the session will
 				    write them. */}

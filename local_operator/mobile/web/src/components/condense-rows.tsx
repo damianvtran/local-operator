@@ -279,8 +279,26 @@ function useLiveElapsed({
  * real bar takes over - it trails the label and the clock, so nothing that is
  * already on screen moves at the handoff. The transcript mounts at most one of
  * the two (`probeNewestTurn`), never both.
+ *
+ * `stilled` (an outage, or a pending approval/ask) is the grouped bar's own
+ * blocked state: the shimmer stops and the clock is hidden, but the bar STAYS
+ * MOUNTED in the same box. Unmounting it pulled 52 px out of the column and put
+ * them back on reconnect, which moved the user's bubble twice and left nothing on
+ * screen to say the turn was still there. The clock keeps counting underneath so
+ * it resumes on the true age rather than restarting.
+ *
+ * The region is a polite live region so `Thinking` is announced once, and the
+ * ticking clock is `aria-hidden`: a once-a-second value inside a live region is
+ * read out every tick. (The grouped bar is a plain button with no live region,
+ * so its clock never had this problem.)
  */
-export function PendingTurnBar({ startedAtMs }: { startedAtMs: number }) {
+export function PendingTurnBar({
+	startedAtMs,
+	stilled = false,
+}: {
+	startedAtMs: number;
+	stilled?: boolean;
+}) {
 	const liveElapsedS = useLiveElapsed({
 		trackElapsed: true,
 		reportedStart: startedAtMs,
@@ -288,16 +306,18 @@ export function PendingTurnBar({ startedAtMs }: { startedAtMs: number }) {
 		fallbackS: 0,
 	});
 	const header = buildThinkingHeader();
-	const showElapsed = liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
+	const showElapsed = !stilled && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
 	return (
 		<div
 			role="status"
 			data-pending-turn-bar=""
+			data-pending-turn-stilled={stilled ? "true" : undefined}
 			className="flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal select-none"
 		>
-			<IntentShimmer text={header.text} active thinkingGap className="min-w-0" />
+			<IntentShimmer text={header.text} active={!stilled} thinkingGap className="min-w-0" />
 			{showElapsed ? (
 				<span
+					aria-hidden="true"
 					data-tool-group-elapsed=""
 					className="lo-tool-group-elapsed shrink-0 text-meta text-ink-dim tabular-nums"
 				>
@@ -314,6 +334,7 @@ export function TurnBar({
 	open,
 	onToggle,
 	activeFallbackElapsedS = null,
+	inheritsPendingClock = false,
 	children,
 }: {
 	entry: Extract<CondenseEntry, { kind: "turn" }>;
@@ -322,6 +343,13 @@ export function TurnBar({
 	onToggle: () => void;
 	/** Optional live activity age (seconds) from the projection for rejoin seeding. */
 	activeFallbackElapsedS?: number | null;
+	/**
+	 * This bar replaced the `PendingTurnBar` in place and was seeded with its
+	 * clock (`stepPendingClock`). Read once at mount: the clock was already on
+	 * screen, so it must not replay the 180 ms fade-in a first-appearing clock
+	 * gets.
+	 */
+	inheritsPendingClock?: boolean;
 	children: ReactNode;
 }) {
 	const { segment } = entry;
@@ -345,6 +373,12 @@ export function TurnBar({
 
 	const liveElapsedS = useLiveElapsed({ trackElapsed, reportedStart, reportedWorkedS, fallbackS });
 	const showElapsed = trackElapsed && liveElapsedS >= LIVE_ELAPSED_THRESHOLD_S;
+	// Decided at mount and never revisited: toggling the animation class on a span
+	// that is already visible would restart the fade. Only a clock that arrives
+	// already past the threshold was on screen before this bar existed.
+	const [elapsedAlreadyShown] = useState(
+		() => inheritsPendingClock && fallbackS >= LIVE_ELAPSED_THRESHOLD_S,
+	);
 	const elapsedText = showElapsed ? formatCompactDuration(liveElapsedS) : "";
 
 	const group = segment.facts.group;
@@ -399,7 +433,10 @@ export function TurnBar({
 				{showElapsed ? (
 					<span
 						data-tool-group-elapsed=""
-						className="lo-tool-group-elapsed shrink-0 text-meta text-ink-dim tabular-nums"
+						className={cn(
+							"shrink-0 text-meta text-ink-dim tabular-nums",
+							!elapsedAlreadyShown && "lo-tool-group-elapsed",
+						)}
 					>
 						{elapsedText}
 					</span>
