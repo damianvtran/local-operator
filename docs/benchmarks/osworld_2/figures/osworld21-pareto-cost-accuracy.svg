@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">OSWorld 2.1: Cost vs. Binary Accuracy Pareto Frontier</title>
+<desc id="desc">Log-scale average model cost per task (USD) versus binary completion accuracy (%) comparing local-operator complete 82/82 v2.1 offline arms against cost-disclosed official leaderboard entries.</desc>
+<rect x="0.5" y="0.5" width="959" height="599" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="12"/>
+<text x="32.00" y="36.00" dy="0.35em" text-anchor="start" font-size="23" font-weight="bold" fill="#0f172a">OSWorld 2.1: Cost vs. Binary Accuracy (Pareto Frontier)</text>
+<text x="32.00" y="64.00" dy="0.35em" text-anchor="start" font-size="13.5" font-weight="normal" fill="#475569">local-operator complete 82/82 v2.1 offline arms vs. cost-disclosed official rows (XLANG snapshot 2026-12-01)</text>
+<line x1="32.00" y1="84.00" x2="928.00" y2="84.00" stroke="#e2e8f0" stroke-width="1"/>
+<rect x="32.00" y="96.00" width="438.00" height="32.00" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="251.00" y="112.00" dy="0.35em" text-anchor="middle" font-size="11.8" font-weight="bold" fill="#0f766e">DeepSeek-V4.1-Flash: 60× lower cost vs GPT-5.6 Sol max (+3.61 pp binary)</text>
+<rect x="484.00" y="96.00" width="444.00" height="32.00" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="706.00" y="112.00" dy="0.35em" text-anchor="middle" font-size="11.8" font-weight="bold" fill="#0f766e">Kimi K3.1 Pro: 5.0× lower cost vs Sai w/ Claude Opus 5 ($2.86 vs $14.34/task)</text>
+<rect x="88.00" y="148.00" width="838.00" height="332.00" rx="0" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="100.00" y="164.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" font-style="italic" fill="#0f766e">↖ Better: lower cost &amp; higher accuracy</text>
+<line x1="88.00" y1="480.00" x2="926.00" y2="480.00" stroke="#cbd5e1" stroke-width="1"/>
+<text x="78.00" y="480.00" dy="0.35em" text-anchor="end" font-size="11.5" font-weight="normal" fill="#475569">0%</text>
+<line x1="88.00" y1="413.60" x2="926.00" y2="413.60" stroke="#e2e8f0" stroke-width="1"/>
+<text x="78.00" y="413.60" dy="0.35em" text-anchor="end" font-size="11.5" font-weight="normal" fill="#475569">10%</text>
+<line x1="88.00" y1="347.20" x2="926.00" y2="347.20" stroke="#e2e8f0" stroke-width="1"/>
+<text x="78.00" y="347.20" dy="0.35em" text-anchor="end" font-size="11.5" font-weight="normal" fill="#475569">20%</text>
+<line x1="88.00" y1="280.80" x2="926.00" y2="280.80" stroke="#e2e8f0" stroke-width="1"/>
+<text x="78.00" y="280.80" dy="0.35em" text-anchor="end" font-size="11.5" font-weight="normal" fill="#475569">30%</text>
+<line x1="88.00" y1="214.40" x2="926.00" y2="214.40" stroke="#e2e8f0" stroke-width="1"/>
+<text x="78.00" y="214.40" dy="0.35em" text-anchor="end" font-size="11.5" font-weight="normal" fill="#475569">40%</text>
+<line x1="88.00" y1="148.00" x2="926.00" y2="148.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="78.00" y="148.00" dy="0.35em" text-anchor="end" font-size="11.5" font-weight="normal" fill="#475569">50%</text>
+<line x1="143.03" y1="148.00" x2="143.03" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="143.03" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$0.20</text>
+<line x1="284.39" y1="148.00" x2="284.39" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="284.39" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$0.50</text>
+<line x1="391.32" y1="148.00" x2="391.32" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="391.32" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$1</text>
+<line x1="498.26" y1="148.00" x2="498.26" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="498.26" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$2</text>
+<line x1="639.62" y1="148.00" x2="639.62" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="639.62" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$5</text>
+<line x1="746.55" y1="148.00" x2="746.55" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="746.55" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$10</text>
+<line x1="853.49" y1="148.00" x2="853.49" y2="480.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="853.49" y="497.00" dy="0.35em" text-anchor="middle" font-size="11.5" font-weight="normal" fill="#475569">$20</text>
+<text x="507.00" y="522.00" dy="0.35em" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#475569">Average Model Cost per Task (USD, log scale)</text>
+<text x="28.00" y="314.00" dy="0.35em" text-anchor="middle" font-size="12.5" font-weight="bold" fill="#475569" transform="rotate(-90.00 28.00 314.00)">Binary Completion Accuracy (%)</text>
+<polyline points="162.63,269.45 553.38,229.01 802.17,203.31" fill="none" stroke="#0f766e" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6 5" opacity="0.72"/>
+<text x="346.01" y="237.23" dy="0.35em" text-anchor="middle" font-size="10.5" font-weight="normal" font-style="italic" fill="#0f766e" transform="rotate(-5.91 346.01 237.23)">Cost-disclosed Pareto frontier</text>
+<polyline points="415.83,457.36 520.15,431.40 627.52,363.40 717.52,347.20 752.09,316.46 794.20,293.42" fill="none" stroke="#d97706" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" opacity="0.92"/>
+<rect x="412.23" y="453.76" width="7.20" height="7.20" rx="1.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<rect x="516.55" y="427.80" width="7.20" height="7.20" rx="1.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<rect x="623.92" y="359.80" width="7.20" height="7.20" rx="1.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<rect x="713.92" y="343.60" width="7.20" height="7.20" rx="1.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<rect x="748.49" y="312.86" width="7.20" height="7.20" rx="1.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<rect x="789.60" y="288.82" width="9.20" height="9.20" rx="1.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>
+<text x="406.83" y="457.36" dy="0.35em" text-anchor="end" font-size="10.5" font-weight="normal" fill="#b45309">none ($1.17)</text>
+<text x="529.15" y="437.40" dy="0.35em" text-anchor="start" font-size="10.5" font-weight="normal" fill="#b45309">low ($2.30)</text>
+<text x="618.52" y="354.40" dy="0.35em" text-anchor="end" font-size="10.5" font-weight="normal" fill="#b45309">medium ($4.62)</text>
+<text x="726.52" y="354.20" dy="0.35em" text-anchor="start" font-size="10.5" font-weight="normal" fill="#b45309">high ($8.28)</text>
+<text x="742.09" y="311.46" dy="0.35em" text-anchor="end" font-size="10.5" font-weight="normal" fill="#b45309">xhigh ($10.37)</text>
+<text x="805.20" y="283.42" dy="0.35em" text-anchor="start" font-size="11.5" font-weight="bold" fill="#b45309">GPT-5.6 Sol (max)</text>
+<text x="805.20" y="298.42" dy="0.35em" text-anchor="start" font-size="10.5" font-weight="normal" fill="#b45309">$13.62 · 28.10%</text>
+<text x="805.20" y="312.42" dy="0.35em" text-anchor="start" font-size="9.8" font-weight="normal" fill="#64748b">v2026.08.08 offline</text>
+<text x="650.00" y="412.00" dy="0.35em" text-anchor="middle" font-size="10.8" font-weight="normal" font-style="italic" fill="#b45309">GPT-5.6 Sol reasoning sweep</text>
+<line x1="559.14" y1="269.45" x2="527.89" y2="224.63" stroke="#0284c7" stroke-width="1.4" stroke-dasharray="3 3" opacity="0.85"/>
+<circle cx="802.17" cy="203.31" r="7.00" fill="#4f46e5" stroke="#ffffff" stroke-width="2"/>
+<line x1="802.17" y1="195.31" x2="802.17" y2="185.31" stroke="#4f46e5" stroke-width="1.1" opacity="0.7"/>
+<text x="914.00" y="167.31" dy="0.35em" text-anchor="end" font-size="11.8" font-weight="bold" fill="#4f46e5">Sai w/ Claude Opus 5</text>
+<text x="914.00" y="182.31" dy="0.35em" text-anchor="end" font-size="10.3" font-weight="normal" fill="#475569">$14.34/task · 41.67% (v2.1 full, 108)</text>
+<circle cx="162.63" cy="269.45" r="10.50" fill="#0f766e" opacity="0.14"/>
+<circle cx="162.63" cy="269.45" r="6.80" fill="#0f766e" stroke="#ffffff" stroke-width="2"/>
+<circle cx="553.38" cy="229.01" r="10.50" fill="#0f766e" opacity="0.14"/>
+<circle cx="553.38" cy="229.01" r="6.80" fill="#0f766e" stroke="#ffffff" stroke-width="2"/>
+<circle cx="559.14" cy="269.45" r="10.50" fill="#0f766e" opacity="0.14"/>
+<circle cx="559.14" cy="269.45" r="6.80" fill="#0f766e" stroke="#ffffff" stroke-width="2"/>
+<polygon points="527.89,217.83 534.69,224.63 527.89,231.43 521.09,224.63" fill="#ffffff" stroke="#0284c7" stroke-width="2.2"/>
+<line x1="162.63" y1="260.45" x2="172.63" y2="243.45" stroke="#0f766e" stroke-width="1.1" opacity="0.65"/>
+<text x="106.00" y="220.45" dy="0.35em" text-anchor="start" font-size="12" font-weight="bold" fill="#0f172a">local-operator · DeepSeek-V4.1-Flash-1017</text>
+<text x="106.00" y="236.45" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#0f766e">$0.23/task · 31.71% (26/82 strict)</text>
+<line x1="521.89" y1="218.63" x2="505.89" y2="202.63" stroke="#0284c7" stroke-width="1.1" opacity="0.75"/>
+<text x="501.89" y="190.63" dy="0.35em" text-anchor="end" font-size="10.8" font-weight="bold" fill="#0284c7">MuseSpark 1.3 completed-only (65/82 diag.)</text>
+<text x="501.89" y="205.63" dy="0.35em" text-anchor="end" font-size="10.0" font-weight="normal" fill="#64748b">$2.42 subset mean · 38.46% (non-headline)</text>
+<text x="578.00" y="236.01" dy="0.35em" text-anchor="start" font-size="11.8" font-weight="bold" fill="#0f172a">local-operator · Kimi K3.1 Pro</text>
+<text x="578.00" y="250.01" dy="0.35em" text-anchor="start" font-size="10.6" font-weight="bold" fill="#0f766e">$2.86/task · 37.80% (31/82 strict)</text>
+<text x="578.00" y="263.51" dy="0.35em" text-anchor="start" font-size="9.8" font-weight="normal" fill="#64748b">5.0× lower cost vs Sai</text>
+<line x1="550.14" y1="272.45" x2="539.14" y2="279.45" stroke="#0f766e" stroke-width="1.1" opacity="0.6"/>
+<text x="535.14" y="279.45" dy="0.35em" text-anchor="end" font-size="11.4" font-weight="bold" fill="#0f172a">local-operator · MuseSpark 1.3 ($6 cap)</text>
+<text x="535.14" y="294.45" dy="0.35em" text-anchor="end" font-size="10.2" font-weight="normal" fill="#475569">$2.97/task · 31.71% (26/82; 11 caps)</text>
+<line x1="162.63" y1="280.45" x2="162.63" y2="358.00" stroke="#0f766e" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.65"/>
+<line x1="162.63" y1="358.00" x2="200.00" y2="358.00" stroke="#0f766e" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.65"/>
+<rect x="200.00" y="341.00" width="290.00" height="34.00" rx="6" fill="#ffffff" stroke="#99f6e4" stroke-width="1.2"/>
+<text x="345.00" y="354.00" dy="0.35em" text-anchor="middle" font-size="10.8" font-weight="bold" fill="#0f766e">← 60× lower cost vs GPT-5.6 Sol max →</text>
+<text x="345.00" y="368.00" dy="0.35em" text-anchor="middle" font-size="9.8" font-weight="normal" fill="#475569">$0.23 vs $13.62/task  ·  +3.61 pp binary</text>
+<circle cx="42.00" cy="547.00" r="5.20" fill="#0f766e" stroke="#ffffff" stroke-width="1"/>
+<text x="53.00" y="547.00" dy="0.35em" text-anchor="start" font-size="11.5" font-weight="bold" fill="#0f172a">local-operator (v2.1 offline, 82/82)</text>
+<polygon points="282.00,541.50 287.50,547.00 282.00,552.50 276.50,547.00" fill="#ffffff" stroke="#0284c7" stroke-width="2"/>
+<text x="294.00" y="547.00" dy="0.35em" text-anchor="start" font-size="11.5" font-weight="normal" fill="#475569">Completed-only diagnostic (not headline)</text>
+<circle cx="534.00" cy="547.00" r="5.20" fill="#4f46e5" stroke="#ffffff" stroke-width="1"/>
+<text x="545.00" y="547.00" dy="0.35em" text-anchor="start" font-size="11.5" font-weight="normal" fill="#475569">Sai w/ Opus 5 (v2.1 full, 108)</text>
+<rect x="724.00" y="542.50" width="9.00" height="9.00" rx="1.5" fill="#d97706"/>
+<text x="738.00" y="547.00" dy="0.35em" text-anchor="start" font-size="11.5" font-weight="normal" fill="#475569">GPT-5.6 Sol (v2026.08.08 offline)</text>
+<line x1="32.00" y1="568.00" x2="928.00" y2="568.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="32.00" y="584.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="normal" fill="#64748b">Splits differ (v2.1 offline 82 vs v2.1 full 108 vs v2026.08.08 offline 82). Cost-undisclosed rows (e.g., Claude Opus 5) appear in the companion bar chart.</text>
+</svg>

@@ -27,6 +27,16 @@ main16 diagnostic from proposed, not-yet-run main17 work. See the
 [2026-11-20 o37 baseline](BASELINE_V21_O37_2026_11_20.md) for the completed
 77-attempt offline wave, its exact denominator and limits on comparison.
 
+**Completed OSWorld 2.1 offline-82 benchmark results (2026-12):** See
+[`RESULTS_V21_OFFLINE82_2026_12.md`](RESULTS_V21_OFFLINE82_2026_12.md) and the
+sealed primary dataset [`results_v21_offline82_2026_12.json`](results_v21_offline82_2026_12.json)
+for complete **82/82** (zero-exclusion, 246 total scored episodes) results across
+three open-weight models on stock target-resident `local-operator`:
+
+- **`Kimi K3.1 Pro` (`v0.117.13`, single clean pass, 0 transport/413/VM provisioning errors — no infra replay wave required):** **37.80%** strict binary (31/82) and **68.19%** mean partial at **$2.86/task** logged mean (**92.85%** cache hit; `<= $2.98/task` worst-case upper bound crediting the full `$10` cap to `task_048` `missing_outcome`, plus 1 upstream OpenRouter HTTP 429 on `task_019`) — surpassing official `Claude Opus 5 (medium)` (37.18% / 66.25%) on the same `v2.1 offline` split at **5.0× lower cost** (`>= 4.8×` upper-bound) than `Sai w/ Claude Opus 5` ($14.34/task, `v2.1 full`).
+- **`DeepSeek-V4.1-Flash-1017` (`v0.117.10`):** **31.71%** strict binary (26/82) and **64.19%** mean partial for **$18.62 total** (**$0.23/task**, **96.86%** cache hit) — **60× lower cost** than `GPT-5.6 Sol (max)` ($13.62/task, 28.10% binary on `v2026.08.08 offline`) with **+3.61 pp** higher binary accuracy.
+- **`MuseSpark 1.3 ($6 cap)` (`v0.117.10`) & cross-model oracle union:** **31.71%** strict binary (26/82) and **61.90%** mean partial at **$2.97/task** (38.46% binary / 71.00% partial across 65 uncapped completed tasks, non-headline diagnostic); cross-model oracle union reaches **46.34%** (38/82) binary and **78.84%** partial.
+
 ## 1. The benchmark
 
 OSWorld 2.0 (`osworld-v2-2026.08.08`) is a computer-use benchmark of **108
