@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gzip
 import io
 import json
@@ -17,9 +18,11 @@ import yaml
 from PIL import Image
 from pydantic import ValidationError
 
+from local_operator.atomic_files import unique_temp
 from local_operator.evaluation.desktop_mcp import SERVER_NAME as DESKTOP_SERVER_NAME
 from local_operator.evaluation.guest_worker import (
     GUEST_WORKER_NATIVE_TOOLS,
+    MAX_ARTIFACT_ERROR_MESSAGE_CHARS,
     MAX_RECOVERABLE_ERROR_RETRIES,
     GuestWorkerConfig,
     UsdSpendAdmission,
@@ -27,6 +30,8 @@ from local_operator.evaluation.guest_worker import (
     _is_permanent_error,
     _is_transient_upstream_error,
     _seed_config_dir,
+    _write_events_gzip,
+    _write_outcome_json,
     build_kickoff_prompt,
     build_local_verifier_inspector,
     declare_desktop_mcp_server,
@@ -1644,3 +1649,778 @@ class TestGuestWorkerExecution:
         assert outcome["status"] == "completed"
         assert outcome["final_text"] == "Recovered after HTTP 400 upload timeout"
         assert len(fake.prompts) == 2
+
+
+@pytest.fixture
+def archive_io_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., tuple[GuestWorkerConfig, Any, str]]:
+    """Build isolated guest-worker runs with billed usage and a secret canary."""
+    secret_canary = "canary-archive-secret-value-987654"
+    monkeypatch.setenv("ARCHIVE_IO_TEST_KEY", secret_canary)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    case_counter = 0
+
+    def _build(
+        *,
+        on_prompt: Callable[[FakeSession, str, Sequence[ImageContent] | None], Any] | None = None,
+        with_usage: bool = True,
+    ) -> tuple[GuestWorkerConfig, Any, str]:
+        nonlocal case_counter
+        case_counter += 1
+        case_dir = tmp_path / f"archive_io_case_{case_counter}"
+        cfg = _base_config(
+            case_dir,
+            api_key_env="ARCHIVE_IO_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=0,
+        )
+        cfg_dir = Path(cfg.config_dir)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "credentials.env").write_text("SECRET=1\n", encoding="utf-8")
+
+        def _default_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            if with_usage:
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id=f"req-archive-{case_counter}",
+                        requested_provider="anthropic",
+                        requested_model_id="claude-sonnet-4-6",
+                        served_provider="anthropic",
+                        served_model_id="claude-sonnet-4-6",
+                        usage=Usage(
+                            input_tokens=1200,
+                            output_tokens=300,
+                            cache_read_tokens=400,
+                            cache_write_tokens=80,
+                            reasoning_tokens=40,
+                            usd_cost=0.025,
+                        ),
+                        usage_reported=True,
+                    )
+                )
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text=f"Task complete (canary={secret_canary})")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt or _default_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        return cfg, opener, secret_canary
+
+    return _build
+
+
+class TestGuestWorkerArchiveDurability:
+    @pytest.mark.asyncio
+    async def test_auxiliary_archive_io_error_preserves_outcome_usage_scrubbing_and_cleans_own_temp(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Control run: normal archive succeeds and leaves artifact_errors empty.
+        control_cfg, control_opener, secret_canary = archive_io_harness()
+        control_outcome = await run_guest_worker(
+            control_cfg,
+            session_opener=control_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        control_out_dir = Path(control_cfg.output_dir)
+        assert (control_out_dir / "outcome.json").is_file()
+        assert (control_out_dir / "events.jsonl.gz").is_file()
+        assert control_outcome["status"] == "completed"
+        assert control_outcome["terminal_reason"] == "completed"
+        assert control_outcome["events_file"] == "events.jsonl.gz"
+        assert control_outcome["artifact_errors"] == {}
+        assert control_outcome["requests"] == 1
+        assert control_outcome["estimated_usd_cost"] == pytest.approx(0.025)
+        assert secret_canary not in (control_out_dir / "outcome.json").read_text(encoding="utf-8")
+
+        # Fault run: real staging file is created via O_EXCL and fails mid-write with ENOSPC.
+        fail_cfg, fail_opener, secret_canary = archive_io_harness()
+        fail_out_dir = Path(fail_cfg.output_dir)
+        fail_out_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_tmp = fail_out_dir / ".unrelated-keep.tmp"
+        unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
+
+        real_unique_temp = unique_temp
+        real_text_wrapper = io.TextIOWrapper
+        seen_staging_paths: list[Path] = []
+
+        def _tracking_unique_temp(target: Any, *args: Any, **kwargs: Any) -> Path:
+            path = real_unique_temp(target, *args, **kwargs)
+            if Path(target).name == "events.jsonl.gz":
+                seen_staging_paths.append(path)
+            return path
+
+        class _FailingTextWrapper:
+            def __init__(self, inner: io.TextIOWrapper) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _FailingTextWrapper:
+                self._inner.__enter__()
+                return self
+
+            def write(self, data: str) -> int:
+                # Write a prefix so the staging file exists with bytes on disk before failing.
+                self._inner.write(data[:8])
+                self._inner.flush()
+                assert seen_staging_paths and seen_staging_paths[-1].is_file()
+                raise OSError(
+                    errno.ENOSPC,
+                    f"No space left on device while archiving token={secret_canary}",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.unique_temp", _tracking_unique_temp
+        )
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.io.TextIOWrapper",
+            lambda *args, **kwargs: _FailingTextWrapper(real_text_wrapper(*args, **kwargs)),
+        )
+
+        outcome = await run_guest_worker(
+            fail_cfg,
+            session_opener=fail_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # Primary receipt persisted and authoritative for session outcome + spend.
+        outcome_path = fail_out_dir / "outcome.json"
+        assert outcome_path.is_file()
+        raw_outcome = outcome_path.read_text(encoding="utf-8")
+        persisted = json.loads(raw_outcome)
+        assert persisted == outcome
+
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "completed"
+        assert outcome["error"] is None
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 1200
+        assert outcome["output_tokens"] == 300
+        assert outcome["cache_read_tokens"] == 400
+        assert outcome["cache_write_tokens"] == 80
+        assert outcome["reasoning_tokens"] == 40
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.025)
+        assert outcome["recorded_usd_cost"] == pytest.approx(0.025)
+
+        # Failed auxiliary archive never points to a missing file and records diagnostics.
+        assert outcome["events_file"] is None
+        assert not (fail_out_dir / "events.jsonl.gz").exists()
+        events_err = outcome["artifact_errors"]["events_file"]
+        assert events_err["error_type"] == "OSError"
+        assert events_err["errno"] == errno.ENOSPC
+        assert events_err["errno_name"] == "ENOSPC"
+        assert "No space left on device" in events_err["message"]
+
+        # Secret canary scrubbed from both persisted outcome.json and returned artifact_errors.
+        assert secret_canary not in raw_outcome
+        assert secret_canary not in json.dumps(outcome)
+
+        # Only this call's own failed staging temp was removed; unrelated temp stays untouched.
+        assert len(seen_staging_paths) == 1
+        assert not seen_staging_paths[0].exists()
+        assert list(fail_out_dir.glob(".events.jsonl.gz.*.tmp")) == []
+        assert unrelated_tmp.is_file()
+        assert unrelated_tmp.read_text(encoding="utf-8") == "keep-me\n"
+
+        # Sensitive files cleaned up and provider env restored.
+        assert not (Path(fail_cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    @pytest.mark.asyncio
+    async def test_auxiliary_archive_io_error_preserves_session_failure_classification_and_usage(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        secret_holder: list[str] = []
+
+        def failing_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-fail-then-archive-err",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(
+                        input_tokens=600,
+                        output_tokens=150,
+                        cache_read_tokens=0,
+                        cache_write_tokens=0,
+                        reasoning_tokens=10,
+                        usd_cost=0.011,
+                    ),
+                    usage_reported=True,
+                )
+            )
+            raise RuntimeError(f"session boom key={secret_holder[0]}")
+
+        cfg, opener, secret_canary = archive_io_harness(on_prompt=failing_prompt)
+        secret_holder.append(secret_canary)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                PermissionError(errno.EACCES, f"Permission denied secret={secret_canary}")
+            ),
+        )
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        out_dir = Path(cfg.output_dir)
+        raw_outcome = (out_dir / "outcome.json").read_text(encoding="utf-8")
+        persisted = json.loads(raw_outcome)
+        assert persisted == outcome
+
+        # Session failure classification and billed spend remain authoritative.
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "RuntimeError"
+        assert outcome["error"] is not None
+        assert "RuntimeError: session boom" in outcome["error"]
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 600
+        assert outcome["output_tokens"] == 150
+        assert outcome["reasoning_tokens"] == 10
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.011)
+
+        # Archive failure recorded distinctly and scrubbed.
+        assert outcome["events_file"] is None
+        assert not (out_dir / "events.jsonl.gz").exists()
+        events_err = outcome["artifact_errors"]["events_file"]
+        assert events_err["error_type"] == "PermissionError"
+        assert events_err["errno"] == errno.EACCES
+        assert events_err["errno_name"] == "EACCES"
+        assert secret_canary not in raw_outcome
+        assert secret_canary not in json.dumps(outcome)
+
+    @pytest.mark.asyncio
+    async def test_primary_receipt_io_error_is_not_swallowed_and_cleans_own_temp(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg, opener, _ = archive_io_harness()
+        out_dir = Path(cfg.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_tmp = out_dir / ".unrelated-keep.tmp"
+        unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
+
+        real_replace = os.replace
+        failed_outcome_temps: list[Path] = []
+
+        def _fail_outcome_replace(src: Any, dst: Any) -> None:
+            if Path(dst).name == "outcome.json":
+                failed_outcome_temps.append(Path(src))
+                raise OSError(errno.EIO, "primary receipt I/O failure")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.replace", _fail_outcome_replace
+        )
+
+        with pytest.raises(OSError, match="primary receipt I/O failure"):
+            await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+
+        assert not (out_dir / "outcome.json").exists()
+        assert len(failed_outcome_temps) == 1
+        assert not failed_outcome_temps[0].exists()
+        assert list(out_dir.glob(".outcome.json.*.tmp")) == []
+        assert unrelated_tmp.is_file()
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    @pytest.mark.asyncio
+    async def test_cancellation_not_masked_by_auxiliary_archive_io_error_or_archive_cancel(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Control 1: episode cancelled in-flight + auxiliary archive OSError ->
+        # CancelledError still propagates unmasked AND cancelled outcome.json persists.
+        started = asyncio.Event()
+
+        async def blocking_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-cancelled-with-archive-err",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(input_tokens=500, output_tokens=50, usd_cost=0.004),
+                    usage_reported=True,
+                )
+            )
+            started.set()
+            await asyncio.sleep(30.0)
+
+        cfg, opener, _ = archive_io_harness(on_prompt=blocking_prompt)
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EIO, "archive disk error")),
+        )
+
+        task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+        assert persisted["requests"] == 1
+        assert persisted["input_tokens"] == 500
+        assert persisted["estimated_usd_cost"] == pytest.approx(0.004)
+        assert persisted["events_file"] is None
+        assert persisted["artifact_errors"]["events_file"]["errno_name"] == "EIO"
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+        # Control 2: CancelledError raised during _write_events_gzip is never swallowed.
+        cfg2, opener2, _ = archive_io_harness()
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                asyncio.CancelledError("cancelled during archive")
+            ),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await run_guest_worker(
+                cfg2,
+                session_opener=opener2,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        assert not (Path(cfg2.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    def test_write_temp_ownership_preserves_preexisting_on_preopen_errors_and_cleans_midwrite(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out_dir = tmp_path / "ownership"
+        out_dir.mkdir()
+        preexisting = out_dir / ".preexisting-staging.tmp"
+        preexisting.write_text("do-not-delete\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.unique_temp",
+            lambda *_a, **_kw: preexisting,
+        )
+
+        # 1) FileExistsError collision never unlinks preexisting file in either writer.
+        with pytest.raises(FileExistsError):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        with pytest.raises(FileExistsError):
+            _write_outcome_json(out_dir, {"status": "completed"}, [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        # 2) Pre-open CancelledError in _write_events_gzip never unlinks preexisting file.
+        def _raise_cancelled(*_a: Any, **_kw: Any) -> int:
+            raise asyncio.CancelledError("cancelled before open")
+
+        monkeypatch.setattr("local_operator.evaluation.guest_worker.os.open", _raise_cancelled)
+        with pytest.raises(asyncio.CancelledError):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        # 3) Pre-open PermissionError in _write_outcome_json never unlinks preexisting file.
+        def _raise_perm(*_a: Any, **_kw: Any) -> int:
+            raise PermissionError(errno.EACCES, "cannot open")
+
+        monkeypatch.setattr("local_operator.evaluation.guest_worker.os.open", _raise_perm)
+        with pytest.raises(PermissionError):
+            _write_outcome_json(out_dir, {"status": "completed"}, [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        # 4) Post-open gzip-header ENOSPC in _write_events_gzip cleans up this call's own temp.
+        monkeypatch.undo()
+        real_fdopen = os.fdopen
+
+        class _HeaderEnospcRawFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _HeaderEnospcRawFile:
+                self._inner.__enter__()
+                return self
+
+            def write(self, data: bytes) -> int:
+                del data
+                raise OSError(errno.ENOSPC, "No space left on device during gzip header")
+
+            def flush(self) -> None:
+                self._inner.flush()
+
+            def close(self) -> None:
+                self._inner.close()
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.fdopen",
+            lambda fd, *args, **kwargs: _HeaderEnospcRawFile(real_fdopen(fd, *args, **kwargs)),
+        )
+        with pytest.raises(OSError, match="during gzip header"):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+        assert not (out_dir / "events.jsonl.gz").exists()
+        assert list(out_dir.glob(".events.jsonl.gz.*.tmp")) == []
+        assert preexisting.is_file()
+
+        # 5) Post-open mid-write ENOSPC in _write_outcome_json cleans up this call's own temp.
+        class _OutcomeEnospcFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _OutcomeEnospcFile:
+                self._inner.__enter__()
+                return self
+
+            def write(self, data: str) -> int:
+                del data
+                raise OSError(errno.ENOSPC, "No space left on device during outcome write")
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.fdopen",
+            lambda fd, *args, **kwargs: _OutcomeEnospcFile(real_fdopen(fd, *args, **kwargs)),
+        )
+        with pytest.raises(OSError, match="during outcome write"):
+            _write_outcome_json(out_dir, {"status": "completed"}, [])
+        assert not (out_dir / "outcome.json").exists()
+        assert list(out_dir.glob(".outcome.json.*.tmp")) == []
+        assert preexisting.is_file()
+
+    @pytest.mark.asyncio
+    async def test_artifact_error_record_bounds_oversized_secret_and_handles_lone_surrogates(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 1) 200 KB ValueError with a secret straddling the 512-char truncation boundary
+        #    must be scrubbed BEFORE truncation and bounded to <= MAX_ARTIFACT_ERROR_MESSAGE_CHARS.
+        cfg1, opener1, secret_canary = archive_io_harness()
+        shape_secret = "-".join(("sk", "ant", "api03", "boundarysecret99887766554433221100aabbcc"))
+        # "ValueError: " is 12 chars; placing secret_canary at offset 478 makes it straddle 497/512.
+        oversized_msg = ("a" * 478) + secret_canary + " " + shape_secret + " " + ("b" * 200_000)
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError(oversized_msg)),
+        )
+        outcome1 = await run_guest_worker(
+            cfg1,
+            session_opener=opener1,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        raw_outcome1 = (Path(cfg1.output_dir) / "outcome.json").read_text(encoding="utf-8")
+        assert len(raw_outcome1) < 8192
+        err_msg1 = outcome1["artifact_errors"]["events_file"]["message"]
+        assert len(err_msg1) <= MAX_ARTIFACT_ERROR_MESSAGE_CHARS
+        assert err_msg1.endswith("... [truncated]")
+        # Neither the full secrets nor sliced prefixes near the boundary survive.
+        assert secret_canary not in raw_outcome1
+        assert secret_canary[:12] not in raw_outcome1
+        assert shape_secret not in raw_outcome1
+        assert "boundarysecret" not in raw_outcome1
+
+        # 2) OSError carrying a lone surrogate (\udcff, e.g. Linux surrogateescape) must
+        #    persist outcome.json cleanly as valid UTF-8 instead of raising UnicodeEncodeError.
+        cfg2, opener2, _ = archive_io_harness()
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                OSError(errno.EIO, "corrupt\udcffpath\udc80error")
+            ),
+        )
+        outcome2 = await run_guest_worker(
+            cfg2,
+            session_opener=opener2,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        raw_bytes2 = (Path(cfg2.output_dir) / "outcome.json").read_bytes()
+        decoded2 = raw_bytes2.decode("utf-8")
+        persisted2 = json.loads(decoded2)
+        assert persisted2 == outcome2
+        assert outcome2["events_file"] is None
+        err2 = outcome2["artifact_errors"]["events_file"]
+        assert err2["error_type"] == "OSError"
+        assert err2["errno"] == errno.EIO
+        assert err2["errno_name"] == "EIO"
+        assert "\\udcff" in err2["message"]
+
+    @pytest.mark.asyncio
+    async def test_final_screen_midwrite_enospc_leaves_no_partial_file_and_persists_outcome(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg, opener, secret_canary = archive_io_harness()
+        out_dir = Path(cfg.output_dir)
+
+        real_open = os.open
+        real_fdopen = os.fdopen
+        screen_fds: set[int] = set()
+
+        def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            if (
+                not kwargs.get("dir_fd")
+                and isinstance(path, (str, os.PathLike))
+                and Path(path).name.startswith(".final_screen.png.")
+            ):
+                screen_fds.add(fd)
+            return fd
+
+        class _PartialEnospcBytesHandle:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _PartialEnospcBytesHandle:
+                self._inner.__enter__()
+                return self
+
+            def fileno(self) -> int:
+                return int(self._inner.fileno())
+
+            def write(self, data: bytes) -> int:
+                self._inner.write(data[:16])
+                self._inner.flush()
+                raise OSError(
+                    errno.ENOSPC,
+                    f"No space left on device writing final_screen token={secret_canary}",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def _failing_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+            handle = real_fdopen(fd, *args, **kwargs)
+            if fd in screen_fds:
+                screen_fds.discard(fd)
+                return _PartialEnospcBytesHandle(handle)
+            return handle
+
+        monkeypatch.setattr("local_operator.atomic_files.os.open", _tracking_open)
+        monkeypatch.setattr("local_operator.atomic_files.os.fdopen", _failing_fdopen)
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # No partial/corrupt final_screen.png or staging temp left on disk.
+        assert not (out_dir / "final_screen.png").exists()
+        assert list(out_dir.glob(".final_screen.png.*.tmp")) == []
+        # Outcome receipt still persists cleanly with final_screen=None and scrubbed diagnostic.
+        raw_outcome = (out_dir / "outcome.json").read_text(encoding="utf-8")
+        assert json.loads(raw_outcome) == outcome
+        assert outcome["status"] == "completed"
+        assert outcome["final_screen"] is None
+        assert outcome["events_file"] == "events.jsonl.gz"
+        screen_err = outcome["artifact_errors"]["final_screen"]
+        assert screen_err["error_type"] == "OSError"
+        assert screen_err["errno"] == errno.ENOSPC
+        assert screen_err["errno_name"] == "ENOSPC"
+        assert secret_canary not in raw_outcome
+
+    @pytest.mark.asyncio
+    async def test_verifier_transcript_copy_is_atomic_and_records_artifact_errors(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        secret_canary = "canary-verifier-secret-11223344"
+        monkeypatch.setenv("VERIFIER_ERR_TEST_KEY", secret_canary)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        # Case 1: mid-write ENOSPC while copying verifier transcript leaves no partial file
+        # and records a scrubbed, surrogate-safe, bounded error under artifact_errors.
+        ver_dir_ok_src = tmp_path / "ver-src-enospc"
+        ver_dir_ok_src.mkdir()
+        (ver_dir_ok_src / "transcript.jsonl").write_text(
+            json.dumps({"role": "assistant", "text": f"saw {secret_canary}"}) + "\n",
+            encoding="utf-8",
+        )
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done")], stop_reason="stop")
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake1 = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS",
+                findings="ok",
+                ended_by="verdict",
+                job_id="vjob-enospc",
+                transcript_dir=str(ver_dir_ok_src),
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener1(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake1
+
+        real_open = os.open
+        real_fdopen = os.fdopen
+        verifier_fds: set[int] = set()
+
+        def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            if (
+                not kwargs.get("dir_fd")
+                and isinstance(path, (str, os.PathLike))
+                and Path(path).name.startswith(".vjob-enospc.jsonl.")
+            ):
+                verifier_fds.add(fd)
+            return fd
+
+        class _PartialVerifierEnospcHandle:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _PartialVerifierEnospcHandle:
+                self._inner.__enter__()
+                return self
+
+            def fileno(self) -> int:
+                return int(self._inner.fileno())
+
+            def write(self, data: bytes) -> int:
+                self._inner.write(data[:12])
+                self._inner.flush()
+                raise OSError(
+                    errno.ENOSPC,
+                    f"verifier disk full token={secret_canary}\udcff",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def _failing_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+            handle = real_fdopen(fd, *args, **kwargs)
+            if fd in verifier_fds:
+                verifier_fds.discard(fd)
+                return _PartialVerifierEnospcHandle(handle)
+            return handle
+
+        monkeypatch.setattr("local_operator.atomic_files.os.open", _tracking_open)
+        monkeypatch.setattr("local_operator.atomic_files.os.fdopen", _failing_fdopen)
+
+        cfg1 = _base_config(
+            tmp_path / "ver_enospc_case",
+            api_key_env="VERIFIER_ERR_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=1,
+        )
+        outcome1 = await run_guest_worker(
+            cfg1,
+            session_opener=opener1,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        out_dir1 = Path(cfg1.output_dir)
+        assert not (out_dir1 / "verifier" / "vjob-enospc.jsonl").exists()
+        assert list((out_dir1 / "verifier").glob(".vjob-enospc.jsonl.*.tmp")) == []
+        assert outcome1["verifier_transcripts"] == {}
+        ver_err1 = outcome1["artifact_errors"]["verifier:vjob-enospc"]
+        assert ver_err1["error_type"] == "OSError"
+        assert ver_err1["errno"] == errno.ENOSPC
+        assert ver_err1["errno_name"] == "ENOSPC"
+        assert "\\udcff" in ver_err1["message"]
+        assert len(ver_err1["message"]) <= MAX_ARTIFACT_ERROR_MESSAGE_CHARS
+        raw1 = (out_dir1 / "outcome.json").read_text(encoding="utf-8")
+        assert json.loads(raw1) == outcome1
+        assert secret_canary not in raw1
+
+        # Case 2: corrupted compressed verifier transcript raises ArchiveError, which is
+        # recorded under artifact_errors["verifier:<job_id>"] without losing outcome.json.
+        monkeypatch.undo()
+        monkeypatch.setenv("VERIFIER_ERR_TEST_KEY", secret_canary)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        ver_dir_corrupt = tmp_path / "ver-src-corrupt"
+        ver_dir_corrupt.mkdir()
+        (ver_dir_corrupt / "transcript.jsonl.gz").write_bytes(b"not-valid-gzip-bytes")
+
+        fake2 = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS",
+                findings="ok",
+                ended_by="verdict",
+                job_id="vjob-corrupt",
+                transcript_dir=str(ver_dir_corrupt),
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener2(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake2
+
+        cfg2 = _base_config(
+            tmp_path / "ver_corrupt_case",
+            api_key_env="VERIFIER_ERR_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=1,
+        )
+        outcome2 = await run_guest_worker(
+            cfg2,
+            session_opener=opener2,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        out_dir2 = Path(cfg2.output_dir)
+        assert not (out_dir2 / "verifier" / "vjob-corrupt.jsonl").exists()
+        assert outcome2["verifier_transcripts"] == {}
+        ver_err2 = outcome2["artifact_errors"]["verifier:vjob-corrupt"]
+        assert ver_err2["error_type"] == "ArchiveCorrupt"
+        assert ver_err2["errno"] is None
+        assert ver_err2["errno_name"] is None
+        assert (out_dir2 / "outcome.json").is_file()

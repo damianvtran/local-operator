@@ -32,7 +32,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import errno
 import gzip
+import io
 import json
 import math
 import os
@@ -42,6 +44,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -52,6 +55,12 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_operator import sdk
+from local_operator.atomic_files import (
+    atomic_write_bytes,
+    atomic_write_text,
+    discard_temp,
+    unique_temp,
+)
 from local_operator.evaluation.adapters.api import bound_screen_frame
 from local_operator.evaluation.completion_verifier import (
     INSPECT_OUTPUT_CHARS,
@@ -159,6 +168,12 @@ DEFAULT_SHUTDOWN_TIMEOUT_S = 30.0
 #: recoverable request-size/context/image error where the session compacted or
 #: tightened its wire/image budget, or in a transient upstream error.
 MAX_RECOVERABLE_ERROR_RETRIES = 4
+
+#: Maximum character length for each ``artifact_errors[*]["message"]`` entry so
+#: oversized auxiliary diagnostics cannot inflate ``outcome.json`` under tight
+#: disk space (e.g. ``ENOSPC``).
+MAX_ARTIFACT_ERROR_MESSAGE_CHARS = 512
+_ARTIFACT_ERROR_TRUNCATION_SUFFIX = "... [truncated]"
 
 _RECOVERABLE_ERROR_CONTINUATION_PROMPT = (
     "The previous model request failed due to a request-size or routing limit "
@@ -1304,8 +1319,17 @@ def _copy_scrubbed_verifier_transcripts(
     output_dir: Path,
     transcript_dirs: Mapping[str, str],
     secrets: Sequence[str],
+    *,
+    artifact_errors: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
-    """Copy verifier child transcripts (plain or compressed) into ``output_dir/verifier/``."""
+    """Copy verifier child transcripts atomically into ``output_dir/verifier/``.
+
+    Reads plain or compressed transcripts, scrubs secrets, and writes via
+    :func:`atomic_write_text`. Per-job ``OSError`` / ``ArchiveError`` failures
+    remove any staging temp without leaving a partial target file and, when
+    ``artifact_errors`` is provided, record a scrubbed, bounded, UTF-8-safe
+    diagnostic under ``artifact_errors[f"verifier:{job_id}"]``.
+    """
     copied: dict[str, str] = {}
     for job_id, directory in sorted(transcript_dirs.items()):
         source_dir = Path(directory)
@@ -1315,11 +1339,45 @@ def _copy_scrubbed_verifier_transcripts(
                 continue
             lines = [scrub_secrets(line, secrets) for line in iter_lines(source_dir)]
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+            atomic_write_text(
+                target,
+                "".join(f"{line}\n" for line in lines),
+                encoding="utf-8",
+                hidden=True,
+            )
             copied[job_id] = str(target.relative_to(output_dir))
-        except (OSError, ArchiveError):
+        except (OSError, ArchiveError) as transcript_err:
+            if artifact_errors is not None:
+                artifact_errors[f"verifier:{job_id}"] = _artifact_error_record(
+                    transcript_err, secrets
+                )
             continue
     return copied
+
+
+def _artifact_error_record(
+    error: Exception,
+    secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Build a bounded, scrubbed, UTF-8-safe diagnostic for a failed auxiliary artifact."""
+    raw_errno = error.errno if isinstance(error, OSError) else None
+    err_no = raw_errno if isinstance(raw_errno, int) and not isinstance(raw_errno, bool) else None
+    errno_name = errno.errorcode.get(err_no) if err_no is not None else None
+    # Scrub secrets BEFORE normalizing/bounding so truncation can never split a
+    # credential across the boundary and defeat exact-value or shape redaction.
+    scrubbed = scrub_secrets(f"{type(error).__name__}: {error}", secrets)
+    # Normalize lone surrogates (e.g. Linux surrogateescape paths in OSError) so
+    # persisting outcome.json with ensure_ascii=False never raises UnicodeEncodeError.
+    message = scrubbed.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    if len(message) > MAX_ARTIFACT_ERROR_MESSAGE_CHARS:
+        keep = MAX_ARTIFACT_ERROR_MESSAGE_CHARS - len(_ARTIFACT_ERROR_TRUNCATION_SUFFIX)
+        message = f"{message[:keep]}{_ARTIFACT_ERROR_TRUNCATION_SUFFIX}"
+    return {
+        "error_type": type(error).__name__,
+        "errno": err_no,
+        "errno_name": errno_name,
+        "message": message,
+    }
 
 
 def _write_events_gzip(
@@ -1327,15 +1385,40 @@ def _write_events_gzip(
     events: Sequence[dict[str, Any]],
     secrets: Sequence[str],
 ) -> str:
-    """Write secret-scrubbed event rows to ``output_dir/events.jsonl.gz`` atomically."""
+    """Write secret-scrubbed event rows to ``output_dir/events.jsonl.gz`` atomically.
+
+    Opens the staging temp exclusively with ``O_CREAT | O_EXCL`` before
+    entering cleanup handling so a pre-open failure (collision, permission
+    error, cancellation) never unlinks a pre-existing path, while any write,
+    gzip-header, or publish failure always removes this call's own newly
+    created staging temp so a failed archive never strands partial data or
+    consumes space needed by ``outcome.json``.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / "events.jsonl.gz"
-    tmp = output_dir / f".events.{uuid.uuid4().hex[:8]}.jsonl.gz.tmp"
-    with gzip.open(tmp, "wt", encoding="utf-8") as handle:
-        for row in events:
-            scrubbed = scrub_object(row, secrets)
-            handle.write(json.dumps(scrubbed, ensure_ascii=False, separators=(",", ":")) + "\n")
-    os.replace(tmp, target)
+    tmp = unique_temp(target, hidden=True)
+    # Exclusive creation happens OUTSIDE the cleanup try: if os.open fails for
+    # any reason (FileExistsError, PermissionError, CancelledError, ...), this
+    # call never created ``tmp`` and must never unlink it.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        try:
+            raw_file = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with (
+            raw_file,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw_file) as gz_file,
+            io.TextIOWrapper(gz_file, encoding="utf-8") as handle,
+        ):
+            for row in events:
+                scrubbed = scrub_object(row, secrets)
+                handle.write(json.dumps(scrubbed, ensure_ascii=False, separators=(",", ":")) + "\n")
+        os.replace(tmp, target)
+    except BaseException:
+        discard_temp(tmp)
+        raise
     return target.name
 
 
@@ -1344,13 +1427,34 @@ def _write_outcome_json(
     outcome: Mapping[str, Any],
     secrets: Sequence[str],
 ) -> Path:
-    """Write secret-scrubbed ``output_dir/outcome.json`` atomically."""
+    """Write secret-scrubbed ``output_dir/outcome.json`` atomically.
+
+    Opens the staging temp exclusively with ``O_CREAT | O_EXCL`` before
+    entering cleanup handling so a pre-open failure never unlinks a
+    pre-existing path, while any write or publish failure removes this call's
+    own staging temp and re-raises so primary receipt I/O errors are never
+    swallowed.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / "outcome.json"
-    tmp = output_dir / f".outcome.{uuid.uuid4().hex[:8]}.json.tmp"
+    tmp = unique_temp(target, hidden=True)
     scrubbed = scrub_object(dict(outcome), secrets)
-    tmp.write_text(json.dumps(scrubbed, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    payload = json.dumps(scrubbed, indent=2, ensure_ascii=False) + "\n"
+    # Exclusive creation happens OUTSIDE the cleanup try: if os.open fails for
+    # any reason, this call never created ``tmp`` and must never unlink it.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(payload)
+        os.replace(tmp, target)
+    except BaseException:
+        discard_temp(tmp)
+        raise
     return target
 
 
@@ -1366,7 +1470,27 @@ async def run_guest_worker(
     capture_screen_fn: Callable[[], bytes] | None = None,
     min_verifier_remaining_s: float = MIN_VERIFIER_REMAINING_WALL_S,
 ) -> dict[str, Any]:
-    """Run one desktop task episode through ``sdk.open_session`` and write artifacts."""
+    """Run one desktop task episode through ``sdk.open_session`` and write artifacts.
+
+    Artifact durability & consumer contract:
+    * ``outcome.json`` is the authoritative machine-readable receipt for
+      session ``status``, ``terminal_reason``, usage/spend counters, and
+      ``error``. Primary receipt I/O errors propagate unchanged.
+    * Auxiliary artifacts (``events.jsonl.gz``, ``final_screen.png``,
+      ``verifier/*.jsonl``) are best-effort and written atomically: an I/O or
+      serialization failure removes only its own failed staging temp, leaves no
+      partial target file behind, omits or clears the corresponding artifact
+      pointer (``events_file=None``, ``final_screen=None``, or missing
+      ``verifier_transcripts[job_id]``) so the receipt never references
+      nonexistent data, records a scrubbed, bounded, UTF-8-safe entry under
+      ``artifact_errors``, and still persists ``outcome.json`` without
+      overwriting session status or masking runtime cancellation.
+    * ``status == "completed"`` (and CLI exit code ``0`` from :func:`main`)
+      reflects agent turn completion and receipt persistence only — **not**
+      complete trajectory/artifact preservation. Downstream benchmark consumers
+      requiring complete evidence must gate on ``events_file is not None`` and
+      ``not outcome.get("artifact_errors")``.
+    """
     started_monotonic = time.monotonic()
     deadline = started_monotonic + float(config.wall_s)
 
@@ -1729,19 +1853,34 @@ async def run_guest_worker(
         raise
     finally:
         try:
+            artifact_errors: dict[str, dict[str, Any]] = {}
+
             # Capture final desktop screenshot before restoring/cleaning config.
             raw_final, _, _ = _capture_bounded_screenshot(capture_fn)
             if raw_final is not None:
                 try:
                     final_screen_path = output_dir / "final_screen.png"
-                    final_screen_path.write_bytes(raw_final)
+                    atomic_write_bytes(final_screen_path, raw_final, hidden=True)
                     final_screen_rel = final_screen_path.name
-                except OSError:
+                except OSError as screen_err:
                     final_screen_rel = None
+                    artifact_errors["final_screen"] = _artifact_error_record(screen_err, secrets)
 
-            events_file = _write_events_gzip(output_dir, event_rows, secrets)
+            # Auxiliary trace archive: best-effort so archive I/O or
+            # serialization failures never drop the authoritative outcome.json
+            # receipt or mask an in-flight runtime cancellation.
+            events_file: str | None = None
+            try:
+                events_file = _write_events_gzip(output_dir, event_rows, secrets)
+            except (OSError, zlib.error, TypeError, ValueError) as events_err:
+                events_file = None
+                artifact_errors["events_file"] = _artifact_error_record(events_err, secrets)
+
             copied_transcripts = _copy_scrubbed_verifier_transcripts(
-                output_dir, verifier_transcript_dirs, secrets
+                output_dir,
+                verifier_transcript_dirs,
+                secrets,
+                artifact_errors=artifact_errors,
             )
 
             estimated_usd, estimated_unknown = cost_summary(
@@ -1774,6 +1913,7 @@ async def run_guest_worker(
                 "verifier_transcripts": copied_transcripts,
                 "final_screen": final_screen_rel,
                 "events_file": events_file,
+                "artifact_errors": artifact_errors,
                 "error": error_diagnostic,
             }
             _write_outcome_json(output_dir, outcome, secrets)
@@ -1817,6 +1957,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for one guest-worker episode.
+
+    Exit code ``0`` reflects agent turn completion (``status`` in
+    ``{"completed", "wall_timeout", "budget_cap"}``) and receipt persistence
+    only — **not** complete trajectory/artifact preservation. Downstream
+    benchmark consumers requiring complete evidence must read ``outcome.json``
+    and gate on ``events_file is not None`` and
+    ``not outcome.get("artifact_errors")``.
+    """
     args = build_parser().parse_args(argv)
     try:
         config = load_config(args.config)
