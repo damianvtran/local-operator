@@ -96,6 +96,8 @@ dependencies = [
     # every already-shipped UI against 0.16.0). The [server]/[mcp]/[images]/
     # [tokenizer] extras remain as aliases for hosts that install by name.
     "fastapi",
+    # OTel 1.46.0 breaks FastAPI request telemetry's positional get_logger call; fixed in 1.46.1.
+    "opentelemetry-api!=1.46.0",
     "starlette",
     "uvicorn",
     "python-multipart",
