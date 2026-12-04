@@ -36,12 +36,12 @@ the window.
 Org owners and admins can query org-wide read-only Guard insights directly:
 
 - **Q1 — Credential leaks & guardrail posture:**
-  `guard(action="security_events", from_day="...", to_day="...", event_type=..., severity=..., harness=..., limit=...)`
+  `guard(action="security_events", from_day="...", to_day="...", event_type=..., severity=..., account_id=..., limit=...)`
   Returns credential exposures, guardrail blocks, live-consented `admin_share`
   member attribution (when opted in), guardrail configuration posture, and
   actionable advisories.
 - **Q2 — Models, harnesses & team adoption:**
-  `guard(action="usage_adoption", from_day="...", to_day="...", model=..., provider=..., harness=..., effort=..., team=...)`
+  `guard(action="usage_adoption", from_day="...", to_day="...", account_id=..., model=..., provider=..., harness=..., effort=..., team=...)`
   Returns usage totals, per-model and per-harness adoption breakdown, cache hit
   rate, latency, and day-quantized member summaries.
 - **Q3 — Poor agent performance & harness health diagnostics:**
@@ -49,8 +49,8 @@ Org owners and admins can query org-wide read-only Guard insights directly:
   Returns per-member harness version drift, stale org teams/skills, weakened
   guardrails, cache hit issues, error/retry spikes, MCP health, and advisories.
 - **Work-session traces:**
-  `guard(action="traces", from_day="...", to_day="...", model=..., provider=..., harness=..., team=..., limit=...)`
-  Returns normalized work-session traces and latency breakdowns.
+  `guard(action="traces", from_day="...", to_day="...", account_id=..., model=..., provider=..., harness=..., effort=..., team=..., limit=...)`
+  Returns normalized work-session traces and latency breakdowns (limit 1–50).
 - **Console handoff link:**
   `guard(action="open_insights")` mints a short-lived first-party Console
   handoff URL (`/guard/open/<receipt>`) when the user wants to open the

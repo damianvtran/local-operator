@@ -26224,10 +26224,15 @@ class Session:
                 if isinstance(event, ToolExecutionEndEvent):
                     if event.tool_name != "no_reply":
                         _guard_turn_tool_calls += 1
-                    if event.is_error:
-                        _guard_turn_errors += 1
                     tool_args = self._turn_tool_args.pop(event.tool_call_id, {})
                     details = event.result.details or {}
+                    if event.is_error and details.get(FAULT_KEY) != FAULT_DENIED:
+                        # Pre-execution guardrail blocks and user approval denials emit
+                        # synthetic ToolResult(is_error=True, details={FAULT_KEY: FAULT_DENIED})
+                        # and are already recorded in guardrail_blocks / Q1 security_events;
+                        # excluding them here avoids double-counting blocks as provider/tool
+                        # failures and inflating high_error_or_retry_rate advisories.
+                        _guard_turn_errors += 1
                     if details.get(FAULT_KEY) == FAULT_DENIED:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
