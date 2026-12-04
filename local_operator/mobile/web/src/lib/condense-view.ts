@@ -203,3 +203,40 @@ export function composeCondensedEntries(
 		hasActiveToolGroup,
 	};
 }
+
+/**
+ * Where the newest turn stands, for the one bar that must exist before any tool
+ * row does (`PendingTurnBar`).
+ *
+ * `turnKey` is the newest `user` row (the turn's opener); `hasCarrier` is whether
+ * anything after it can already say "working" on its own: a grouped bar, a tool
+ * row, or an assistant row that paints text. Everything else is NOT a carrier -
+ * the opener itself, a notice or a receipt, and above all a transient reasoning
+ * row, which projects to an assistant record with no text and is dropped from
+ * `entries` by `paintsSomething`. Reasoning-only streaming therefore reads as
+ * "no carrier", which is the point: the reader sees nothing moving.
+ *
+ * Reads top-level `entries` only. The tail run's opener is never folded into a
+ * bar while the turn is live (`foldUserPrompt`), so the opener is a top-level
+ * row exactly when a live turn needs this answer. `null` when there is no
+ * opener to attach a bar to (an empty or head-cut window): the transcript's own
+ * skeleton owns that state.
+ */
+export function probeNewestTurn(
+	entries: readonly CondenseEntry[],
+): { turnKey: string; hasCarrier: boolean } | null {
+	let hasCarrier = false;
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const item = entries[index];
+		if (item.kind === "turn") {
+			hasCarrier = true;
+			continue;
+		}
+		const entry = item.entry;
+		if (entry.kind === "user") return { turnKey: rowKey(entry), hasCarrier };
+		if (entry.kind === "tool" || (entry.kind === "assistant" && entry.text.trim() !== "")) {
+			hasCarrier = true;
+		}
+	}
+	return null;
+}

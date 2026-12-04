@@ -113,6 +113,15 @@ static replay, an old screenshot or an intended interaction as current live proo
   Steer, Connecting or a recording action, put the guarded 44 × 44 Stop on the
   leading side of the mic/primary pair with an 8 px gap. Do not move those targets
   or bring back a separate status strip to carry the action.
+- A live main-session turn has ONE in-progress element: the grouped turn bar. Before
+  the turn has any row that can carry it (between submit and the first tool or
+  text row, including reasoning-only streaming) the same bar's first state paints
+  in the same slot: shimmering `Thinking` and the live clock (shown from 10 s), no
+  chevron because nothing can expand yet (`PendingTurnBar`, `probeNewestTurn`). The
+  real bar replaces it in place (same 44 px box, same left edge) and inherits the
+  clock; a pending approval/ask or an outage hides it exactly as it stills the
+  grouped bar. Never add a second status line, spinner or "thinking" row beside the
+  bar. A subagent's read-only conversation keeps its own `WorkingLine`.
 - Anything stacked between the transcript and the composer (the pending card,
   the status tray, any future strip) goes inside the one above-composer slot,
   `ABOVE_COMPOSER_STACK` in `components/above-composer.tsx`: one 8 px gap between

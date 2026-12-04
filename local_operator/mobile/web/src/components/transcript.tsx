@@ -54,9 +54,10 @@ import {
 	canonicalQuietGroupsOf,
 	composeCondensedEntries,
 	isCalmAskTool,
+	probeNewestTurn,
 	type CondenseEntry,
 } from "../lib/condense-view";
-import { CalmReceiptBar, InlineChevron, TurnBar } from "./condense-rows";
+import { CalmReceiptBar, InlineChevron, PendingTurnBar, TurnBar } from "./condense-rows";
 import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
 
 const PAGE = 120;
@@ -929,6 +930,7 @@ export function Transcript({
 	activeTurn,
 	activeBlocked = false,
 	activeFallbackElapsedS = null,
+	liveThinkingBar = false,
 	revealEpoch,
 	journalArrivals,
 	topInset = 0,
@@ -988,6 +990,12 @@ export function Transcript({
 	activeBlocked?: boolean;
 	/** Optional live activity age (seconds) from the projection for rejoin timer seeding. */
 	activeFallbackElapsedS?: number | null;
+	/** Paint the turn bar's `Thinking` state while a live turn has no row that can
+	 *  carry it yet (between submit and the first tool/text row). The MAIN session
+	 *  opts in because nothing else says the agent is working there; a subagent's
+	 *  read-only conversation keeps its own `WorkingLine` and leaves this off, so
+	 *  the two never stack. */
+	liveThinkingBar?: boolean;
 	/** Present only for accepted live transport frames, never a history page. */
 	revealEpoch?: object;
 	/** Finalized arrivals proven by the selected child's newest journal poll. */
@@ -1040,6 +1048,8 @@ export function Transcript({
 		() => new Map(),
 	);
 	const heldRowsRef = useRef<import("../lib/condense-rows").Row[]>([]);
+	/* The pre-first-row bar's clock, per turn opener (see `showThinkingBar`). */
+	const thinkingClockRef = useRef<{ turn: string; startMs: number; handoffS: number | null } | null>(null);
 	const watchedRunRef = useRef<string | null>(null);
 	const [watchedRunId, setWatchedRunId] = useState<string | null>(null);
 	const latchSeenRef = useRef<{ seen: boolean; tailId: string | null }>({ seen: false, tailId: null });
@@ -1327,6 +1337,38 @@ export function Transcript({
 		}
 	}, [openReconciled.nextMap]);
 	heldRowsRef.current = condensed.rows;
+	/* THE ONE LIVE INDICATOR BEFORE THE FIRST ROW. A live turn with an opener and
+	   nothing after it that can carry liveness shows the turn bar's own first
+	   state (`PendingTurnBar`); the moment a tool/text row exists the real bar (or
+	   the text) takes over in the same slot, and exactly one of them is mounted -
+	   never both. It yields to a pending approval/ask and to an outage
+	   (`activeBlocked`, the same gate that stills the grouped bar), and to any
+	   active grouped bar (e.g. above a delivered steer row). */
+	const newestTurn = liveThinkingBar ? probeNewestTurn(condensed.entries) : null;
+	const showThinkingBar =
+		newestTurn !== null && !newestTurn.hasCarrier && streaming && !activeBlocked && !condensed.hasActiveToolGroup;
+	/* The clock must survive the handoff. The grouped bar seeds its own clock from
+	   the projection's PHASE age, which restarts at the first tool, so without
+	   this a bar reading 18 s would become one reading 2 s. The start is held per
+	   turn opener (an outage or approval that hides the bar mid-wait keeps it), and
+	   the elapsed at the handoff is frozen once and fed to the grouped bar as the
+	   seed it already understands. Idempotent writes only: a re-render or a strict
+	   double render cannot move it. */
+	let handoffSeedS = 0;
+	if (newestTurn !== null) {
+		const clock = thinkingClockRef.current;
+		if (showThinkingBar && clock?.turn !== newestTurn.turnKey) {
+			const phaseAgeS = activeFallbackElapsedS !== null && Number.isFinite(activeFallbackElapsedS) && activeFallbackElapsedS > 0
+				? activeFallbackElapsedS : 0;
+			thinkingClockRef.current = { turn: newestTurn.turnKey, startMs: Date.now() - Math.round(phaseAgeS * 1000), handoffS: null };
+		} else if (clock !== null && clock.turn === newestTurn.turnKey && newestTurn.hasCarrier && streaming) {
+			clock.handoffS ??= Math.max(0, Math.floor((Date.now() - clock.startMs) / 1000));
+			handoffSeedS = clock.handoffS;
+		}
+	}
+	const barFallbackElapsedS = handoffSeedS > 0
+		? Math.max(activeFallbackElapsedS ?? 0, handoffSeedS)
+		: activeFallbackElapsedS;
 	const visibleItems = condensed.entries.slice(-windowSize);
 	const hiddenCount = Math.max(0, condensed.entries.length - visibleItems.length);
 	const groupsByFirstId = new Map(groups.map((group) => [group.rowIds[0], group]));
@@ -1913,8 +1955,9 @@ export function Transcript({
 						</RowBoundary>;
 					}
 					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} />;
+						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={barFallbackElapsedS} />;
 				})}
+				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} /> : null}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
 				{/* After the last projected row, because that is where the session will
 				    write them. */}
