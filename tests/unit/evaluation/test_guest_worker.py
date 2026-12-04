@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gzip
 import io
 import json
@@ -27,6 +28,7 @@ from local_operator.evaluation.guest_worker import (
     _is_permanent_error,
     _is_transient_upstream_error,
     _seed_config_dir,
+    _write_events_gzip,
     build_kickoff_prompt,
     build_local_verifier_inspector,
     declare_desktop_mcp_server,
@@ -1644,3 +1646,393 @@ class TestGuestWorkerExecution:
         assert outcome["status"] == "completed"
         assert outcome["final_text"] == "Recovered after HTTP 400 upload timeout"
         assert len(fake.prompts) == 2
+
+
+@pytest.fixture
+def archive_io_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., tuple[GuestWorkerConfig, Any, str]]:
+    """Build isolated guest-worker runs with billed usage and a secret canary."""
+    secret_canary = "canary-archive-secret-value-987654"
+    monkeypatch.setenv("ARCHIVE_IO_TEST_KEY", secret_canary)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    case_counter = 0
+
+    def _build(
+        *,
+        on_prompt: Callable[[FakeSession, str, Sequence[ImageContent] | None], Any] | None = None,
+        with_usage: bool = True,
+    ) -> tuple[GuestWorkerConfig, Any, str]:
+        nonlocal case_counter
+        case_counter += 1
+        case_dir = tmp_path / f"archive_io_case_{case_counter}"
+        cfg = _base_config(
+            case_dir,
+            api_key_env="ARCHIVE_IO_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=0,
+        )
+        cfg_dir = Path(cfg.config_dir)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "credentials.env").write_text("SECRET=1\n", encoding="utf-8")
+
+        def _default_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            if with_usage:
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id=f"req-archive-{case_counter}",
+                        requested_provider="anthropic",
+                        requested_model_id="claude-sonnet-4-6",
+                        served_provider="anthropic",
+                        served_model_id="claude-sonnet-4-6",
+                        usage=Usage(
+                            input_tokens=1200,
+                            output_tokens=300,
+                            cache_read_tokens=400,
+                            cache_write_tokens=80,
+                            reasoning_tokens=40,
+                            usd_cost=0.025,
+                        ),
+                        usage_reported=True,
+                    )
+                )
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text=f"Task complete (canary={secret_canary})")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt or _default_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        return cfg, opener, secret_canary
+
+    return _build
+
+
+class TestGuestWorkerArchiveDurability:
+    @pytest.mark.asyncio
+    async def test_auxiliary_archive_io_error_preserves_outcome_usage_scrubbing_and_cleans_own_temp(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Control run: normal archive succeeds and leaves artifact_errors empty.
+        control_cfg, control_opener, secret_canary = archive_io_harness()
+        control_outcome = await run_guest_worker(
+            control_cfg,
+            session_opener=control_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        control_out_dir = Path(control_cfg.output_dir)
+        assert (control_out_dir / "outcome.json").is_file()
+        assert (control_out_dir / "events.jsonl.gz").is_file()
+        assert control_outcome["status"] == "completed"
+        assert control_outcome["terminal_reason"] == "completed"
+        assert control_outcome["events_file"] == "events.jsonl.gz"
+        assert control_outcome["artifact_errors"] == {}
+        assert control_outcome["requests"] == 1
+        assert control_outcome["estimated_usd_cost"] == pytest.approx(0.025)
+        assert secret_canary not in (control_out_dir / "outcome.json").read_text(encoding="utf-8")
+
+        # Fault run: real staging file is created inside gzip.open and fails mid-write with ENOSPC.
+        fail_cfg, fail_opener, secret_canary = archive_io_harness()
+        fail_out_dir = Path(fail_cfg.output_dir)
+        fail_out_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_tmp = fail_out_dir / ".unrelated-keep.tmp"
+        unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
+
+        real_gzip_open = gzip.open
+        seen_staging_paths: list[Path] = []
+
+        class _FailingGzipHandle:
+            def __init__(self, inner: Any, path: Path) -> None:
+                self._inner = inner
+                self._path = path
+
+            def __enter__(self) -> _FailingGzipHandle:
+                self._inner.__enter__()
+                seen_staging_paths.append(self._path)
+                return self
+
+            def write(self, data: str) -> int:
+                # Write a prefix so the staging file exists with bytes on disk before failing.
+                self._inner.write(data[:8])
+                raise OSError(
+                    errno.ENOSPC,
+                    f"No space left on device while archiving token={secret_canary}",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def _failing_gzip_open(filename: Any, mode: str = "rb", *args: Any, **kwargs: Any) -> Any:
+            inner = real_gzip_open(filename, mode, *args, **kwargs)
+            return _FailingGzipHandle(inner, Path(filename))
+
+        monkeypatch.setattr("local_operator.evaluation.guest_worker.gzip.open", _failing_gzip_open)
+
+        outcome = await run_guest_worker(
+            fail_cfg,
+            session_opener=fail_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # Primary receipt persisted and authoritative for session outcome + spend.
+        outcome_path = fail_out_dir / "outcome.json"
+        assert outcome_path.is_file()
+        raw_outcome = outcome_path.read_text(encoding="utf-8")
+        persisted = json.loads(raw_outcome)
+        assert persisted == outcome
+
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "completed"
+        assert outcome["error"] is None
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 1200
+        assert outcome["output_tokens"] == 300
+        assert outcome["cache_read_tokens"] == 400
+        assert outcome["cache_write_tokens"] == 80
+        assert outcome["reasoning_tokens"] == 40
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.025)
+        assert outcome["recorded_usd_cost"] == pytest.approx(0.025)
+
+        # Failed auxiliary archive never points to a missing file and records diagnostics.
+        assert outcome["events_file"] is None
+        assert not (fail_out_dir / "events.jsonl.gz").exists()
+        events_err = outcome["artifact_errors"]["events_file"]
+        assert events_err["error_type"] == "OSError"
+        assert events_err["errno"] == errno.ENOSPC
+        assert events_err["errno_name"] == "ENOSPC"
+        assert "No space left on device" in events_err["message"]
+
+        # Secret canary scrubbed from both persisted outcome.json and returned artifact_errors.
+        assert secret_canary not in raw_outcome
+        assert secret_canary not in json.dumps(outcome)
+
+        # Only this call's own failed staging temp was removed; unrelated temp stays untouched.
+        assert len(seen_staging_paths) == 1
+        assert not seen_staging_paths[0].exists()
+        assert list(fail_out_dir.glob(".events.jsonl.gz.*.tmp")) == []
+        assert unrelated_tmp.is_file()
+        assert unrelated_tmp.read_text(encoding="utf-8") == "keep-me\n"
+
+        # Sensitive files cleaned up and provider env restored.
+        assert not (Path(fail_cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    @pytest.mark.asyncio
+    async def test_auxiliary_archive_io_error_preserves_session_failure_classification_and_usage(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        secret_holder: list[str] = []
+
+        def failing_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-fail-then-archive-err",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(
+                        input_tokens=600,
+                        output_tokens=150,
+                        cache_read_tokens=0,
+                        cache_write_tokens=0,
+                        reasoning_tokens=10,
+                        usd_cost=0.011,
+                    ),
+                    usage_reported=True,
+                )
+            )
+            raise RuntimeError(f"session boom key={secret_holder[0]}")
+
+        cfg, opener, secret_canary = archive_io_harness(on_prompt=failing_prompt)
+        secret_holder.append(secret_canary)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                PermissionError(errno.EACCES, f"Permission denied secret={secret_canary}")
+            ),
+        )
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        out_dir = Path(cfg.output_dir)
+        raw_outcome = (out_dir / "outcome.json").read_text(encoding="utf-8")
+        persisted = json.loads(raw_outcome)
+        assert persisted == outcome
+
+        # Session failure classification and billed spend remain authoritative.
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "RuntimeError"
+        assert outcome["error"] is not None
+        assert "RuntimeError: session boom" in outcome["error"]
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 600
+        assert outcome["output_tokens"] == 150
+        assert outcome["reasoning_tokens"] == 10
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.011)
+
+        # Archive failure recorded distinctly and scrubbed.
+        assert outcome["events_file"] is None
+        assert not (out_dir / "events.jsonl.gz").exists()
+        events_err = outcome["artifact_errors"]["events_file"]
+        assert events_err["error_type"] == "PermissionError"
+        assert events_err["errno"] == errno.EACCES
+        assert events_err["errno_name"] == "EACCES"
+        assert secret_canary not in raw_outcome
+        assert secret_canary not in json.dumps(outcome)
+
+    @pytest.mark.asyncio
+    async def test_primary_receipt_io_error_is_not_swallowed_and_cleans_own_temp(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg, opener, _ = archive_io_harness()
+        out_dir = Path(cfg.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_tmp = out_dir / ".unrelated-keep.tmp"
+        unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
+
+        real_replace = os.replace
+        failed_outcome_temps: list[Path] = []
+
+        def _fail_outcome_replace(src: Any, dst: Any) -> None:
+            if Path(dst).name == "outcome.json":
+                failed_outcome_temps.append(Path(src))
+                raise OSError(errno.EIO, "primary receipt I/O failure")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.replace", _fail_outcome_replace
+        )
+
+        with pytest.raises(OSError, match="primary receipt I/O failure"):
+            await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+
+        assert not (out_dir / "outcome.json").exists()
+        assert len(failed_outcome_temps) == 1
+        assert not failed_outcome_temps[0].exists()
+        assert list(out_dir.glob(".outcome.json.*.tmp")) == []
+        assert unrelated_tmp.is_file()
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    @pytest.mark.asyncio
+    async def test_cancellation_not_masked_by_auxiliary_archive_io_error_or_archive_cancel(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Control 1: episode cancelled in-flight + auxiliary archive OSError ->
+        # CancelledError still propagates unmasked AND cancelled outcome.json persists.
+        started = asyncio.Event()
+
+        async def blocking_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-cancelled-with-archive-err",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(input_tokens=500, output_tokens=50, usd_cost=0.004),
+                    usage_reported=True,
+                )
+            )
+            started.set()
+            await asyncio.sleep(30.0)
+
+        cfg, opener, _ = archive_io_harness(on_prompt=blocking_prompt)
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EIO, "archive disk error")),
+        )
+
+        task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+        assert persisted["requests"] == 1
+        assert persisted["input_tokens"] == 500
+        assert persisted["estimated_usd_cost"] == pytest.approx(0.004)
+        assert persisted["events_file"] is None
+        assert persisted["artifact_errors"]["events_file"]["errno_name"] == "EIO"
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+        # Control 2: CancelledError raised during _write_events_gzip is never swallowed.
+        cfg2, opener2, _ = archive_io_harness()
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                asyncio.CancelledError("cancelled during archive")
+            ),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await run_guest_worker(
+                cfg2,
+                session_opener=opener2,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        assert not (Path(cfg2.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    def test_write_events_gzip_never_unlinks_preexisting_file_on_collision(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out_dir = tmp_path / "collision"
+        out_dir.mkdir()
+        preexisting = out_dir / ".preexisting-staging.tmp"
+        preexisting.write_text("do-not-delete\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.unique_temp",
+            lambda *_a, **_kw: preexisting,
+        )
+
+        with pytest.raises(FileExistsError):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
