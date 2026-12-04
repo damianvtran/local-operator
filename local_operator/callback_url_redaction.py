@@ -31,7 +31,8 @@ bytes:
   callback-shaped: it also carries an always-sensitive name, or an opaque
   ``code`` (>= :data:`_CODE_MIN_CHARS`) next to ``session_state``/``iss``/
   ``client_info``, next to an opaque ``state`` (see :func:`_is_opaque_state`),
-  or under a sign-in path segment. ``?code=US&state=CA``,
+  next to GitHub's install-time ``setup_action``, on a loopback host (RFC 8252
+  §7.3 native-app redirect), or under a sign-in path segment. ``?code=US&state=CA``,
   ``?code=SUMMERSALE2026PROMO&state=CA`` and ``?state=closed`` stay readable.
 
 Masking IN PLACE (inside the URL) and CONTAINMENT (scrubbing the value from
@@ -80,6 +81,10 @@ ALWAYS_SENSITIVE = frozenset(
         "samlresponse",
         "samlart",
         "code_verifier",
+        # Okta IDX interaction-code flow: a one-time grant redeemed with PKCE,
+        # returned to the redirect URI in place of ``code``. A non-word name, so
+        # it needs no callback context.
+        "interaction_code",
         "oauth_token",
         "oauth_verifier",
         "token",
@@ -98,6 +103,18 @@ CALLBACK_SENSITIVE = frozenset({"code", "state", "nonce", "session_state"})
 #: (RFC 6749 §4.1.2 ``state``; OIDC ``session_state``; RFC 9207 ``iss``;
 #: Entra ID's ``client_info``).
 _CODE_COMPANIONS = frozenset({"state", "session_state", "iss", "client_info"})
+
+#: A GitHub App's install-time user authorization returns ``code`` with NO
+#: ``state``, beside ``installation_id`` and ``setup_action``. ``setup_action``
+#: is the marker: ``installation_id`` alone is too generic a name to make a
+#: ``code`` a grant.
+_INSTALL_COMPANIONS = frozenset({"setup_action"})
+
+#: RFC 8252 §7.3: a native app's loopback redirect (``http://127.0.0.1:<port>/``)
+#: carries ``code`` at an arbitrary path, often ``/``, with no ``state`` the
+#: provider must echo. The host must be EXACTLY one of these literals — a name
+#: that merely starts with ``localhost`` is an ordinary public host.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "[::1]", "localhost"})
 
 #: Path segments that name a sign-in landing page.
 _CALLBACK_PATH = re.compile(
@@ -180,12 +197,26 @@ def _is_callback(token: str, pairs: list[tuple[str, int, int]]) -> bool:
     code_lengths = [end - start for name, start, end in pairs if name == "code"]
     if not code_lengths or max(code_lengths) < _CODE_MIN_CHARS:
         return False
-    if names & (_CODE_COMPANIONS - {"state"}):
+    if names & ((_CODE_COMPANIONS - {"state"}) | _INSTALL_COMPANIONS):
         return True
     if any(name == "state" and _is_opaque_state(token[s:e]) for name, s, e in pairs):
         return True
     head = re.split(r"[?#]", token, maxsplit=1)[0]
+    if _host_of(head) in _LOOPBACK_HOSTS:
+        return True
     return bool(_CALLBACK_PATH.search(_path_of(head)))
+
+
+def _host_of(head: str) -> str:
+    """The lowercased host of ``scheme://host[:port]/path`` (or ``host/path``).
+
+    Userinfo and port are dropped; an IPv6 literal keeps its brackets, so it
+    compares against :data:`_LOOPBACK_HOSTS` as written in a URL.
+    """
+    authority = head.split("://", 1)[-1].split("/", 1)[0].rsplit("@", 1)[-1].lower()
+    if authority.startswith("["):
+        return authority[: authority.find("]") + 1] if "]" in authority else authority
+    return authority.split(":", 1)[0]
 
 
 def _path_of(head: str) -> str:

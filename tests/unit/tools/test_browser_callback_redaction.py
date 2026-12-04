@@ -408,3 +408,184 @@ def test_a_value_containing_a_question_mark_is_one_pair() -> None:
     masked, values = mask_callback_urls(text)
     assert masked == url("https://app.example.com/cb", "#", ("access_token", MASK), ("x", "1"))
     assert values == ["ab?cd=ef12"]
+
+
+# --- provider callback shapes outside the original contract ------------------
+#
+# Each shape is a real provider's documented callback (public docs only; every
+# value below is fake):
+# * Okta IDX interaction-code flow — ``interaction_code`` is a one-time grant
+#   redeemed with PKCE; a non-word name, so always sensitive.
+#   https://developer.okta.com/docs/concepts/interaction-code/
+# * GitHub App install-time user authorization — a ``code`` with NO ``state``
+#   beside ``installation_id`` and ``setup_action``.
+#   https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#generating-a-user-access-token-when-a-user-installs-your-app
+# * RFC 8252 §7.3 loopback redirect for native apps (Google's installed-app
+#   flow returns ``code`` + ``scope`` to ``http://127.0.0.1:<port>/``).
+#   https://www.rfc-editor.org/rfc/rfc8252#section-7.3
+
+OKTA_CODE = "FAKEfakeFAKEfake0123456789"
+OKTA_STATE = "Zm9vYmFyYmF6MTIz"
+GITHUB_CODE = "0123456789abcdef0123"
+LOOPBACK_CODE = "4/0AfakeFAKEfakeFAKEfake"
+
+OKTA_CALLBACK = url(
+    "https://app.example.com/login/callback",
+    "?",
+    ("interaction_code", OKTA_CODE),
+    ("state", OKTA_STATE),
+)
+GITHUB_INSTALL = url(
+    "https://app.example.com/github/setup",
+    "?",
+    ("code", GITHUB_CODE),
+    ("installation_id", "12345678"),
+    ("setup_action", "install"),
+)
+LOOPBACK_CALLBACKS = {
+    "ipv4": url("http://127.0.0.1:53682/", "?", ("code", LOOPBACK_CODE), ("scope", "email")),
+    "ipv6": url("http://[::1]:8080/", "?", ("code", LOOPBACK_CODE), ("scope", "email")),
+    "localhost": url("http://localhost:3000/", "?", ("code", LOOPBACK_CODE), ("scope", "email")),
+}
+
+#: ``(page, its fake bearer value(s), the masked page)``.
+PROVIDER_CALLBACKS = {
+    "okta-interaction-code": (
+        OKTA_CALLBACK,
+        (OKTA_CODE, OKTA_STATE),
+        url(
+            "https://app.example.com/login/callback",
+            "?",
+            ("interaction_code", MASK),
+            ("state", MASK),
+        ),
+    ),
+    "github-app-install": (
+        GITHUB_INSTALL,
+        (GITHUB_CODE,),
+        url(
+            "https://app.example.com/github/setup",
+            "?",
+            ("code", MASK),
+            ("installation_id", "12345678"),
+            ("setup_action", "install"),
+        ),
+    ),
+    **{
+        "loopback-"
+        + key: (
+            page,
+            (LOOPBACK_CODE,),
+            page.replace(LOOPBACK_CODE, MASK),
+        )
+        for key, page in LOOPBACK_CALLBACKS.items()
+    },
+}
+
+#: Ordinary links next to these shapes that must keep every byte.
+PROVIDER_CONTROLS = (
+    url("https://shop.example.com/checkout", "?", ("code", "SUMMERSALE2026PROMO"), ("state", "CA")),
+    url("https://shop.example.com/address", "?", ("code", "US")),
+    url("https://shop.example.com/", "?", ("code", "SUMMERSALE2026PROMO")),
+    "http://localhost:3000/products?page=2#reviews",
+    url("https://app.example.com/github/setup", "?", ("installation_id", "123")),
+    "https://github.com/org/repo/issues/1#issuecomment-123",
+    url("https://app.example.com/github/setup", "?", ("setup_action", "install")),
+    # A loopback-LOOKING name that is not a loopback host.
+    url("https://localhost.example.com/", "?", ("code", "SUMMERSALE2026PROMO")),
+    url("https://example.com/127.0.0.1/", "?", ("code", "SUMMERSALE2026PROMO")),
+)
+
+
+@pytest.mark.parametrize("case", PROVIDER_CALLBACKS, ids=list(PROVIDER_CALLBACKS))
+def test_provider_callback_shapes_are_masked_in_place(case: str) -> None:
+    page, values, expected = PROVIDER_CALLBACKS[case]
+    masked, found = mask_callback_urls(page)
+    assert masked == expected
+    assert set(found) == set(values)
+
+
+@pytest.mark.parametrize("case", PROVIDER_CALLBACKS, ids=list(PROVIDER_CALLBACKS))
+def test_provider_callback_shapes_are_masked_at_the_tool_funnel(monkeypatch, case: str) -> None:
+    """Model text, ``details.url`` and the untitled ``details.title`` via ``execute_browser``."""
+    page, values, expected = PROVIDER_CALLBACKS[case]
+    store = VariableStore()
+    ctx = ToolContext(cwd="/tmp", variables=store)
+    state = BrowserSurface()
+    state.surface_id = "ui:7:synthetic"
+
+    async def desktop_click(
+        tool_call_id: str,
+        args: dict[str, Any],
+        signal: Any = None,
+        on_update: Any = None,
+        context: Any = None,
+    ) -> ToolResult:
+        params = builtin.BrowserParams(action="click", selector="#continue")
+        return await builtin._bridge_action(
+            tool_call_id, state, "click", params, context, client=_DesktopHost(page)
+        )
+
+    raw = asyncio.run(desktop_click("t1", {}))
+    assert all(value in raw.text for value in values)
+
+    monkeypatch.setattr(builtin, "_execute_browser_command", desktop_click)
+    result = _await(
+        builtin.execute_browser("t1", {"action": "click", "selector": "#continue"}, None, None, ctx)
+    )
+    details = result.details or {}
+    rendered = result.text + json.dumps(details)
+    assert not any(value in rendered for value in values), rendered
+    assert details["url"] == expected
+    assert details["title"] == expected.split("://", 1)[1]
+    # Names, origin, path and ordinary companions stay readable in model text.
+    assert expected.split("://", 1)[1] in result.text
+    assert not any(value in asyncio.run(_persisted(result)) for value in values)
+    # The bearer value is contained: a later read echoing it is masked.
+    bearer = values[0]
+    assert bearer not in store.redact(f"later read: {bearer}")
+
+
+@pytest.mark.parametrize("text", PROVIDER_CONTROLS, ids=range(len(PROVIDER_CONTROLS)))
+def test_provider_shape_controls_are_byte_identical(text: str) -> None:
+    masked, values = mask_callback_urls(text)
+    assert masked is text
+    assert values == []
+
+
+@pytest.mark.parametrize(
+    "page, word",
+    [
+        (
+            url(
+                "https://app.example.com/login/callback",
+                "?",
+                ("interaction_code", "administrators"),
+            ),
+            "administrators",
+        ),
+        (
+            url(
+                "https://app.example.com/github/setup",
+                "?",
+                ("code", "responsibilities"),
+                ("setup_action", "install"),
+            ),
+            "responsibilities",
+        ),
+        (url("http://127.0.0.1:53682/", "?", ("code", "responsibilities")), "responsibilities"),
+    ],
+    ids=["okta", "github", "loopback"],
+)
+def test_an_ordinary_word_under_a_new_callback_shape_never_registers(page: str, word: str) -> None:
+    """The #3943 class: masked in its URL, never a session-wide mask."""
+    store = VariableStore()
+    ctx = ToolContext(cwd="/tmp", variables=store)
+    result = ToolResult(
+        tool_call_id="t1", content=[TextContent(text=f"{page} {word}")], details={"url": page}
+    )
+    redacted = builtin._redact_browser_callbacks(result, ctx)
+    assert word not in (redacted.details or {})["url"]
+    assert redacted.text.endswith(f" {word}")
+    assert store.redact(f"see {word}") == f"see {word}"
+    assert store.redact_arguments(f"git checkout -b {word}") == f"git checkout -b {word}"
