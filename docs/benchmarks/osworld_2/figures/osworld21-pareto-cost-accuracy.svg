@@ -75,9 +75,9 @@
 <line x1="521.89" y1="218.63" x2="505.89" y2="202.63" stroke="#0284c7" stroke-width="1.1" opacity="0.75"/>
 <text x="501.89" y="190.63" dy="0.35em" text-anchor="end" font-size="10.8" font-weight="bold" fill="#0284c7">MuseSpark 1.3 completed-only (65/82 diag.)</text>
 <text x="501.89" y="205.63" dy="0.35em" text-anchor="end" font-size="10.0" font-weight="normal" fill="#64748b">$2.42 subset mean · 38.46% (non-headline)</text>
-<text x="567.38" y="241.01" dy="0.35em" text-anchor="start" font-size="11.8" font-weight="bold" fill="#0f172a">local-operator · Kimi K3.1 Pro</text>
-<text x="567.38" y="256.01" dy="0.35em" text-anchor="start" font-size="10.6" font-weight="bold" fill="#0f766e">$2.86/task · 37.80% (31/82 strict)</text>
-<text x="567.38" y="270.01" dy="0.35em" text-anchor="start" font-size="9.8" font-weight="normal" fill="#64748b">5.0× lower cost vs Sai</text>
+<text x="578.00" y="236.01" dy="0.35em" text-anchor="start" font-size="11.8" font-weight="bold" fill="#0f172a">local-operator · Kimi K3.1 Pro</text>
+<text x="578.00" y="250.01" dy="0.35em" text-anchor="start" font-size="10.6" font-weight="bold" fill="#0f766e">$2.86/task · 37.80% (31/82 strict)</text>
+<text x="578.00" y="263.51" dy="0.35em" text-anchor="start" font-size="9.8" font-weight="normal" fill="#64748b">5.0× lower cost vs Sai</text>
 <line x1="550.14" y1="272.45" x2="539.14" y2="279.45" stroke="#0f766e" stroke-width="1.1" opacity="0.6"/>
 <text x="535.14" y="279.45" dy="0.35em" text-anchor="end" font-size="11.4" font-weight="bold" fill="#0f172a">local-operator · MuseSpark 1.3 ($6 cap)</text>
 <text x="535.14" y="294.45" dy="0.35em" text-anchor="end" font-size="10.2" font-weight="normal" fill="#475569">$2.97/task · 31.71% (26/82; 11 caps)</text>

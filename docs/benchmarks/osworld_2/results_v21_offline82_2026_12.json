@@ -113,7 +113,7 @@
           "full82-kimi31-v1",
           "gitlab-026-kimi31"
         ],
-        "notes": "Single clean pass (0 infra errors across all 82 tasks). 5 failed rows = 1 upstream OpenRouter HTTP 429 (task_019) + 4 No-progress repeated tool-arg loops (tasks 047, 053, 060, 070); 1 missing_outcome (task_048); 2 wall timeouts (tasks 056, 108); 2 budget caps at $10 (tasks 067, 079).",
+        "notes": "Single clean pass: 0 transport/413/VM provisioning errors (no infra replay wave required). 5 failed rows = 1 upstream OpenRouter HTTP 429 (task_019) + 4 No-progress repeated tool-arg loops (tasks 047, 053, 060, 070); 1 status='error', terminal_reason='missing_outcome' (task_048, wall_s=5895.0, unlogged cost_usd=0.0; worst-case +$10 cap bound <= $244.44 total / <= $2.98/task); 2 wall timeouts (tasks 056, 108); 2 budget caps at $10 (tasks 067, 079).",
         "feature_commit": "651af14a0fdc"
       },
       "missing_tasks": [],
@@ -1399,7 +1399,7 @@
           "replay-ds1017-047-048-v2",
           "gitlab-026-ds1017"
         ],
-        "notes": "Ultra-low-cost frontier open-weight arm ($18.62 total for all 82 tasks = $0.227/task mean, $0.195 median, 96.86% cache hit).",
+        "notes": "Ultra-low-cost frontier open-weight arm ($18.62 logged total for all 82 tasks = $0.227/task mean, $0.195 median, 96.86% cache hit). 1 status='error', terminal_reason='missing_outcome' (task_048, wall_s=4092.87, unlogged cost_usd=0.0; worst-case +$10 cap bound <= $28.62 total / <= $0.35/task, or <= $19.05 at p90 $0.43).",
         "feature_commits": [
           "6ace199282a0",
           "b5afa553158e",

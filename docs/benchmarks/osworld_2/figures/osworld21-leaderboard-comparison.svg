@@ -139,6 +139,6 @@
 <text x="785.20" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">80%</text>
 <text x="876.00" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">100%</text>
 <line x1="32.00" y1="682.50" x2="928.00" y2="682.50" stroke="#e2e8f0" stroke-width="1"/>
-<text x="32.00" y="698.50" dy="0.35em" text-anchor="start" font-size="10.5" font-weight="normal" fill="#64748b">local-operator rows use strict 82/82 all-task denominators (zero excluded). *Darwinx uses 0.99 binary threshold (others: exact 1.0).</text>
+<text x="32.00" y="698.50" dy="0.35em" text-anchor="start" font-size="10.0" font-weight="normal" fill="#64748b">local-operator rows use strict 82/82 denominators (zero excluded, exact == 1.0). *Darwinx uses &gt;= 0.99; MiniMax M3.1 Flash uses &gt;= 0.999999 (XLANG metadata).</text>
 <text x="32.00" y="714.50" dy="0.35em" text-anchor="start" font-size="10.5" font-weight="normal" fill="#64748b">†MuseSpark 1.3 ($6 cap) hit 11 spend caps mid-flight; uncapped completed-only diagnostic: 38.46% binary (25/65), 71.00% partial.</text>
 </svg>
