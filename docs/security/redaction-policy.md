@@ -71,12 +71,15 @@ are masked wherever they appear on a model-visible surface:
   the VALUE of a sign-in callback parameter, in the query AND in a `k=v&k=v`
   fragment: `access_token`, `id_token`, `refresh_token`, `logout_token`,
   `client_secret`, `client_assertion`, `assertion`, `SAMLResponse`, `SAMLart`,
-  `code_verifier`, `oauth_token`, `oauth_verifier`, `token`, `password`,
+  `code_verifier`, `interaction_code` (Okta IDX), `oauth_token`,
+  `oauth_verifier`, `token`, `password`,
   `passwd`, `secret`, `sig`, `signature` in any URL; and `code`, `state`,
   `nonce`, `session_state` only on a callback-shaped URL (one of the former, or
   a `code` of 16+ characters beside `session_state`/`iss`/`client_info`,
-  beside an opaque `state` — 8+ characters, not letters only — or under a
-  sign-in path segment). Only BEARER values (the always-sensitive names and a
+  beside an opaque `state` — 8+ characters, not letters only — beside
+  GitHub's install-time `setup_action`, on a loopback host exactly
+  `127.0.0.1`/`[::1]`/`localhost` (RFC 8252 §7.3 native-app redirect, any
+  port), or under a sign-in path segment). Only BEARER values (the always-sensitive names and a
   callback `code`) that pass the shared promotion gate
   (`is_registerable_component`; no ordinary word, DNS name, path or origin)
   are scrubbed as exact strings (and their percent-decoded spelling, 8+
@@ -392,6 +395,12 @@ comment.
   near-zero-FP across ordinary output. A `code` with no companion and no
   sign-in path segment, and a `code` under 16 characters, are not read as a
   grant.
+* **Residual — a bare `code` on an ordinary path.** A provider that returns
+  `code` with only a word `state` (Cognito's documented `state=abcdefg`) or
+  none, on a non-sign-in, non-loopback path, is not masked: the same URL shape
+  is a promo link (`?code=SUMMERSALE2026PROMO&state=CA`) that must stay
+  readable. JARM `response=` and `id_token_hint` need no callback rule: their
+  JWT value is already masked by the shared JWT shape rule.
 * **Residual — the desktop app's own history.** The desktop host's browser
   history (`browser-history.json` in the app's user data) stores the page URL
   without its fragment but WITH its query, plus the page title. That file is
