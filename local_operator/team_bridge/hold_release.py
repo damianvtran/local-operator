@@ -638,13 +638,21 @@ def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
 
 
 def key_protection(config_dir: Path | str) -> str:
-    """``hardware`` or ``file_only``: the D3 disclosure the card shows.
+    """``hardware``, ``file_only`` or ``unavailable``: the D3 disclosure the card shows.
 
     ``file_only`` means any process running as this user can read the key and
     sign a release. ``hardware`` still does not stop same-user code forging a
     bridge-store row (S-9); it only means a signature needed the device.
+    ``unavailable`` means no operator anchor is loadable, so no release could
+    verify on consume whatever key signed it: claiming either protection level
+    there describes a key the machine does not have (with no anchor and no
+    file key the backend name still resolves to ``auto``, which read as
+    ``file_only``).
     """
 
+    spki, _key_id = anchor_spki(config_dir)
+    if spki is None:
+        return "unavailable"
     try:
         from local_operator.operator.sign import resolve_backend_name
         from local_operator.operator.trust import is_presence_backend
@@ -659,7 +667,8 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     """Sign with the local operator key; ``(signature_hex, key_id)``. Prompts where it can.
 
     Raises :class:`ReleaseSigningUnavailable` when there is no key or the
-    gesture failed; no exception text reaches a caller (it can carry paths).
+    gesture failed; no exception text reaches a caller (it can carry paths),
+    only the closed :attr:`ReleaseSigningUnavailable.reason`.
     """
 
     from local_operator.operator.keychain import KeyBackendError
@@ -673,13 +682,16 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     try:
         signer = load_signer(config_root=root, backend_name=resolve_backend_name(root))
     except KeyBackendError as exc:
-        raise ReleaseSigningUnavailable() from exc
+        raise ReleaseSigningUnavailable("backend_unavailable") from exc
     if signer is None:
-        raise ReleaseSigningUnavailable()
+        # Both need `lop operator init`; the anchor is named first because
+        # without it even a key that signed would never verify on consume.
+        no_anchor = anchor_spki(root)[0] is None
+        raise ReleaseSigningUnavailable("no_anchor" if no_anchor else "no_key")
     try:
         signed = sign_message(signer, message, timeout=None)
     except KeyBackendError as exc:
-        raise ReleaseSigningUnavailable() from exc
+        raise ReleaseSigningUnavailable("backend_unavailable") from exc
     finally:
         signer.close()
     return signed.sig, signed.key_id
@@ -731,8 +743,21 @@ def log_release(code: str) -> None:
     logger.info("bridge: owner release code=%s", code)
 
 
+#: Why no release signature was produced, closed so it may reach a log line:
+#: ``no_anchor`` (no key and no operator anchor), ``no_key`` (an anchor but no
+#: key here), ``backend_unavailable`` (the key backend refused: a helper that
+#: cannot run, an unreadable key, a cancelled or failed gesture).
+RELEASE_SIGNING_REASONS = frozenset({"no_anchor", "no_key", "backend_unavailable"})
+
+
 class ReleaseSigningUnavailable(Exception):
     """No operator key could sign (absent, unreadable, or the gesture failed)."""
+
+    def __init__(self, reason: str = "backend_unavailable") -> None:
+        if reason not in RELEASE_SIGNING_REASONS:
+            raise ValueError("unknown release signing reason")
+        super().__init__(reason)
+        self.reason = reason
 
 
 # -- the per-message inbox notice (DESIGN §2, S-10) ---------------------------
