@@ -5328,13 +5328,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/evaluation/guest_worker.py::_write_events_gzip",
         "os.replace",
-        "Atomically publishes this call's sibling .events.<rand>.jsonl.gz.tmp FILE onto "
-        "<output_dir>/events.jsonl.gz in the episode output root; never sessions/.",
+        "Atomically publishes this call's sibling .events.jsonl.gz.<pid>.<tid>.<rand>.tmp FILE "
+        "onto <output_dir>/events.jsonl.gz in the episode output root; never sessions/.",
     ),
     (
         "local_operator/evaluation/guest_worker.py::_write_outcome_json",
         "os.replace",
-        "Atomically publishes this call's sibling .outcome.<rand>.json.tmp FILE onto "
+        "Atomically publishes this call's sibling .outcome.json.<pid>.<tid>.<rand>.tmp FILE onto "
         "<output_dir>/outcome.json in the episode output root; never sessions/.",
     ),
 )
