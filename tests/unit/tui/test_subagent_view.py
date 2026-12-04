@@ -4724,6 +4724,8 @@ async def _narrow_landing_fixture(tmp_path) -> tuple[FakeSession, _Job]:
     job = _job_with(events, status="running")
     session = FakeSession()
     session.jobs = _fake_jobs(job)
+    # No owner-side runtime publication over the synthetic roster.
+    session.owns_runtime = False  # type: ignore[attr-defined]
     session._subagent_comms = type(
         "Comms", (), {"session_dir_of": lambda self, _job_id: transcript.directory}
     )()
@@ -4837,8 +4839,8 @@ async def _exercise_initial_landing_publication(
         if block is notice:
             await allow_mount.wait()
 
-    def observe_snap(view: SubagentView) -> None:
-        snap(view)
+    def observe_snap(view: SubagentView, generation: int) -> None:
+        snap(view, generation)
         if notice is not None and not notice.is_mounted and not view._initial_tail_pending:
             if not attempted.done():
                 attempted.set_result(_landing_owner_top(view))
@@ -4873,8 +4875,9 @@ async def _exercise_initial_landing_publication(
         trajectory_height = view._body.virtual_size.height
         assert trajectory_height > 0 and view._initial_tail_pending
         signal = view.screen.screen_layout_refresh_signal
-        # No unrelated 1 Hz job tick should supply another product snap to
-        # the negative control. History and both layouts still run normally.
+        # Isolate publication from the 1 Hz job tick, then deliver the real
+        # refresh ourselves. A refresh must not undo what publication respected.
+        refresh_subagent_view = app._refresh_subagent_view
         monkeypatch.setattr(app, "_refresh_subagent_view", lambda *_: None)
         try:
             async with asyncio.timeout(BOOT_DEADLOCK_GUARD_S):
@@ -4889,10 +4892,10 @@ async def _exercise_initial_landing_publication(
                     anchor = body._tail_anchor
                     revision = anchor.release_revision
                     if reader_intent == "end":
-                        # Native End deliberately reacquires the tail without
-                        # bumping its release revision. Direction conveys intent.
-                        body.action_scroll_end()
-                        assert anchor.release_revision == revision
+                        # Run the reader's native End binding without Pilot.press's
+                        # screen-wide drain: it waits for the Mount we are holding.
+                        assert await app.run_action("scroll_end", body)
+                        assert anchor.following and anchor.release_revision == revision
                         assert view._cancel_landing_wake is None
                     else:
                         # The anchor can be released and reacquired before a
@@ -4921,10 +4924,25 @@ async def _exercise_initial_landing_publication(
                         offset == owner == delayed_notice.virtual_region.y
                     ), f"publishing the notice left a wrap fragment at {offset} (head {owner})"
                 else:
+                    assert (early_offset, owner) == (26, 25)
                     assert (
                         offset == early_offset and owner == delayed_notice.virtual_region.y
                     ), f"the publication wake displaced the reader: {early_offset} -> {offset}"
                     assert view._cancel_landing_wake is None
+                    monkeypatch.setattr(app, "_refresh_subagent_view", refresh_subagent_view)
+                    app._refresh_subagent_view()
+                    # The ordinary repaint queues its snap two callbacks deep.
+                    # Observe after both callbacks, even if no snap is needed.
+                    refreshed: asyncio.Future[tuple[float, float | None]] = loop.create_future()
+                    view.call_after_refresh(
+                        lambda: view.call_after_refresh(
+                            lambda: refreshed.set_result(_landing_owner_top(view))
+                        )
+                    )
+                    assert await refreshed == (early_offset, delayed_notice.virtual_region.y), (
+                        f"normal refresh displaced the reader: expected {early_offset} "
+                        f"over head {owner}, got {refreshed.result()}"
+                    )
         finally:
             signal.unsubscribe(view._body)
             allow_history.set()
@@ -4962,7 +4980,7 @@ async def test_initial_landing_leaves_a_fully_mapped_gap_pending(tmp_path) -> No
         offset, owner = _landing_owner_top(view)
         assert owner is None and offset == view._body.max_scroll_y
         assert view._landing_snap_pending
-        view._snap_landing_to_row_head()
+        view._snap_landing_to_row_head(view._history_generation)
         assert _landing_owner_top(view) == (offset, None)
         assert view._landing_snap_pending and view._cancel_landing_wake is None
 
