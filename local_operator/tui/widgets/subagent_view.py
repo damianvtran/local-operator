@@ -61,7 +61,9 @@ from rich.style import Style
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.errors import NoWidget
 from textual.message import Message
+from textual.screen import Screen
 from textual.widgets import Static
 
 from local_operator.ansi import strip_control_sequences
@@ -2207,6 +2209,9 @@ class SubagentView(Vertical):
         #: onto a row head so the first glance is a statement; later
         #: refreshes leave a reader who has already scrolled alone.
         self._landing_snap_pending = True
+        self._cancel_landing_wake: Callable[[], None] | None = None
+        self._landing_wake_revision: int | None = None
+        self._landing_reader_owned = False
 
     @property
     def job_id(self) -> str:
@@ -2287,6 +2292,7 @@ class SubagentView(Vertical):
         self._maybe_load_history(initial=True)
 
     def on_unmount(self) -> None:
+        self._stop_landing_wake()
         self._stop_spinner()
 
     def on_resize(self) -> None:
@@ -2335,6 +2341,7 @@ class SubagentView(Vertical):
             self._entries = []
             self._blocks = []
             self._head_block = None
+            self._landing_reader_owned = False
             self._landing_snap_pending = True
             self._truncation.display = False
             self._reset_history(transcript_directory)
@@ -2479,7 +2486,11 @@ class SubagentView(Vertical):
             self._stop_spinner()
 
     def _reset_history(self, directory: str | None) -> None:
+        self._stop_landing_wake()
         self._history_generation += 1
+        # The queued initial read belongs to this directory. Resetting the
+        # body can visit the top before it starts; that isn't a paging request.
+        self._initial_tail_pending = bool(directory)
         self._history_directory = directory
         self._history_cursor = None
         self._history_ids = set()
@@ -2789,6 +2800,10 @@ class SubagentView(Vertical):
         at the top — one page per real arrival. What the two suppressions
         remove is the page that no travel paid for.
         """
+        if _args and _args[0] is not None:
+            # Directional input owns the viewport even when it requests the
+            # exact tail (End); offset observations do not express intent.
+            self._claim_landing_for_reader()
         if self._history_loading:
             return
         if continuous and self._body.scroll_y <= 1:
@@ -2862,6 +2877,7 @@ class SubagentView(Vertical):
         is following its own output, so an eager release stops the rows it goes
         on to produce from being carried into view (review round 1, M1).
         """
+        self._claim_landing_for_reader()
         body = self._body
         with body._tail_anchor.programmatic_scroll():
             body.scroll_home(animate=False, immediate=True)
@@ -2905,6 +2921,7 @@ class SubagentView(Vertical):
         hold exists to keep still. Reasoned from that arithmetic, not yet pinned
         by a test: reaching the ordering needs fault injection.
         """
+        self._claim_landing_for_reader()
         self._body.scroll_end(animate=False)
 
     def _maybe_load_history(
@@ -3081,21 +3098,25 @@ class SubagentView(Vertical):
         """
         if not self._initial_tail_pending and not self._landing_snap_pending:
             return
+        generation = self._history_generation
 
         def settle() -> None:
+            if not self.is_attached or generation != self._history_generation:
+                return
+            # History has settled even if its automatic landing no longer owns
+            # the viewport. Don't leave the page-back gate closed in that case.
+            self._initial_tail_pending = False
+            if not self._landing_may_move():
+                return
             # Immediate, not Textual's deferred ``scroll_end``: that API
             # re-measures a frame later and lands short of a body that
             # is still growing (the same reason ``TranscriptView``
             # documents ``_scroll_to_tail``). Re-arming is load-bearing
-            # — the pre-history layout may already have consumed the
-            # one-shot on a trajectory-only body. Clear the history
-            # gate BEFORE the snap: `_snap_landing_to_row_head` refuses
-            # while `_initial_tail_pending` is set, which is what kept
-            # the one-shot off the pre-history body.
-            self._initial_tail_pending = False
+            # — an untouched trajectory-only body may have already spent
+            # the one-shot before the directory was known.
             self._landing_snap_pending = True
             self._body._scroll_to_tail()
-            self._snap_landing_to_row_head()
+            self._snap_landing_to_row_head(generation)
 
         self.call_after_refresh(settle)
 
@@ -3698,13 +3719,97 @@ class SubagentView(Vertical):
             # fragment). Snapping on the first refresh sees offset 0 and
             # would either no-op or consume the one-shot before the
             # fragment exists.
-            self.call_after_refresh(self._schedule_landing_snap)
+            self.call_after_refresh(self._schedule_landing_snap, self._history_generation)
 
-    def _schedule_landing_snap(self) -> None:
-        if self._landing_snap_pending:
-            self.call_after_refresh(self._snap_landing_to_row_head)
+    def _schedule_landing_snap(self, generation: int) -> None:
+        if generation == self._history_generation and self._landing_snap_pending:
+            self.call_after_refresh(self._snap_landing_to_row_head, generation)
 
-    def _snap_landing_to_row_head(self) -> None:
+    def _claim_landing_for_reader(self) -> None:
+        # Ownership belongs to this child view, not its history source. Learning
+        # a directory can re-arm an untouched opening but can't reclaim a reader.
+        self._landing_reader_owned = True
+        self._landing_snap_pending = False
+        self._stop_landing_wake()
+
+    def _landing_may_move(self) -> bool:
+        # A release and reacquire while waiting for publication can leave the
+        # anchor following again. Detect it whichever landing route runs first.
+        revision = self._landing_wake_revision
+        if revision is not None and revision != self._body._tail_anchor.release_revision:
+            self._claim_landing_for_reader()
+        return not self._landing_reader_owned
+
+    def _stop_landing_wake(self) -> None:
+        if (cancel := self._cancel_landing_wake) is not None:
+            cancel()
+
+    def _landing_has_unpublished_rows(self, screen: Screen[Any]) -> bool:
+        try:
+            for block in self._body.blocks():
+                if block.display:
+                    screen.find_widget(block)
+        except NoWidget:
+            return True
+        return False
+
+    def _wake_landing_on_row_publication(self) -> None:
+        generation = self._history_generation
+        body = self._body
+        anchor = body._tail_anchor
+        if (
+            self._cancel_landing_wake is not None
+            or not anchor.following
+            or body.scroll_offset.y != body.max_scroll_y
+        ):
+            return
+        screen = self.screen
+        if not self._landing_has_unpublished_rows(screen):
+            return  # A fully mapped gap needs neither a snap nor a wake.
+        queued = False
+        signal = screen.screen_layout_refresh_signal
+
+        def cancel() -> None:
+            signal.unsubscribe(self)
+            self._cancel_landing_wake = None
+            self._landing_wake_revision = None
+
+        def resume() -> None:
+            nonlocal queued
+            queued = False
+            if self._cancel_landing_wake is not cancel:
+                return  # The callback was queued before cancellation or retarget.
+            if not self.is_attached or generation != self._history_generation:
+                cancel()
+                return
+            if (
+                not self._landing_may_move()
+                or not self._landing_snap_pending
+                or self._initial_tail_pending
+                or not anchor.following
+                or body.scroll_offset.y != body.max_scroll_y
+            ):
+                self._stop_landing_wake()
+                return
+            if self._landing_has_unpublished_rows(screen):
+                return
+            cancel()
+            self._snap_landing_to_row_head(generation)
+
+        def on_layout(_: Screen[Any]) -> None:
+            nonlocal queued
+            if not queued:
+                queued = True
+                self.call_next(resume)
+
+        # A registered row counts toward the extent before Mount completes,
+        # but Textual excludes it from the compositor map. Wait for a real
+        # layout publication and resume outside the compositor's layout pass.
+        self._cancel_landing_wake = cancel
+        self._landing_wake_revision = anchor.release_revision
+        signal.subscribe(self, on_layout, immediate=True)
+
+    def _snap_landing_to_row_head(self, generation: int) -> None:
         """Land the first glance on a row HEAD, not a wrap fragment.
 
         Sticky-tail following puts the newest content at the bottom of the
@@ -3723,7 +3828,12 @@ class SubagentView(Vertical):
         One-shot on open. A reader who has already scrolled owns the
         offset; yanking it on a later refresh is the defect this is not.
         """
-        if not self._landing_snap_pending:
+        if (
+            not self.is_attached
+            or generation != self._history_generation
+            or not self._landing_snap_pending
+            or not self._landing_may_move()
+        ):
             return
         # The trajectory-only body is not the first glance. Keep the
         # one-shot until `_settle_initial_landing` has the durable page
@@ -3739,6 +3849,7 @@ class SubagentView(Vertical):
         if not body.blocks() or body.virtual_size.height <= body.size.height:
             if body.max_scroll_y <= 0 and body.blocks():
                 # Content fits: there is no fragment to snap off. Done.
+                self._stop_landing_wake()
                 self._landing_snap_pending = False
             return
         offset = body.scroll_offset.y
@@ -3763,14 +3874,9 @@ class SubagentView(Vertical):
         # make and no reason to retire the guard.
         #
         # The cost of that is a one-shot which may never be spent on a
-        # completed child that sends no further refresh. That is deliberate
-        # and safe rather than merely tolerable: a surviving one-shot can only
-        # ever snap to the head of the block that owns the CURRENT offset, so
-        # firing it late is a no-op or a correction upward inside the block
-        # the reader is already looking at — never a jump somewhere else.
-        # Verified against the alternative during review: a reader parked
-        # mid-block and then repainted is yanked in MORE configurations
-        # without this guard than with it.
+        # completed child that sends no further refresh. An untouched view can
+        # still make its first correction if a later refresh finds a row at
+        # the current offset; explicit reader input retires that opportunity.
         #
         # Observed on CI four times with identical numbers — ``offset=28,
         # owner_top=25, max=28`` — and reproduced locally under xdist with the
@@ -3778,15 +3884,15 @@ class SubagentView(Vertical):
         # deciding call saw the FINAL extent (37) and still found no owner,
         # because the notice's region had not been republished yet.
         #
-        # Returning WITHOUT clearing the flag is the point: the one-shot
-        # survives to the next refresh, which is what a one-shot is for. The
-        # user-visible alternative is issue #407 itself — a narrow page
-        # opening on a hanging-indented red continuation line instead of the
-        # notice's first row.
+        # Keep the one-shot armed on a gap, but wake it on actual publication
+        # if a region is missing. An after-refresh callback alone can drain
+        # before that row mounts, and no later job refresh is guaranteed.
         if not any(
             block.virtual_region.y <= offset < block.virtual_region.bottom for block in blocks
         ):
+            self._wake_landing_on_row_publication()
             return
+        self._stop_landing_wake()
         target = offset
         for block in blocks:
             top = block.virtual_region.y
