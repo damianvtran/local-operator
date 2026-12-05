@@ -1261,6 +1261,8 @@ async def _search_brave(
 #: nothing.
 EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp"
 PARALLEL_MCP_ENDPOINT = "https://search.parallel.ai/mcp"
+KEENABLE_MCP_ENDPOINT = "https://api.keenable.ai/mcp"
+KEENABLE_MCP_PUBLIC_ENDPOINT = "https://api.keenable.ai/mcp-public"
 
 #: Both media types are REQUIRED by Exa: a JSON-only ``Accept`` is refused with
 #: 406 "Client must accept both application/json and text/event-stream"
@@ -1535,6 +1537,120 @@ async def _search_parallel(
     )
 
 
+KEENABLE_DATA_POLICY_URL = "https://docs.keenable.ai/data-privacy.md"
+KEENABLE_PRICING_URL = "https://docs.keenable.ai/credits"
+# Shown wherever Keenable is selected, before any search reaches it.
+KEENABLE_SELECTION_NOTICE = (
+    "Keenable receives each search query and logs it and the returned results "
+    f"on its default data policy ({KEENABLE_DATA_POLICY_URL}). The keyless leg is "
+    "always on that policy, including the first attempt when a key that qualifies "
+    "for zero data retention is stored. Do not search for secrets or personal "
+    "data. With KEENABLE_API_KEY stored, keyed searches past the free monthly "
+    f"allowance are billed ({KEENABLE_PRICING_URL})."
+)
+
+
+_KEENABLE_HOW_TO = "To use it, name it in `search order <providers...> keenable`"
+# Returned without a closing period, like every `provider_landing_line` sentence.
+KEENABLE_NOT_LISTED_LINE = (
+    "keenable is not excluded, but it is opt-in only and is NOT in the search "
+    f"chain yet; a stored key does not add it. {_KEENABLE_HOW_TO}"
+)
+
+
+_KEENABLE_BLOCK_HEADER = re.compile(r"(?m)^Title:[ \t]*")
+
+
+def parse_keenable_mcp_text(text: str, limit: int) -> list[SearchSource]:
+    """Map Keenable's rendered Title/URL/Published/Acquired/Snippets blob onto sources.
+
+    The documented text shape (docs.keenable.ai/mcp-server.md#search-results) has
+    ``Published:`` as the publish date and ``Acquired:`` as the date Keenable
+    indexed the page; both are optional. Only ``Published:`` maps to
+    ``published_date``: an indexing date is not a publication date, so an
+    acquired-only record leaves it unset. Blocks are separated by ``---`` lines.
+
+    This is a sibling of :func:`parse_exa_mcp_text`, not a reuse of it: Exa's
+    parser looks for ``Highlights:``, which Keenable does not emit.
+    """
+    sources: list[SearchSource] = []
+    for block in _KEENABLE_BLOCK_HEADER.split(text)[1:]:
+        lines = block.splitlines()
+        title = lines[0].strip() if lines else ""
+        url = ""
+        published: str | None = None
+        snippet_lines: list[str] = []
+        in_snippets = False
+        for line in lines[1:]:
+            if line.strip() == "---":
+                # Block separator; never part of a snippet.
+                continue
+            if in_snippets:
+                snippet_lines.append(line.rstrip())
+                continue
+            stripped = line.strip()
+            if stripped.startswith("URL:"):
+                url = url or stripped[len("URL:") :].strip()
+            elif stripped.startswith("Published:"):
+                value = stripped[len("Published:") :].strip()
+                published = None if value in ("", "N/A") else value
+            elif stripped.startswith("Snippets:"):
+                in_snippets = True
+            # ``Acquired:`` (indexing date) is deliberately not mapped.
+        source = _source(
+            title=title,
+            url=url,
+            snippet="\n".join(value for value in snippet_lines if value.strip()),
+            published_date=published,
+        )
+        if source is None:
+            continue
+        sources.append(source)
+        if len(sources) >= limit:
+            break
+    return sources
+
+
+async def _search_keenable(
+    client: httpx.AsyncClient,
+    config_dir: Path | None,
+    _settings: WebSearchSettings,
+    query: str,
+    limit: int,
+) -> SearchResponse:
+    """Keyless-first Keenable MCP search on the public, documented endpoints.
+
+    The free leg (``LEG_MODE`` is the keyless mode, or no key is stored) posts
+    to ``/mcp-public`` with no API key. The keyed leg posts to ``/mcp`` with
+    ``X-API-Key`` from ``KEENABLE_API_KEY``. Both call the ``search_web_pages``
+    tool. A stored key never rides the free leg, so naming the provider does
+    not spend until the paid band.
+    """
+    key = _keyed_leg(config_dir, "KEENABLE_API_KEY")
+    if key:
+        endpoint = KEENABLE_MCP_ENDPOINT
+        headers = {"X-API-Key": key}
+        auth_mode = "api-key"
+    else:
+        endpoint = KEENABLE_MCP_PUBLIC_ENDPOINT
+        headers = {"X-Keenable-Title": "Local Operator"}
+        auth_mode = "keyless-mcp"
+    payload = await _mcp_call(
+        client,
+        endpoint,
+        "search_web_pages",
+        {"query": query, "max_results": limit},
+        label="Keenable",
+        headers=headers,
+    )
+    return SearchResponse(
+        provider="keenable",
+        auth_mode=auth_mode,
+        sources=parse_keenable_mcp_text(_mcp_text(payload), limit),
+        usage=SearchUsage(keyless=not key),
+    )
+
+
 async def _search_serpapi(
     client: httpx.AsyncClient,
     config_dir: Path | None,
@@ -1678,6 +1794,21 @@ PROVIDERS: dict[SearchProviderId, ProviderDefinition] = {
         ("PARALLEL_API_KEY",),
         _search_parallel,
     ),
+    "keenable": ProviderDefinition(
+        "keenable",
+        "Keenable",
+        "free keyless MCP / API key",
+        (
+            "Opt-in only: name it in `local-operator search order` (which writes "
+            "web_search.providers); `search enable`/`search setup` alone do not add "
+            "it. Keyless MCP search (free, rate-limited); KEENABLE_API_KEY raises "
+            "the limits and is billed past the free monthly allowance. Keenable "
+            "logs each query and its results on its default data policy, keyless "
+            "always; do not search for secrets or personal data."
+        ),
+        ("KEENABLE_API_KEY",),
+        _search_keenable,
+    ),
     "serpapi": ProviderDefinition(
         "serpapi",
         "SerpApi",
@@ -1743,6 +1874,7 @@ DUAL_MODE_FREE_MODES: dict[SearchProviderId, str] = {
     "tavily": "keyless",
     "exa": "keyless-mcp",
     "parallel": "keyless-mcp",
+    "keenable": "keyless-mcp",
     "perplexity": "anonymous",
 }
 
@@ -1898,13 +2030,16 @@ def provider_legs(
         return []
     free_mode = DUAL_MODE_FREE_MODES.get(provider_id)
     if free_mode is not None:
-        free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS[provider_id])
+        # Explicit-only providers (absent from AUTO_PROVIDER_TIERS) still sit
+        # in the rotate band once the user names them; they never auto-join
+        # because the resolver only iterates that table.
+        free = _leg(provider_id, free_mode, AUTO_PROVIDER_TIERS.get(provider_id, "rotate"))
         if mode in METERED_AUTH_MODES:
             return [free, _leg(provider_id, mode, "metered")]
         return [free]
-    if mode in METERED_AUTH_MODES and AUTO_PROVIDER_TIERS[provider_id] != "radient":
+    if mode in METERED_AUTH_MODES and AUTO_PROVIDER_TIERS.get(provider_id) != "radient":
         return [_leg(provider_id, mode, "metered")]
-    return [_leg(provider_id, mode, AUTO_PROVIDER_TIERS[provider_id])]
+    return [_leg(provider_id, mode, AUTO_PROVIDER_TIERS.get(provider_id, "rotate"))]
 
 
 class ProviderBands(NamedTuple):
@@ -1967,6 +2102,8 @@ def provider_auth_mode(
         return "api-key" if _credential(config_dir, "EXA_API_KEY") else "keyless-mcp"
     if provider_id == "parallel":
         return "api-key" if _credential(config_dir, "PARALLEL_API_KEY") else "keyless-mcp"
+    if provider_id == "keenable":
+        return "api-key" if _credential(config_dir, "KEENABLE_API_KEY") else "keyless-mcp"
     if provider_id == "deepseek":
         # The search key IS the model key, and ``login`` writes it to the auth
         # store rather than to ``credentials.env``. Both tiers are checked, or
@@ -2211,6 +2348,10 @@ def provider_state_code(status: ProviderStatus) -> str:
             # `auto free, then key` (PR #4553 design round 1, D1).
             return "enabled, then key"
         return "enabled (best-effort)" if status.tier == "fallback" else "enabled"
+    if not status.enabled:
+        # Available but not in this session's chain: an explicit-only provider
+        # the user has not named. "auto free" would be a lie.
+        return "opt-in"
     if status.tier == "radient":
         return "auto radient"
     if status.tier == "metered" and status.id in NATIVE_SEARCH_VENDORS:
@@ -2274,6 +2415,7 @@ STATE_MEANINGS: dict[str, str | Msg] = {
     # so the old wording was a claim the `chain:` line above it disproved
     # (round-1 N5, round-2 Q2-1/D2-2/U2-3).
     "needs setup": "cannot serve yet; a listed one is still tried and reports `not configured`",
+    "opt-in": "not used until you name it in `search order` (web_search.providers)",
     # Keyed meanings for the codes the leg split added (rendered by
     # ``state_meaning``; the older English entries predate the catalogue).
     "auto free, then key": web_search_copy.meaning_auto_free_then_key(),
@@ -2371,6 +2513,8 @@ def provider_refusal(
             f"{provider_id!r} is excluded, so it will not be used by any search. "
             f"Run `local-operator search enable {provider_id}` to allow it again."
         )
+    if provider_id == "keenable" and provider_id not in settings.providers:
+        return f"'keenable' is opt-in only and is not in your search order. {_KEENABLE_HOW_TO}."
     return (
         f"{provider_id!r} cannot serve yet on this install, so it is not in the "
         f"chain. Run {provider_setup_hint(provider_id)}."
@@ -2384,6 +2528,10 @@ def provider_landing_line(provider_id: SearchProviderId, status: ProviderStatus)
     full stop, the TUI `; applies now`), and a second copy for the tail is how the
     two sentences drifted apart before (round-1 U6).
     """
+    if provider_id == "keenable" and not status.listed:
+        # Explicit-only: `enable` cleared an exclusion but did not list it, so
+        # "enabled" would claim an activation that did not happen.
+        return KEENABLE_NOT_LISTED_LINE
     code = provider_state_code(status)
     state = provider_state_label(status)
     if code == "needs setup":

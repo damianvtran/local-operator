@@ -53269,6 +53269,9 @@ class OperatorApp(App[None]):
                     # become usable, so the tail was reading as "your search is
                     # about to use this" (round-2 D2-5).
                     tail = "" if row is not None and not row.available else "; applies now"
+                    if provider == "keenable" and row is not None and not row.listed:
+                        # Explicit-only: enable did not add it to the chain.
+                        tail = ""
                     notice(f"{landing}{tail}")
                 return
             if command == "balance" and len(words) == 2:
@@ -53288,6 +53291,14 @@ class OperatorApp(App[None]):
                 providers: list[SearchProviderId] = [
                     cast(SearchProviderId, word) for word in provider_words
                 ]
+                if "keenable" in providers:
+                    # Selection point for an explicit-only provider: disclose what
+                    # it does with the data before the order is saved.
+                    from local_operator.web_search.providers import (
+                        KEENABLE_SELECTION_NOTICE,
+                    )
+
+                    notice(KEENABLE_SELECTION_NOTICE)
                 settings = set_provider_order(manager, providers)
                 # The tail is DERIVED from the resolver, word-for-word what the CLI
                 # prints: "tried first" is true of the ids that land in a free band
@@ -69198,6 +69209,8 @@ _SEARCH_STATE_TOKENS: dict[str, str] = {
     # describing the provider beside them (round-2 D2-3).
     "excluded": "muted",
     "needs setup": "muted",
+    # An explicit-only provider (Keenable) that is not in the priority order yet.
+    "opt-in": "muted",
     # Codes added with the chain's leg split (`provider_state_code`): the two
     # that spend take `warning` like `auto paid`; the rest stay `muted`.
     "auto free, then key": "muted",
