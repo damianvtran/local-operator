@@ -56,7 +56,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(prov, "_github_repo", lambda _: "example/repo")
     monkeypatch.setattr(prov, "_gh_prs", lambda repo, branch: [])
     monkeypatch.setattr(prov, "_gh_open_prs", lambda repo, branch: [])
-    monkeypatch.setattr(prov, "_running_owners", lambda real, sid, strict=False: ())
+    monkeypatch.setattr(prov, "_running_owners", lambda real, sid, strict=False, **_: ())
     monkeypatch.setattr(prov, "_cwd_inventory_cache", None)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
@@ -242,6 +242,12 @@ def _detach(home: Path, repo: Path, wt: Path) -> None:
 
 
 def _stale_origin(home: Path, repo: Path, wt: Path) -> None:
+    # Make wt's HEAD unmerged relative to local refs/remotes/origin/main AND
+    # advance origin/main remotely so local origin/main is stale and cannot
+    # prove wt's HEAD merged without a fetch.
+    (wt / "unmerged.txt").write_text("u\n")
+    _git("add", ".", cwd=wt)
+    _git("commit", "-qm", "local commit", cwd=wt)
     other = home / "other"
     _git("clone", "-q", str(home / "origin.git"), str(other), cwd=home)
     (other / "b.txt").write_text("b\n")

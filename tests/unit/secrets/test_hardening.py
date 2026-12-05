@@ -34,6 +34,28 @@ from local_operator.secrets.store import SecretStore
 PASSPHRASE = "correct horse battery staple"
 
 
+def test_default_scrypt_parameters_match_spec(config_root: Path) -> None:
+    """Verify the shipped production scrypt parameters and one full-cost round-trip.
+
+    ``tests/unit/secrets/conftest.py`` lowers ``SCRYPT_N`` to ``2**10`` for
+    routine unit tests; this test opts out via ``_use_shipped_scrypt = True``
+    so a regression to the shipped KDF parameters (design §2.3) is caught
+    loudly and a real ``2**15`` wrap/unwrap still runs in CI.
+    """
+    from local_operator.secrets import keys
+
+    assert keys.SCRYPT_N == 2**15
+    assert keys.SCRYPT_R == 8
+    assert keys.SCRYPT_P == 1
+
+    original = load_master_key(config_root, create=True)
+    wrap_master_key(config_root, original, PASSPHRASE)
+    assert unwrap_master_key(config_root, PASSPHRASE) == original
+
+
+test_default_scrypt_parameters_match_spec._use_shipped_scrypt = True  # type: ignore[attr-defined]
+
+
 def test_default_mode_is_keyfile_and_needs_no_prompt(config_root: Path) -> None:
     """The no-prompt default SHIPS; hardening is opt-in."""
     load_master_key(config_root, create=True)

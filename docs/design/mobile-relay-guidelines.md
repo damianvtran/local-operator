@@ -109,6 +109,24 @@ static replay, an old screenshot or an intended interaction as current live proo
   layers until one edge looks heavier. Measure content bounds and control centers,
   not only declared CSS padding. Keep model/cwd and required actions usable in
   narrow and short viewports without hiding text below the keyboard.
+- A running turn has one Stop in the composer. If the primary slot is showing
+  Steer, Connecting or a recording action, put the guarded 44 × 44 Stop on the
+  leading side of the mic/primary pair with an 8 px gap. Do not move those targets
+  or bring back a separate status strip to carry the action.
+- A live main-session turn has ONE in-progress element: the grouped turn bar. Before
+  the turn has any row that can carry it (between submit and the first tool or
+  text row, including reasoning-only streaming) the same bar's first state paints
+  in the same slot: shimmering `Thinking` and the live clock (shown from 10 s), no
+  chevron because nothing can expand yet (`PendingTurnBar`, `probeNewestTurn`). The
+  real bar replaces it in place (same 44 px box, same left edge) and hands it the
+  clock, once: only the one bar that takes its place inherits the wait, never a
+  later group or a wake-opened turn. A pending approval/ask or an outage STILLS it
+  exactly as it stills the grouped bar: still mounted in the same box (nothing
+  above it may move), the shimmer stopped and the clock hidden. Unmounting it
+  moved the user's bubble 52 px down and back. The clock sits inside a polite
+  live region, so it is `aria-hidden` and `Thinking` is announced once. Never add
+  a second status line, spinner or "thinking" row beside the bar. A subagent's
+  read-only conversation keeps its own `WorkingLine`.
 - Anything stacked between the transcript and the composer (the pending card,
   the status tray, any future strip) goes inside the one above-composer slot,
   `ABOVE_COMPOSER_STACK` in `components/above-composer.tsx`: one 8 px gap between
@@ -167,7 +185,11 @@ static replay, an old screenshot or an intended interaction as current live proo
   `click` callbacks and links are ignored, and the first four series colours are
   distinct in all 31 palettes (a fifth may repeat one).
 - The inline drawing is laid out for the column width (Pele reflows a wide chart
-  top to bottom) and clamped in height behind a fade. It reacts to a tap only:
+  top to bottom). Its height is clamped only when it is genuinely tall: a cap of
+  40 rem plus a 6 rem tolerance (`src/lib/diagram-clip.ts`), so a small chart is
+  always shown whole and never sliced at its last node. A clamped drawing sits
+  behind a fade AND a visible "Full size" pill, besides the footer button, so the
+  cut is not left to a faint gradient. It reacts to a tap only:
   one-finger drags always scroll the transcript. Full size is a viewer on the
   modal layer that scrolls both ways at the author's own pixel size.
 - Pele's SVG is never parsed as HTML. `src/lib/diagram-svg.ts` copies an

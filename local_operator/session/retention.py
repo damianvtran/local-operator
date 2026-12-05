@@ -158,6 +158,11 @@ _SIDECAR_NAMES = frozenset(
         # a conversation's retention, written with the directory mtime restored,
         # so it is neither activity nor content bytes.
         "temporary.json",
+        # C4 work-only Guard session sidecars: host-only scope/veto/seal markers,
+        # never conversation activity or content bytes.
+        ".guard-private",
+        ".guard-sealed",
+        ".guard-work-scope.json",
     }
 )
 

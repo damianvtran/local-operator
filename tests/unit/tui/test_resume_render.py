@@ -31,6 +31,7 @@ from local_operator.tui.widgets.assistant import AssistantBlock
 from local_operator.tui.widgets.tool_card import DURATION_COL, ToolCard
 from local_operator.tui.widgets.transcript import NoticeBlock, TranscriptView, UserBlock
 
+from .conftest import await_session_boot
 from .test_app_pilot import FakeSession, _factory, _transcript_text
 
 
@@ -92,19 +93,37 @@ async def _press_and_settle(pilot, view: TranscriptView, key: str) -> None:
 
     ``pilot.press`` waits for the animator between keys, which hides exactly
     the mid-animation behaviour these tests exist to pin; posting the event
-    directly and draining frames keeps the gesture's own timeline visible.
-    The pause loop must outlive the animation (Textual animates a Home over
-    ~1 s at speed 50) AND the settle callback a page mount schedules.
+    directly keeps the gesture's own timeline visible. Awaiting Textual's real
+    ``animator.wait_until_complete()`` lets the animation run to its genuine
+    wall-clock finish (never cut short by fast-pilot pauses, and never wasting
+    160 blind pause polls) before draining the settle callbacks a page mount
+    schedules.
     """
     event = Key(key, None)
     event.set_sender(pilot.app)
     pilot.app.post_message(event)
-    for _ in range(160):
+    await pilot.pause()
+    await pilot.app.animator.wait_until_complete()
+    for _ in range(40):
         await pilot.pause()
-        if not pilot.app.animator.is_being_animated(view, "scroll_y"):
-            # One extra beat for the settle/anchor callbacks the mount queued.
-            for _ in range(4):
+        if (
+            not pilot.app.animator.is_being_animated(view, "scroll_y")
+            and not pilot.app._resume_fill_active
+            and not pilot.app._resume_paging
+            and not pilot.app._resume_check_pending
+        ):
+            for _ in range(3):
                 await pilot.pause()
+            return
+
+
+async def _wait_settled(pilot, app: OperatorApp, *, max_turns: int = 40) -> None:
+    """Wait until resume fill, paging, and scroll-check flags are all idle."""
+    for _ in range(max_turns):
+        await pilot.pause()
+        if not app._resume_fill_active and not app._resume_paging and not app._resume_check_pending:
+            await pilot.pause()
+            await pilot.pause()
             return
 
 
@@ -148,6 +167,10 @@ async def _wait_for_resume(pilot, app: OperatorApp, *, min_blocks: int = 1) -> N
     load. The predicate is the one the paging suite already settles on: the
     resume fill and every page it owns have finished.
     """
+    # Block on the boot worker (`_warm_session_imports` thread hop + factory)
+    # before polling the transcript, so a fast-pilot pause loop cannot burn its
+    # turn budget before the session is adopted under xdist contention.
+    await await_session_boot(app)
     for _ in range(200):
         await pilot.pause()
         if (
@@ -740,10 +763,7 @@ async def test_a_resumed_long_single_turn_transcript_is_scrollable() -> None:
     async with app.run_test(size=(120, 40)) as pilot:
         await _wait_for_resume(pilot, app)
         view = app.query_one(TranscriptView)
-        # Let the geometry-driven fill settle. It runs after the initial mount
-        # and may mount pages of its own, each with its own settle pass.
-        for _ in range(40):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
 
         viewport = view.container_size.height or view.size.height
         assert viewport, "the transcript has no viewport to measure against"
@@ -792,8 +812,7 @@ async def test_the_fill_does_not_arm_or_consume_the_page_back_latch() -> None:
         app._mount_older_resume_page = counting_mount  # type: ignore[assignment]
         await _wait_for_resume(pilot, app)
         view = app.query_one(TranscriptView)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         app._mount_older_resume_page = original_mount  # type: ignore[assignment]
 
         # PRECONDITION, asserted rather than assumed: the fill actually did
@@ -831,16 +850,15 @@ async def test_a_wheel_reader_at_the_top_can_still_page_after_the_fill() -> None
     async with app.run_test(size=(120, 170)) as pilot:
         await _wait_for_resume(pilot, app)
         view = app.query_one(TranscriptView)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         before = len(app._resume_pending_head)
         assert before, "no deferred head to page"
         # Start clamped: the amount of initial reserve is geometry-dependent.
         view.scroll_to(y=0, animate=False, immediate=True)
 
         # Real wheel events through the widget's own input surface, which is
-        # what routes through `note_user_scroll` and the latch. Enough notches
-        # to travel the whole frame and sit clamped at the top afterwards.
+        # what routes through `note_user_scroll` and the latch. Stop as soon as
+        # the deferred head pages rather than pumping 40 × 14 blind pauses.
         for _ in range(40):
             view.post_message(
                 MouseScrollUp(
@@ -855,8 +873,9 @@ async def test_a_wheel_reader_at_the_top_can_still_page_after_the_fill() -> None
                     ctrl=False,
                 )
             )
-            for _ in range(14):
-                await pilot.pause()
+            await _wait_settled(pilot, app, max_turns=14)
+            if len(app._resume_pending_head) < before:
+                break
 
         assert len(app._resume_pending_head) < before, (
             "a wheel reader scrolling to the top of a filled resume earned no "
@@ -966,8 +985,7 @@ async def test_an_unreachable_head_never_says_scroll_up_to_load(monkeypatch) -> 
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 600)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
         viewport = view.container_size.height or view.size.height
         # Precondition: this really is the unreachable state, reached by
@@ -993,8 +1011,7 @@ async def test_an_unreachable_head_never_says_scroll_up_to_load(monkeypatch) -> 
         assert notice.focusable
         before = len(app._resume_pending_head)
         notice.action_older()
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         assert len(app._resume_pending_head) < before, (
             "activating the head notice in the unreachable state loaded " "nothing"
         )
@@ -1025,8 +1042,7 @@ async def test_the_head_notice_stops_saying_unreachable_once_it_is_reachable(mon
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 600)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
 
         def notices() -> list[str]:
@@ -1037,8 +1053,7 @@ async def test_the_head_notice_stops_saying_unreachable_once_it_is_reachable(mon
         # Obey the notice. The frame becomes scrollable, so the copy must go
         # back to the promise it can now keep.
         app._resume_head_notice.action_older()  # type: ignore[union-attr]
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         viewport = view.container_size.height or view.size.height
         assert view.virtual_size.height > viewport, "expected the frame to become scrollable"
         assert app_module.RESUME_UNREACHABLE_NOTICE not in notices(), (
@@ -1050,29 +1065,19 @@ async def test_the_head_notice_stops_saying_unreachable_once_it_is_reachable(mon
 
 @pytest.mark.asyncio
 async def test_the_fill_makes_a_tall_terminal_scrollable() -> None:
-    """A message budget is a proxy for HEIGHT, and on a tall terminal a bad one.
-
-    80 short messages are ~161 rows; a 170-row terminal swallows them whole, so
-    the count-bounded frame is not scrollable even though the tail cut is
-    perfectly correct. This is the layer that has to catch it, and it is
-    separate from the ``_resume_tail_start`` fix — the cut is right here and
-    the frame is still wrong without the fill.
-    """
+    """A message budget is a proxy for HEIGHT, and on a tall terminal a bad one."""
     session = FakeSession()
     session._history = _agentic_history(300)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 170)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
         viewport = view.container_size.height or view.size.height
         assert view.virtual_size.height > viewport, (
             f"tall terminal not scrollable: virtual={view.virtual_size.height} "
             f"viewport={viewport} blocks={len(view.blocks())}"
         )
-        # Bounded: the fill stops as soon as it is scrollable, so the render
-        # cost the budget exists to control is still controlled.
         assert (
             len(view.blocks())
             <= (RESUME_RENDER_MESSAGES + app_module.RESUME_FILL_MAX_PAGES * RESUME_PAGE_MESSAGES)
@@ -1083,36 +1088,19 @@ async def test_the_fill_makes_a_tall_terminal_scrollable() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rows", [40, 170, 200, 250, 300])
 async def test_a_resumed_conversation_opens_on_its_newest_message(rows: int) -> None:
-    """A resume must land on the TAIL, at every viewport height.
-
-    The bounded-resume feature exists to make the HEAD cheap; it must never
-    move the tail. This is parametrized across the band where the fill mounts
-    because the regression it guards lived only there: the fill's insert ran
-    while the frame was still unscrollable (`scroll_y` and `max_scroll_y` both
-    0), the held insert anchor clamped the target to row 0, and the offset
-    change released tail-following so nothing recovered it. The reader opened a
-    resumed conversation ~120 messages BEHIND its newest message, on a session
-    they opened to see the latest state — a worse outcome than the missing
-    scrollbar this file repairs.
-
-    40 rows is included as the control: the fill mounts nothing there, so this
-    height passed throughout and is what made the defect look absent.
-    """
+    """A resume must land on the TAIL, at every viewport height."""
     session = FakeSession()
     session._history = _agentic_history(200, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, rows)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
         assert view.is_near_bottom(), (
             f"resume opened away from the newest message at 120x{rows}: "
             f"scroll_y={view.scroll_y} max_scroll_y={view.max_scroll_y} "
             f"blocks={len(view.blocks())}"
         )
-        # Following, not merely parked at the end by luck: the next thing the
-        # conversation appends must carry the viewport with it.
         assert view.is_following_tail
 
 
@@ -1151,14 +1139,12 @@ async def test_the_fill_pages_a_remote_session_through_its_fetch_worker() -> Non
 
     async with app.run_test(size=(120, 600)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         app._fetch_older_display_page = fake_fetch  # type: ignore[assignment]
         # Drain the local head so the fill must take the REMOTE branch.
         app._resume_pending_head = []
         app._fill_resume_until_scrollable()
-        for _ in range(120):
-            await pilot.pause()
+        await _wait_settled(pilot, app, max_turns=60)
 
     assert fetches, "the fill never took the remote branch"
     # Terminates rather than spinning: the cap still bounds a branch whose
@@ -1200,8 +1186,7 @@ async def test_the_fill_can_mount_more_than_one_page() -> None:
         # initial mount's settle and a before/after count misses it entirely.
         app._mount_older_resume_page = counting_mount  # type: ignore[assignment]
         await _wait_for_resume(pilot, app)
-        for _ in range(120):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         app._mount_older_resume_page = original_mount  # type: ignore[assignment]
 
     assert fill_mounts > 1, (
@@ -1241,8 +1226,7 @@ async def test_the_head_notice_tracks_a_resize_in_both_directions() -> None:
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 200)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
 
         def notices() -> list[str]:
@@ -1260,8 +1244,7 @@ async def test_the_head_notice_tracks_a_resize_in_both_directions() -> None:
         # GROW out of it. The frame can no longer be scrolled, so the
         # instruction can no longer be followed.
         await pilot.resize_terminal(120, 450)
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         assert not scrollable(), "expected 120x450 to swallow the filled frame"
         assert RESUME_OLDER_NOTICE not in notices(), (
             "the frame has no scrollbar after the resize, but the notice still "
@@ -1272,8 +1255,7 @@ async def test_the_head_notice_tracks_a_resize_in_both_directions() -> None:
         # SHRINK back. The gesture works again, so the copy must name it
         # again — this is the direction a one-way latch would fail.
         await pilot.resize_terminal(120, 300)
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         assert scrollable(), "expected 120x300 to be scrollable again"
         assert app_module.RESUME_UNREACHABLE_NOTICE not in notices(), (
             "the frame is scrollable again after the resize, but the notice "
@@ -1284,15 +1266,11 @@ async def test_the_head_notice_tracks_a_resize_in_both_directions() -> None:
 
 @pytest.mark.asyncio
 async def test_the_head_notice_tracks_content_growth_without_a_resize(monkeypatch) -> None:
-    """The general case the resize is one instance of (QA Q5).
-
-    A live turn appending rows makes an unscrollable frame scrollable without
-    any resize and without any page mount, so a seam keyed on the resize EVENT
-    would leave this stale. The seam is keyed on the extent instead, which is
-    the same reasoning ``TranscriptView._size_updated`` gives for the tail
-    anchor: a rule keyed on the measurement holds for growth nobody enumerated.
-    """
-    # Exercise notice fallback without the automatic post-projection fill.
+    """The general case the resize is one instance of (QA Q5)."""
+    # Exercise notice fallback without the automatic post-projection fill, at a
+    # smaller viewport & render bound so we append ~75 rows instead of ~600.
+    monkeypatch.setattr(app_module, "RESUME_RENDER_MESSAGES", 16)
+    monkeypatch.setattr(app_module, "RESUME_PAGE_MESSAGES", 8)
     original_start = OperatorApp._start_resume_fill
     monkeypatch.setattr(
         OperatorApp,
@@ -1302,12 +1280,11 @@ async def test_the_head_notice_tracks_content_growth_without_a_resize(monkeypatc
         ),
     )
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(30, followups=1)
     app = OperatorApp(lambda: _factory(session))
-    async with app.run_test(size=(120, 600)) as pilot:
+    async with app.run_test(size=(120, 80)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(120):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
 
         def notices() -> list[str]:
@@ -1320,8 +1297,7 @@ async def test_the_head_notice_tracks_content_growth_without_a_resize(monkeypatc
         # A turn's worth of output, appended the way live output arrives.
         for i in range(viewport + 1):
             view.append_block(NoticeBlock(f"live row {i}", "info"))
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
 
         viewport = view.container_size.height or view.size.height
         assert view.virtual_size.height > viewport, "expected the appends to overflow"
@@ -1334,19 +1310,7 @@ async def test_the_head_notice_tracks_content_growth_without_a_resize(monkeypatc
 
 @pytest.mark.asyncio
 async def test_the_head_notice_stops_being_a_control_once_it_is_inert(monkeypatch) -> None:
-    """A focus stop must not answer Enter with silence (design round 2, D7).
-
-    The head notice restates rather than removing itself when the history runs
-    out — removing the first row would shift every row below it and undo the
-    anchor an insert just held — so unlike its tail twin it outlives its own
-    action. It went on carrying ``interactive-notice``, staying focusable and
-    painting the full-width focus band while activating it did nothing.
-
-    Asserted on the widget's own state rather than on a rendered band, because
-    what makes the row a control is `can_focus` and the class; the paint is
-    downstream of both.
-    """
-    # Exercise notice fallback without the automatic post-projection fill.
+    """A focus stop must not answer Enter with silence (design round 2, D7)."""
     original_start = OperatorApp._start_resume_fill
     monkeypatch.setattr(
         OperatorApp,
@@ -1355,32 +1319,29 @@ async def test_the_head_notice_stops_being_a_control_once_it_is_inert(monkeypatc
             original_start(self, target=target, attempt=attempt) if target is not None else None
         ),
     )
+    # 90 steps = 183 messages (> 2 * RESUME_RENDER_MESSAGES = 160, so the
+    # backward turn-boundary walk cannot swallow u-0) -> ~80 initial + ~103
+    # deferred (5 pages to drain instead of 14 pages / 400+ mounted widgets).
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(90, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 600)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(120):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         notice = app._resume_head_notice
         assert isinstance(notice, OlderHistoryNotice)
 
-        # While there IS an action, the row advertises it.
         assert notice.can_focus
         assert notice.has_class("interactive-notice")
 
-        # Drain the head through the control itself, which is the route a
-        # reader in this state takes.
         for _ in range(12):
             if not app._resume_pending_head:
                 break
             notice.action_older()
-            for _ in range(80):
-                await pilot.pause()
+            await _wait_settled(pilot, app)
         assert not app._resume_pending_head, "the head never drained"
         assert notice.text() == RESUME_START_NOTICE
 
-        # Now it has none, so it must stop advertising one.
         assert not notice.can_focus, (
             "the exhausted notice is still focusable, so it sits in the focus "
             "chain painting a focus band for an Enter that does nothing"
@@ -1393,28 +1354,7 @@ async def test_the_head_notice_stops_being_a_control_once_it_is_inert(monkeypatc
 async def test_exhausting_the_focused_notice_lands_focus_on_the_visible_transcript(
     monkeypatch,
 ) -> None:
-    """Say WHERE focus goes when the control retires, not merely that it left.
-
-    The sibling guard above asserts the NEGATIVE — the exhausted row is no
-    longer focusable — and that shape passed while the row handed focus to the
-    topmost ``ToolCard``, roughly 770 rows above a reader sitting at the tail.
-    Their next ``enter`` expanded a card off screen: D7 removed a focus stop
-    that answered ``enter`` with silence and replaced it with one that answered
-    with an invisible side effect, which is strictly harder to attribute
-    (review round 3, R9).
-
-    So this asserts the positive landing, and the two properties that make it
-    the right one: the widget focus moved to is ON SCREEN, and ``enter`` on it
-    changes nothing the reader would have to explain. Both are read from the
-    live app rather than from ``set_interactive``'s intent, because the defect
-    lived entirely in Textual's fallback branch — ``blur()`` after ``can_focus``
-    was cleared cannot find the row in the focus chain and falls back to the
-    first focusable visible SIBLING instead of an ordered neighbour.
-
-    Drained through the control WITH FOCUS ON IT, which is the mouse route
-    (focus-then-activate) and the only state in which the blur runs at all.
-    """
-    # Exercise notice fallback without the automatic post-projection fill.
+    """Say WHERE focus goes when the control retires, not merely that it left."""
     original_start = OperatorApp._start_resume_fill
     monkeypatch.setattr(
         OperatorApp,
@@ -1424,12 +1364,11 @@ async def test_exhausting_the_focused_notice_lands_focus_on_the_visible_transcri
         ),
     )
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(90, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(120):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         notice = app._resume_head_notice
         assert isinstance(notice, OlderHistoryNotice)
         view = app._transcript_view()
@@ -1438,16 +1377,14 @@ async def test_exhausting_the_focused_notice_lands_focus_on_the_visible_transcri
             if not app._resume_pending_head:
                 break
             notice.focus()
-            for _ in range(10):
-                await pilot.pause()
+            await pilot.pause()
+            await pilot.pause()
             assert notice.has_focus, "the live notice refused focus"
             notice.action_older()
-            for _ in range(80):
-                await pilot.pause()
+            await _wait_settled(pilot, app)
         assert not app._resume_pending_head, "the head never drained"
         assert notice.text() == RESUME_START_NOTICE
-        for _ in range(40):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
 
         focused = app.focused
         assert focused is not None, "focus was dropped entirely"
@@ -1458,20 +1395,15 @@ async def test_exhausting_the_focused_notice_lands_focus_on_the_visible_transcri
             "fallback can sit far outside the viewport"
         )
 
-        # On screen, not merely non-None: the fallback branch produced a
-        # perfectly valid focus target whose region was ~210 rows above the
-        # screen at 120x600.
         region = focused.region
         assert region.height > 0
         assert 0 <= region.y < app.screen.size.height, (
             f"focus landed off screen at y={region.y} for a " f"{app.screen.size.height}-row screen"
         )
 
-        # And the stray keypress a reader makes next must do nothing visible.
         before = (view.virtual_size.height, view.scroll_offset.y)
         await pilot.press("enter")
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         after = (view.virtual_size.height, view.scroll_offset.y)
         assert after == before, (
             f"enter after exhausting the notice changed the transcript: "
@@ -1821,41 +1753,16 @@ async def test_a_user_aborted_call_restores_the_duration_it_ran_for() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_dropped_insert_settle_still_releases_the_paging_gate() -> None:
-    """``insert_blocks`` owes ``on_settled`` even when its refresh never comes.
-
-    THE DEFECT THIS PINS. ``call_after_refresh`` is ``post_message``, and
-    ``post_message`` RETURNS FALSE for a pump that is closing or closed — it
-    does not raise and it does not queue. ``insert_blocks`` ignored that
-    return, which made ``on_settled`` a promise it could silently fail to
-    keep. Its one production caller is ``_mount_older_resume_page``, which
-    hands it the release of the single-flight paging lease AFTER flagging
-    that lease ``mounted``. So a dropped settle stranded the lease in
-    ``_paging_leases`` permanently:
-
-    * ``_resume_paging`` stayed True for the source token, which outlives any
-      one view, so a reader returning to that conversation inherited it;
-    * ``_check_resume_page`` returned at ``not in_zone or _resume_paging``;
-    * ``_break_abandoned_paging_lease`` refused, by design, to retire a
-      MOUNTED lease;
-    * ``_reconcile_head_notice`` paints loading copy only for an UNMOUNTED
-      lease, so the row went on saying "older messages above".
-
-    The reader is then left with a control that answers nothing, for the life
-    of the app — reproduced against the operator's real 731-row journal, where
-    five clicks and ``ctrl+home`` all moved zero rows.
-
-    Reached here the way a real teardown reaches it: refuse exactly the settle
-    the insert schedules, once, which is the same False Textual returns when
-    ``_release_sidebar_preparation`` removes a view under an in-flight page.
-    """
+async def test_a_dropped_insert_settle_still_releases_the_paging_gate(monkeypatch) -> None:
+    """``insert_blocks`` owes ``on_settled`` even when its refresh never comes."""
+    monkeypatch.setattr(app_module, "RESUME_RENDER_MESSAGES", 24)
+    monkeypatch.setattr(app_module, "RESUME_PAGE_MESSAGES", 10)
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(35, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
         token = app._interaction.token
         assert app._resume_pending_head, "nothing deferred: the gate cannot be armed"
@@ -1873,25 +1780,18 @@ async def test_a_dropped_insert_settle_still_releases_the_paging_gate() -> None:
         view.call_after_refresh = refuse  # type: ignore[assignment]
         app._mount_older_resume_page()
         view.call_after_refresh = real  # type: ignore[assignment]
-        for _ in range(80):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
 
         assert refused["hit"], "the settle was never refused; the hazard was not armed"
-        # THE INVARIANT: the gate is open. Pre-fix this held a mounted lease
-        # forever and every assertion below failed in sequence.
         assert token not in app._paging_leases
         assert app._resume_paging is False
 
-        # And the affordance still answers, which is the user-visible half:
-        # the head notice is a control, and activating it must make the head
-        # progress rather than stand down against a gate nothing will release.
         notice = app._resume_head_notice
         assert isinstance(notice, OlderHistoryNotice)
         before = len(app._resume_pending_head)
         blocks_before = len(view.blocks())
         notice.post_message(OlderHistoryNotice.Requested(notice))
-        for _ in range(120):
-            await pilot.pause()
+        await _wait_settled(pilot, app, max_turns=60)
         assert (
             len(app._resume_pending_head) < before
         ), "activating the head notice after a dropped settle loaded nothing"
@@ -1899,33 +1799,18 @@ async def test_a_dropped_insert_settle_still_releases_the_paging_gate() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unsettleable_mounted_lease_is_recoverable_by_an_explicit_ask() -> None:
-    """AC1's other half: a gate whose release provably cannot arrive.
-
-    ``_break_abandoned_paging_lease`` refuses a MOUNTED lease because a holder
-    that has painted rows is normally just settling, and retiring it would let
-    a second fetch re-consume a cursor whose rows are already on screen (F1).
-    That reasoning is sound only while the settle can still run. A lease
-    mounted into a view whose pump is gone can never be released by it, and
-    the old predicate could not tell the two apart — so it stood the reader
-    down forever rather than for a frame.
-
-    ``_PagingLease.can_settle`` makes that a CHECKABLE question by recording
-    which view owes the release, so the state machine is total: every "no" is
-    either recoverable or honestly reported.
-
-    The F1 guarantee is pinned in the same breath — a mounted lease whose view
-    is alive is still refused, which is what
-    ``test_a_mounted_lease_survives_a_second_click`` asserts from the other
-    side.
-    """
+async def test_an_unsettleable_mounted_lease_is_recoverable_by_an_explicit_ask(
+    monkeypatch,
+) -> None:
+    """AC1's other half: a gate whose release provably cannot arrive."""
+    monkeypatch.setattr(app_module, "RESUME_RENDER_MESSAGES", 24)
+    monkeypatch.setattr(app_module, "RESUME_PAGE_MESSAGES", 10)
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(35, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
         source = app._interaction
 
@@ -1933,12 +1818,10 @@ async def test_an_unsettleable_mounted_lease_is_recoverable_by_an_explicit_ask()
         assert lease is not None
         lease.mounted = True
         lease.mounted_view = view
-        # A live view owes a release that can still arrive: refuse (F1).
         assert lease.can_settle() is True
         assert app._break_abandoned_paging_lease(source) is False
         assert app._paging_leases.get(source.token) is lease
 
-        # The same lease against a view that can never deliver it again.
         await view.remove()
         assert lease.can_settle() is False
         assert app._break_abandoned_paging_lease(source) is True
@@ -1947,36 +1830,18 @@ async def test_an_unsettleable_mounted_lease_is_recoverable_by_an_explicit_ask()
 
 
 @pytest.mark.asyncio
-async def test_a_mounted_lease_on_a_live_view_is_never_retired() -> None:
-    """F1, pinned against the LIVE-VIEW evaluation of ``can_settle``.
-
-    ``test_a_mounted_lease_survives_a_second_click`` asserts the same refusal
-    but sets only ``mounted``, so it exits through ``can_settle``'s
-    ``view is None`` early return and never reaches the predicate that reads a
-    real widget. This one does, and it covers the window that made the first
-    version of that predicate wrong: ``Widget._is_mounted`` is set in the
-    pump's ``_pre_process``, a tick AFTER ``mount()``, so a freshly mounted
-    and fully live view reports ``is_mounted=False`` while ``post_message``
-    still returns True. Keying on it answered "unsettleable" for a view that
-    would deliver the callback — retiring a lease whose settle was still
-    coming, which is the F1 violation ``mounted_view`` exists to prevent
-    (review round 1, MAJOR-2).
-
-    The assertion is therefore tied to the pump's OWN terms: whenever the view
-    would still accept a post, the lease must be refused.
-    """
+async def test_a_mounted_lease_on_a_live_view_is_never_retired(monkeypatch) -> None:
+    """F1, pinned against the LIVE-VIEW evaluation of ``can_settle``."""
+    monkeypatch.setattr(app_module, "RESUME_RENDER_MESSAGES", 24)
+    monkeypatch.setattr(app_module, "RESUME_PAGE_MESSAGES", 10)
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(35, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         source = app._interaction
 
-        # Mount WITHOUT awaiting: awaiting drains the pump and closes the very
-        # window under test. This is the state a caller sees between `mount()`
-        # and the pump's first `_pre_process`.
         view = TranscriptView(id="probe-transcript")
         app.screen.mount(view)
         lease = app._acquire_paging_lease(source)
@@ -1984,8 +1849,6 @@ async def test_a_mounted_lease_on_a_live_view_is_never_retired() -> None:
         lease.mounted = True
         lease.mounted_view = view
 
-        # The window under test: immediately after mount, BEFORE the pump's
-        # first `_pre_process`. The old predicate answered False here.
         assert view.post_message(Key("ignored-probe", None)) is True
         assert lease.can_settle() is True, (
             "a view whose pump still accepts posts was reported unsettleable; "
@@ -1994,55 +1857,37 @@ async def test_a_mounted_lease_on_a_live_view_is_never_retired() -> None:
         assert app._break_abandoned_paging_lease(source) is False
         assert app._paging_leases.get(source.token) is lease
 
-        # And after it has fully settled, which the old predicate also allowed.
-        for _ in range(10):
+        for _ in range(4):
             await pilot.pause()
         assert lease.can_settle() is True
         assert app._break_abandoned_paging_lease(source) is False
 
-        # Only a pump that will genuinely never deliver flips it.
         await view.remove()
         assert lease.can_settle() is False
         assert app._break_abandoned_paging_lease(source) is True
 
 
 @pytest.mark.asyncio
-async def test_a_refused_scroll_check_post_does_not_latch_the_wheel_dead() -> None:
-    """``_resume_check_pending`` must not survive a post that was refused.
-
-    The sibling of the insert-seam defect, and the worse one, because it needs
-    NO paging lease at all. ``_transcript_scrolled`` raises
-    ``_resume_check_pending`` and then posts ``run_check``, which is the only
-    thing that clears it. ``call_after_refresh`` returns False on a closing
-    pump, so a refused post latched the flag True — and the guard at the top
-    of the method then returned early on EVERY subsequent scroll. The wheel
-    was dead permanently while the notice click still worked, which is the
-    operator's reported symptom reached with an empty ``_paging_leases``
-    (review round 1, MAJOR-4; QA Q1).
-
-    A demand that cannot be scheduled is not retained; the reader's next
-    gesture re-arms it.
-    """
+async def test_a_refused_scroll_check_post_does_not_latch_the_wheel_dead(monkeypatch) -> None:
+    """``_resume_check_pending`` must not survive a post that was refused."""
+    monkeypatch.setattr(app_module, "RESUME_RENDER_MESSAGES", 24)
+    monkeypatch.setattr(app_module, "RESUME_PAGE_MESSAGES", 10)
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(35, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
         view.note_user_scroll()
         view.scroll_to(y=0, animate=False, immediate=True)
-        for _ in range(10):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         assert not app._paging_leases, "this defect must be shown with no lease held"
 
         real = view.call_after_refresh
         refused = {"n": 0}
 
         def refuse(callback, *args, **kwargs):
-            # Refuse the scroll check's own posts (the outer deferral and the
-            # inner hop), and nothing else.
             name = getattr(callback, "__name__", "")
             if name in ("run_check", "defer_check", "post_check") or (
                 name == "<lambda>" and refused["n"] == 0
@@ -2054,24 +1899,12 @@ async def test_a_refused_scroll_check_post_does_not_latch_the_wheel_dead() -> No
         view.call_after_refresh = refuse  # type: ignore[assignment]
         app._transcript_scrolled(True)
         view.call_after_refresh = real  # type: ignore[assignment]
-        for _ in range(20):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
 
         assert refused["n"], "the scroll check's post was never refused; hazard not armed"
-        # THE INVARIANT. Pre-fix this stayed True and every later scroll
-        # returned early at `_transcript_scrolled`'s own guard.
         assert app._resume_check_pending is False
         assert not app._paging_leases
 
-        # And the wheel still ARMS a check, which is what the latch killed.
-        # Deliberately asserted on the demand rather than on a loaded page:
-        # whether a given notch earns a page depends on the trigger zone
-        # (`RESUME_PAGE_TRIGGER_ROWS`), and the settled fill parks the reader
-        # below it — measured identically on an unarmed run, so asserting a
-        # page here would pin the trigger geometry, not this defect. The
-        # latch's signature is that `_transcript_scrolled` returns at its own
-        # guard before ever reaching `_check_resume_page`; that a later notch
-        # can still reach it is exactly what was lost.
         reached = {"n": 0}
         real_check = app._check_resume_page
 
@@ -2082,12 +1915,12 @@ async def test_a_refused_scroll_check_post_does_not_latch_the_wheel_dead() -> No
         app._check_resume_page = counting_check  # type: ignore[assignment]
         view.note_user_scroll()
         view.scroll_to(y=0, animate=False, immediate=True)
-        for _ in range(10):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         for _ in range(3):
             _wheel_up_transcript(view)
-            for _ in range(40):
-                await pilot.pause()
+            await _wait_settled(pilot, app)
+            if reached["n"]:
+                break
         app._check_resume_page = real_check  # type: ignore[assignment]
         assert reached["n"], (
             "no scroll reached `_check_resume_page` after a refused post: "
@@ -2096,26 +1929,16 @@ async def test_a_refused_scroll_check_post_does_not_latch_the_wheel_dead() -> No
 
 
 @pytest.mark.asyncio
-async def test_a_refused_fill_start_post_does_not_strand_the_fill_flag() -> None:
-    """``_resume_fill_active`` must not survive a post that was refused.
-
-    ``_start_resume_fill`` raises the flag before posting ``start``, and only
-    a delivered ``start`` (or a fill exit it leads to) lowers it again. A
-    refused post therefore stranded it True with no fill in flight — which is
-    the R6 skip inverted: ``_reconcile_head_notice`` is told a better frame is
-    on its way and keeps stale copy indefinitely (review round 1, MAJOR-4).
-
-    The honest answer on a pump that will not deliver a callback, and
-    therefore will not paint, is to stand the fill down and restate the row
-    from the geometry that actually exists.
-    """
+async def test_a_refused_fill_start_post_does_not_strand_the_fill_flag(monkeypatch) -> None:
+    """``_resume_fill_active`` must not survive a post that was refused."""
+    monkeypatch.setattr(app_module, "RESUME_RENDER_MESSAGES", 24)
+    monkeypatch.setattr(app_module, "RESUME_PAGE_MESSAGES", 10)
     session = FakeSession()
-    session._history = _agentic_history(200, followups=1)
+    session._history = _agentic_history(35, followups=1)
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(120, 40)) as pilot:
         await _wait_for_resume(pilot, app)
-        for _ in range(60):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
         view = app.query_one(TranscriptView)
 
         real = view.call_after_refresh
@@ -2130,8 +1953,7 @@ async def test_a_refused_fill_start_post_does_not_strand_the_fill_flag() -> None
         view.call_after_refresh = refuse  # type: ignore[assignment]
         app._start_resume_fill()
         view.call_after_refresh = real  # type: ignore[assignment]
-        for _ in range(20):
-            await pilot.pause()
+        await _wait_settled(pilot, app)
 
         assert refused["hit"], "the fill's start post was never refused; hazard not armed"
         assert app._resume_fill_active is False
@@ -2205,6 +2027,7 @@ class _PaintLog:
         return [frame for frame in self.frames if not frame[1]]
 
 
+@pytest.mark.real_pilot_idle
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "n_turns",

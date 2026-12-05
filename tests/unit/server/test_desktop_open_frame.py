@@ -15,17 +15,23 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import threading
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal, cast
+from urllib.parse import urlencode
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from starlette import types as asgi
 
 from local_operator.config import ConfigManager
-from local_operator.harness.types import Message, TextContent
+from local_operator.harness.types import Message, MessageEndEvent, TextContent
 from local_operator.server.models.desktop_sessions import HistoryPage
 from local_operator.server.routes import desktop_sessions
 from local_operator.server.utils.desktop_sessions import (
@@ -34,6 +40,8 @@ from local_operator.server.utils.desktop_sessions import (
 )
 from local_operator.session import index_read_model
 from local_operator.session import transcript_index as ti
+from local_operator.session.frontend_state import FrontendStateStore
+from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.transcript import (
     TRANSCRIPT_FILENAME,
     Transcript,
@@ -628,6 +636,54 @@ async def test_frame_index_fallback_preserves_ready_facts_without_projection(
 
 
 @pytest.mark.asyncio
+async def test_a_stale_large_index_serves_building_without_decoding_under_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First-paint S1: the projection-less fallback of an index this process must
+    re-decode (>= 20 MB, republished since its last parse) answers ``building``
+    at once instead of decoding the document inside the open; the decode runs
+    after the hold, and the next read carries the facts.
+
+    Mutant: drop ``hydration_bytes=`` from ``_defer_for_paint`` -> ``_read_raw``
+    runs under the hold and the frame waits on it.
+    """
+    async with _Harness(tmp_path) as harness:
+        harness.seed(turns=4)
+        assert ti.refresh_index(harness.root, harness.session_id) is not None
+        cache = ti.index_path(harness.root, harness.session_id)
+        with cache.open("a", encoding="utf-8") as handle:
+            handle.write(" " * (20 << 20))  # identity changes: the memo is stale
+        assert harness.client is not None
+        url = f"/v1/desktop/sessions/{harness.session_id}/history"
+        params = {"limit": 50, "open_frame": 1}
+        reads: list[bool] = []
+        real_read = ti._read_raw
+
+        def read_spy(*args: Any, **kwargs: Any) -> Any:
+            reads.append(True)
+            return real_read(*args, **kwargs)
+
+        monkeypatch.setattr(ti, "_read_raw", read_spy)
+        release = ti.hold_paint(harness.root, harness.session_id)
+        try:
+            response = await harness.client.get(url, params=params)
+            assert response.status_code == 200
+            first = response.json()["result"]
+            assert first["runs_state"] == "building"
+            assert ti.refresh_deferred(harness.root, harness.session_id)
+            assert reads == [], "the index was decoded inside the open it was deferred for"
+        finally:
+            release()
+            entry = ti._IN_FLIGHT.get(ti._key(harness.root, harness.session_id))
+            if entry is not None:
+                assert await asyncio.wait_for(entry[1], 30) is not None
+        assert reads, "the deferred decode never ran after the hold"
+        after = await harness.client.get(url, params=params)
+        assert after.status_code == 200
+        assert after.json()["result"]["runs_state"] == "ready"
+
+
+@pytest.mark.asyncio
 async def test_held_disk_hit_preserves_first_frame_grouping_without_full_hydration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -818,6 +874,466 @@ async def test_a_snapshot_carries_the_same_page_as_history(tmp_path: Path) -> No
         assert snapshot["runs"] == page["runs"]
         assert snapshot["runs_state"] == page["runs_state"]
         assert snapshot["head_cut"] == page["head_cut"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "condensed"),
+    [
+        pytest.param("stable", False, id="stable-raw"),
+        pytest.param("stable", True, id="stable-condensed"),
+        pytest.param("archive", False, id="stable-archive-raw"),
+        pytest.param("archive", True, id="stable-archive-condensed"),
+        pytest.param("rearchive", False, id="rearchive-raw"),
+        pytest.param("rearchive", True, id="rearchive-condensed"),
+        pytest.param("append", False, id="append-raw"),
+        pytest.param("append", True, id="append-condensed"),
+        pytest.param("replace", False, id="replace-raw"),
+    ],
+)
+async def test_desktop_open_tail_cut(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Literal["stable", "archive", "rearchive", "append", "replace"],
+    condensed: bool,
+) -> None:
+    """A local opening page and its SSE watermark must describe the same durability cut."""
+    from local_operator.session import compression
+
+    stable = change in ("stable", "archive")
+    archived = change in ("archive", "rearchive")
+    publishes = change in ("append", "rearchive")
+
+    def pair(label: str) -> list[Message]:
+        return [
+            Message(id=f"{label}-u", role="user", content=[TextContent(text=f"{label} prompt")]),
+            Message(
+                id=f"{label}-a", role="assistant", content=[TextContent(text=f"{label} answer")]
+            ),
+        ]
+
+    def ids(page: dict[str, Any]) -> list[str]:
+        return [entry["id"] for entry in page["entries"]]
+
+    def text(message: Message) -> str:
+        (content,) = message.content
+        assert isinstance(content, TextContent)
+        return content.text
+
+    async with _Harness(tmp_path) as harness, AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(harness.pool.close)
+        assert harness.client is not None
+        client = harness.client
+        base = f"/v1/desktop/sessions/{harness.session_id}"
+        writer = Transcript(harness.root / "sessions" / harness.session_id)
+        cleanup.callback(writer.close)
+        # More rows than an opening window so accepting/rejecting the cut cannot
+        # accidentally change the ordinary backward paging boundary.
+        old = [message for turn in range(60) for message in pair(f"old-{turn:02}")]
+        new = pair("new")
+        control = pair("after-capture")
+        await writer.append_messages(old)
+        if condensed and not archived:
+            await harness.warm()
+        if stable:
+            await writer.append_messages(new)
+        if archived:
+            writer.close()
+            outcome = compression.compress_session(writer.path.parent)
+            assert outcome.status == "compressed", outcome
+            assert not writer.path.exists()
+
+        params = {"open_frame": 1, "journal_order": 1, "order_ids": [old[-1].id]}
+        if condensed:
+            params["condensed"] = 1
+        ready = asyncio.Event()
+        release = asyncio.Event()
+        disconnect = asyncio.Event()
+        snapshot_sent = asyncio.Event()
+        frames: list[dict[str, Any]] = []
+        reads: list[bool] = []
+        opening: dict[str, Any] = {}
+        pre_capture_update: int | None = None
+
+        async with harness.pool.session(harness.session_id, read=True) as bridge:
+            remote = bridge.remote
+            assert remote is not None and bridge.remote_row is None
+            state = bridge._canonical_state().model_copy(update={"history_cursor": old[-1].id})
+            remote._install_frontend(state)
+            commit_and_publish: Callable[[list[Message]], Awaitable[int]] | None = None
+            if publishes:
+                # Real owner serialization, fold and facade ingress; no socket
+                # or runtime process. Even an advanced cursor lacks durable bodies.
+                monkeypatch.setattr(
+                    remote, "_client", SimpleNamespace(connected=True, features=frozenset())
+                )
+                cleanup.callback(setattr, remote, "_client", None)
+                remote._ready_for_events = True
+                remote._note_wire_answer()
+                owner = FrontendStateStore(state)
+                cleanup.callback(
+                    owner.subscribe_updates(
+                        lambda update: remote._on_frontend_update(update.model_dump(mode="json"))
+                    )
+                )
+                callbacks: list[Callable[[MessageEndEvent], None]] = []
+
+                def subscribe(callback: Callable[[MessageEndEvent], None]) -> Callable[[], None]:
+                    callbacks.append(callback)
+                    return lambda: callbacks.remove(callback)
+
+                session = SimpleNamespace(
+                    transcript=writer, session_id=harness.session_id, subscribe=subscribe
+                )
+                cleanup.callback(
+                    ServingSessionHandle.subscribe_events(
+                        cast(ServingSessionHandle, SimpleNamespace(_session=session)),
+                        remote._on_wire_event,
+                    )
+                )
+
+                async def publish_after_write(batch: list[Message]) -> int:
+                    entries = await writer.append_messages(batch)
+                    assert [entry.id for entry in entries] == [message.id for message in batch]
+                    for message in batch:
+                        event = MessageEndEvent(message=message)
+                        owner._fold_live_event(event)
+                        for callback in callbacks:
+                            callback(event)
+                    update = owner.mutate(
+                        history_cursor=batch[-1].id, live_events=owner.state_reference().live_events
+                    )
+                    assert update is not None
+                    return bridge.sequence
+
+                commit_and_publish = publish_after_write
+
+            real_history = bridge.history
+
+            async def gated_history(**kwargs: Any) -> dict[str, Any]:
+                reads.append(bool(kwargs.get("snapshot_budget")))
+                page = await real_history(**kwargs)
+                if kwargs.get("snapshot_budget") and not ready.is_set():
+                    opening.update(page)
+                    ready.set()
+                    await release.wait()
+                return page
+
+            monkeypatch.setattr(bridge, "history", gated_history)
+
+            async def exercise_cut() -> None:
+                nonlocal pre_capture_update, writer
+                # The actual reader has returned, but snapshot() cannot capture
+                # its watermark while this read is still at the barrier.
+                await ready.wait()
+                (subscription,) = bridge.subscribers.values()
+                assert not subscription.captured
+                opening_tail = new if stable else old[-2:]
+                assert ids(opening)[-2:] == [msg.id for msg in opening_tail]
+                assert opening["has_more"] and not opening["has_newer"]
+                assert not opening["cursor_missing"]
+                if condensed and change == "append":
+                    assert opening["condensed_state"] == "indexed"
+                    assert old[-1].id in opening["journal_ordinals"]
+                expected = old + new
+                if publishes:
+                    assert commit_and_publish is not None
+                    first_archive_ino: int | None = None
+                    if archived:
+                        first_archive = compression.archive_path(writer.path.parent)
+                        assert first_archive is not None
+                        first_fd = cleanup.enter_context(first_archive.open("rb"))
+                        first_archive_ino = os.fstat(first_fd.fileno()).st_ino
+                        # Real restore drops the old archive/cache, then writes plain.
+                        writer = Transcript(writer.path.parent)
+                        cleanup.callback(writer.close)
+                        assert writer.path.is_file()
+                    before = bridge.sequence
+                    pre_capture_update = await commit_and_publish(new)
+                    assert pre_capture_update >= before + 3  # two message ends + owner update
+                    assert not subscription.captured
+                    if archived:
+                        writer.close()
+                        assert (
+                            compression.compress_session(writer.path.parent).status == "compressed"
+                        )
+                        assert not writer.path.exists()
+                        second_archive = compression.archive_path(writer.path.parent)
+                        assert second_archive is not None
+                        assert first_archive_ino is not None
+                        assert second_archive.stat().st_ino != first_archive_ino
+                elif change == "replace":
+                    # A same-size, same-mtime swap of fixture files still changes
+                    # the source. Checking just the length or mtime isn't a fence.
+                    stat = writer.path.stat()
+                    next_source = tmp_path / "replacement.jsonl"
+                    next_source.write_bytes(writer.path.read_bytes().replace(b"old-", b"alt-"))
+                    os.utime(next_source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    next_source.replace(writer.path)
+                    after = writer.path.stat()
+                    assert (after.st_size, after.st_mtime_ns) == (stat.st_size, stat.st_mtime_ns)
+                    assert after.st_ino != stat.st_ino
+                    expected = [msg for turn in range(60) for msg in pair(f"alt-{turn:02}")]
+                release.set()
+                await snapshot_sent.wait()
+                assert [frame["type"] for frame in frames[:2]] == ["open", "snapshot"]
+                assert reads == [True], "an open spent a second history read before first paint"
+                page = frames[1]["payload"]["history"]
+                if stable:
+                    assert not page["cursor_missing"] and page == opening
+                    if change == "archive":
+                        assert not writer.path.exists(), "opening an archive must not restore it"
+                    older = await client.get(
+                        f"{base}/history",
+                        params={**params, "before_id": page.get("next_before_id") or ids(page)[0]},
+                    )
+                    assert older.status_code == 200
+                    older_page = older.json()["result"]
+                    adjacent = ids(older_page) + ids(page)
+                    assert ids(older_page) and not older_page["cursor_missing"]
+                    assert adjacent == [msg.id for msg in expected[-len(adjacent) :]]
+                    assert older_page["has_more"] is (len(adjacent) < len(expected))
+                else:
+                    repair = await client.get(f"{base}/history", params=params)
+                    assert repair.status_code == 200
+                    repaired = repair.json()["result"]
+                    assert repaired["has_more"] and not repaired["cursor_missing"]
+                    assert ids(repaired)[-2:] == [msg.id for msg in expected[-2:]]
+                    rows = repaired["entries"]
+                    for row, msg in zip(rows, expected[-len(rows) :], strict=True):
+                        assert (row["id"], row["payload"]["role"]) == (msg.id, msg.role)
+                        assert row["payload"]["content"][0]["text"] == text(msg)
+                    assert reads == [True, False], "repair must be one cursorless history read"
+                if change == "append" and commit_and_publish is not None:
+                    await commit_and_publish(control)
+                else:
+                    disconnect.set()
+
+            requested = False
+
+            async def receive() -> asgi.Message:
+                nonlocal requested
+                if not requested:
+                    requested = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: asgi.Message) -> None:
+                if message["type"] == "http.response.start":
+                    assert message["status"] == 200
+                elif message["type"] == "http.response.body":
+                    for line in message.get("body", b"").splitlines():
+                        if line.startswith(b"data: "):
+                            frame = json.loads(line[6:])
+                            frames.append(frame)
+                            if frame["type"] == "snapshot":
+                                snapshot_sent.set()
+                            if frame["type"] == "frontend.update":
+                                cursor = frame["payload"]["changes"].get("history_cursor")
+                                if cursor == control[-1].id:
+                                    disconnect.set()
+
+            # HTTPX buffers SSE to EOF. Drive the same authenticated ASGI route
+            # and disconnect on the client side after the assertions' last frame.
+            path = f"{base}/events"
+            scope: asgi.Scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "query_string": urlencode({**params, "frontend_replace": 1}, doseq=True).encode(),
+                "headers": [(b"authorization", f"Bearer {TOKEN}".encode())],
+            }
+            tasks = [
+                asyncio.create_task(harness.app(scope, receive, send)),
+                asyncio.create_task(exercise_cut()),
+            ]
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
+            finally:
+                release.set()
+                disconnect.set()
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            snapshot = frames[1]
+            if publishes:
+                assert pre_capture_update is not None and snapshot["seq"] >= pre_capture_update
+                assert snapshot["payload"]["frontend"]["live_cursor"] == new[-1].id
+            if change == "append":
+                events = [
+                    frame
+                    for frame in frames[2:]
+                    if frame["type"] == "event" and frame["payload"].get("type") == "message_end"
+                ]
+                # The very same event family still carries full bodies above the
+                # watermark; the opening cut must not start replaying older ends.
+                assert len(events) == len(control)
+                for frame, msg in zip(events, control, strict=True):
+                    assert frame["seq"] > snapshot["seq"]
+                    body = frame["payload"]["message"]
+                    assert (body["id"], body["role"], body["content"][0]["text"]) == (
+                        msg.id,
+                        msg.role,
+                        text(msg),
+                    )
+            if not stable:
+                page = snapshot["payload"]["history"]
+                assert page["cursor_missing"], "opening SSE advertised a stale cut as current"
+                assert page == {"entries": [], "has_more": False, "cursor_missing": True}
+
+
+@pytest.mark.asyncio
+async def test_slow_opening_cut_does_not_hold_a_sibling_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed metadata probe falls back while both authenticated opens can run."""
+    from local_operator.server.utils import desktop_sessions as utils
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    probing = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    probe_thread: int | None = None
+    original = utils._OpeningHistoryCut.invalidated
+    monkeypatch.setattr(utils, "OPENING_CUT_WAIT_S", 0.15, raising=False)
+    async with AsyncExitStack() as stack:
+        harness = await stack.enter_async_context(_Harness(tmp_path))
+        stack.push_async_callback(harness.pool.close)
+        harness.seed(turns=3)
+        sibling = await harness.pool.create(str(tmp_path))
+        _write(tmp_path / "sessions" / sibling, _conversation(4))
+        slow_directory = tmp_path / "sessions" / harness.session_id
+        assert harness.client is not None
+        client = harness.client
+
+        def slow_cut(self: Any, path: Path) -> bool:
+            nonlocal probe_thread
+            # Intercept only this open's proof, not disk reads by either open.
+            if path in (slow_directory, slow_directory / TRANSCRIPT_FILENAME):
+                probe_thread = threading.get_ident()
+                loop.call_soon_threadsafe(probing.set)
+                if probe_thread != loop_thread:
+                    try:
+                        release.wait(_SCAN_HANG_S)
+                    finally:
+                        finished.set()
+                else:
+                    finished.set()  # A synchronous mutant is caught without freezing CI.
+            return original(self, path)
+
+        monkeypatch.setattr(utils._OpeningHistoryCut, "invalidated", slow_cut)
+        params = {"open_frame": 1, "journal_order": 1}
+        slow = asyncio.create_task(
+            client.get(f"/v1/desktop/sessions/{harness.session_id}", params=params)
+        )
+        try:
+            await asyncio.wait_for(probing.wait(), timeout=_SCAN_HANG_S)
+            async with asyncio.timeout(_SCAN_HANG_S):
+                usable = await client.get(f"/v1/desktop/sessions/{sibling}", params=params)
+                timed_out = await slow
+            assert probe_thread != loop_thread and not finished.is_set()
+            assert usable.status_code == timed_out.status_code == 200
+            valid = usable.json()["result"]["payload"]["history"]
+            assert valid["entries"] and not valid["cursor_missing"]
+            incomplete = timed_out.json()["result"]["payload"]["history"]
+            # The JSON snapshot models the page (unlike SSE) and retains its
+            # standard null has_newer. No stale content or order sideband survives.
+            assert incomplete == {
+                "entries": [],
+                "has_more": False,
+                "cursor_missing": True,
+                "has_newer": None,
+            }
+        finally:
+            release.set()
+            await asyncio.gather(slow, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_slow_wire_build_does_not_starve_a_valid_opening_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe's slice starts when the wire build ends, not when both start.
+
+    A large roster's dump holds the GIL for hundreds of ms, so a probe running
+    beside it can only finish after it. Before the fix the 35 ms deadline ran
+    concurrently with the build and every big-session open dropped a VALID page
+    (``test_desktop_slim_job_rows`` open-record cells). Here the probe is
+    gated on the build's end, modelling that starvation deterministically.
+    """
+    from local_operator.server.utils import desktop_sessions as utils
+
+    built = threading.Event()
+    probed = threading.Event()
+    original_build = utils.DesktopSessionBridge._wire_state_off_loop
+    original_cut = utils._OpeningHistoryCut.invalidated
+
+    async def slow_build(self: Any, capture: Any) -> dict[str, Any]:
+        state = await original_build(self, capture)
+        # Far past OPENING_CUT_WAIT_S, as a 2,000-job dump is.
+        await asyncio.sleep(utils.OPENING_CUT_WAIT_S * 6)
+        built.set()
+        return state
+
+    def starved_cut(self: Any, path: Path) -> bool:
+        probed.set()
+        assert built.wait(_SCAN_HANG_S), "the build never finished"
+        return original_cut(self, path)
+
+    monkeypatch.setattr(utils.DesktopSessionBridge, "_wire_state_off_loop", slow_build)
+    monkeypatch.setattr(utils._OpeningHistoryCut, "invalidated", starved_cut)
+    async with AsyncExitStack() as stack:
+        harness = await stack.enter_async_context(_Harness(tmp_path))
+        stack.push_async_callback(harness.pool.close)
+        harness.seed(turns=3)
+        assert harness.client is not None
+        response = await harness.client.get(
+            f"/v1/desktop/sessions/{harness.session_id}",
+            params={"open_frame": 1, "journal_order": 1},
+        )
+    assert probed.is_set(), "the opening cut was never probed"
+    assert response.status_code == 200
+    page = response.json()["result"]["payload"]["history"]
+    assert page["entries"] and not page["cursor_missing"], page
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("condensed", [False, True], ids=["raw", "condensed"])
+@pytest.mark.parametrize("created", [False, True], ids=["stable-absent", "created-at-capture"])
+async def test_opening_cut_distinguishes_missing_journal_from_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, condensed: bool, created: bool
+) -> None:
+    async with AsyncExitStack() as stack:
+        harness = await stack.enter_async_context(_Harness(tmp_path))
+        stack.push_async_callback(harness.pool.close)
+        journal_dir = tmp_path / "sessions" / harness.session_id
+        assert not (journal_dir / TRANSCRIPT_FILENAME).exists()
+        original = DesktopSessionBridge.history
+
+        async def commit_first_rows(self: Any, *args: Any, **kwargs: Any) -> Any:
+            history = await original(self, *args, **kwargs)
+            if created:
+                assert not history["entries"]
+                _write(journal_dir, _conversation(1))
+            return history
+
+        monkeypatch.setattr(DesktopSessionBridge, "history", commit_first_rows)
+        assert harness.client is not None
+        params = {"open_frame": 1, "condensed": int(condensed), "journal_order": 1}
+        response = await harness.client.get(
+            f"/v1/desktop/sessions/{harness.session_id}", params=params
+        )
+        assert response.status_code == 200
+        history = response.json()["result"]["payload"]["history"]
+        assert history["entries"] == []
+        assert history["cursor_missing"] is created
 
 
 def _publish(root: Path, sid: str, index) -> None:

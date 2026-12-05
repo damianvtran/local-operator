@@ -235,3 +235,72 @@ def test_recovery_ignores_archive_export_attributes(tmp_path):
     assert (clone / "tracked").read_bytes() == tracked
     assert (clone / "untracked").read_bytes() == untracked
     assert (clone / ".git" / "index").read_bytes() == index_before
+
+
+def test_clear_skips_git_when_root_is_none(tmp_path, monkeypatch, caplog):
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    cp = checkpoint(non_git, tmp_path)
+    # Failed snapshot in a non-git dir writes a skipped receipt and leaves root=None.
+    assert cp.snapshot(force=True).get("skipped")
+    assert cp.root is None
+    assert cp.path.exists()
+
+    git_calls: list[tuple[str, ...]] = []
+
+    def fail_if_called(*args, **kwargs):
+        git_calls.append(args)
+        raise AssertionError(f"_git must not be called when root is None: {args!r}")
+
+    monkeypatch.setattr(cp, "_git", fail_if_called)
+
+    with caplog.at_level("DEBUG", logger="local_operator.harness.wip_checkpoint"):
+        caplog.clear()
+        cp.clear()
+
+    assert git_calls == []
+    assert not cp.path.exists()
+    assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]
+
+
+def test_clear_logs_debug_not_warning_on_git_exit_128(tmp_path, caplog):
+    non_git = tmp_path / "plain-restored"
+    non_git.mkdir()
+    cp = checkpoint(non_git, tmp_path)
+    assert cp.snapshot(force=True).get("skipped")
+    # Restoring from the skipped receipt populates ``root`` with the non-git cwd;
+    # clearing then hits real ``git update-ref -d`` returning exit code 128.
+    restored = WipCheckpointer(non_git, cp.child_dir, cp.job_id, cp.label)
+    assert restored.root == non_git
+    assert restored.path.exists()
+
+    with caplog.at_level("DEBUG", logger="local_operator.harness.wip_checkpoint"):
+        caplog.clear()
+        restored.clear()
+
+    assert not restored.path.exists()
+    assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]
+    assert any(rec.levelname == "DEBUG" and "rc=128" in rec.getMessage() for rec in caplog.records)
+
+
+def test_clear_preserves_warning_on_non_128_git_error(tmp_path, monkeypatch, caplog):
+    repo = make_repo(tmp_path / "repo")
+    cp = checkpoint(repo, tmp_path)
+    (repo / "tracked").write_text("changed\n")
+    assert cp.snapshot(force=True).get("commit")
+    assert cp.root is not None
+
+    def raise_rc1(*args, **kwargs):
+        raise subprocess.CalledProcessError(returncode=1, cmd=["git", *args], stderr="lock failed")
+
+    monkeypatch.setattr(cp, "_git", raise_rc1)
+
+    with caplog.at_level("DEBUG", logger="local_operator.harness.wip_checkpoint"):
+        caplog.clear()
+        cp.clear()
+
+    assert not cp.path.exists()
+    assert any(
+        rec.levelname == "WARNING" and "Could not clear WIP ref" in rec.getMessage()
+        for rec in caplog.records
+    )

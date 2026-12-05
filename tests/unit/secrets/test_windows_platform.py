@@ -35,6 +35,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -292,7 +293,12 @@ def test_ensure_broker_still_starts_one_where_peer_authentication_works(
     spawned: list[Path | None] = []
     monkeypatch.setattr(client_module, "PEER_AUTHENTICATION_SUPPORTED", True)
     monkeypatch.setattr(client_module, "is_running", lambda base=None: False)
-    monkeypatch.setattr(client_module, "_spawn_broker", lambda base: spawned.append(base))
+
+    def fake_spawn(base: Path | None) -> Mock:
+        spawned.append(base)
+        return Mock(pid=123, poll=Mock(return_value=None))
+
+    monkeypatch.setattr(client_module, "_spawn_broker", fake_spawn)
 
     # Nothing the stub spawns ever starts listening, so the bounded poll runs
     # out — with a zero deadline, since the default is bound at def time and

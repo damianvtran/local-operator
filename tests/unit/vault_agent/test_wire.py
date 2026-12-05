@@ -209,3 +209,114 @@ def test_s_refuses_non_nfc_text_instead_of_normalising_it() -> None:
     assert wire.s("caf\u00e9") == b"\x01\x00\x00\x00\x05caf\xc3\xa9"
     with pytest.raises(ValueError):
         wire.s("cafe\u0301")
+
+
+def test_b_tag_encoding_and_strict_bool_type() -> None:
+    assert wire.b(False) == b"\x03\x00"
+    assert wire.b(True) == b"\x03\x01"
+    with pytest.raises(ValueError):
+        wire.b(1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        wire.b(0)  # type: ignore[arg-type]
+
+
+def test_item_create_matches_slice1_golden_vector() -> None:
+    """Pin byte-for-byte parity against Slice 1's item.create golden vector."""
+
+    import base64
+
+    tenant = "00000000-0000-4000-8000-00000000000a"
+    vault = "vlt_a"
+    name = "Deploy Token"
+    kind = "login"
+    has_username = True
+    ttl = 3600
+    value = b"CANARY-AGENT-VALUE"
+    username = b"deploy-bot"
+    mac_key = bytes(range(32))
+    challenge = "vch_a"
+    ledger_version = 9007199254740993
+    delegation_id = "vdl_a"
+    endpoint_id = "bep_Raw-Mixed_123"
+    timestamp = 1792670400
+    seed = bytes(range(32))
+
+    mac = wire.value_mac(mac_key, value, username)
+    assert mac.hex() == "48e76a57d13c40f3bbc530d181ae55cc9a941e16c02ccca0f650ca8805451704"
+
+    scalars = wire.item_create_scalars(
+        ttl,
+        kind,
+        has_username,
+        name,
+        mac,
+    )
+    assert len(scalars) == 5
+    params_hash = wire.hash_params(scalars)
+    assert params_hash.hex() == "0de76c7d316af4fe404bf98abd834baccbaa0f27a4ca79bebc62d79efdc79982"
+
+    typed = wire.item_create_typed_params(
+        ttl,
+        kind,
+        has_username,
+        name,
+        mac,
+    )
+    assert len(typed) == 5
+    assert all("=" not in item for item in typed)
+    decoded_concat = b"".join(
+        base64.urlsafe_b64decode(item + "=" * (-len(item) % 4)) for item in typed
+    )
+    assert hashlib.sha256(decoded_concat).digest() == params_hash
+
+    commitment = wire.item_create_commitment(
+        tenant_id=tenant,
+        vault_id=vault,
+        authority_challenge_id=challenge,
+        ledger_version=ledger_version,
+        params_hash=params_hash,
+    )
+    assert commitment.hex() == "41ccba11e25cf565dbb992add5f729758c3aed83bedc9bf5785ef2ddb317eedd"
+
+    proof_msg = wire.agent_proof_message(
+        commitment=commitment,
+        delegation_id=delegation_id,
+        endpoint_id=endpoint_id,
+        timestamp=timestamp,
+    )
+    sig_wire = keys.sign_proof(seed, proof_msg)
+    sig_bytes = base64.urlsafe_b64decode(sig_wire + "=" * (-len(sig_wire) % 4))
+    assert sig_bytes.hex() == (
+        "b58e96c723a81eba105198b2c04d9f7d7195f0bb0cb9e013573f5ca12208216e"
+        "224b2e6c7f66971d52b98652132f6786880260784513e02b0a60f8dc6692f608"
+    )
+    pk = keys.public_key_from_seed(seed)
+    assert _verifies(pk, sig_wire, proof_msg)
+
+    # Negative controls: tampering with any bound field breaks verification.
+    tampered_mac = wire.value_mac(mac_key, value + b"!", username)
+    assert tampered_mac != mac
+    tampered_params_hash = wire.hash_params(
+        wire.item_create_scalars(ttl, kind, has_username, name, tampered_mac)
+    )
+    tampered_commitment = wire.item_create_commitment(
+        tenant_id=tenant,
+        vault_id=vault,
+        authority_challenge_id=challenge,
+        ledger_version=ledger_version,
+        params_hash=tampered_params_hash,
+    )
+    assert not _verifies(
+        pk,
+        sig_wire,
+        wire.agent_proof_message(
+            commitment=tampered_commitment,
+            delegation_id=delegation_id,
+            endpoint_id=endpoint_id,
+            timestamp=timestamp,
+        ),
+    )
+    with pytest.raises(ValueError):
+        wire.value_mac(b"short", value, username)
+    with pytest.raises(ValueError):
+        wire.item_create_scalars(0, "other", False, "cafe\u0301", mac)

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./app";
 import { AgentConversation, AgentUnavailable } from "./screens/agent-view";
@@ -187,9 +187,12 @@ describe("AgentConversation", () => {
 			transcript: [...detail.transcript, tool],
 			todos: [{ name: "Remediation", items: [{ text: "Validate targets", status: "pending" as const, reason: "" }] }],
 		};
-		render(
+		const { container } = render(
 			<AgentConversation sessionId="root" jobId="current" projection={projection} connected detail={withDisclosures} />,
 		);
+		const toolGroupBar = container.querySelector<HTMLButtonElement>("[data-condense-header]")!;
+		expect(toolGroupBar.className).toContain("min-h-11");
+		fireEvent.click(toolGroupBar);
 		for (const control of [
 			screen.getByRole("button", { name: /edit agent-view/ }),
 			screen.getByRole("button", { name: /tasks 0\/1/ }),
@@ -216,16 +219,19 @@ describe("AgentConversation", () => {
 		await waitFor(() =>
 			expect(screen.getByRole("button", { name: "Open parent to steer" })).toBeTruthy(),
 		);
+		// The child is read-only: the composer actions belong to the parent route.
+		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
 		fireEvent.click(screen.getByRole("button", { name: "Open parent to steer" }));
 		expect(location.hash).toBe("#/s/root");
 		const composer = screen.getByPlaceholderText("Steer the agent…");
-		/* Streaming with an empty box: the primary slot is STOP, and there is no
-		   steer disc at all (send/steer/stop share one slot). */
-		expect(screen.getByRole("button", { name: "stop" })).toBeTruthy();
+		const primaryStop = screen.getByRole("button", { name: "stop" });
+		expect(primaryStop.parentElement?.lastElementChild).toBe(primaryStop);
 		expect(screen.queryByRole("button", { name: "steer" })).toBeNull();
 		fireEvent.change(composer, { target: { value: "Please report back once" } });
 		const steer = screen.getByRole("button", { name: "steer" });
-		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
+		const secondaryStop = screen.getByRole("button", { name: "stop" });
+		expect(steer.parentElement?.firstElementChild).toBe(secondaryStop);
+		expect(steer.parentElement?.lastElementChild).toBe(steer);
 		fireEvent.click(steer);
 
 		await waitFor(() => expect(sendCommand).toHaveBeenCalledOnce());
@@ -415,6 +421,58 @@ describe("AgentConversation", () => {
 			expect(getSubagentHistory).toHaveBeenCalledWith("root", "current", null, 80, expect.anything()),
 		);
 		await waitFor(() => expect(screen.getByText("Lazily loaded reply")).toBeTruthy());
+	});
+
+	it("reveals only new persisted assistant and tool rows from consecutive newest child polls", async () => {
+		vi.useFakeTimers();
+		try {
+			const { detail, projection } = fixture();
+			const empty = { ...detail, status: "running" as const, transcript: [], prompt: "", launch_message_id: "" };
+			const getSubagentHistory = vi.mocked(api.getSubagentHistory);
+			const animate = vi.fn(function (this: HTMLElement) { return { id: "", cancel: vi.fn(), text: this.textContent }; });
+			Object.defineProperty(Element.prototype, "animate", { configurable: true, value: animate });
+			vi.spyOn(window, "matchMedia").mockReturnValue({ matches: true } as MediaQueryList);
+			const assistant = (id: string, text: string) => ({ ...entry(id, "assistant", text), final: true });
+			const seed = assistant("seed", "Previously saved");
+			const first = assistant("new", "Fresh persisted reply");
+			const corrected = assistant("seed", "Corrected saved"); // same-length edit
+			const older = assistant("older", "Older history");
+			const recovered = assistant("recovered", "Recovery baseline");
+			const tool = { ...entry("work", "tool", ""), tool_name: "Read", tool_call_id: "fresh-tool", details: { user_run: true } };
+			const page = (entries: TranscriptEntry[]) => ({ entries, has_more: false });
+			getSubagentHistory.mockReset()
+				.mockResolvedValueOnce(page([seed]))
+				.mockResolvedValueOnce(page([seed, first]))
+				.mockResolvedValueOnce(page([older, corrected, first]))
+				.mockResolvedValueOnce(page([older, corrected, first, tool]))
+				.mockRejectedValueOnce(new Error("lost poll"))
+				.mockResolvedValueOnce(page([older, corrected, first, tool, recovered]))
+				.mockResolvedValueOnce(page([older, corrected, first, tool, recovered, assistant("later", "Next live reply")]))
+				.mockResolvedValue(page([]));
+			const poll = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); };
+			const painted = () => animate.mock.contexts.map(node => (node as HTMLElement).getAttribute("data-completion-anchor"));
+			render(<AgentConversation sessionId="root" jobId="current" projection={projection} connected detail={empty} journalEpoch={{}} />);
+			await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+			expect(screen.getByText("Previously saved")).toBeTruthy();
+			expect(painted()).toEqual([]);
+			await poll();
+			expect(screen.getByText("Fresh persisted reply")).toBeTruthy();
+			expect(painted()).toEqual(["new"]);
+			await poll();
+			expect(screen.getByText("Corrected saved")).toBeTruthy();
+			expect(painted()).toEqual(["new"]);
+			await poll();
+			expect(painted()).toEqual(["new", "work"]);
+			await poll();
+			await poll();
+			expect(screen.getByText("Recovery baseline")).toBeTruthy();
+			expect(painted()).toEqual(["new", "work"]);
+			await poll();
+			expect(painted()).toEqual(["new", "work", "later"]);
+		} finally {
+			Reflect.deleteProperty(Element.prototype, "animate");
+			vi.useRealTimers();
+		}
 	});
 
 	it("does not fetch when a legacy daemon still inlines the transcript", () => {
@@ -943,6 +1001,69 @@ describe("AgentConversation", () => {
 			unmount();
 			await vi.advanceTimersByTimeAsync(3200);
 			expect(getSubagentHistory.mock.calls.length).toBe(afterUnmount);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([false, true])("does not seed a subagent tool group with lifetime (prior group: %s, R-MAJOR-4)", (priorGroup) => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-11-30T20:00:00.000Z"));
+		try {
+			const { detail, projection } = fixture();
+			detail.status = "running";
+			detail.elapsed_s = 125;
+			detail.transcript = [
+				entry("subagent-launch:current", "user", "Role instructions\n\nFix tests"),
+				...(priorGroup ? [
+					{
+						...entry("t1", "tool", ""),
+						tool_call_id: "c1",
+						tool_name: "read",
+						tool_state: "done" as const,
+						summary: "app.ts",
+						intent: "Reading app.ts",
+						elapsed_s: 3,
+					},
+					entry("a1", "assistant", "Found the root cause, applying patch now."),
+				] : []),
+				{
+					...entry("t2", "tool", ""),
+					tool_call_id: "c2",
+					tool_name: "edit",
+					tool_state: "running",
+					summary: "app.ts",
+					intent: "Applying patch",
+					elapsed_s: 0,
+				},
+			];
+
+			const { container } = render(
+				<AgentConversation
+					sessionId="root"
+					jobId="current"
+					projection={projection}
+					connected
+					detail={detail}
+				/>,
+			);
+			const activeBar = container.querySelector("[data-tool-group-active='true']")!;
+			expect(activeBar).not.toBeNull();
+			expect(activeBar.querySelector(".lo-intent-shimmer-base")?.textContent).toBe(
+				"Applying patch",
+			);
+			// Must NOT inherit the 2m 5s total subagent lifetime!
+			expect(activeBar.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+			act(() => {
+				vi.advanceTimersByTime(5_000);
+			});
+			expect(activeBar.querySelector("[data-tool-group-elapsed]")).toBeNull();
+
+			act(() => {
+				vi.advanceTimersByTime(5_000);
+			});
+			expect(activeBar.querySelector("[data-tool-group-elapsed]")?.textContent).toBe("10s");
 		} finally {
 			vi.useRealTimers();
 		}

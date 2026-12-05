@@ -6,12 +6,17 @@ through HTTP requests instead of CLI.
 """
 
 import asyncio
+import inspect
 import logging
+import os
 import secrets
+import threading
+import time
 from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from importlib.metadata import version
+from pathlib import Path
 from re import Pattern
 from typing import Any
 
@@ -20,8 +25,10 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 from starlette.routing import compile_path
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from local_operator import buildwatch
 from local_operator.agents import AgentRegistry
@@ -59,6 +66,7 @@ from local_operator.server.routes import (
     desktop_code_requests,
     desktop_community,
     desktop_credentials,
+    desktop_guard,
     desktop_hub,
     desktop_imports,
     desktop_librarian,
@@ -79,6 +87,7 @@ from local_operator.server.routes import (
     desktop_projects,
     desktop_quota,
     desktop_radient,
+    desktop_remote_compute,
     desktop_runtimes,
     desktop_session_files,
     desktop_sessions,
@@ -104,6 +113,7 @@ from local_operator.server.routes import (
 )
 from local_operator.server.utils import local_tokens
 from local_operator.server.utils.event_broker import EventBroker
+from local_operator.server.utils.executors import ServerExecutors, run_background
 from local_operator.server.utils.static_roots import (
     host_is_acceptable,
     is_static_path,
@@ -145,6 +155,192 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             handler.close()
 
 
+#: Initial yield before Wave 1 boot warmups run on an announced daemon so
+#: first sidebar and ``/events`` requests get an uncontested GIL.
+_BOOT_WAVE1_DELAY_S = 0.25
+
+#: Delay between Wave 1 (project registry, tokenizer) and Wave 2 (bytecode
+#: cache, transcript/model index prewarm, library indexer) boot warmups.
+_BOOT_WAVE2_DELAY_S = 1.5
+
+#: Upper bound on waiting for an active first-paint hold before proceeding with
+#: deferred boot warmups so a leaked or long-lived hold never stalls them forever.
+_BOOT_PAINT_WAIT_CAP_S = 2.0
+
+
+async def _wait_for_paint_clear(max_wait_s: float) -> None:
+    """Wait until active first-paint holds clear or ``max_wait_s`` elapses.
+
+    Event-driven via ``transcript_index._PAINT_RELEASED`` for holds owned by
+    the running loop, bounded by ``max_wait_s`` and ``_YIELD_HOLD_STALE_S``.
+    """
+    if max_wait_s <= 0:
+        return
+    try:
+        from local_operator.session import transcript_index
+    except Exception:  # noqa: BLE001 — warmup coordination never fails the daemon
+        return
+
+    deadline = time.monotonic() + max_wait_s
+    loop = asyncio.get_running_loop()
+    while transcript_index._young_hold_besides(None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        waiters = [
+            event
+            for event_loop, event in list(transcript_index._PAINT_RELEASED.values())
+            if event_loop is loop and not event.is_set()
+        ]
+        if waiters:
+            tasks = [asyncio.create_task(ev.wait()) for ev in waiters]
+            try:
+                await asyncio.wait(tasks, timeout=min(remaining, 0.25))
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            await asyncio.sleep(min(remaining, 0.05))
+
+
+async def _boot_warmup_coordinator(
+    app: FastAPI,
+    config_dir: Path,
+    executors: ServerExecutors,
+    *,
+    stagger_all: bool,
+    cancelled: threading.Event,
+    owned_library_indexer: list[Any],
+    wave1_delay_s: float | None = None,
+    wave2_delay_s: float | None = None,
+    paint_wait_cap_s: float | None = None,
+) -> None:
+    """Two-wave paint-aware boot warmup coordinator.
+
+    WHY THIS EXISTS. Previously five background warmers (tokenizer, bytecode
+    cache, index/model prewarm, library indexer, shared project registry)
+    launched simultaneously at ``t=0``, fighting over the single CPython GIL
+    right as Electron opened its first paint and sidebar requests. Running them
+    in two serialized waves on ``executors.background`` while yielding to active
+    ``EarlyPaintHold`` / ``transcript_index`` paint holds keeps foreground
+    requests uncontested without changing any warmer's semantics.
+
+    On unannounced in-process boots (``stagger_all=False``, e.g. ``TestClient``
+    without an announced listener), ``library_indexer`` and
+    ``warm_shared_project_registry`` are started eagerly before ``yield`` so
+    existing lifespan/read-isolation tests observe them immediately, while the
+    remaining warmers still execute through this coordinator.
+    """
+    w1_delay = _BOOT_WAVE1_DELAY_S if wave1_delay_s is None else wave1_delay_s
+    w2_delay = _BOOT_WAVE2_DELAY_S if wave2_delay_s is None else wave2_delay_s
+    paint_cap = _BOOT_PAINT_WAIT_CAP_S if paint_wait_cap_s is None else paint_wait_cap_s
+
+    def _run_project_registry_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.notifications.items import warm_shared_project_registry
+
+            thread = warm_shared_project_registry(config_dir)
+            if isinstance(thread, threading.Thread):
+                deadline = time.monotonic() + 30.0
+                while thread.is_alive() and not cancelled.is_set() and time.monotonic() < deadline:
+                    thread.join(0.1)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("inbox project warm unavailable at startup", exc_info=True)
+
+    def _run_tokenizer_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.compaction import tokens
+
+            if getattr(tokens, "_ENCODING", None) is None and not getattr(
+                tokens, "_ENCODING_FAILED", False
+            ):
+                tokens.warm_tokenizer()
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("tokenizer prewarm unavailable at startup", exc_info=True)
+
+    def _run_bytecode_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.bytecode import warm_bytecode_cache_in_background
+
+            warm_bytecode_cache_in_background()
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("bytecode prewarm unavailable at startup", exc_info=True)
+
+    def _start_library_indexer() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.library.indexer import ensure_started, is_running
+
+            already_running = is_running(config_dir)
+            started = ensure_started(config_dir)
+            app.state.library_indexer = started
+            if not already_running:
+                owned_library_indexer[0] = started
+        except Exception:  # noqa: BLE001 — indexing must never be the failure
+            logger.debug("library indexer unavailable at startup", exc_info=True)
+
+    try:
+        # Initial yield + wait for any active first-paint hold to clear so
+        # startup sidebar and `/events` opens get an uncontested GIL.
+        if w1_delay > 0:
+            await asyncio.sleep(w1_delay)
+        await _wait_for_paint_clear(paint_cap)
+        if cancelled.is_set():
+            return
+
+        # Wave 1 (serialized on executors.background): project registry, then tokenizer.
+        if stagger_all:
+            await run_background(executors, _run_project_registry_warm)
+            if cancelled.is_set():
+                return
+        await run_background(executors, _run_tokenizer_warm)
+        if cancelled.is_set():
+            return
+
+        # Wave 2 delay + paint-hold yield before heavier warmers begin.
+        if w2_delay > 0:
+            await asyncio.sleep(w2_delay)
+        await _wait_for_paint_clear(paint_cap)
+        if cancelled.is_set():
+            return
+
+        # Wave 2 (serialized & paint-yielding): bytecode cache, and (when
+        # staggered on an announced daemon) index/model prewarm + library indexer.
+        await run_background(executors, _run_bytecode_warm)
+        if stagger_all:
+            if cancelled.is_set():
+                return
+            await _wait_for_paint_clear(paint_cap)
+            if cancelled.is_set():
+                return
+            try:
+                from local_operator.session.index_prewarm import start_index_prewarm
+
+                start_index_prewarm(config_dir)
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("index prewarm unavailable at startup", exc_info=True)
+
+            if cancelled.is_set():
+                return
+            await _wait_for_paint_clear(paint_cap)
+            if cancelled.is_set():
+                return
+            await run_background(executors, _start_library_indexer)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
+        logger.debug("boot warmup coordinator failed", exc_info=True)
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize and clean up application state.
@@ -162,115 +358,25 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # point (CLI, session host, file logging, relay, mobile) already pins them.
     quiet_wire_clients()
 
-    # The tokenizer's first-use cost overlaps the rest of startup. This process
-    # runs sessions of its own — the stateless ``/v1/chat`` path and the
-    # scheduler's agent runs — and each of them would otherwise pay ~120 ms of
-    # BPE-table construction inside its first request, on the event loop this
-    # daemon is also serving HTTP from.
-    #
-    # WARMED IN THE BACKGROUND, AND WRAPPED INCLUDING THE IMPORT. Priming the
-    # cache takes ~1 s of compile; awaiting it here would move that into daemon
-    # STARTUP, which is the thing an attach waits on. And a raise inside a
-    # FastAPI ``lifespan`` fails startup, so the import is inside the guard
-    # too, not just the call.
-    try:
-        from local_operator.compaction.tokens import warm_tokenizer_in_background
-
-        warm_tokenizer_in_background()
-    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-        logger.debug("tokenizer prewarm unavailable at startup", exc_info=True)
-
-    # THE BYTECODE CACHE WARM, and the reason it belongs to the daemon rather
-    # than to each runtime child. Every child this daemon spawns inherits its
-    # environment, so under an interpreter that refuses bytecode writes (the
-    # desktop app's spawn environment — see ``local_operator.bytecode``) each
-    # child recompiles the whole import graph from source, measured at 749 ms
-    # inside its first turn. Only the WRITE is refused; the READ is not.
-    #
-    # A CHILD SPAWNED IN THE NEXT SECOND MAY STILL COMPILE. This is
-    # fire-and-forget: the population takes ~1 s, and nothing here waits for
-    # it, so the guarantee is "every child that follows the population" rather
-    # than "every child that follows this line". Waiting would trade an attach
-    # for a daemon start, which is the wrong way round — the cache is also
-    # persistent, so second and later sessions in this install's lifetime are
-    # the ones that actually collect.
-    try:
-        from local_operator.bytecode import warm_bytecode_cache_in_background
-
-        warm_bytecode_cache_in_background()
-    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-        logger.debug("bytecode prewarm unavailable at startup", exc_info=True)
-
     # Initialize on startup by setting up the credential and config managers
     from local_operator.paths import config_dir as resolve_config_dir
 
     config_dir = resolve_config_dir()
 
-    # THE INDEX CACHE WARM, and why it is the daemon that owes it. The open
-    # frame's first read answers "building" while the transcript index is not
-    # current — measured on this machine, 0 of 13,812 journals carry a current
-    # cache, and the scan costs 28-32 ms at 5.9 MB, 169 ms at 35 MB and 559 ms at
-    # 118 MB against a 120 ms budget — so the bars it needs settle a frame late on
-    # anything above roughly 20 MB. The journals someone opens next are the ones
-    # they touched last, so a bounded warm of the K newest (K = 32; ~277 MB
-    # scanned, ~25 MB of cache) removes that for the sessions that will actually
-    # be opened, at a moment when nobody is waiting.
-    #
-    # FIRE AND FORGET, AND WRAPPED INCLUDING THE IMPORT — the same two rules as
-    # the tokenizer and bytecode warms above: awaiting it would move the scan into
-    # daemon STARTUP (the thing an attach waits on), and a raise inside a FastAPI
-    # ``lifespan`` fails startup. The warm skips itself on a full disk or a busy
-    # host, and drops the rest of its queue when the host gets busy mid-warm.
-    # It also starts the cold open's MODEL warm (``warm_model_metadata``): the
-    # first open in a fresh daemon otherwise paid a provider listing fetch plus
-    # the model-config imports inside its first frame.
-    try:
-        from local_operator.session.index_prewarm import start_index_prewarm
-
-        start_index_prewarm(config_dir)
-    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-        logger.debug("index prewarm unavailable at startup", exc_info=True)
-
-    # THE LIBRARY INDEXER, started with the same rule as the warms above: a
-    # raise inside ``lifespan`` fails startup, and a derived index is never
-    # worth that. It is a daemon thread plus a journal observer, so the first
-    # ``GET /v1/desktop/library/assets`` after a boot finds a warm database
-    # instead of paying the 26.5 s cold scan inside the request that opened the
-    # Library page. Its first run backfills newest-first and reports
-    # ``state=building`` with real session counts until it catches up.
-    #
-    # OWNED BY THIS LIFESPAN, AND STOPPED IN ITS TEARDOWN. The indexer's threads
-    # are daemons, so nothing else ends them before the process exits: every
-    # in-process boot (each ``with TestClient(app)``) used to leave a
-    # ``library-indexer`` and a ``library-thumbs`` thread running against a
-    # config dir the test then deleted. ``metadata._connect`` mkdirs a missing
-    # parent back and switches the fresh file to WAL while the old file's
-    # connections are still held, which SIGBUSed xdist workers in CI. We keep
-    # the instance only when THIS boot started it: one already running (a lazy
-    # ``service.list_assets`` start, a caller's own indexer) is not ours to end.
-    library_indexer = None
-    try:
-        from local_operator.library.indexer import ensure_started, is_running
-
-        already_running = is_running(config_dir)
-        started = ensure_started(config_dir)
-        if not already_running:
-            library_indexer = started
-    except Exception:  # noqa: BLE001 — indexing must never be the failure
-        logger.debug("library indexer unavailable at startup", exc_info=True)
-
-    # THE INBOX PROJECT SNAPSHOT, warmed with the same rule as the warms above.
-    # The Notifications list/detail read related projects from one shared
-    # snapshot whose first build parses every ``projects/*.json`` (2.9 s
-    # measured on 905 rows); without this the click that opens Notifications
-    # right after a boot pays it. Fire-and-forget; a failure is logged and the
-    # first request retries the build lazily (failures are never cached).
-    try:
-        from local_operator.notifications.items import warm_shared_project_registry
-
-        warm_shared_project_registry(config_dir)
-    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-        logger.debug("inbox project warm unavailable at startup", exc_info=True)
+    # Priority-isolated thread pools (interactive / background / snapshot),
+    # owned by this lifespan and shut down in ``finally:`` so worker threads
+    # never outlive the server or a ``TestClient`` block.
+    executors = ServerExecutors()
+    app.state.executors = executors
+    warmup_cancelled = threading.Event()
+    # One-element list so Wave 2 inside ``_boot_warmup_coordinator`` can record
+    # ownership of a library indexer started by THIS boot, which ``finally:``
+    # stops cleanly (preventing SIGBUS on deleted ``tmp_path`` roots).
+    owned_library_indexer: list[Any] = [None]
+    # Set where the org-hub gate starts; declared here so the ``finally`` below
+    # can read it even when startup raised before that point.
+    org_hub_thread: threading.Thread | None = None
+    boot_warmup_task: asyncio.Task[None] | None = None
 
     # Honour LOCAL_OPERATOR_HOME and create it at the point of use, matching the
     # CLI session path. The literal ``~/local-operator-home`` here ignored the
@@ -284,6 +390,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     setup_cross_platform_environment()
 
     app.state.config_manager = ConfigManager(config_dir=config_dir)
+    # Whether this daemon was started by a person (Guard's person-only gate). Taken from the
+    # capture ``lop serve`` made BEFORE it dropped the agent-shell markers; a per-request
+    # read of ``os.environ`` would always see the cleaned environment.
+    from local_operator.guard.surface import served_host_can_answer
+
+    app.state.guard_host_can_answer = served_host_can_answer()
+    # The receipt ids ``GET /guard/notices`` has listed (``notices/{id}/shown``'s allow-list).
+    # Created here, once, on the loop: the routes run on worker threads, and a lazy
+    # create-on-first-use there could hand two concurrent first requests two different sets.
+    app.state.guard_notices_listed = set()
     # Initialize AgentRegistry with a refresh interval of 3 seconds to ensure
     # changes made by child processes are quickly reflected in the parent process
     app.state.agent_registry = AgentRegistry(config_dir=config_dir, refresh_interval=3.0)
@@ -437,7 +553,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         from local_operator.network import pairing_attest
 
-        app.state.mesh_pairing_attest = await pairing_attest.start_service(config_dir)
+        if hasattr(app.state, "desktop_idle_update_control"):
+            from local_operator.server.desktop_idle_update import stopping
+
+            # Ordinary rolling reload can hold its HTTP fence across awaits and
+            # then roll back. Only a committed private stop closes pairing.
+            app.state.mesh_pairing_attest = await pairing_attest.start_service(
+                config_dir, admitting=lambda: not stopping(app)
+            )
+        else:
+            app.state.mesh_pairing_attest = await pairing_attest.start_service(config_dir)
     except Exception:  # noqa: BLE001 — additive, never a boot gate
         logger.warning("mesh pairing attest listener not started", exc_info=True)
     # An announcer is what makes this process a DAEMON rather than merely an app
@@ -662,15 +787,51 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("temporary-chat sweeper could not start", exc_info=True)
 
+    # THE ORPHAN SWEEP (``asks/orphans.py``): settles inbox rows and ask-index
+    # entries whose conversation left this device by a path that did not
+    # cascade (a manual rm, a crash mid-move), so a "Waiting on you" row can
+    # never outlive its conversation for more than one interval. One pass shortly
+    # after boot, then every ``SWEEP_INTERVAL_S``; index-driven and bounded, so
+    # a pass costs O(sessions with asks or inbox rows), never a store scan.
+    orphan_sweep_task: asyncio.Task[None] | None = None
+    try:
+        from local_operator.asks.orphans import run_forever as run_orphan_sweep
+
+        orphan_sweep_task = asyncio.create_task(run_orphan_sweep(config_dir))
+    except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
+        logger.warning("orphan sweep could not start", exc_info=True)
+
+    # RADIENT GUARD BACKGROUND PRODUCERS (slice L3). The loop's every tick
+    # first stats ``guard/consent.sqlite3`` and returns when it is absent, so a
+    # non-Team install (or a member who never consented) makes zero network
+    # calls and writes no file; see ``guard/producers.py``.
+    guard_producers_task: asyncio.Task[None] | None = None
+    try:
+        from local_operator.guard.producers import run_forever as run_guard_producers
+
+        guard_producers_task = asyncio.create_task(
+            run_guard_producers(app.state.config_manager.config_dir),
+            name="guard-producers",
+        )
+    except Exception:  # noqa: BLE001 - Guard telemetry never fails the daemon
+        logger.debug("guard producers could not start", exc_info=True)
+
     # THE ORG AGENT HUB GATE at daemon start: refresh the cached Radient Team
     # eligibility and enrol new org items, on a daemon thread so readiness
     # never waits on a memberships read. Never raises; ineligible = no-op.
+    # The thread handle is kept so the teardown can join it: it atomically
+    # rewrites ``hub/org_catalogue.json`` under the config root, and a daemon
+    # still mid-write when the lifespan returns races whoever removes or reuses
+    # that root next (CI: a test's ``rmtree`` hit its ``.tmp`` file vanishing).
     try:
         from local_operator.hub_org import enrol as hub_org_enrol
 
-        hub_org_enrol.on_boundary(app.state.config_manager.config_dir, "daemon-start")
+        org_hub_thread = hub_org_enrol.on_boundary(
+            app.state.config_manager.config_dir, "daemon-start"
+        )
     except Exception:  # noqa: BLE001 - the org hub is optional; the daemon is not
         logger.debug("org hub gate refresh could not start", exc_info=True)
+    app.state.org_hub_boot_thread = org_hub_thread
 
     # The record was created before the autonomous hub producer. Publish safety
     # only AFTER every real hook exists; absent/failed hub startup stays unknown.
@@ -720,11 +881,76 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     from local_operator.team_bridge.http_pool import bind_hub_pool, unbind_hub_pool
 
     bind_hub_pool()
+
+    # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
+    # On an announced daemon (real ``lop serve`` / desktop backend / reload
+    # child), all five warmers stagger behind initial yield + active paint holds
+    # in two waves on ``executors.background`` so first paint gets an
+    # uncontested GIL. On an unannounced in-process boot (e.g. ``TestClient``),
+    # the library indexer and project-registry warm start eagerly before
+    # ``yield`` to keep lifespan/read-isolation test contracts green while the
+    # remaining warmers still run through the coordinator.
+    stagger_all = announced is not None
+    app.state.library_indexer = None
+    if not stagger_all:
+        try:
+            from local_operator.session.index_prewarm import start_index_prewarm
+
+            start_index_prewarm(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("index prewarm unavailable at startup", exc_info=True)
+        try:
+            from local_operator.library.indexer import ensure_started, is_running
+
+            already_running = is_running(config_dir)
+            started = ensure_started(config_dir)
+            app.state.library_indexer = started
+            if not already_running:
+                owned_library_indexer[0] = started
+        except Exception:  # noqa: BLE001 — indexing must never be the failure
+            logger.debug("library indexer unavailable at startup", exc_info=True)
+        try:
+            from local_operator.notifications.items import warm_shared_project_registry
+
+            warm_shared_project_registry(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("inbox project warm unavailable at startup", exc_info=True)
+
+    boot_warmup_task = asyncio.create_task(
+        _boot_warmup_coordinator(
+            app,
+            config_dir,
+            executors,
+            stagger_all=stagger_all,
+            cancelled=warmup_cancelled,
+            owned_library_indexer=owned_library_indexer,
+        ),
+        name="boot-warmup-coordinator",
+    )
+    app.state.boot_warmup_task = boot_warmup_task
+
+    idle_update_task: asyncio.Task[None] | None = None
+    if hasattr(app.state, "desktop_idle_update_control"):
+        from local_operator.server import desktop_idle_update
+
+        idle_update_task = asyncio.create_task(
+            desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
+        )
     yield
+    warmup_cancelled.set()
+    if idle_update_task is not None:
+        idle_update_task.cancel()
+        await asyncio.gather(idle_update_task, return_exceptions=True)
     if remote_attention_task is not None:
         remote_attention_task.cancel()
         await asyncio.gather(remote_attention_task, return_exceptions=True)
     try:
+        # Cancel and await the boot warmup coordinator BEFORE ``cancel_prewarm``
+        # so Wave 2 cannot schedule a fresh index prewarm after cancellation.
+        if boot_warmup_task is not None:
+            boot_warmup_task.cancel()
+            await asyncio.gather(boot_warmup_task, return_exceptions=True)
+            app.state.boot_warmup_task = None
         # Stop the settings-intent workers before the session pool closes under
         # them; an in-flight move is shielded and finishes on its own.
         if settings_intents_resume is not None:
@@ -743,6 +969,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await cancel_prewarm()
         except Exception:  # noqa: BLE001 — teardown of a warm-up must never be the failure
             logger.debug("prewarm cancellation failed at shutdown", exc_info=True)
+        if orphan_sweep_task is not None:
+            orphan_sweep_task.cancel()
+            await asyncio.gather(orphan_sweep_task, return_exceptions=True)
+        if guard_producers_task is not None:
+            guard_producers_task.cancel()
+            await asyncio.gather(guard_producers_task, return_exceptions=True)
         if temporary_sweeper_started:
             try:
                 from local_operator.session.cleanup import stop_temporary_sweeper
@@ -771,6 +1003,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if desktop_auth is not None:
             await desktop_auth.close()
             app.state.desktop_auth = None
+        desktop_feed_host = getattr(app.state, "desktop_feed", None)
+        if desktop_feed_host is not None:
+            await desktop_feed_host.close()
+            app.state.desktop_feed = None
         desktop_sessions_host = getattr(app.state, "desktop_sessions", None)
         if desktop_sessions_host is not None:
             await desktop_sessions_host.close()
@@ -784,7 +1020,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.desktop_mcp_host = None
         # Off-record panels belong to this HTTP lifetime, not the durable session.
         app.state.desktop_asides = None
-        app.state.desktop_receipts = None
+        desktop_receipts = getattr(app.state, "desktop_receipts", None)
+        if desktop_receipts is not None:
+            desktop_receipts.close()
+            app.state.desktop_receipts = None
         mesh_attest = getattr(app.state, "mesh_pairing_attest", None)
         if mesh_attest is not None:
             try:
@@ -802,18 +1041,76 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.env_config = None
         app.state.scheduler_service = None
     finally:
+        # Ensure warmup coordinator is cancelled even if an earlier step raised.
+        warmup_cancelled.set()
+        if boot_warmup_task is not None and not boot_warmup_task.done():
+            boot_warmup_task.cancel()
+            await asyncio.gather(boot_warmup_task, return_exceptions=True)
+        app.state.boot_warmup_task = None
+        # Always close desktop feed and session pool (including its shared
+        # AttentionCoordinator) before shutting down server executors.
+        desktop_feed_host = getattr(app.state, "desktop_feed", None)
+        if desktop_feed_host is not None:
+            try:
+                await desktop_feed_host.close()
+            except Exception:  # noqa: BLE001 — teardown of feed never raises
+                logger.debug("desktop feed close failed at shutdown", exc_info=True)
+            app.state.desktop_feed = None
+        desktop_sessions_host = getattr(app.state, "desktop_sessions", None)
+        if desktop_sessions_host is not None:
+            try:
+                await desktop_sessions_host.close()
+            except Exception:  # noqa: BLE001 — teardown of session pool never raises
+                logger.debug("desktop sessions close failed at shutdown", exc_info=True)
+            app.state.desktop_sessions = None
+        # Always close any persistent WAL handle on desktop_receipts so no
+        # open mmap outlives a test tmp_path (prevents SIGBUS on cleanup).
+        desktop_receipts = getattr(app.state, "desktop_receipts", None)
+        if desktop_receipts is not None:
+            try:
+                desktop_receipts.close()
+            except Exception:  # noqa: BLE001 — teardown of receipt handle never raises
+                logger.debug("desktop receipts close failed at shutdown", exc_info=True)
+            app.state.desktop_receipts = None
         # Close the hub pool even when the teardown above raised: a socket left
         # open past the loop's exit can never be closed. Never raises.
         try:
             await unbind_hub_pool()
         except Exception:  # noqa: BLE001 — teardown of a socket pool must never be the failure
             logger.debug("hub http pool close failed at shutdown", exc_info=True)
+        # The org-hub gate refresh writes under the config root too (see where
+        # it starts); wait for it before the indexer and before the lifespan
+        # returns. Bounded, because its memberships read is a network call:
+        # shutdown is not held hostage, but a thread that outlives the bound is
+        # logged rather than silently assumed done. Off the loop, like the join
+        # below.
+        if org_hub_thread is not None and org_hub_thread.is_alive():
+            try:
+                await asyncio.to_thread(org_hub_thread.join, 5.0)
+                if org_hub_thread.is_alive():
+                    logger.warning(
+                        "org hub boundary thread still running at shutdown; "
+                        "it may write under the config root"
+                    )
+            except Exception:  # noqa: BLE001 — teardown of a background refresh never raises
+                logger.debug("org hub boundary join failed at shutdown", exc_info=True)
+        # Shut down priority-isolated server executors BEFORE stopping the
+        # library indexer so any in-flight Wave 2 ``_start_library_indexer``
+        # worker has finished recording ownership and zero executor threads
+        # outlive lifespan teardown.
+        try:
+            await asyncio.to_thread(executors.shutdown, True, True)
+        except Exception:  # noqa: BLE001 — teardown of executors never raises
+            logger.debug("server executors shutdown failed", exc_info=True)
+        if getattr(app.state, "executors", None) is executors:
+            app.state.executors = None
         # The library indexer this boot started (see the startup block for the
         # SIGBUS this prevents). Never raises: a derived index that will not stop
         # is logged, not allowed to abort the rest of the teardown; it sits in
         # ``finally`` so a raise earlier in the teardown cannot leak the threads. ``stop``
         # joins with its own 5 s bound and the loops honour the stop flag
         # between units of work, so this does not hold shutdown on a long scan.
+        library_indexer = owned_library_indexer[0]
         if library_indexer is not None:
             try:
                 from local_operator.library.indexer import stop_started
@@ -823,6 +1120,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await asyncio.to_thread(stop_started, library_indexer)
             except Exception:  # noqa: BLE001 — teardown of a derived index never raises
                 logger.debug("library indexer stop failed at shutdown", exc_info=True)
+        app.state.library_indexer = None
         # The record outlives nothing: it is removed here, LAST, and under
         # `finally:` so that no exit path can leave a file behind claiming a
         # live daemon at a port nothing listens on. The heartbeat keeps running
@@ -878,6 +1176,41 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.serve_heartbeat = None
 
 
+def _default_fastapi_telemetry_kwargs(
+    fastapi_cls: type[FastAPI] = FastAPI,
+) -> dict[str, Any]:
+    """Disable FastAPI's native OpenTelemetry auto-instrumentation by default.
+
+    FastAPI >= 0.153 enables native OpenTelemetry middleware unless disabled;
+    when paired with ``opentelemetry-api 1.46.0`` (which moved
+    ``ProxyLoggerProvider`` and made ``opentelemetry._logs.get_logger()``
+    keyword-only after ``name``), unconfigured apps crash with HTTP 500
+    ``TypeError`` on every route including ``/health``.
+
+    Checking the ``__init__`` signature keeps full compatibility with older
+    FastAPI releases (e.g. 0.143) that predate the ``telemetry`` parameter.
+    Operators who explicitly want FastAPI's OpenTelemetry auto-configuration
+    can opt in by setting ``FASTAPI_OTEL_AUTO_CONFIGURE=true`` (or ``1`` /
+    ``yes``).
+    """
+    if "telemetry" not in inspect.signature(fastapi_cls.__init__).parameters:
+        return {}
+    if os.environ.get("FASTAPI_OTEL_AUTO_CONFIGURE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return {}
+    return {
+        "telemetry": {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "auto_configure": False,
+        }
+    }
+
+
 app = FastAPI(
     title="Local Operator API",
     description="REST API interface for Local Operator agent",
@@ -898,6 +1231,7 @@ app = FastAPI(
         {"name": "Transcription", "description": "Audio transcription endpoints"},  # Added
         {"name": "Static", "description": "Static file hosting endpoints"},
     ],
+    **_default_fastapi_telemetry_kwargs(),
 )
 
 
@@ -1144,29 +1478,98 @@ def _legacy_desktop_gated(path: str, method: str) -> bool:
     )
 
 
-@app.middleware("http")
-async def managed_desktop_boundary(request: Request, call_next):
-    path = request.url.path
+def _scope_header(scope: Scope, name: bytes) -> str | None:
+    """Return the first matching ASGI request header decoded as latin-1."""
+    for raw_name, raw_value in scope.get("headers", ()):
+        if raw_name.lower() == name:
+            return raw_value.decode("latin-1")
+    return None
+
+
+#: Prefixes whose replies reflect credentials, settings, or desktop session
+#: state and must never be cached by an intermediary or browser.
+_SENSITIVE_DESKTOP_PREFIXES = (
+    "/v1/auth/",
+    "/v1/settings",
+    "/v1/mcp",
+    "/v1/desktop/",
+    "/v1/notification-sounds",
+)
+
+
+def _is_sensitive_desktop_path(path: str) -> bool:
     # `/v1/notification-sounds` beside `/v1/settings` (design §3.4): its list
     # reflects the selection, which a cache must not hold past a settings edit.
-    sensitive = path.startswith(
-        ("/v1/auth/", "/v1/settings", "/v1/mcp", "/v1/desktop/", "/v1/notification-sounds")
-    )
+    return path.startswith(_SENSITIVE_DESKTOP_PREFIXES)
+
+
+def _managed_boundary_refusal(request: Request) -> JSONResponse | None:
+    try:
+        require_desktop(request)
+    except HTTPException as error:
+        return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+    return None
+
+
+class ManagedDesktopBoundaryMiddleware:
+    """Pure-ASGI managed desktop boundary & ``Cache-Control: no-store`` layer.
+
+    Replaces the ``BaseHTTPMiddleware`` wrapper on :func:`managed_desktop_boundary`
+    so every request avoids anyio memory-stream / task-group overhead and SSE
+    streams pass through unbuffered while preserving exact refusal and header
+    semantics.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        sensitive = _is_sensitive_desktop_path(path)
+        legacy_control = _legacy_desktop_gated(path, method)
+        # Managed posture — the desktop app's env capability OR an accepted
+        # claim (`server/desktop.py`). A claim that turned the routers on but
+        # left this boundary standing on the environment would leave the legacy
+        # mutation bypass open on exactly the daemon the app had just attached
+        # to, which is the half of the bug the design's option A exists to close.
+        if legacy_control and desktop_posture().enabled:
+            refusal = _managed_boundary_refusal(Request(scope))
+            if refusal is not None:
+                await refusal(scope, receive, send)
+                return
+        if not (sensitive or legacy_control):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_store)
+
+
+async def managed_desktop_boundary(request: Request, call_next):
+    """Compatibility ``BaseHTTPMiddleware`` shim delegating to the shared boundary policy."""
+    path = request.url.path
+    sensitive = _is_sensitive_desktop_path(path)
     legacy_control = _legacy_desktop_gated(path, request.method)
-    # Managed posture — the desktop app's env capability OR an accepted claim
-    # (`server/desktop.py`). A claim that turned the routers on but left this
-    # boundary standing on the environment would leave the legacy mutation
-    # bypass open on exactly the daemon the app had just attached to, which is
-    # the half of the bug the design's option A exists to close.
-    if desktop_posture().enabled and legacy_control:
-        try:
-            require_desktop(request)
-        except HTTPException as error:
-            return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+    if legacy_control and desktop_posture().enabled:
+        refusal = _managed_boundary_refusal(request)
+        if refusal is not None:
+            return refusal
     response = await call_next(request)
     if sensitive or legacy_control:
         response.headers["Cache-Control"] = "no-store"
     return response
+
+
+app.add_middleware(ManagedDesktopBoundaryMiddleware)
 
 
 #: Methods that change state. Keyed on the METHOD, not a route list, so a write
@@ -1210,12 +1613,15 @@ def _standalone_acting_get_matchers() -> tuple[Pattern[str], ...]:
     return tuple(compile_path(path)[0] for path in _STANDALONE_ACTING_GETS)
 
 
-def _is_standalone_acting_get(request: Request) -> bool:
+def _is_standalone_acting_get_path(method: str, path: str) -> bool:
     # HEAD too: Starlette answers HEAD from the GET route, so it runs the handler.
-    if request.method not in {"GET", "HEAD"}:
+    if method not in {"GET", "HEAD"}:
         return False
-    path = request.url.path
     return any(matcher.match(path) for matcher in _standalone_acting_get_matchers())
+
+
+def _is_standalone_acting_get(request: Request) -> bool:
+    return _is_standalone_acting_get_path(request.method, request.url.path)
 
 
 #: Refuses browser callers itself (``routes/desktop_claim.py``), and is the one
@@ -1223,7 +1629,57 @@ def _is_standalone_acting_get(request: Request) -> bool:
 _STANDALONE_WRITE_EXEMPT = frozenset({"/v1/desktop/claim"})
 
 
-@app.middleware("http")
+def _is_standalone_write_gated(method: str, path: str) -> bool:
+    return (
+        method in _STANDALONE_WRITE_METHODS and path not in _STANDALONE_WRITE_EXEMPT
+    ) or _is_standalone_acting_get_path(method, path)
+
+
+def _standalone_write_refusal() -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={
+            # i18n: ignore transport refusal; clients classify by status
+            "detail": (
+                "Cross-origin browser requests cannot change this server. "
+                "Use the same origin, a native client, or list the origin in "
+                "LOCAL_OPERATOR_DESKTOP_ORIGINS."
+            )
+        },
+    )
+
+
+class StandaloneBrowserWriteGateMiddleware:
+    """Pure-ASGI standalone cross-origin browser write gate.
+
+    Replaces the ``BaseHTTPMiddleware`` wrapper on
+    :func:`standalone_browser_write_gate` while preserving placement right after
+    :class:`ManagedDesktopBoundaryMiddleware` (inside ``CORSMiddleware`` and
+    :class:`DesktopOriginCorsMiddleware`).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        if _is_standalone_write_gated(method, path):
+            # One snapshot: ``enabled`` and ``origins`` must describe the same
+            # moment, or a claim landing between two reads could pair one
+            # posture's flag with the other's allowlist.
+            posture = desktop_posture()
+            if not posture.enabled and not standalone_write_admitted(
+                Request(scope), posture.origins
+            ):
+                await _standalone_write_refusal()(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 async def standalone_browser_write_gate(request: Request, call_next):
     """Refuse browser-originated writes from foreign origins on a STANDALONE daemon.
 
@@ -1244,35 +1700,43 @@ async def standalone_browser_write_gate(request: Request, call_next):
     reply. No websocket route exists on the serve app, so the HTTP gate is the
     whole surface.
     """
-    gated = (
-        request.method in _STANDALONE_WRITE_METHODS
-        and request.url.path not in _STANDALONE_WRITE_EXEMPT
-    ) or _is_standalone_acting_get(request)
-    if not gated:
+    if not _is_standalone_write_gated(request.method, request.url.path):
         return await call_next(request)
-    # One snapshot: ``enabled`` and ``origins`` must describe the same moment,
-    # or a claim landing between two reads could pair one posture's flag with
-    # the other's allowlist.
     posture = desktop_posture()
     if not posture.enabled and not standalone_write_admitted(request, posture.origins):
-        return JSONResponse(
-            status_code=403,
-            content={
-                # i18n: ignore transport refusal; clients classify by status
-                "detail": (
-                    "Cross-origin browser requests cannot change this server. "
-                    "Use the same origin, a native client, or list the origin in "
-                    "LOCAL_OPERATOR_DESKTOP_ORIGINS."
-                )
-            },
-        )
+        return _standalone_write_refusal()
     return await call_next(request)
+
+
+app.add_middleware(StandaloneBrowserWriteGateMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
 async def desktop_validation_error(request: Request, error: RequestValidationError):
     # Pydantic includes the rejected INPUT in its default 422 response. SecretStr
     # protects model dumps, not failures before a model was constructed.
+    if request.url.path == "/v1/desktop/attention/seen" and request.method == "POST":
+        # A client needs to know which item blocked the whole receipt batch.
+        # Only include known schema locations: an extra key in `loc`, `input`,
+        # and JSON-decoder context can contain caller data.
+        issues = []
+        for issue in error.errors():
+            location: list[str | int] = []
+            for part in issue["loc"]:
+                if not isinstance(part, int) and part not in (
+                    "body",
+                    "items",
+                    "session_id",
+                    "completion_token",
+                ):
+                    break
+                location.append(part)
+            if issue["type"] == "json_invalid":
+                continue
+            issues.append({"loc": location, "msg": issue["msg"]})
+            break  # One diagnostic suffices; don't amplify a 500-item failure.
+        if issues:
+            return JSONResponse(status_code=422, content={"detail": issues})
     if request.url.path.startswith(
         ("/v1/auth/", "/v1/settings", "/v1/mcp", "/v1/desktop/", "/v1/notification-sounds")
     ) or (desktop_posture().enabled and _legacy_desktop_gated(request.url.path, request.method)):
@@ -1399,6 +1863,10 @@ app.include_router(desktop_mesh.router)
 # template declared earlier (`{id}/approve`/`{id}/deny` are two-segment children of a
 # path nothing else declares).
 app.include_router(desktop_approvals.router)
+# The GUARD surface (`features.guard`): the TUI's `/guard` screen over HTTP (status, stop
+# sharing, share again, the non-Team card, receipts). Device-local and additive; every
+# template sits under `/v1/desktop/guard`, which no router above declares.
+app.include_router(desktop_guard.router)
 # The op-generic TYPED approval routes (`{id}/approve-operation`, `{id}/apply-operation`):
 # their own router because `desktop_approvals.router`'s route set is a pinned contract.
 # Two-segment children of the same template family, so they collide with nothing above.
@@ -1440,6 +1908,15 @@ app.include_router(desktop_notifications.router)
 # desktop family rather than beside `desktop_profiles` because the preference
 # is renderer state, not a session or catalogue surface.
 app.include_router(desktop_preferences.router)
+# The RADIENT REMOTE COMPUTE surface (``features.remote_compute``): the device
+# dropdown's Radient group, the runs panel and the three writes. Registered last in
+# the desktop family for the reason every block above gives — FastAPI matches in
+# declaration order — and its templates collide with nothing declared earlier:
+# ``/v1/desktop/remote-compute`` is a literal path, its ``/runs`` child and
+# ``/runs/{id}[/cancel]`` children sit under that literal, and no block above
+# declares that prefix. The prefix is what keeps it off the sessions router's
+# ``/v1/desktop/{...}`` family, of which there is none.
+app.include_router(desktop_remote_compute.router)
 # Notification sounds (`features.notification_sounds`): the built-in and custom
 # sound list, rendered audio, and add/rename/remove of the user's own sounds.
 # Its own `/v1/notification-sounds` prefix shares nothing with the desktop
@@ -1465,7 +1942,93 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
+def _should_strip_desktop_cors(origin: str | None, path: str, request: Request) -> bool:
+    """Whether ``desktop_origin_cors`` must drop CORS grant headers for this reply."""
+    if origin is None:
+        return False
+    # The allowlist in force: the environment's, UNIONED with the origins the
+    # accepted claim installed (see ``desktop_posture``). Read at response-start
+    # time (AFTER the handler) so a ``POST /v1/desktop/claim`` that just
+    # installed an allowlist takes effect on its own reply.
+    posture = desktop_posture()
+    allowed = posture.origins
+    # The managed gate's open exceptions (today only the inline-edit route) are
+    # reachable without the bearer, so even an allowlist-less managed daemon
+    # must not hand them a grant for a foreign origin: the renderer that the
+    # exception exists for sends ``Origin: null``, and an echoed grant for any
+    # other origin -- on the preflight too, which ``CORSMiddleware`` answers
+    # without reaching the route -- would let that page read the model's reply.
+    # ``"null"`` and admitted origins keep their grant, so inline edit and a
+    # bearer'd desktop caller are unchanged.
+    if (
+        posture.enabled
+        and origin != "null"
+        and origin not in allowed
+        and _legacy_gate_exception_path(path)
+    ):
+        return True
+    if not allowed:
+        if posture.enabled:
+            return False
+        # STANDALONE with nothing admitted: no foreign page may READ this
+        # daemon either (the write half is ``standalone_browser_write_gate``).
+        # Two echoes survive: ``"null"`` on ``/health`` only, which the
+        # packaged renderer (``file://``) reads before it has claimed anything,
+        # and the daemon's own origin, which needs no grant but is harmless.
+        # ``"null"`` anywhere else would hand config, agents and conversations
+        # to any site's sandboxed iframe. The managed allowlist-less posture
+        # keeps its historical echo above.
+        if origin == "null" and path == "/health":
+            return False
+        if origin.strip().lower() in request_own_origins(request):
+            return False
+        return True
+    return origin not in allowed
+
+
+def _strip_cors_grant_headers(headers: MutableHeaders) -> None:
+    # Removed rather than set to a placeholder: absent means "no CORS grant",
+    # which is what a browser must conclude. Credentials must go with it, or
+    # the pair reads as a grant to the wildcard.
+    #
+    # `del`, not `.pop()`: Starlette's MutableHeaders implements neither
+    # `pop` nor dict's default-argument protocol, and deleting an absent
+    # key is already a no-op there.
+    del headers["access-control-allow-origin"]
+    del headers["access-control-allow-credentials"]
+
+
+class DesktopOriginCorsMiddleware:
+    """Pure-ASGI replacement for :func:`desktop_origin_cors`.
+
+    Registered AFTER ``CORSMiddleware`` so it runs OUTSIDE it and observes
+    the ``Access-Control-Allow-Origin`` header ``CORSMiddleware`` just wrote.
+    Requests without an ``Origin`` header bypass response wrapping entirely.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        origin = _scope_header(scope, b"origin")
+        if origin is None:
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+
+        async def send_with_cors_policy(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                if _should_strip_desktop_cors(origin, path, Request(scope)):
+                    message.setdefault("headers", [])
+                    _strip_cors_grant_headers(MutableHeaders(scope=message))
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors_policy)
+
+
 async def desktop_origin_cors(request: Request, call_next):
     """Stop echoing arbitrary origins once the admitted allowlist is non-empty.
 
@@ -1513,67 +2076,47 @@ async def desktop_origin_cors(request: Request, call_next):
     a write.
     """
     response = await call_next(request)
-    # The allowlist in force: the environment's, UNIONED with the origins the
-    # accepted claim installed (see ``desktop_posture``). So a claim both keeps
-    # this middleware from echoing arbitrary origins back to a page AND admits
-    # the app that claimed the plane -- the two halves have to come from one
-    # value or the app would claim its way into a CORS wall of its own making.
-    # An app that declared a renderer origin in its claim body gets exactly
-    # that, and a plane with nothing admitted keeps the echo its renderer reads
-    # ``/health`` with.
-    posture = desktop_posture()
-    allowed = posture.origins
-    origin = request.headers.get("origin")
-    # The managed gate's open exceptions (today only the inline-edit route) are
-    # reachable without the bearer, so even an allowlist-less managed daemon
-    # must not hand them a grant for a foreign origin: the renderer that the
-    # exception exists for sends ``Origin: null``, and an echoed grant for any
-    # other origin -- on the preflight too, which ``CORSMiddleware`` answers
-    # without reaching the route -- would let that page read the model's reply.
-    # ``"null"`` and admitted origins keep their grant, so inline edit and a
-    # bearer'd desktop caller are unchanged.
-    if (
-        posture.enabled
-        and origin is not None
-        and origin != "null"
-        and origin not in allowed
-        and _legacy_gate_exception_path(request.url.path)
-    ):
-        del response.headers["access-control-allow-origin"]
-        del response.headers["access-control-allow-credentials"]
-        return response
-    if not allowed:
-        if posture.enabled or origin is None:
-            return response
-        # STANDALONE with nothing admitted: no foreign page may READ this
-        # daemon either (the write half is ``standalone_browser_write_gate``).
-        # Two echoes survive: ``"null"`` on ``/health`` only, which the
-        # packaged renderer (``file://``) reads before it has claimed anything,
-        # and the daemon's own origin, which needs no grant but is harmless.
-        # ``"null"`` anywhere else would hand config, agents and conversations
-        # to any site's sandboxed iframe. The managed allowlist-less posture
-        # keeps its historical echo above.
-        if origin == "null" and request.url.path == "/health":
-            return response
-        if origin.strip().lower() in request_own_origins(request):
-            return response
-        del response.headers["access-control-allow-origin"]
-        del response.headers["access-control-allow-credentials"]
-        return response
-    if origin is not None and origin not in allowed:
-        # Removed rather than set to a placeholder: absent means "no CORS grant",
-        # which is what a browser must conclude. Credentials must go with it, or
-        # the pair reads as a grant to the wildcard.
-        #
-        # `del`, not `.pop()`: Starlette's MutableHeaders implements neither
-        # `pop` nor dict's default-argument protocol, and deleting an absent
-        # key is already a no-op there.
-        del response.headers["access-control-allow-origin"]
-        del response.headers["access-control-allow-credentials"]
+    if _should_strip_desktop_cors(request.headers.get("origin"), request.url.path, request):
+        _strip_cors_grant_headers(response.headers)
     return response
 
 
-@app.middleware("http")
+app.add_middleware(DesktopOriginCorsMiddleware)
+
+
+def _host_admitted(app_obj: Any, host_header: str | None) -> bool:
+    # Absent in a `--reload` child (the address arrives by environment and is
+    # consumed): the predicate then admits only IP literals and `localhost`,
+    # which is what a dev server is reached by.
+    state = getattr(app_obj, "state", None)
+    announced = (
+        getattr(state, serve_registry.ANNOUNCED_STATE_ATTR, None) if state is not None else None
+    )
+    return host_is_acceptable(host_header, announced[0] if announced else None)
+
+
+def _host_refusal() -> JSONResponse:
+    return JSONResponse(
+        status_code=403, content={"detail": "This Host is not allowed to reach this server."}
+    )
+
+
+class HostAdmissionMiddleware:
+    """Pure-ASGI DNS-rebinding ``Host`` admission guard for every route."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if _host_admitted(scope.get("app"), _scope_header(scope, b"host")):
+            await self.app(scope, receive, send)
+            return
+        await _host_refusal()(scope, receive, send)
+
+
 async def host_admission(request: Request, call_next):
     """Answer the DNS-rebinding ``Host`` rule for EVERY route, before the router.
 
@@ -1601,18 +2144,52 @@ async def host_admission(request: Request, call_next):
     sentence covers every route, so a refused caller learns nothing about which
     family it aimed at.
     """
-    # Absent in a `--reload` child (the address arrives by environment and is
-    # consumed): the predicate then admits only IP literals and `localhost`,
-    # which is what a dev server is reached by.
-    announced = getattr(request.app.state, serve_registry.ANNOUNCED_STATE_ATTR, None)
-    if host_is_acceptable(request.headers.get("host"), announced[0] if announced else None):
+    if _host_admitted(request.app, request.headers.get("host")):
         return await call_next(request)
-    return JSONResponse(
-        status_code=403, content={"detail": "This Host is not allowed to reach this server."}
-    )
+    return _host_refusal()
 
 
-@app.middleware("http")
+app.add_middleware(HostAdmissionMiddleware)
+
+
+def _apply_static_response_policy(
+    headers: MutableHeaders, *, path: str, origin: str | None
+) -> None:
+    allowed = desktop_posture().origins
+    for name, value in response_policy(path, allowed).items():
+        headers[name] = value
+    if origin is not None and origin not in allowed:
+        # `del` on an absent key is a no-op in Starlette's MutableHeaders.
+        _strip_cors_grant_headers(headers)
+
+
+class StaticResponsePolicyMiddleware:
+    """Pure-ASGI response hardening for ``/v1/static/*`` (CSP, ``nosniff``, CORS)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if not is_static_path(path):
+            await self.app(scope, receive, send)
+            return
+        origin = _scope_header(scope, b"origin")
+
+        async def send_with_static_policy(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                _apply_static_response_policy(
+                    MutableHeaders(scope=message), path=path, origin=origin
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_with_static_policy)
+
+
 async def static_response_policy(request: Request, call_next):
     """Harden every ``/v1/static/*`` response: CSP, ``nosniff``, no foreign CORS grant.
 
@@ -1653,15 +2230,13 @@ async def static_response_policy(request: Request, call_next):
     if not is_static_path(request.url.path):
         return await call_next(request)
     response = await call_next(request)
-    allowed = desktop_posture().origins
-    for name, value in response_policy(request.url.path, allowed).items():
-        response.headers[name] = value
-    origin = request.headers.get("origin")
-    if origin is not None and origin not in allowed:
-        # `del` on an absent key is a no-op in Starlette's MutableHeaders.
-        del response.headers["access-control-allow-origin"]
-        del response.headers["access-control-allow-credentials"]
+    _apply_static_response_policy(
+        response.headers, path=request.url.path, origin=request.headers.get("origin")
+    )
     return response
+
+
+app.add_middleware(StaticResponsePolicyMiddleware)
 
 
 def is_desktop_supplement_path(path: str) -> bool:
@@ -1683,7 +2258,31 @@ def is_desktop_supplement_path(path: str) -> bool:
     return bool(sep) and bool(session) and "/" not in session
 
 
-@app.middleware("http")
+class DesktopSupplementResponsePolicyMiddleware:
+    """Pure-ASGI response hardening for desktop supplement routes (``nosniff`` + ``no-store``)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if not is_desktop_supplement_path(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_supplement_policy(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message.setdefault("headers", [])
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_supplement_policy)
+
+
 async def desktop_supplement_response_policy(request: Request, call_next):
     """The executing-document family's response policy: ``nosniff`` + ``no-store``.
 
@@ -1704,6 +2303,9 @@ async def desktop_supplement_response_policy(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+app.add_middleware(DesktopSupplementResponsePolicyMiddleware)
 
 
 # REGISTERED LAST, SO OUTERMOST: a desktop first-paint ``/events`` open takes its

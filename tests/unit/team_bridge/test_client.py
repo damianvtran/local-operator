@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import json
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1576,7 +1577,14 @@ def test_file_mode_has_exactly_one_caller_the_desktop_route():
     package = Path(tb_client.__file__).resolve().parents[1]
     callers: set[str] = set()
     for source in package.rglob("*.py"):
-        tree = ast.parse(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
+        # Sound prefilter: matching `.fetch_attachment(..., mode=...)` requires
+        # the Python attribute identifier `fetch_attachment` in raw/NFKC source.
+        if "fetch_attachment" not in text and (
+            text.isascii() or "fetch_attachment" not in unicodedata.normalize("NFKC", text)
+        ):
+            continue
+        tree = ast.parse(text)
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
@@ -1586,3 +1594,70 @@ def test_file_mode_has_exactly_one_caller_the_desktop_route():
             ):
                 callers.add(source.relative_to(package).as_posix())
     assert callers == {"server/routes/desktop_team_bridge.py"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"topic": ""},
+        {"name": "  legacy name  "},
+        {"topic": " a\nb "},
+        {"name": "new", "topic": "both"},
+        {"name": None},
+        {"topic": None},
+        {},
+    ],
+)
+async def test_metadata_update_wire_presence(fields):
+    """Real client serialization/auth over MockTransport, not a live hub."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return _ok({"id": "bcv_abc12345", "name": "canonical"})
+
+    client = _make_client(handler)
+    result = await client.conversation_update(
+        "bcv_abc12345", tenant_id="tnt_1", expected_account_id="acc_1", **fields
+    )
+    assert result["name"] == "canonical"
+    assert len(requests) == 1
+    sent = requests[0]
+    assert sent.method == "PATCH"
+    assert sent.url.path == "/v1/messaging/conversations/bcv_abc12345"
+    assert not sent.url.query
+    assert json.loads(sent.content) == {"tenant_id": "tnt_1", **fields}
+    assert sent.headers["Authorization"] == "Bearer token-1"
+
+
+async def test_metadata_update_wrong_owner_never_dispatches():
+    requests = []
+    client = _make_client(lambda request: requests.append(request))
+    with pytest.raises(BridgeRefusal) as info:
+        await client.conversation_update(
+            "bcv_abc12345", topic="", tenant_id="tnt_1", expected_account_id="acc_other"
+        )
+    assert info.value.code == "account_mismatch"
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    "status,code,details",
+    [
+        (400, "invalid_request", {"field": "topic", "rule": "too_long"}),
+        (403, "conversation_not_permitted", None),
+        (404, "conversation_not_found", None),
+        (409, "conversation_archived", None),
+        (429, "rate_limited", None),
+        (503, "messaging_unavailable", None),
+    ],
+)
+async def test_metadata_update_transport_refusal_unchanged(status, code, details):
+    client = _make_client(lambda request: _err(status, code, details=details))
+    with pytest.raises(BridgeRefusal) as info:
+        await client.conversation_update(
+            "bcv_abc12345", topic="", tenant_id="tnt_1", expected_account_id="acc_1"
+        )
+    assert info.value.http_status == status
+    assert info.value.code == code
+    assert info.value.details == (details or {})

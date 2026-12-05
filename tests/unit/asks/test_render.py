@@ -50,6 +50,31 @@ def test_the_receipt_names_the_ask_and_where_it_is_showing():
     assert "1 question(s)" in text
 
 
+@pytest.mark.parametrize("reach", ["terminal", None])
+def test_the_receipt_labels_the_ask_only_if_a_reference_is_needed(reach):
+    """Keep the recognizable label and ID without prompting a status repeat."""
+    text = render.receipt_text(_record(), reach)
+    assert 'If you need to refer to it, use the "Which database?" ask (a-7f3).' in text
+    assert 'Refer to it as the "Which database?" ask' not in text
+
+
+def test_the_receipt_never_quotes_a_secret_question():
+    record = _record(
+        questions=[
+            {
+                "id": "SYNTHETIC_PRIVATE_KEY",
+                "question": "Paste the production API key",
+                "secret": True,
+                "persist": False,
+            }
+        ]
+    )
+    text = render.receipt_text(record, "terminal")
+    assert 'If you need to refer to it, use the "secret question" ask (a-7f3).' in text
+    assert "Paste the production API key" not in text
+    assert "SYNTHETIC_PRIVATE_KEY" not in text
+
+
 def test_the_receipt_says_it_is_not_consent():
     """Risk 1: a model that reads a receipt as approval runs the very command the
     ask was meant to authorise, so the warning is in capitals and in both arms."""

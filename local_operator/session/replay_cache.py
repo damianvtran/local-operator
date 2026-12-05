@@ -85,18 +85,29 @@ from local_operator.session.cold_metadata import (
 )
 from local_operator.session.frontend_state import FRONTEND_CHECKPOINT_CUSTOM_TYPE
 from local_operator.session.model_selection import (
+    SELECTED_MODEL_CUSTOM_TYPE,
+    SELECTION_VERSION,
     SelectionReading,
+    _selection,
     read_selection_reading,
+    selection_from_payloads,
+    selection_rules_fingerprint,
 )
 from local_operator.session.page_cache import retained_bytes
 from local_operator.session.spend import SESSION_SPEND_CUSTOM_TYPE
 from local_operator.session.transcript import (
+    ENTRY_COMPACTION,
+    ENTRY_CUSTOM,
+    ENTRY_MESSAGE,
+    ENTRY_PRUNE,
+    SHRUNK_KEY,
+    TranscriptEntry,
     read_cold_tail,
     read_replay_suffix,
     replay_entries,
     usages_since_newest_shrink,
 )
-from local_operator.session.usage_seed import seed_reported_usage
+from local_operator.session.usage_seed import parse_usage, seed_reported_usage
 
 logger = logging.getLogger(__name__)
 
@@ -548,6 +559,266 @@ def _record_absence(key: ReplayKey, path: Path, boundary: int, needles: tuple[by
         logger.debug("cold metadata: absence proof not recorded at %s", target, exc_info=True)
 
 
+#: Cap on an index-prefix tail read when proving cold metadata from ``tail_facts``.
+_INDEX_META_PREFIX_MAX_BYTES = 4 * 1024 * 1024
+#: Maximum single pointed row size we ``pread`` directly from ``tail_facts``.
+_INDEX_META_MAX_ROW_BYTES = 16 * 1024 * 1024
+
+
+def _cold_metadata_from_index(
+    key: ReplayKey,
+    path: Path,
+    source: tuple[int, int, int, int],
+    stats: dict[str, Any] | None,
+) -> ColdMetadata | None:
+    """Resolve cold-open metadata in O(1) via witnessed ``tail_facts`` byte ranges.
+
+    WHY THIS EXISTS (Failure Mode A): when the SQLite companion is warm (e.g.
+    after a process restart, compaction, or cold_replay cache eviction) but the
+    single-slot ``cold_metadata`` record misses, ``read_cold_tail`` had to scan
+    up to 4 MiB + absence-proof below the tail (or fall back to eager replay on
+    long dense tool turns). ``tail_facts`` in the companion stores the exact
+    byte ranges of the 0-4 rows that decide cold metadata (frontend checkpoint,
+    spend, newest post-shrink usage, selected_model). We ``pread`` ONLY those
+    exact rows, verify each parsed row's type/custom_type and the journal
+    witness, and fall back silently to ``read_cold_tail`` on any mismatch.
+    """
+    session_dir = Path(key.directory)
+    if session_dir.parent.name != "sessions":
+        return None
+    journal, codec = compression.transcript_source(session_dir)
+    if codec is not None:
+        return None
+    root = session_dir.parent.parent
+    sid = session_dir.name
+    try:
+        from local_operator.session import index_read_model
+
+        res = index_read_model.cold_tail_facts(root, sid, prefix_ok=True)
+    except Exception:  # noqa: BLE001 — fall back to read_cold_tail
+        return None
+    if res.state != "ready" or res.value is None:
+        return None
+    facts = res.value
+    if facts.source[0] != key.inode or facts.covered_end > key.size:
+        return None
+    delta = key.size - facts.covered_end
+    if delta > _INDEX_META_PREFIX_MAX_BYTES:
+        return None
+
+    bytes_read = 0
+    try:
+        with journal.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_ino != key.inode:
+                return None
+
+            def _pread_entry(start: int, end: int) -> TranscriptEntry | None:
+                nonlocal bytes_read
+                if not (0 <= start < end <= key.size) or (end - start) > _INDEX_META_MAX_ROW_BYTES:
+                    return None
+                handle.seek(start)
+                raw = handle.read(end - start)
+                if len(raw) != end - start:
+                    return None
+                if not raw.endswith(b"\n") and end != key.size:
+                    return None
+                bytes_read += len(raw)
+                return TranscriptEntry.from_json(raw.decode("utf-8"))
+
+            fc_details: dict[str, Any] | None = None
+            fc_offset: int | None = None
+            fc_seq: int | None = facts.frontend_checkpoint_seq
+            fc_payload: dict[str, Any] | None = None
+            if facts.frontend_checkpoint is not None:
+                fc_entry = _pread_entry(*facts.frontend_checkpoint)
+                if (
+                    fc_entry is None
+                    or fc_entry.type != ENTRY_CUSTOM
+                    or fc_entry.payload.get("custom_type") != FRONTEND_CHECKPOINT_CUSTOM_TYPE
+                ):
+                    return None
+                fc_details = dict(fc_entry.payload.get("details", {}))
+                fc_offset = facts.frontend_checkpoint[0]
+                fc_payload = fc_entry.payload
+
+            spend_details: dict[str, Any] | None = None
+            spend_offset: int | None = None
+            spend_seq: int | None = facts.spend_seq
+            if facts.spend is not None:
+                sp_entry = _pread_entry(*facts.spend)
+                if (
+                    sp_entry is None
+                    or sp_entry.type != ENTRY_CUSTOM
+                    or sp_entry.payload.get("custom_type") != SESSION_SPEND_CUSTOM_TYPE
+                ):
+                    return None
+                spend_details = dict(sp_entry.payload.get("details", {}))
+                spend_offset = facts.spend[0]
+
+            usage_entry: TranscriptEntry | None = None
+            if facts.usage is not None:
+                u_entry = _pread_entry(*facts.usage)
+                if (
+                    u_entry is None
+                    or u_entry.type != ENTRY_MESSAGE
+                    or not isinstance(u_entry.payload.get("usage"), dict)
+                    or parse_usage(u_entry.payload["usage"]) is None
+                ):
+                    return None
+                usage_entry = u_entry
+
+            sel_payloads: list[dict[str, Any]] = []
+            if facts.selection_complete:
+                for rs, re in facts.selection_ranges:
+                    s_entry = _pread_entry(rs, re)
+                    if (
+                        s_entry is None
+                        or s_entry.type != ENTRY_CUSTOM
+                        or s_entry.payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE
+                    ):
+                        return None
+                    sel_payloads.append(s_entry.payload)
+
+            total_rows = facts.covered_rows
+            if delta > 0:
+                handle.seek(facts.covered_end)
+                tail_bytes = handle.read(delta)
+                if len(tail_bytes) != delta or not tail_bytes.endswith(b"\n"):
+                    return None
+                bytes_read += delta
+                offset = facts.covered_end
+                for raw in tail_bytes[:-1].split(b"\n"):
+                    width = len(raw) + 1
+                    if not raw.strip():
+                        offset += width
+                        continue
+                    entry = TranscriptEntry.from_json(raw.decode("utf-8"))
+                    if entry is None:
+                        return None
+                    row_seq = total_rows
+                    total_rows += 1
+                    provider = entry.payload.get("provider_payload") or {}
+                    if not isinstance(provider, dict):
+                        return None
+                    if (
+                        entry.type in (ENTRY_COMPACTION, ENTRY_PRUNE)
+                        or provider.get(SHRUNK_KEY)
+                        or (entry.type == ENTRY_MESSAGE and provider.get("pruned"))
+                    ):
+                        usage_entry = None
+                    elif entry.type == ENTRY_CUSTOM:
+                        ctype = entry.payload.get("custom_type")
+                        if ctype == FRONTEND_CHECKPOINT_CUSTOM_TYPE:
+                            fc_details = dict(entry.payload.get("details", {}))
+                            fc_offset = offset
+                            fc_seq = row_seq
+                            fc_payload = entry.payload
+                        elif ctype == SESSION_SPEND_CUSTOM_TYPE:
+                            spend_details = dict(entry.payload.get("details", {}))
+                            spend_offset = offset
+                            spend_seq = row_seq
+                        elif ctype == SELECTED_MODEL_CUSTOM_TYPE:
+                            sel_payloads.append(entry.payload)
+                    elif entry.type == ENTRY_MESSAGE and isinstance(
+                        entry.payload.get("usage"), dict
+                    ):
+                        if parse_usage(entry.payload["usage"]) is not None:
+                            usage_entry = entry
+                    offset += width
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return None
+
+    checkpoints: dict[str, dict[str, Any]] = {}
+    met_offsets: list[tuple[int, str, int | None]] = []
+    if fc_details is not None and fc_offset is not None:
+        checkpoints[FRONTEND_CHECKPOINT_CUSTOM_TYPE] = fc_details
+        met_offsets.append((fc_offset, FRONTEND_CHECKPOINT_CUSTOM_TYPE, fc_seq))
+    if spend_details is not None and spend_offset is not None:
+        checkpoints[SESSION_SPEND_CUSTOM_TYPE] = spend_details
+        met_offsets.append((spend_offset, SESSION_SPEND_CUSTOM_TYPE, spend_seq))
+    # Exact 1-based ordinal from EOF (``total_rows - seq``, lower is newer) to
+    # match ``read_replay_suffix`` / ``read_cold_tail`` bit-for-bit.
+    if total_rows > 0 and all(
+        seq is not None and 0 <= seq < total_rows for _, _, seq in met_offsets
+    ):
+        order = {name: total_rows - int(seq) for _, name, seq in met_offsets if seq is not None}
+    else:
+        met_offsets.sort(key=lambda pair: pair[0], reverse=True)
+        order = {name: rank for rank, (_, name, _) in enumerate(met_offsets, start=1)}
+    seed = (
+        seed_reported_usage(usages_since_newest_shrink([usage_entry]))
+        if usage_entry is not None
+        else None
+    )
+
+    # Resolve model selection without rescanning ONLY when ``tail_facts`` proves
+    # complete coverage of ``selected_model`` rows (so >32-switch journals or
+    # older companions with incomplete ranges fall back to ``read_selection_reading``):
+    # (a) ``selection_complete`` and any valid v2 ``selected_model`` settles selection;
+    # (b) ``selection_complete`` and zero ``selected_model`` rows exist: either zero
+    #     checkpoints (proven None) or a valid newest checkpoint settles it.
+    has_valid_v2 = False
+    if facts.selection_complete:
+        for payload in reversed(sel_payloads):
+            details = payload.get("details")
+            if (
+                isinstance(details, dict)
+                and details.get("version") == SELECTION_VERSION
+                and _selection(
+                    details.get("selector"),
+                    details.get("effort"),
+                    authoritative=True,
+                    boot=details.get("boot"),
+                    fast=details.get("fast"),
+                    auth_route_default=details.get("auth_route_default"),
+                )
+                is not None
+            ):
+                has_valid_v2 = True
+                break
+    if facts.selection_complete and has_valid_v2:
+        selection = SelectionReading(
+            selection_from_payloads(sel_payloads),
+            selection_rules_fingerprint(),
+            source,
+        )
+    elif facts.selection_complete and not sel_payloads:
+        if fc_payload is None:
+            selection = SelectionReading(None, selection_rules_fingerprint(), source)
+        else:
+            fc_sel = selection_from_payloads([fc_payload])
+            if fc_sel is not None:
+                selection = SelectionReading(fc_sel, selection_rules_fingerprint(), source)
+            else:
+                selection = read_selection_reading(session_dir)
+    else:
+        selection = read_selection_reading(session_dir)
+
+    fresh = replay_key(
+        key.directory,
+        through_id=key.through_id,
+        strict_cut=key.strict_cut,
+        checkpoint_types=key.checkpoint_types,
+        opportunistic_types=key.opportunistic_types,
+    )
+    if fresh != key or selection.source != source:
+        return None
+    if stats is not None:
+        stats["proof_mode"] = "index"
+        stats["absence_scan_bytes"] = 0
+    record = ColdMetadata(
+        witness=witness_for(key),
+        checkpoint=checkpoints.get(FRONTEND_CHECKPOINT_CUSTOM_TYPE),
+        checkpoints=checkpoints,
+        order=order,
+        seed_usage=seed,
+        bytes_read=bytes_read,
+        selection=selection,
+    )
+    write_cold_metadata(path, record)
+    return record
+
+
 def build_cold_tail_metadata(
     key: ReplayKey, path: Path, stats: dict[str, Any] | None = None
 ) -> ColdMetadata | None:
@@ -565,34 +836,55 @@ def build_cold_tail_metadata(
     -- O(journal) per open. A validated earlier proof (:func:`_prior_absence`)
     lets the scan start at its boundary instead, so a grown open reads only the
     appended span; the answer is byte-for-byte the full scan's. ``stats``, when
-    given, receives ``absence_scan_bytes`` and ``proof_mode`` for the open trace.
+    given, receives only counters, times and fixed proof outcomes for the trace.
     """
+
+    def decline(reason: str | None = None) -> None:
+        if stats is not None:
+            stats["proof_mode"] = "declined"
+            if reason is not None:
+                stats["decline_reason"] = reason
+
     if key.through_id is not None or key.strict_cut or not key.checkpoint_types:
-        return None
+        return decline("request_shape")
+    # Eager extends its replay window for the required frontend checkpoint,
+    # NOT for opportunistic spend. Do not enable this for a different cut or
+    # set of requested facts, even if that caller also wants the frontend row.
+    source = key.inode, key.size, key.mtime_ns, key.ctime_ns
+    desktop = key.checkpoint_types == (FRONTEND_CHECKPOINT_CUSTOM_TYPE,) and (
+        key.opportunistic_types == (SESSION_SPEND_CUSTOM_TYPE,)
+    )
+    if desktop:
+        indexed = _cold_metadata_from_index(key, path, source, stats)
+        if indexed is not None:
+            return indexed
     prior = _prior_absence(key, path)
     suffix = read_cold_tail(
         key.directory,
         checkpoint_types=key.checkpoint_types + key.opportunistic_types,
         known_absent=prior,
+        desktop_source=source if desktop else None,
+        stats=stats,
     )
     if stats is not None:
-        if suffix is None or not suffix.absence_needles:
-            stats["proof_mode"] = "declined" if suffix is None else "met"
-        elif prior is not None and set(suffix.absence_needles) <= prior[1]:
-            stats["proof_mode"] = "incremental"
-        else:
-            stats["proof_mode"] = "full"
         stats["absence_scan_bytes"] = suffix.absence_scan_bytes if suffix is not None else None
     if suffix is None:
-        return None
+        return decline()
     seed = seed_reported_usage(usages_since_newest_shrink(suffix.entries))
     # ``None`` has two meanings. With usage PROVEN ABSENT from the whole journal
     # it is eager's own answer (no receipt anywhere to seed from). Otherwise it
     # means the tail met no parseable receipt, so eager might seed from an older
     # one, and the tail must decline.
     if seed is None and not suffix.usage_proven_absent:
-        return None
-    selection = read_selection_reading(Path(key.directory))
+        return decline("no_usable_seed")
+    if suffix.selection_payloads is not None:
+        selection = SelectionReading(
+            selection_from_payloads(suffix.selection_payloads),
+            selection_rules_fingerprint(),
+            source,
+        )
+    else:
+        selection = read_selection_reading(Path(key.directory))
     fresh = replay_key(
         key.directory,
         through_id=key.through_id,
@@ -600,10 +892,17 @@ def build_cold_tail_metadata(
         checkpoint_types=key.checkpoint_types,
         opportunistic_types=key.opportunistic_types,
     )
-    if fresh != key:
-        return None
-    if selection.source != (key.inode, key.size, key.mtime_ns, key.ctime_ns):
-        return None
+    if fresh != key or selection.source != source:
+        return decline("source_changed")
+    if stats is not None:
+        if suffix.recovered_checkpoint:
+            stats["proof_mode"] = "recovered"
+        elif not suffix.absence_needles:
+            stats["proof_mode"] = "met"
+        elif prior is not None and set(suffix.absence_needles) <= prior[1]:
+            stats["proof_mode"] = "incremental"
+        else:
+            stats["proof_mode"] = "full"
     record = ColdMetadata(
         witness=witness_for(key),
         checkpoint=suffix.checkpoint,

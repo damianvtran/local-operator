@@ -674,6 +674,7 @@ def test_the_credentials_module_is_gone_from_the_tree() -> None:
     rather than by grep so a ``from . import credentials`` spelling counts too.
     """
     import ast
+    import unicodedata
     from pathlib import Path
 
     package = Path(__file__).resolve().parents[3] / "local_operator"
@@ -682,7 +683,14 @@ def test_the_credentials_module_is_gone_from_the_tree() -> None:
     ).exists(), "local_operator/credentials.py is back; PR2b deleted it"
     offenders: list[str] = []
     for path in sorted(package.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: any Import/ImportFrom matching `credentials` must
+        # spell `credentials` in raw or NFKC-normalized source.
+        if "credentials" not in source and (
+            source.isascii() or "credentials" not in unicodedata.normalize("NFKC", source)
+        ):
+            continue
+        tree = ast.parse(source, filename=str(path))
         for node in ast.walk(tree):
             module = getattr(node, "module", None) or ""
             if isinstance(node, ast.ImportFrom) and (

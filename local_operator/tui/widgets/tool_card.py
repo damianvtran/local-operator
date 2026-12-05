@@ -96,7 +96,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from rich.cells import cell_len
 from rich.style import Style
@@ -117,6 +117,7 @@ from local_operator.harness.types import INTERRUPTED_FAULTS
 from local_operator.i18n.keys import tui_profile_actions as _pa
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.keys import tui_tool_card as _tc
+from local_operator.i18n.keys import tui_tool_card_extra as _tx
 from local_operator.i18n.keys import tui_tool_card_status as _ts
 from local_operator.i18n.text import active_locale, tr, tr_record
 from local_operator.tools import diff_archive
@@ -124,7 +125,12 @@ from local_operator.tools.diff_archive import DIFF_FULL_KEY
 from local_operator.tui import bindings
 from local_operator.tui import imagegen as imagegen_mod
 from local_operator.tui.glyphs import display_name, tool_icon
-from local_operator.tui.i18n_status import display_tr, localized_display
+from local_operator.tui.i18n_status import (
+    display_tr,
+    localized_display,
+    message_display,
+    strip_display_controls,
+)
 from local_operator.tui.widgets.transcript import (
     TOOL_NAME_COL,
     TOOL_NAME_COL_MAX,
@@ -144,7 +150,7 @@ from local_operator.tui.widgets.transcript import (
 # third-party import, is already a hard dependency of this app.
 from local_operator.web_fetch.failure import (
     RETRY_AFTER_NOTE_LEAD,
-    attempt_summary,
+    attempt_profile_labels,
     block_lead,
 )
 
@@ -156,6 +162,7 @@ _t = tr("tui.small")
 # lands. Every lookup resolves at RENDER time, so a live language change
 # repaints the next frame without a refresher.
 _t_tc = tr("tui.tool_card")
+_t_tc_record = tr_record("tui.tool_card")
 
 
 def _more_marker(msg) -> str:
@@ -180,6 +187,103 @@ def _more_marker(msg) -> str:
 # and nowhere else, so no composed string carries a second projection; a cut
 # through an isolate is closed again by :func:`truncate_cells`.
 _t_st = display_tr("tui.tool_card.status")
+
+# The card's remaining words (send mode markers, the model-switch marker, the
+# compose record, the web_fetch/web_search row fragments, the failed-send
+# reason pattern) live in a SECOND child namespace, `tui.tool_card.extra`, for
+# the reason `tui.tool_card.status` exists: both parents are audited, and adding
+# keys to either would stale every locale's ledger row for it. Same render
+# adapter as the status words, resolved at paint time. The technical params
+# (sizes, provider tokens, the backend's English failure cause, identity names)
+# become LTR islands for Urdu; `facts`/`word` are NOT listed because they carry
+# already-projected localized text, which an LTR island would mis-order.
+# `profiles` and `auth_mode` are NOT bare param islands: every locale wraps
+# them in parentheses, and an island must start after whitespace
+# (display.isolated_status_text), so the bare values raised "must include its
+# whole prefix" and crashed the Urdu fetch and search cards. The parenthesised
+# group is one island instead, and `{provider} ({auth_mode})` is ONE island
+# (two neighbouring LTR islands swap order in RTL, the reason `/login
+# {provider}` is whole). Templates whose params a message lacks are skipped and
+# the longest match wins, so the bare `{provider}` row still gets its island.
+# `cause` is not an island either: it is free English prose, measured EMPTY by
+# `_cap_failed_reason` and cut with a non-ASCII `…`, both of which the strict
+# token validator refuses -- in Urdu that was a crash on the failed-send row.
+_t_x = display_tr(
+    "tui.tool_card.extra",
+    technical_params=("size",),
+    technical_commands=("({profiles})", "{provider} ({auth_mode})", "{provider}"),
+)
+
+
+class _HeaderRow(NamedTuple):
+    """A structured search/fetch row and what KIND of row it is.
+
+    The body painters used to pick each row's ink by matching its English lead
+    (``Provider:``, ``Fetched:``, ``Rendered:``); once those leads are keyed a
+    translated row matched nothing and lost its dim/link treatment. The builder
+    knows what each row is, so it says so here, and the painter styles by this
+    record — never by the localized text.
+
+    ``signal`` is the sub-run of ``text`` painted in the signal ink (the attempt
+    count on a ``rendered`` row), located by value because THIS module composed
+    it into the row in the same call. For fetched rows, ``url_spans`` records
+    character offsets from interpolation, since copy can touch either URL
+    without whitespace and metadata may contain URL-like text of its own.
+    """
+
+    kind: str
+    text: str
+    signal: str = ""
+    url_spans: tuple[tuple[int, int], ...] = ()
+
+
+def _send_mode_word(args: Mapping[str, object]) -> str:
+    """The localized delivery-mode marker a send row leads with.
+
+    The TOKEN comes from the tool's own ``peer_send_mode_label`` so the card and
+    the approval prompt can never disagree about which mode a call names; only
+    the word painted for it is keyed. The token stays English everywhere it is
+    model-facing. An unknown future token paints as itself rather than vanishing.
+    """
+    from local_operator.tools.builtin import peer_send_mode_label
+
+    token = peer_send_mode_label(dict(args))
+    words = {
+        "now": _tx.send_mode_now,
+        "quiet": _tx.send_mode_quiet,
+        "wake": _tx.send_mode_wake,
+    }
+    message = words.get(token)
+    return _t_x(message()) if message else _scalar_text(token)
+
+
+def _model_marker() -> str:
+    """The marker a model-switch send row leads with until it settles."""
+    return _t_x(_tx.send_model())
+
+
+def _compose_record(compose_bytes: int) -> str:
+    """``<size> composed`` (or ``nothing composed``) for a never-sent row."""
+    if compose_bytes:
+        return _t_x(_tx.compose_composed(size=_format_bytes(compose_bytes)))
+    return _t_x(_tx.compose_nothing_composed())
+
+
+def _never_sent_text(compose_bytes: int, facts: str) -> str:
+    """``never sent · <facts>``, nesting an already-PAINTED record.
+
+    ``facts`` comes out of :func:`_compose_record` already projected: in Urdu it
+    is wrapped in isolates, and the outer paint refuses control characters, so
+    nesting it raw crashed every Urdu never-sent row. Its isolates are stripped
+    for the nest and the size is re-declared as the outer message's island.
+    """
+    size = _format_bytes(compose_bytes) if compose_bytes else ""
+    return message_display(
+        _tx.compose_never_sent(facts=strip_display_controls(facts)),
+        technical_literals=(size,) if size else (),
+    ).plain
+
+
 _profile_copy = tr_record("tui.profile_actions")
 
 #: Control-sequence stripping lives in `local_operator.ansi` because the
@@ -443,7 +547,7 @@ ROW_INDENT = 1
 ROW_INDENT_MIN_WIDTH = 30
 
 
-def row_indent(width: int) -> int:
+def row_indent(width: int, depth: int = 0) -> int:
     """Cells of left inset a ledger row draws at ``width`` — the ONE derivation.
 
     Called by every ledger row builder (`ToolCard`, and the wake and peer rows
@@ -468,11 +572,33 @@ def row_indent(width: int) -> int:
     Those are the same number on every applied row — `_refresh_row` sets
     `_built_width` from the width it hands `_build_row` — and the only detached
     path returns before either.
+
+    ``depth`` is the tool fold's DISPLAY level, owned by
+    :class:`~local_operator.tui.tool_fold.ToolFoldLayer` and set on the row
+    before it is rebuilt: ``0`` is the plain ledger spine (a row no fold
+    covers, or a receipt row — unchanged from before the fold existed), ``1``
+    is a fold bar or a tool row inside a turn the fold condenses (two cells
+    deeper than prose, Ben's "tool rows one indent deeper"), and ``2`` is a row
+    revealed UNDER an open bar or pinned below a collapsed one (the design's
+    failed-call column, two cells deeper again). ""Deeper" here is measured from
+    the transcript's prose column, which draws at its padding with no inset of
+    its own; one cell of that is the ledger spine every row has always spent,
+    which is why the first fold step adds one more rather than two.
+
+    The GUTTER must receive the same depth as the builder, or the two derive
+    the inset separately and a covered row copies with a character of its tool
+    name eaten — the failure this docstring's first paragraph is about, now
+    reachable on the fold path too. The layer therefore sets depth on the
+    widget, never at a call site.
     """
-    return ROW_INDENT if width >= ROW_INDENT_MIN_WIDTH else 0
+    if width < ROW_INDENT_MIN_WIDTH:
+        return 0
+    if depth <= 0:
+        return ROW_INDENT
+    return ROW_INDENT + 2 * depth - 1
 
 
-def row_body_width(width: int) -> int:
+def row_body_width(width: int, depth: int = 0) -> int:
     """Cells a ledger row's CONTENT is built in, given the width it is given.
 
     The card's own 1-cell inner padding each side and the ledger inset come off
@@ -491,7 +617,7 @@ def row_body_width(width: int) -> int:
     ``max(..., 10)`` is the builder's own floor, kept here so the two callers
     cannot drift apart on the degenerate widths either.
     """
-    return max(width - 2 - row_indent(width), 10)
+    return max(width - 2 - row_indent(width, depth), 10)
 
 
 NAME_COL = TOOL_NAME_COL
@@ -555,8 +681,30 @@ def _interrupt_word(token: str) -> str:
 
 #: Minimum summary budget before we drop the expand hint (D8 floor).
 _SUMMARY_FLOOR = 16
-#: Indent of the expanded output block, aligned under the tool name column.
+#: Indent of the expanded output block, aligned under the tool name column at
+#: the plain ledger spine. The fold's steps add to it — see
+#: :func:`detail_indent`.
 OUTPUT_INDENT = 2
+
+
+def detail_indent(width: int, depth: int = 0) -> int:
+    """Cells of left inset a card's DETAIL rows draw at ``width``.
+
+    The drop from the summary row stays one cell at every fold level: the
+    details take :data:`OUTPUT_INDENT` at the plain spine and then follow
+    :func:`row_indent`'s own steps, so an expanded call's ``action:`` /
+    ``target:`` / error rows sit under the row they belong to wherever the
+    fold has put it. Leaving them on the fixed ``OUTPUT_INDENT`` painted a
+    revealed row at col 6 over its own details at col 4 — the row walking
+    right while its content stayed behind, which reads as a different row's.
+
+    Depth 0 is :data:`OUTPUT_INDENT` at EVERY width, including below
+    :data:`ROW_INDENT_MIN_WIDTH` where the spine is given up entirely: that
+    keeps every plain card's expansion byte-identical to before the fold.
+    """
+    return OUTPUT_INDENT + (row_indent(width, depth) - row_indent(width, 0))
+
+
 #: Expanded output is capped: a 20k-line bash dump would otherwise turn the
 #: transcript into a scroll trap. The head is kept (it carries the command's
 #: framing) and the remainder is announced on a dim marker row.
@@ -623,6 +771,11 @@ _HARNESS_ADVISORY_LEADS = (
     "[scratch] The pad ",
     "[scratch] '",
     "[scratch] Your own scratch belongs in ",
+    # ``builtin.SELECTION_NOTE_LEAD``: a task/resume receipt's held-back
+    # tier/effort reason, whose remedy sat past the crop as the tail of the
+    # ``[selection: …]`` line (design review D1, measured at 100/150 columns).
+    "  selection not applied: ",
+    "  skipped role suggestion ",
 )
 #: Per-ARGUMENT cap in the expansion. Much tighter than the output cap because
 #: a payload argument is unbounded by design — `write` carries a whole file in
@@ -818,6 +971,44 @@ def format_duration(seconds: float) -> str:
     return f"{days}d{hours}h" if hours else f"{days}d"
 
 
+def format_clock(seconds: float) -> str:
+    """A tool call's elapsed time in the LEDGER's grammar: ``<0.1s``, ``4.2s``, ``13s``.
+
+    Sub-second precision where it distinguishes tools, whole seconds once the
+    number is big enough to be a wait rather than a measurement, and
+    :func:`format_duration`'s own grammar past a minute — a composing row says
+    ``1m57s``, and ``117s`` two seconds later on the same row is the app
+    disagreeing with itself about how it writes a duration.
+
+    THE ONE SPELLING OF A ROW-SIZED DURATION. A tool row's status column, a
+    fold bar's right-aligned clock and the By-response foot's ``· {time}`` all
+    end up in the same visual column, so a bar budgeted with
+    ``format_duration``'s floored whole seconds read ``0s`` beside its own
+    member rows' ``0.1s``, and a 12.95 s turn foot read ``12s`` where its bar
+    said ``13s``. Callers that align the value (``DURATION_COL``) round with
+    this, never with a second grammar beside it.
+    """
+    if seconds < 0.05:
+        # `<0.1s`, never `0.0s`. Rounding a genuinely fast tool to `0.0s`
+        # reprints the exact string the fabricated-duration bug produced, which
+        # is why the missing-duration report came back against a tool that had
+        # simply returned at once — the reader cannot tell a real sub-50 ms call
+        # from a row whose duration was lost. Reads as "too fast to measure",
+        # and is exactly DURATION_COL wide so the column still holds.
+        return "<0.1s"
+    # ROUND BEFORE CHOOSING THE BRANCH. The old order let 9.96 print `10.0s`
+    # (one cell wider than `10s`, beside rows that said `10s`) and 59.6 print
+    # `60s` where `format_duration(60)` is `1m` — the app disagreeing with
+    # itself at each boundary it just crossed.
+    tenths = round(seconds, 1)
+    if tenths < 10:
+        return f"{tenths:.1f}s"
+    whole = round(seconds)
+    if whole < 60:
+        return f"{whole}s"
+    return format_duration(whole)
+
+
 def monotonic_from_epoch(epoch: float, *, clock: Callable[[], float] = time.monotonic) -> float:
     """A monotonic instant whose age is ``now - epoch``, for a threaded clock.
 
@@ -945,10 +1136,7 @@ def _send_summary(args: dict[str, object]) -> str:
     # names — two copies of that precedence would drift the first time a mode is
     # added. Imported in-function: this widget module must not pull the tool
     # module in at import time.
-    from local_operator.tools.builtin import (
-        peer_send_mode_label,
-        peer_send_target_label,
-    )
+    from local_operator.tools.builtin import peer_send_target_label
 
     # `who` may be a raw conversation substring, i.e. model-controlled text; it
     # goes through the same scalar flattening every other summary field does.
@@ -958,8 +1146,8 @@ def _send_summary(args: dict[str, object]) -> str:
         # A model switch carries no delivery mode — `wake` would claim a turn
         # was started — so the leading marker names the act instead. Once the
         # call settles the marker becomes the OUTCOME (`_switch_outcome_summary`).
-        return " · ".join(("model", who, f"→ {model}"))
-    mode = peer_send_mode_label(args)
+        return " · ".join((_model_marker(), who, f"→ {model}"))
+    mode = _send_mode_word(args)
     message = _scalar_text(args.get("message"))
     parts = [part for part in (mode, who, message) if part]
     return " · ".join(parts)
@@ -1040,14 +1228,14 @@ def _delivery_outcome_summary(summary: str, args: dict[str, object], details: ob
     state keeps the argument summary unchanged, which is what a card rebuilt from
     an older payload gets.
     """
-    from local_operator.tools.builtin import peer_send_mode_label
-
     if not isinstance(details, Mapping):
         return summary
     if details.get("duplicate_suppressed") is True:
         # Requested mode is not current execution: reuse performed no new act.
         # Put the discriminator first so right-truncation cannot hide it.
-        marker = _scalar_text(peer_send_mode_label(args))
+        # The marker is the LOCALIZED word `_send_summary` built the prefix
+        # with, in this same call and language, so the strip below is exact.
+        marker = _send_mode_word(args)
         prefix = f"{marker} · "
         rest = summary[len(prefix) :] if summary.startswith(prefix) else summary
         reused, no_wake = _t_st(_ts.send_receipt_reused()), _t_st(_ts.send_no_new_wake())
@@ -1061,7 +1249,7 @@ def _delivery_outcome_summary(summary: str, args: dict[str, object], details: ob
     #: own ``wake`` key for the status): it is what tells a quiet send from a
     #: wake send, and it is the only place that fact lives on this result.
     wake_requested = bool(details.get("wake"))
-    marker = _scalar_text(peer_send_mode_label(args))
+    marker = _send_mode_word(args)
     prefix = f"{marker} · "
     if not marker or not summary.startswith(prefix):
         return summary
@@ -1079,24 +1267,38 @@ def _delivery_outcome_summary(summary: str, args: dict[str, object], details: ob
     return f"{word} · {rest}"
 
 
-def _cap_failed_reason(reason: str, room: int) -> str:
+def _failed_reason_text(word: str, cause: str) -> str:
+    """``<word>: <cause>`` through the keyed pattern, so a locale owns its joiner.
+
+    zh-CN, for one, writes a full-width colon (``：``) with no space; a
+    hard-coded ``": "`` could not carry that. ``word`` arrives painted (Urdu
+    isolates included), so its controls are stripped before it nests; the
+    outer paint re-wraps the whole line.
+    """
+    return _t_x(_tx.send_failed_reason(word=strip_display_controls(word), cause=cause))
+
+
+def _cap_failed_reason(word: str, cause: str, room: int) -> str:
     """``<word>: <cause>`` inside ``room`` cells, the word never cut mid-string.
 
-    Split on the first ``": "`` -- the shape :meth:`ToolCard._send_failed_reason`
-    composes, so there is no second separator to confuse it -- and spend the room
-    on the word first. Too narrow even for the word means the ordinary truncation
-    (a cap of 8 cells cannot hold a 13-cell constant), which is the only case
-    where the discriminator still loses.
+    Composed from its PARTS rather than split back out of the painted string:
+    the joiner is localized (``tui.tool_card.extra.send.failed_reason``), so
+    partitioning on an English ``": "`` found no separator in a locale that
+    writes ``：`` and truncated the word itself. The room is spent on the word
+    first; the pattern's own overhead is measured with an empty cause, so it
+    holds whatever joiner the locale chose. Too narrow even for the word means
+    the ordinary truncation (a cap of 8 cells cannot hold a 13-cell constant),
+    which is the only case where the discriminator still loses.
     """
-    word, separator, cause = reason.partition(": ")
-    if not separator:
-        return truncate_cells(reason, room)
+    full = _failed_reason_text(word, cause)
+    if cell_len(full) <= room:
+        return full
     if cell_len(word) >= room:
         return truncate_cells(word, room)
-    budget = room - cell_len(word) - len(separator)
+    budget = room - cell_len(_failed_reason_text(word, ""))
     if budget < 2:
         return word
-    return f"{word}{separator}{truncate_cells(cause, budget)}"
+    return _failed_reason_text(word, truncate_cells(cause, budget))
 
 
 def _failed_delivery_reason(details: object) -> str:
@@ -1186,9 +1388,12 @@ def _switch_outcome_summary(summary: str, details: object) -> str:
     """
     outcome = details.get("outcome") if isinstance(details, Mapping) else None
     word = switch_outcome_words().get(outcome) if isinstance(outcome, str) else None
-    if not word or not summary.startswith("model · "):
+    # The marker is the localized word `_send_summary` led with, built in the
+    # same call and language as ``summary`` -- splitting text this module made.
+    marker = f"{_model_marker()} · "
+    if not word or not summary.startswith(marker):
         return summary
-    return f"{word} · {summary[len('model · '):]}"
+    return f"{word} · {summary[len(marker) :]}"
 
 
 def _summary_from_args(tool_name: str, args: dict[str, object]) -> str:
@@ -1329,6 +1534,16 @@ def _diff_counts(details: dict[str, Any] | None) -> tuple[int, int]:
 
 def _search_result_output(details: dict[str, Any] | None) -> list[str]:
     """Structured web-search rows: provider, page name, URL, and short snippet."""
+    return [row.text for row in _search_result_rows(details)]
+
+
+def _search_result_rows(details: dict[str, Any] | None) -> list[_HeaderRow]:
+    """:func:`_search_result_output`'s rows, each tagged with its kind.
+
+    ``provider``/``sources`` are the two metadata rows the body painter dims;
+    every other row is ``""`` and keeps the painter's value-shaped rules (a URL,
+    a numbered title, a snippet), none of which read localized words.
+    """
     if not isinstance(details, Mapping):
         return []
     sources = details.get("sources")
@@ -1337,12 +1552,21 @@ def _search_result_output(details: dict[str, Any] | None) -> list[str]:
 
     provider = _strip_control_sequences(str(details.get("provider") or "search"))
     auth_mode = _strip_control_sequences(str(details.get("auth_mode") or ""))
-    lines = [f"Provider: {provider}" + (f" ({auth_mode})" if auth_mode else ""), "Sources:"]
+    provider_row = _t_x(
+        _tx.search_provider_auth(provider=provider, auth_mode=auth_mode)
+        if auth_mode
+        else _tx.search_provider(provider=provider)
+    )
+    rows = [
+        _HeaderRow("provider", provider_row),
+        _HeaderRow("sources", _t_x(_tx.search_sources())),
+    ]
+    lines: list[str] = []
     for index, source in enumerate(sources, start=1):
         if not isinstance(source, Mapping):
             continue
         title = _strip_control_sequences(
-            " ".join(str(source.get("title") or "Untitled result").split())
+            " ".join(str(source.get("title") or _t_x(_tx.search_untitled())).split())
         )
         url = _strip_control_sequences(" ".join(str(source.get("url") or "").split()))
         snippet = _strip_control_sequences(" ".join(str(source.get("snippet") or "").split()))
@@ -1354,7 +1578,7 @@ def _search_result_output(details: dict[str, Any] | None) -> list[str]:
                 snippet = snippet[: SEARCH_EXPANDED_SNIPPET_CHARS - 1].rstrip() + "…"
             lines.append(f"   {snippet}")
     lines.append(_t(_x.tool_card_search_fetch_hint()))
-    return lines
+    return rows + [_HeaderRow("", line) for line in lines]
 
 
 def _is_fetch_details(tool_name: str, details: dict[str, Any] | None) -> bool:
@@ -1383,6 +1607,11 @@ def _is_fetch_details(tool_name: str, details: dict[str, Any] | None) -> bool:
 
 
 def _fetch_result_output(details: dict[str, Any] | None) -> list[str]:
+    """The fetch card's header rows as text; see :func:`_fetch_result_rows`."""
+    return [row.text for row in _fetch_result_rows(details)]
+
+
+def _fetch_result_rows(details: dict[str, Any] | None) -> list[_HeaderRow]:
     """Structured web-fetch rows: the request/final URL, status, and render meta.
 
     Rendered from ``details`` (which never reaches the provider) rather than the
@@ -1424,12 +1653,24 @@ def _fetch_result_output(details: dict[str, Any] | None) -> list[str]:
         )
         if part
     )
-    fetched = _t_tc(_tc.fetch_fetched(url=url))
+    records = [_t_tc_record(_tc.fetch_fetched(url=url))]
     if final and final != url:
-        fetched += "  " + _t_tc(_tc.fetch_final(url=final))
+        records.append(_t_tc_record(_tc.fetch_final(url=final)))
+    fetched = "  ".join(record.text for record in records)
+    url_spans: list[tuple[int, int]] = []
+    offset = 0
+    for record in records:
+        start = offset
+        for part, owner in record.parts:
+            end = start + len(part)
+            if owner == "url" and part.startswith(("http://", "https://")):
+                url_spans.append((start, end))
+            start = end
+        # Advance by rendered text even for a fallback with no parts.
+        offset += len(record.text) + 2
     if meta:
         fetched += f"  ·  {meta}"
-    rows: list[str] = []
+    rows: list[_HeaderRow] = []
     # F1: a non-2xx leads with a prominent error row (painted in the danger
     # treatment by the body painter) so a block/error page is visually distinct
     # from successful content — the card equivalent of the tool result's
@@ -1449,11 +1690,16 @@ def _fetch_result_output(details: dict[str, Any] | None) -> list[str]:
         if details.get("failure_kind") == "blocked" and vendor:
             clause = block_lead(str(vendor))
             rows.append(
-                _t(_x.tool_card_http_blocked(status=str(status), reason=reason, clause=clause))
+                _HeaderRow(
+                    "",
+                    _t(_x.tool_card_http_blocked(status=str(status), reason=reason, clause=clause)),
+                )
             )
         else:
-            rows.append(_t(_x.tool_card_http_error_page(status=str(status), reason=reason)))
-    rows.append(fetched)
+            rows.append(
+                _HeaderRow("", _t(_x.tool_card_http_error_page(status=str(status), reason=reason)))
+            )
+    rows.append(_HeaderRow("fetched", fetched, url_spans=tuple(url_spans)))
 
     # D1/D7: ``Rendered: markdownify · 2 attempts (default, browser-profile) ·
     # 800 lines · 51.8 KB``. The escalation that WON is the case a reader most
@@ -1487,13 +1733,17 @@ def _fetch_result_output(details: dict[str, Any] | None) -> list[str]:
     # fields read as one decision, and ``summary`` can be gated on them.
     attempts_n = details.get("attempts")
     profiles_n = details.get("profiles")
-    summary = attempt_summary(
+    summary = _attempt_count_text(
         attempts_n if isinstance(attempts_n, int) else 1,
         profiles_n if isinstance(profiles_n, list) else (),
     )
     own_bits = (
         method,
-        f"{lines_n} lines" if isinstance(lines_n, int) else "",
+        (
+            _t_x(_tx.fetch_lines(count=lines_n, shown=str(lines_n)))
+            if isinstance(lines_n, int)
+            else ""
+        ),
         # D2: humanise (KB/MB) so the structured row agrees with the binary
         # notice body two lines below, which already prints e.g. "2.4 MB".
         # Suppressed for a replaced body: see the docstring (DN2).
@@ -1514,10 +1764,34 @@ def _fetch_result_output(details: dict[str, Any] | None) -> list[str]:
         if part
     )
     if render_bits:
-        rows.append(_t(_x.tool_card_rendered_row(bits=render_bits)))
+        # The attempt count rides along as the row's signal run: the painter
+        # inks it by this value instead of re-finding an English ``N attempts``.
+        rendered = _t(_x.tool_card_rendered_row(bits=render_bits))
+        signal = summary if summary and any(own_bits) else ""
+        rows.append(_HeaderRow("rendered", rendered, signal))
     if details.get("low_quality"):
-        rows.append(_t(_x.tool_card_low_quality_hint()))
+        rows.append(_HeaderRow("", _t(_x.tool_card_low_quality_hint())))
     return rows
+
+
+def _attempt_count_text(attempts: int, profiles: Sequence[str]) -> str:
+    """The card's localized twin of :func:`~local_operator.web_fetch.failure.attempt_summary`.
+
+    Same rules -- nothing for a single attempt, the identity sequence only when
+    it changed (``attempt_profile_labels`` owns that collapse) -- but the count
+    is an ICU plural in the active language. The English sentence stays the
+    model-facing copy in ``failure.py``; this is only what the card paints.
+    """
+    if attempts <= 1:
+        return ""
+    labels = attempt_profile_labels(profiles)
+    if labels:
+        return _t_x(
+            _tx.fetch_attempts_profiles(
+                count=attempts, shown=str(attempts), profiles=", ".join(labels)
+            )
+        )
+    return _t_x(_tx.fetch_attempts(count=attempts, shown=str(attempts)))
 
 
 #: Short reason phrases for the statuses a fetch card most often shows, kept in
@@ -1555,28 +1829,25 @@ _FETCH_HEADER_META_RE = re.compile(r"^\S.* · .*cache ")
 _FETCH_HEADER_NOTE_RE = re.compile(r"^\(The body below is the error response")
 
 
-#: The attempt summary clause on a painted fetch row, exactly as
-#: :func:`local_operator.web_fetch.failure.attempt_summary` writes it —
-#: ``· 2 attempts (default, browser-profile)``, or ``· 2 attempts`` when the
-#: retries never changed identity. Matched by VALUE rather than position, so the
-#: painter can lift it to ``signal`` (D9) without caring where D7 placed it in
-#: the row, and a future reorder cannot silently drop the escalation back into
-#: the metadata ink.
-_ATTEMPT_CLAUSE_RE = re.compile(r" · \d+ attempts?(?: \([^)]*\))?")
+def _split_attempt_clause(line: str, clause: str) -> tuple[str, str, str]:
+    """Split a ``rendered`` row into ``(before, clause, after)`` around its
+    attempt count, so the painter can lift it to ``signal`` (D9).
 
-
-def _split_attempt_clause(line: str) -> tuple[str, str, str]:
-    """Split a painted fetch row into ``(before, clause, after)`` around its
-    attempt summary.
-
-    ``clause`` is empty for a card that made one attempt — no summary is painted,
-    which is the common case — and for a terminal failure, whose count rides its
-    promoted lead instead of a ``Rendered:`` row.
+    ``clause`` is the count :func:`_fetch_result_rows` composed into this very
+    row (``_HeaderRow.signal``), so it is found by the value this module wrote,
+    in whatever language it was written -- the old English ``N attempts`` regex
+    matched nothing once the count was localized. Its leading `` · ``
+    joins the run, as the pattern's did, so English paints byte-identically.
+    Empty for a card that made one attempt, which is the common case.
     """
-    match = _ATTEMPT_CLAUSE_RE.search(line)
-    if match is None:
+    if not clause:
         return line, "", ""
-    return line[: match.start()], match.group(0), line[match.end() :]
+    head, found, tail = line.partition(clause)
+    if not found:
+        return line, "", ""
+    if head.endswith(" · "):
+        head, found = head[: -len(" · ")], f" · {found}"
+    return head, found, tail
 
 
 def _humanize_bytes(count: int) -> str:
@@ -1845,6 +2116,18 @@ class ToolCard(ExpandableActionBlock):
             event.prevent_default()
             self._request_profile_revert()
             return
+        # THE FAILED-CALL CURSOR. `f`/`F` land the keyboard on the call; the
+        # next press arrives HERE, and the reader rightly expects the ladder to
+        # continue. The card claims the two keys only while the layer's cursor
+        # stands on it (``jump_from_card`` answers False otherwise), so typing
+        # a sentence that starts with f on any other card still reaches the
+        # composer through the base class's printable passthrough.
+        if event.is_printable and event.key in ("f", "F"):
+            layer = getattr(self, "fold_owner", None)
+            if layer is not None and layer.jump_from_card(self, 1 if event.key == "f" else -1):
+                event.stop()
+                event.prevent_default()
+                return
         super().on_key(event)
 
     #: Shared by every expandable action row; naming it here lets the base
@@ -1865,6 +2148,12 @@ class ToolCard(ExpandableActionBlock):
         started_at: float | None | _UnknownStart = None,
     ) -> None:
         super().__init__()
+        #: The tool fold's DISPLAY level (see `row_indent`): 0 while no fold
+        #: covers this row, 1 inside a condensed turn, 2 revealed under an open
+        #: bar or pinned below a collapsed one. The collect layer sets it; the
+        #: builder and the copy gutter both read it, which is what keeps a
+        #: copied row from losing a character of its tool name.
+        self.fold_depth = 0
         #: Injected so elapsed time is testable without sleeping, exactly as
         #: ``StatusLine`` takes one. Monotonic, not wall clock: a duration that
         #: jumps when the system clock is adjusted is worse than no duration,
@@ -2086,6 +2375,9 @@ class ToolCard(ExpandableActionBlock):
         self._localized_output_inputs: tuple[str, dict[str, Any] | None] | None = None
         #: The locale ``_output`` was composed under.
         self._output_locale = ""
+        #: Structured search/fetch rows by their composed text -> what kind of
+        #: row each is (see :class:`_HeaderRow`); empty for plain output.
+        self._header_marks: dict[str, _HeaderRow] = {}
         #: The write/edit tool's rendered unified diff (``details["diff"]``),
         #: colourised at render time. ``None`` (not []) when the tool reported
         #: no diff — a read or bash card expands to its raw output instead.
@@ -2177,6 +2469,10 @@ class ToolCard(ExpandableActionBlock):
         self._send_summary_details: object = None
         self._send_summary_built = ""
         self._send_summary_locale = ""
+        #: The never-sent record's summary and language, the same pair for the
+        #: same reason (:meth:`_compose_never_sent_summary`).
+        self._never_sent_built = ""
+        self._never_sent_locale = ""
         #: True when the result came back from a call that ran on a FRESH kernel
         #: after a reset (``details["kernel_reset"]``, set by ``tools/eval.py``
         #: only for a call that really ran). Read by the COLLAPSED row the way
@@ -2417,9 +2713,7 @@ class ToolCard(ExpandableActionBlock):
             self._compose_bytes = int(argument_bytes)
         self._set_peer_cycle_communication(None)
         self.never_sent = True
-        size = _format_bytes(self._compose_bytes) if self._compose_bytes else "nothing"
-        self._compose_facts = f"{size} composed"
-        self._summary = f"never sent · {self._compose_facts}"
+        self._compose_never_sent_summary()
         self._duration = None
         if kind in INTERRUPTED_FAULTS:
             self._interrupt_label = "interrupted"
@@ -2511,14 +2805,12 @@ class ToolCard(ExpandableActionBlock):
             # written. It keeps the size as a record of how far the model got.
             # (`queued` is the same record one state later: the dictation is
             # over, the call still never started, and the turn died first.)
-            size = _format_bytes(self._compose_bytes) if self._compose_bytes else "nothing"
             # Facts first, and `_compose_facts` set so the label-shed ladder can
             # reach this row too: gated on the composing STATE, the ladder built
             # for the live row could not touch the record it turns into, and
             # three materially different interrupted rows painted identically
             # from 40 columns down.
-            self._compose_facts = f"{size} composed"
-            self._summary = f"never sent · {self._compose_facts}"
+            self._compose_never_sent_summary()
             # The outcome column stays BLANK for this row. ``_elapsed`` here
             # measures from the moment the ROW was built — `ToolCard.__init__`
             # takes its own zero — so on this branch it is the dictation plus
@@ -2624,6 +2916,38 @@ class ToolCard(ExpandableActionBlock):
         while rendering another.
         """
         return self._state
+
+    @property
+    def duration_s(self) -> float | None:
+        """The interval this call reports, or ``None`` when none is known.
+
+        A settled row reports the executor's MEASURED interval (``_duration``:
+        set by ``mark_done``/``mark_failed`` live, or restored from the
+        persisted result on replay). A row still running has no interval yet,
+        so it reports its elapsed age — the number a running fold bar shows in
+        place of a total. ``None`` stays ``None``: a card that cannot date
+        itself (restored ``running`` without a start epoch, a legacy row with
+        no persisted duration) must not have a number invented for it.
+        """
+        return self._duration if self._duration is not None else self._elapsed()
+
+    @property
+    def is_failed(self) -> bool:
+        """A call that FAILED. ``interrupted`` is a stop, not a failure."""
+        return self._state == "error"
+
+    @property
+    def summary(self) -> str:
+        """The row's own summary text, as composed for this call.
+
+        Public for the same reason :attr:`duration_s` is: the tool fold's live bar
+        names the call it is reporting (``◐ <tool> <summary> <elapsed>``) and the
+        ONE text that belongs there is the card's own — a second derivation from
+        the arguments would disagree with the row it stands beside, and the
+        localized variants (a composing row, a send row's outcome) are already
+        decided here. Read-only: every writer is a lifecycle method on this card.
+        """
+        return self._summary
 
     def restore(
         self,
@@ -2847,7 +3171,7 @@ class ToolCard(ExpandableActionBlock):
         # call…` read as wrong.
         facts = f"{_format_bytes(self._compose_bytes)} · {clock}" if self._compose_bytes else clock
         self._compose_facts = facts
-        self._summary = f"composing… {facts}"
+        self._summary = _t_x(_tx.compose_composing(facts=facts))
         self._refresh_row()
 
     def set_navigation_visible(self, visible: bool) -> None:
@@ -3426,9 +3750,10 @@ class ToolCard(ExpandableActionBlock):
         # of (agent review round 2, MINOR-1).
         self._send_mode_marker = ""
         if self._is_send:
-            from local_operator.tools.builtin import peer_send_mode_label
-
-            self._send_mode_marker = _scalar_text(peer_send_mode_label(self._args))
+            # Re-read (in the same language) whenever the summary is recomposed
+            # -- see `_compose_send_summary` -- so a live language switch never
+            # pairs a translated summary with an old-language marker.
+            self._send_mode_marker = _send_mode_word(self._args)
         if self._is_send:
             # Re-derived from the arguments every time, so a card that settles
             # twice (a replay over a live row) never stacks outcome words. The
@@ -3518,7 +3843,9 @@ class ToolCard(ExpandableActionBlock):
         must happen once per result belong in :meth:`_absorb_result`.
         """
         name = self.tool_name.lower()
-        search_output = _search_result_output(details) if name == "web_search" else []
+        search_rows = _search_result_rows(details) if name == "web_search" else []
+        search_output = [row.text for row in search_rows]
+        fetch_rows: list[_HeaderRow] = []
         # A web_fetch (and a `read <url>`, which records tool_name "read" but
         # carries a fetch's details shape) leads with structured header rows and
         # then the rendered preview body, so the card shows what was fetched and
@@ -3533,7 +3860,8 @@ class ToolCard(ExpandableActionBlock):
             # narrowing has to survive the type checker to keep the guards
             # readable (one alias instead of an isinstance per key).
             fetch_details = details if isinstance(details, Mapping) else {}
-            fetch_header = _fetch_result_output(details)
+            fetch_rows = _fetch_result_rows(details)
+            fetch_header = [row.text for row in fetch_rows]
             if fetch_header:
                 # D1: the structured rows above OWN the metadata (status, final
                 # URL, method, ctype, cache), so strip the model-facing preview's
@@ -3584,6 +3912,11 @@ class ToolCard(ExpandableActionBlock):
         # the fetch presentation without re-inspecting details every repaint.
         self._is_fetch_card = bool(fetch_output)
         self._output = search_output or fetch_output or self._clean_output(result_text)
+        # What each structured row IS, keyed by the exact text composed for it
+        # just above (in this call, in this language). The body painters style
+        # by this, never by matching a row's localized lead.
+        marked = search_rows if search_output else fetch_rows if fetch_output else []
+        self._header_marks = {row.text: row for row in marked if row.kind}
         # Only cards whose rows carry catalogue text need recomposing; a plain
         # output is the tool's own bytes and is never re-derived.
         self._localized_output_inputs = (
@@ -3603,6 +3936,21 @@ class ToolCard(ExpandableActionBlock):
         )
         self._send_summary_built = self._summary
         self._send_summary_locale = active_locale()
+        self._send_mode_marker = _send_mode_word(self._args)
+
+    def _compose_never_sent_summary(self) -> None:
+        """``never sent · <size> composed``, in the active language.
+
+        One composer for both endings that settle a never-sent row (retirement
+        and the terminal-frame path), recording what it built so
+        :meth:`_refresh_localized_summary` can repaint the record after a live
+        language change -- the row is terminal, so nothing else ever rewrites it.
+        ``_compose_facts`` keeps feeding the label-shed ladder.
+        """
+        self._compose_facts = _compose_record(self._compose_bytes)
+        self._summary = _never_sent_text(self._compose_bytes, self._compose_facts)
+        self._never_sent_built = self._summary
+        self._never_sent_locale = active_locale()
 
     def _refresh_localized_summary(self) -> None:
         """Recompose a settled send summary when the language changed since.
@@ -3617,6 +3965,12 @@ class ToolCard(ExpandableActionBlock):
             and self._send_summary_locale != active_locale()
         ):
             self._compose_send_summary()
+        elif (
+            self._never_sent_built
+            and self._summary == self._never_sent_built
+            and self._never_sent_locale != active_locale()
+        ):
+            self._compose_never_sent_summary()
 
     def _refresh_localized_output(self) -> None:
         """Recompose structured result rows when the language changed since."""
@@ -3934,10 +4288,11 @@ class ToolCard(ExpandableActionBlock):
         Below the summary, every row is written by
         ``_append_input_body``/``_append_output_body``/``_append_search_body``/
         ``_append_diff_body``/``_append_live_body``, each of which opens with
-        ``"\\n" + " " * OUTPUT_INDENT``. That indent is the card's own layout,
-        and it is the thing standing between a copied stderr and a paste that
-        goes straight into a bug report — or, for a diff, between ``+ added``
-        and something ``git apply`` will not read.
+        ``"\\n" + " " * detail_indent(...)`` — :data:`OUTPUT_INDENT` at the plain
+        spine, plus the fold step the row itself took. That indent is the card's
+        own layout, and it is the thing standing between a copied stderr and a
+        paste that goes straight into a bug report — or, for a diff, between
+        ``+ added`` and something ``git apply`` will not read.
 
         The summary row's field also carries :data:`ROW_INDENT`, the cell that
         keeps the icon off the left wall of the card's own fill. It is layout
@@ -3949,7 +4304,7 @@ class ToolCard(ExpandableActionBlock):
         would eat the first character of the tool's name.
         """
         if index != 0:
-            return OUTPUT_INDENT
+            return detail_indent(self._built_width, self.fold_depth)
         return self._row_indent() + self.ICON_COLS
 
     def _row_indent(self) -> int:
@@ -3963,7 +4318,7 @@ class ToolCard(ExpandableActionBlock):
         over-count eats the first character of the tool's name, an under-count
         pastes a leading space into a bug report.
         """
-        return row_indent(self._built_width)
+        return row_indent(self._built_width, self.fold_depth)
 
     # -- rendering ----------------------------------------------------------
     def refresh_row(self, width: int | None = None) -> None:
@@ -4120,7 +4475,7 @@ class ToolCard(ExpandableActionBlock):
         # the one a parentless build cannot read, so it bakes the floor. Recorded
         # beside the width because `ExpandableActionBlock._layout_moved` reads the
         # pair to decide whether this row still fits the ledger it landed in.
-        self._built_name_col = self._name_col(row_body_width(width))
+        self._built_name_col = self._name_col(row_body_width(width, self.fold_depth))
         moved = self._row_count != self._applied_rows
         self._applied_rows = self._row_count
         was_finalized = self._finalized
@@ -4177,11 +4532,11 @@ class ToolCard(ExpandableActionBlock):
                 # summary and exact revert call are part of the result, not
                 # duplicate input. Keep them visible above the diff, wrapping
                 # each authored line so the backup id cannot be clipped away.
-                line_width = max(1, width - 2 - OUTPUT_INDENT)
+                line_width, indent = self._detail_layout(width)
                 receipt_style = bindings.style("tool.row.chip_settled")
                 for source in self._output:
                     for line in wrap_cells(source, line_width):
-                        row.append("\n" + " " * OUTPUT_INDENT + line, style=receipt_style)
+                        row.append("\n" + indent + line, style=receipt_style)
             self._append_diff_body(row, width)
         elif self._bridge_view is not None and self._state in ("success", "error"):
             self._append_bridge_body(row, width)
@@ -4239,8 +4594,7 @@ class ToolCard(ExpandableActionBlock):
         label_ink = bindings.style("tool.args.label")
         value_ink = bindings.style("tool.args.value")
         secondary = bindings.style("tool.bridge.detail_value")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         headline = _strip_control_sequences(str(view.get("headline") or ""))
         for line in wrap_cells(headline, line_width) if headline else []:
             row.append("\n" + indent, style=dim)
@@ -4336,8 +4690,7 @@ class ToolCard(ExpandableActionBlock):
         dim = bindings.style("tool.live.dim")
         accent = bindings.style("tool.live.header")
         advisory_style = bindings.style("tool.live.advisory")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         # State, then time, then the caveat — read left to right that is "it is
         # running / for this long / and has printed nothing", which is the
         # order the questions are asked in. The caveat last also means it
@@ -4422,8 +4775,7 @@ class ToolCard(ExpandableActionBlock):
         accent = bindings.style("tool.live.header")
         advisory_style = bindings.style("tool.live.advisory")
         danger = bindings.style("tool.output.error")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         view = self._imagegen_live or imagegen_mod.ImagegenLive()
         word = imagegen_mod.imagegen_state_word(self._state, view.state)
         # The queued row already says `queued` in its status cell (`queued_label`),
@@ -4529,8 +4881,7 @@ class ToolCard(ExpandableActionBlock):
         # keeps its dim tier (the \u2298 receipt), so a carried sentence there
         # reads as the record it is, not as a fresh failure.
         ink = bindings.style("tool.output.error") if self._state == "error" else dim
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         note = imagegen_mod.provider_error_note(
             self._imagegen_error, self._imagegen_error_type, "\n".join(self._output)
         )
@@ -4556,8 +4907,8 @@ class ToolCard(ExpandableActionBlock):
         card is claiming failure anyway.)
         """
         dim = bindings.style("tool.output.dim")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        row.append("\n" + " " * OUTPUT_INDENT, style=dim)
+        line_width, indent = self._detail_layout(width)
+        row.append("\n" + indent, style=dim)
         row.append(truncate_cells(text, line_width), style=dim)
 
     def _append_input_body(self, row: Text, width: int) -> None:
@@ -4575,8 +4926,7 @@ class ToolCard(ExpandableActionBlock):
         dim = bindings.style("tool.args.dim")
         label = bindings.style("tool.args.label")
         body = bindings.style("tool.args.value")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         for key, value in self._args.items():
             text = _strip_control_sequences(_argument_text(value))
             if not text:
@@ -4790,7 +5140,7 @@ class ToolCard(ExpandableActionBlock):
         """
         if not self._delivery_failed_reason:
             return ""
-        return f"{send_not_delivered_word()}: {self._delivery_failed_reason}"
+        return _failed_reason_text(send_not_delivered_word(), self._delivery_failed_reason)
 
     def _promoted_lead(self) -> str:
         """The lead line the collapsed row claims, whichever state owns it."""
@@ -5003,8 +5353,7 @@ class ToolCard(ExpandableActionBlock):
         """
         dim = bindings.style("tool.output.dim")
         ink = bindings.style("tool.output.error") if self._state == "error" else dim
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         glyph, lead_ink = self._promoted_paint(ink)
         self._append_reason_body(row, line_width, indent, dim, lead_ink, glyph=glyph)
         self._append_captured_rows(row, line_width, indent, dim, ink)
@@ -5091,8 +5440,7 @@ class ToolCard(ExpandableActionBlock):
         signal = bindings.style("tool.search.url")
         muted = bindings.style("tool.search.snippet")
         dim = bindings.style("tool.search.dim")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         glyph, lead_ink = self._promoted_paint(muted)
         self._append_reason_body(row, line_width, indent, dim, lead_ink, glyph=glyph)
         captured = self._captured_output()
@@ -5103,7 +5451,10 @@ class ToolCard(ExpandableActionBlock):
                 ink = signal
             elif stripped[:1].isdigit() and ". " in stripped:
                 ink = fg
-            elif stripped.startswith(("Provider:", "Sources:")):
+            elif (mark := self._header_marks.get(line)) is not None and mark.kind in (
+                "provider",
+                "sources",
+            ):
                 ink = dim
             else:
                 # See `bindings.BY_ELEMENT["tool.search.snippet"].note`.
@@ -5151,8 +5502,7 @@ class ToolCard(ExpandableActionBlock):
         muted = bindings.style("tool.fetch.snippet")
         dim = bindings.style("tool.fetch.dim")
         danger = bindings.style("tool.fetch.error")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         shown = self._output[:EXPAND_MAX_LINES]
         # ``_absorb_result`` joins the structured rows to the body with one blank
         # separator, so everything before it is header and everything after is
@@ -5174,6 +5524,9 @@ class ToolCard(ExpandableActionBlock):
             # keeps every origin byte on the clip rule unless a branch here has
             # positively identified the line as ours.
             our_note = False
+            # The structured row's recorded kind (header region only: a body
+            # line that happens to equal a header's text is origin content).
+            mark = self._header_marks.get(line) if is_header else None
             if stripped.startswith("⚠ HTTP"):
                 # See `bindings.BY_ELEMENT["tool.fetch.error"].note` (F1). D8: this
                 # classified row IS the card's headline now, so it reflows like the
@@ -5188,12 +5541,14 @@ class ToolCard(ExpandableActionBlock):
             elif is_header and stripped.startswith("⚠ "):
                 ink = danger
                 wrap = True
-            elif stripped.startswith("Fetched:"):
+            elif mark is not None and mark.kind == "fetched":
                 # See `bindings.BY_ELEMENT["tool.fetch.signal"].note` (D3).
-                self._append_fetched_row(row, line, line_width, indent, dim, signal)
+                # Recognised by the row's recorded kind, not its `Fetched:` lead,
+                # so a translated row keeps the treatment.
+                self._append_fetched_row(row, mark, line_width, indent, dim, signal)
                 continue
-            elif stripped.startswith("Rendered:"):
-                self._append_rendered_row(row, line, line_width, indent, dim, signal)
+            elif mark is not None and mark.kind == "rendered":
+                self._append_rendered_row(row, line, line_width, indent, dim, signal, mark.signal)
                 continue
             elif stripped.startswith("Next step:"):
                 ink = signal
@@ -5262,34 +5617,33 @@ class ToolCard(ExpandableActionBlock):
     def _append_fetched_row(
         self,
         row: Text,
-        line: str,
+        mark: _HeaderRow,
         line_width: int,
         indent: str,
         dim: Style,
         signal: Style,
     ) -> None:
-        """Paint the ``Fetched:`` row with its URL(s) in ``signal``, rest dim (D3).
-
-        The row is ``Fetched: <url>[  (final: <url>)][  ·  <meta>]``. URLs are
-        lifted to the anchor colour; the ``Fetched:``/``(final: )`` labels and the
-        ``·``-joined status/ctype/cache metadata stay dim. Tokens are measured
-        against the shared ``line_width`` budget so this row obeys the same width
-        law as every other painted line — once the budget is spent the rest of the
-        row is dropped rather than wrapped, matching the card's one-pass model.
-        """
+        """Paint the two URL fields in signal ink and leave the rest dim (D3)."""
         row.append("\n" + indent, style=dim)
         remaining = line_width
-        # Split on spaces but keep them, so reconstructed spacing matches the
-        # source line exactly; a URL token is any run starting with a scheme.
-        for token in re.split(r"(\s+)", line):
+        offset = 0
+        # Keep the existing width/ellipsis rules, including when punctuation
+        # touches the URL. Whitespace bounds clipping, not which ink is used.
+        for token in re.split(r"(\s+)", mark.text):
             if remaining <= 0 or not token:
                 break
             painted = truncate_cells(token, remaining)
-            if not painted:
-                break
-            ink = signal if token.startswith(("http://", "https://")) else dim
-            row.append(painted, style=ink)
+            cursor = 0
+            for url_start, url_end in mark.url_spans:
+                start = max(0, url_start - offset)
+                end = min(len(painted), url_end - offset)
+                if start < end:
+                    row.append(painted[cursor:start], style=dim)
+                    row.append(painted[start:end], style=signal)
+                    cursor = end
+            row.append(painted[cursor:], style=dim)
             remaining -= cell_len(painted)
+            offset += len(token)
 
     def _append_rendered_row(
         self,
@@ -5299,6 +5653,7 @@ class ToolCard(ExpandableActionBlock):
         indent: str,
         dim: Style,
         signal: Style,
+        clause: str = "",
     ) -> None:
         """Paint the ``Rendered:`` row with its attempt summary in ``signal`` (D9).
 
@@ -5308,11 +5663,12 @@ class ToolCard(ExpandableActionBlock):
         make that findable, so it wears ``signal`` (4.32:1 light / 6.52:1 dark)
         rather than the row's pre-existing ``dim`` (3.32:1 light, below the body
         floor). One rule with D4: the sentence a reader may act on is ``signal``,
-        the metadata recedes. Match is by value (``_split_attempt_clause``), so
-        the clause is found wherever D7 places it in the row.
+        the metadata recedes. Match is by the value the row builder recorded
+        (``_split_attempt_clause``), so the clause is found wherever D7 places it
+        in the row, in any language.
         """
         row.append("\n" + indent, style=dim)
-        head, clause, tail = _split_attempt_clause(line)
+        head, clause, tail = _split_attempt_clause(line, clause)
         remaining = line_width
         for chunk, ink in ((head, dim), (clause, signal), (tail, dim)):
             if not chunk or remaining <= 0:
@@ -5338,8 +5694,7 @@ class ToolCard(ExpandableActionBlock):
         danger = bindings.style("tool.diff.removed")
         muted = bindings.style("tool.diff.hunk")
         dim = bindings.style("tool.diff.context")
-        line_width = max(1, width - 2 - OUTPUT_INDENT)
-        indent = " " * OUTPUT_INDENT
+        line_width, indent = self._detail_layout(width)
         # The `---`/`+++` file headers are dropped: the tool diffs one file's
         # before/after in memory, so difflib emits them NAMELESS (`--- ` /
         # `+++ `) and the path already heads the summary row. Two blank-label
@@ -5537,11 +5892,25 @@ class ToolCard(ExpandableActionBlock):
         # Same threshold and same derivation the copy gutter reads
         # (`_row_indent`), against the width being BUILT rather than the last
         # one built, because this runs before `_built_width` is updated.
-        indent = row_indent(width)
-        # The content box this row is built in — the SAME derivation
+        indent = row_indent(width, self.fold_depth)
+        # The content box the NAME COLUMN is gated on — the SAME derivation
         # `_refresh_row` records the name column against, so the guard's question
         # and the builder's answer cannot be asked of two different widths (R2).
-        width = row_body_width(width)
+        name_width = row_body_width(width, self.fold_depth)
+        # D12: the LEDGER's right edge, not this row's own. A fold row draws from
+        # `indent` and measures its content box off the depth-0 body width, so
+        # every row's right edge — and the status column right-aligned at it —
+        # lands on the same cell at every depth. Measuring the box against the
+        # row's own depth-reduced width walked a revealed row's clock two cells
+        # left per level, so one column of durations painted as three.
+        width = row_body_width(width, 0)
+        # The row is painted FROM `indent` (the fold step) and its right edge is
+        # the ledger's column, so the indent is not free space: every segment that
+        # budgets the summary has to take it off first. It used to be taken off
+        # only after the fact, and a row whose summary hit its cap ended one
+        # cell right of a short row at the same level and two cells right at the
+        # next — the status column walked in steps inside one open fold.
+        avail = max(1, width - indent)
 
         # Status segment (right-aligned), capped at width // 3 (D8) and then
         # hard-clamped so no state can ever push the row past its card.
@@ -5561,7 +5930,7 @@ class ToolCard(ExpandableActionBlock):
         # card and clips the status off-screen.
         icon = tool_icon(self.tool_name)
         label = display_name(self.tool_name)
-        name_budget = width - (2 + status_cells + 2)
+        name_budget = avail - (2 + status_cells + 2)
         if name_budget < 2 and (
             self._state in ("error", "interrupted")
             or self._partial
@@ -5576,7 +5945,7 @@ class ToolCard(ExpandableActionBlock):
             # that makes the row worth reading: WHICH tool failed.
             status_runs = _clamp_runs(self._status_runs(status_cap, terse=True), max(0, width - 3))
             status_cells = sum(cell_len(text) for text, _style in status_runs)
-            name_budget = width - (2 + status_cells + 2)
+            name_budget = avail - (2 + status_cells + 2)
         if name_budget < 2:
             # Too narrow for even a shrunken name: degrade to icon + status
             # so the outcome column survives. This is the last rung.
@@ -5592,7 +5961,7 @@ class ToolCard(ExpandableActionBlock):
                     row.append(text, style=style)
             return row
 
-        name_col = min(self._name_col(width), name_budget)
+        name_col = min(self._name_col(name_width), name_budget)
         name = truncate_cells(label, name_col)
         name = name + " " * max(0, name_col - cell_len(name))
         prefix_cells = 2 + name_col + 1
@@ -5613,7 +5982,7 @@ class ToolCard(ExpandableActionBlock):
         # an inert row left a byte-identical frame.
         slot = ""
         slot_element = "tool.row.slot_offer"
-        remaining = max(0, width - prefix_cells - status_cells - 2)
+        remaining = max(0, avail - prefix_cells - status_cells - 2)
         # The imagegen variant's cancel affordance (see `IMAGE_INTERRUPT_HINT`).
         # It takes the slot ahead of the expand offer while the call can still
         # be stopped — "how do I stop this" is the load-bearing question on a
@@ -5918,7 +6287,7 @@ class ToolCard(ExpandableActionBlock):
                 word = running_label()
                 text = word if not cap or cap >= cell_len(word) else ""
                 return [(text, dim)]
-            text = format_duration(max(0, int(elapsed)))
+            text = format_clock(elapsed)
             return [("  ", dim), (text.rjust(DURATION_COL), dim)]
         core = self._outcome_runs(cap, terse=terse)
         diff = self._diff_runs()
@@ -5973,28 +6342,10 @@ class ToolCard(ExpandableActionBlock):
             # keeps the column aligned and says nothing, which is the truth.
             duration = " " * DURATION_COL
         else:
-            elapsed = self._duration
-            # Sub-second precision where it distinguishes tools, and the SAME
-            # grammar as everything else past a minute: the composing row above
-            # this one says `1m57s`, and `117s` two seconds later on the same
-            # row is the app disagreeing with itself about how it writes a
-            # duration.
-            if elapsed < 0.05:
-                # `<0.1s`, never `0.0s`. Rounding a genuinely fast tool to
-                # `0.0s` reprints the exact string the fabricated-duration bug
-                # produced, which is why the missing-duration report came back
-                # against a tool that had simply returned at once — the reader
-                # cannot tell a real sub-50 ms call from a row whose duration
-                # was lost. Reads as "too fast to measure", and is exactly
-                # DURATION_COL wide so the column still holds.
-                duration = "<0.1s"
-            elif elapsed < 10:
-                duration = f"{elapsed:.1f}s"
-            elif elapsed < 60:
-                duration = f"{elapsed:.0f}s"
-            else:
-                duration = format_duration(elapsed)
-            duration = duration.rjust(DURATION_COL)
+            # The row's own clock is the ledger's one duration grammar — see
+            # :func:`format_clock`, which the fold bar and the By-response foot
+            # also draw, so the three cannot disagree in the same column.
+            duration = format_clock(self._duration).rjust(DURATION_COL)
         if (
             self._state == "success"
             and not self._partial
@@ -6131,7 +6482,9 @@ class ToolCard(ExpandableActionBlock):
                     # cell the finding is about: the 13-cell constant is what the
                     # cap exists to carry, and it fits at every width the row is
                     # drawn at, so the cause is what stops short.
-                    reason = _cap_failed_reason(reason, room)
+                    reason = _cap_failed_reason(
+                        send_not_delivered_word(), self._delivery_failed_reason, room
+                    )
                 elif abbreviates:
                     reason = truncate_cells(reason, room)
                 elif cell_len(reason) > room:

@@ -1,0 +1,20 @@
+{
+  "tui.subagent_composer.actor_you": "Вы",
+  "tui.subagent_composer.note.live": "напишите субагенту · esc вернёт сообщение из очереди",
+  "tui.subagent_composer.note.paused": "на паузе — отправка возобновит этого субагента",
+  "tui.subagent_composer.note.pending": "в очереди до его запуска",
+  "tui.subagent_composer.note.settled": "отправка возобновит этого субагента",
+  "tui.subagent_composer.note.unsupported": "этот рантайм старше сообщений субагентам",
+  "tui.subagent_composer.placeholder": "Напишите {label}…",
+  "tui.subagent_composer.receipt.injected": "сообщение направлено {label} — дойдёт на следующем шаге",
+  "tui.subagent_composer.receipt.paused": "{label} на паузе — отправьте сообщение, чтобы возобновить",
+  "tui.subagent_composer.receipt.queued": "в очереди для {label} до его запуска",
+  "tui.subagent_composer.receipt.resumed": "{label} возобновлён с вашим сообщением",
+  "tui.subagent_composer.refused.child_not_live": "{label} не запущен — нажмите Enter ещё раз, чтобы возобновить",
+  "tui.subagent_composer.refused.generic": "{label} отклонил сообщение: {detail}",
+  "tui.subagent_composer.refused.model": "{label} отклонил смену модели: {detail}",
+  "tui.subagent_composer.model.effort_set": "усилие рассуждения {label}: {effort}",
+  "tui.subagent_composer.model.effort_listing": "усилие рассуждения {label}: {current} — уровни: {levels}",
+  "tui.subagent_composer.model.effort_unavailable": "{label} не поддерживает уровни усилия рассуждения",
+  "tui.subagent_composer.model.switched": "модель {label}: {model}"
+}

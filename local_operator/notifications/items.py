@@ -67,8 +67,40 @@ def open_asks(
     kwargs: dict[str, Any] = {}
     if lapsed_visible_ms is not None:
         kwargs["lapsed_visible_ms"] = lapsed_visible_ms
-    rows = ask_store.index_asks(config_dir, **kwargs)
-    return [row for row in rows if ask_store.is_outstanding(row.get("status"))]
+    rows = ask_store.index_asks(config_dir, include_orphans=True, **kwargs)
+    return [
+        row
+        for row in rows
+        if ask_store.is_outstanding(row.get("status")) and _owner_present_or_gone(config_dir, row)
+    ]
+
+
+def _owner_present_or_gone(config_dir: Path | str, row: Mapping[str, Any]) -> bool:
+    """Keep an ask whose conversation is here, or PROVABLY deleted; drop the rest.
+
+    WHY (orphan-ask review round 1, Q-U1). The index reader used to unlink an
+    entry the moment its session directory was missing, so a deleted
+    conversation's ask left the list (and its detail 404'd) before any surface
+    could label it "Conversation deleted" -- the operator could not tell why a
+    question had vanished. It is now listed, flagged by ``ask_item``, and
+    actionable (Dismiss/Decline settle locally on the answers route) until it is
+    settled or the orphan sweep removes it. A missing directory that is NOT
+    provably gone (a hand-off, a conversation moved to another device) is
+    hidden exactly as before: it is not this device's question to show, and
+    "deleted" would be false. The verdict is the shared ``session_gone``.
+    """
+    from local_operator.asks import store as ask_store
+
+    session_id = str(row.get("session_id") or "")
+    if ask_store.session_dir(Path(config_dir), session_id).is_dir():
+        return True
+    from local_operator.asks.orphans import session_gone
+
+    try:
+        return session_gone(config_dir, session_id)
+    except Exception:  # noqa: BLE001 -- unknown hides it, as before this change
+        logger.debug("notifications: orphan verdict unavailable", exc_info=True)
+        return False
 
 
 def _ask_dismissible(row: Mapping[str, Any]) -> bool:
@@ -99,6 +131,40 @@ def first_question(row: Mapping[str, Any]) -> str:
             if text:
                 return text
     return ""
+
+
+def origin_label(directory: Path) -> str:
+    """The task ``label`` a delegated session's ``origin.json`` records, or ``""``.
+
+    Tolerant like every other reader of that marker (``resume.session_origin``):
+    a truncated or hand-edited file is "no label", never a failed list request.
+    Only HIDDEN origins carry a label; a user session's marker (or its absence)
+    yields ``""`` and the stored title stays the only name.
+    """
+    import json
+
+    try:
+        raw = (directory / "origin.json").read_text(encoding="utf-8", errors="replace")
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    label = payload.get("label")
+    return label.strip() if isinstance(label, str) else ""
+
+
+def is_remote_key(key: str) -> bool:
+    """Whether a ``notify`` row mirrors ANOTHER device's conversation.
+
+    The peer forwarders (``remote_attention``: ``remote-done``/``remote-notice``/
+    ``remote-ask:``; ``remote_park``: ``remote-gate``) file rows under the PEER's
+    session id, which never has a directory on this device. Such a row is not an
+    orphan, so neither the ``conversation_deleted`` flag nor the orphan sweep may
+    judge it by the local ``sessions/`` directory. Every one of those key
+    families starts ``remote-``, and no local writer uses that prefix.
+    """
+    return key.startswith("remote-")
 
 
 class SessionFacts:
@@ -132,12 +198,22 @@ class SessionFacts:
             title = ""
             live = False
             cwd = ""
+            # ``None`` = unknown (the probe raised), never claimed as deleted.
+            exists: bool | None = None
             try:
                 from local_operator.resume import live_runtime_pid, stored_session_title
 
                 directory = self.config_dir / "sessions" / session_id
-                if directory.is_dir():
-                    title = stored_session_title(directory)
+                exists = bool(session_id) and directory.is_dir()
+                if exists:
+                    # A DELEGATED run (subagent, background) never gets a stored
+                    # title: nobody renames it and the first-turn titler is a
+                    # user-session feature. Its origin marker DOES carry the task
+                    # label the parent gave it ("Core relay patch release
+                    # window"), which is the only human name such a row has --
+                    # without it the desktop painted "Untitled conversation" on a
+                    # subagent's ask (operator report, ask a-00ac, 2026-11-24).
+                    title = stored_session_title(directory) or origin_label(directory)
                     # THE WORKSPACE DIRECTORY BELONGS ON THE SESSION BLOCK (R3-1).
                     # Every surface already receives this block, and a row with no
                     # stored title has nothing else to name it but the bare session
@@ -150,7 +226,7 @@ class SessionFacts:
                 live = live_runtime_pid(self.config_dir, session_id) is not None
             except Exception:  # noqa: BLE001 — chrome; the snapshot title stands in
                 logger.debug("notifications: session facts unavailable", exc_info=True)
-            cached = {"title": title, "live": live, "cwd": cwd}
+            cached = {"title": title, "live": live, "cwd": cwd, "exists": exists}
             self._cache[session_id] = cached
         return {
             "id": session_id,
@@ -163,6 +239,37 @@ class SessionFacts:
             # consumer has to disbelieve an empty string.
             **({"cwd": cached["cwd"]} if cached.get("cwd") else {}),
         }
+
+    def deleted(self, session_id: str) -> bool:
+        """Whether this row's owning conversation is PROVABLY gone from this device.
+
+        True only when the directory probe ran and found nothing; an unknown
+        (the probe raised) is not a deletion. Callers must not ask this of a
+        peer-mirrored row (:func:`is_remote_key`): its session never lives here.
+        """
+        from local_operator.asks.orphans import is_conversation_id
+
+        if not is_conversation_id(session_id):
+            # A machine-level row ("") or a fixed pseudo-session
+            # (``network-credentials``) never had a conversation to lose.
+            return False
+        self.get(session_id)
+        cached = self._cache[session_id]
+        if cached.get("exists") is not False:
+            return False
+        if "gone" not in cached:
+            # No directory is not yet a deletion: a conversation mid-hand-off or
+            # MOVED to another device (still in the peer listing this process
+            # holds) is reachable, and saying "deleted" about it would be false.
+            # The same verdict the orphan sweep acts on, so the flag and the
+            # sweep can never disagree.
+            from local_operator.asks.orphans import session_gone
+
+            try:
+                cached["gone"] = session_gone(self.config_dir, session_id)
+            except Exception:  # noqa: BLE001 -- unknown is "not deleted"
+                cached["gone"] = False
+        return bool(cached["gone"])
 
 
 #: Process-wide project snapshot per config dir. WHY: building a
@@ -213,12 +320,16 @@ class SharedProjectRegistry:
     """
 
     def __init__(self, config_dir: Path | str) -> None:
-        from local_operator.projects import ProjectRegistry
+        from local_operator import projects as projects_mod
 
         self.config_dir = Path(config_dir)
         self._projects_dir = self.config_dir / "projects"
+        self._reload_lock = threading.Lock()
+        self._invalidated = False
         dir_mtime = self._dir_mtime()
-        self._registry = ProjectRegistry(self.config_dir)
+        row_sigs = self._scan_row_sigs()
+        self._snapshot_max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
+        self._registry = projects_mod.ProjectRegistry(self.config_dir)
         self._interval = float(getattr(self._registry, "_refresh_interval", 5.0))
         #: ``(rows, dir_mtime_ns taken BEFORE the load, monotonic load time)``,
         #: replaced whole so a reader never sees it torn. The mtime is read
@@ -229,6 +340,7 @@ class SharedProjectRegistry:
             dir_mtime,
             time.monotonic(),
         )
+        self._row_sigs = row_sigs
         self._last_read = time.monotonic()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -246,11 +358,67 @@ class SharedProjectRegistry:
         except OSError:
             return None
 
+    def _scan_row_sigs(self) -> tuple[tuple[str, int, int, int, int], ...]:
+        """Stat signature of every ``projects/*.json`` file without creating anything."""
+        entries: list[tuple[str, int, int, int, int]] = []
+        try:
+            with os.scandir(self._projects_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append(
+                        (name, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+                    )
+        except OSError:
+            return ()
+        entries.sort(key=lambda item: item[0])
+        return tuple(entries)
+
     def _due(self, now: float) -> bool:
+        if self._invalidated:
+            return True
         _rows, dir_mtime, loaded_at = self._snapshot
         if now - loaded_at > self._interval:
             return True
         return self._dir_mtime() != dir_mtime
+
+    def invalidate(self) -> None:
+        """Mark the shared snapshot dirty and wake the background refresher."""
+        self._invalidated = True
+        self._wake.set()
+
+    def registry_for_read(self) -> Any:
+        """Return the warmed ``ProjectRegistry`` after stat-validating against disk.
+
+        Used by ``/v1/desktop/projects*`` routes so warm reads reuse the
+        registry's stat-keyed ``_row_cache`` (zero fresh ``ProjectRegistry``
+        constructions and zero JSON parses for unchanged rows) while still
+        observing both in-process mutations and external CLI/TUI edits
+        (including in-place rewrites that do not bump directory mtime)
+        immediately. Creates nothing when ``projects/`` does not exist.
+        """
+        from local_operator import projects as projects_mod
+
+        now = time.monotonic()
+        self._last_read = now
+        needs_reload = self._invalidated
+        if not needs_reload:
+            current_dir_mtime = self._dir_mtime()
+            if current_dir_mtime != self._snapshot[1]:
+                needs_reload = True
+            elif current_dir_mtime is not None:
+                if int(getattr(projects_mod, "_MAX_ROWS", 0)) != self._snapshot_max_rows:
+                    needs_reload = True
+                elif self._scan_row_sigs() != self._row_sigs:
+                    needs_reload = True
+        if needs_reload:
+            self._reload()
+        return self._registry
 
     def projects_for_session(self, session_id: str) -> list[Any]:
         """The snapshot's rows linked to ``session_id`` — never a scan.
@@ -270,12 +438,28 @@ class SharedProjectRegistry:
         )
 
     def _reload(self) -> None:
-        dir_mtime = self._dir_mtime()
-        # ``refresh`` is the registry's forced reload; its stat-keyed row cache
-        # re-parses only files whose (mtime, ctime, size, inode) moved.
-        self._registry.refresh()
-        self._snapshot = (tuple(self._registry.list_projects()), dir_mtime, time.monotonic())
-        self.refreshes += 1
+        from local_operator import projects as projects_mod
+
+        with self._reload_lock:
+            # Clear the invalidation flag BEFORE reading disk so a concurrent
+            # mutation arriving mid-reload re-sets it and triggers a follow-up
+            # refresh rather than being lost.
+            self._invalidated = False
+            dir_mtime = self._dir_mtime()
+            row_sigs = self._scan_row_sigs()
+            max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
+            try:
+                # ``refresh`` is the registry's forced reload; its stat-keyed
+                # row cache re-parses only files whose (mtime, ctime, size,
+                # inode) moved.
+                self._registry.refresh()
+            except Exception:
+                self._invalidated = True
+                raise
+            self._snapshot = (tuple(self._registry.list_projects()), dir_mtime, time.monotonic())
+            self._row_sigs = row_sigs
+            self._snapshot_max_rows = max_rows
+            self.refreshes += 1
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -323,6 +507,18 @@ def shared_project_registry(config_dir: Path | str) -> SharedProjectRegistry:
                 _SHARED_REGISTRIES.pop(next(iter(_SHARED_REGISTRIES))).close()
             _SHARED_REGISTRIES[key] = entry
         return entry
+
+
+def invalidate_shared_project_registry(config_dir: Path | str) -> None:
+    """Invalidate ``config_dir``'s cached shared project registry if present.
+
+    Does not construct a registry when none is cached for ``config_dir``.
+    """
+    key = str(Path(config_dir))
+    with _SHARED_REGISTRIES_LOCK:
+        entry = _SHARED_REGISTRIES.get(key)
+    if entry is not None:
+        entry.invalidate()
 
 
 def warm_shared_project_registry(config_dir: Path | str) -> threading.Thread:
@@ -424,6 +620,15 @@ def notify_item(
         "projects": projects.get(session_id),
         "ask": None,
         "actions": {"dismiss": not dismissed, "answer": False, "read": True},
+        # ADDED KEY, present only when true (shared wire contract with the
+        # desktop UI): the row's conversation no longer exists on this device,
+        # so the renderer says "conversation deleted" instead of offering a link
+        # to nowhere. A peer-mirrored row is never judged by the local store.
+        **(
+            {"conversation_deleted": True}
+            if not is_remote_key(str(row.get("key") or "")) and sessions.deleted(session_id)
+            else {}
+        ),
     }
 
 
@@ -492,6 +697,12 @@ def ask_item(
         },
         # The reel never dismisses an open ask (§2.3); it offers Answer.
         "actions": {"dismiss": False, "answer": True, "read": True},
+        # Same contract as ``notify_item``. Set on a provably deleted
+        # conversation's ask, which ``open_asks`` keeps listing until it is
+        # settled or swept (round 1, Q-U1): its Dismiss/Decline settle locally
+        # on the answers route, and a plain answer is refused
+        # ``conversation_deleted``.
+        **({"conversation_deleted": True} if sessions.deleted(session_id) else {}),
     }
 
 
@@ -525,6 +736,7 @@ def waiting_items(
     session_id: str | None = None,
     lapsed_visible_ms: int | None = None,
     asks: Sequence[Mapping[str, Any]] | None = None,
+    marks: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Every open ask as an item, newest first (not paged: §2.1).
 
@@ -537,15 +749,24 @@ def waiting_items(
     )
     if session_id:
         rows = [row for row in rows if str(row.get("session_id") or "") == session_id]
-    refs = [ask_ref(str(r.get("session_id") or ""), str(r.get("ask_id") or "")) for r in rows]
-    marks = store.ref_states(refs)
+    if marks is None:
+        refs = [ask_ref(str(r.get("session_id") or ""), str(r.get("ask_id") or "")) for r in rows]
+        marks = store.ref_states(refs)
     return [ask_item(row, marks, sessions, projects) for row in rows]
 
 
-def _waiting_counts(rows: Sequence[Mapping[str, Any]], store: NotificationStore) -> tuple[int, int]:
+def _waiting_counts_with_marks(
+    rows: Sequence[Mapping[str, Any]], store: NotificationStore
+) -> tuple[int, int, dict[str, dict[str, Any]]]:
     refs = [ask_ref(str(r.get("session_id") or ""), str(r.get("ask_id") or "")) for r in rows]
     marks = store.ref_states(refs)
-    return len(refs), sum(1 for ref in refs if (marks.get(ref) or {}).get("read_at") is None)
+    unread = sum(1 for ref in refs if (marks.get(ref) or {}).get("read_at") is None)
+    return len(refs), unread, marks
+
+
+def _waiting_counts(rows: Sequence[Mapping[str, Any]], store: NotificationStore) -> tuple[int, int]:
+    total, unread, _marks = _waiting_counts_with_marks(rows, store)
+    return total, unread
 
 
 def unread_waiting_count(config_dir: Path | str, store: NotificationStore) -> int:
@@ -566,10 +787,19 @@ def counts(
     second index read in the same request.
     """
     store = store or NotificationStore(config_dir)
-    unread, high_water = store.counts()
-    waiting, waiting_unread = _waiting_counts(
-        asks if asks is not None else open_asks(config_dir), store
-    )
+    rows = list(asks) if asks is not None else open_asks(config_dir)
+    refs = [ask_ref(str(r.get("session_id") or ""), str(r.get("ask_id") or "")) for r in rows]
+    if isinstance(store, NotificationStore):
+        unread, high_water, marks = store.counts_and_ref_states(refs)
+    else:
+        combined: Any = getattr(store, "counts_and_ref_states", None)
+        if callable(combined):
+            unread, high_water, marks = combined(refs)
+        else:
+            unread, high_water = store.counts()
+            marks = store.ref_states(refs)
+    waiting = len(refs)
+    waiting_unread = sum(1 for ref in refs if (marks.get(ref) or {}).get("read_at") is None)
     return {
         "unread_count": unread,
         "waiting_count": waiting,
@@ -644,7 +874,7 @@ def list_page(
     # ONE open-asks read per request: the badge figures and the waiting group
     # below are both derived from it (it used to be read twice per page one).
     asks = open_asks(config_dir, lapsed_visible_ms=lapsed_visible_ms)
-    waiting_count, waiting_unread = _waiting_counts(asks, store)
+    waiting_count, waiting_unread, ask_marks = _waiting_counts_with_marks(asks, store)
     answer: dict[str, Any] = {
         "items": items,
         "next_cursor": next_cursor,
@@ -671,6 +901,7 @@ def list_page(
             session_id=session_id,
             lapsed_visible_ms=lapsed_visible_ms,
             asks=asks,
+            marks=ask_marks,
         )
         if priority and priority != ASK_PRIORITY:
             waiting = []

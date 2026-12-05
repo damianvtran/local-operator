@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import json
 import threading
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -697,10 +698,27 @@ def test_only_the_desktop_route_reaches_the_batch_decide() -> None:
         "local_operator.team_bridge.approvals",
         "local_operator.team_bridge.decide.decide_batch_from_human_selection",
     )
+    needles = ("approvals", "decide_batch_from_human_selection")
+
+    def _may_import_forbidden(path: Path) -> bool:
+        # Sound prefilter: any absolute or relative import resolving to `forbidden`
+        # must either mention `approvals` / `decide_batch_from_human_selection` in
+        # raw/NFKC source or live beneath a `team_bridge/approvals/` subpackage.
+        if "approvals" in path.parts:
+            return True
+        source = path.read_text(encoding="utf-8")
+        if any(tok in source for tok in needles):
+            return True
+        if source.isascii():
+            return False
+        normalized = unicodedata.normalize("NFKC", source)
+        return any(tok in normalized for tok in needles)
+
     offenders = sorted(
         str(path.relative_to(package))
         for path in package.rglob("*.py")
         if path not in allowed
+        and _may_import_forbidden(path)
         and any(name.startswith(forbidden) for name in _imports(path, package))
     )
     assert offenders == []

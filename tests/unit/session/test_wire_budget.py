@@ -1962,3 +1962,235 @@ async def test_a_resumed_session_replays_the_document_and_degrades_it_again(tmp_
     assert second.statuses.count(400) <= 1, second.statuses
     assert second.statuses[-1] == 200, second.statuses
     await resumed.dispose()
+
+
+@pytest.mark.asyncio
+async def test_openrouter_404_multimodal_sheds_frames_while_text_only_degrades_document(tmp_path):
+    """MINOR-2: Multimodal OpenRouter 404 routing exhaustion (Image + Context Length)
+    must tighten the wire budget to shed old frames, whereas pure text+document
+    OpenRouter 404 (Context Length without Image Support) must fall through to
+    ``_degrade_largest_document_for_context`` without flipping ``_images_rejected``."""
+    multimodal_err = str(
+        ProviderError(
+            404,
+            "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint "
+            "was removed during routing: Filter by Image Support removed 1 endpoint; "
+            "Filter by Context Length removed 3 endpoints",
+        )
+    )
+    text_only_err = str(
+        ProviderError(
+            404,
+            "No endpoints found for anthropic/claude-sonnet-4-6. Every candidate endpoint "
+            "was removed during routing: Filter by Context Length removed all",
+        )
+    )
+
+    # 1) Multimodal session: wire budget tightens and images stay enabled.
+    mm_session = make_session(tmp_path / "mm", ScriptedOk())
+    await mm_session.seed_history(_frames(42))
+    assert await mm_session._recover_if_request_too_large(multimodal_err) is True
+    assert mm_session._wire_budget_override is not None
+    assert mm_session._wire_budget_override < 24_000_000
+    assert mm_session._images_rejected is False
+    await mm_session.dispose()
+
+    # 2) Text-only session with oversized CSV: degrades document, never flips _images_rejected.
+    doc_session = _window_session(tmp_path / "doc", 128_000, ScriptedOk())
+    await doc_session.seed_history(
+        [
+            Message(role="user", content=[_text_document("huge.csv", 300_000)]),
+            Message.assistant("ok"),
+        ]
+    )
+    assert await doc_session._recover_if_request_too_large(text_only_err) is True
+    assert _live_documents(doc_session) == []
+    assert doc_session._images_rejected is False
+    assert doc_session._wire_budget_override is None
+    await doc_session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Provider-reported 413 byte-limit parsing and direct wire-budget snapping
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("error_text", "expected"),
+    [
+        # Bytes (plain and thousands-grouped)
+        (
+            "invalid request (HTTP 413): Request exceeds the maximum size of 8388608 bytes",
+            8_388_608,
+        ),
+        ("HTTP 413: body limit of 8388608 bytes exceeded", 8_388_608),
+        ("Request payload exceeds 10485760 bytes", 10_485_760),
+        ("Request exceeds maximum size of 8,388,608 bytes.", 8_388_608),
+        # Binary units (KiB / MiB / GiB)
+        ("invalid request (HTTP 413): Request body exceeds the 8 MiB limit", 8 * 1024 * 1024),
+        ("HTTP 413: max body size 16 MiB", 16 * 1024 * 1024),
+        ("HTTP 413: limit of 512 KiB", 512 * 1024),
+        ("HTTP 413: limit of 64 KiB", 65_536),
+        ("HTTP 413: limit of 1024 MiB", 1_073_741_824),
+        ("Request entity too large (12 MiB body limit)", 12 * 1024 * 1024),
+        # Decimal units (KB / MB)
+        ("invalid request (HTTP 413): payload exceeds 10 MB", 10_000_000),
+        ("Request entity too large; limit: 4.5 MB", 4_500_000),
+        ("max payload size 500 KB", 500_000),
+        # Both observed request size and ceiling present -> extracts the ceiling
+        ("Request body of 15 MiB exceeds the 8 MiB limit", 8 * 1024 * 1024),
+        ("Payload exceeds the 8 MiB limit (received 12 MiB)", 8 * 1024 * 1024),
+    ],
+)
+def test_parse_provider_request_byte_limit_valid(error_text: str, expected: int) -> None:
+    from local_operator.session.session import _parse_provider_request_byte_limit
+
+    assert _parse_provider_request_byte_limit(error_text) == expected
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "",
+        "invalid request (HTTP 413): Request exceeds the maximum size",
+        "Processed 10 MB in 2 seconds",
+        "Downloaded 8 MiB from upstream",
+        "Uploaded file report.txt is 10 MB",
+        "HTTP 413 error id 10485760",
+        "invalid request (HTTP 400): context length exceeds 128000 tokens",
+        "HTTP 413: limit of 10 MBps",
+        "HTTP 413: limit of -8 MiB",
+        "HTTP 413: limit of 1.2.3 MB",
+        # Outside plausible [64 KiB, 1 GiB] bounds
+        "HTTP 413: limit of 0 bytes",
+        "HTTP 413: limit of 65535 bytes",
+        "HTTP 413: limit of 63 KiB",
+        "HTTP 413: limit of 1025 MiB",
+        "HTTP 413: limit of 2000 MB",
+        "HTTP 413: limit of 2 GiB",
+    ],
+)
+def test_parse_provider_request_byte_limit_rejects_noise_and_absurd_values(error_text: str) -> None:
+    from local_operator.session.session import _parse_provider_request_byte_limit
+
+    assert _parse_provider_request_byte_limit(error_text) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_msg", "expected_override"),
+    [
+        # 8,388,608 bytes -> 90% = 7,549,747 (snaps below 25% ratchet of 18,000,000)
+        ("Request exceeds the maximum size of 8388608 bytes", int(8_388_608 * 0.90)),
+        # 8 MiB -> 90% = 7,549,747
+        ("Request body exceeds the 8 MiB limit", int(8 * 1024 * 1024 * 0.90)),
+        # 10 MB -> 90% = 9,000,000
+        ("Payload exceeds 10 MB", int(10_000_000 * 0.90)),
+        # No limit reported -> standard 25% ratchet from 24,000,000 -> 18,000,000
+        ("Request exceeds the maximum size", 18_000_000),
+        # Unrelated number without ceiling context -> ignored, falls back to 25% ratchet
+        ("Request exceeds the maximum size (trace 10 MB)", 18_000_000),
+    ],
+)
+async def test_recover_if_request_too_large_snaps_to_reported_limit(
+    tmp_path, error_msg: str, expected_override: int
+) -> None:
+    session = make_session(tmp_path, ScriptedOk())
+    await session.seed_history(_frames(42))
+    notices: list[str] = []
+    session.subscribe(lambda e: notices.append(e.text) if isinstance(e, NoticeEvent) else None)
+
+    handled = await session._recover_if_request_too_large(ProviderError(413, error_msg))
+
+    assert handled is True
+    assert session._wire_budget_override == expected_override
+    assert session._images_rejected is False
+    assert len(notices) == 1
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recover_if_request_too_large_repeat_413_at_snapped_limit_still_ratchets(
+    tmp_path,
+) -> None:
+    """If framing overhead trips a second 413 with the same 8 MiB limit after
+    snapping, ``min(ratcheted, snapped)`` ensures strict progress instead of wedging."""
+    session = make_session(tmp_path, ScriptedOk())
+    await session.seed_history(_frames(42))
+    err = ProviderError(413, "Request body exceeds the 8 MiB limit")
+
+    assert await session._recover_if_request_too_large(err) is True
+    first = session._wire_budget_override
+    assert first is not None
+    assert first == int(8 * 1024 * 1024 * 0.90)
+
+    assert await session._recover_if_request_too_large(err) is True
+    second = session._wire_budget_override
+    assert second is not None
+    assert second == int(first * 0.75)
+    assert second < first
+    assert session._images_rejected is False
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recover_if_request_too_large_clamps_low_reported_limit_to_floor_then_degrades(
+    tmp_path,
+) -> None:
+    """A provider reporting a limit below ``_WIRE_BUDGET_FLOOR`` snaps to the
+    floor on the first refusal and hands over to sticky image degrade on the next."""
+    from local_operator.session.session import _WIRE_BUDGET_FLOOR
+
+    session = make_session(tmp_path, ScriptedOk())
+    await session.seed_history(_frames(42))
+    err = ProviderError(413, "Request body exceeds the 2 MiB limit")
+
+    # First 413 snaps straight down to the floor (instead of taking 7 ratchet turns).
+    assert await session._recover_if_request_too_large(err) is True
+    assert session._wire_budget_override == _WIRE_BUDGET_FLOOR
+    assert session._images_rejected is False
+
+    # Next 413 at the floor triggers the terminal sticky image degrade.
+    assert await session._recover_if_request_too_large(err) is True
+    assert session._images_rejected is True
+    await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_provider_8mib_413_converges_on_next_turn_in_one_shot(tmp_path) -> None:
+    """End-to-end: a provider with an 8 MiB cap announcing ``8388608 bytes``
+    recovers on the very next turn with only a single refusal."""
+    cap = 8 * 1024 * 1024
+
+    class ExplicitCapStream:
+        def __init__(self) -> None:
+            self.requests: list[ChatRequest] = []
+            self.refusals = 0
+
+        def __call__(self, request: ChatRequest, signal: AbortSignal | None):
+            self.requests.append(request)
+            too_big = _request_bytes(request) > cap
+            if too_big:
+                self.refusals += 1
+
+            async def gen():
+                if too_big:
+                    raise ProviderError(413, f"Request exceeds the maximum size of {cap} bytes")
+                yield StreamTextDelta(delta="ok")
+                yield StreamEndEvent(stop_reason="endTurn")
+
+            return gen()
+
+    stream = ExplicitCapStream()
+    session = make_session(tmp_path, stream)
+    await session.seed_history(_frames(42))
+
+    await session.prompt("turn 1")
+    assert stream.refusals == 1
+    assert session._wire_budget_override == int(cap * 0.90)
+
+    await session.prompt("turn 2")
+    assert stream.refusals == 1
+    assert _request_bytes(stream.requests[-1]) <= cap
+    assert session._images_rejected is False
+    await session.dispose()

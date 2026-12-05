@@ -737,3 +737,54 @@ def test_traceback_block_excludes_an_unjoined_earlier_traceback() -> None:
     text = f"{_TB}\nQUOTED\nunrelated output\n{_TB}\nLAST\n"
     out = xplat_probe._traceback_block(text)
     assert "LAST" in out and "QUOTED" not in out
+
+
+def test_parallel_jobs_preserve_canonical_probe_order_and_isolated_sandboxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--jobs N` runs probes concurrently in distinct HOME subdirs and preserves order."""
+    seen_homes: dict[str, str] = {}
+
+    def probe_slow(env: dict[str, str]) -> xplat_probe.Result:
+        time.sleep(0.05)
+        seen_homes["slow"] = env["HOME"]
+        return xplat_probe.Result("fake.slow", "PASS", "ok")
+
+    def probe_fast(env: dict[str, str]) -> xplat_probe.Result:
+        seen_homes["fast"] = env["HOME"]
+        return xplat_probe.Result("fake.fast", "PASS", "ok")
+
+    monkeypatch.setattr(xplat_probe, "_sandbox_root", lambda: tmp_path)
+    monkeypatch.setattr(xplat_probe, "PROBES", (probe_slow, probe_fast))
+    target = tmp_path / "matrix.json"
+    rc = xplat_probe.main(["--jobs", "2", "--json", str(target), "--keep"])
+    assert rc == 0
+    payload = json.loads(target.read_text(encoding="utf-8"))
+    assert [r["name"] for r in payload["results"]] == ["fake.slow", "fake.fast"]
+    assert seen_homes["slow"] != seen_homes["fast"]
+    assert payload["counts"] == {"PASS": 2}
+
+
+def test_static_posix_attribute_prefilter_catches_multiline_and_escaped_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard: multiline `os\\n.getuid()` and `os.\\nkill(pid, 0)` never evade scan."""
+    pkg = tmp_path / "local_operator"
+    pkg.mkdir()
+    (pkg / "sample.py").write_text(
+        "import os\n"
+        "def f(pid):\n"
+        "    uid = (\n"
+        "        os\n"
+        "        .getuid()\n"
+        "    )\n"
+        "    os.\\\n"
+        "        kill(pid, 0)\n"
+        "    return uid\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(xplat_probe, "REPO", tmp_path)
+    res = xplat_probe.probe_static_posix_attributes({})
+    assert res.status == "FAIL", res
+    fatals = "\n".join(res.extra["fatal"])
+    assert "os.getuid" in fatals and "os.kill(pid, 0)" in fatals

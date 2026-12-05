@@ -39,6 +39,7 @@ by name.
 from __future__ import annotations
 
 import ast
+import functools
 from collections import Counter
 from pathlib import Path
 
@@ -205,9 +206,37 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "ask_dismiss closed-set operator token (cold + dial arms), never rendered",
     ),
-    ("local_operator/session/runtime/server.py", "RuntimeServer._dispatch", "reason"): (
+    # The Guard relay twin's consent card (L2d, ``mobile/guard_relay.consent_card``): the
+    # ``str()`` normalises the queued prompt's reason TOKEN (``new_org`` | ``widened`` | ...,
+    # the closed set ``guard.consent`` writes on THIS device) into the ``GuardConsentCard``
+    # wire field. It is NOT a mesh peer's relay reason, so ``peer_reason_words`` would be the
+    # wrong vocabulary and would corrupt the very token the phone keys its copy on ("widened"
+    # picks the "Keep current" / "Share the new items" buttons). The phone says it in words
+    # (as the desktop's ``guard_view._REASON`` does); the host sends only the token.
+    ("local_operator/mobile/guard_relay.py", "consent_card", "reason"): (
         1,
-        "ask_dismiss closed-set operator token forwarded to the session, never rendered",
+        "the local guard prompt's closed reason token on the card's wire field, never rendered raw",
+    ),
+    # Two reads. (1) ``ask_dismiss``'s closed-set operator token. (2) ``child_pause``'s
+    # ``reason`` (docs/SUBAGENT_COMPOSER.md §3.3): the OPERATOR's own free-text note
+    # for pausing a subagent, coerced in transit and handed to
+    # ``SubagentComms.operator_pause`` → ``begin_stop``, which caps it into the job
+    # record's ``ended_reason`` exactly as a routed ``/jobs cancel`` reason is. It is
+    # this device's operator prose about this device's child, never a peer's token;
+    # the ack the surface renders is the handle's own ``detail`` ("paused").
+    ("local_operator/session/runtime/server.py", "RuntimeServer._dispatch", "reason"): (
+        2,
+        "ask_dismiss closed-set token, and child_pause's operator-typed stop note stamped "
+        "on the job record; neither is a peer code rendered raw",
+    ),
+    # The composer family's ack fold (``child_input``/``child_set_model``/``child_pause``):
+    # ``detail`` is the sentence ``SubagentComms`` itself wrote for the outcome ("queued
+    # behind the current step", "model switched", "paused") — this project's own prose,
+    # of the same kind the other ack arms pass as ``AckDetail.detail``; the machine
+    # fields (``job_id``/``outcome``/``resumed_from``) ride beside it, untouched.
+    ("local_operator/session/runtime/server.py", "_child_ack", "detail"): (
+        1,
+        "the handle's own outcome sentence folded into the ack frame, not a peer code",
     ),
     # The same ``ask_dismiss`` token, read once more with the SAME ``str(... or "")``
     # coercion the ``_dispatch`` arm forwards with, so the app-signature attestation
@@ -323,6 +352,13 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     ("local_operator/update.py", "_rolling_receipt", "reason"): (
         1,
         "a local DaemonStatus.reason, quoted in central_services_incomplete_reason",
+    ),
+    #   * ``_broker_roll_refresh`` — this device's own secret-broker roll outcome
+    #     (``secrets.roll.RollResult.reason``, a sentence authored for the reader,
+    #     never a peer token), folded into the failed step's detail.
+    ("local_operator/update.py", "_broker_roll_refresh", "reason"): (
+        1,
+        "this device's own broker-roll sentence (secrets.roll), never a mesh token",
     ),
     # Assigned to the payload's ``code`` key, not to a line: the human half of that
     # refusal is ``message``.
@@ -597,12 +633,6 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "an older node's custom-instructions conflict sentence, quoted when it sent no code",
     ),
-    # The move notice quotes the instructions report's own sentence (a withheld or
-    # refused revision) when only the instructions failed to refresh (R1-4).
-    ("local_operator/network/mobility.py", "_push_move_definitions", "reason"): (
-        1,
-        "the push report's custom-instructions sentence, relayed onto the move receipt",
-    ),
     # The mobility slice's wire transport reads the ACK'S ``detail`` key - the
     # envelope field itself, never rendered to anyone: what a surface renders is the
     # ``message`` INSIDE it, and the codes beside it are what a front end branches on.
@@ -668,9 +698,27 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "the relay's own sentence for the engage, rendered verbatim as the receipt",
     ),
-    ("local_operator/tools/builtin.py", "_sessions_stop_mesh", "detail"): (
+    # The idle-only remote stop: ``detail`` is the OWNER's ``StopOutcome.line``,
+    # the English fallback ``_sessions_receipt`` uses only when no keyed receipt
+    # matches the owner's ``method``/``reason``; ``reason`` is the owner's closed
+    # token (busy/wake/old_owner/unanswered) that picks that keyed receipt. The
+    # CLI's ``--stop-if-idle`` human line picks the same keyed sentence from
+    # ``reason`` (UX round 1 U5) and prints the owner's sentence otherwise.
+    ("local_operator/tools/builtin.py", "_sessions_stop_peer_idle", "detail"): (
         1,
-        "the stop ladder's own outcome sentence, rendered verbatim as the receipt",
+        "the owner's own idle-only stop sentence, the fallback when no keyed receipt matches",
+    ),
+    ("local_operator/tools/builtin.py", "_sessions_stop_peer_idle", "reason"): (
+        1,
+        "the owner's closed refusal token, which only selects a keyed wire.sessions receipt",
+    ),
+    ("local_operator/network/cli.py", "_stop_if_idle_line", "detail"): (
+        1,
+        "the owner's own idle-only stop sentence, the fallback when no keyed receipt matches",
+    ),
+    ("local_operator/network/cli.py", "_stop_if_idle_line", "reason"): (
+        1,
+        "the owner's closed refusal token, which only selects a keyed wire.sessions receipt",
     ),
     # The readiness report's own sentences. Capability rows are COMPOSED as prose in
     # ``readiness.py`` (the machine token rides ``code``, which no surface here
@@ -837,6 +885,15 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "the peer's own sentences, carried as declared reply fields",
     ),
+    # The desktop composer's ``POST …/children/{id}/messages`` reply (``ChildMessageReceipt``)
+    # carries the owner runtime's own ``detail`` sentence for the admitted message
+    # beside the typed fields the client branches on (``outcome``/``job_id``), the
+    # same shape ``create_session`` declares two rows up. Prose written by this
+    # project's ``SubagentComms`` on the owner, not a glossable token.
+    ("local_operator/server/routes/desktop_sessions.py", "child_message", "detail"): (
+        1,
+        "the owner runtime's own admission sentence, carried as a declared reply field",
+    ),
     # Carried into ``SessionRow.unreachable_reason`` / ``UnansweredPeer.reason``. Both
     # readers are glossed or hidden by design: the sidebar tooltip goes through
     # ``peer_reason_words``, and nothing else paints a reason — the heading-only
@@ -893,9 +950,32 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # prefixed ``refused:`` into the ``why`` of a COMPACTION_IDLE_DECLINED_TYPE
     # transcript record. That record is anti-thrash bookkeeping no surface reads
     # back or renders, and the token never came from a peer.
+    # Lost-owner recovery's "was this a build refresh?" test: ``record.reason`` is
+    # this device's OWN ``runtime-exit.json`` reason (``journal.write_exit_record``,
+    # written by the refresh exits in ``process.py``), read only for local
+    # placements. The ``str()`` coercion feeds ``.startswith("retiring")`` and the
+    # function returns a bool; the raw value never reaches text or a peer.
+    (
+        "local_operator/session/attached.py",
+        "AttachedSession._lost_owner_retired_for_refresh",
+        "reason",
+    ): (
+        1,
+        "the local exit record's own reason, prefix-tested into a bool, never rendered",
+    ),
     ("local_operator/session/session.py", "Session._run_idle_compaction", "reason"): (
         1,
         "the session's own compaction refusal token, journalled as bookkeeping, never rendered",
+    ),
+    # Economic compaction's two decline paths mirror the idle journal above:
+    # the planner's refusal and the economic gate's recheck verdict are LOCAL
+    # machine tokens, prefixed into ``why`` by _journal_economic_decline. It
+    # appends COMPACTION_ECONOMIC_DECLINED_TYPE as a custom bookkeeping record,
+    # not a message; _economic_declined_at reads only marker_id/context_tokens
+    # for growth gating. Neither token is rendered as a human explanation.
+    ("local_operator/session/session.py", "Session._maybe_economic_compact", "reason"): (
+        2,
+        "local planner/gate refusal tokens journalled for economic growth gating, never rendered",
     ),
     # A node site card's signed decision the browser bridge refused: ``reason`` is
     # the bridge's machine refusal code (``unsigned_decision``/``no_approver``/
@@ -1152,8 +1232,9 @@ def _exception_names(tree: ast.AST) -> set[str]:
     }
 
 
-def _raw_reads() -> tuple[Counter[tuple[str, str, str]], int, int]:
-    """``(undeclared-or-declared raw reads, mesh modules seen, reads glossed)``."""
+@functools.lru_cache(maxsize=1)
+def _raw_reads_cached() -> tuple[tuple[tuple[tuple[str, str, str], int], ...], int, int]:
+    """Run the immutable mesh-tree AST walk once per module across both tests."""
     found: Counter[tuple[str, str, str]] = Counter()
     glossed = 0
     modules = 0
@@ -1186,7 +1267,13 @@ def _raw_reads() -> tuple[Counter[tuple[str, str, str]], int, int]:
                 # reason field this project writes.
                 continue
             found[(relative, enclosing.get(id(node), "<module>"), field)] += 1
-    return found, modules, glossed
+    return tuple(found.items()), modules, glossed
+
+
+def _raw_reads() -> tuple[Counter[tuple[str, str, str]], int, int]:
+    """``(undeclared-or-declared raw reads, mesh modules seen, reads glossed)``."""
+    items, modules, glossed = _raw_reads_cached()
+    return Counter(dict(items)), modules, glossed
 
 
 def test_every_reason_read_on_a_mesh_surface_is_glossed_or_declared() -> None:

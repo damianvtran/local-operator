@@ -96,6 +96,7 @@ def _entry_owners() -> dict[str, str]:
     )
     from local_operator.session.temporary import MARK_NAME as TEMPORARY_MARK_NAME
     from local_operator.session_lease import LEASE_NAME, MIRROR_NAME, RECOVERY_LOCK_NAME
+    from local_operator.team_bridge.card_projection import EXCERPT_MEMO_NAME
     from local_operator.tools.eval import KERNEL_MARKER_NAME
     from local_operator.wakes.lock import WAKE_LOCK_NAME
 
@@ -143,6 +144,10 @@ def _entry_owners() -> dict[str, str]:
         # The eval kernel's restart marker (``tools.eval``): carried so a moved
         # session's first cell still learns its namespace was left behind.
         KERNEL_MARKER_NAME: "local_operator.tools.eval",
+        # The Team Bridge excerpt memo: excluded (device-local digests into this
+        # device's display-body store); listed so the round-trip test proves it
+        # does NOT arrive.
+        EXCERPT_MEMO_NAME: "team_bridge.card_projection",
         # The pending-voice markers (``session.channel_spend``): copied, so a
         # session moved while a voice charge is still unfoled arrives with the
         # fact the published object states (sync.COPY_SET_NAMES's comment has
@@ -301,6 +306,13 @@ _PATH_SHAPED = re.compile(r"^(?!\.\.?(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.\.?(?:/|$))
 #: the way the import list was. Every module with at least one candidate appears here, so
 #: "a module I did not think about" is itself a failing state.
 _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
+    "local_operator/team_bridge/rename_audit.py": (
+        1,
+        "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') is the owner's "
+        "config-level audit under <config>/team_bridge/, not a session-directory "
+        "entry. It records this host's owner-acting attempts and must not travel "
+        "as session data; session copying does not copy the owner's account audit.",
+    ),
     "local_operator/network/nat64.py": (
         1,
         "``_DISCOVERY_NAME`` ('ipv4only.arpa') is the RFC 7050 DNS discovery hostname "
@@ -308,10 +320,42 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "It is never an entry of a session directory, so nothing under this name "
         "belongs in the session copy set.",
     ),
+    "local_operator/team_bridge/responders/pinned_credentials.py": (
+        2,
+        "``RESPONDER_ROLE_NAME`` ('radient-responder-readonly') is an IAM role name and "
+        "``SOURCE_PROFILE`` ('radient-prod-admin') an AWS CLI profile name: identifiers "
+        "the pinned STS resolver passes to AWS, never files or session-directory entries.",
+    ),
+    "local_operator/team_bridge/responders/jail.py": (
+        1,
+        "``CA_BUNDLE_NAME`` ('ca-bundle.crt') names a file INSIDE a responder run's own "
+        "home, never a direct entry of a session directory. The file is a per-run copy "
+        "of the public system trust store, rewritten by ``prepare_home`` for every run, "
+        "so it must not travel with a session.",
+    ),
+    "local_operator/providers/clients.py": (
+        1,
+        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') is a key in the "
+        "provider's native replay JSON embedded in the transcript, not a separate "
+        "session path. Copying the transcript already carries it.",
+    ),
     "local_operator/session/row_clip.py": (
         1,
         "``_REF_PREFIX`` ('r1') is the version tag of an opaque history-row ref "
         "(``row_ref``), a wire token, never a session-directory entry.",
+    ),
+    "local_operator/tools/integrations_tool.py": (
+        1,
+        "``TOOL_NAME`` ('integrations') identifies the registered provisioning tool, "
+        "not a session-directory entry. Its consent records live in the existing "
+        "ask queue, which already travels; credentials stay in the device secret store.",
+    ),
+    "local_operator/tools/guard_tool.py": (
+        1,
+        "``TOOL_NAME`` ('guard') identifies the registered Radient Guard tool, not a "
+        "session-directory entry. Guard's state lives in the config root "
+        "(``<config>/guard/``: the consent queue and report drafts), per install, and "
+        "must never travel with a session.",
     ),
     "local_operator/session/temporary.py": (
         3,
@@ -372,6 +416,40 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "and a copy would hand another device a second refresher, which is the one thing "
         "the design's Fence 1 forbids.",
     ),
+    "local_operator/remote_compute/records.py": (
+        2,
+        "``RECORD_FILENAME`` ('runs.jsonl') is this DEVICE's record of the remote runs "
+        "it submitted, under <config>/remote-compute/ (the directory beside it, "
+        "``RECORD_SUBDIRECTORY``) -- machine state outside the session "
+        "directories, never an entry of one. It must not travel with a session: the "
+        "file answers 'what did this device send, and where is it now', and a copy "
+        "would let the destination report another machine's runs as its own. "
+        "``LOCK_FILENAME`` ('.runs.lock') is the side file the record's cross-process "
+        "flock is taken on -- beside that same file, machine-local by construction "
+        "and meaningless on another device.",
+    ),
+    "local_operator/remote_compute/repo.py": (
+        1,
+        "``REMOTE_NAME`` ('origin') is a GIT REMOTE's name -- a key in .git/config, "
+        "not a file or directory this product writes. Nothing under it is ever an "
+        "entry of a session directory.",
+    ),
+    "local_operator/remote_compute/errors.py": (
+        1,
+        "``ATTESTATION_CODE_PREFIX`` ('attestation_') is the prefix the server's "
+        "refusal CODES share, matched against a ``code`` field of a JSON answer -- a "
+        "vocabulary, not a path. Nothing is written under it, here or anywhere.",
+    ),
+    "local_operator/remote_compute/results.py": (
+        2,
+        "``REASON_ABSOLUTE_PATH`` ('absolute_path') and ``REASON_SPECIAL_FILE`` "
+        "('special_file') are REFUSAL REASON CODES: the ``reason`` an "
+        "``errors.UnsafeArchive`` carries and the ``error.code`` a surface branches on "
+        "when a results archive holds an entry this device will not extract. No code "
+        "path opens either spelling as a path. They read as path-shaped only because "
+        "the heuristic matches a name ending in ``_PATH``/``_FILE`` whose value is one "
+        "segment, which a code is.",
+    ),
     "local_operator/guardrails/provenance.py": (
         3,
         "LEDGER_DIRNAME ('guardrails'), LEDGER_FILENAME ('created.sqlite') and "
@@ -387,10 +465,32 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "LRU spill store shared by every session on this device -- never an entry of a "
         "session directory, so no session copy carries it.",
     ),
+    "local_operator/guard/diagnostics.py": (
+        1,
+        "``HARNESS_NAME`` ('local-operator') is a Guard wire harness slug emitted in "
+        "``guard_trace_v2`` telemetry, not a session-directory path entry.",
+    ),
+    # Radient Guard's install key is a per-MACHINE secret (one install's enrolment
+    # credential), like auth.db and the network identity keypair: a copy on another
+    # device would let it sign as this install, so it must never travel.
+    "local_operator/guard/install_key.py": (
+        1,
+        "``KEY_FILENAME`` ('install.key') is the per-DEVICE Radient Guard install-key "
+        "fallback file at <config>/guard/install.key (``key_file``), a secret bound to "
+        "this install's enrolment -- never an entry of a session directory, so no "
+        "session copy carries it.",
+    ),
+    "local_operator/guardrails/check.py": (
+        1,
+        "``KEY_FILE_NAME`` ('install.key') is the guardrail's literal copy of "
+        "``guard.install_key.KEY_FILENAME``, matched against command/path tokens under "
+        "<config>/guard/ to refuse reads of the per-DEVICE install key -- a match "
+        "pattern, never an entry of a session directory.",
+    ),
     "local_operator/guardrails/classify.py": (
-        6,
+        7,
         "_CONFIG_FILE, _SECRETS_DIRNAME, _SESSIONS_DIRNAME, _STATE_DIRNAME, "
-        "_LEDGER_DIRNAME and _LEDGER_FILENAME "
+        "_LEDGER_DIRNAME, _LEDGER_FILENAME and _PROTECTED_STATE_FILENAMES "
         "name protected state-root paths used for static deletion classification, "
         "not entries to copy within an individual session directory. In particular "
         "sessions names the parent of session directories, not a session child.",
@@ -489,16 +589,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     # ---- this install's CONFIG, LOG and STORE surface (outside ``sessions/``) ----
     "local_operator/server/utils/settings_intents.py": (
-        1,
-        "``PEER_INTENTS_DIRNAME`` ('peer-session-intents'): a CONFIG-ROOT sibling of "
-        "sessions/ (<config>/peer-session-intents/<id>/) holding THIS viewing device's "
-        "pending desktop settings picks for a conversation a MESH PEER owns -- never an "
-        "entry of a session directory, so no session copy carries it. It must not travel: "
-        "the picks are this viewer's requests about somebody else's runtime, applied "
-        "through this device's peer bridge, and the directory sits outside sessions/ "
-        "precisely so no reader mistakes the peer's id for a local session (the "
-        "two-writer case mesh-session-mobility.md 3.4 forbids). The module's other "
-        "constant, ``INTENT_FILE``, IS a session entry and is classified in the copy set.",
+        3,
+        "``PEER_INTENTS_DIRNAME`` ('peer-session-intents'), ``INDEX_DIRNAME`` "
+        "('settings-intents'), and ``ACTIVE_MARKER_SUFFIX`` ('.active'): CONFIG-ROOT "
+        "siblings of sessions/ (<config>/peer-session-intents/<id>/ and the flat derived "
+        "<config>/settings-intents/<id>.active active-intent index) -- never entries of a "
+        "session directory, so no session copy carries them. Peer picks belong to this "
+        "viewer's peer bridge, and the flat active-intent marker index is a derived local "
+        "cache rebuilt from each session's ``INTENT_FILE`` (which IS a session entry and "
+        "is classified in the copy set).",
     ),
     "local_operator/disk_pressure.py": (
         1,
@@ -547,6 +646,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "(<config>/cache/) holding a session's deferred-open metadata record. A derived "
         "cache file, rebuilt from the journal on the next open, never an entry of a "
         "session directory and never part of what a sync copy carries.",
+    ),
+    "local_operator/session/index_prewarm.py": (
+        1,
+        "``SETTLED_DIRNAME`` ('prewarm_settled'): the segment under the DEVICE cache "
+        "root (<config>/cache/) holding the boot prewarm's per-journal settlement "
+        "record. It pins an inode, so it is meaningless on another device; a derived "
+        "cache file, never an entry of a session directory or part of a sync copy.",
     ),
     "local_operator/role_provenance.py": (
         2,
@@ -1020,7 +1126,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "a key name and never used as a bare session entry",
     ),
     "local_operator/secrets/legacy_env.py": (1, "the legacy credentials file at the store root"),
-    "local_operator/secrets/protocol.py": (2, "the secret broker's socket and lock"),
+    "local_operator/secrets/protocol.py": (
+        4,
+        "the secret broker's socket and lock, plus the roll's temp socket "
+        "(``broker.next``) and sentinel (``broker.rolling``) beside them (PR #4389)",
+    ),
     "local_operator/session/cleanup.py": (
         7,
         "the cleanup log, the value-hold index and the last-cleanup record (all at the "
@@ -1060,6 +1170,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "and the tool name whose rows the desktop hides when display.hide_cross_session is "
         "on, a comparison word rather than a path",
     ),
+    "local_operator/session/condensed_projection.py": (
+        2,
+        "``CROSS_SESSION_TOOL_NAME`` ('send') and ``_MCP_PREFIX`` ('mcp__'): tool-name "
+        "comparison constants for desktop projection, never paths or session-directory entries",
+    ),
     "local_operator/session/retention.py": (
         1,
         "``sessions`` itself: the directory the entries live IN",
@@ -1088,11 +1203,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "or an entry of a session directory",
     ),
     "local_operator/asks/store.py": (
-        5,
+        6,
         "``ASKS_DIRNAME`` (``asks``) and ``SESSIONS_DIRNAME`` (``sessions``): the two "
         "directories the queue's paths are built UNDER, never entries of a session "
-        "directory. Plus the three row-id FRAGMENTS (``ask-response-``, ``ask-timeout-``, "
-        "and ``ask-relay-``, the watcher's settle-note row), "
+        "directory. Plus the four row-id FRAGMENTS (``ask-response-``, ``ask-timeout-``, "
+        "``ask-relay-``, the watcher's settle-note row, and ``ask-withdrawn-``, the "
+        "display-only row an agent's withdrawal leaves), "
         "joined to a row id and never a bare filename. The third name constant in that "
         "module, ``ASKS_LOG_NAME`` "
         "(``asks.jsonl``), IS an entry of one and is classified instead — it sits in "
@@ -1168,9 +1284,17 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "joined to a path or used as a filename",
     ),
     "local_operator/network/audit.py": (
-        1,
+        7,
         "``_ROTATION_MARKER`` (``.gz``): the suffix a rotated audit file carries under "
-        "``network/audit`` — a store file, never a session entry",
+        "``network/audit`` — a store file, never a session entry. "
+        "``AUDIT_LOCK_SUFFIX`` (``.lock``): the sibling ``network/audit.jsonl.lock`` "
+        "cross-process append lock — per-device store state beside the log, never a "
+        "session entry and never synced. ``AUDIT_PENDING_SUFFIX`` (``.pending``) and "
+        "``_PENDING_READY_SUFFIX``/``_PENDING_CLAIM_SUFFIX``/``_PENDING_TEMP_SUFFIX``/"
+        "``_PENDING_REJECTED_SUFFIX`` (``.rejected``, a parked entry set aside unread): "
+        "the ``network/audit.jsonl.pending/`` directory of rows a discarded writer parked "
+        "on a lock timeout, and its file suffixes — device-local, drained into this "
+        "device's own log, never a session entry and never synced",
     ),
     "local_operator/network/enrollment.py": (
         1,
@@ -1358,6 +1482,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``sessions/`` and never inside one",
     ),
     "local_operator/wakes/spooled.py": (1, "``spooled`` under ``wakes/``"),
+    "local_operator/wakes/goals.py": (
+        1,
+        "``GOALS_INDEX_DIRNAME`` ('goals'): flat derived goal-index directory "
+        "under ``<config_dir>/wakes/goals/``, never an entry inside a "
+        "``sessions/<id>/`` directory",
+    ),
     "local_operator/wakes/triggers/__init__.py": (
         4,
         "``triggers``/``pending``/``state.json``/``settings.json``: the trigger "
@@ -1549,6 +1679,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         1,
         "an evaluation supervisor's rescue file",
     ),
+    # ---- target-resident desktop MCP identifiers (never session directory entries) ----
+    "local_operator/evaluation/desktop_mcp.py": (
+        2,
+        "``SERVER_NAME`` ('desktop', MCP server key in mcp.json) and "
+        "``DEFAULT_SERVICE_PREFIX`` ('lop-svc', systemd --user unit prefix for "
+        "start_service): process/service identifiers, never entries of a session directory",
+    ),
     # ---- the session arm's record root (caller-supplied, never a session entry) ----
     "local_operator/evaluation/record_sink.py": (
         1,
@@ -1602,7 +1739,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``compaction-carried`` prefixes the synthetic carried-tier row's message id in "
         "the live/replay context, never a filename or session entry",
     ),
-    "local_operator/keymap.py": (1, "``keymap.`` prefixes a config key name"),
+    "local_operator/keymap.py": (
+        2,
+        "``keymap.`` prefixes a config key name, and ``keymap.transcript_`` is the "
+        "printable-chord id prefix — the same kind of name, not a path",
+    ),
     "local_operator/mobile/peer_send.py": (1, "``peer-`` prefixes a message id"),
     "local_operator/mobile/push_payload.py": (1, "``attention-`` prefixes a push payload key"),
     "local_operator/network/invite.py": (1, "``lop1`` prefixes an invite token string"),
@@ -1676,7 +1817,19 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
 }
 
 
-def _derived_constants(source: str) -> dict[str, str]:
+#: Sound prefilter: both `_derived_constants` and `_computed_path_constants`
+#: match ONLY module-level Assign/AnnAssign targets matching `_UPPER_NAME` with
+#: a `_PATH_SUFFIX` (or `FILENAMES`). Any module without such an assignment line
+#: cannot produce a candidate.
+_PATH_CONST_CANDIDATE_RE = re.compile(
+    r"(?:^|[=;(])\s*_?[A-Z0-9_]*"
+    r"(?:NAMES|NAME|FILENAMES|FILENAME|DIRNAME|FILE|DIR|SIDECAR|MARKER|RECORD|STEM|PATH|"
+    r"BASENAME|PREFIX|SUFFIX)\b",
+    re.MULTILINE,
+)
+
+
+def _derived_constants(source: str, *, tree: ast.Module | None = None) -> dict[str, str]:
     """``constant -> value`` for every module-level path-shaped name constant in ``source``.
 
     Deliberately syntactic: a module-level assignment of a STRING LITERAL. Aliases
@@ -1684,8 +1837,11 @@ def _derived_constants(source: str) -> dict[str, str]:
     nothing about whether the value is a session entry — the constant it points at is
     itself a candidate wherever it is defined.
     """
+    if tree is None and not _PATH_CONST_CANDIDATE_RE.search(source):
+        return {}
     found: dict[str, str] = {}
-    for node in ast.parse(source).body:
+    parsed = tree if tree is not None else ast.parse(source)
+    for node in parsed.body:
         if isinstance(node, ast.Assign):
             targets: list[ast.expr] = list(node.targets)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -1736,7 +1892,7 @@ _COMPUTED_PATH_CONSTANTS: dict[str, dict[str, str]] = {
 _FILENAMES_NAME = re.compile(r"^_?[A-Z][A-Z0-9_]*FILENAMES$")
 
 
-def _computed_path_constants(source: str) -> list[str]:
+def _computed_path_constants(source: str, *, tree: ast.Module | None = None) -> list[str]:
     """Module-level ``*_FILENAMES`` constants in ``source`` whose value is not a literal.
 
     The half of the derivation that cannot be syntactic (see
@@ -1746,8 +1902,11 @@ def _computed_path_constants(source: str) -> list[str]:
     session refuse to move (review round 3, M-1). A candidate here must be declared by
     name, and the declaration must say which list carries it.
     """
+    if tree is None and "FILENAMES" not in source:
+        return []
     found: list[str] = []
-    for node in ast.parse(source).body:
+    parsed = tree if tree is not None else ast.parse(source)
+    for node in parsed.body:
         if isinstance(node, ast.Assign):
             targets: list[ast.expr] = list(node.targets)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
@@ -1771,18 +1930,21 @@ def _unclassified_in_module(source: str, module: str, *, ignore_row: bool = Fals
     computed declarations: that is how the row's COUNT is measured, without the row
     vouching for itself.
     """
+    if not _PATH_CONST_CANDIDATE_RE.search(source):
+        return []
+    tree = ast.parse(source)
     declared = None if ignore_row else _DERIVED_DECLARATIONS.get(module)
     if declared and declared[0] == 0:
         declared = None
     computed_declared = _COMPUTED_PATH_CONSTANTS.get(module, {})
     out: list[str] = []
-    for name, value in sorted(_derived_constants(source).items()):
+    for name, value in sorted(_derived_constants(source, tree=tree).items()):
         if _classified(value):
             continue
         if declared:
             continue
         out.append(f"{name}={value!r}")
-    for name in sorted(_computed_path_constants(source)):
+    for name in sorted(_computed_path_constants(source, tree=tree)):
         if name in computed_declared:
             continue
         out.append(f"{name}=<computed>")
@@ -2760,3 +2922,16 @@ def test_profile_backup_before_images_are_origin_local_for_copy_and_move(tmp_pat
         name.startswith(PROFILE_BACKUPS_DIRNAME) for name in sync.copy_set(tmp_path, "s1")
     )
     assert backup.read_text() == '{"before": "origin-private"}'
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'X = 1; SESSION_FILE = "session.json"\n',
+        '(SESSION_FILE) = "session.json"\n',
+        'X = 1; SESSION_FILE: str = "session.json"\n',
+    ],
+)
+def test_path_const_prefilter_matches_semicolon_and_parenthesized_assigns(snippet: str) -> None:
+    """Regression guard: `_PATH_CONST_CANDIDATE_RE` matches every module-level Assign/AnnAssign."""
+    assert _derived_constants(snippet) == {"SESSION_FILE": "session.json"}

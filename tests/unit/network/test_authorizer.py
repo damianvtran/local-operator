@@ -374,6 +374,21 @@ def test_a_stray_inner_frame_cannot_launder_the_outer_session_id(op: str) -> Non
     assert granted.session_id == "s_local"
 
 
+@pytest.mark.parametrize("shape", [{"head": 1}, {"query": "q", "regex": True}, {"digest": True}])
+def test_remote_peek_shapes_need_view_and_an_owned_session(shape: dict[str, Any]) -> None:
+    authorizer, _audit = make(state=FakeState(sessions={"s_local"}))
+    frame = {"op": "net_session_peek", "req": 1, "session_id": "s_local", **shape}
+    with pytest.raises(types.Refusal) as no_view:
+        authorizer.check(link(capabilities={"list"}), frame)
+    assert no_view.value.code == "not_authorised"
+
+    viewer = link(capabilities={"list", "view"})
+    with pytest.raises(types.Refusal) as wrong_owner:
+        authorizer.check(viewer, {**frame, "session_id": "s_elsewhere"})
+    assert wrong_owner.value.code == "not_authorised"
+    assert authorizer.check(viewer, frame).session_id == "s_local"
+
+
 def test_a_stream_send_is_still_scoped_by_the_frame_it_carries() -> None:
     """The other carrier keeps its inner read: a stream's ``send`` names no
     outer session, and the frame it forwards is what reaches the owner."""
@@ -620,6 +635,120 @@ def test_the_new_local_verbs_are_total_and_never_peer_ops() -> None:
     assert az.op_tables_are_total() == []
     assert "broker_credential" not in types.ROLE_CAPABILITIES["drive"]
     assert "broker_credential" not in types.ROLE_CAPABILITIES["read"]
+
+
+#: The operator→subagent family and the PARENT verb each one mirrors
+#: (docs/SUBAGENT_COMPOSER.md §3.3). The invariant the rows encode: a peer may
+#: never do THROUGH a child what it could not do to the parent with the
+#: equivalent verb, so each child op rides exactly its sibling's capability.
+CHILD_OP_PARENT_SIBLING: dict[str, str] = {
+    "child_input": "prompt",  # operator-grade input; ``resume: true`` relaunches
+    "child_set_model": "set_model",
+    "child_recall": "recall_steer",
+    "child_pause": "job_cancel",
+    "child_status": "job_trajectory",  # read-only snapshot of one child
+}
+
+
+def test_the_composer_ops_ride_exactly_their_parent_verbs_capability() -> None:
+    """Pinned BY SIBLING rather than by literal so a future re-tiering of a parent
+    verb carries its child op along, and so a weaker child row fails by name."""
+    from local_operator.mobile.types import CHILD_OPS
+
+    assert set(CHILD_OP_PARENT_SIBLING) == set(CHILD_OPS)
+    for child_op, parent_op in CHILD_OP_PARENT_SIBLING.items():
+        assert types.INNER_OP_CAPABILITY[child_op] == types.INNER_OP_CAPABILITY[parent_op], (
+            child_op,
+            parent_op,
+        )
+    # The literal tiers, so the diff shows the decision rather than implying it.
+    assert types.INNER_OP_CAPABILITY["child_input"] == "prompt"
+    assert types.INNER_OP_CAPABILITY["child_set_model"] == "prompt"
+    assert types.INNER_OP_CAPABILITY["child_recall"] == "steer"
+    assert types.INNER_OP_CAPABILITY["child_pause"] == "stop"
+    assert types.INNER_OP_CAPABILITY["child_status"] == "view"
+    # None of the five is a local-only or network-plane op.
+    for child_op in CHILD_OP_PARENT_SIBLING:
+        assert child_op not in types.LOCAL_OPS
+        assert child_op not in types.OP_CAPABILITY
+
+
+def test_a_view_member_reaches_child_status_and_nothing_else_in_the_family() -> None:
+    """The real request shape: a ``read``-role member forwarding each child op to a
+    session this device owns. ``child_status`` is admitted; the four writes are
+    refused ``not_authorised`` with an audit record each, never carried."""
+    authorizer, audit = make(state=FakeState(sessions={"s_local"}))
+    read_link = link(capabilities=set(types.ROLE_CAPABILITIES["read"]))
+    admitted = authorizer.check(
+        read_link,
+        {
+            "op": "net_forward",
+            "req": 1,
+            "frame": {"op": "child_status", "session_id": "s_local", "job_id": "j1"},
+        },
+    )
+    assert admitted.action == "child_status"
+    for req, op in enumerate(("child_input", "child_set_model", "child_recall", "child_pause"), 2):
+        with pytest.raises(types.Refusal) as excinfo:
+            authorizer.check(
+                read_link,
+                {
+                    "op": "net_forward",
+                    "req": req,
+                    "frame": {"op": op, "session_id": "s_local", "job_id": "j1"},
+                },
+            )
+        assert excinfo.value.code == "not_authorised", op
+    assert audit.names().count("authorisation_refused") == 4
+    assert all(event.cause == "capability_denied" for event in audit.events)
+
+
+def test_each_composer_write_needs_exactly_its_siblings_capability() -> None:
+    """A member holding ONLY the sibling's capability reaches the child op, and a
+    member holding every OTHER grantable capability does not — so no child op is
+    reachable at a tier weaker than (or merely different from) its parent verb."""
+    writes = {k: v for k, v in CHILD_OP_PARENT_SIBLING.items() if k != "child_status"}
+    for child_op, parent_op in writes.items():
+        needed = types.INNER_OP_CAPABILITY[parent_op]
+        authorizer, _audit = make(state=FakeState(sessions={"s_local"}))
+        frame = {
+            "op": "net_forward",
+            "req": 1,
+            "frame": {"op": child_op, "session_id": "s_local", "job_id": "j1"},
+        }
+        assert authorizer.check(link(capabilities={needed}), frame).action == child_op
+        everything_else = set(types.GRANTABLE_CAPABILITIES) - {needed, "admin"}
+        with pytest.raises(types.Refusal) as excinfo:
+            authorizer.check(link(capabilities=everything_else), frame)
+        assert excinfo.value.code == "not_authorised", child_op
+
+
+def test_a_composer_write_demoted_to_view_is_caught_by_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NEGATIVE CONTROL: prove the sibling pin can fail. Re-tier ``child_input`` to
+    ``view`` and both the pin and the real-request check turn red — a read member
+    would then reach a relaunching write through the family."""
+    monkeypatch.setitem(types.INNER_OP_CAPABILITY, "child_input", "view")
+    with pytest.raises(AssertionError):
+        test_the_composer_ops_ride_exactly_their_parent_verbs_capability()
+    authorizer, _audit = make(state=FakeState(sessions={"s_local"}))
+    read_link = link(capabilities=set(types.ROLE_CAPABILITIES["read"]))
+    # The demoted table admits the write: this is the hole the pin exists to name.
+    assert (
+        authorizer.check(
+            read_link,
+            {
+                "op": "net_forward",
+                "req": 1,
+                "frame": {"op": "child_input", "session_id": "s_local", "job_id": "j1"},
+            },
+        ).action
+        == "child_input"
+    )
+    # ``pytest.raises`` reports a missing refusal as ``Failed``, not AssertionError.
+    with pytest.raises(pytest.fail.Exception):
+        test_a_view_member_reaches_child_status_and_nothing_else_in_the_family()
 
 
 def test_profile_action_status_is_exactly_a_session_view_not_local_or_approval_authority():

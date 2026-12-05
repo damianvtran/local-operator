@@ -33,7 +33,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from local_operator.config import ConfigManager
 from local_operator.i18n.keys import wire_errors_desktop as _wd
@@ -42,15 +42,39 @@ from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import Input, reply
 from local_operator.server.sidebar_layout import (
+    SIDEBAR_LAYOUT_FILE,
     SidebarLayout,
+    default_layout,
     read_layout,
     write_layout,
 )
+from local_operator.server.utils.executors import run_interactive
 from local_operator.session.store_failures import display_root
+from local_operator.stat_cache import StatFileCache, clone_json
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Desktop preferences"], dependencies=[Depends(require_desktop)])
+
+# Stat-validated read cache for ``sidebar-layout.json``: avoids re-opening,
+# re-parsing, and re-validating unchanged preferences on every sidebar load
+# while still creating nothing on absent files and reflecting external edits
+# immediately via ``(st_dev, st_ino, st_size, st_mtime_ns)``.
+_SIDEBAR_LAYOUT_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=16)
+_DEFAULT_READ_LAYOUT = read_layout
+
+
+def _read_cached_layout(config_dir: Path) -> dict[str, Any]:
+    """Read sidebar layout through the stat-validated cache without creating files."""
+    if read_layout is not _DEFAULT_READ_LAYOUT:
+        return read_layout(config_dir)
+    layout_path = Path(config_dir) / SIDEBAR_LAYOUT_FILE
+    cached = _SIDEBAR_LAYOUT_CACHE.get_or_load(
+        layout_path,
+        lambda _path: read_layout(config_dir),
+        copy_fn=clone_json,
+    )
+    return cached if cached is not None else default_layout()
 
 
 def write_refusal(config_dir: Path) -> str:
@@ -93,6 +117,7 @@ class SidebarLayoutBody(Input):
 
 @router.get("/v1/desktop/sidebar-layout", response_model=CRUDResponse[dict[str, Any]])
 async def get_sidebar_layout(
+    request: Request,
     config_manager: ConfigManager = Depends(get_config_manager),
 ) -> CRUDResponse[dict[str, Any]]:
     """The stored arrangement, or the shipped one when nothing is stored.
@@ -101,12 +126,14 @@ async def get_sidebar_layout(
     expressed, and writing them on first boot would make a later default change
     silently invisible on this machine.
     """
-    return reply({"layout": read_layout(config_manager.config_dir)})
+    layout = await run_interactive(request.app, _read_cached_layout, config_manager.config_dir)
+    return reply({"layout": layout})
 
 
 @router.put("/v1/desktop/sidebar-layout", response_model=CRUDResponse[dict[str, Any]])
 async def put_sidebar_layout(
     body: SidebarLayoutBody,
+    request: Request,
     config_manager: ConfigManager = Depends(get_config_manager),
 ) -> CRUDResponse[dict[str, Any]]:
     """Store a layout and answer with exactly what was stored.
@@ -124,8 +151,9 @@ async def put_sidebar_layout(
     round 1, R1-2).
     """
     config_dir = config_manager.config_dir
+    payload = body.layout.model_dump()
     try:
-        stored = write_layout(config_dir, body.layout.model_dump())
+        stored = await run_interactive(request.app, write_layout, config_dir, payload)
     except OSError:
         logger.exception("sidebar layout: could not write under %s", config_dir)
         raise HTTPException(
@@ -134,4 +162,5 @@ async def put_sidebar_layout(
                 code="sidebar_layout_write_failed"
             ),
         ) from None
+    _SIDEBAR_LAYOUT_CACHE.invalidate(Path(config_dir) / SIDEBAR_LAYOUT_FILE)
     return reply({"layout": stored})

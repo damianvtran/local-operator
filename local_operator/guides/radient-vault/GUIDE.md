@@ -4,34 +4,35 @@ description: "Use a credential a teammate shared in Radient Vault, or one kept t
 requires: radient-vault
 ---
 
-# Reading a teammate-shared credential from Radient Vault
+# Reading and sharing credentials with Radient Vault
 
-The local encrypted store (`secret` store/retrieve, `lop secret`) stays the
-default for every credential you or the user keep. Use Vault only for a value a
-teammate shared, or one the user keeps in Vault to use from more than one
-machine.
+The local encrypted store (`secret` store/retrieve, `lop secret`) stays the default for every
+credential you or the user keep. Use Vault only for a value a teammate shared, one you are sharing
+with teammates, or one kept for another machine.
 
 ## Read one
 
 `secret(op='vault_resolve', vault_id='vlt_…', item_id='vit_…', name='DEPLOY_KEY')`
 
-You can also pass the console item link (`…/dashboard/vaults/<vlt_>/items/<vit_>`)
-as `item_id`. Take both ids from the user or their link; never guess one.
+Take ids from the user, a Team Bridge `vault_items` pill, or the console link (`…/vaults/<vlt_>/items/<vit_>`)
+as `item_id`; never guess one. The value lands as a **session credential** at `$RADIENT_VAULT_<NAME>`
+in `bash` and `secrets["RADIENT_VAULT_<NAME>"]` in `eval` (plus `RADIENT_VAULT_<NAME>_USERNAME` when
+present). Both are never shown to you, last for this session only, and are not saved locally; never
+echo, write to disk, or paste them.
 
-The value lands as a **session credential** named with a `RADIENT_VAULT_` prefix
-(`$RADIENT_VAULT_DEPLOY_KEY` in `bash`). A command that needs a well-known name maps it
-in its own command line: `GH_TOKEN="$RADIENT_VAULT_GH_TOKEN" gh …`. The value is never
-shown to you, lasts for this session only and is not saved locally. Never echo
-it, write it to a file, or paste it into a message, a commit or a memory.
+## Share one (blind upload)
 
-## When it refuses
+With a **share (write)** grant on a specific vault, blindly share an existing credential:
+`secret(op='vault_share', source_secret='TOKEN', vault_id='vlt_…', name='Deploy Token', kind='token', ttl_seconds=3600)`
 
-- "no live Radient Vault access": the user runs `lop vault connect`, compares the
-  printed fingerprint with the approval page, and approves. Then try once more.
-- "isn't available yet": stop and tell the user; do not retry.
-- Clock, membership, plan or sign-in refusals name their fix; relay it.
+- `source_secret` names an existing session or `lop secret` credential (session first); **never pass a
+  raw `value`** (refused before any store or network call).
+- Optional `source_username_secret` or non-secret `username` (mutually exclusive) and `ttl_seconds`
+  (`0` durable or `60..2592000` within grant cap).
+- Prompts for metadata-only confirmation (person-only for `lop secret`), returns only
+  `{vault_id, item_id, expires_at}`, and attaches to Team Bridge `dm`/`channel_post` via `vault_items`.
 
-You cannot create or upload Vault items: the user adds values in the console.
+## Refusals & revocation
 
-If the user thinks this machine is compromised, they revoke this agent's
-access in the console under **Agent access**.
+On missing access or write grant, the user runs `lop vault connect`, checks the fingerprint, and
+approves; then retry once. On `"isn't available yet"`, stop. Revoke access under **Agent access**.

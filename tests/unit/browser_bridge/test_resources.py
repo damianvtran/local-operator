@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 
 from local_operator.browser_bridge import resources
-from local_operator.browser_bridge.backend import BridgeUnreachable
+from local_operator.browser_bridge.backend import BridgeError, BridgeUnreachable
+from local_operator.browser_bridge.protocol import ErrorCode
 from local_operator.browser_bridge.resources import (
     RESOURCE_NAME,
     BrowserResource,
@@ -33,14 +34,31 @@ class BridgeFixture:
         #: Raise the real transport error, whose message names the diagnosing
         #: command — the detail the operator is supposed to receive.
         self.unreachable = False
+        #: Override ``owner_recover``'s reply. The stranding defect is a host
+        #: answering ``allocating`` with NO tab while the record still holds a
+        #: live one (a tab paused behind a password-manager prompt did exactly
+        #: this in sessions 704fdeafe9e3 and d6d5022bd45e).
+        self.recover_reply: dict[str, Any] | None = None
+        #: Per-surface error a plain ``close`` raises; absent means it closes.
+        self.close_errors: dict[str, Exception] = {}
 
     async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((method, params))
         if method == "owner_recover":
+            if self.recover_reply is not None:
+                return {"ownership_version": 1, **self.recover_reply}
             return {"ownership_version": 1, "state": "owned", "tab": "bridge:100:private"}
+        if method == "close":
+            error = self.close_errors.get(str(params.get("tab")))
+            if error is not None:
+                raise error
+            return {}
         if method == "owner_retain":
             self.retained = True
             return {"state": "retained"}
+        if method == "owner_release":
+            self.retained = False
+            return {"state": "released", "terminal": ""}
         if method == "owner_finish":
             if self.unreachable:
                 raise BridgeUnreachable(
@@ -472,3 +490,678 @@ async def test_pending_cleanup_names_the_command_not_the_class(
     assert result.state == "pending"
     assert "BridgeUnreachable" != result.detail
     assert "lop browser status" in result.detail
+
+
+# --- a tab the session still owns is never forgotten ---------------------------
+#
+# Reproduces the 2026-11-17 stranding: a session held `bridge:8`, the host's
+# `owner_recover` answered "allocating" with no tab (the tab was paused behind a
+# password-manager prompt, so the host could not attribute it), and the record's
+# ONLY handle slot was overwritten with "". The next `open` minted a new tab,
+# teardown closed only that one, and the first tab stayed open forever, eating
+# one of the host's eight slots per incident.
+
+
+async def _lose_the_handle_through_recover(
+    resource: BrowserResource, bridge: BridgeFixture
+) -> None:
+    resource.initialize()
+    resource.remember("bridge:8:first")
+    bridge.recover_reply = {"state": "allocating", "tab": ""}
+    resource.recovered = False
+    await resource.recover()
+
+
+@pytest.mark.asyncio
+async def test_recover_that_loses_the_tab_keeps_the_old_handle_owed(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    record = json.loads(resource.path.read_text())
+    assert record["surface_id"] == ""
+    assert [entry["surface"] for entry in record["stranded_surfaces"]] == ["bridge:8:first"]
+
+
+@pytest.mark.asyncio
+async def test_a_replacing_open_keeps_the_previous_live_handle_owed(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    resource.initialize()
+    resource.remember("bridge:8:first")
+    resource.remember("bridge:9:second")
+    assert resource.record["surface_id"] == "bridge:9:second"
+    assert [entry["surface"] for entry in resource.record["stranded_surfaces"]] == [
+        "bridge:8:first"
+    ]
+    # Re-remembering the SAME handle (every action does) is not a replacement,
+    # and a close (empty handle) is a settlement, not a loss.
+    resource.remember("bridge:9:second")
+    resource.remember("")
+    assert len(resource.record["stranded_surfaces"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_teardown_closes_every_still_owned_surface(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    bridge.recover_reply = None
+    resource.remember("bridge:9:second")
+    result = await resource.finish(resource.generation, "completed")
+    assert result.state == "closed"
+    closes = [params for method, params in bridge.calls if method == "close"]
+    assert [params["tab"] for params in closes] == ["bridge:8:first"]
+    # Closed under this scope's owner proof, so an owner-aware host can
+    # attribute it; the entry's allocation id is the one current when it was
+    # stranded (the host's close accepts any allocation of the scope).
+    assert closes[0]["owner_proof"] == resource.record["proof"]
+    assert "stranded_surfaces" not in json.loads(resource.path.read_text())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ownership", [True, False], ids=["owner-aware", "legacy"])
+@pytest.mark.parametrize("pause_after", [0, 1], ids=["before-first", "after-first"])
+async def test_terminal_pause_leaves_unattempted_stranded_closes_owed(
+    tmp_path: Path,
+    bridge: BridgeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    ownership: bool,
+    pause_after: int,
+) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    resource.remember("bridge:9:second")
+    resource.remember("bridge:10:live")
+    monkeypatch.setattr(resource, "ownership_mode", lambda: ownership)
+    owed = ["bridge:8:first", "bridge:9:second"]
+
+    # The fake peer records admission before it answers, so the callback sees
+    # a pause that lands by the time the first close comes back.
+    def closes() -> list[str]:
+        return [params["tab"] for method, params in bridge.calls if method == "close"]
+
+    skipped = await resource.finish(
+        resource.generation,
+        "completed",
+        close_allowed=lambda: len(closes()) < pause_after,
+    )
+    assert skipped.state == "pending"
+    assert skipped.admission_skipped
+    assert closes() == owed[:pause_after]
+    assert not any(method == "owner_finish" for method, _ in bridge.calls)
+    saved = json.loads(resource.path.read_text())
+    assert saved["state"] == "cleanup_pending"
+    assert saved["surface_id"] == "bridge:10:live"
+    assert [entry["surface"] for entry in saved["stranded_surfaces"]] == owed[pause_after:]
+
+    settled = await resource.finish(resource.generation, "completed", close_allowed=lambda: True)
+    assert settled.state == "closed"
+    assert closes() == (owed if ownership else [*owed, "bridge:10:live"])
+    assert "stranded_surfaces" not in json.loads(resource.path.read_text())
+
+
+@pytest.mark.asyncio
+async def test_a_stranded_tab_already_gone_is_settled(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    bridge.close_errors["bridge:8:first"] = BridgeError(ErrorCode.TAB_CLOSED, "tab is gone")
+    assert (await resource.finish(resource.generation, "completed")).state == "closed"
+    assert "stranded_surfaces" not in resource.record
+
+
+@pytest.mark.asyncio
+async def test_a_stranded_close_that_fails_stays_pending_and_cleanup_retries_it(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    # Own sessions root, so the inventory scan sees only this record.
+    sessions = tmp_path / "sessions"
+    directory = sessions / "synthetic"
+    resource = BrowserResource(directory, directory.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    bridge.close_errors["bridge:8:first"] = BridgeError(
+        ErrorCode.OWNER_REFUSED, "a password manager prompt in that tab is waiting"
+    )
+    result = await resource.finish(resource.generation, "completed")
+    assert result.state == "pending"
+    # The host's own words reach the caller instead of a generic sentence.
+    assert "password manager prompt" in result.detail
+    record = json.loads(resource.path.read_text())
+    assert record["state"] == "pending"
+    assert [entry["surface"] for entry in record["stranded_surfaces"]] == ["bridge:8:first"]
+    row = read_inventory(sessions)[0]
+    assert row["cleanup_candidate"] is True
+    assert row["stranded_tabs"] == 1
+    # Redacted: the count travels, the capability never does.
+    assert "first" not in json.dumps(read_inventory(sessions))
+
+    bridge.close_errors.clear()
+    cleaned = await cleanup_exact(directory, str(record["generation"]))
+    assert cleaned.state == "closed", cleaned.detail
+    assert "stranded_surfaces" not in json.loads(resource.path.read_text())
+
+
+def test_a_settled_record_still_owing_a_stranded_tab_is_a_cleanup_candidate() -> None:
+    eligible, reason = cleanup_disposition(
+        {
+            "terminal": "completed",
+            "state": "closed",
+            "stranded_surfaces": [{"surface": "ui:8:x", "allocation_id": "a"}],
+        }
+    )
+    assert eligible, reason
+
+
+def test_a_reissued_capability_for_the_same_tab_is_not_owed(tmp_path: Path) -> None:
+    """Owing `ui:100:old` after the host re-issued `ui:100:new` for the SAME tab
+    would make teardown close the tab the session is actively using."""
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    resource.initialize()
+    resource.remember("bridge:100:old")
+    resource.remember("bridge:100:new")
+    assert "stranded_surfaces" not in resource.record
+
+
+@pytest.mark.asyncio
+async def test_an_unproven_ledger_never_receives_a_stranded_close(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    bridge.recover_reply = {"state": "unresolved", "tab": ""}
+    resource.remember("bridge:9:second")
+    resource.recovered = False
+    result = await resource.finish(resource.generation, "completed")
+    assert result.state == "unresolved"
+    assert "close" not in [method for method, _ in bridge.calls]
+    assert [entry["surface"] for entry in resource.record["stranded_surfaces"]] == [
+        "bridge:8:first"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_reattributed_tab_is_not_owed_and_a_retained_scope_keeps_it(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """Review R1 (PR #4189): the incident's own recovery path. A tab paused
+    behind a password-manager prompt loses attribution, the user dismisses the
+    prompt and the host attributes the SAME handle again. Left owed, `finish`
+    closed the live — here retained — tab before `owner_retain`."""
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    assert resource.record["stranded_surfaces"][0]["surface"] == "bridge:8:first"
+    bridge.recover_reply = {"state": "owned", "tab": "bridge:8:first"}
+    resource.recovered = False
+    await resource.recover()
+    assert resource.record["surface_id"] == "bridge:8:first"
+    assert "stranded_surfaces" not in json.loads(resource.path.read_text())
+    resource.record["retention"] = "pending site approval"
+    bridge.retained = True
+    result = await resource.finish(resource.generation, "completed")
+    assert result.state == "retained"
+    assert [p["tab"] for m, p in bridge.calls if m == "close"] == []
+
+
+@pytest.mark.asyncio
+async def test_remember_of_an_owed_handle_makes_it_live_not_owed(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """The tool's `finally: remember(state.surface_id)` can put the handle
+    recover just stranded back into the live slot."""
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    await _lose_the_handle_through_recover(resource, bridge)
+    resource.remember("bridge:8:first")
+    assert "stranded_surfaces" not in resource.record
+
+
+@pytest.mark.asyncio
+async def test_close_stranded_never_closes_the_live_handle(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """Belt-and-braces: a record written before entries were dropped on
+    re-adoption must not make the retry close the tab in use."""
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    resource.initialize()
+    resource.remember("bridge:8:first")
+    resource.record["stranded_surfaces"] = [
+        {"surface": "bridge:8:first", "allocation_id": "a"},
+        {"surface": "bridge:9:old", "allocation_id": "a"},
+    ]
+    assert await resource.close_stranded() == []
+    assert [p["tab"] for m, p in bridge.calls if m == "close"] == ["bridge:9:old"]
+    assert resource.record["surface_id"] == "bridge:8:first"
+
+
+def test_an_owed_handle_whose_tab_number_was_reused_stays_owed(tmp_path: Path) -> None:
+    """Exact handle only: a live tab reusing an owed tab's NUMBER is a
+    different tab, so the old capability stays owed (QA Q-e2's shape)."""
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    resource.initialize()
+    resource.record["stranded_surfaces"] = [{"surface": "ui:8:A", "allocation_id": "a"}]
+    resource.remember("ui:8:B")
+    assert resource.record["stranded_surfaces"] == [{"surface": "ui:8:A", "allocation_id": "a"}]
+
+
+# -- pending-ask handoff hold (session a64fec9430f3) -------------------------
+#
+# The incident: a sign-in tab was left open for ask a-e69c, the fleet update
+# retired the runtime, and the retiring process's disposal closed the tab
+# because the scope was unretained. The hold is keyed: only an ask bound to
+# the exact live tab AND its origin (`bind_ask_handoff`, written by
+# `ask browser_handoff=true`) keeps that tab, and only until THAT ask settles.
+
+SIGNIN = "https://signin.example.test/login?next=%2Fapps"
+TAB = "bridge:100:private"
+
+
+def _queue_ask(directory: Path, ask_id: str, *, expires_in_ms: int = 3_600_000) -> int:
+    from local_operator.asks import store
+
+    now = store.now_ms()
+    store.append_event(
+        directory,
+        {
+            "v": 1,
+            "kind": "queued",
+            "ask_id": ask_id,
+            "at": now,
+            "created_at": now,
+            "expires_at": now + expires_in_ms,
+            "timeout_s": max(1, expires_in_ms // 1000),
+            "questions": [{"id": "signin", "question": "Sign in?", "options": []}],
+            "tool_call_id": "call_synthetic",
+            "urgent": False,
+        },
+    )
+    return now + expires_in_ms
+
+
+def _settle_ask(directory: Path, ask_id: str, kind: str) -> None:
+    from local_operator.asks import store
+
+    event: dict[str, Any] = {
+        "v": 1,
+        "kind": kind,
+        "ask_id": ask_id,
+        "at": store.now_ms(),
+        "tool_call_id": "call_synthetic",
+    }
+    if kind == "answered":
+        event["answers"] = {"signin": ["Signed in"]}
+        event["by"] = {"surface": "unverified"}
+    store.append_event(directory, event)
+
+
+def _methods(bridge: BridgeFixture) -> list[str]:
+    return [method for method, _ in bridge.calls]
+
+
+def _owned_tab(directory: Path, url: str = SIGNIN) -> BrowserResource:
+    resource = BrowserResource(directory, directory.name)
+    resource.initialize()
+    resource.remember(TAB)
+    resource.note_surface_origin(url)
+    return resource
+
+
+def _handoff(resource: BrowserResource, ask_id: str, **kw: Any) -> None:
+    resource.bind_ask_handoff(ask_id, _queue_ask(resource.directory, ask_id, **kw))
+
+
+@pytest.mark.asyncio
+async def test_disposal_keeps_the_tab_bound_to_an_open_handoff_ask(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """The reproduction: before the hold this closed the tab."""
+    resource = _owned_tab(tmp_path)
+    _handoff(resource, "a-e69c")
+    result = await resource.finish(resource.generation, "disposed")
+    assert result.state == "retained"
+    assert [p["reason"] for m, p in bridge.calls if m == "owner_retain"] == ["pending ask a-e69c"]
+    record = json.loads(resource.path.read_text())
+    assert record["surface_id"] == TAB
+    assert record[resources.ASK_HANDOFFS_FIELD][0]["origin"] == "https://signin.example.test"
+    assert "close" not in _methods(bridge)
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_open_ask_does_not_retain_an_active_tab(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """Over-retention control: a tab held for the agent's own work plus an
+    unbound preference question closes at disposal exactly as before."""
+    resource = _owned_tab(tmp_path)
+    _queue_ask(tmp_path, "a-preference")
+    assert (await resource.finish(resource.generation, "disposed")).state == "closed"
+    assert "owner_retain" not in _methods(bridge)
+
+
+@pytest.mark.asyncio
+async def test_another_asks_settlement_cannot_release_the_handoff(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = _owned_tab(tmp_path)
+    _queue_ask(tmp_path, "a-unrelated")
+    _handoff(resource, "a-signin")
+    _settle_ask(tmp_path, "a-unrelated", "answered")
+    assert (await resource.finish(resource.generation, "disposed")).state == "retained"
+    assert "owner_release" not in _methods(bridge)
+    assert resource.record["retention"] == "pending ask a-signin"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["answered", "withdrawn", "timed_out"])
+async def test_a_settled_handoff_closes_as_before(
+    tmp_path: Path, bridge: BridgeFixture, settle: str
+) -> None:
+    resource = _owned_tab(tmp_path)
+    if settle == "timed_out":
+        _handoff(resource, "a-1", expires_in_ms=-1_000)
+    else:
+        _handoff(resource, "a-1")
+        _settle_ask(tmp_path, "a-1", settle)
+    assert (await resource.finish(resource.generation, "disposed")).state == "closed"
+    assert "owner_retain" not in _methods(bridge)
+    assert resources.ASK_HANDOFFS_FIELD not in json.loads(resource.path.read_text())
+
+
+@pytest.mark.asyncio
+async def test_origin_isolation_a_handoff_for_a_does_not_hold_the_tab_on_b(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = _owned_tab(tmp_path)
+    _handoff(resource, "a-signin")
+    # The agent then drove the same tab to another site.
+    resource.note_surface_origin("https://other.example.test/dashboard")
+    assert (await resource.finish(resource.generation, "disposed")).state == "closed"
+    assert "owner_retain" not in _methods(bridge)
+
+
+def test_binding_refuses_without_a_live_tab_or_a_known_origin(tmp_path: Path) -> None:
+    resource = BrowserResource(tmp_path, tmp_path.name)
+    resource.initialize()
+    with pytest.raises(resources.BrowserOwnershipError, match="no browser tab"):
+        resource.bind_ask_handoff("a-1", None)
+    resource.remember(TAB)
+    with pytest.raises(resources.BrowserOwnershipError, match="not known"):
+        resource.bind_ask_handoff("a-1", None)
+
+
+@pytest.mark.asyncio
+async def test_child_completion_with_a_handoff_keeps_the_old_rule(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = _owned_tab(tmp_path)
+    _handoff(resource, "a-1")
+    assert (await resource.finish(resource.generation, "completed")).state == "closed"
+    assert "owner_retain" not in _methods(bridge)
+
+
+async def _retire_with_handoff(directory: Path, bridge: BridgeFixture) -> None:
+    first = _owned_tab(directory)
+    _handoff(first, "a-1")
+    assert (await first.finish(first.generation, "disposed")).state == "retained"
+    bridge.calls.clear()
+
+
+@pytest.mark.asyncio
+async def test_successor_readdresses_the_held_tab_and_keeps_it_while_open(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    await _retire_with_handoff(tmp_path, bridge)
+    successor = BrowserResource(tmp_path, tmp_path.name)
+    successor.initialize()
+    await successor.ensure_recovered()
+    assert successor.record["surface_id"] == TAB
+    assert "owner_release" not in _methods(bridge)
+    assert (await successor.finish(successor.generation, "disposed")).state == "retained"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["answered", "withdrawn"])
+async def test_successor_releases_when_the_ask_settled_while_it_was_down(
+    tmp_path: Path, bridge: BridgeFixture, settle: str
+) -> None:
+    await _retire_with_handoff(tmp_path, bridge)
+    _settle_ask(tmp_path, "a-1", settle)
+    successor = BrowserResource(tmp_path, tmp_path.name)
+    successor.initialize()
+    await successor.ensure_recovered()
+    assert successor.record["surface_id"] == TAB
+    assert successor.record["retention"] == ""
+    assert "owner_release" in _methods(bridge)
+    assert (await successor.finish(successor.generation, "disposed")).state == "closed"
+
+
+@pytest.mark.asyncio
+async def test_successor_releases_when_the_ask_settles_after_it_took_over(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """Settlement AFTER an update: the new runtime recovered while the ask was
+    still open (hold kept), then the answer arrives; its disposal releases."""
+    await _retire_with_handoff(tmp_path, bridge)
+    successor = BrowserResource(tmp_path, tmp_path.name)
+    successor.initialize()
+    await successor.ensure_recovered()
+    assert successor.record["retention"] == "pending ask a-1"
+    _settle_ask(tmp_path, "a-1", "answered")
+    assert (await successor.finish(successor.generation, "disposed")).state == "closed"
+    assert _methods(bridge)[-2:] == ["owner_release", "owner_finish"]
+
+
+@pytest.mark.asyncio
+async def test_owner_close_drops_the_handoff_and_lifts_the_hold(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    await _retire_with_handoff(tmp_path, bridge)
+    successor = BrowserResource(tmp_path, tmp_path.name)
+    successor.initialize()
+    await successor.ensure_recovered()
+    await successor.drop_ask_handoffs()
+    assert "owner_release" in _methods(bridge)
+    assert successor.record["retention"] == ""
+    assert resources.ASK_HANDOFFS_FIELD not in successor.record
+
+
+@pytest.mark.asyncio
+async def test_hold_is_released_when_the_tab_was_closed_meanwhile(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    await _retire_with_handoff(tmp_path, bridge)
+    successor = BrowserResource(tmp_path, tmp_path.name)
+    successor.initialize()
+    bridge.recover_reply = {"state": "closed", "tab": ""}
+    await successor.ensure_recovered()
+    await successor.finish(successor.generation, "disposed")
+    assert "owner_release" in _methods(bridge)
+    assert json.loads(successor.path.read_text())["retention"] == ""
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_retain_is_never_rewritten_or_released(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    resource = _owned_tab(tmp_path)
+    resource.record["retention"] = "pending login"
+    result = await resource.finish(resource.generation, "disposed")
+    assert result.state == "retained"
+    assert [p["reason"] for m, p in bridge.calls if m == "owner_retain"] == ["pending login"]
+    assert "owner_release" not in _methods(bridge)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_refuses_a_live_handoff_hold_and_closes_a_lapsed_one(
+    tmp_path: Path, bridge: BridgeFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _retire_with_handoff(tmp_path, bridge)
+    record = json.loads((tmp_path / RESOURCE_NAME).read_text())
+    assert record["state"] == "retained"
+    eligible, reason = cleanup_disposition(record)
+    assert not eligible and "waiting on that answer" in reason
+    assert not cleanup_disposition({**record, resources.ASK_HOLD_EXPIRES_FIELD: None})[0]
+    deadline = int(record[resources.ASK_HOLD_EXPIRES_FIELD])
+    monkeypatch.setattr(resources, "_now_ms", lambda: deadline + 1)
+    assert cleanup_disposition(record) == (True, "")
+    result = await cleanup_exact(tmp_path, record["generation"])
+    assert result.state == "closed", result
+    assert _methods(bridge)[-2:] == ["owner_release", "owner_finish"]
+
+
+@pytest.mark.asyncio
+async def test_the_hold_label_and_deadline_are_the_bound_asks_own(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """Review: an unrelated 2 h ask must not stretch a 10-minute sign-in hold,
+    and the label names the ask being served, not the newest one."""
+    resource = _owned_tab(tmp_path)
+    _handoff(resource, "a-signin", expires_in_ms=600_000)
+    deadline = resource.record[resources.ASK_HANDOFFS_FIELD][0]["expires_at"]
+    _queue_ask(tmp_path, "a-later-preference", expires_in_ms=7_200_000)
+    assert (await resource.finish(resource.generation, "disposed")).state == "retained"
+    record = json.loads(resource.path.read_text())
+    assert record["retention"] == "pending ask a-signin"
+    assert record[resources.ASK_HOLD_EXPIRES_FIELD] == deadline
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_ask_log_never_reads_as_no_open_asks(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    """R1-2: a read failure keeps the bound tab (bounded by its own deadline)
+    instead of closing it as if every ask had settled."""
+    from local_operator.asks import store
+
+    resource = _owned_tab(tmp_path)
+    _handoff(resource, "a-signin")
+    log = store.asks_log_path(tmp_path)
+    log.unlink()
+    log.mkdir()  # read_bytes() now raises IsADirectoryError, an OSError
+    with pytest.raises(OSError):
+        resources.open_ask_ids(tmp_path)
+    assert (await resource.finish(resource.generation, "disposed")).state == "retained"
+
+
+# -- reopen floor references -------------------------------------------------
+
+
+def test_handoff_reference_is_redacted_and_the_private_ref_keeps_the_url(
+    tmp_path: Path,
+) -> None:
+    resource = _owned_tab(tmp_path, "https://signin.example.test/login?code=SECRET#frag")
+    ref = resource.handoff_reference()
+    assert ref == {"origin": "https://signin.example.test", "surface": "bridge:100"}
+    resource.record_handoff_ref("a-1")
+    assert resource.record[resources.HANDOFF_REFS_FIELD][0]["url"].endswith("?code=SECRET#frag")
+
+
+def test_reopen_is_offered_only_with_no_live_tab_and_a_wanting_ask(tmp_path: Path) -> None:
+    from local_operator.asks import store
+
+    resource = _owned_tab(tmp_path)
+    _queue_ask(tmp_path, "a-1")
+    resource.record_handoff_ref("a-1")
+    assert resource.reopenable_handoff() is None  # the tab is still live
+    resource.remember("")
+    reopenable = resource.reopenable_handoff()
+    assert reopenable is not None and reopenable["ask_id"] == "a-1"
+    # A read failure never opens a page on a guess.
+    log = store.asks_log_path(tmp_path)
+    saved = log.read_bytes()
+    log.unlink()
+    log.mkdir()
+    assert resource.reopenable_handoff() is None
+    log.rmdir()
+    log.write_bytes(saved)
+    _settle_ask(tmp_path, "a-1", "withdrawn")
+    assert resource.reopenable_handoff() is None
+
+
+@pytest.mark.parametrize(
+    ("url", "origin"),
+    [
+        ("https://alice:pw@Host.Example:8443/p?q=1#f", "https://host.example:8443"),
+        ("http://[::1]:9000/x", "http://[::1]:9000"),
+        ("https://user@host.example/", "https://host.example"),
+        ("not a url", ""),
+    ],
+)
+def test_url_origin_never_carries_userinfo(url: str, origin: str) -> None:
+    assert resources.url_origin(url) == origin
+
+
+def test_an_answered_ask_reopens_only_inside_the_short_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA Q4: an answered ask kept reopening its login page 30 days later."""
+    resource = _owned_tab(tmp_path)
+    _queue_ask(tmp_path, "a-1", expires_in_ms=86_400_000)
+    resource.record_handoff_ref("a-1")
+    resource.remember("")
+    _settle_ask(tmp_path, "a-1", "answered")
+    reopenable = resource.reopenable_handoff()
+    assert reopenable is not None and reopenable["ask_status"] == "answered"
+    now = resources._now_ms()
+    monkeypatch.setattr(
+        resources, "_now_ms", lambda: now + resources.REOPEN_AFTER_ANSWER_MS + 1_000
+    )
+    assert resource.reopenable_handoff() is None
+
+
+@pytest.mark.asyncio
+async def test_a_hold_settled_by_its_ask_spends_the_reference_but_a_vanished_tab_keeps_it(
+    tmp_path: Path, bridge: BridgeFixture
+) -> None:
+    await _retire_with_handoff(tmp_path, bridge)
+    tab_gone = BrowserResource(tmp_path, tmp_path.name)
+    tab_gone.initialize()
+    tab_gone.record[resources.HANDOFF_REFS_FIELD] = [
+        {"ask_id": "a-1", "url": SIGNIN, "origin": "https://signin.example.test", "host": "bridge"}
+    ]
+    bridge.recover_reply = {"state": "closed", "tab": ""}
+    await tab_gone.ensure_recovered()
+    # Ask still open, tab vanished: the reference survives for the floor.
+    reopenable = tab_gone.reopenable_handoff()
+    assert reopenable is not None and reopenable["ask_id"] == "a-1"
+    _settle_ask(tmp_path, "a-1", "withdrawn")
+    tab_gone.record["retention"] = "pending ask a-1"
+    tab_gone.record[resources.ASK_HANDOFFS_FIELD] = [{"ask_id": "a-1"}]
+    await tab_gone._refresh_ask_hold(may_add=False)
+    assert resources.HANDOFF_REFS_FIELD not in tab_gone.record
+
+
+def test_origin_only_text_keeps_the_surrounding_delimiters() -> None:
+    """Review N4-2: the URL pattern swallowed a closing quote or bracket."""
+    from local_operator.tools.builtin import _origin_only_text
+
+    text = (
+        "'https://h.test:8443/p/tok?x=1#f' failed (url=https://h.test:8443/a?c=1). "
+        "See https://h.test/y, or [https://h.test/z?q=2] and <https://h.test/w>"
+    )
+    assert _origin_only_text(text) == (
+        "'https://h.test:8443' failed (url=https://h.test:8443). "
+        "See https://h.test, or [https://h.test] and <https://h.test>"
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://us'er:pa'SECRETPW@h.test/",
+        "https://h.test/reset/abc'SECRETTAIL",
+        "https://h.test/p#frag'SECRETFRAG",
+    ],
+)
+def test_origin_only_text_keeps_bytes_after_an_apostrophe_out(url: str) -> None:
+    """Review F1: an apostrophe is a URL byte (unencoded in userinfo, path and
+    fragment), so ending the match there let everything after it survive."""
+    from local_operator.tools.builtin import _origin_only_text
+
+    for text in (url, f"failed (url={url}).", f"see {url} now", f"'{url}'"):
+        out = _origin_only_text(text)
+        print("F1:", repr(text), "->", repr(out))
+        assert "SECRET" not in out and "us'er" not in out
+        assert "https://h.test" in out

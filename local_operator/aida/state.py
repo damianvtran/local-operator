@@ -48,7 +48,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from local_operator.stat_cache import StatFileCache, clone_json
+
 logger = logging.getLogger(__name__)
+
+_STATE_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=4096)
 
 #: Subdirectory of the config dir holding every Aida file. A flat name (not
 #: dotted) because unlike the per-session sidecars this is a directory a
@@ -154,15 +158,23 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def read_state(config_dir: Path | str) -> dict[str, Any] | None:
-    """Her state, or ``None`` when never configured (or unusable)."""
-    state = read_json(state_path(config_dir), what="state")
+def _load_state_file(path: Path) -> dict[str, Any] | None:
+    state = read_json(path, what="state")
     if state is None:
         return None
     if state.get("schema_version") != STATE_SCHEMA:
-        logger.warning("aida: skipping state with unknown schema_version at %s", config_dir)
+        logger.warning("aida: skipping state with unknown schema_version at %s", path.parent.parent)
         return None
     return state
+
+
+def read_state(config_dir: Path | str) -> dict[str, Any] | None:
+    """Her state, or ``None`` when never configured (or unusable)."""
+    return _STATE_CACHE.get_or_load(
+        state_path(config_dir),
+        _load_state_file,
+        copy_fn=clone_json,
+    )
 
 
 def write_state(config_dir: Path | str, state: dict[str, Any]) -> None:
@@ -172,7 +184,8 @@ def write_state(config_dir: Path | str, state: dict[str, Any]) -> None:
 
 
 def session_id_of(config_dir: Path | str) -> str | None:
-    state = read_state(config_dir)
+    # Read-only field lookup; avoids cloning the state dict on hot listing rows.
+    state = _STATE_CACHE.get_or_load(state_path(config_dir), _load_state_file)
     if state is None:
         return None
     session_id = state.get("session_id")

@@ -164,22 +164,48 @@ def merge_metadata(items: list[Any]) -> Any:
     kinds = {item.sender_kind for item in items}
     labels = {item.sender_label for item in items}
     sender_kind = newest.sender_kind if len(kinds) == 1 else "mixed"
-    sender_label = newest.sender_label if len(labels) == 1 else "several members"
+    displays = {item.session_agent_display for item in items}
+    same_presentation = len(kinds) == len(labels) == len(displays) == 1
+    # Names are presentation equality only, never endpoint/session routing keys.
+    # Unknown session provenance cannot name an entire agent burst.
+    if sender_kind == "agent" and newest.session_agent_display is None:
+        same_presentation = False
+    sender_label = newest.sender_label if same_presentation else "several members"
+    session_display = newest.session_agent_display if same_presentation else None
     attachments = sum(int(item.attachments or 0) for item in items)
     note = next((item.attachments_note for item in reversed(items) if item.attachments_note), None)
     # Files coalesce the same way: the count is a sum, and one withheld line rides the
     # whole card because the agent reads every message of the group.
     files = sum(int(item.files or 0) for item in items)
     files_note = next((item.files_note for item in reversed(items) if item.files_note), None)
+    # Vault item pills: merge and deduplicate across the burst in message order
+    # so a follow-up text message never drops a Vault pill attached earlier.
+    from ..types import VAULT_ITEMS_MAX_PER_MESSAGE
+
+    merged_vault_items: list[Any] = []
+    seen_vault_pairs: set[tuple[str, str]] = set()
+    for item in items:
+        for pill in getattr(item, "vault_items", ()) or ():
+            pair = (pill.vault_id, pill.item_id)
+            if pair in seen_vault_pairs:
+                continue
+            seen_vault_pairs.add(pair)
+            merged_vault_items.append(pill)
+            if len(merged_vault_items) >= VAULT_ITEMS_MAX_PER_MESSAGE:
+                break
+        if len(merged_vault_items) >= VAULT_ITEMS_MAX_PER_MESSAGE:
+            break
     return replace(
         newest,
         mention=any(item.mention for item in items),
         sender_kind=sender_kind,
         sender_label=sender_label,
+        session_agent_display=session_display,
         attachments=attachments,
         attachments_note=note,
         files=files,
         files_note=files_note,
+        vault_items=tuple(merged_vault_items),
         coalesced_message_ids=tuple(item.message_id for item in items),
         # B4b: one released message in the burst puts the provenance line on the
         # whole card, because the agent reads every message of the group.
@@ -187,6 +213,9 @@ def merge_metadata(items: list[Any]) -> Any:
         # The gap BEFORE the burst: the oldest message's own count. Later
         # messages in the group follow it directly, so they add nothing.
         since_last_delivery=int(getattr(items[0], "since_last_delivery", 0) or 0),
+        # Delayed delivery: the longest hold in the burst, so one late message
+        # keeps its line on the shared card (the agent reads every message).
+        held_for_s=max(int(getattr(item, "held_for_s", 0) or 0) for item in items),
     )
 
 

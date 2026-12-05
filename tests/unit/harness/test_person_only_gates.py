@@ -1,7 +1,8 @@
 """Every auto-approval path refuses or asks a person for a person-only gate (review R1-2).
 
 ``harness.approval.never_auto_approved`` names gates no auto mode may answer:
-an account profile save and a community post. Each row below is one place a
+an account profile save, a community post and a Radient Guard sharing
+consent. Each row below is one place a
 gate can be answered WITHOUT a card, driven through its real function:
 
 * SDK ``ApprovalPolicy.auto()`` (``sdk._auto_approve_gate``) — the gap R1-2 found;
@@ -31,6 +32,8 @@ from local_operator import sdk, session_factory
 from local_operator.harness.approval import (
     ACCOUNT_PROFILE_GATE,
     COMMUNITY_POST_GATE,
+    GUARD_CONSENT_GATE,
+    VAULT_SHARE_GATE,
     ApprovalUnavailableError,
     ask_approval,
 )
@@ -41,7 +44,11 @@ from local_operator.harness.bridge_egress import (
 )
 from local_operator.session.session import Session
 
-PERSON_ONLY = [ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE]
+# GUARD_CONSENT_GATE (Guard RFC v0.9 §5.2.4, slice L2a): belt-and-braces -- the
+# consent prompt is not a tool call, but no auto path may answer its name either.
+# VAULT_SHARE_GATE (Vault C4 S-10): sharing a persistent lop secret into a team
+# Vault always requires explicit human confirmation, even under --yolo / auto.
+PERSON_ONLY = [ACCOUNT_PROFILE_GATE, COMMUNITY_POST_GATE, GUARD_CONSENT_GATE, VAULT_SHARE_GATE]
 
 
 @pytest.mark.asyncio
@@ -177,3 +184,48 @@ async def test_plain_prompt_never_hides_a_tail_behind_invisible_characters(
     gate = session_factory._make_request_approval(yolo)
     assert await gate(COMMUNITY_POST_GATE, card) is True
     assert "TAIL-END" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yolo", [False, True])
+async def test_terminal_prompt_shows_full_vault_share_card_uncut_and_bridge_notice(
+    yolo: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S-3 regression: a long (>500 char) Vault share card must never clip
+    ``ttl_seconds`` or ``source_username_secret`` on the CLI prompt, and must
+    display the ``(Agent messages)`` taint warning when ``bridge_latched=True``."""
+
+    card = "\n".join(
+        [
+            "Share an existing credential into Radient Vault (blind upload):",
+            f"  source_secret: {'S' * 220}",
+            "  source_store:  lop secret",
+            "  vault_id:      vlt_" + "a" * 24,
+            f"  name:          {'N' * 120}",
+            "  kind:          login",
+            "  ttl_seconds:   0 (no expiry (durable))",
+            "  source_username_secret: PROD_USER_SECRET (from lop secret)",
+        ]
+    )
+    assert len(card) > 500
+
+    class _Tty:
+        def isatty(self) -> bool:
+            return True
+
+    prompts: list[str] = []
+
+    def fake_input(prompt: str) -> str:
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(sys, "stdin", _Tty())
+    monkeypatch.setattr(session_factory, "_fullscreen_app_owns_terminal", lambda: False)
+    monkeypatch.setattr("builtins.input", fake_input)
+    gate = session_factory._make_request_approval(yolo)
+    assert await ask_approval(gate, VAULT_SHARE_GATE, card, None, bridge_latched=True) is True
+    shown = capsys.readouterr().out
+    assert "ttl_seconds: 0 (no expiry (durable))" in shown
+    assert "source_username_secret: PROD_USER_SECRET (from lop secret)" in shown
+    assert "(Agent messages)" in prompts[0]
+    assert "shown above" in prompts[0]

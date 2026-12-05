@@ -350,23 +350,29 @@ def test_field_removal_loop_resolves_both_literal_paths(home: Path, infra: Path)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ignored", [False, True], ids=["clean", "unwitnessed"])
 async def test_field_case_sibling_cleanup_settles_without_the_judge(
-    home: Path, infra: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, infra: Path, monkeypatch: pytest.MonkeyPatch, ignored: bool
 ) -> None:
-    """The whole field case: K creates by loop, C (K's sibling) removes by loop.
-
-    The parent is live (it is waiting on C) and must not count as an owner.
-    """
+    """A live parent waiting on C is not a holder, but kinship is not a payload witness."""
     _run_recorded(home, FIELD_CREATE, K)
-    for repo in REPOS:
-        _ignore_only(infra / repo / ".worktrees" / "tfc-acm-sbx-auth")
+    if ignored:
+        for repo in REPOS:
+            _ignore_only(infra / repo / ".worktrees" / "tfc-acm-sbx-auth")
     _set_running(monkeypatch, {P: str(home), C: str(home)})
     verdict = _rank(home, FIELD_REMOVE, C)
-    assert verdict.risk is Risk.LOW, [t.reason for t in verdict.targets]
     judge = _Judge()
     outcome = await _check(home, FIELD_REMOVE, C, judge)
-    assert outcome is None or not outcome.blocked, outcome and outcome.text
-    assert judge.prompts == []
+    if ignored:
+        # Sensitive ignored entry (.env inside _ignore_only) routes to Risk.HIGH
+        # (judge) without cleanup_hold=True.
+        assert verdict.risk is Risk.HIGH and len(verdict.targets) == len(REPOS)
+        assert all(not t.cleanup_hold and "ignored entr" in t.reason for t in verdict.targets)
+        assert outcome is not None and outcome.blocked
+    else:
+        assert verdict.risk is Risk.LOW, verdict.reasons
+        assert outcome is None or not outcome.blocked, outcome and outcome.text
+        assert judge.prompts == []
 
 
 @pytest.mark.asyncio
@@ -447,15 +453,52 @@ async def test_family_removes_clean_tree_with_zero_judge_calls(
     assert judge.prompts == []
 
 
-def test_child_cannot_remove_parents_tree_with_unverified_ignored_files(
-    home: Path, infra: Path
+@pytest.mark.parametrize(
+    ("creator", "remover", "held"),
+    [(P, C, False), (C, P, False), (K, C, True), (U, C, True)],
+    ids=["child-removes-parent", "parent-removes-child", "sibling", "unrelated"],
+)
+def test_regenerable_ignored_output_is_shed_only_by_the_owning_family(
+    home: Path, infra: Path, creator: str, remover: str, held: bool
 ) -> None:
+    """PR #4493: ``node_modules/`` is the creator family's build output.
+
+    Ancestors and descendants share ownership (``owned_record``), so their
+    plain removal settles. A sibling's (``kin``) or unrelated tree keeps
+    #4240's rule: a regenerable-looking name is no witness for someone
+    else's bytes.
+    """
+    wt = _add_tree(home, infra / "services", creator)
+    (wt / "node_modules" / "pkg").mkdir(parents=True)
+    (wt / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1\n")
+    _restamp(wt)
+    # Non-sensitive build output (node_modules) sheds on plain removal for any
+    # clean idle worktree; sensitive ignored files (.env) still route to HIGH
+    # for sibling/unrelated removers.
+    verdict = _rank(home, _remove(wt), remover)
+    assert verdict.risk is Risk.LOW, verdict.reasons
+    if held:
+        with (infra / "services" / ".git" / "info" / "exclude").open("a") as fh:
+            fh.write(".env\n")
+        (wt / ".env").write_text("SECRET=1\n")
+        env_verdict = _rank(home, _remove(wt), remover)
+        assert env_verdict.risk is Risk.HIGH, env_verdict.reasons
+        assert not env_verdict.targets[0].cleanup_hold
+        assert "ignored entr" in env_verdict.targets[0].reason
+
+
+def test_child_removes_parents_tree_with_unverified_ignored_files(home: Path, infra: Path) -> None:
+    """Operator directive 2026-11-23 (PR #4493): the creator FAMILY cleans up
+    after itself with no approval, ignored files included. A sibling or an
+    unrelated session still holds: see
+    ``test_regenerable_ignored_output_is_shed_only_by_the_owning_family``.
+    """
     wt = _add_tree(home, infra / "services", P)
     _ignore_only(wt)
     assert prov.worktree_state(str(wt), own=True) == "clean"
     verdict = _rank(home, _remove(wt), C)
-    assert verdict.risk is Risk.HIGH and verdict.targets[0].cleanup_hold, verdict.reasons
-    assert "ignored entries the guard cannot prove regenerable" in verdict.targets[0].reason
+    assert not verdict.targets[0].cleanup_hold, verdict.reasons
+    assert verdict.risk is Risk.LOW, verdict.reasons
 
 
 def test_child_removes_parents_tree_with_tracked_change_is_high(home: Path, infra: Path) -> None:
@@ -481,13 +524,14 @@ def test_child_removes_parents_tree_with_open_mr_is_critical(
 
 
 def test_rm_rf_of_parents_tree_with_ignored_env_is_judged(home: Path, infra: Path) -> None:
-    """Exact plain cleanup holds ignored payloads; raw deletion keeps its legacy ranks."""
+    """Raw deletion keeps its legacy ranks. Exact plain cleanup by the creator
+    family sheds the ignored payload (operator directive 2026-11-23, PR #4493:
+    agents clean up after themselves with no approval)."""
     wt = _add_tree(home, infra / "services", P)
     _ignore_only(wt)
     assert _rank(home, f"rm -rf {wt}", C).risk is Risk.HIGH
     plain = _rank(home, _remove(wt), C)
-    assert plain.risk is Risk.HIGH and plain.targets[0].cleanup_hold, plain.reasons
-    assert "the guard cannot prove regenerable" in plain.targets[0].reason
+    assert plain.risk is Risk.LOW and not plain.targets[0].cleanup_hold, plain.reasons
     assert _rank(home, f"rm -rf {wt}", P).risk is Risk.LOW
 
 

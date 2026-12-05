@@ -525,3 +525,43 @@ def test_probe_results_use_only_remaining_budget_and_keep_partial_verdicts(monke
     assert clock.waits == pytest.approx([0.08, 0.07, 0.06])
     assert clock.now() == 0.1
     assert clock.shutdowns == [(False, True)]
+
+
+@pytest.mark.parametrize("worker_start_ms", [99, 100, 200])
+@pytest.mark.parametrize("phase", ["submit", "result"])
+def test_a_submitted_probe_must_start_before_its_deadline(monkeypatch, worker_start_ms, phase):
+    class DelayedWorker(_ProbeBudget):
+        def submit(self, connect, port, timeout):
+            self.submitted.append(self.now())
+
+            def dispatch():
+                self.ms = worker_start_ms
+                return connect(port, timeout)
+
+            # Dispatch after admission, either before the caller can cancel or
+            # after it has entered a wait and can collect the no-verdict result.
+            answer = dispatch() if phase == "submit" else None
+
+            def result(*, timeout):
+                return dispatch() if phase == "result" else answer
+
+            return SimpleNamespace(result=result)
+
+    clock = DelayedWorker()
+    dialled: list[tuple[int, float]] = []
+
+    def connect(port, timeout):
+        dialled.append((port, timeout))
+        return False
+
+    monkeypatch.setattr(roster, "ThreadPoolExecutor", clock.executor)
+    answers = roster._probe_ports({1: 9001}, budget_s=0.1, connect=connect, now=clock.now)
+
+    assert clock.submitted == [0.0]
+    assert clock.shutdowns == [(False, True)]
+    if worker_start_ms < 100:
+        assert dialled == [(9001, roster.PROBE_TIMEOUT_S)]
+        assert answers == {1: False}, "a failed dial is a verdict"
+    else:
+        assert dialled == [], "a worker dispatched at/after the deadline must not dial"
+        assert answers == {}, "a skipped dial is not a failed dial"

@@ -40,7 +40,9 @@ descriptions) is untouched because this module never feeds it.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Sequence
@@ -198,10 +200,10 @@ def _error_names_remedy(entry: Mapping[str, Any] | None) -> bool:
 def link_only_hint(ref: Mapping[str, Any] | None) -> str:
     """One line of remedy copy for a link-only row, per FORGE (finding X3).
 
-    A UI cannot infer this: a gitea row is not "sign in with gh" — there is no
-    CLI in scope for a detect-and-link-only forge at all — and naming the
-    wrong CLI teaches the wrong fix. gh and glab are the two logins this slice
-    can actually consume, so only they are named, each against its own family.
+    A UI cannot infer this: a detect-and-link-only forge has no CLI in scope,
+    and naming the wrong CLI teaches the wrong fix. ``gh``, ``glab``, and
+    ``tea`` are the three logins this slice can consume, so each is named
+    against its own family.
     """
     data = ref if isinstance(ref, Mapping) else {}
     forge = str(data.get("forge") or "")
@@ -218,6 +220,13 @@ def link_only_hint(ref: Mapping[str, Any] | None) -> str:
             "sign in with the glab CLI"
             if host == "gitlab.com"
             else f"sign in with the glab CLI (`glab auth login --hostname {host}`)"
+        )
+        return f"Link only — {remedy} to track this one."
+    if forge == "gitea":
+        remedy = (
+            "sign in with the tea CLI"
+            if host in ("gitea.com", "codeberg.org")
+            else f"sign in with the tea CLI (`tea login add --url https://{host}`)"
         )
         return f"Link only — {remedy} to track this one."
     return "Link only — this host isn't tracked yet."
@@ -290,6 +299,269 @@ def cooling_copy(until: float) -> str:
     should not see two different stories about the same wait.
     """
     return f"this host is rate-limited until {_cooling_stamp(until)}; nothing was fetched yet"
+
+
+#: Maximum character length of ``summary.body_excerpt`` projected onto listing
+#: wire rows. Bounded so the per-session listing stays small and predictable for
+#: inline PR/MR hover preview cards instead of shipping unbounded markdown bodies.
+BODY_EXCERPT_MAX_CHARS = 320
+
+# Every regex below is strictly linear-time O(N) on adversarial untrusted PR/MR
+# bodies: tag matching forbids nested ``<`` inside the tag body so failed opens
+# cannot rescan overlapping suffixes, and block-level patterns are line-anchored.
+_PAREN_OR_NL_RE = re.compile(r"[()\n]")
+_HTML_TAG_RE = re.compile(r"<(?:/?[A-Za-z]|![A-Za-z])[^<>]*>")
+_BLOCKQUOTE_RE = re.compile(r"(?m)^[ \t]*(?:>[ \t]*)+")
+_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,6}(?:[ \t]+|$)")
+_LIST_MARKER_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)|[-*+][ \t]+|\d+\.[ \t]+)"
+)
+_INLINE_DELIM_RE = re.compile(r"`|\*\*|__|~~")
+_TRAILING_PUNCT = " \t\r\n,.;:!?-\u2013\u2014/\\|([{"
+
+
+def _strip_html_comments(text: str) -> str:
+    """Strip ``<!-- ... -->`` HTML comments in linear time.
+
+    Uses ``str.find`` instead of a regex so repeated unclosed ``<!--`` openers
+    cannot trigger quadratic backtracking. An unclosed ``<!--`` discards the
+    remainder of the text so half-written templates do not leak raw markup.
+    """
+    if "<!--" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        if start > pos:
+            out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end == -1:
+            # Unclosed comment: discard through EOF so raw template markup never leaks.
+            break
+        out.append(" ")
+        pos = end + 3
+    return "".join(out)
+
+
+def _parse_fence_open(line: str) -> tuple[str, int] | None:
+    """Return ``(fence_char, fence_len)`` if ``line`` opens a CommonMark fence."""
+    stripped = line.lstrip(" \t")
+    if len(stripped) < 3:
+        return None
+    char = stripped[0]
+    if char not in ("`", "~"):
+        return None
+    info = stripped.lstrip(char)
+    fence_len = len(stripped) - len(info)
+    if fence_len < 3:
+        return None
+    # CommonMark §4.5: backtick fence info strings cannot contain backticks,
+    # which also keeps inline ```` ```foo``` ```` spans at line start intact.
+    if char == "`" and "`" in info:
+        return None
+    return char, fence_len
+
+
+def _is_fence_close(line: str, fence_char: str, min_len: int) -> bool:
+    """Return True if ``line`` closes an open fence of ``(fence_char, min_len)``."""
+    stripped = line.lstrip(" \t")
+    if not stripped or stripped[0] != fence_char:
+        return False
+    rest = stripped.lstrip(fence_char)
+    return (len(stripped) - len(rest)) >= min_len and not rest.strip(" \t")
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Strip CommonMark fenced code blocks line-by-line in linear time.
+
+    Tracks the active fence character (`` ` `` or ``~``) and length so literal
+    triple backticks inside a code block cannot close the fence early and
+    swallow prose between two blocks, inline ```` ```code``` ```` spans survive,
+    and unclosed fences discard cleanly through EOF.
+    """
+    if "```" not in text and "~~~" not in text:
+        return text
+    kept: list[str] = []
+    open_char: str | None = None
+    open_len = 0
+    for line in text.splitlines():
+        if open_char is None:
+            opened = _parse_fence_open(line)
+            if opened is not None:
+                open_char, open_len = opened
+                continue
+            kept.append(line)
+        elif _is_fence_close(line, open_char, open_len):
+            open_char = None
+            open_len = 0
+    return "\n".join(kept)
+
+
+def _build_paren_map(text: str) -> dict[int, int]:
+    """Map each ``(`` index to its matching ``)`` on the same line in O(N)."""
+    stack: list[int] = []
+    matches: dict[int, int] = {}
+    for match in _PAREN_OR_NL_RE.finditer(text):
+        ch = match.group(0)
+        if ch == "(":
+            stack.append(match.start())
+        elif ch == ")":
+            if stack:
+                matches[stack.pop()] = match.start()
+        else:
+            # Markdown link destinations do not span line breaks; clearing per
+            # line prevents an unclosed ``(`` on an earlier line from affecting
+            # later links.
+            stack.clear()
+    return matches
+
+
+def _replace_markdown_links(text: str, *, images_only: bool) -> str:
+    """Strip markdown images or unwrap markdown links in strictly linear O(N) time.
+
+    - ``images_only=True`` replaces ``![alt](url)`` with ``" "``.
+    - ``images_only=False`` replaces ``[label](url)`` with ``label``.
+
+    Each ``](`` candidate searches backward only up to ``search_floor``, which
+    advances past every visited ``](`` so backward scans cover pairwise disjoint
+    slices of ``text`` (total work bounded by O(N)). Balanced parentheses inside
+    URLs (e.g. ``https://en.wikipedia.org/wiki/Foo_(bar)``) are matched via the
+    precomputed single-pass parenthesis map.
+    """
+    if "](" not in text or ")" not in text:
+        return text
+    if images_only and "![" not in text:
+        return text
+
+    paren_map = _build_paren_map(text)
+    if not paren_map:
+        return text
+
+    out: list[str] = []
+    pos = 0
+    search_floor = 0
+    next_mid = text.find("](", 0)
+    while next_mid != -1:
+        close_paren = paren_map.get(next_mid + 1)
+        if close_paren is None:
+            search_floor = next_mid + 1
+            next_mid = text.find("](", next_mid + 2)
+            continue
+
+        last_close = text.rfind("]", search_floor, next_mid)
+        bracket_floor = max(search_floor, last_close + 1)
+        open_bracket = text.rfind("[", bracket_floor, next_mid)
+        if open_bracket == -1:
+            search_floor = next_mid + 1
+            next_mid = text.find("](", next_mid + 2)
+            continue
+
+        if images_only:
+            if open_bracket <= pos or text[open_bracket - 1] != "!":
+                search_floor = next_mid + 1
+                next_mid = text.find("](", next_mid + 2)
+                continue
+            start = open_bracket - 1
+            replacement = " "
+        else:
+            start = open_bracket
+            replacement = text[open_bracket + 1 : next_mid]
+
+        if start > pos:
+            out.append(text[pos:start])
+        out.append(replacement)
+        pos = close_paren + 1
+        search_floor = pos
+        next_mid = text.find("](", pos)
+
+    if pos == 0:
+        return text
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _is_thematic_break(line: str) -> bool:
+    """Return True if ``line`` is a standalone markdown thematic break (``---``/``***``/``___``)."""
+    stripped = line.strip(" \t")
+    if len(stripped) < 3:
+        return False
+    char = stripped[0]
+    if char not in ("-", "*", "_"):
+        return False
+    # Strip horizontal spaces/tabs and check that >= 3 copies of ``char`` make
+    # up the entire line; runs in C time with zero regex backtracking.
+    compact = stripped.replace(" ", "").replace("\t", "")
+    return len(compact) >= 3 and not compact.lstrip(char)
+
+
+def _strip_thematic_breaks(text: str) -> str:
+    """Remove standalone markdown horizontal-rule lines in linear time."""
+    if "-" not in text and "*" not in text and "_" not in text:
+        return text
+    return "\n".join(line for line in text.splitlines() if not _is_thematic_break(line))
+
+
+def _body_excerpt(raw: Any, max_chars: int = BODY_EXCERPT_MAX_CHARS) -> str | None:
+    """Return a bounded plain-text excerpt of a PR/MR markdown body, or ``None``.
+
+    Projected onto ``CodeRequestRow.summary["body_excerpt"]`` so hover preview
+    cards can show a concise description without shipping unbounded raw markdown
+    (templates, code fences, embedded screenshots) over the session listing wire.
+    """
+    if not isinstance(raw, str) or max_chars <= 0:
+        return None
+    if not raw.strip():
+        return None
+
+    text = _strip_html_comments(raw)
+    text = _strip_fenced_code_blocks(text)
+    # Strip images before links so ``![alt](url)`` does not leave a stray ``!``
+    # and linked badges ``[![alt](img)](href)`` collapse cleanly to empty text.
+    text = _replace_markdown_links(text, images_only=True)
+    if "<" in text and ">" in text:
+        text = _HTML_TAG_RE.sub(" ", text)
+    text = _replace_markdown_links(text, images_only=False)
+    # Strip blockquotes before thematic breaks, headings, and lists so quoted
+    # rules/headings/task items (``> ---``, ``> ### Title``, ``> - [x] item``)
+    # clean in one pass; strip thematic breaks before list markers so ``* * *``
+    # does not leave stray asterisks behind.
+    if ">" in text:
+        text = _BLOCKQUOTE_RE.sub("", text)
+    text = _strip_thematic_breaks(text)
+    if "#" in text:
+        text = _HEADING_RE.sub("", text)
+    text = _LIST_MARKER_RE.sub("", text)
+    if "`" in text or "**" in text or "__" in text or "~~" in text:
+        text = _INLINE_DELIM_RE.sub("", text)
+
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars == 1:
+        return "\u2026"
+
+    limit = max_chars - 1
+    cut = cleaned.rfind(" ", 0, limit + 1)
+    # Fall back to a hard cut when there is no reasonable word boundary (e.g. a
+    # single giant token or a tiny prefix before one) so we do not discard most
+    # of the excerpt budget.
+    if cut <= 0 or cut < limit // 2:
+        prefix = cleaned[:limit]
+    else:
+        prefix = cleaned[:cut]
+
+    trimmed = prefix.rstrip(_TRAILING_PUNCT)
+    if not trimmed:
+        trimmed = cleaned[:limit].rstrip()
+    return f"{trimmed}\u2026"
 
 
 def view_row(
@@ -378,6 +650,10 @@ def view_row(
                     "updated_at",
                 )
             }
+            # Project a bounded plain-text excerpt instead of exposing the
+            # cached raw markdown ``body``, which can hold kilobytes of PR
+            # templates, diffs, and screenshots that would bloat the listing wire.
+            row["summary"]["body_excerpt"] = _body_excerpt(summary.get("body"))
             row["summary"]["ci"] = entry.get("ci")
             row["summary"]["url"] = str(ref_map.get("url") or "")
             # The UI's row contract reads ``summary.comments``
@@ -713,12 +989,22 @@ async def probe_shorthand(
     return (verdict, None) if verdict == "issue" else ("unknown", None)
 
 
+#: Carries ``refresh_session``'s ``session_id`` across ``refresh_keys`` without
+#: widening ``refresh_keys``'s call-site kwargs (callers and test doubles may
+#: wrap or monkeypatch ``refresh_keys(config_dir, refs, *, force=False,
+#: on_changed=None)`` with the original 4-parameter signature).
+_guard_refresh_session_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_guard_refresh_session_id", default=None
+)
+
+
 async def refresh_keys(
     config_dir: Any,
     refs: Sequence[Ref],
     *,
     force: bool = False,
     on_changed: Callable[[str], Awaitable[None]] | None = None,
+    session_id: str | None = None,
 ) -> RefreshReport:
     """Fetch ``refs`` under the key locks, writing entries; never raises for a ref.
 
@@ -738,6 +1024,7 @@ async def refresh_keys(
     ref that did not change (a 304, a skipped/throttled ref) never calls it.
     """
     started = time.time()
+    effective_session_id = session_id if session_id is not None else _guard_refresh_session_id.get()
     report = RefreshReport()
     for ref in refs:
         async with _key_lock(config_dir, ref.key):
@@ -767,7 +1054,9 @@ async def refresh_keys(
                     continue
             report.attempted.append(ref.key)
             try:
-                changed = await _fetch_one(config_dir, ref, force=force)
+                changed = await _fetch_one(
+                    config_dir, ref, force=force, session_id=effective_session_id
+                )
             except Exception:  # noqa: BLE001 - one ref never fails the pass
                 logger.warning("code-request refresh failed for %s", ref.key, exc_info=True)
                 report.failed[ref.key] = "refresh failed"
@@ -821,10 +1110,14 @@ async def refresh_session(
             except Exception:  # noqa: BLE001 - a missing index is not a failure
                 logger.debug("could not touch the code-request index", exc_info=True)
 
-        report = _merge_reports(
-            report,
-            await refresh_keys(config_dir, planned.refs, force=force, on_changed=_touch_index),
-        )
+        token = _guard_refresh_session_id.set(session_id or None)
+        try:
+            report = _merge_reports(
+                report,
+                await refresh_keys(config_dir, planned.refs, force=force, on_changed=_touch_index),
+            )
+        finally:
+            _guard_refresh_session_id.reset(token)
     if session_id:
         attempted_keys = [ref.key for ref in planned.refs]
         # Consume the turn-end/wake ``all`` mark on THIS pass too: the plan above
@@ -947,7 +1240,9 @@ def schedule_session_refresh(
     return True
 
 
-async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
+async def _fetch_one(
+    config_dir: Any, ref: Ref, *, force: bool = False, session_id: str | None = None
+) -> bool:
     """Fetch one ref under the design's failure policy. Returns whether the row changed.
 
     Never raises for an expected condition: every branch here either writes a
@@ -957,6 +1252,7 @@ async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
     adapter = adapter_for(ref)
     if adapter is None:
         return False
+    effective_session_id = session_id if session_id is not None else _guard_refresh_session_id.get()
     prior = fetch_cache.read_entry(config_dir, ref)
     try:
         token = await asyncio.to_thread(resolve, ref.host, ref.forge)
@@ -976,11 +1272,23 @@ async def _fetch_one(config_dir: Any, ref: Ref, *, force: bool = False) -> bool:
             stored=(prior or {}).get("pieces") or {},
         )
     except ForgeHTTPError as exc:
-        return await _handle_fetch_error(config_dir, ref, prior, exc, token)
+        return await _handle_fetch_error(
+            config_dir, ref, prior, exc, token, session_id=effective_session_id
+        )
     fetch_cache.clear_key_backoff(ref.key)
     fetch_cache.note_host_success(ref.host)
     entry = _build_entry(ref, prior, outcome, adapter)
     fetch_cache.write_entry(config_dir, entry, ref=ref)
+    try:
+        from local_operator.guard.work_runtime import record_attributed_review_cycle
+
+        record_attributed_review_cycle(
+            entry,
+            config_dir=config_dir if effective_session_id else None,
+            session_id=effective_session_id,
+        )
+    except Exception:  # noqa: BLE001 -- Guard telemetry never fails forge refreshes
+        pass
     return bool(outcome.pieces)
 
 
@@ -990,6 +1298,8 @@ async def _handle_fetch_error(
     prior: Mapping[str, Any] | None,
     exc: ForgeHTTPError,
     token: Token,
+    *,
+    session_id: str | None = None,
 ) -> bool:
     """The failure policy, one branch per ``kind`` (design §D.4)."""
     if exc.kind == "unauthorized":
@@ -1031,10 +1341,23 @@ async def _handle_fetch_error(
                 )
                 fetch_cache.note_key_failure(ref.key)
                 return changed
-            return await _handle_fetch_error(config_dir, ref, prior, second, fresh)
+            return await _handle_fetch_error(
+                config_dir, ref, prior, second, fresh, session_id=session_id
+            )
         fetch_cache.clear_key_backoff(ref.key)
         fetch_cache.note_host_success(ref.host)
-        fetch_cache.write_entry(config_dir, _build_entry(ref, prior, outcome, adapter), ref=ref)
+        entry = _build_entry(ref, prior, outcome, adapter)
+        fetch_cache.write_entry(config_dir, entry, ref=ref)
+        try:
+            from local_operator.guard.work_runtime import record_attributed_review_cycle
+
+            record_attributed_review_cycle(
+                entry,
+                config_dir=config_dir if session_id else None,
+                session_id=session_id,
+            )
+        except Exception:  # noqa: BLE001 -- Guard telemetry never fails forge refreshes
+            pass
         return bool(outcome.pieces)
     if exc.kind == "rate_limited":
         fetch_cache.note_rate_limited(ref.host, reset_at=exc.reset_at, retry_after=exc.retry_after)
@@ -1066,6 +1389,7 @@ async def _handle_fetch_error(
 
 
 _REJECTED = "credential rejected — sign in again with gh/glab, then refresh"
+_REJECTED_GITEA = "credential rejected — sign in again with tea, then refresh"
 
 
 def _rejected_message(token: Token) -> str:
@@ -1073,10 +1397,12 @@ def _rejected_message(token: Token) -> str:
 
     "Sign in again with gh" is the wrong remedy on a mesh node — the login the
     forge rejected lives on the device that lent it, and a local sign-in would
-    only shadow the arrangement. Every local arm keeps :data:`_REJECTED`.
+    only shadow the arrangement. Every local arm keeps its CLI-matching copy.
     """
     if token.source == "brokered":
         return borrowed_expired_message(token.lender)
+    if token.forge == "gitea":
+        return _REJECTED_GITEA
     return _REJECTED
 
 

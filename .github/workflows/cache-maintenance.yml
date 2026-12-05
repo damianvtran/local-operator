@@ -1,0 +1,45 @@
+name: Cache Maintenance
+
+# Daily GitHub Actions cache retention GC so shared `refs/heads/main` caches
+# (setup-uv, mobile-web-dist, test-cache) stay well below the 10 GB repo quota
+# and are never evicted by closed PRs, release tags, or legacy pip caches.
+on:
+  schedule:
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: cache-maintenance-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prune-caches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Prune legacy pip, immutable tag, closed/stale PR, and superseded main caches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/prune_actions_caches.py \
+            --repo "${{ github.repository }}" \
+            --default-branch main \
+            --tag-max-age-hours 12 \
+            --branch-max-age-hours 48 \
+            --keep-main-per-family 2 \
+            --max-total-mb 6000 \
+            --purge-prefix setup-python-

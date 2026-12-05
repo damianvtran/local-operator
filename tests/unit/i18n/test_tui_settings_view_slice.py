@@ -337,9 +337,8 @@ async def _paint_every_surface(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("locale", resolve.shipped_locales())
 async def test_every_shipped_locale_paints_the_settings_view(
-    shipped_fr, locale: str, monkeypatch: pytest.MonkeyPatch
+    shipped_fr, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Regression for PR #4361 review R1/R2 (QA Q1/Q2): `ur` crashed on open.
 
@@ -349,26 +348,34 @@ async def test_every_shipped_locale_paints_the_settings_view(
     which the display boundary admits only as printable ASCII. Both raised at
     paint, so only a frame painted with the REAL shipped catalogue in every
     locale can catch the class — not a synthetic one, and not English.
+
+    Shares one mounted ``OperatorApp`` across all shipped locales (switching
+    active locale and repainting between passes) to avoid 8 redundant Textual
+    app boots while preserving every locale's paint and isolate assertions.
     """
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(180, 40)) as pilot:
         await pilot.pause()
-        text.set_active_locale(locale)
         app._open_settings_view()
         view = app.query_one(SettingsView)
         await pilot.pause()
-        got = await _paint_every_surface(view, pilot, monkeypatch)
-    # Each scope tag sits on the shared value column; four sections carry one.
-    tagged = [line for line in got["lines"] if line[sv_mod._VALUE_COLUMN :].strip()]
-    assert tagged, got["lines"]
-    # The widest ladder rung names the browse keys verbatim in every locale.
-    assert "↑↓" in got["ladder"][0], got["ladder"]
-    assert len(got["ladder"]) == 4, got["ladder"]
-    # A projected string balances its isolates: every opener has a closer.
-    for painted in [got["add"], got["plain"], got["unset"], *got["ladder"], *got["lines"]]:
-        opens = sum(painted.count(c) for c in "\u2066\u2067\u2068")
-        assert opens == painted.count("\u2069"), repr(painted)
-    assert got["teams"].rstrip().endswith(got["agents"].rstrip().splitlines()[-1])
+        for locale in resolve.shipped_locales():
+            text.set_active_locale(locale)
+            view.action_pane(0)
+            view._repaint()
+            await pilot.pause()
+            got = await _paint_every_surface(view, pilot, monkeypatch)
+            # Each scope tag sits on the shared value column; four sections carry one.
+            tagged = [line for line in got["lines"] if line[sv_mod._VALUE_COLUMN :].strip()]
+            assert tagged, (locale, got["lines"])
+            # The widest ladder rung names the browse keys verbatim in every locale.
+            assert "↑↓" in got["ladder"][0], (locale, got["ladder"])
+            assert len(got["ladder"]) == 4, (locale, got["ladder"])
+            # A projected string balances its isolates: every opener has a closer.
+            for painted in [got["add"], got["plain"], got["unset"], *got["ladder"], *got["lines"]]:
+                opens = sum(painted.count(c) for c in "\u2066\u2067\u2068")
+                assert opens == painted.count("\u2069"), (locale, repr(painted))
+            assert got["teams"].rstrip().endswith(got["agents"].rstrip().splitlines()[-1]), locale
 
 
 @pytest.mark.asyncio
@@ -405,3 +412,26 @@ async def test_es_roster_spill_count_never_wraps_the_tab_row(shipped_fr) -> None
     assert pane[-1].strip() == "solo lectura", pane
     # The roster still says it is withholding entries rather than going silent.
     assert any("más" in line and "equipos" in line for line in pane), pane
+
+
+def test_zh_cn_editor_suggest_hint_uses_the_footer_term() -> None:
+    """zh-CN names the ↑↓ suggestion browse with ONE term on both surfaces.
+
+    The settings footer (``tui.settings_view.chrome.footer.suggestions``) and
+    the editor's widest hint (``editor.suggest_long``) label the same action —
+    the arrows move the highlight through the suggestion dropdown — and both
+    are on screen at once while a suggest key is edited. zh-CN shipped
+    浏览建议 in the footer but 选建议 in the editor hint, so one control read
+    as two. The zh-CN style guide ("Locale calls") now fixes the term as
+    浏览建议 (选 reads as choose/select, which 选择 owns); this pins the editor
+    hint to whatever the footer says so a future retranslation of either side
+    cannot split them again silently. ``suggest_medium`` is deliberately not
+    checked: its slot only has room for the bare verb 浏览.
+    """
+    zh = EN_ROOT / "zh-CN"
+    view = json.loads((zh / f"{NS}.json").read_text("utf-8"))
+    chrome = json.loads((zh / f"{NS}.chrome.json").read_text("utf-8"))
+    term = chrome["tui.settings_view.chrome.footer.suggestions"]
+    assert term == "浏览建议"
+    assert term in view["tui.settings_view.editor.suggest_long"]
+    assert "选建议" not in view["tui.settings_view.editor.suggest_long"]

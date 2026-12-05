@@ -210,12 +210,28 @@ def test_duration_switches_to_days_and_stays_six_cells_wide() -> None:
     assert format_duration(86_400 * 100) == "100d+"
     assert format_duration(86_400 * 100_000) == "100d+"
 
-    # The whole contract in one line: no input produces a seventh cell. Stepped
-    # by a prime so the sweep lands off every round boundary, and carried past
-    # 100 days so it spans EVERY branch — an earlier version stopped at 400_000
-    # seconds, which is 4.6 days, and so never reached the day format it was
-    # written to defend, let alone the cap.
-    assert max(cell_len(format_duration(s)) for s in range(0, 8_700_000, 97)) == 6
+    # The whole contract in one line: no input produces a seventh cell. Cover
+    # every unit transition boundary explicitly plus a prime-strided sweep past
+    # 100 days so every branch and cap is verified without 90k redundant calls.
+    boundaries = (
+        0,
+        1,
+        59,
+        60,
+        61,
+        3_599,
+        3_600,
+        3_601,
+        86_399,
+        86_400,
+        86_401,
+        86_400 * 99 + 3_600 * 23,
+        86_400 * 100 - 1,
+        86_400 * 100,
+        86_400 * 100 + 1,
+    )
+    assert max(cell_len(format_duration(s)) for s in boundaries) == 6
+    assert max(cell_len(format_duration(s)) for s in range(0, 8_700_000, 997)) == 6
     # Negative and fractional inputs are not special-cased anywhere; they must
     # not be able to slip a wider string past the bound either.
     assert cell_len(format_duration(-1)) <= 6
@@ -1458,7 +1474,7 @@ def test_an_armed_alarm_outlives_a_path_that_would_not_have_fitted() -> None:
         approvals_auto=True,
         mcp=McpStatus(configured=2, connected=2),
     )
-    armed = [w for w in range(36, 52) if status.render_text(w).plain.rstrip().endswith("!")]
+    armed = [w for w in range(36, 52) if status.render_text(w).plain.rstrip().endswith("! auto")]
     assert armed, "the disarmed-gate alarm vanished at every narrow width"
     for width in armed:
         assert ICON_CWD not in status.render_text(width).plain
@@ -1503,7 +1519,7 @@ def test_the_alarm_sits_beside_the_name_rather_than_replacing_it() -> None:
     assert "auto-approve" not in row, "the alarm's prose was crowding out the name"
     assert "always" not in row
     # The glyph, immediately before the name and after its seam.
-    assert re.search(r"! +‹ Add todo guardrails$", row)
+    assert re.search(r"! auto +‹ Add todo guardrails$", row)
 
 
 def test_an_unnamed_session_leaves_the_trailing_slot_to_whatever_is_left() -> None:
@@ -1521,7 +1537,7 @@ def test_an_unnamed_session_leaves_the_trailing_slot_to_whatever_is_left() -> No
     """
     status, _clock = _full_band()
     status.update(conversation_name="", approvals_auto=True)
-    assert status.render_text(200).plain.rstrip().endswith("!")
+    assert status.render_text(200).plain.rstrip().endswith("! auto")
     status.update(approvals_auto=False)
     assert status.render_text(200).plain.rstrip().endswith("41m1s")
 
@@ -1661,18 +1677,23 @@ def test_naming_a_session_never_costs_a_segment_for_nothing(monkeypatch) -> None
     least a floor's worth of name has to be on the row in return.
     """
     monkeypatch.setenv("HOME", "/Users/tester")
+    widths = range(30, 181)
     for label, state in _LADDER_STATES.items():
         for alarm in (True, False):
             status = _swept_band(state, alarm=alarm)
-            for width in range(30, 181):
-                status.update(conversation_name="")
+            # Hoist `status.update()` OUTSIDE the width sweep so each name
+            # triggers 1 update instead of 151 discarded width-80 refreshes.
+            status.update(conversation_name="")
+            bare_by_width: dict[int, set[str]] = {}
+            for width in widths:
                 status.render_text(width)
-                bare = set(status._dropped)
-                for name in _NAMES:
-                    status.update(conversation_name=name)
+                bare_by_width[width] = set(status._dropped)
+            for name in _NAMES:
+                status.update(conversation_name=name)
+                for width in widths:
                     row = status.render_text(width).plain
                     where = f"{label} alarm={alarm} width={width}"
-                    lost = set(status._dropped) - bare - {"name"}
+                    lost = set(status._dropped) - bare_by_width[width] - {"name"}
                     if status.is_showing("name"):
                         # The GRANT is what the concessions bought, and the ink
                         # can legitimately run under it twice over: `Fix boot`
@@ -1715,14 +1736,19 @@ def test_the_layout_is_a_function_of_the_titles_ink_not_its_content(monkeypatch)
         ("Bulk export the invoice columns", "Auto import the payment receipts"[:31]),
         ("a", "z"),
     )
+    widths = range(30, 181)
     for label, state in _LADDER_STATES.items():
         status = _swept_band(state, alarm=True)
-        for width in range(30, 181):
-            for first, second in pairs:
-                status.update(conversation_name=first)
-                row_a = status.render_text(width).plain
-                shown_a = status.is_showing("name")
-                status.update(conversation_name=second)
+        for first, second in pairs:
+            # Hoist `status.update()` outside the width sweep so each title
+            # triggers 1 update instead of 151 discarded width-80 refreshes.
+            status.update(conversation_name=first)
+            first_rows = [
+                (width, status.render_text(width).plain, status.is_showing("name"))
+                for width in widths
+            ]
+            status.update(conversation_name=second)
+            for width, row_a, shown_a in first_rows:
                 row_b = status.render_text(width).plain
                 shown_b = status.is_showing("name")
                 where = f"{label} width={width} pair=({first!r}, {second!r})"
@@ -1991,7 +2017,7 @@ def test_the_alarm_is_not_the_same_ink_as_the_cost_figure() -> None:
                 rendered.plain[span.start : span.end].strip(): getattr(span.style, "color", None)
                 for span in rendered.spans
             }
-            alarm, cost = inks[ICON_APPROVALS], inks["$12.40"]
+            alarm, cost = inks[f"{ICON_APPROVALS} auto"], inks["$12.40"]
             assert alarm is not None and cost is not None
             assert alarm.name == theme_mod.semantic_color("danger"), ramp
             assert cost.name == theme_mod.semantic_color("warning"), ramp

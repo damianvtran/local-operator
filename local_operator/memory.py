@@ -34,6 +34,7 @@ from typing import Any, Iterator
 from urllib.parse import parse_qs, urlsplit
 
 from local_operator.compaction.tokens import count_text_tokens
+from local_operator.memory_arguments import SCOPES as SCOPES
 from local_operator.redaction_shapes import match_shape_names
 from local_operator.supplements.denylist import is_sensitive
 
@@ -45,7 +46,6 @@ SESSION_EXPORT_NAME = "memory-session.jsonl"
 #: captured it; any deliberate act on it (an edit through ``put``, a move) makes
 #: it a deliberate fact, and deliberate facts never auto-expire (decision D2).
 CAPTURE_AUTHOR = "deterministic-capture"
-SCOPES = ("global", "session", "team", "agent")
 DEFAULT_EXCLUDED_DEVICES: tuple[str, ...] = ()
 # One protocol definition shared by publication, execution and pre-journal retention.
 # Valid JSON is insufficient: a rejected scalar/list/unknown key can itself contain
