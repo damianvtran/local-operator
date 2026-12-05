@@ -332,6 +332,10 @@ class ArchiveCacheUnavailable(ArchiveError):
     """
 
 
+class _ArchiveCachePublicationChanged(ArchiveCacheUnavailable):
+    """The decoded copy or its receipt was displaced, not a reason to restore."""
+
+
 # ---------------------------------------------------------------------------
 # Names, defaults, bounds
 # ---------------------------------------------------------------------------
@@ -909,6 +913,7 @@ def _cached_plain(
     *,
     verify_source: bool = False,
     proof: list[ArchiveReadProof] | None = None,
+    expected_archive_source: list[int] | None = None,
 ) -> Path | None:
     """The validated cache copy of ``archive``, or ``None`` on a miss."""
     entry = _cache_entry_dir(directory)
@@ -917,6 +922,11 @@ def _cached_plain(
     if isinstance(meta, dict):
         try:
             archive_stat = archive.stat()
+            if (
+                expected_archive_source is not None
+                and _cache_source_stamp(archive_stat) != expected_archive_source
+            ):
+                return None
             cached_stat = plain.stat()
             archive_stamp = journal_file_stamp(archive_stat)
             cached_stamp = journal_file_stamp(cached_stat)
@@ -939,7 +949,10 @@ def _cached_plain(
                     return None
                 if proof is not None:
                     proof.append(ArchiveReadProof((archive.name, archive_stamp), cached_stamp))
-                _touch_cache_meta(entry / ".meta.json", meta)
+                # A contending reader only validates the new publication. It
+                # must not write the winner's snapshot back over a newer receipt.
+                if expected_archive_source is None:
+                    _touch_cache_meta(entry / ".meta.json", meta)
                 return plain
         except OSError:
             pass
@@ -1122,8 +1135,14 @@ def _materialise(
 
                 def check_publication() -> None:
                     check_source()
-                    if plain_source != _cache_source_stamp(plain.stat()):
-                        raise ArchiveCacheUnavailable(f"{archive.name}: cache publication changed")
+                    try:
+                        current = _cache_source_stamp(plain.stat())
+                    except FileNotFoundError:
+                        current = None  # normal cache eviction can also displace the file
+                    if plain_source != current:
+                        raise _ArchiveCachePublicationChanged(
+                            f"{archive.name}: cache publication changed"
+                        )
 
                 recorded = _write_json_atomic(
                     entry / ".meta.json",
@@ -1144,13 +1163,15 @@ def _materialise(
                     before_publish=check_publication,
                 )
                 check_publication()
-                if verify_source and not (
-                    recorded
-                    and verify_archive_cache_source(
+                if verify_source:
+                    if not recorded:
+                        raise ArchiveCacheUnavailable(f"{archive.name}: cache proof unavailable")
+                    if not verify_archive_cache_source(
                         directory, archive, tuple(archive_source), published
-                    )
-                ):
-                    raise ArchiveCacheUnavailable(f"{archive.name}: cache proof unavailable")
+                    ):
+                        raise _ArchiveCachePublicationChanged(
+                            f"{archive.name}: cache publication changed"
+                        )
                 if proof is not None:
                     proof.append(
                         ArchiveReadProof(
@@ -1158,6 +1179,21 @@ def _materialise(
                             journal_file_stamp(published),
                         )
                     )
+    except _ArchiveCachePublicationChanged:
+        # Recheck once without publishing or decoding again. Only the other
+        # decoder's receipt can vouch for its file, and only for the exact
+        # archive generation we decoded. An incomplete pair stays a cache error.
+        winner = _cached_plain(
+            directory,
+            archive,
+            codec,
+            verify_source=True,
+            proof=proof,
+            expected_archive_source=archive_source,
+        )
+        if winner is None:
+            raise
+        return winner
     except (OSError, ArchiveError) as exc:
         logger.warning("transcript compression: cannot cache %s: %s", directory.name, exc)
         if reserved:
@@ -1193,7 +1229,8 @@ def transcript_for_read(
     wrong for a pure reader: a phone opening one image would re-inflate the
     transcript the pass just compressed, on exactly the low-disk device the
     cache exists for. A read-only caller gets the cache copy or the typed
-    error.
+    error. An unsettled concurrent publication never triggers a restore, even
+    for legacy callers.
 
     ``verify_source`` also forbids a restore and requires an exact held-FD
     decode witness to reuse cached bytes. Older metadata is not a witness;
@@ -1235,6 +1272,10 @@ def transcript_for_read(
         return _materialise(
             directory, archive, codec, verify_source=verify_source, proof=archive_proof
         )
+    except _ArchiveCachePublicationChanged:
+        # Competing publication or eviction isn't archive damage or lack of disk
+        # space. Never turn an unsettled cache into an in-place restore.
+        raise
     except (ArchiveCorrupt, ArchiveCacheUnavailable) as failure:
         # TWO REASONS, TWO REPORTS, and the read-only caller gets the real one. The
         # cache copy failed either because the archive did not decode or because

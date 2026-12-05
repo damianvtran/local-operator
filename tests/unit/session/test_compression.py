@@ -1038,6 +1038,77 @@ def test_cache_miss_does_not_remove_an_inflight_publication(
             allow_replacement.set()
 
 
+@pytest.mark.parametrize("verify_source", [False, True], ids=["desktop", "verified"])
+@pytest.mark.parametrize("held_receipt", [True, False], ids=["held-receipt", "missing-proof"])
+def test_displaced_cache_publication_reuses_only_a_verified_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_source: bool, held_receipt: bool
+) -> None:
+    body = _transcript(4)
+    directory = _session(_store(tmp_path), "competing-cache-readers", body=body)
+    assert compression.compress_session(directory, codec="gzip").status == "compressed"
+    archive = compression.archive_path(directory)
+    assert archive is not None
+    packed, digest = archive.read_bytes(), _sha(archive)
+    preview = directory / compression.PREVIEW_SIDECAR_NAME
+    preview_bytes = preview.read_bytes()
+    first_file, winner_ready = Event(), Event()
+    original_write = compression._write_json_atomic
+
+    def gate_receipt(path, value, **kwargs):
+        if path.name == ".meta.json" and not first_file.is_set():
+            # The first reader has published its file but not its receipt. Hold
+            # it until the second reader has published and validated both names.
+            first_file.set()
+            assert winner_ready.wait(5)
+        return original_write(path, value, **kwargs)
+
+    monkeypatch.setattr(compression, "_write_json_atomic", gate_receipt)
+    loser_proof: list[compression.ArchiveReadProof] = []
+    winner_proof: list[compression.ArchiveReadProof] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        loser = pool.submit(
+            compression.transcript_for_read,
+            directory,
+            verify_source=verify_source,
+            archive_proof=loser_proof,
+        )
+        try:
+            assert first_file.wait(5)
+            winner = pool.submit(
+                compression.transcript_for_read,
+                directory,
+                read_only=True,
+                verify_source=True,
+                archive_proof=winner_proof,
+            )
+            cached = winner.result(5)
+            assert cached is not None and cached.read_bytes() == body
+            if not held_receipt:
+                # Keep the generation pair but remove the held-decoder proof.
+                meta_path = cached.parent / ".meta.json"
+                meta = json.loads(meta_path.read_text())
+                del meta["source_proof"]
+                meta_path.write_text(json.dumps(meta))
+        finally:
+            winner_ready.set()
+        if held_receipt:
+            resolved = loser.result(5)
+            assert resolved == cached and resolved.read_bytes() == body
+            assert loser_proof == winner_proof and len(loser_proof) == 1
+            with resolved.open("rb") as handle:
+                assert loser_proof[0].for_descriptor(os.fstat(handle.fileno())) == (
+                    archive.name,
+                    compression.journal_file_stamp(archive.stat()),
+                )
+        else:
+            with pytest.raises(compression.ArchiveCacheUnavailable, match="publication changed"):
+                loser.result(5)
+            assert not loser_proof
+    assert archive.read_bytes() == packed and _sha(archive) == digest
+    assert preview.read_bytes() == preview_bytes
+    assert not compression.plain_path(directory).exists()
+
+
 def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Path) -> None:
     """m-1: a truncated archive must not read as "not enough space".
 
@@ -1067,6 +1138,12 @@ def test_a_damaged_archive_is_reported_as_damage_not_as_a_full_disk(tmp_path: Pa
     assert "not enough space" not in message, message
     assert archive.name in message, message
     assert "ended" in message or "decoded" in message, message
+    # Unlike contention, a real decode failure still takes the compatibility
+    # fallback, which also refuses to restore this genuinely truncated data.
+    with pytest.raises(
+        compression.ArchiveCorrupt, match="could not be decoded into a readable copy"
+    ):
+        compression.transcript_for_read(directory)
     # The archive is untouched and no plain file was published over it.
     assert archive.is_file()
     assert not (directory / compression.PLAIN_FILENAME).exists()
