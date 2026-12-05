@@ -1414,15 +1414,11 @@ class TestWave1RemediationRegressions:
             assert rows[-1]["http_status"] == 400
             assert rows[-1]["ok"] is False
 
-    def test_sse_midstream_disconnect_error_events_bom_and_parity_after_retry(
+    def test_sse_parity_distinguishes_interrupted_200s_from_non_2xx_retries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # M1 + m5:
-        # Attempt 1: HTTP 200 SSE mid-stream TCP disconnect (0 tokens).
-        # Attempt 2: HTTP 200 SSE Anthropic overloaded_error event.
-        # Attempt 3: HTTP 200 SSE ending cleanly without message_stop (0 tokens).
-        # Attempt 4: HTTP 429 with Content-Type: text/event-stream echoing upstream key.
-        # Attempt 5: Clean retry with leading UTF-8 BOM on first SSE line -> ok!
+        # Arm A gets three interrupted 200s, then a successful retry. Arm B
+        # gets 429/503 rejections before the same successful response.
         upstream_secret = "opaque_sse_err_secret_445566"
         monkeypatch.setenv("SSE_ERR_UPSTREAM_KEY", upstream_secret)
         attempt_counter = {"n": 0}
@@ -1433,8 +1429,7 @@ class TestWave1RemediationRegressions:
             if n == 1:
                 # Truncated chunked stream: upstream drops connection mid-SSE.
                 handler.start_sse(200)
-                handler.wfile.write(b"10\r\n: keepalive")
-                handler.wfile.flush()
+                handler.write_sse_chunk(": keepalive\n\n")
                 return
             if n == 2:
                 handler.start_sse(200)
@@ -1445,12 +1440,15 @@ class TestWave1RemediationRegressions:
                 handler.finish_sse()
                 return
             if n == 3:
-                # Clean EOF without terminal message_stop event.
+                # Partial usage survives clean HTTP EOF without message_stop.
                 handler.start_sse(200)
-                handler.write_sse_chunk('event: ping\ndata: {"type":"ping"}\n\n')
+                handler.write_sse_chunk(
+                    'event: message_delta\ndata: {"type":"message_delta",'
+                    '"usage":{"output_tokens":7}}\n\n'
+                )
                 handler.finish_sse()
                 return
-            if n == 4:
+            if n == 5:
                 handler.start_sse(429)
                 handler.write_sse_chunk(
                     f'event: error\ndata: {{"type":"error","error":{{"message":"rate limit '
@@ -1458,7 +1456,10 @@ class TestWave1RemediationRegressions:
                 )
                 handler.finish_sse()
                 return
-            # Attempt 5: valid SSE stream with leading UTF-8 BOM (\ufeff).
+            if n == 6:
+                handler.send_json(503, {"type": "error", "error": {"message": "unavailable"}})
+                return
+            # Both arms recover with a valid SSE stream with leading UTF-8 BOM (\ufeff).
             handler.start_sse(200)
             msg_start = {
                 "type": "message_start",
@@ -1495,61 +1496,73 @@ class TestWave1RemediationRegressions:
             )
             with WireMeterProxy(cfg) as proxy:
                 with httpx.Client(timeout=10.0, trust_env=False) as client:
-                    # Attempt 1: truncated chunked SSE triggers RemoteProtocolError on client.
-                    with pytest.raises(httpx.HTTPError):
-                        client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    # Attempt 2: HTTP 200 SSE error frame
-                    r2 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r2.status_code == 200
-                    # Attempt 3: HTTP 200 SSE without message_stop
-                    r3 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r3.status_code == 200
-                    # Attempt 4: HTTP 429 text/event-stream
-                    r4 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r4.status_code == 429
-                    assert upstream_secret not in r4.text
-                    # Attempt 5: Clean retry with BOM
-                    r5 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
-                    assert r5.status_code == 200
+                    url = f"{proxy.base_url}/v1/messages"
+                    with client.stream("POST", url, json=payload) as interrupted:
+                        assert interrupted.status_code == 200
+                        with pytest.raises(httpx.RemoteProtocolError):
+                            interrupted.read()
+                    for _ in range(3):
+                        assert client.post(url, json=payload).status_code == 200
 
-            raw_ledger = ledger_a.read_text(encoding="utf-8")
-            assert upstream_secret not in raw_ledger
+            ledger_b = tmp_path / "sse_retry_b.jsonl"
+            with WireMeterProxy(cfg.model_copy(update={"ledger_path": ledger_b})) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    url = f"{proxy.base_url}/v1/messages"
+                    rejected = client.post(url, json=payload)
+                    assert rejected.status_code == 429
+                    assert upstream_secret not in rejected.text
+                    assert client.post(url, json=payload).status_code == 503
+                    assert client.post(url, json=payload).status_code == 200
+
+            assert upstream_secret not in ledger_b.read_text(encoding="utf-8")
             rows = _read_ledger(ledger_a)
-            assert len(rows) == 5
-            assert [r["ok"] for r in rows] == [False, False, False, False, True]
-            assert rows[0]["error"] is not None
+            retries = _read_ledger(ledger_b)
+            assert [r["http_status"] for r in rows] == [200, 200, 200, 200]
+            assert [r["ok"] for r in rows] == [False, False, False, True]
+            assert rows[0]["error"].startswith("RemoteProtocolError:")
             assert "overloaded_error" in rows[1]["error"]
             assert "incomplete_sse_stream" in rows[2]["error"]
-            assert rows[3]["http_status"] == 429 and rows[3]["error"].startswith("HTTP 429:")
-            assert rows[4]["wire_served_model"] == "anthropic/claude-sonnet-5.5"
-            assert rows[4]["input_tokens"] == 500
-            assert rows[4]["output_tokens"] == 50
+            assert all(r["wire_served_model"] is None for r in rows[:3])
+            assert all(r["cost_basis"] == "unknown" for r in rows[:3])
+            assert [r["input_tokens"] for r in rows] == [0, 0, 0, 500]
+            assert [r["output_tokens"] for r in rows] == [0, 0, 7, 50]
+
+            assert [r["http_status"] for r in retries] == [429, 503, 200]
+            assert [r["ok"] for r in retries] == [False, False, True]
+            for r in retries[:2]:
+                assert r["error"].startswith(f"HTTP {r['http_status']}:")
+                assert r["input_tokens"] == r["output_tokens"] == 0
+                assert r["wire_served_model"] is None
+                assert r["cost_basis"] == "unknown"
+
+            allowed_models = {"anthropic/claude-sonnet-5.5"}
+            summary_b = summarize_ledger(ledger_b)
+            assert summary_b["unknown_cost_requests"] == 0
+            assert summary_b["missing_wire_model_requests"] == 0
+            assert check_parity(summary_b, summary_b, allowed_models=allowed_models)["passed"]
 
             summary_a = summarize_ledger(ledger_a)
-            assert summary_a["requests"] == 5
+            assert summary_a["requests"] == 4
             assert summary_a["ok_requests"] == 1
-            assert summary_a["failed_requests"] == 4
-            assert summary_a["missing_wire_model_requests"] == 0
-            assert summary_a["unknown_cost_requests"] == 0
-
-            # Parity passes when retried cleanly against matching clean arm B.
-            parity = check_parity(
-                summary_a,
-                summary_a,
-                allowed_models={"anthropic/claude-sonnet-5.5"},
-                require_tool_parity=True,
-            )
-            assert parity["passed"] is True
+            assert summary_a["failed_requests"] == 3
+            assert summary_a["missing_wire_model_requests"] == 3
+            assert summary_a["unknown_cost_requests"] == 3
+            parity = check_parity(summary_a, summary_b, allowed_models=allowed_models)
+            assert parity["passed"] is False
+            assert {(f["arm"], f["code"]) for f in parity["failures"]} == {
+                ("a", "missing_wire_model"),
+                ("a", "unknown_cost"),
+            }
 
             # Failed attempt WITH tokens > 0 and missing wire model STILL fails parity!
             billed_fail_ledger = tmp_path / "billed_fail.jsonl"
             billed_fail_ledger.write_text(
-                json.dumps(rows[4])
+                json.dumps(retries[-1])
                 + "\n"
                 + json.dumps(
                     {
-                        **rows[1],
-                        "seq": 6,
+                        **retries[0],
+                        "seq": 4,
                         "input_tokens": 250,
                         "wire_served_model": None,
                         "cost_basis": "unknown",
@@ -1562,27 +1575,32 @@ class TestWave1RemediationRegressions:
             assert billed_fail_summary["missing_wire_model_requests"] == 1
             assert billed_fail_summary["unknown_cost_requests"] == 1
             billed_fail_parity = check_parity(
-                summary_a,
+                summary_b,
                 billed_fail_summary,
-                allowed_models={"anthropic/claude-sonnet-5.5"},
+                allowed_models=allowed_models,
             )
             assert billed_fail_parity["passed"] is False
-            codes = {f["code"] for f in billed_fail_parity["failures"]}
-            assert {"missing_wire_model", "unknown_cost"} <= codes
+            assert {(f["arm"], f["code"]) for f in billed_fail_parity["failures"]} == {
+                ("b", "missing_wire_model"),
+                ("b", "unknown_cost"),
+            }
 
             # Only failed attempts (ok_requests == 0) STILL fails parity!
             only_fail_ledger = tmp_path / "only_fail.jsonl"
-            only_fail_ledger.write_text(json.dumps(rows[1]) + "\n", encoding="utf-8")
+            only_fail_ledger.write_text(json.dumps(retries[0]) + "\n", encoding="utf-8")
             only_fail_parity = check_parity(
-                summary_a,
-                summarize_ledger(only_fail_ledger),
-                allowed_models={"anthropic/claude-sonnet-5.5"},
+                summary_b, summarize_ledger(only_fail_ledger), allowed_models=allowed_models
             )
             assert only_fail_parity["passed"] is False
-            assert any(f["code"] == "no_ok_requests" for f in only_fail_parity["failures"])
+            assert {(f["arm"], f["code"]) for f in only_fail_parity["failures"]} == {
+                ("b", "no_ok_requests")
+            }
 
-    def test_responses_sse_response_failed_marked_not_ok(self, tmp_path: Path) -> None:
-        # M1: OpenAI Responses HTTP 200 SSE emitting response.failed is marked ok=False.
+    @pytest.mark.parametrize("provider_cost", [None, 0.01])
+    def test_responses_sse_response_failed_preserves_billing(
+        self, tmp_path: Path, provider_cost: float | None
+    ) -> None:
+        # A response.failed event isn't successful, but may still report its cost.
         def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
             handler.start_sse(200)
             failed = {
@@ -1592,6 +1610,7 @@ class TestWave1RemediationRegressions:
                     "model": "openai/gpt-6.2-sol",
                     "status": "failed",
                     "error": {"code": "server_error", "message": "upstream boom"},
+                    "usage": {"cost": provider_cost} if provider_cost is not None else None,
                 },
             }
             handler.write_sse_chunk(f"event: response.failed\ndata: {json.dumps(failed)}\n\n")
@@ -1610,11 +1629,18 @@ class TestWave1RemediationRegressions:
 
             rows = _read_ledger(ledger)
             assert len(rows) == 1
+            assert rows[0]["http_status"] == 200
             assert rows[0]["ok"] is False
             assert "server_error" in rows[0]["error"]
+            assert rows[0]["cost_basis"] == (
+                "unknown" if provider_cost is None else "provider_reported"
+            )
             summary = summarize_ledger(ledger)
             assert summary["ok_requests"] == 0
             assert summary["failed_requests"] == 1
+            assert summary["missing_wire_model_requests"] == 0
+            assert summary["unknown_cost_requests"] == (1 if provider_cost is None else 0)
+            assert summary["effective_usd"] == (provider_cost or 0.0)
 
     def test_strict_chunked_and_content_length_framing_rejects_negative_values(
         self, tmp_path: Path
