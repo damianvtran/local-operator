@@ -989,6 +989,11 @@ class TranscriptIndex:
     publication_identity: tuple[int, int, int] | None = field(
         default=None, repr=False, compare=False
     )
+    # Only the exact-source scan supplies this. Persisted v9 facts and an
+    # incremental index's last row are not witnesses for a redaction decision.
+    exact_source_stamp: tuple[int, int, int, int, int] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         self.source_views = SourceProjectionViews.build(self.source_projection_facts)
@@ -2413,6 +2418,8 @@ class _Row:
     #: False`` (see :class:`RunRecord`).
     body_dropped: bool = False
     source_fact: dict[str, Any] | None = None
+    # Exact-generation mobile scans use this inverse; it holds no child body.
+    display_seats: tuple[str, ...] = ()
     #: True when this row PAINTS as a completed turn — the desktop's terminal
     #: vocabulary (``boundaryKindOf``/``isTerminalMarker``): a
     #: ``completion_attention`` marker the renderer turns into a ``complete``
@@ -2790,6 +2797,8 @@ def _classify(
     dropped_tool_name: str = "",
     dropped_tool_call_id: str = "",
     dropped_has_inline_media: bool = False,
+    *,
+    display_seats: bool = False,
 ) -> _Row:
     """One complete line -> a :class:`_Row` (dropped bodies classify from head)."""
     id_ = _head_id(head)
@@ -2999,6 +3008,28 @@ def _classify(
         )
     if etype == "custom":
         custom_type = payload.get("custom_type")
+        if display_seats:
+            from local_operator.harness.peer_cycle_display import (
+                CUSTOM_TYPE,
+                MAX_SOURCE_IDS,
+            )
+
+            if custom_type == CUSTOM_TYPE:
+                details = payload.get("details")
+                if isinstance(details, dict):
+                    roots = details.get("roots")
+                    seats = [details.get("peer_id")]
+                    if isinstance(roots, list) and 0 < len(roots) <= MAX_SOURCE_IDS:
+                        seats += [root.get("parent_id") for root in roots if isinstance(root, dict)]
+                    return make_row(
+                        ordinal=ordinal,
+                        offset=line_start,
+                        end=line_end,
+                        id=id_,
+                        ts=ts,
+                        kind="other",
+                        display_seats=tuple(seat for seat in seats if isinstance(seat, str)),
+                    )
         if custom_type == _ATTENTION_STARTED:
             details = payload.get("details")
             token = ""
@@ -3081,10 +3112,12 @@ class _RowReader:
         start_ordinal: int,
         *,
         stop_offset: int | None = None,
+        display_seats: bool = False,
     ) -> None:
         self._path = path
         self._start_offset = start_offset
         self._stop_offset = stop_offset
+        self._display_seats = display_seats
         self._next_ordinal = start_ordinal
         #: Complete rows yielded.
         self.rows = 0
@@ -3235,6 +3268,7 @@ class _RowReader:
                         dropped_tool_name=tool_name_override,
                         dropped_tool_call_id=dropped_tool_call_id if dropped else "",
                         dropped_has_inline_media=dropped_has_inline_media if dropped else False,
+                        display_seats=self._display_seats,
                     )
                     self.rows += 1
                     self._next_ordinal += 1
@@ -4154,6 +4188,59 @@ def _verify_tail(path: Path, end: int, last_id: str) -> bool:
     except ValueError:
         return False
     return isinstance(entry, dict) and str(entry.get("id", "")) == last_id
+
+
+def read_source_index(
+    path: Path, expected: os.stat_result
+) -> tuple[TranscriptIndex, dict[str, list[str]]]:
+    """Read only the positional/causal facts for this resolved journal generation.
+
+    A cache-copy inode is not the live journal's inode. Nor can a previously
+    published incremental index attest to a rewrite followed by growth. For
+    readers needing this stronger proof, scan this exact descriptor and retain
+    no search/run data or bodies. An enclosing reader can memoize this exact
+    generation; it must never reuse it across unwitnessed growth.
+    """
+    from local_operator.session.tail_anchor import source_stamp
+
+    stamp = source_stamp(expected)
+    # The range bounds work even if a writer keeps appending. It is not an EOF
+    # witness by itself: the descriptor's full stamp must still match below.
+    reader = _RowReader(path, 0, 0, stop_offset=expected.st_size, display_seats=True)
+    rows: dict[str, int] = {}
+    spans: dict[str, tuple[int, int]] = {}
+    display: dict[str, list[str]] = {}
+    facts = []
+    for row in reader:
+        facts.append(row.source_fact or source_projection_fact(None, row.ordinal))
+        for seat in dict.fromkeys(row.display_seats):
+            display.setdefault(seat, []).append(row.id)
+        if row.id:
+            rows[row.id] = row.ordinal
+            spans[row.id] = (row.offset, row.end)
+    if (
+        reader.torn
+        or reader.last_end != expected.st_size
+        or reader.st_open is None
+        or reader.st is None
+        or source_stamp(reader.st_open) != stamp
+        or source_stamp(reader.st) != stamp
+        or source_stamp(path.stat()) != stamp
+    ):
+        raise OSError("journal dependency source is incomplete or changed")
+    index = TranscriptIndex(
+        checkpoints=[],
+        messages=[],
+        sig={"inode": expected.st_ino, "size": expected.st_size, "mtime": expected.st_mtime},
+        coverage={"complete": True},
+        naming={},
+        scan=ScanState(rows=reader.rows, offset=reader.last_end, window_offset=0, window_rows=0),
+        journal_rows=rows,
+        journal_ranges=spans,
+        source_projection_facts=facts,
+        exact_source_stamp=stamp,
+    )
+    return index, display
 
 
 def _scan_full(path: Path, naming_raw: dict[str, Any] | None) -> TranscriptIndex:

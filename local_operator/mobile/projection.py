@@ -1920,6 +1920,7 @@ def fold_messages_to_entries(
     session_id: str | None = None,
     peer_cycle_display_records: Any = None,
     proof_transcript: Any = None,
+    validated_peer_cycle_records: Sequence[dict[str, Any]] = (),
 ) -> list[TranscriptEntry]:
     """Fold a message history into transcript entries — THE phone's row fold.
 
@@ -2607,6 +2608,7 @@ def fold_messages_to_entries(
         entries,
         session_id=session_id,
         records=peer_cycle_display_records,
+        validated_records=validated_peer_cycle_records,
         history=history,
         transcript=proof_transcript,
         child_row=_peer_cycle_child_row,
