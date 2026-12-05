@@ -150,7 +150,9 @@ from local_operator.imaging import (
     IMAGE_JPEG_QUALITY,
     IMAGE_MAX_BYTES,
     IMAGE_MAX_PIXELS,
+    PNG_WIRE_COMPRESS_MIN_BYTES,
     bound_image_for_model,
+    maybe_compress_opaque_png_to_jpeg,
 )
 from local_operator.interpreter import python_argv, session_python_argv
 from local_operator.media import ImageInfo, sniff_image_file
@@ -8045,6 +8047,40 @@ def _read_file_snapshot(path: Path) -> tuple[int, ImageInfo | None, bytes | None
         return size, info, data
 
 
+def _bound_read_image(data: bytes, info: ImageInfo) -> tuple[bytes, str, str]:
+    """Bound an image for the ``read`` tool and apply guarded wire PNG->JPEG compression.
+
+    Keeps :func:`bound_image_for_model` untouched for generic callers while
+    giving the model-view ``read`` path the same >=64 KiB opaque PNG->JPEG
+    wire compression (at identical dimensions, >=2x reduction, line-art safe)
+    that MCP screenshots receive. Updates the summary caption honestly so the
+    model sees the actual wire MIME, compressed byte count, preserved
+    dimensions, and original on-disk source metadata.
+    """
+    payload, wire_mime, summary = bound_image_for_model(data, info)
+    if wire_mime != "image/png" or len(payload) < PNG_WIRE_COMPRESS_MIN_BYTES:
+        return payload, wire_mime, summary
+    jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=READ_IMAGE_MAX_PIXELS)
+    if jpeg_bytes is None:
+        return payload, wire_mime, summary
+    head, sep, tail = summary.partition("; ")
+    parts = head.split(", ")
+    if len(parts) == 3 and parts[0] == "image/png":
+        dims = parts[1]
+        new_head = f"image/jpeg, {dims}, {len(jpeg_bytes)} bytes"
+        if tail.startswith("source "):
+            new_summary = f"{new_head}; {tail}"
+        else:
+            source_dims = f"{info.width}x{info.height}" if info.width and info.height else dims
+            source_clause = f"source {source_dims} {info.mime_type}"
+            new_summary = (
+                f"{new_head}; {source_clause}; {tail}" if sep else f"{new_head}; {source_clause}"
+            )
+    else:
+        new_summary = f"image/jpeg, {len(jpeg_bytes)} bytes; source {info.mime_type}"
+    return jpeg_bytes, "image/jpeg", new_summary
+
+
 def _decode_text_lines(data: bytes) -> tuple[str, list[str]]:
     """Decode file bytes as UTF-8 and split, preserving the source too.
 
@@ -10816,7 +10852,7 @@ async def _read_path(
 
     if info:
         try:
-            payload, wire_mime, summary = await asyncio.to_thread(bound_image_for_model, data, info)
+            payload, wire_mime, summary = await asyncio.to_thread(_bound_read_image, data, info)
         except ValueError as exc:
             # A text error, never an image block. Forwarding undecodable bytes
             # gets a 400 from the provider that no retry clears, because the

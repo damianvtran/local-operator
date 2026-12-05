@@ -1360,3 +1360,173 @@ def test_error_captured_frame_is_never_swept():
     dropped = prune_stale_frames_in_place(messages, now_ms=NOW, last_activity_ms=ACTIVE, flush=True)
     assert dropped == 2  # obs-1 and obs-2 reclaimed; err-0, obs-3, obs-4 survive
     assert any(isinstance(b, ImageContent) for b in failed.content)
+
+
+# ---------------------------------------------------------------------------
+# Cache-economics stale-flush ceilings and reason attribution
+# ---------------------------------------------------------------------------
+
+
+def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
+    """Verified >=10x cache-discount routes with >=200k windows extend frame and
+    request-image ceilings while unverified, small-window, or low-discount routes
+    fail closed to legacy defaults."""
+    import types
+
+    from local_operator.compaction.pruning import (
+        GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_MAX_TEXT_BYTES,
+        stale_flush_ceilings_for_route,
+    )
+
+    anthropic_opus = types.SimpleNamespace(provider="anthropic", model_id="claude-opus-5-5")
+    gemini_4 = types.SimpleNamespace(provider="google", model_id="gemini-4-neon")
+    openai_gpt6 = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
+    deepseek_v4 = types.SimpleNamespace(provider="deepseek", model_id="deepseek-flash")
+
+    # Verified >=10x cache discount + >=200k window -> (80, base_text, 90).
+    assert stale_flush_ceilings_for_route(
+        model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=0.04
+    ) == (
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
+        STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
+    )
+    assert stale_flush_ceilings_for_route(
+        model=anthropic_opus, context_window=200_000, cache_read_to_write_ratio=0.08
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    # Exact-10x IEEE-754 division drift (e.g. 0.10 + 1e-16 / 0.10000000000000002)
+    # still qualifies, while real >0.10 ratios (0.10 + 1e-8, 0.1001) stay rejected.
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10 + 1e-16
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10000000000000002
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert stale_flush_ceilings_for_route(
+        model=deepseek_v4, context_window=1_000_000, cache_read_to_write_ratio=0.02
+    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    # Gemini 4 retains its 512 KB text ceiling alongside extended frame limits.
+    assert stale_flush_ceilings_for_route(
+        model=gemini_4, context_window=1_048_576, cache_read_to_write_ratio=0.05
+    ) == (80, GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES, 90)
+
+    # Unpriced, non-positive, non-finite, >0.10 ratio, or <200k window fail closed.
+    for bad_ratio in (None, 0.0, -0.05, 0.10 + 1e-8, 0.1001, 0.5, float("nan"), float("inf")):
+        assert stale_flush_ceilings_for_route(
+            model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=bad_ratio
+        ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
+    for bad_window in (None, 0, 128_000, 199_999):
+        assert stale_flush_ceilings_for_route(
+            model=anthropic_opus, context_window=bad_window, cache_read_to_write_ratio=0.04
+        ) == (STALE_FLUSH_MAX_FRAMES, STALE_FLUSH_MAX_TEXT_BYTES, STALE_FLUSH_MAX_REQUEST_IMAGES)
+    assert stale_flush_ceilings_for_route(
+        model=gemini_4, context_window=1_048_576, cache_read_to_write_ratio=None
+    ) == (
+        STALE_FLUSH_MAX_FRAMES,
+        GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        STALE_FLUSH_MAX_REQUEST_IMAGES,
+    )
+
+
+def test_stale_flush_due_max_request_images_stays_capped_by_provider_limit():
+    """Caller-supplied ``max_request_images`` can raise the 50 default up to 90
+    but can NEVER bypass ``provider_image_limit(context_window) - margin``."""
+    from local_operator.compaction.pruning import (
+        PROVIDER_IMAGE_LIMIT_MARGIN,
+        provider_image_limit,
+        stale_flush_reason,
+    )
+
+    def request(total_images: int) -> list[Message]:
+        frames = [_frame(f"/shots/{i}.png") for i in range(3)]  # 1 stale, 2 retained
+        pastes = [
+            Message.user("ref", images=[ImageContent(data="aGVsbG8=", mime_type="image/png")])
+            for _ in range(total_images - len(frames))
+        ]
+        return pastes + frames
+
+    safe_200k = provider_image_limit(200_000) - PROVIDER_IMAGE_LIMIT_MARGIN
+    assert safe_200k == 90
+
+    # Raised cap of 90 allows 89 images on 200k window and fires at 90.
+    assert (
+        stale_flush_due(request(89), context_window=200_000, max_frames=80, max_request_images=90)
+        is False
+    )
+    assert (
+        stale_flush_due(request(90), context_window=200_000, max_frames=80, max_request_images=90)
+        is True
+    )
+    assert (
+        stale_flush_reason(
+            request(90), context_window=200_000, max_frames=80, max_request_images=90
+        )
+        == "request_images"
+    )
+
+    # Even if a caller asks for max_request_images=250 on a 200k window, the
+    # provider hard cap (100 - 10 = 90) still forces a flush at 90.
+    assert (
+        stale_flush_due(request(90), context_window=200_000, max_frames=80, max_request_images=250)
+        is True
+    )
+    # On a 1M window (provider cap 590), max_request_images=90 still binds at 90.
+    assert (
+        stale_flush_due(request(89), context_window=1_000_000, max_frames=80, max_request_images=90)
+        is False
+    )
+    assert (
+        stale_flush_due(request(90), context_window=1_000_000, max_frames=80, max_request_images=90)
+        is True
+    )
+
+
+def test_stale_flush_reason_and_debug_logging(caplog):
+    """Every flush trigger classifies and logs its exact reason for forensics."""
+    import logging
+
+    from local_operator.compaction.pruning import (
+        STALE_FLUSH_MAX_TEXT_BYTES,
+        stale_flush_reason,
+    )
+
+    frames = [_frame(f"/shots/{i}.png") for i in range(STALE_FLUSH_MAX_FRAMES + 2)]
+    assert stale_flush_reason(frames, context_window=1_000_000) == "stale_frames"
+    assert stale_flush_reason(frames[:5], context_window=1_000_000) is None
+
+    big = [_frame(f"/shots/w-{i}.png") for i in range(4)]
+    for message in big:
+        message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
+    assert (
+        stale_flush_reason(big, context_window=1_000_000, wire_bytes_trigger=2_000_000)
+        == "wire_bytes"
+    )
+
+    superseded_text = [
+        Message(
+            role="tool",
+            tool_call_id="old-txt",
+            tool_name="read",
+            content=[TextContent(text="x" * STALE_FLUSH_MAX_TEXT_BYTES)],
+            provider_payload={"details": {"path": "/repo/big.txt"}},
+        ),
+        Message(
+            role="tool",
+            tool_call_id="new-txt",
+            tool_name="read",
+            content=[TextContent(text="fresh")],
+            provider_payload={"details": {"path": "/repo/big.txt"}},
+        ),
+    ]
+    assert stale_flush_reason(superseded_text, context_window=1_000_000) == "text_bytes"
+
+    with caplog.at_level(logging.DEBUG, logger="local_operator.compaction.pruning"):
+        assert stale_flush_due(frames, context_window=1_000_000) is True
+    assert any("reason=stale_frames" in record.getMessage() for record in caplog.records)
