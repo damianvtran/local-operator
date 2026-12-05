@@ -25,6 +25,7 @@ from tests.unit.session.test_request_observation_sdk import scratch as shared_sc
 scratch = shared_scratch
 
 MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+SONNET_MODEL = "us.anthropic.claude-sonnet-5-5"
 KEY_ID = "AKIA" + "X" * 16
 SIGNING_SECRET = "synthetic-local-signing-input"
 
@@ -35,11 +36,27 @@ def frames(
     write: bool = False,
     read: bool = False,
     text: str = "done",
+    served_model: str | None = None,
+    signature: str | None = None,
 ) -> list[dict[str, Any]]:
-    blocks = None
+    blocks: list[list[dict[str, Any]]] = []
+    if signature is not None:
+        blocks.append(
+            [
+                {
+                    "type": "content_block_start",
+                    "content_block": {"type": "thinking", "thinking": "fixture thought"},
+                },
+                {
+                    "type": "content_block_delta",
+                    "delta": {"type": "signature_delta", "signature": signature},
+                },
+                {"type": "content_block_stop"},
+            ]
+        )
     if tool is not None:
         name, args = tool
-        blocks = [
+        blocks.append(
             [
                 {
                     "type": "content_block_start",
@@ -59,7 +76,7 @@ def frames(
                 },
                 {"type": "content_block_stop"},
             ]
-        ]
+        )
     usage: dict[str, Any] = {"input_tokens": 35}
     if write:
         usage.update(
@@ -67,12 +84,15 @@ def frames(
         )
     if read:
         usage["cache_read_input_tokens"] = 2000
-    return es.anthropic_events(
+    events = es.anthropic_events(
         text=text,
         usage=usage,
         extra_blocks=blocks,
         stop_reason="tool_use" if tool else "end_turn",
     )
+    if served_model is not None:
+        events[0]["message"]["model"] = served_model
+    return events
 
 
 class NativeWire:
@@ -459,6 +479,78 @@ async def test_owner_reopen_publication(scratch: Any, native: NativeWire) -> Non
     assert warm_prefix[2] > 0
     assert all(mark.get("ttl", "5m") == "5m" for _, _, mark in blocks(warm) if mark)
     assert receipt.read_bytes() == original  # no TTL renewal from reopen or two more turns
+
+
+@pytest.mark.parametrize("mode", ["disabled", "warm", "expires-while-signing"])
+@pytest.mark.asyncio
+async def test_sonnet_reopen_binds_the_selected_wire(
+    scratch: Any, native: NativeWire, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    def sonnet(**kwargs: Any) -> list[dict[str, Any]]:
+        return frames(served_model="claude-sonnet-5-5", **kwargs)
+
+    def signatures(body: bytes) -> list[str]:
+        return [
+            block["signature"]
+            for row in json.loads(body)["messages"]
+            for block in row["content"]
+            if block["type"] == "thinking"
+        ]
+
+    spec = options(scratch, model=SONNET_MODEL)
+    native.responses.extend(
+        [
+            sonnet(tool=("read", {"path": "tool://library"})),
+            sonnet(),
+            sonnet(write=True, signature="synthetic-settled"),
+        ]
+    )
+    async with sdk.open_session(spec, roots=scratch, warm_tool_prefix=True) as owner:
+        await owner.prompt("read the tool documentation")
+        await owner.prompt("settled")
+        owner_id = owner.session_id
+    assert len(native.bytes) == 3 and not native.responses
+    receipt = scratch.config_path / "sessions" / owner_id / "sdk-warm-tool-prefix.json"
+    assert receipt.is_file()
+
+    signed: list[bytes] = []
+    if mode == "expires-while-signing":
+        from local_operator.providers.bedrock import auth
+        from local_operator.session import warm_tool_prefix as warm
+
+        record = json.loads(receipt.read_bytes())
+        expiry = record["wall_ms"] + warm._TTL_MS, record["monotonic_ms"] + warm._TTL_MS
+        monkeypatch.setattr(warm, "_clock", lambda: (expiry[0] - 1, expiry[1] - 1))
+        sign = auth.sign_headers
+
+        def expire_after_sign(*args: Any) -> dict[str, str]:
+            headers = sign(*args)
+            signed.append(args[3])
+            monkeypatch.setattr(warm, "_clock", lambda: expiry)
+            return headers
+
+        monkeypatch.setattr(auth, "sign_headers", expire_after_sign)
+
+    native.responses.extend([sonnet(read=True, signature="synthetic-reopen"), sonnet(read=True)])
+    async with sdk.open_session(
+        replace(spec, resume=owner_id), roots=scratch, warm_tool_prefix=mode != "disabled"
+    ) as owner:
+        await owner.prompt("reopen")
+        await owner.prompt("continue")
+    cold, settled, reopened, continued = (native.bytes[i] for i in (0, 2, 3, 4))
+    assert len(native.bytes) == 5 and not native.responses
+    expected_tools = raw_tools(settled if mode == "warm" else cold)
+    assert raw_tools(reopened) == raw_tools(continued) == expected_tools
+    # The new signature must bind the selected body, not the other projection.
+    prior = ["synthetic-settled"] if mode == "warm" else []
+    assert signatures(reopened) == prior
+    assert signatures(continued) == [*prior, "synthetic-reopen"]
+    if mode == "expires-while-signing":
+        warm_attempt, cold_fallback, cold_next = signed
+        assert raw_tools(warm_attempt) == raw_tools(settled)
+        assert signatures(warm_attempt) == ["synthetic-settled"]
+        assert (cold_fallback, cold_next) == (reopened, continued)
+    print(f"Sonnet {mode}: reopen thinking={prior}, next={signatures(continued)}")
 
 
 async def _child_reopen(args: list[str]) -> None:

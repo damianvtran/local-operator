@@ -63,8 +63,11 @@ from local_operator.providers.clients import (
     _encode_json_body,
     _NativeCommit,
 )
+from local_operator.providers.context import ContextBinding, measure_request
 
 if TYPE_CHECKING:
+    from local_operator.harness.types import AgentTool
+    from local_operator.providers.context import RequestMeasure
     from local_operator.session.warm_tool_prefix import _NativeDispatch, _WarmCall
 
 # Experimental SDK-only transport witness. It follows this owning request's
@@ -112,8 +115,6 @@ class _TerminalWrite:
         if kind == "ping":
             return
         if self.phase == "start" and kind == "message_start":
-            from local_operator.model.registry import bedrock_anthropic_id
-
             message = event.get("message")
             expected = bedrock_anthropic_id(self.model)
             if (
@@ -624,6 +625,21 @@ class BedrockAnthropicClient(AnthropicClient):
                 prefix.message(message)
             return content, prefix.bind_assistant
 
+        binding = attempt.request.context_binding if attempt is not None else None
+
+        def render_warm(
+            attempt: _NativeAttempt, tools: list[AgentTool]
+        ) -> tuple[tuple[bytes, _NativeCommit | None], RequestMeasure | None]:
+            request = attempt.request.model_copy(update={"tools": tools})
+            context = None
+            if isinstance(binding, ContextBinding):
+                # Re-measure the alternate tools and kept native blocks, but
+                # don't overwrite the ordinary measurement on a cold send.
+                context = ContextBinding(binding.tracker, measure_request(request))
+                request = request.model_copy(update={"context_binding": context})
+            encoded = encode(attempt.render(request))
+            return encoded, context.measured if context is not None else None
+
         # For a prefix-bound route, freeze BOTH projections before auth can
         # yield. Replacing tools can change the replay splice, its native tip
         # and cache markers; the selected wire bytes and binder must travel as
@@ -637,9 +653,7 @@ class BedrockAnthropicClient(AnthropicClient):
             and (preview := call.preview_tools()) is not None
         ):
             tools, publication = preview
-            prebuilt = publication, encode(
-                attempt.render(attempt.request.model_copy(update={"tools": tools}))
-            )
+            prebuilt = publication, render_warm(attempt, tools)
         if resolved is None:
             resolved = await self._resolve(api_key)
         if evidence_binding is not None:
@@ -666,6 +680,7 @@ class BedrockAnthropicClient(AnthropicClient):
             evidence_binding.selected = identity if url.startswith(aws_runtime) else None
         content, commit = cold
         continuation_wire = None
+        warm_measure = None
         if call is not None and attempt is not None:
             # This is the last await before HTTPX builds the request and calls
             # send. Only the standard HTTPS endpoint can attest this scope.
@@ -684,11 +699,9 @@ class BedrockAnthropicClient(AnthropicClient):
             if offered is not None and attempt.dispatch is not None:
                 if not prefix_bound:
                     # Render the full body so alternate tools also get the right TTL.
-                    content, commit = encode(
-                        attempt.render(attempt.request.model_copy(update={"tools": offered}))
-                    )
+                    (content, commit), warm_measure = render_warm(attempt, offered)
                 elif prebuilt is not None and prebuilt[0] == attempt.dispatch.publication:
-                    content, commit = prebuilt[1]
+                    (content, commit), warm_measure = prebuilt[1]
                     continuation_wire = json.loads(content)
                 else:
                     attempt.dispatch = None
@@ -709,7 +722,10 @@ class BedrockAnthropicClient(AnthropicClient):
                 attempt.dispatch = None
                 content, commit = cold
                 continuation_wire = None
+                warm_measure = None
                 signed = bauth.sign_headers(resolved, "POST", url, content, base_headers)
+        if warm_measure is not None and isinstance(binding, ContextBinding):
+            binding.measured = warm_measure
         if continuation_wire is not None:
             # The shared parser uses these rows to record continuation anchors
             # (and to map image errors). It must not checkpoint the cold splice.

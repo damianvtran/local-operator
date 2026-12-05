@@ -144,7 +144,7 @@ class _WarmCall:
     proof: _NativeDispatch | None = None
     attempt: _NativeAttempt | None = None
 
-    def _offered_tools(self, snap: _Snapshot) -> list[AgentTool] | None:
+    def _offered_tools(self, snap: _Snapshot) -> tuple[list[AgentTool], str] | None:
         hint = self.hint
         candidate = hint.candidate
         if candidate is None:
@@ -157,8 +157,9 @@ class _WarmCall:
             and _TOOL in hint.session._deferred_now()
         ):
             tools = hint.session._publishable(snap.tools, activated=frozenset({_TOOL}))
-            if _tool_digest(tools) == receipt["publication"]:
-                return tools
+            publication = _tool_digest(tools)
+            if publication == receipt["publication"]:
+                return tools, publication
         return None
 
     def preview_tools(self) -> tuple[list[AgentTool], str] | None:
@@ -166,8 +167,8 @@ class _WarmCall:
         if self.hint.candidate is not None:
             try:
                 snap = self.hint._snapshot()
-                if snap is not None and (tools := self._offered_tools(snap)) is not None:
-                    return tools, _tool_digest(tools)
+                if snap is not None:
+                    return self._offered_tools(snap)
             except (OSError, ValueError, TypeError, RecursionError):
                 pass
         return None
@@ -198,12 +199,11 @@ class _WarmCall:
             warm_tools = None
             if candidate is not None:
                 receipt, _ = candidate
-                if receipt["scope"] == scope:
-                    warm_tools = self._offered_tools(snap)
-                if warm_tools is None:
+                offer = self._offered_tools(snap) if receipt["scope"] == scope else None
+                if offer is None:
                     hint.candidate = None
                 else:
-                    publication = receipt["publication"]
+                    warm_tools, publication = offer
             if warm_tools is None and hint.session._activated_tools != {_TOOL}:
                 return None, None
             wall, mono = _clock()
