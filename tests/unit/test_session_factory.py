@@ -2372,6 +2372,42 @@ async def test_approval_gate_still_prompts_without_a_fullscreen_app(
     assert await gate("bash", "run: ls") is True
 
 
+@pytest.mark.asyncio
+async def test_headless_implicit_auto_keeps_person_only_approval_and_tightens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.harness.approval import (
+        GUARD_CONSENT_GATE,
+        VAULT_SHARE_GATE,
+        ApprovalUnavailableError,
+    )
+
+    monkeypatch.setattr(session_factory.sys, "stdin", None)
+    eligible = True
+    monkeypatch.setattr(session_factory, "may_inherit_local_auto", lambda *_: eligible)
+    implicit = session_factory._make_request_approval(
+        True, implicit_local_scope=(tmp_path, "local-fixture")
+    )
+    explicit = session_factory._make_request_approval(True)
+
+    # The upstream adapter must still deliver these new person-only gates to
+    # Ask, even while the same callback can automatically answer ordinary work.
+    for gate in (implicit, explicit):
+        assert await gate("probe", "ordinary fixture")
+        for gate_name in (GUARD_CONSENT_GATE, VAULT_SHARE_GATE):
+            with pytest.raises(ApprovalUnavailableError) as refused:
+                await gate(gate_name, "synthetic prompt", taint_raised=True, bridge_latched=True)
+            assert refused.value.tool_name == gate_name
+
+    eligible = False
+    with pytest.raises(ApprovalUnavailableError):
+        await implicit("probe", "after synthetic enrollment", bridge_latched=True)
+    eligible = True
+    with pytest.raises(ApprovalUnavailableError):
+        await implicit("probe", "after synthetic disconnect")
+    assert await explicit("probe", "explicit mode is unaffected")
+
+
 def test_fullscreen_probe_is_false_without_a_running_app() -> None:
     """No app running: the probe must not claim the terminal is taken."""
     assert session_factory._fullscreen_app_owns_terminal() is False

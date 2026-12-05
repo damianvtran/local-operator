@@ -205,6 +205,75 @@ async def test_implicit_auto_requires_foreground_on_real_wake_turns(
         await handle.dispose()
 
 
+@pytest.mark.asyncio
+async def test_fresh_foreground_auto_still_reaches_hard_guard(tmp_path, monkeypatch):
+    from local_operator.guardrails import check
+    from local_operator.harness.types import (
+        Message,
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+    )
+    from tests.unit.session.test_session import ScriptedStream, echo_tool, make_session, wait_for
+
+    checked: list[str] = []
+    executed: list[str] = []
+
+    async def hard_block(tool_name, *_args, **_kwargs):
+        checked.append(tool_name)
+        return check.GuardOutcome(blocked=True, text="Synthetic hard refusal", rule="fixture-hard")
+
+    monkeypatch.setattr(check, "check_tool_call", hard_block)
+
+    class GuardStream(ScriptedStream):
+        def __call__(self, request, signal):
+            if request.purpose != "turn":
+                return ScriptedStream(
+                    [[StreamTextDelta(delta="Fixture"), StreamEndEvent(stop_reason="stop")]]
+                )(request, signal)
+            return super().__call__(request, signal)
+
+    stream = GuardStream(
+        [
+            [
+                StreamToolCallDelta(index=0, id="inert-call", name="probe", argument_delta="{}"),
+                StreamEndEvent(stop_reason="toolUse"),
+            ],
+            [StreamTextDelta(delta="Done"), StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+    session = make_session(tmp_path, stream, tools=[echo_tool(executed, name="probe")])
+    root = tmp_path / "fresh"
+    auto, implicit = ConfigManager(root).tool_approval_decision(session.session_id)
+    assert auto and implicit
+    handle = ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(tmp_path),
+        config_dir=root,
+        auto_approve=auto,
+        implicit_local_approval_id=session.session_id,
+    )
+    prompt = asyncio.create_task(handle.run_headless_prompt("Run the inert probe"))
+    try:
+        # Only the verdict is mocked. A real owner turn must pass its approval
+        # gate, receive the independent refusal, and never dispatch the probe.
+        await wait_for(lambda: prompt.done() or handle._fold.projection.pending is not None)
+        assert handle._fold.projection.pending is None, "ordinary foreground approval parked"
+        assert await prompt
+        assert checked == ["probe"]
+        assert executed == []
+        (result,) = (
+            m for m in session._context.messages if isinstance(m, Message) and m.role == "tool"
+        )
+        assert result.tool_call_id == "inert-call"
+        assert result.text == "Synthetic hard refusal"
+        assert (result.provider_payload or {})["details"]["__guardrail"] == "fixture-hard"
+    finally:
+        await handle.dispose()
+        await asyncio.gather(prompt, return_exceptions=True)
+
+
 def _write_elsewhere(config_dir, key: str, value: Any) -> None:
     """A write shaped like another process's: below the notify hook."""
     setting = settings_io.resolve_key(key)
