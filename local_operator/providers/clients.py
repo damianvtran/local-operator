@@ -102,7 +102,12 @@ from local_operator.providers.documents import (
     document_text_cap,
     fallback_document_text,
 )
-from local_operator.providers.failover import ProviderError
+from local_operator.providers.failover import (
+    RADIENT_PROMO_BILLING_CODES,
+    RADIENT_PROMO_ERROR_CODES,
+    ProviderError,
+    extract_radient_promo_code,
+)
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
     REASONING_ECHO_PLACEHOLDER,
@@ -589,6 +594,67 @@ def _extract_error_message(response: httpx.Response, payload: Any = _UNSET) -> s
 
 def _capped(text: str) -> str:
     return text.strip()[:MAX_ERROR_MESSAGE_CHARS].strip()
+
+
+def _extract_error_code(payload: Any) -> str | None:
+    """Extract a structured string error code/type from an error JSON payload.
+
+    OpenAI-compatible providers (including Radient's Slice 3 promo responses)
+    carry structured identifiers on ``error.code`` and/or ``error.type`` (and
+    occasionally top-level ``code`` / ``type``). Prefer any known Radient promo
+    code over a generic envelope type so e.g. ``{"type": "invalid_request_error",
+    "code": "promo_request_cost_limit"}`` keeps the specific promo code.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    candidates: list[str] = []
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        for key in ("code", "type"):
+            raw = error.get(key)
+            if isinstance(raw, str) and raw.strip():
+                candidates.append(raw.strip())
+    for key in ("code", "type"):
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw.strip())
+    for candidate in candidates:
+        if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+            return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _safe_action_url(value: Any) -> str | None:
+    """Validate a provider-supplied ``action_url`` as a plain ``https://`` URL.
+
+    Rejects non-https schemes, whitespace, terminal control/format characters
+    (C0/C1/bidi), and ``userinfo@`` netlocs before the URL can reach a terminal.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    for char in value:
+        if char.isspace() or unicodedata.category(char) in ("Cc", "Cf"):
+            return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+        return None
+    return value
+
+
+def _extract_action_url(payload: Any) -> str | None:
+    """Extract and validate an optional ``action_url`` from an error payload."""
+    if not isinstance(payload, Mapping):
+        return None
+    direct = _safe_action_url(payload.get("action_url"))
+    if direct is not None:
+        return direct
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        return _safe_action_url(error.get("action_url"))
+    return None
 
 
 def _attributed_relay_message(message: str, error: Mapping[str, Any]) -> str:
@@ -1151,11 +1217,18 @@ def _compat_stream_error(
         message = error_type or "provider ended the stream with an error"
     elif error_type and error_type not in message:
         message = f"{error_type}: {message}"
+    error_code = _extract_error_code(chunk)
+    action_url = _extract_action_url(chunk)
+    promo_code = extract_radient_promo_code(status, message, error_code=error_code)
+    if promo_code and action_url and action_url not in message:
+        message = f"{message} ({action_url})"
     failure = ProviderError(
         status,
         _capped(message),
         retryable=(relayed_upstream or status is None or status == 429 or status >= 500),
         auth_error=status in (401, 403),
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     failure.in_band_h2_body_read_failure = (
         not prior_disposition
@@ -1311,12 +1384,24 @@ def raise_for_status(response: httpx.Response) -> None:
     # bad-request 404 stays a request defect.
     if _openrouter_no_route(status, message):
         retryable = True
+    error_code = _extract_error_code(payload)
+    action_url = _extract_action_url(payload)
+    promo_code = extract_radient_promo_code(status, message, error_code=error_code)
+    if promo_code and action_url and action_url not in message:
+        message = _capped(f"{message} ({action_url})")
+    if promo_code in RADIENT_PROMO_BILLING_CODES:
+        # Radient promo 403/400 codes are billing/policy notices on a valid
+        # credential: never flag them as rejected auth or retryable blips.
+        auth_error = False
+        retryable = False
     error = ProviderError(
         status,
         message,
         retryable=retryable,
         retry_after_ms=_parse_retry_after(response, payload),
         auth_error=auth_error,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     # Verdict match on the error's own FIELDS, uncapped (PR #4212, S-7 / S-12):
     # an upstream echoing the input ahead of its verdict must not push the
@@ -3221,7 +3306,8 @@ def _openai_response_error(payload: Mapping[str, Any]) -> ProviderError:
     )
     if not isinstance(error, Mapping):
         error = {"message": str(error or payload)}
-    code = str(error.get("code") or error.get("type") or "")
+    code = _extract_error_code(payload) or str(error.get("code") or error.get("type") or "")
+    action_url = _extract_action_url(payload)
     message = _first_text(error.get("message")) or code or "OpenAI Responses request failed"
     status = _OPENAI_RESPONSE_ERROR_STATUS.get(code)
     return ProviderError(
@@ -3229,6 +3315,8 @@ def _openai_response_error(payload: Mapping[str, Any]) -> ProviderError:
         f"{code}: {message}" if code and code not in message else message,
         retryable=status is None or status == 429 or status >= 500,
         auth_error=status in (401, 403),
+        error_code=code or None,
+        action_url=action_url,
     )
 
 

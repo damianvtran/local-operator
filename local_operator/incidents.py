@@ -173,9 +173,25 @@ _RULES: list[tuple[str, tuple[Marker, ...]]] = [
     # rendering ("rate limit or quota exceeded (HTTP 402): ...") carry the
     # token, so a transcript written by an older runtime classifies like a fresh
     # one.
+    # Radient promotional-credit billing notices (HTTP 403
+    # ``promo_verification_required`` / ``promo_funded_account_required`` and
+    # HTTP 400 ``promo_request_cost_limit`` / ``promo_request_unsupported``)
+    # join ``http 402`` ahead of ``rate-limit`` and ``auth``: their rendered
+    # form carries ``(HTTP 403)`` or ``(HTTP 400)``, so without this rule the
+    # ``auth`` rule's bare ``"403"`` token would misclassify a valid-key promo
+    # pause as an authentication failure. ``"billing notice (http "`` is written
+    # only by ``ProviderError.__str__`` (never ordinary provider prose), and the
+    # four snake_case promo codes are exact Radient machine identifiers.
     (
         "billing",
-        ("http 402",),
+        (
+            "http 402",
+            "billing notice (http ",
+            "promo_verification_required",
+            "promo_funded_account_required",
+            "promo_request_cost_limit",
+            "promo_request_unsupported",
+        ),
     ),
     (
         "rate-limit",
@@ -197,6 +213,8 @@ _RULES: list[tuple[str, tuple[Marker, ...]]] = [
             "usage_limit",
             "capacity",
             "overloaded",
+            "promo_spend_limit_reached",
+            "promo_concurrency_limit",
         ),
     ),
     (

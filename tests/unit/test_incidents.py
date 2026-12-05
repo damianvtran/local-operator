@@ -32,8 +32,38 @@ from local_operator.providers.failover import ProviderError
         ("usage limit reached on this account", "rate-limit"),
         ("401 Unauthorized: invalid api key", "auth"),
         ("403 permission denied for this model", "auth"),
+        ("authentication failed (HTTP 403): Forbidden", "auth"),
+        ("authentication failed (HTTP 401): see billing notice", "auth"),
         ("refresh token expired", "auth"),
         ("402 payment required", "billing"),
+        (
+            "billing notice (HTTP 403): Your API key is valid. Free promotional credits "
+            "on this account are paused pending verification.",
+            "billing",
+        ),
+        (
+            "billing notice (HTTP 403): This feature requires a funded account. Add credits "
+            "at https://console.radienthq.com/dashboard/billing to use it.",
+            "billing",
+        ),
+        ("billing notice (HTTP 400): Estimated request cost exceeds promo limit.", "billing"),
+        ("billing notice (HTTP 400): Feature unsupported on promo credits.", "billing"),
+        (
+            'HTTP 403: {"error":{"code":"promo_verification_required","message":"paused"}}',
+            "billing",
+        ),
+        (
+            'HTTP 403: {"error":{"code":"promo_funded_account_required","message":"funded"}}',
+            "billing",
+        ),
+        ("promo_request_cost_limit: exceeds limit", "billing"),
+        ("promo_request_unsupported: unsupported feature", "billing"),
+        (
+            "promotional spend limit reached (HTTP 429, retry in 1h): daily promo cap",
+            "rate-limit",
+        ),
+        ("promo_spend_limit_reached: daily promo spend cap", "rate-limit"),
+        ("promo_concurrency_limit: too many concurrent requests", "rate-limit"),
         ("503 service unavailable", "provider"),
         ("bad gateway from upstream", "provider"),
         ("read timeout while streaming", "network"),

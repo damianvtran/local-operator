@@ -598,6 +598,50 @@ def test_the_cached_line_is_none_when_only_a_probe_could_decide(tmp_path, monkey
     assert rr.usage_limit_recovery_line_cached(store=store) is None
     assert calls == [], "the cached arm must never probe, either twin"
     assert rr.usage_limit_recovery_pending(RENDERED_QUOTA, "radient", store=store) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rendered",
+    [
+        "billing notice (HTTP 403): Your API key is valid. Free promotional credits on this "
+        "account are paused pending verification. Add credits at "
+        "https://console.radienthq.com/dashboard/billing?unlock=starter-credit",
+        "billing notice (HTTP 403): This feature requires a funded account. Add credits at "
+        "https://console.radienthq.com/dashboard/billing to use it.",
+        "billing notice (HTTP 400): Estimated request cost exceeds promo limit.",
+        "billing notice (HTTP 400): Feature unsupported on promo credits.",
+        "promotional spend limit reached (HTTP 429, retry in 1h): Daily promo spend cap reached.",
+        "rate limit or quota exceeded (HTTP 429, retry in 2s): promo_concurrency_limit: busy",
+        # Even if a legacy string paired an out-of-credits prefix with a promo code, the
+        # promo guard prevents generic /v1/me prose from contradicting the server message.
+        "out of credits (HTTP 402): promo_verification_required: paused pending verification",
+    ],
+)
+async def test_radient_promo_notices_bypass_me_probe_and_keep_server_copy_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rendered: str
+) -> None:
+    """Radient promo notices already carry authoritative server recovery copy."""
+    store = _oauth_store(tmp_path)
+    calls: list[str] = []
+
+    async def probe_async(token: str):
+        calls.append(f"async:{token}")
+        return _verification(grant_amount=5)
+
+    def probe_sync(token: str):
+        calls.append(f"sync:{token}")
+        return _verification(grant_amount=5)
+
+    monkeypatch.setattr(rr, "_probe_verification_async", probe_async)
+    monkeypatch.setattr(rr, "_probe_verification_sync", probe_sync)
+
+    assert rr.usage_limit_recovery_applies(rendered, "radient") is False
+    assert rr.usage_limit_recovery_pending(rendered, "radient", store=store) is False
+    assert await rr.append_usage_limit_recovery_async(rendered, "radient", store=store) == rendered
+    assert rr.append_usage_limit_recovery_cached(rendered, "radient", store=store) == rendered
+    assert rr.append_usage_limit_recovery(rendered, "radient", store=store) == rendered
+    assert calls == []
     assert rr.append_usage_limit_recovery_cached(RENDERED_QUOTA, "radient", store=store) == (
         RENDERED_QUOTA
     )
