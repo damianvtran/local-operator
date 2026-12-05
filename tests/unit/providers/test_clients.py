@@ -1726,6 +1726,7 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
     ("provider", "model_id", "base_url", "api_mode", "placement"),
     [
         ("openrouter", "openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
         (
             "openrouter",
             "openai/gpt-6.2-astra",
@@ -1734,6 +1735,7 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
             "input",
         ),
         ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
         ("openai", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
         ("openai", "gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
         ("openrouter", "openai/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
@@ -1762,6 +1764,62 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
             "openai",
             "gpt-6.2-sol",
             "http://127.0.0.1.evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai.evil.com/api/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://[bad]@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://gwuser:pass[1]@gateway.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://user:pw@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses?x=1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses#frag",
             "responses",
             "instructions",
         ),
@@ -1803,7 +1861,8 @@ async def test_responses_developer_instructions_support_openrouter_and_loopback_
         await _collect(client.stream(request, "fixture", access))
 
     body = captured["body"]
-    assert captured["url"] == (CODEX_RESPONSES_URL if access else f"{base_url}/responses")
+    expected_url = CODEX_RESPONSES_URL if access else str(httpx.URL(f"{base_url}/responses"))
+    assert captured["url"] == expected_url
     if placement == "input":
         assert "instructions" not in body
         assert body["input"][0] == {
@@ -1815,6 +1874,49 @@ async def test_responses_developer_instructions_support_openrouter_and_loopback_
     else:
         assert body["instructions"] == "Reusable guidance."
         assert body["input"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://openrouter.ai.evil.com/api/v1/responses",
+        "http://127.0.0.1@evil.invalid/v1",
+        "http://127.0.0.1@evil.invalid/v1/responses",
+        "http://[bad]@evil.invalid/v1",
+        "http://[bad]@evil.invalid/v1/responses",
+        "http://gwuser:pass[1]@gateway.invalid/v1",
+        "http://gwuser:pass[1]@gateway.invalid/v1/responses",
+        "http://user:pw@127.0.0.1:8080/v1/responses",
+        "http://@127.0.0.1:8080/v1/responses",
+        "http://127.0.0.1:8080/v1/responses?x=1",
+        "http://127.0.0.1:8080/v1/responses?",
+        "http://127.0.0.1:8080/v1/responses#frag",
+        "http://127.0.0.1:8080/v1/responses#",
+        "http://127.0.0.1:badport/v1/responses",
+        "http://127.0.0.1:99999/v1/responses",
+        "http://127.0.0.1:0/v1/responses",
+        "http://[::1/v1/responses",
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://127.0.0.1:8080/v1/myresponses",
+        "http://127.0.0.1:8080/v1/responses/extra",
+    ],
+)
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [
+        ("openai", "gpt-6.2-sol"),
+        ("openrouter", "openai/gpt-6.2-sol"),
+        ("openrouter", "OpenAI/gpt-6.2-sol"),
+    ],
+)
+def test_uses_developer_instructions_rejects_adversarial_and_malformed_endpoints(
+    provider: str, model_id: str, endpoint: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+
+    spec = build_model_spec(provider, model_id)
+    client = OpenAICompatClient("http://127.0.0.1:8080/v1", openai_api="responses")
+    assert client._uses_developer_instructions(spec, endpoint) is False
 
 
 @pytest.mark.parametrize(

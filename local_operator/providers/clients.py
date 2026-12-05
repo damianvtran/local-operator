@@ -4553,8 +4553,8 @@ class OpenAICompatClient:
         )
         is_openrouter_openai_dev_model = (
             model.provider == "openrouter"
-            and model.model_id.startswith("openai/")
-            and openai_developer_instructions_model(model.model_id.removeprefix("openai/"))
+            and model.model_id.lower().startswith("openai/")
+            and openai_developer_instructions_model(model.model_id[len("openai/") :])
         )
         if endpoint == "https://api.openai.com/v1/responses":
             return is_openai_dev_model
@@ -4576,10 +4576,24 @@ class OpenAICompatClient:
         # Loopback `/responses` proxies (local wire-metering or evaluation
         # relays forwarding to OpenAI/OpenRouter) preserve the Responses schema
         # and need the same developer-role prefix placement so prefix caching
-        # stays warm.
-        parsed = urllib.parse.urlsplit(endpoint)
+        # stays warm. Fail closed on malformed URLs and reject userinfo,
+        # queries, fragments, or invalid ports so this stays as strict as the
+        # exact-match routes above.
+        try:
+            parsed = urllib.parse.urlsplit(endpoint)
+            port = parsed.port
+        except ValueError:
+            return False
         if (
             parsed.scheme in {"http", "https"}
+            and parsed.username is None
+            and parsed.password is None
+            and "@" not in parsed.netloc
+            and (port is None or 1 <= port <= 65535)
+            and not parsed.query
+            and not parsed.fragment
+            and "?" not in endpoint
+            and "#" not in endpoint
             and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
             and parsed.path.rstrip("/").endswith("/responses")
         ):
