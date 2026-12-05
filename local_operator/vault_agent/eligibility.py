@@ -45,11 +45,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from local_operator.vault_agent.client import VAULT_ID_RE
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,10 @@ MAX_AGE_SECONDS = 7 * 24 * 3600
 REFRESH_TTL_SECONDS = 6 * 3600
 ERROR_BACKOFF_SECONDS = 30 * 60
 
+#: Closed TTL bounds for expiring Vault items (matching UA MinItemTTL/MaxItemTTL).
+MIN_ITEM_TTL_SECONDS = 60
+MAX_ITEM_TTL_SECONDS = 30 * 24 * 3600
+
 
 @dataclass(frozen=True)
 class Gate:
@@ -75,13 +82,22 @@ class Gate:
 
 @dataclass(frozen=True)
 class Grant:
-    """The selected route-29 row, cached. Not secret."""
+    """The selected route-29 row, cached. Not secret.
+
+    ``vault_ids``, ``tenant_wide``, ``write`` and ``max_share_ttl_seconds`` are
+    additive (S-10) with backward-compatible defaults so an ``agent_access.json``
+    written by an earlier build continues to load for read-only resolves.
+    """
 
     delegation_id: str
     expires_at: str
     tenant_id: str
     endpoint_id: str
     key_fingerprint: str
+    vault_ids: tuple[str, ...] = ()
+    tenant_wide: bool = False
+    write: bool = False
+    max_share_ttl_seconds: int = 0
 
 
 def vault_dir(config_dir: Path) -> Path:
@@ -321,6 +337,89 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> Observation:
 # -- the grant cache ------------------------------------------------------------
 
 
+_ASCII_NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+
+
+def _parse_max_share_ttl(raw: Any) -> int:
+    """Parse ``max_share_ttl_seconds`` from cache or route-29 row. Fail closed on bad types."""
+
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ValueError("max_share_ttl_seconds must be an integer")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError("max_share_ttl_seconds must be non-negative")
+        return raw
+    if isinstance(raw, str) and _ASCII_NONNEG_INT_RE.fullmatch(raw):
+        return int(raw)
+    raise ValueError("max_share_ttl_seconds must be a non-negative integer")
+
+
+def _parse_vault_ids(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)) and all(
+        isinstance(v, str) and bool(VAULT_ID_RE.fullmatch(v)) for v in raw
+    ):
+        return tuple(raw)
+    raise ValueError("vault_ids must be a list of valid vault IDs")
+
+
+def _grant_from_mapping(
+    data: Mapping[str, Any], *, default_tenant_id: str | None = None
+) -> Grant | None:
+    delegation_id = data.get("delegation_id")
+    expires_at = data.get("expires_at")
+    tenant_id = data.get("tenant_id") or default_tenant_id
+    endpoint_id = data.get("endpoint_id")
+    key_fingerprint = data.get("key_fingerprint")
+    if not all(
+        isinstance(field, str) and field
+        for field in (delegation_id, expires_at, tenant_id, endpoint_id, key_fingerprint)
+    ):
+        return None
+    tenant_wide_raw = data.get("tenant_wide", False)
+    write_raw = data.get("write", False)
+    if not isinstance(tenant_wide_raw, bool) or not isinstance(write_raw, bool):
+        return None
+    try:
+        vault_ids = _parse_vault_ids(data.get("vault_ids"))
+        max_share_ttl = _parse_max_share_ttl(data.get("max_share_ttl_seconds"))
+    except ValueError:
+        return None
+    assert isinstance(delegation_id, str)
+    assert isinstance(expires_at, str)
+    assert isinstance(tenant_id, str)
+    assert isinstance(endpoint_id, str)
+    assert isinstance(key_fingerprint, str)
+    return Grant(
+        delegation_id=delegation_id,
+        expires_at=expires_at,
+        tenant_id=tenant_id,
+        endpoint_id=endpoint_id,
+        key_fingerprint=key_fingerprint,
+        vault_ids=vault_ids,
+        tenant_wide=tenant_wide_raw,
+        write=write_raw,
+        max_share_ttl_seconds=max_share_ttl,
+    )
+
+
+def _grant_to_dict(grant: Grant) -> dict[str, Any]:
+    return {
+        "delegation_id": grant.delegation_id,
+        "expires_at": grant.expires_at,
+        "tenant_id": grant.tenant_id,
+        "endpoint_id": grant.endpoint_id,
+        "key_fingerprint": grant.key_fingerprint,
+        "vault_ids": list(grant.vault_ids),
+        "tenant_wide": grant.tenant_wide,
+        "write": grant.write,
+        "max_share_ttl_seconds": grant.max_share_ttl_seconds,
+    }
+
+
 def read_grant(
     config_dir: Path, *, tenant_id: str, endpoint_id: str, fingerprint: str
 ) -> Grant | None:
@@ -329,15 +428,8 @@ def read_grant(
     data = _read_json(vault_dir(config_dir) / GRANT_NAME)
     if data is None:
         return None
-    try:
-        grant = Grant(
-            delegation_id=str(data["delegation_id"]),
-            expires_at=str(data["expires_at"]),
-            tenant_id=str(data["tenant_id"]),
-            endpoint_id=str(data["endpoint_id"]),
-            key_fingerprint=str(data["key_fingerprint"]),
-        )
-    except KeyError:
+    grant = _grant_from_mapping(data)
+    if grant is None:
         return None
     if (grant.tenant_id, grant.endpoint_id, grant.key_fingerprint) != (
         tenant_id,
@@ -348,6 +440,53 @@ def read_grant(
     if grant_expired(grant):
         return None
     return grant
+
+
+def read_grants(
+    config_dir: Path, *, tenant_id: str, endpoint_id: str, fingerprint: str
+) -> list[Grant]:
+    """All unexpired cached grants for EXACTLY this ``(tenant, endpoint, key)``.
+
+    Falls back to the single primary grant when reading an older
+    ``agent_access.json`` that has no ``grants`` list.
+    """
+
+    data = _read_json(vault_dir(config_dir) / GRANT_NAME)
+    if data is None:
+        return []
+    raw_list = data.get("grants")
+    if isinstance(raw_list, list):
+        found: list[Grant] = []
+        seen: set[str] = set()
+        for entry in raw_list:
+            if not isinstance(entry, Mapping):
+                continue
+            grant = _grant_from_mapping(entry)
+            if grant is None:
+                continue
+            if (grant.tenant_id, grant.endpoint_id, grant.key_fingerprint) != (
+                tenant_id,
+                endpoint_id,
+                fingerprint,
+            ):
+                continue
+            if grant_expired(grant) or grant.delegation_id in seen:
+                continue
+            seen.add(grant.delegation_id)
+            found.append(grant)
+        if found:
+            return found
+    primary = read_grant(
+        config_dir, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
+    )
+    return [primary] if primary is not None else []
+
+
+def has_cached_scope(config_dir: Path) -> bool:
+    """Whether ``agent_access.json`` carries the S-10 scope metadata fields."""
+
+    data = _read_json(vault_dir(config_dir) / GRANT_NAME)
+    return data is not None and isinstance(data.get("write"), bool)
 
 
 def parse_instant(stamp: str) -> datetime | None:
@@ -378,22 +517,42 @@ def grant_expired(grant: Grant, now: float | None = None) -> bool:
     return (time.time() if now is None else now) >= when.timestamp()
 
 
-def write_grant(config_dir: Path, grant: Grant) -> None:
-    _write_json(
-        vault_dir(config_dir) / GRANT_NAME,
-        {
-            "delegation_id": grant.delegation_id,
-            "expires_at": grant.expires_at,
-            "tenant_id": grant.tenant_id,
-            "endpoint_id": grant.endpoint_id,
-            "key_fingerprint": grant.key_fingerprint,
-        },
-    )
+def write_grant(config_dir: Path, grant: Grant, *, grants: Sequence[Grant] | None = None) -> None:
+    payload = _grant_to_dict(grant)
+    if grants is not None:
+        payload["grants"] = [_grant_to_dict(item) for item in grants]
+    _write_json(vault_dir(config_dir) / GRANT_NAME, payload)
 
 
 def clear_grant(config_dir: Path) -> None:
     with contextlib.suppress(OSError):
         (vault_dir(config_dir) / GRANT_NAME).unlink()
+
+
+def select_grants(
+    rows: Sequence[Mapping[str, Any]], *, tenant_id: str, endpoint_id: str, fingerprint: str
+) -> list[Grant]:
+    """Every ``live`` route-29 row whose ``tenant_id``, ``endpoint_id``, and
+    ``key_fingerprint`` equal ours byte for byte, ordered latest ``expires_at`` first."""
+
+    ranked: list[tuple[float, Grant]] = []
+    for row in rows:
+        if row.get("state") != "live":
+            continue
+        if row.get("endpoint_id") != endpoint_id or row.get("key_fingerprint") != fingerprint:
+            continue
+        grant = _grant_from_mapping(row, default_tenant_id=tenant_id)
+        if grant is None:
+            continue
+        # Reject foreign-tenant rows even if they somehow share endpoint_id + fingerprint.
+        if grant.tenant_id != tenant_id:
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        ranked.append((when.timestamp(), grant))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return [grant for _, grant in ranked]
 
 
 def select_grant(
@@ -403,27 +562,209 @@ def select_grant(
     ``key_fingerprint`` equal ours byte for byte; with several, the latest
     ``expires_at``. Selection, not verification (the authority verifies)."""
 
-    best: tuple[float, Grant] | None = None
-    for row in rows:
-        if row.get("state") != "live":
+    grants = select_grants(
+        rows, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
+    )
+    return grants[0] if grants else None
+
+
+def grant_allows_read(
+    grant: Grant,
+    *,
+    vault_id: str,
+    tenant_id: str | None = None,
+    endpoint_id: str | None = None,
+    fingerprint: str | None = None,
+    now: float | None = None,
+) -> bool:
+    """Whether ``grant`` permits an agent-delegated ``resolve`` for ``vault_id``.
+
+    Both read-only and read+write delegations permit reads, provided the grant
+    is live, matches any supplied ``(tenant_id, endpoint_id, fingerprint)``
+    binding, has a non-empty ``delegation_id``, and covers a valid ``vlt_``
+    ``vault_id`` either explicitly or via ``tenant_wide``. Empty ``vault_ids``
+    with ``tenant_wide=False`` fails closed.
+    """
+
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        return False
+    if not isinstance(grant.delegation_id, str) or not grant.delegation_id:
+        return False
+    if tenant_id is not None and grant.tenant_id != tenant_id:
+        return False
+    if endpoint_id is not None and grant.endpoint_id != endpoint_id:
+        return False
+    if fingerprint is not None and grant.key_fingerprint != fingerprint:
+        return False
+    if grant_expired(grant, now=now):
+        return False
+    return vault_id in grant.vault_ids or grant.tenant_wide
+
+
+def select_read_grant(
+    grants: Sequence[Grant],
+    *,
+    vault_id: str,
+    tenant_id: str | None = None,
+    endpoint_id: str | None = None,
+    fingerprint: str | None = None,
+    now: float | None = None,
+) -> Grant | None:
+    """Select the best live grant covering ``vault_id`` for reads.
+
+    Prefers an explicit ``vault_id in grant.vault_ids`` match over a
+    ``tenant_wide`` fallback (least privilege), then latest ``expires_at``,
+    with ``delegation_id`` as a deterministic tie-breaker.
+    """
+
+    best_key: tuple[int, float, str] | None = None
+    best_grant: Grant | None = None
+    for grant in grants:
+        if not grant_allows_read(
+            grant,
+            vault_id=vault_id,
+            tenant_id=tenant_id,
+            endpoint_id=endpoint_id,
+            fingerprint=fingerprint,
+            now=now,
+        ):
             continue
-        if row.get("endpoint_id") != endpoint_id or row.get("key_fingerprint") != fingerprint:
-            continue
-        delegation_id = row.get("delegation_id")
-        expires_at = row.get("expires_at")
-        if not isinstance(delegation_id, str) or not isinstance(expires_at, str):
-            continue
-        when = parse_instant(expires_at)
+        when = parse_instant(grant.expires_at)
         if when is None:
             continue
-        stamp = when.timestamp()
-        grant = Grant(
-            delegation_id=delegation_id,
-            expires_at=expires_at,
-            tenant_id=str(row.get("tenant_id") or tenant_id),
-            endpoint_id=endpoint_id,
-            key_fingerprint=fingerprint,
-        )
-        if best is None or stamp > best[0]:
-            best = (stamp, grant)
-    return best[1] if best else None
+        exact = 1 if vault_id in grant.vault_ids else 0
+        rank = (exact, when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def live_write_vault_ids(grants: Sequence[Grant], *, now: float | None = None) -> tuple[str, ...]:
+    """Sorted unique vault IDs covered by live, explicit-vault write grants.
+
+    Tenant-wide grants are excluded because write grants are never tenant-wide.
+    Entries failing ``VAULT_ID_RE`` are excluded as defense in depth.
+    """
+
+    seen: set[str] = set()
+    for grant in grants:
+        if grant_expired(grant, now=now):
+            continue
+        if not grant.write or grant.tenant_wide:
+            continue
+        for vid in grant.vault_ids:
+            if isinstance(vid, str) and VAULT_ID_RE.fullmatch(vid):
+                seen.add(vid)
+    return tuple(sorted(seen))
+
+
+def default_share_ttl(grant: Grant) -> int | None:
+    """Default ``ttl_seconds`` for ``grant`` when the caller omits ``ttl_seconds``.
+
+    Returns ``0`` (durable) when ``max_share_ttl_seconds == 0``. When the grant
+    caps item lifetime (e.g. the console's 24h default ``86_400``), defaults to
+    that cap (clamped to ``MAX_ITEM_TTL_SECONDS``) rather than colliding with
+    ``0`` (durable). Returns ``None`` if a malformed cap is below
+    ``MIN_ITEM_TTL_SECONDS`` and cannot permit any item.
+    """
+
+    if grant.max_share_ttl_seconds == 0:
+        return 0
+    if grant.max_share_ttl_seconds < MIN_ITEM_TTL_SECONDS:
+        return None
+    return min(grant.max_share_ttl_seconds, MAX_ITEM_TTL_SECONDS)
+
+
+def grant_allows_share(
+    grant: Grant, *, vault_id: str, ttl_seconds: int, now: float | None = None
+) -> bool:
+    """Whether ``grant`` permits an agent-delegated ``item.create`` for
+    ``(vault_id, ttl_seconds)`` (S-10).
+
+    Write grants are NEVER tenant-wide: only explicit ``vault_ids`` with
+    ``write=True`` qualify. When ``max_share_ttl_seconds > 0``, durable items
+    (``ttl_seconds == 0``) are refused — only expiring items in
+    ``[MIN_ITEM_TTL_SECONDS, max_share_ttl_seconds]`` are allowed.
+    """
+
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+        return False
+    if not isinstance(vault_id, str) or not VAULT_ID_RE.fullmatch(vault_id):
+        return False
+    if not isinstance(grant.delegation_id, str) or not grant.delegation_id:
+        return False
+    if grant_expired(grant, now=now):
+        return False
+    if not grant.write or grant.tenant_wide:
+        return False
+    if vault_id not in grant.vault_ids:
+        return False
+    if ttl_seconds != 0 and not (MIN_ITEM_TTL_SECONDS <= ttl_seconds <= MAX_ITEM_TTL_SECONDS):
+        return False
+    if grant.max_share_ttl_seconds == 0:
+        return True
+    return MIN_ITEM_TTL_SECONDS <= ttl_seconds <= grant.max_share_ttl_seconds
+
+
+def select_write_grant(
+    grants: Sequence[Grant], *, vault_id: str, ttl_seconds: int, now: float | None = None
+) -> Grant | None:
+    """Select the live write-capable grant matching ``(vault_id, ttl_seconds)``
+    with the latest ``expires_at``, or ``None`` if none qualifies (S-10)."""
+
+    best_key: tuple[float, str] | None = None
+    best_grant: Grant | None = None
+    for grant in grants:
+        if not grant_allows_share(grant, vault_id=vault_id, ttl_seconds=ttl_seconds, now=now):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_grant = grant
+    return best_grant
+
+
+def select_default_write_grant(
+    grants: Sequence[Grant], *, vault_id: str, now: float | None = None
+) -> tuple[Grant, int] | None:
+    """Select the live write grant for ``vault_id`` with the latest ``expires_at``
+    and return ``(grant, default_ttl_seconds)`` for omitted-TTL shares."""
+
+    best_key: tuple[float, str] | None = None
+    best_pair: tuple[Grant, int] | None = None
+    for grant in grants:
+        ttl = default_share_ttl(grant)
+        if ttl is None:
+            continue
+        if not grant_allows_share(grant, vault_id=vault_id, ttl_seconds=ttl, now=now):
+            continue
+        when = parse_instant(grant.expires_at)
+        if when is None:
+            continue
+        rank = (when.timestamp(), grant.delegation_id)
+        if best_key is None or rank > best_key:
+            best_key = rank
+            best_pair = (grant, ttl)
+    return best_pair
+
+
+def select_write_grant_from_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    endpoint_id: str,
+    fingerprint: str,
+    vault_id: str,
+    ttl_seconds: int,
+    now: float | None = None,
+) -> Grant | None:
+    """Select the best matching live write grant directly from route-29 rows."""
+
+    grants = select_grants(
+        rows, tenant_id=tenant_id, endpoint_id=endpoint_id, fingerprint=fingerprint
+    )
+    return select_write_grant(grants, vault_id=vault_id, ttl_seconds=ttl_seconds, now=now)

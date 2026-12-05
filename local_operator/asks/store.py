@@ -42,13 +42,37 @@ import logging
 import os
 import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 from local_operator.asks.surfaces import weakest_surface
 
+if TYPE_CHECKING:
+    from local_operator.stat_cache import StatDirCache
+
 logger = logging.getLogger(__name__)
+
+# Lazily constructed so importing ``asks.store`` keeps its exact module-scope
+# import closure pinned by ``tests/unit/test_import_graph.py``.
+_DIR_CACHE: "StatDirCache[dict[str, Any]] | None" = None
+_DIR_CACHE_LOCK = threading.Lock()
+
+
+def _dir_cache() -> "StatDirCache[dict[str, Any]]":
+    global _DIR_CACHE
+    cache = _DIR_CACHE
+    if cache is None:
+        with _DIR_CACHE_LOCK:
+            cache = _DIR_CACHE
+            if cache is None:
+                from local_operator.stat_cache import StatDirCache
+
+                cache = StatDirCache(maxsize=1024)
+                _DIR_CACHE = cache
+    return cache
+
 
 #: The event log inside ``sessions/<id>/``.
 ASKS_LOG_NAME = "asks.jsonl"
@@ -1129,6 +1153,24 @@ def _relay_record(
     return record
 
 
+def is_native_bridge_request(row: Mapping[str, Any]) -> bool:
+    """Whether a live or durable row belongs only in the Team Bridge Requests inbox.
+
+    The host-stamped bridge scope distinguishes native requests from browser
+    site consent, which also carries a signed question ID. This is only a
+    presentation rule: the index, fleet, and decision paths still need the row.
+    """
+    questions = row.get("questions")
+    if not isinstance(questions, (list, tuple)):
+        return False
+    for question in questions:
+        if isinstance(question, Mapping) and question.get("question_id"):
+            bridge = question.get("bridge")
+            if isinstance(bridge, Mapping) and bridge.get("kind") == "bridge":
+                return True
+    return False
+
+
 def is_outstanding(status: Any) -> bool:
     """Whether a folded ask status still wants the user (see
     :data:`OUTSTANDING_STATUSES`).
@@ -1428,14 +1470,7 @@ def entry_is_stale(entry: Mapping[str, Any], now: int, *, session_exists: bool) 
     return True
 
 
-def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
-    """One session's entry, or ``None`` when absent or unreadable.
-
-    Unreadable is treated exactly like absent — the log is the truth and the
-    next reconcile rewrites the file — for the reason ``wakes/store.py`` gives:
-    a scan over every session must not die on one bad entry.
-    """
-    path = entry_path(config_dir, session_id)
+def _parse_entry_file(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -1448,6 +1483,16 @@ def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None
         logger.debug("ask index: skipping entry %s with unknown schema", path)
         return None
     return data
+
+
+def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None:
+    """One session's entry, or ``None`` when absent or unreadable.
+
+    Unreadable is treated exactly like absent — the log is the truth and the
+    next reconcile rewrites the file — for the reason ``wakes/store.py`` gives:
+    a scan over every session must not die on one bad entry.
+    """
+    return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
 def read_index(
@@ -1474,21 +1519,21 @@ def read_index(
     root = Path(config_dir)
     directory = asks_dir(root)
     stamp = now if now is not None else now_ms()
+    cache = _dir_cache()
     try:
-        names = sorted(os.listdir(directory))
-    except FileNotFoundError:
-        return {}
+        scanned = cache.scan_entries(
+            directory,
+            _parse_entry_file,
+            suffix=".json",
+            skip_dotfiles=True,
+            raise_on_error=True,
+        )
     except OSError:
         logger.warning("ask index: cannot list %s", directory, exc_info=True)
         return {}
     index: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue  # staged temp files and stray dotfiles are never entries
+    for name, entry in scanned:
         session_id = name[: -len(".json")]
-        entry = read_entry(root, session_id)
-        if entry is None:
-            continue
         exists = session_dir(root, session_id).is_dir()
         if not exists:
             if include_orphans and not entry_is_stale(entry, stamp, session_exists=True):
@@ -1497,10 +1542,12 @@ def read_index(
             continue
         if entry_is_stale(entry, stamp, session_exists=exists):
             logger.debug("ask index: sweeping stale entry %s", name)
+            stale_path = directory / name
             try:
-                (directory / name).unlink()
+                stale_path.unlink()
             except OSError:
                 pass
+            cache.invalidate(stale_path)
             continue
         # The filename is the lookup key; a body whose ``session_id`` disagrees
         # is a copied or hand-edited file, and the filename wins because that is
@@ -1561,6 +1608,8 @@ def _shown_rows(
     entry: Mapping[str, Any],
     stamp: int,
     lapsed_visible_ms: int = DEFAULT_LAPSED_VISIBLE_MS,
+    *,
+    conversation_only: bool = False,
 ) -> list[dict[str, Any]]:
     """One entry's asks worth showing, stamped with the session they belong to.
 
@@ -1571,6 +1620,8 @@ def _shown_rows(
     horizon_ms = LATE_WINDOW_S * _MILLIS
     rows: list[dict[str, Any]] = []
     for ask in _entry_asks(entry):
+        if conversation_only and is_native_bridge_request(ask):
+            continue
         status = str(ask.get("status") or "")
         if status == STATUS_EXPIRED:
             continue
@@ -1624,13 +1675,13 @@ def session_asks(
     *,
     now: int | None = None,
     lapsed_visible_ms: int = DEFAULT_LAPSED_VISIBLE_MS,
+    conversation_only: bool = False,
 ) -> list[dict[str, Any]]:
     """One session's asks worth showing, from its index entry, open first.
 
-    The per-session twin of :func:`index_asks`, for a reader that needs ONE
-    conversation's asks with no runtime to ask: the relay's durable projection
-    of a stopped conversation, which is the only screen that conversation's
-    asks can appear on once the phone's sheet lists its own conversation only.
+    Cold conversation views opt into ``conversation_only`` to match the live
+    fold before they count or cap rows. The default still includes native Team
+    Bridge requests for readers that need all of the session's asks.
 
     Empty when the session has no entry (never queued, or swept) or nothing on
     it is still worth showing. Reads the entry directly rather than the whole
@@ -1642,7 +1693,9 @@ def session_asks(
     if entry is None:
         return []
     stamp = now if now is not None else now_ms()
-    rows = _shown_rows(session_id, entry, stamp, lapsed_visible_ms)
+    rows = _shown_rows(
+        session_id, entry, stamp, lapsed_visible_ms, conversation_only=conversation_only
+    )
     rows.sort(key=lambda row: (row.get("status") != STATUS_OPEN, -int(row.get("created_at") or 0)))
     return rows
 
@@ -1694,10 +1747,14 @@ def remove_entry(config_dir: Path | str, session_id: str) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
+        if _DIR_CACHE is not None:
+            _DIR_CACHE.invalidate(path)
         return False
     except OSError:
         logger.debug("ask index: could not remove %s", path, exc_info=True)
         return False
+    if _DIR_CACHE is not None:
+        _DIR_CACHE.invalidate(path)
     return True
 
 
@@ -1737,6 +1794,7 @@ __all__ = [
     "expected_row_ids",
     "fold",
     "is_lapsed",
+    "is_native_bridge_request",
     "is_outstanding",
     "lapsed_hidden",
     "new_ask_id",

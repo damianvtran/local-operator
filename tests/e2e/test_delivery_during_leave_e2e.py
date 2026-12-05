@@ -50,9 +50,41 @@ import pytest
 from local_operator.harness.jobs import JOB_RESULT_MESSAGE_TYPE, AsyncJob
 from local_operator.harness.loop import AgentLoop
 from local_operator.harness.message_types import PEER_MESSAGE_MESSAGE_TYPE
-from local_operator.harness.types import AbortSignal, ChatRequest, StreamEvent
+from local_operator.harness.types import (
+    AbortSignal,
+    ChatRequest,
+    StreamEndEvent,
+    StreamEvent,
+    ToolContext,
+)
+from local_operator.session.runtime.inbox import (
+    SOURCE_HELD_JOB_RESULT,
+    SOURCE_PEER,
+    SOURCE_USER,
+    InboxLine,
+    append_for_successor,
+    peek_inbox,
+    remove_owner_row,
+)
+from local_operator.session.runtime.process import (
+    _drain_inbox_into,
+    _keep_loaded_build,
+    _queued_work_arrived,
+    _watch_live_inbox,
+)
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.session import Session
+from local_operator.session.transcript import (
+    HELD_JOB_RESULT_RETIRED,
+    HELD_JOB_RESULT_SEEN,
+)
+from local_operator.tools.builtin import execute_wait
+from local_operator.wakes import spooled
+from local_operator.wakes.spooled import (
+    read_spooled_turn,
+    spool_owes_turn,
+    spooled_wake_fires,
+)
 from tests.e2e.harness import (
     ScriptedStream,
     _user_row_texts,
@@ -265,7 +297,7 @@ async def _work_turn_with_deferred_children(
 
 @pytest.mark.asyncio
 async def test_a_settled_batch_survives_an_exit_that_already_committed(
-    headless_tui_env: Path,
+    headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The incident, end to end: the rows live, the conversation owes no error.
 
@@ -275,7 +307,7 @@ async def test_a_settled_batch_survives_an_exit_that_already_committed(
     the successor's own provider request (the results reach the model).
     """
     config = headless_tui_env
-    directory = config / "delivery-while-leaving"
+    directory = config / "sessions" / "delivery-while-leaving"
 
     with bounded(120, "a settled batch on a runtime that has committed to leaving"):
         session, stream, _task = await _work_turn_with_deferred_children(
@@ -308,14 +340,53 @@ async def test_a_settled_batch_survives_an_exit_that_already_committed(
         "late-r7",
     ], f"all three results must be durable, in settle order, after the exit: {held!r}"
 
-    # THE SUCCESSOR: a real boot over the same directory, running a real turn.
-    # This is the half that makes "durable" mean "the model sees it".
-    successor_stream = ScriptedStream([text_turn("carrying on")])
+    # THE SUCCESSOR: boot admits ordinary inbox traffic; the live inbox pass
+    # takes the held result without a typed prompt, timer or peer message.
+    followup_seen = asyncio.Event()
+
+    class FollowupStream(ScriptedStream):
+        def __call__(
+            self, request: ChatRequest, signal: AbortSignal | None = None
+        ) -> AsyncIterator[StreamEvent]:
+            followup_seen.set()
+            return super().__call__(request, signal)
+
+    successor_stream = FollowupStream([text_turn("carrying on")])
     successor = build_session(directory, successor_stream)
     await successor.async_init()
+    handle = ServingSessionHandle(
+        successor,
+        asyncio.get_running_loop(),
+        cwd=str(directory),
+        install_gates=False,
+        config_dir=config,
+    )
     try:
-        await successor.prompt("continue")
-        assert successor_stream.requests, "the successor never called the provider"
+        await _drain_inbox_into(handle, allow_job_followup=False)
+        assert not successor_stream.requests, "a recovery turn must not block boot"
+        assert spool_owes_turn(directory), "the obligation must survive until the live pass"
+        assert read_spooled_turn(config, directory.name) is not None
+        # Shorten the test clock only; let the real watcher detect the file,
+        # claim the lease and serve it rather than calling its body by hand.
+        monkeypatch.setattr("local_operator.session.runtime.process.LIVE_INBOX_POLL_S", 0.01)
+        stop = asyncio.Event()
+        watcher = asyncio.create_task(_watch_live_inbox(handle, stop))
+        try:
+            await asyncio.wait_for(followup_seen.wait(), _STEP_TIMEOUT_S)
+        finally:
+            stop.set()
+            await asyncio.wait_for(watcher, _STEP_TIMEOUT_S)
+        assert len(successor_stream.requests) == 1, "held results did not wake the successor"
+        await _drain_inbox_into(handle, live=True)
+        assert len(successor_stream.requests) == 1, "a second drain bought a duplicate turn"
+        assert len(_run_rows(directory)) == 2
+        assert [row.get("job_id") for row in _job_result_rows(directory)] == [
+            "qa-r2",
+            "rev-r6",
+            "late-r7",
+        ]
+        assert not spool_owes_turn(directory)
+        assert read_spooled_turn(config, directory.name) is None
         sent = "\n".join(
             text for request in successor_stream.requests for text in _user_row_texts(request)
         )
@@ -356,6 +427,440 @@ async def test_a_settled_batch_survives_an_exit_that_already_committed(
         "has read it yet" not in text
     ), "after the answering turn, the notice must not still claim nobody read it"
     assert "no turn has read it yet" not in HELD_DELIVERY_NOTICE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["kept", "queued-person", "compacted", "signal"])
+async def test_held_job_result_follows_build_ownership(
+    headless_tui_env: Path, scenario: str
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / f"held-result-{scenario}"
+    directory.mkdir(parents=True)
+    stream = ScriptedStream([text_turn("works"), text_turn("carrying on")])
+    owner = build_session(directory, stream)
+    await owner.async_init()
+
+    def serving(session: Session) -> ServingSessionHandle:
+        return ServingSessionHandle(
+            session,
+            asyncio.get_running_loop(),
+            cwd=str(directory),
+            install_gates=False,
+            config_dir=config,
+        )
+
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Held job scenario")
+        latch = serving(owner)
+        cause = "runtime-shutdown" if scenario == "signal" else "runtime-retired"
+        assert latch.begin_drain(cause)
+        await owner._on_job_completed("child-one", "first held report", _settled("child-one"))
+        assert len(stream.requests) == 1, "the owner must not open a turn while leaving"
+        assert spool_owes_turn(directory) == (scenario != "signal")
+        assert spooled_wake_fires(directory) == (0, None)
+        assert _job_result_rows(directory)[0]["held"] is True
+
+        if scenario == "kept":
+            assert latch.end_drain()
+            await _keep_loaded_build(latch, object(), "replacement", 0, publish_failure=False)
+            assert len(stream.requests) == 2
+            assert "first held report" in _user_row_texts(stream.requests[-1])[-1]
+            assert not spool_owes_turn(directory)
+            return
+        if scenario == "compacted":
+            # Write the real compaction marker between arrivals. Its boundary
+            # keeps the anchor, not the earlier report; the hint still does.
+            anchor = await owner.transcript.append_custom("test_anchor", {})
+            await owner.transcript.append_compaction("archived the first report", anchor.id, 1)
+            await owner._on_job_completed("child-two", "second held report", _settled("child-two"))
+        elif scenario == "queued-person":
+            assert append_for_successor(
+                config,
+                directory,
+                InboxLine(
+                    text="operator continuation",
+                    sender={},
+                    source=SOURCE_USER,
+                    command_id="operator-continuation",
+                ),
+                raise_reader=False,
+            )
+    finally:
+        await owner.dispose()
+
+    next_stream = ScriptedStream([text_turn("successor reply")])
+    successor = build_session(directory, next_stream)
+    await successor.async_init()
+    try:
+        next_handle = serving(successor)
+        if scenario == "compacted":
+            assert not any(
+                getattr(msg, "details", {}).get("job_id") == "child-one"
+                for msg in successor._context.messages
+            ), "precondition: normal replay excluded the first card"
+        await _drain_inbox_into(next_handle, allow_job_followup=False)
+        # Serving acknowledges a person's prompt when appended, not when its
+        # queued task finishes. Join that real task before the second lease.
+        if next_handle._prompt_drain_task is not None:
+            await next_handle._prompt_drain_task
+        await _drain_inbox_into(next_handle, live=True)
+        assert len(next_stream.requests) == (0 if scenario == "signal" else 1)
+        assert len(_run_rows(directory)) == (1 if scenario == "signal" else 2)
+        assert len(
+            [row for row in _lines(directory) if row.get("payload", {}).get("role") == "user"]
+        ) == (2 if scenario == "queued-person" else 1)
+        assert len(_job_result_rows(directory)) == (2 if scenario == "compacted" else 1)
+        assert not spool_owes_turn(directory)
+        if next_stream.requests:
+            messages = _user_row_texts(next_stream.requests[0])
+            assert sum("first held report" in text for text in messages) == 1
+            if scenario == "queued-person":
+                assert messages[-1] == "operator continuation"
+            if scenario == "compacted":
+                assert sum("second held report" in text for text in messages) == 1
+    finally:
+        await successor.dispose()
+
+
+def _serve_held_results(session: Session, config: Path, directory: Path) -> ServingSessionHandle:
+    return ServingSessionHandle(
+        session,
+        asyncio.get_running_loop(),
+        cwd=str(directory),
+        install_gates=False,
+        config_dir=config,
+    )
+
+
+def _held_receipts(directory: Path, kind: str) -> set[str]:
+    return {
+        row["payload"]["details"]["message_id"]
+        for row in _lines(directory)
+        if row.get("payload", {}).get("custom_type") == kind
+    }
+
+
+class _PreResponseFailures(ScriptedStream):
+    def __init__(self, *, terminal: bool) -> None:
+        super().__init__([])
+        self.terminal = terminal
+
+    def __call__(
+        self, request: ChatRequest, signal: AbortSignal | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        self.requests.append(request)
+
+        async def events() -> AsyncIterator[StreamEvent]:
+            if len(self.requests) <= 2:
+                if not self.terminal:
+                    raise RuntimeError("synthetic provider failure before response")
+                yield StreamEndEvent(stop_reason="error")
+                return
+            for event in text_turn("provider recovered"):
+                yield event
+
+        return events()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["exception", "terminal", "queued-person"])
+async def test_held_job_retry_uses_durable_backoff(
+    headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / f"held-retry-{failure}"
+    directory.mkdir(parents=True)
+    now_ms = spooled._now_ms()
+    monkeypatch.setattr(spooled, "_now_ms", lambda: now_ms)
+    owner = build_session(directory, ScriptedStream([text_turn("started")]))
+    await owner.async_init()
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Held result retry")
+        assert _serve_held_results(owner, config, directory).begin_drain("runtime-retired")
+        await owner._on_job_completed("child", "held report", _settled("child"))
+        card_id = peek_inbox(directory)[0].message_id
+        if failure == "queued-person":
+            assert append_for_successor(
+                config,
+                directory,
+                InboxLine(
+                    text="real prompt", sender={}, source=SOURCE_USER, command_id="real-prompt"
+                ),
+                raise_reader=False,
+            )
+    finally:
+        await owner.dispose()
+
+    stream = _PreResponseFailures(terminal=failure == "terminal")
+    successor = build_session(directory, stream)
+    await successor.async_init()
+    try:
+        handle = _serve_held_results(successor, config, directory)
+        handle.live_inbox_drain = True
+        await _drain_inbox_into(handle, allow_job_followup=False)
+        if handle._prompt_drain_task is not None:
+            await handle._prompt_drain_task
+        if failure != "queued-person":
+            await _drain_inbox_into(handle, live=True)
+        for attempt in (1, 2):
+            assert len(stream.requests) == attempt
+            assert not _held_receipts(directory, HELD_JOB_RESULT_SEEN)
+            assert not _held_receipts(directory, HELD_JOB_RESULT_RETIRED)
+            assert [row.message_id for row in peek_inbox(directory)] == [card_id]
+            assert successor._abort_epoch == 0, "provider failure is not the user's stop"
+            record = read_spooled_turn(config, directory.name)
+            assert record is not None and record["attempts"] == attempt
+            due = record["next_attempt_ms"]
+            assert due == now_ms + int(spooled.backoff_s(attempt) * 1000)
+            # Both the watcher pass and the pre-retire pass share the deadline
+            # and neither may shorten it by re-noting the same outstanding row.
+            assert await _drain_inbox_into(handle, live=True) == 0
+            now_ms = due - 1
+            assert not await _queued_work_arrived(handle)
+            assert len(stream.requests) == attempt
+            assert read_spooled_turn(config, directory.name) == record
+            now_ms = due
+            await _drain_inbox_into(handle, live=True)
+        assert len(stream.requests) == 3
+        for request in stream.requests:
+            assert sum("held report" in text for text in _user_row_texts(request)) == 1
+        assert _held_receipts(directory, HELD_JOB_RESULT_SEEN) == {card_id}
+        assert len(_job_result_rows(directory)) == 1
+        assert not spool_owes_turn(directory)
+        assert read_spooled_turn(config, directory.name) is None
+    finally:
+        await successor.dispose()
+
+
+@pytest.mark.asyncio
+async def test_queued_held_job_fallback_rechecks_backoff_under_turn_lock(
+    headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / "held-retry-queued-fallback"
+    directory.mkdir(parents=True)
+    now_ms = spooled._now_ms()
+    monkeypatch.setattr(spooled, "_now_ms", lambda: now_ms)
+    owner = build_session(directory, ScriptedStream([text_turn("started")]))
+    await owner.async_init()
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Queued held result retry")
+        assert _serve_held_results(owner, config, directory).begin_drain("runtime-retired")
+        await owner._on_job_completed("child", "exact held report", _settled("child"))
+        (hint,) = peek_inbox(directory)
+    finally:
+        await owner.dispose()
+
+    stream = _ParkedWorkTurn([[StreamEndEvent(stop_reason="error")], text_turn("recovered")])
+    stream.park_marker = "operator claims turn"
+    successor = build_session(directory, stream)
+    await successor.async_init()
+    try:
+        handle = _serve_held_results(successor, config, directory)
+        await _drain_inbox_into(handle, allow_job_followup=False)
+        precheck_passed, allow_fallback, waiting_for_lock = (asyncio.Event() for _ in range(3))
+        fallback_task: asyncio.Task[Any] | None = None
+        record_at_admission: dict[str, Any] | None = None
+        resume = successor.resume_held_job_results
+        acquire = successor._turn_lock.acquire
+
+        async def park_fallback(ids: list[str]) -> set[str]:
+            nonlocal fallback_task
+            fallback_task = asyncio.current_task()
+            # Arrival here proves the drain's real fast precheck found this due.
+            precheck_passed.set()
+            await allow_fallback.wait()
+            return await resume(ids)
+
+        async def observe_lock() -> bool:
+            nonlocal record_at_admission
+            if asyncio.current_task() is not fallback_task:
+                return await acquire()
+            assert successor._turn_lock.locked(), "operator must still own admission"
+            waiting_for_lock.set()
+            acquired = await acquire()
+            record_at_admission = read_spooled_turn(config, directory.name)
+            return acquired
+
+        with monkeypatch.context() as barriers:
+            barriers.setattr(successor, "resume_held_job_results", park_fallback)
+            barriers.setattr(successor._turn_lock, "acquire", observe_lock)
+            async with asyncio.timeout(_STEP_TIMEOUT_S), asyncio.TaskGroup() as tasks:
+                try:
+                    drain = tasks.create_task(_drain_inbox_into(handle, live=True))
+                    await precheck_passed.wait()
+                    tasks.create_task(successor.prompt(stream.park_marker))
+                    await stream.entered.wait()
+                    allow_fallback.set()
+                    await waiting_for_lock.wait()
+                finally:
+                    allow_fallback.set()
+                    stream.release.set()
+
+        assert len(stream.requests) == 1, "queued fallback bypassed the new deadline"
+        assert drain.result() == 0
+        assert record_at_admission is not None and record_at_admission["attempts"] == 1
+        due = record_at_admission["next_attempt_ms"]
+        assert due > now_ms
+        now_ms = due - 1
+        assert await _drain_inbox_into(handle, live=True) == 0
+        assert len(stream.requests) == 1
+        assert read_spooled_turn(config, directory.name) == record_at_admission
+        assert peek_inbox(directory) == [hint]
+        assert not _held_receipts(directory, HELD_JOB_RESULT_SEEN)
+        assert not _held_receipts(directory, HELD_JOB_RESULT_RETIRED)
+
+        now_ms = due
+        assert await _drain_inbox_into(handle, live=True) == 1
+        assert await _drain_inbox_into(handle, live=True) == 0
+        assert len(stream.requests) == 2
+        for request in stream.requests:
+            assert sum("exact held report" in text for text in _user_row_texts(request)) == 1
+        assert _held_receipts(directory, HELD_JOB_RESULT_SEEN) == {hint.message_id}
+        assert not _held_receipts(directory, HELD_JOB_RESULT_RETIRED)
+        assert not peek_inbox(directory)
+        assert read_spooled_turn(config, directory.name) is None
+    finally:
+        await successor.dispose()
+
+
+async def _assert_no_successor_job_turn(config: Path, directory: Path) -> None:
+    stream = ScriptedStream([text_turn("unexpected continuation")])
+    successor = build_session(directory, stream)
+    await successor.async_init()
+    stop = asyncio.Event()
+    watcher: asyncio.Task[None] | None = None
+    try:
+        handle = _serve_held_results(successor, config, directory)
+        assert spool_owes_turn(directory), "give the real watcher the persisted references"
+        watcher = asyncio.create_task(_watch_live_inbox(handle, stop))
+        async with asyncio.timeout(_STEP_TIMEOUT_S):
+            while read_spooled_turn(config, directory.name) is not None:
+                await asyncio.sleep(0.01)
+        assert not stream.requests
+        assert not spool_owes_turn(directory)
+    finally:
+        stop.set()
+        if watcher is not None:
+            await asyncio.wait_for(watcher, timeout=_STEP_TIMEOUT_S)
+        await successor.dispose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_retires_published_and_in_flight_job_hints(
+    headless_tui_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / "held-stop"
+    directory.mkdir(parents=True)
+    stream = _ParkedWorkTurn([text_turn("started"), text_turn("would have finished")])
+    owner = build_session(directory, stream)
+    await owner.async_init()
+    publishing, release = asyncio.Event(), asyncio.Event()
+    real_spool = spooled.await_spool_write
+    running = settling = None
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Held result stop")
+        running = asyncio.create_task(owner.prompt(stream.park_marker))
+        await asyncio.wait_for(stream.entered.wait(), timeout=_STEP_TIMEOUT_S)
+        handle = _serve_held_results(owner, config, directory)
+        assert handle.begin_drain("runtime-retired")
+        await owner._on_job_completed("before-stop", "published report", _settled("before-stop"))
+        first = peek_inbox(directory)[0].message_id
+        assert append_for_successor(
+            config,
+            directory,
+            InboxLine(text="unrelated prompt", sender={}, source=SOURCE_USER, command_id="owner"),
+            raise_reader=False,
+        )
+        assert append_for_successor(
+            config,
+            directory,
+            InboxLine(
+                text="quiet peer note", sender={}, source=SOURCE_PEER, message_id="quiet-peer"
+            ),
+            raise_reader=False,
+        )
+
+        async def park_publication(function, *args, **kwargs):
+            if function is append_for_successor and args[2].source == SOURCE_HELD_JOB_RESULT:
+                publishing.set()
+                await release.wait()
+            return await real_spool(function, *args, **kwargs)
+
+        monkeypatch.setattr(spooled, "await_spool_write", park_publication)
+        settling = asyncio.create_task(
+            owner._on_job_completed("racing-stop", "racing report", _settled("racing-stop"))
+        )
+        await asyncio.wait_for(publishing.wait(), timeout=_STEP_TIMEOUT_S)
+        assert "stopping this turn" in await handle.abort()
+        assert owner._abort_epoch == 1
+        assert first in _held_receipts(directory, HELD_JOB_RESULT_RETIRED)
+        release.set()
+        await asyncio.wait_for(settling, timeout=_STEP_TIMEOUT_S)
+        await asyncio.wait_for(running, timeout=_STEP_TIMEOUT_S)
+        rows = peek_inbox(directory)
+        refs = {row.message_id for row in rows if row.source == SOURCE_HELD_JOB_RESULT}
+        assert len(refs) == 2 and _held_receipts(directory, HELD_JOB_RESULT_RETIRED) == refs
+        assert not _held_receipts(directory, HELD_JOB_RESULT_SEEN)
+        assert {row.source: row.text for row in rows if row.source != SOURCE_HELD_JOB_RESULT} == {
+            SOURCE_USER: "unrelated prompt",
+            SOURCE_PEER: "quiet peer note",
+        }
+        # Remove only the control prompt: serving that real prompt would
+        # legitimately buy a request and mask whether the stopped hints did.
+        assert remove_owner_row(directory, "owner")
+        assert len(stream.requests) == 2
+        assert len(_job_result_rows(directory)) == 2
+    finally:
+        release.set()
+        stream.release.set()
+        await asyncio.gather(
+            *(task for task in (running, settling) if task), return_exceptions=True
+        )
+        await owner.dispose()
+    await _assert_no_successor_job_turn(config, directory)
+
+
+@pytest.mark.asyncio
+async def test_wait_after_publication_retires_exact_card_before_replacement(
+    headless_tui_env: Path,
+) -> None:
+    config = headless_tui_env
+    directory = config / "sessions" / "held-wait"
+    directory.mkdir(parents=True)
+    stream = ScriptedStream([text_turn("started")])
+    owner = build_session(directory, stream)
+    await owner.async_init()
+    try:
+        await owner.prompt("start work")
+        owner.set_conversation_name("Held result wait")
+        assert _serve_held_results(owner, config, directory).begin_drain("runtime-retired")
+
+        async def runner(job_id, signal, progress):
+            return "real wait collected this result"
+
+        job_id = owner.jobs.register("bash", "wait regression", runner)
+        async with asyncio.timeout(_STEP_TIMEOUT_S):
+            while not spool_owes_turn(directory):
+                await asyncio.sleep(0.01)
+        card_id = peek_inbox(directory)[0].message_id
+        result = await execute_wait(
+            "wait-call", {"job_id": job_id}, None, None, ToolContext(jobs=owner.jobs)
+        )
+        assert "real wait collected this result" in result.text
+        assert _held_receipts(directory, HELD_JOB_RESULT_RETIRED) == {card_id}
+        assert not _held_receipts(directory, HELD_JOB_RESULT_SEEN)
+        assert len(_job_result_rows(directory)) == 1
+        assert len(stream.requests) == 1
+    finally:
+        await owner.dispose()
+    await _assert_no_successor_job_turn(config, directory)
 
 
 @pytest.mark.asyncio

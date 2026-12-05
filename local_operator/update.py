@@ -720,6 +720,8 @@ _DAEMON_PLIST_LABELS = (
     # it stopped being macOS-optional; it is listed here so the upgrade finds it
     # without importing an install module it may not have loaded.
     "com.local-operator.bridge-connector",
+    # Opt-in VPN keep-alive supervisor; cheap not-installed no-op when disabled.
+    "com.local-operator.vpn",
 )
 
 #: Whether this host's supervised daemons are launchd AGENTS, i.e. whether the
@@ -4420,9 +4422,104 @@ def _console_script_names(install_root: Path) -> tuple[str, ...]:
         return ()
 
 
-def _run_installer_env(argv: list[str], env: dict[str, str]) -> int:
+def _run_installer_env(
+    argv: list[str],
+    env: dict[str, str],
+    *,
+    on_output: Callable[[str], None] | None = None,
+) -> int:
     """Run one installer argv with ``env``, returning its exit status."""
-    return install_transaction.run_installer(argv, env=env)
+    return install_transaction.run_installer(argv, env=env, on_output=on_output)
+
+
+def _format_health_failure(report: Any) -> str:
+    """Render concise diagnostic details from an ``InstallHealthReport``."""
+    parts: list[str] = []
+    dep_issues = tuple(getattr(report, "dependency_issues", ()) or ())
+    if dep_issues:
+        shown = "; ".join(dep_issues[:5])
+        extra = f" (+{len(dep_issues) - 5} more)" if len(dep_issues) > 5 else ""
+        parts.append(f"dependencies: {shown}{extra}")
+    runtime_error = str(getattr(report, "runtime_error", "") or "").strip()
+    if runtime_error:
+        parts.append(runtime_error)
+    if parts:
+        return "; ".join(parts)
+    summary_fn = getattr(report, "summary", None)
+    return str(summary_fn()) if callable(summary_fn) else "install health check failed"
+
+
+def _verify_candidate_runtime(generation: Path) -> None:
+    """Verify a candidate generation's dependencies and runtime health before promotion.
+
+    Executes inside the candidate venv's own interpreter (PEP 508 markers,
+    ``local_operator`` import, and in-process ASGI ``GET /health``) so broken
+    transitive resolutions such as ``opentelemetry-api 1.46.0`` + FastAPI are
+    blocked before ``current`` ever moves.
+    """
+    from local_operator import install_health
+
+    report = install_health.verify_install_root(_generation_install_root(generation))
+    if report.ok:
+        return
+    details = _format_health_failure(report)
+    raise UpdateError(
+        f"candidate runtime verification failed ({details}); "
+        "nothing was promoted — run `lop install repair` or `lop install rollback`"
+    )
+
+
+def _verify_in_place_install(root: Path) -> Any:
+    """Verify an in-place install root after mutation; isolated for tests."""
+    from local_operator import install_health
+
+    return install_health.verify_install_root(root)
+
+
+def _reset_candidate_install_tree(generation: Path) -> None:
+    """Wipe a candidate's built venv and shims while keeping attempt & wheel intact."""
+    _remove_tree(generation / "tools")
+    _remove_tree(generation / _interpreter_dir())
+
+
+def _generation_uv_argv(
+    *,
+    source: str | Path | None,
+    version: str,
+    artifact: Path | None,
+    rescue: bool = False,
+) -> list[str]:
+    """Assemble the uv tool install argv for a generation attempt."""
+    if rescue:
+        argv, _ = rescue_installer_invocation(
+            InstallKind.UV_TOOL,
+            version=version if source is None and artifact is None else "",
+        )
+    else:
+        argv = installer_argv(
+            InstallKind.UV_TOOL,
+            version=version if source is None else "",
+        )
+    if artifact is not None:
+        return [*argv[:-1], "--from", str(artifact), DISTRIBUTION_NAME]
+    if source is not None:
+        return [*argv[:-1], "--from", str(source), argv[-1]]
+    return argv
+
+
+def _installer_failure_detail(code: int, output: str) -> str:
+    """Format an installer exit failure with any captured dependency diagnostic."""
+    from local_operator import install_health
+
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    tail = " | ".join(lines[-3:])[:300] if lines else ""
+    dep_tag = (
+        " (dependency conflict)" if install_health.looks_like_dependency_failure(output) else ""
+    )
+    base = f"installer exited {code}{dep_tag}"
+    if tail:
+        base = f"{base}: {tail}"
+    return f"{base}; run `lop install repair` or `lop install rollback`"
 
 
 def install_into_generation(
@@ -4436,6 +4533,7 @@ def install_into_generation(
     note: str = "",
     target_mode: Literal["latest", "exact", "source"] = "exact",
     team_signing_prompt: bool = False,
+    fresh: bool = False,
 ) -> Path:
     """Install ONE build into its own generation and point ``current`` at it.
 
@@ -4502,9 +4600,10 @@ def install_into_generation(
     # the gate (or by anything that replaces it) is still reported as publish.
     _reach("publish")
     built = _fresh_publication(version, mode)
-    reused = _reuse_exact_current(built)
-    if reused is not None:
-        return reused
+    if not fresh:
+        reused = _reuse_exact_current(built)
+        if reused is not None:
+            return reused
     # Everything from here to the installer's exit is preparation: reserve the
     # tree, persist the recovery operation, assemble the argv. A failure here
     # is an environment failure, not a failed install — nothing ran yet.
@@ -4527,19 +4626,71 @@ def install_into_generation(
     except install_transaction.InstallTransactionError as exc:
         _discard_candidate(generation, nonce)
         raise UpdateError(f"could not persist update recovery: {exc}") from exc
-    # The pin and --refresh-package are PyPI-index defences, so they ride the
-    # PyPI shape only: a source install resolves the tree it was handed.
-    argv = installer_argv(InstallKind.UV_TOOL, version=version if source is None else "")
-    if source is not None:
-        # ``--from <dir> local-operator`` is the invocation that gets uv to
-        # resolve the project under ``dir`` and read its name from the tree.
-        argv = [*argv[:-1], "--from", str(source), argv[-1]]
+    artifact: Path | None = None
+    env = _generation_env(generation)
+    # When ``fresh=True`` (e.g. ``lop install repair``), go straight to the
+    # no-cache full-refresh flags; otherwise try the standard cached invocation
+    # first and allow ONE bounded rescue retry on exit failure or failed
+    # runtime/dependency verification.
+    attempt_modes = (True,) if fresh else (False, True)
+    code = 0
+    last_output = ""
     try:
         if built is not None:
             artifact = _download_candidate_artifact(generation, built)
-            argv = [*argv[:-1], "--from", str(artifact), DISTRIBUTION_NAME]
         _reach("install")
-        code = (runner or _run_installer_env)(argv, _generation_env(generation))
+        for idx, is_rescue in enumerate(attempt_modes):
+            if idx > 0:
+                _reset_candidate_install_tree(generation)
+                logger.warning(
+                    "candidate install attempt %d failed; retrying once with "
+                    "--reinstall --refresh --no-cache",
+                    idx,
+                )
+            attempt_argv = _generation_uv_argv(
+                source=source,
+                version=version,
+                artifact=artifact,
+                rescue=is_rescue,
+            )
+            captured_chunks: list[str] = []
+            if runner is not None:
+                code = runner(attempt_argv, env)
+            else:
+                code = _run_installer_env(attempt_argv, env, on_output=captured_chunks.append)
+            last_output = "".join(captured_chunks)
+            if code != 0:
+                # Preserve visibility of captured installer diagnostics on failure
+                # instead of silently discarding them behind the bounded summary.
+                if last_output.strip():
+                    print(
+                        last_output,
+                        file=sys.stderr,
+                        end="" if last_output.endswith("\n") else "\n",
+                    )
+                if idx + 1 < len(attempt_modes):
+                    continue
+                raise UpdateError(_installer_failure_detail(code, last_output))
+            if version:
+                found = _distribution_at(_generation_install_root(generation))
+                found_version = (
+                    found.version if found is not None else "no local-operator distribution"
+                )
+                if found_version != version:
+                    if idx + 1 < len(attempt_modes):
+                        continue
+                    raise UpdateError(
+                        f"refusing to make it current: the built tree carries "
+                        f"{found_version}, not the {version} this update resolved — "
+                        "nothing was made current"
+                    )
+            try:
+                _verify_candidate_runtime(generation)
+            except UpdateError:
+                if idx + 1 < len(attempt_modes):
+                    continue
+                raise
+            break
     except OSError as exc:
         # A missing ``uv``, an unwritable generations dir: the caller gets one
         # refusal sentence, not a traceback out of a spawn it did not make.
@@ -5501,6 +5652,7 @@ def _boot_records_under(config_root: Path) -> _NamespaceRead:
 #: ``control._stop_marker_payload`` records this process's argv0 beside it, so the
 #: artifact still answers "which process" as well as "what did it do".
 ACTOR_PRUNE = "lop install prune"
+ACTOR_REPAIR = "lop install repair"
 ACTOR_UPGRADE = "lop update"
 
 #: The mechanism tokens those markers carry.
@@ -7238,6 +7390,433 @@ def install_status_command() -> int:
     return 0
 
 
+def _running_in_generation_layout() -> bool:
+    """Return True when this interpreter's ``sys.prefix`` lives inside the generation layout."""
+    prefix = Path(sys.prefix)
+    if generation_containing(prefix) is not None:
+        return True
+    try:
+        resolved = prefix.resolve()
+    except OSError:
+        resolved = prefix
+    if generation_containing(resolved) is not None:
+        return True
+    pointer = pointer_path()
+    return prefix == pointer or pointer in prefix.parents
+
+
+def _target_install_root_for_check() -> tuple[Path | None, str | None]:
+    """Return ``(install_root, problem)`` for ``lop install check`` / ``repair``.
+
+    Only resolves the generation ``current`` pointer when this process itself
+    runs from the generation layout (or when the ``LOP_INSTALL_ROOT`` test
+    override is explicitly set). Non-generation installs (``pip``, ``pipx``,
+    unmigrated ``uv tool`` venvs, editable ``.venv``) always check their own
+    ``sys.prefix`` so an unrelated ``~/.local/share/lop/current`` cannot mask
+    or hijack their health check or repair.
+    """
+    override = os.environ.get("LOP_INSTALL_ROOT", "")
+    if override:
+        return Path(override), None
+    if not _running_in_generation_layout():
+        return Path(sys.prefix), None
+    root = current_install_root()
+    if root is not None:
+        return root, None
+    pointer = pointer_path()
+    has_generations = generations_dir().is_dir() and any(generations_dir().iterdir())
+    if pointer.is_symlink():
+        return None, f"current pointer {pointer} is dangling"
+    if has_generations:
+        return None, f"current pointer {pointer} is missing"
+    return Path(sys.prefix), None
+
+
+def _server_health_line(report: Any) -> str:
+    """Extract a concise ``server /health:`` value from an ``InstallHealthReport``."""
+    for item in getattr(report, "checks", ()) or ():
+        text = str(item)
+        if text.startswith("server /health:"):
+            return text.split(":", 1)[1].strip()
+    runtime_error = str(getattr(report, "runtime_error", "") or "").strip()
+    if runtime_error:
+        return f"failed ({runtime_error})"
+    return "skipped"
+
+
+def _print_health_report(report: Any) -> None:
+    """Render an ``InstallHealthReport`` in the ``lop install`` field layout."""
+    print(_field("status:", "healthy" if report.ok else "unhealthy"))
+    print(_field("install root:", str(report.install_root)))
+    print(_field("version:", report.version or "(unknown)"))
+    dep_issues = tuple(report.dependency_issues)
+    if dep_issues:
+        print(_field("dependencies:", f"{len(dep_issues)} issue(s)"))
+        for issue in dep_issues:
+            print(f"  - {issue}")
+    else:
+        print(_field("dependencies:", "ok"))
+    print(_field("server /health:", _server_health_line(report)))
+    if report.runtime_error:
+        print(_field("runtime error:", report.runtime_error))
+
+
+def install_check_command() -> int:
+    """``lop install check``: verify dependency consistency and server ``/health``."""
+    from local_operator import install_health
+
+    target_root, pointer_problem = _target_install_root_for_check()
+    if target_root is None:
+        print(_field("status:", "unhealthy"))
+        print(_field("pointer:", pointer_problem or "unresolved"))
+        print("run `lop install rollback` or `lop install repair` to restore a working runtime")
+        return 1
+    report = install_health.verify_install_root(target_root)
+    _print_health_report(report)
+    if report.ok:
+        return 0
+    if (
+        _running_in_generation_layout() or os.environ.get("LOP_INSTALL_ROOT")
+    ) and generations_dir().is_dir():
+        print("run `lop install repair` or `lop install rollback` to restore a working runtime")
+    else:
+        print("run `lop install repair` to reinstall dependencies cleanly")
+    return 1
+
+
+def _validate_rollback_target_name(name: str) -> Path:
+    """Validate an explicit generation name; refuse traversal or unfinished attempts."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or (os.altsep and os.altsep in name)
+        or Path(name).name != name
+    ):
+        raise UpdateError(
+            f"invalid generation name {name!r}: must be a directory name directly under "
+            f"{generations_dir()}"
+        )
+    gen_dir = generations_dir().resolve()
+    candidate = generations_dir() / name
+    if candidate.is_symlink():
+        raise UpdateError(f"refusing symlink generation {name!r}")
+    if not candidate.is_dir():
+        raise UpdateError(f"generation {name!r} does not exist under {generations_dir()}")
+    if candidate.resolve().parent != gen_dir:
+        raise UpdateError(f"generation {name!r} escapes {generations_dir()}")
+    if (candidate / install_transaction.ATTEMPT_NAME).exists():
+        raise UpdateError(
+            f"generation {name!r} is an unfinished install attempt and cannot be rolled back to"
+        )
+    return candidate
+
+
+def _select_healthy_rollback_generation(explicit: str | None = None) -> tuple[Path, Any]:
+    """Find a verified-healthy rollback target generation, or raise ``UpdateError``."""
+    from local_operator import install_health
+
+    current = current_generation()
+    current_resolved = current.resolve() if current is not None else None
+    if explicit is not None:
+        candidate = _validate_rollback_target_name(explicit)
+        if current_resolved is not None and candidate.resolve() == current_resolved:
+            raise UpdateError(f"generation {candidate.name} is already current")
+        install_root = _generation_install_root(candidate)
+        report = install_health.verify_install_root(install_root)
+        if not report.ok:
+            raise UpdateError(
+                f"refusing rollback to unhealthy generation {candidate.name}: "
+                f"{_format_health_failure(report)}"
+            )
+        return candidate, report
+
+    if not generations_dir().is_dir():
+        raise UpdateError("no install generations on this machine")
+    candidates = sorted(
+        (
+            entry
+            for entry in generations_dir().iterdir()
+            if entry.is_dir() and not entry.is_symlink()
+        ),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    skipped_unfinished = 0
+    skipped_unhealthy = 0
+    for candidate in candidates:
+        if current_resolved is not None and candidate.resolve() == current_resolved:
+            continue
+        if (candidate / install_transaction.ATTEMPT_NAME).exists():
+            skipped_unfinished += 1
+            continue
+        install_root = _generation_install_root(candidate)
+        if not install_root.is_dir():
+            skipped_unhealthy += 1
+            continue
+        report = install_health.verify_install_root(install_root)
+        if report.ok:
+            return candidate, report
+        skipped_unhealthy += 1
+
+    reasons: list[str] = []
+    if skipped_unhealthy:
+        reasons.append(f"{skipped_unhealthy} unhealthy")
+    if skipped_unfinished:
+        reasons.append(f"{skipped_unfinished} unfinished")
+    suffix = f" (skipped {', '.join(reasons)})" if reasons else ""
+    raise UpdateError(f"no healthy previous generation found to roll back to{suffix}")
+
+
+def _rollback_to_healthy_generation(
+    *,
+    explicit: str | None = None,
+    operation: str = "rollback generation",
+) -> tuple[Path | None, str, Path, Any]:
+    """Atomically switch ``current`` to a verified-healthy generation under lock.
+
+    Probes candidate generations OUTSIDE ``install.lock`` so slow subprocess
+    health checks (up to 30 s per candidate) cannot starve other install
+    transactions, then acquires the lock and re-verifies structural validity
+    and baseline ``current`` before flipping. Never deletes any generation.
+    Returns ``(old_generation, old_version, target_generation,
+    target_health_report)``.
+    """
+    baseline_current = current_generation()
+    baseline_resolved = baseline_current.resolve() if baseline_current is not None else None
+    target, report = _select_healthy_rollback_generation(explicit=explicit)
+
+    with install_transaction.transaction(stable_root(), operation=operation):
+        old = current_generation()
+        old_resolved = old.resolve() if old is not None else None
+        if old_resolved != baseline_resolved:
+            raise UpdateError(
+                "current generation changed while probing rollback candidates; "
+                "retry `lop install rollback`"
+            )
+        gen_dir = generations_dir().resolve()
+        if target.is_symlink() or not target.is_dir():
+            raise UpdateError(
+                f"rollback target {target.name} is no longer available; "
+                "retry `lop install rollback`"
+            )
+        if target.resolve().parent != gen_dir:
+            raise UpdateError(f"generation {target.name!r} escapes {generations_dir()}")
+        if (target / install_transaction.ATTEMPT_NAME).exists():
+            raise UpdateError(
+                f"rollback target {target.name} is an unfinished install attempt; "
+                "retry `lop install rollback`"
+            )
+        if not _generation_install_root(target).is_dir():
+            raise UpdateError(
+                f"rollback target {target.name} install tree disappeared concurrently; "
+                "retry `lop install rollback`"
+            )
+        if old_resolved is not None and target.resolve() == old_resolved:
+            raise UpdateError(f"generation {target.name} is already current")
+
+        old_version = generation_version(old)
+        try:
+            flip_pointer(target)
+        except OSError as exc:
+            raise UpdateError(f"could not point current at {target.name}: {exc}") from exc
+        _written, not_written = write_stable_launchers(target)
+        if not_written:
+            logger.warning(
+                "could not write %s; that launcher still names the previous layout",
+                ", ".join(str(path) for path in not_written),
+            )
+        ensure_daemon_image(target)
+        return old, old_version, target, report
+
+
+def install_rollback_command(*, generation: str | None = None, services: bool = True) -> int:
+    """``lop install rollback [GENERATION]``: switch ``current`` to a healthy generation."""
+    if not generation_layout_supported():
+        print(generation_layout_refusal(), file=sys.stderr)
+        return 1
+    if not generations_dir().is_dir():
+        print(
+            "no install generations on this machine — rollback requires the generation layout",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        old, old_version, target, report = _rollback_to_healthy_generation(
+            explicit=generation,
+            operation="rollback generation",
+        )
+    except (UpdateError, install_transaction.InstallTransactionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    restored_version = report.version or generation_version(target) or "unknown"
+    previous_label = f"{old.name} ({old_version or 'unknown'})" if old is not None else "(none)"
+    print(_field("status:", "rolled back"))
+    print(_field("previous:", previous_label))
+    print(_field("restored:", f"{target.name} ({restored_version})"))
+    print(_field("pointer:", f"{pointer_path()} -> {target}"))
+    if services:
+        _run_services_tail(services=True)
+    return 0
+
+
+def _repair_target_version() -> str:
+    """Choose the PyPI version to rebuild cleanly for ``lop install repair``."""
+    current = (
+        (generation_version(current_generation()) or installed_version())
+        if _running_in_generation_layout()
+        else installed_version()
+    )
+    try:
+        latest = _fetch_pypi_version()
+    except Exception:  # noqa: BLE001 — offline/flaky PyPI falls back cleanly
+        latest = None
+    if latest and current:
+        return latest if is_behind(current, latest) else current
+    return latest or current
+
+
+def install_repair_command(*, force: bool = False, services: bool = True) -> int:
+    """``lop install repair``: rebuild a broken install or roll back to a healthy one."""
+    from local_operator import install_health
+
+    detected = install_kind()
+    if detected is InstallKind.EDITABLE:
+        print(
+            "this interpreter is an editable repo checkout (.venv), not an installed "
+            "distribution; rebuild it with:\n"
+            '  uv pip install -e ".[all,dev]" --python .venv/bin/python',
+            file=sys.stderr,
+        )
+        return 1
+    if detected is InstallKind.UNKNOWN:
+        print(unknown_refusal(), file=sys.stderr)
+        return 1
+
+    target_root, _pointer_problem = _target_install_root_for_check()
+    if not force and target_root is not None:
+        report = install_health.verify_install_root(target_root)
+        if report.ok:
+            _print_health_report(report)
+            print("install is already healthy (pass --force to rebuild anyway)")
+            return 0
+
+    if detected is InstallKind.UV_TOOL and generation_layout_supported():
+        target_version = _repair_target_version()
+        try:
+            promoted = install_into_generation(
+                None,
+                version=target_version,
+                target_mode="exact" if target_version else "latest",
+                fresh=True,
+            )
+        except UpdateError as rebuild_exc:
+            print(f"fresh generation rebuild failed: {rebuild_exc}", file=sys.stderr)
+            try:
+                old, old_version, restored, report = _rollback_to_healthy_generation(
+                    explicit=None,
+                    operation="repair fallback rollback",
+                )
+            except UpdateError as rollback_exc:
+                print(
+                    f"automatic rollback also unavailable: {rollback_exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            restored_version = report.version or generation_version(restored) or "unknown"
+            previous_label = (
+                f"{old.name} ({old_version or 'unknown'})" if old is not None else "(none)"
+            )
+            print(_field("status:", "rolled back (fresh rebuild failed)"))
+            print(_field("previous:", previous_label))
+            print(_field("restored:", f"{restored.name} ({restored_version})"))
+            print(_field("pointer:", f"{pointer_path()} -> {restored}"))
+            if services:
+                _run_services_tail(services=True)
+            return 0
+
+        repaired_version = generation_version(promoted) or target_version or "unknown"
+        print(_field("status:", "repaired"))
+        print(_field("generation:", f"{promoted.name} ({repaired_version})"))
+        print(_field("pointer:", f"{pointer_path()} -> {promoted}"))
+        if services:
+            _run_services_tail(services=True)
+        return 0
+
+    # In-place repair for pip, pipx, and non-generation uv-tool installs.
+    # Mirror perform_upgrade's in-place safety contract: retain the install
+    # transaction across the entire mutation, refuse busy fleets via
+    # _admit_install(), stage doomed-runtime attestations before rewriting
+    # site-packages, and withdraw them if repair fails.
+    root = Path(sys.prefix)
+    try:
+        with install_transaction.transaction(stable_root(), operation="in-place repair"):
+            _admit_install()
+            attested = note_doomed_runtimes(
+                root,
+                mechanism=MECHANISM_IN_PLACE_INSTALL,
+                actor=ACTOR_REPAIR,
+            )
+            try:
+                report = _repair_in_place_tree(detected, root, target="")
+            except BaseException:
+                withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
+                raise
+    except (UpdateError, install_transaction.InstallTransactionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(_field("status:", "repaired"))
+    print(_field("install root:", str(root)))
+    print(_field("version:", report.version or installed_version() or "(unknown)"))
+    if services:
+        _run_services_tail(services=True)
+    return 0
+
+
+def _repair_in_place_tree(
+    detected: InstallKind,
+    root: Path,
+    *,
+    target: str,
+    executable: str | None = None,
+) -> Any:
+    """Run eager no-cache rescue repair (plus pip ``--force-reinstall`` fallback) and verify."""
+    rescue_argv, rescue_image = rescue_installer_invocation(
+        detected,
+        executable=executable,
+        version=target if detected is InstallKind.UV_TOOL else "",
+    )
+    code = _run_installer(rescue_argv, executable=rescue_image)
+    report = _verify_in_place_install(root) if code == 0 else None
+    if code == 0 and report is not None and report.ok:
+        return report
+
+    if detected is InstallKind.PIP:
+        logger.warning(
+            "pip eager repair did not produce a healthy install; retrying once with "
+            "--force-reinstall --no-cache-dir"
+        )
+        force_argv, force_image = rescue_installer_invocation(
+            InstallKind.PIP,
+            executable=executable,
+            version="",
+            force_reinstall=True,
+        )
+        code = _run_installer(force_argv, executable=force_image)
+        report = _verify_in_place_install(root) if code == 0 else None
+        if code == 0 and report is not None and report.ok:
+            return report
+
+    if code != 0:
+        raise UpdateError(f"installer exited {code}; run `lop install repair` to retry")
+    assert report is not None
+    raise UpdateError(
+        f"install health verification failed after repair ({_format_health_failure(report)})"
+    )
+
+
 def installer_invocation(
     kind: InstallKind,
     *,
@@ -7311,6 +7890,57 @@ def installer_invocation(
         argv0, image = procname.spawn_identity(procname.LABEL_INSTALL)
         return [argv0, "-m", "pip", "install", "-U", "local-operator"], executable or image
     raise UpdateError(f"no installer for {kind.value}")
+
+
+def rescue_installer_invocation(
+    kind: InstallKind,
+    *,
+    executable: str | None = None,
+    version: str = "",
+    force_reinstall: bool = False,
+) -> tuple[list[str], str | None]:
+    """``(argv, executable)`` for a full-refresh rescue/repair pass.
+
+    Deliberately separate from :func:`installer_invocation` so normal cached
+    upgrades stay fast and existing argv contract tests remain untouched, while
+    failing or unhealthy installs can force fresh transitive dependency
+    resolution (bypassing ``pip``'s ``only-if-needed`` upgrade strategy and
+    ``uv``'s stale resolver cache).
+    """
+    if kind is InstallKind.UV_TOOL:
+        spec = f"{DISTRIBUTION_NAME}=={version}" if version else DISTRIBUTION_NAME
+        return [
+            "uv",
+            "tool",
+            "install",
+            "--force",
+            "--reinstall",
+            "--refresh",
+            "--no-cache",
+            spec,
+        ], None
+    if kind is InstallKind.PIPX:
+        return ["pipx", "reinstall", DISTRIBUTION_NAME], None
+    if kind is InstallKind.PIP:
+        from local_operator import procname
+
+        argv0, image = procname.spawn_identity(procname.LABEL_INSTALL)
+        spec = f"{DISTRIBUTION_NAME}=={version}" if version else DISTRIBUTION_NAME
+        argv = [
+            argv0,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--upgrade-strategy",
+            "eager",
+            "--no-cache-dir",
+        ]
+        if force_reinstall:
+            argv.append("--force-reinstall")
+        argv.append(spec)
+        return argv, executable or image
+    raise UpdateError(f"no rescue installer for {kind.value}")
 
 
 def installer_argv(
@@ -7819,12 +8449,47 @@ def perform_upgrade(
             # install can still have rewritten part of the tree — is stated in
             # ``withdraw_involuntary_stops``.
             try:
+                root = Path(prefix) if prefix is not None else Path(sys.prefix)
                 code = _run_installer(argv, executable=image)
+                health_report = _verify_in_place_install(root) if code == 0 else None
+                if code != 0 or (health_report is not None and not health_report.ok):
+                    logger.warning(
+                        "in-place upgrade failed or produced an unhealthy install; "
+                        "retrying once with rescue invocation"
+                    )
+                    rescue_argv, rescue_image = rescue_installer_invocation(
+                        detected,
+                        executable=executable,
+                        version=target if detected is InstallKind.UV_TOOL else "",
+                    )
+                    code = _run_installer(rescue_argv, executable=rescue_image)
+                    health_report = _verify_in_place_install(root) if code == 0 else None
+                    if detected is InstallKind.PIP and (
+                        code != 0 or (health_report is not None and not health_report.ok)
+                    ):
+                        logger.warning(
+                            "pip eager rescue did not resolve dependency issues; retrying "
+                            "once with --force-reinstall --no-cache-dir"
+                        )
+                        force_argv, force_image = rescue_installer_invocation(
+                            InstallKind.PIP,
+                            executable=executable,
+                            version="",
+                            force_reinstall=True,
+                        )
+                        code = _run_installer(force_argv, executable=force_image)
+                        health_report = _verify_in_place_install(root) if code == 0 else None
             except BaseException:
                 withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
                 raise
-            if code != 0:
+            if code != 0 or (health_report is not None and not health_report.ok):
                 withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
+                if code == 0 and health_report is not None and not health_report.ok:
+                    raise UpdateError(
+                        "upgrade finished but install health verification failed "
+                        f"({_format_health_failure(health_report)}); "
+                        "run `lop install repair` to recover"
+                    )
     if code != 0:
         raise UpdateError(f"installer exited {code}")
 
@@ -9324,6 +9989,7 @@ def _refresh_steps() -> tuple[tuple[str, str, Callable[[], launchd.PlistRefresh]
     from local_operator.network import relay as relay_install
     from local_operator.team_bridge.connector import install as connector_install
     from local_operator.tunnels import install as tunnel_install
+    from local_operator.vpn import install as vpn_install
     from local_operator.wakes import install as wakes_install
 
     return (
@@ -9340,6 +10006,11 @@ def _refresh_steps() -> tuple[tuple[str, str, Callable[[], launchd.PlistRefresh]
             "bridge connector",
             "lop team-bridge receiver install",
             connector_install.refresh_plist_if_stale,
+        ),
+        (
+            "vpn supervisor",
+            "lop vpn install",
+            vpn_install.refresh_plist_if_stale,
         ),
         _SECRET_BROKER_STEP,
     )
@@ -9404,6 +10075,12 @@ _LINUX_RESTART_UNITS: tuple[tuple[str, str, str, bool], ...] = (
         "local-operator-bridge-connector.service",
         "lop team-bridge receiver install",
         True,
+    ),
+    (
+        "vpn supervisor",
+        "local-operator-vpn.service",
+        "lop vpn install",
+        False,
     ),
 )
 

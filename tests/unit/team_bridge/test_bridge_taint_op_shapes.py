@@ -41,6 +41,7 @@ from tests.unit.team_bridge.test_owner_audit_isolation import (
     ROOT,
     TENANT,
     _hub_answer,
+    _rename_witness,
 )
 from tests.unit.team_bridge.test_tool_ack_progress import StubHub
 
@@ -75,6 +76,8 @@ def _hub(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json={"msg": "ok", "result": {"message": {"body": {"text": TAKE_UP_BODY}}}}
         )
+    if request.url.path == f"/v1/messaging/conversations/{CID}/rename":
+        return _hub_answer(request)
     if request.method == "POST" and "/conversations" not in request.url.path:
         # The pair lane (``send``/``reply``) confirms with a 201 and the new message's id.
         return httpx.Response(201, json={"msg": "ok", "result": {"message": {"id": "bmsg_9"}}})
@@ -103,7 +106,14 @@ def _runtime(tmp_path: Path, handler: Any = _hub) -> BridgeRuntime:
 async def _classify(runtime: BridgeRuntime, args: dict[str, Any]) -> tuple[Message, bool, bool]:
     """Run one call through the tool; return the live message and its two verdicts."""
 
-    context = ToolContext(bridge_runtime=runtime, session_id=runtime.session_id)
+    # Use the host witness seams: classify completed calls, not early refusals
+    # from the typed owner-turn gate or the designated root gate.
+    context = ToolContext(
+        bridge_runtime=runtime, session_id=runtime.session_id, owner_turn_witness=_rename_witness
+    )
+    if args["op"] == "channel_members":
+        context.ancestor_session_ids = ()
+        context.bind_bridge_roster_root(runtime.session_id, ())
     tool = build_bridge_tool(context)
     assert tool is not None
     result = await tool.execute("call_1", args, None, None, context)

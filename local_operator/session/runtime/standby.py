@@ -1366,10 +1366,10 @@ def try_adopt(
             return adopted
         if declined:
             _note_decline(warm, str(reply.get("reason")) if isinstance(reply, dict) else "")
-            return None
+            continue
         if retired:
             note_spare_gone(warm, f"retired ({retired})")
-            return None
+            continue
         if failed:
             with _LOCK:
                 left_the_pool = warm not in _POOL
@@ -1384,9 +1384,10 @@ def try_adopt(
             # A torn channel, a wedged child, an answer that was not a frame:
             # this spare cannot serve, so it goes — by exact pid — and the refill
             # is scheduled (the old code retired it and warmed NOTHING until the
-            # next engage).
+            # next engage). Continue so any remaining ready spare in the pool
+            # can still serve this spawn instead of falling back to cold boot.
             note_spare_gone(warm, "adoption-failed", terminate=True)
-            return None
+            continue
     return None
 
 
@@ -2148,6 +2149,12 @@ def _warm() -> None:
         warm_tokenizer()
     except Exception:  # noqa: BLE001
         logger.debug("standby tokenizer warm skipped", exc_info=True)
+    try:
+        from local_operator.session_factory import mark_session_imports_warmed
+
+        mark_session_imports_warmed()
+    except Exception:  # noqa: BLE001
+        logger.debug("standby warm-latch skipped", exc_info=True)
 
 
 def _label_id(env: dict[str, Any]) -> str:

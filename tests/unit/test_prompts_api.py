@@ -458,8 +458,8 @@ def test_system_md_stops_research_at_sufficiency_and_fans_out_only_needed_calls(
     assert "**Parallelize only calls needed whatever the others return**" in text
     assert "batch calls" not in text
     assert (
-        "Start shallow, deepen on signals; stop at one read source per claim unless "
-        "sources conflict, look stale or the task requires more; per item means its own "
+        "Start with a fast overview, then drill down into every gap, anomaly or large "
+        "contributor until the full task is verified complete; per item means its own "
         "page, not an index."
     ) in text
     assert "corroboration is requested" not in text
@@ -534,7 +534,7 @@ def test_system_md_denies_the_ambiguity_escape_hatch_to_technical_forks() -> Non
     assert "the words of the request have two plausible readings" in text
     # And the leak is closed by name.
     assert "not that you have found several ways to build it" in text
-    assert "Two technical approaches is a choice you are equipped to make" in text
+    assert "Two technical approaches is your choice; take the reversible one" in text
     # The tie-breaker that keeps a close call from becoming a question anyway:
     # uncertainty is discharged into a reversible choice plus a note, which is
     # the behaviour the picker was being misused to get.
@@ -796,6 +796,12 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
     from local_operator.tools import audio_tool
 
     monkeypatch.setattr(audio_tool.audio_availability, "voiceover_reachable", lambda *a, **k: True)
+    # ``guard`` (Radient Guard, slice L2b) is createIf-gated on the machine's
+    # cached Team membership plus an org-raised consent store, which a bare CI
+    # host does not hold: presence-only, as above (review R1-1).
+    from local_operator.tools import guard_tool
+
+    monkeypatch.setattr(guard_tool, "_gate", lambda: (True, False))
     monkeypatch.setattr(
         audio_tool.audio_availability, "sound_effect_reachable", lambda *a, **k: True
     )
@@ -1469,6 +1475,9 @@ may block for hours.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1493,7 +1502,7 @@ arrives later as a turn of its own.
 - A receipt is not consent: until the answer arrives, do not run anything the
   ask was meant to authorise.
 - Do not idle on it. Continue with work that does not depend on the answer; if
-  nothing else remains, end the turn saying what is queued.
+  nothing else remains, end the turn without repeating the visible ask.
 - The question is presented even if nobody is looking at this exact moment. It
   waits; it is not lost. A slow answer is not a refusal, and it is not a reason
   to decide on the operator's behalf.
@@ -1508,6 +1517,9 @@ blocks this turn.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over calling `ask`.
+  Except an authorization or decision only the operator can give: that is
+  either an open `ask` or an open question stated in your closing — never an
+  unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1765,6 +1777,9 @@ surface attaches: it waits, unread.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -1783,8 +1798,8 @@ An interface is attached to the session this run belongs to, but this run has no
 way to put a question in front of the operator: no ask hook is wired into this
 session, and it holds no channel to one that is.
 
-- Say what you would have asked in your report — the question and the fact that
-  would change your answer — and proceed on the best reading you have.
+- For a new question, say what you would have asked in your report — the question
+  and the fact that would change your answer — and proceed on the best reading you have.
 - Stating the question is not losing it: the operator reads this conversation
   when they return.
 - Write for a reader who may answer minutes later: say what you need and what
@@ -1797,6 +1812,9 @@ run has no way to put a question in front of the operator.
 
 - Prefer to PROCEED with what you have, or finish the turn with a clear
   statement of what you would have asked, over stalling on a question.
+  Except an authorization or decision only the operator can give: if you have
+  not surfaced it, state it in your closing as an open question (what you need,
+  what you did meanwhile) — never an unstated hold.
 - That statement is a decision you already took and the fact that would change
   it, not a question left hanging.
 - Do not take an irreversible or destructive action to avoid asking; when the
@@ -2311,7 +2329,10 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     from local_operator.prompts_api import render_template
 
     base = {"has_browser": False, "no_browser": False, "has_console": False, "no_console": False}
-    wake = "; arm a wake or monitor for\nexternal waits."
+    wake = (
+        "; arm a monitor (or one wake) only\n"
+        "when waiting on a real external event — never loop wakes over blocked work."
+    )
     ask_clause = "or what you `ask` (ask notifies)"
 
     held = render_template("system.md", {**base, "has_notify": True})
@@ -2320,7 +2341,101 @@ def test_wake_and_ask_clauses_render_only_with_their_tools() -> None:
     bare = render_template(
         "system.md", {**base, "has_notify": True, "has_wake_monitor": False, "has_ask": False}
     )
-    assert "arm a wake or monitor" not in bare
-    assert "Re-check each `block`ed item before finishing.\n" in bare
+    assert "arm a monitor" not in bare
+    assert "Re-check each `block`ed item before finishing." in bare
+    assert "state it in your first closing on that gate" in bare
     assert "(ask notifies)" not in bare
     assert "never progress. Its title must say what happened" in bare
+
+
+# ---------------------------------------------------------------------------
+# Operator-gated items must never be parked silently
+#
+# Incident: a manager closed turns with "Nothing needs you right now" while
+# approval items that only the operator could give sat parked as "intentional
+# holds", with no `ask` queued and no mention in the closing. Two prompt
+# defects made that the path of least resistance: the "Prefer to PROCEED ...
+# over calling `ask`" bullet had no exception for decisions that are the
+# operator's alone, and the todo guidance accounted for `block`ed items "with a
+# wake armed" — which reads as sufficient for an operator wait. The tests below
+# pin the carve-out in EVERY variant of the bullet, and the system.md rule.
+# ---------------------------------------------------------------------------
+
+_OPERATOR_ONLY_CARVE_OUT = "Except an authorization or decision only the operator can give"
+
+
+def _proceed_bullet_variants() -> dict[str, str]:
+    """Every detached body that carries the PROCEED bullet, via the real selector.
+
+    Going through ``_interactivity_block`` (not the constants) means a variant
+    added to the selector later is picked up here without editing this list.
+    """
+    from local_operator.prompts_api import CHANNEL_ASK, CHANNEL_HUB, CHANNEL_NONE
+    from local_operator.prompts_api import _interactivity_block as block
+
+    return {
+        "ask (blocking)": block(False, CHANNEL_ASK, queued_ask=False),
+        "ask (queued)": block(False, CHANNEL_ASK, queued_ask=True),
+        "hub (subagent)": block(False, CHANNEL_HUB, queued_ask=False),
+        "none": block(False, CHANNEL_NONE, queued_ask=False),
+    }
+
+
+def _proceed_bullet(body: str) -> str:
+    return body.split("Prefer to PROCEED", 1)[1].split("\n- ", 1)[0]
+
+
+@pytest.mark.parametrize("variant", sorted(_proceed_bullet_variants()))
+def test_every_proceed_bullet_exempts_operator_only_decisions(variant: str) -> None:
+    bullet = _proceed_bullet(_proceed_bullet_variants()[variant])
+    # The carve-out sits inside the PROCEED bullet itself, not in a later bullet
+    # a model could read as a separate, optional point.
+    assert _OPERATOR_ONLY_CARVE_OUT in bullet, variant
+    assert "unstated hold" in bullet, variant
+    # What "stated" means must be concrete: the closing, where the operator reads.
+    assert "in your closing" in bullet, variant
+
+
+def test_proceed_carve_out_only_offers_ask_where_the_run_holds_one() -> None:
+    """A run with no ask hook must not be told to `ask` (it cannot)."""
+    variants = _proceed_bullet_variants()
+    for name in ("ask (blocking)", "ask (queued)"):
+        assert "open `ask`" in _proceed_bullet(variants[name]), name
+    for name in ("hub (subagent)", "none"):
+        bullet = _proceed_bullet(variants[name])
+        assert "`ask`" not in bullet, name
+        assert "if you have not surfaced it" in " ".join(bullet.split()), name
+
+
+@pytest.mark.parametrize("has_ask", [True, False])
+@pytest.mark.parametrize("has_wake", [True, False])
+def test_todo_prompt_surfaces_an_operator_block_once(has_ask: bool, has_wake: bool) -> None:
+    rendered = render_template(
+        "system.md",
+        {
+            "has_todo": True,
+            "has_ask": has_ask,
+            "no_ask": not has_ask,
+            "has_wake_monitor": has_wake,
+        },
+    )
+    todo = " ".join(rendered.split("Keep the todo list honest", 1)[1].split("\n\n", 1)[0].split())
+    assert "operator-only decision not yet raised with the operator" in todo
+    assert "Do not repeat an unchanged decision already raised with the operator." in todo
+    assert "Re-check each `block`ed item" in todo
+    assert (
+        "arm a monitor (or one wake) only when waiting on a real external event"
+        " — never loop wakes over blocked work" in todo
+    ) == has_wake
+    assert ("a wake is no substitute" in todo) == (has_ask and has_wake)
+    if has_ask:
+        assert "use `ask` once, now" in todo
+        assert "closing" not in todo
+    else:
+        assert "state it in your first closing on that gate" in todo
+        assert "`ask`" not in todo
+
+    # The rule belongs to the todo paragraph: no todo tool, no `block`.
+    assert "Re-check each `block`ed item" not in render_template(
+        "system.md", {"has_todo": False, "has_ask": has_ask, "no_ask": not has_ask}
+    )

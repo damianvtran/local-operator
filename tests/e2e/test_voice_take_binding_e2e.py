@@ -192,15 +192,32 @@ async def test_a_take_binds_to_the_user_message_start_whose_id_is_its_request_id
                 assert admission["command_id"] == request_id
                 return request_id, admission
 
+            def bridge_streaming() -> bool:
+                pool = getattr(app.state, "desktop_sessions", None)
+                bridge = pool.bridges.get(sid) if pool is not None else None
+                return bool(getattr(getattr(bridge, "remote", None), "is_streaming", False))
+
             # (1) PROMPT: the session is idle, so the take opens the turn.
             prompt_id, admission = await take("[bash:2] list files")
             assert admission["detail"] == "prompt admitted"
-            await _until(lambda: session.is_streaming)
+            # Wait for both the owner session AND the desktop bridge projection
+            # that `/v1/desktop/voice/utterance` reads to choose prompt vs steer.
+            await _until(lambda: session.is_streaming and bridge_streaming())
 
             # (2) STEER mid-turn: bash holds the turn, the take queues behind it.
             steer_id, admission = await take("and the hidden ones too")
             assert admission["detail"] == "steering queued"
-            await _until(lambda: _ends(live) >= 1 and not session.is_streaming)
+            # Wait until the drain has also popped Turn 1 from `handle._prompt_queue`:
+            # `Session._run_turn` clears `is_streaming` and emits `agent_end` before
+            # its `finally` finishes `_publish_attention_outcome()`, and while
+            # `_prompt_queue` still holds the finishing command, `wait_for_turn=False`
+            # raises `TurnInFlight` and `admit_prompt` retries as a steer.
+            await _until(
+                lambda: _ends(live) >= 1
+                and not session.is_streaming
+                and not bridge_streaming()
+                and not handle._prompt_queue
+            )
             assert _user_starts(live) == [prompt_id, steer_id]
 
             # (3) STEER into the TAIL: open a fresh turn, hold it past its last
@@ -208,13 +225,18 @@ async def test_a_take_binds_to_the_user_message_start_whose_id_is_its_request_id
             hold_tail.set()
             tail_turn_id, admission = await take("one more check")
             assert admission["detail"] == "prompt admitted"
-            await _until(in_tail.is_set)
+            await _until(lambda: in_tail.is_set() and bridge_streaming())
             assert session.is_streaming, "the held tail is still inside the turn"
             tail_steer_id, admission = await take("thanks, that's all")
             assert admission["detail"] == "steering queued"
             flushes_before = len(flush_queue_sizes)
             release_tail.set()
-            await _until(lambda: len(_user_starts(live)) >= 4 and not session.is_streaming)
+            await _until(
+                lambda: len(_user_starts(live)) >= 4
+                and not session.is_streaming
+                and not bridge_streaming()
+                and not handle._prompt_queue
+            )
             # The flush that ended the held turn found the tail steer queued:
             # this is the path under test, not some other drain.
             assert flush_queue_sizes[flushes_before] == 1, flush_queue_sizes

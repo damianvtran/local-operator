@@ -5446,13 +5446,20 @@ class AuthStore:
     @staticmethod
     def _selection_identity(row: StoredCredential) -> OAuthAccess:
         # Mode decisions need only credential metadata, never a bearer refresh.
-        # These are the same kind/org fields get_oauth_access passes to clients.
+        # Carry non-secret routing fields (never tokens/keys) so route-bound
+        # affinity resolvers (e.g. Vertex project_id/location) match dispatch.
+        raw_meta = {
+            key: row.data[key]
+            for key in ("project_id", "location", "org_id")
+            if row.data.get(key) is not None
+        }
         return OAuthAccess(
             access_token="",
             credential_id=row.id,
             kind="oauth" if row.credential_type == "oauth" else "api_key",
             org_id=row.data.get("org_id"),
             api_endpoint=row.data.get("api_endpoint"),
+            raw=raw_meta or None,
         )
 
     def _tentative_credential_id(

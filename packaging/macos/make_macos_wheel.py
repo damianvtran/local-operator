@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import stat
 import sys
 import zipfile
 from pathlib import Path
@@ -73,6 +74,21 @@ _REGULAR = 0o644
 # undoing its savings. This preserves all extracted bytes and executable modes;
 # storage headroom must not come from deleting runtime help or raising budgets.
 _COMPRESSION_LEVEL = 9
+
+
+def _entry_attr(mode: int) -> int:
+    """``external_attr`` for ``mode``, a regular file unless ``mode`` names a type.
+
+    The file-type bits are load-bearing, not decoration: pip's
+    ``zip_item_is_executable`` keeps the execute bit only when ``S_ISREG`` holds, so
+    an entry stored as bare ``0o755`` installs as 0644 under ``pip install`` (uv keeps
+    it, which is why the gap stayed invisible). The desktop updates its packaged core
+    with pip, so a typeless key agent there cannot be executed and every release
+    signature fails. A source entry that already names a type (a symlink) keeps it.
+    """
+    if not stat.S_IFMT(mode):
+        mode |= stat.S_IFREG
+    return (mode & 0xFFFF) << 16
 
 
 def _record_row(path: str, data: bytes) -> tuple[str, str, str]:
@@ -179,7 +195,11 @@ def retag(wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None) -
             data = src.read(info)
             if info.filename == wheel_metadata:
                 data = _retagged(data.decode("utf-8")).encode("utf-8")
-            written[info.filename] = (data, (info.external_attr >> 16) & 0o777 or _REGULAR)
+            source_mode = (info.external_attr >> 16) & 0xFFFF
+            written[info.filename] = (
+                data,
+                stat.S_IFMT(source_mode) | (stat.S_IMODE(source_mode) & 0o777 or _REGULAR),
+            )
 
     written.update(injected)
     record = (
@@ -193,11 +213,11 @@ def retag(wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None) -
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as dst:
         for entry, (data, mode) in sorted(written.items()):
             info = zipfile.ZipInfo(entry, date_time=(1980, 1, 1, 0, 0, 0))
-            info.external_attr = (mode & 0xFFFF) << 16
+            info.external_attr = _entry_attr(mode)
             info.compress_type = zipfile.ZIP_DEFLATED
             dst.writestr(info, data, compresslevel=_COMPRESSION_LEVEL)
         info = zipfile.ZipInfo(record_name, date_time=(1980, 1, 1, 0, 0, 0))
-        info.external_attr = _REGULAR << 16
+        info.external_attr = _entry_attr(_REGULAR)
         # ZipInfo defaults to STORED, even inside a DEFLATED ZipFile. RECORD is
         # hundreds of KB in the real wheel; leaving only this entry uncompressed
         # erased most of the macOS release's headroom without adding any safety.

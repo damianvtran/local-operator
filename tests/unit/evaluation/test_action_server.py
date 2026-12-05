@@ -451,3 +451,165 @@ class TestCommandToolGate:
             build_parser().parse_args(["--endpoint", "e", "--surface", "{}", "--command"]).command
             is True
         )
+
+
+class TestCaptureClaimRoundTrip:
+    """Capture-claim provenance travels over the UNIX socket into MCP ``_meta``."""
+
+    def test_plain_image_omits_capture_claim_for_backwards_compatibility(self) -> None:
+        encoded_png = base64.b64encode(PNG).decode("ascii")
+        frame = encode_response([ImageContent(data=encoded_png, mime_type="image/png")])
+        reply = decode_response(frame)
+        assert reply["content"] == [
+            {"type": "image", "data": encoded_png, "mime_type": "image/png"}
+        ]
+
+    def test_wire_round_trips_capture_claim_and_strips_forged_scope(self) -> None:
+        from local_operator.harness.types import CapturedFrame
+
+        encoded_png = base64.b64encode(PNG).decode("ascii")
+        frame = encode_response(
+            [
+                {
+                    "type": "image",
+                    "data": encoded_png,
+                    "mime_type": "image/png",
+                    "capture_claim": {
+                        "stream_id": "screen",
+                        "revision_id": "obs-7",
+                        "producer_scope": "forged",
+                    },
+                },
+                ImageContent(
+                    data=encoded_png,
+                    mime_type="image/png",
+                    captured_frame=CapturedFrame(
+                        stream_id="screen:1", revision_id="obs-7", producer_scope="ignored"
+                    ),
+                ),
+            ]
+        )
+        reply = decode_response(frame)
+        assert reply["content"][0]["capture_claim"] == {
+            "stream_id": "screen",
+            "revision_id": "obs-7",
+        }
+        assert reply["content"][1]["capture_claim"] == {
+            "stream_id": "screen:1",
+            "revision_id": "obs-7",
+        }
+
+    @pytest.mark.parametrize(
+        "bad_claim",
+        [
+            "not-an-object",
+            {"stream_id": "", "revision_id": "obs-1"},
+            {"stream_id": "screen", "revision_id": ""},
+            {"stream_id": "s" * 257, "revision_id": "obs-1"},
+            {"stream_id": "screen", "revision_id": "r" * 257},
+            {"stream_id": "screen", "revision_id": 7},
+        ],
+    )
+    def test_wire_rejects_malformed_capture_claim(self, bad_claim: Any) -> None:
+        encoded_png = base64.b64encode(PNG).decode("ascii")
+        raw = json.dumps(
+            {
+                "protocol": WIRE_PROTOCOL,
+                "content": [
+                    {
+                        "type": "image",
+                        "data": encoded_png,
+                        "mime_type": "image/png",
+                        "capture_claim": bad_claim,
+                    }
+                ],
+                "is_error": False,
+            }
+        ).encode("utf-8")
+        with pytest.raises(ValueError, match="capture_claim"):
+            decode_response(raw)
+
+    @pytest.mark.asyncio
+    async def test_mcp_result_round_trips_through_tool_bridge_into_captured_frame(
+        self, tmp_path: Path
+    ) -> None:
+        import mcp.types as types
+
+        from local_operator.harness.types import CapturedFrame
+        from local_operator.mcp.tool_bridge import (
+            CAPTURE_CLAIM_META_KEY,
+            capture_producer_scope,
+            format_mcp_result,
+        )
+
+        encoded_png = base64.b64encode(PNG).decode("ascii")
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                decode_call(await reader.readline())
+                writer.write(
+                    encode_response(
+                        [
+                            TextContent(text="Step: 1\nObservation ID: obs-42"),
+                            {
+                                "type": "image",
+                                "data": encoded_png,
+                                "mime_type": "image/png",
+                                "capture_claim": {
+                                    "stream_id": "screen",
+                                    "revision_id": "obs-42",
+                                },
+                            },
+                            ImageContent(data=encoded_png, mime_type="image/png"),
+                        ]
+                    )
+                )
+                await writer.drain()
+            finally:
+                writer.close()
+
+        endpoint = str(tmp_path / "claim.sock")
+        stub = await asyncio.start_unix_server(handle, path=endpoint)
+        server = build_mcp_server(endpoint, ActionSurface(), timeout=5.0)
+        entry = server.get_request_handler("tools/call")
+        assert entry is not None
+        try:
+            mcp_result = cast(
+                types.CallToolResult,
+                await entry.handler(
+                    cast(Any, None),
+                    types.CallToolRequestParams(name=ACTION_TOOL_NAME, arguments={"actions": []}),
+                ),
+            )
+        finally:
+            stub.close()
+            await stub.wait_closed()
+
+        assert mcp_result.is_error is False
+        stamped_wire = mcp_result.content[1]
+        unstamped_wire = mcp_result.content[2]
+        assert isinstance(stamped_wire, types.ImageContent)
+        assert isinstance(unstamped_wire, types.ImageContent)
+        assert stamped_wire.meta == {
+            CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": "obs-42"}
+        }
+        assert stamped_wire.model_dump(by_alias=True)["_meta"] == {
+            CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": "obs-42"}
+        }
+        assert unstamped_wire.meta is None
+
+        # Round-trip through JSON-RPC serialization (exact stdio MCP wire).
+        wire_json = mcp_result.model_dump_json(by_alias=True)
+        decoded = types.CallToolResult.model_validate_json(wire_json)
+        scope = capture_producer_scope(SERVER_NAME, ACTION_TOOL_NAME, "sess-123")
+        assert scope == "mcp:sess-123:episode-actions:apply_actions"
+
+        formatted = format_mcp_result(decoded, producer_scope=scope)
+        images = [block for block in formatted.content if isinstance(block, ImageContent)]
+        assert len(images) == 2
+        assert images[0].captured_frame == CapturedFrame(
+            stream_id="screen",
+            revision_id="obs-42",
+            producer_scope="mcp:sess-123:episode-actions:apply_actions",
+        )
+        assert images[1].captured_frame is None

@@ -41,5 +41,18 @@
   "relay.transcript.bridge.more_messages": "{count, plural, one {اس کارڈ میں # مزید پیغام} other {اس کارڈ میں # مزید پیغامات}}",
   "relay.transcript.jump.latest": "تازہ ترین پیغام پر جائیں",
   "relay.transcript.jump.latest_short": "تازہ ترین",
-  "relay.transcript.bridge.thread_reply": "تھریڈ میں جواب"
+  "relay.transcript.bridge.thread_reply": "تھریڈ میں جواب",
+  "relay.transcript.tool_group.worked_for": "{duration} تک کام کیا",
+  "relay.transcript.tool_group.worked_steps": "{count, plural, one {کام کیا · # مرحلہ} other {کام کیا · # مراحل}}",
+  "relay.transcript.tool_group.worked_steps_partial": "{count, plural, one {کام کیا · #+ مرحلہ} other {کام کیا · #+ مراحل}}",
+  "relay.transcript.tool_group.working": "کام جاری ہے",
+  "relay.transcript.tool_group.waiting_for_jobs": "جابز کا انتظار ہے",
+  "relay.transcript.tool_group.thinking": "سوچ رہا ہے",
+  "relay.transcript.tool_group.message_from": "{name} کی طرف سے پیغام",
+  "relay.transcript.tool_group.past_files": "{count, plural, one {# فائل دیکھی} other {# فائلیں دیکھیں}}",
+  "relay.transcript.tool_group.past_commands": "{count, plural, one {# کمانڈ چلائی} other {# کمانڈز چلائیں}}",
+  "relay.transcript.tool_group.past_edits": "{count, plural, one {# فائل میں ترمیم کی} other {# فائلوں میں ترمیم کی}}",
+  "relay.transcript.tool_group.past_web": "{count, plural, one {ویب پر تلاش کی} other {ویب پر # بار تلاش کی}}",
+  "relay.transcript.tool_group.past_searches": "{count, plural, one {# تلاش کی} other {# تلاشیں کیں}}",
+  "relay.transcript.tool_group.past_tasks": "{count, plural, one {# کام انجام دیا} other {# کام انجام دیے}}"
 }

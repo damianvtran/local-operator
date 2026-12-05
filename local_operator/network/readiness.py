@@ -2084,7 +2084,7 @@ MAX_TIER_PIN_NAME_CHARS = 64
 class _ScannedRegistry:
     """An ``AgentRegistry`` frozen at the scan it was built with, for one probe.
 
-    Forwards every read, but has no ``refresh_now`` (``_row_effort_tier`` skips
+    Forwards every read, but has no ``refresh_now`` (``_routing_profile`` skips
     the per-launch refresh when the attribute is absent) and answers
     ``require_complete_metadata`` from one check made here, so resolving N roles
     costs one tree scan, not N. Valid only because the probe is a single
@@ -2109,6 +2109,55 @@ class _ScannedRegistry:
         return getattr(self._registry, name)
 
 
+def _role_suggestion_still_possible(root: Path, selector: str) -> bool:
+    """Check what can be ruled out without a shared catalogue refresh or login.
+
+    When access or spec construction cannot be proved on a read-only probe,
+    report the unresolved tier as a *fallback* — not a certain launch refusal.
+    """
+    from local_operator.model.configure import (
+        ModelSelectionRefused,
+        require_offered_model,
+    )
+    from local_operator.providers.registry import (
+        credential_provider_id,
+        get_provider_definition,
+        resolve_env_key,
+    )
+
+    provider, _, model_id = selector.partition("/")
+    try:
+        require_offered_model(provider, model_id, root=root)
+    except ModelSelectionRefused as exc:
+        # A cold borrower may learn its OpenAI ids during launch preparation.
+        if provider != "openai" or exc.code != "model_unknown":
+            return False
+    definition = get_provider_definition(provider)
+    if definition is None:
+        return False
+    from local_operator.config import read_config_values
+    from local_operator.providers.local import (
+        LOCAL_PROVIDER_IDS,
+        configured_local_providers,
+    )
+
+    if provider in LOCAL_PROVIDER_IDS:
+        values = read_config_values(root)
+        return values is None or provider in configured_local_providers(values)
+    if definition.allows_missing_api_key or resolve_env_key(provider):
+        return True
+    if (
+        has_local_provider_credential(root, credential_provider_id(provider), read_only=True)
+        is not False
+    ):
+        return True
+    if provider == "openai":
+        # A receipt may expire, or the owner may need to refresh it. Do not
+        # borrow or contact that owner from this read-only fact.
+        return True
+    return False
+
+
 def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
     """The role-pinned effort tiers this device cannot resolve, by tier.
 
@@ -2120,9 +2169,10 @@ def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
     through this report.
 
     Resolved through the launch's own resolver (``resolve_member_model`` over
-    this root's ``read_effort_tier_targets``), never a second parser, so the row
-    says "designer cannot launch" exactly when a ``task(agent='designer')``
-    there would refuse. Only a role's OWN pin counts (``tier_source == "row"``):
+    this root's ``read_effort_tier_targets``), never a second tier parser. If an
+    eligible role suggestion could bypass the tier, report it in
+    ``fallback_roles`` instead; an offline diagnostic cannot promise it will
+    be available for a particular launch. Only a role's OWN pin counts:
     a launch tier or a roster slot is chosen per call, and the inherit sentinel
     names no tier. ``None`` when the registry or config cannot be read — a
     readiness answer never fails on it.
@@ -2154,7 +2204,7 @@ def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
         # migrate the peer's role store as a side effect of reading it.
         # ONE SCAN FOR EVERY ROLE (review round 1, M1). ``resolve_member_model``
         # is the launch's resolver, and a launch re-reads the registry per call
-        # (``_row_effort_tier`` → ``refresh_now``; ``require_complete_metadata``
+        # (``_routing_profile`` → ``refresh_now``; ``require_complete_metadata``
         # rescans an incomplete tree). Here that ran once PER ROLE: 60 rescans of
         # 72 agent.yml files took 7.6-8.8 s, past ``READINESS_OP_TIMEOUT_S``, so
         # the viewer lost EVERY row for the peer, on the link reader thread. An
@@ -2186,8 +2236,20 @@ def subagent_tier_pins_fact(root: Path) -> dict[str, Any] | None:
             str(resolution.tier),
             {"tier": str(resolution.tier), "roles": [], "missing": True},
         )
-        if len(entry["roles"]) < MAX_TIER_PIN_ROLES:
-            entry["roles"].append(name[:MAX_TIER_PIN_NAME_CHARS])
+        # Keep role names only on the wire. An unresolved fallback tier
+        # still matters (e.g. a replica cannot take a local suggestion), but
+        # an ordinary launch may not need it at all.
+        group = "roles"
+        if resolution.suggestion:
+            try:
+                possible = _role_suggestion_still_possible(root, resolution.suggestion)
+            except Exception:  # noqa: BLE001 — no offline proof of ineligibility
+                possible = True
+            if possible:
+                group = "fallback_roles"
+        role_names = entry.setdefault(group, [])
+        if len(role_names) < MAX_TIER_PIN_ROLES:
+            role_names.append(name[:MAX_TIER_PIN_NAME_CHARS])
         entry["missing"] = entry["missing"] and bool(resolution.unavailable_quiet)
     return {"unresolved": [by_tier[tier] for tier in sorted(by_tier)]}
 
@@ -2213,7 +2275,10 @@ def subagent_tier_pins_row(
         and isinstance(entry.get("tier"), str)
         and entry.get("tier")
         and isinstance(entry.get("roles"), list)
-        and entry.get("roles")
+        and (
+            entry.get("roles")
+            or (isinstance(entry.get("fallback_roles"), list) and entry["fallback_roles"])
+        )
     ][:MAX_TIER_PIN_ROLES]
     if not entries:
         return None
@@ -2253,23 +2318,42 @@ def subagent_tier_pins_row(
     observed: list[dict[str, Any]] = []
     for entry in entries:
         tier = str(entry["tier"])[:MAX_TIER_PIN_NAME_CHARS]
-        roles = [str(role)[:MAX_TIER_PIN_NAME_CHARS] for role in entry["roles"]][
-            :MAX_TIER_PIN_ROLES
+        roles = [
+            str(role)[:MAX_TIER_PIN_NAME_CHARS] for role in entry["roles"][:MAX_TIER_PIN_ROLES]
         ]
         missing = entry.get("missing") is not False
         state = "is not configured" if missing else "is configured but unusable"
-        clauses.append(f"tier '{tier}' {state} (pinned by {', '.join(roles)})")
+        fallback_roles = entry.get("fallback_roles")
+        fallback = (
+            [str(role)[:MAX_TIER_PIN_NAME_CHARS] for role in fallback_roles[:MAX_TIER_PIN_ROLES]]
+            if isinstance(fallback_roles, list)
+            else []
+        )
+        if roles:
+            clauses.append(f"tier '{tier}' {state} (pinned by {', '.join(roles)})")
+        if fallback:
+            clauses.append(f"fallback tier '{tier}' {state} (for {', '.join(fallback)})")
         remedies.append(
             unconfigured_remedy(tier)
             if missing
             else f"Correct subagents.models.{tier} on {peer_label} to a provider/model id"
         )
-        observed.append({"tier": tier, "roles": roles, "missing": missing})
+        observation = {"tier": tier, "roles": roles, "missing": missing}
+        if fallback:
+            observation["fallback_roles"] = fallback
+        observed.append(observation)
     detail = (
         f"{peer_label} cannot launch subagents whose role pins an effort tier it "
         f"cannot resolve: {'; '.join(clauses)}. Sessions there still run, but "
         "those roles refuse to launch."
     )
+    if any("fallback_roles" in entry for entry in observed):
+        # i18n: ignore existing English-only mesh diagnostics; identifiers are wire facts
+        detail = (
+            f"{peer_label} has unresolved subagent tiers: {'; '.join(clauses)}. "
+            "A role with a suggestion can launch if its suggestion is eligible; otherwise "
+            "it needs its fallback tier. Roles without a suggestion need their pinned tier."
+        )
     return _capability_row(
         device_id=member.device_id,
         device_name=peer_label,

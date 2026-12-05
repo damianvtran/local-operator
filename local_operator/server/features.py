@@ -65,6 +65,10 @@ DESKTOP_ONLY_FEATURES = frozenset(
         # `/v1/desktop/sessions/{id}/notification-avatar`; it is the desktop main
         # process's OS-banner image, and a phone told it may ask would 404.
         "desktop_session_notification_avatar",
+        # The phone relay does not yet serve `condensed=1` or `/history/span`
+        # (Phase 3); advertising it there would mislead mobile clients into
+        # calling a desktop-only endpoint.
+        "condensed_history",
     }
 )
 
@@ -641,6 +645,16 @@ def static_feature_flags() -> dict[str, Any]:
         # `job_trajectory_appends`/`job_trajectory_replacements` field
         # pair those ops turn on for that job.
         "subagent_trajectory": 1,
+        # The child reader's COMPOSER (docs/SUBAGENT_COMPOSER.md §3.4 item
+        # 6): the `child_input`/`child_set_model`/`child_recall`/
+        # `child_pause`/`child_status` control ops and their desktop routes
+        # (`POST …/children/{job}/{messages,model,recall,pause}`,
+        # `GET …/children/{job}/status`). A NEW KEY for the reason the two
+        # above are: absent ⇒ the reader stays read-only and shows its
+        # "unsupported" footer; present ⇒ it mounts the parent's composer
+        # against the child. The mobile relay republishes this map through
+        # `_feature_flags()`, so the phone keys on the same fact.
+        "subagent_messaging": 1,
         # Moving a live session's working directory
         # (POST /v1/desktop/sessions/{id}/working-directory).
         #
@@ -736,6 +750,12 @@ def static_feature_flags() -> dict[str, Any]:
         # the same strip belongs), so a renderer must treat `unsupported` and an
         # absent `runs` alike.
         "open_frame": 1,
+        # Condensed transcript loading (`condensed=1`, `display_mode`,
+        # `hide_cross_session`) on `/v1/desktop/sessions/{id}`, `/history`, and
+        # `/events`, plus `GET /v1/desktop/sessions/{id}/history/span` for O(1)
+        # lazy bar expansion. Additive: legacy clients sending `condensed=0`
+        # (or omitting it) receive byte-identical responses with no new keys.
+        "condensed_history": 1,
         # ``/info``'s host read and ``/session``'s one-snapshot ledger
         # report. A NEW key rather than a bump of `catalogues`, and the
         # rule is the one `session_search` states above: a renderer
@@ -1084,6 +1104,20 @@ def static_feature_flags() -> dict[str, Any]:
         # POST would 404 on a backend without it. Absent, the tab simply has no
         # approval affordance, which is the pre-onboarding state.
         "approvals": 1,
+        # RADIENT GUARD ON THE DESKTOP PLANE: `GET /v1/desktop/guard` and its writes
+        # (`routes/desktop_guard.py`, contract `docs/design/guard-desktop-routes.md`).
+        # ITS OWN KEY, not a bump of `approvals`: the pending `guard_consent` card
+        # already rides `approvals`, and a renderer must be able to ask whether the
+        # status/revoke/share-again routes exist before it draws a Guard panel whose
+        # calls would 404 on an older backend. It says the ROUTES exist, not that
+        # Guard applies to this account (that is the status route's `mode`).
+        # ALSO REPUBLISHED BY THE PHONE RELAY (deliberately NOT in DESKTOP_ONLY_FEATURES): the
+        # relay serves the same engine at `/api/guard*` (`mobile/guard_relay.py`, slice L2d), so
+        # the same key tells a phone those routes exist. The relay still withholds it unless it
+        # actually mounted them (`mobile/daemon._GUARD_TWIN_MOUNTED`), so a relay that failed to
+        # load the twin never points a phone at a 404. The base path differs per plane
+        # (`/v1/desktop/guard` vs `/api/guard`); the key means "this plane's Guard routes".
+        "guard": 1,
         # Existing signed SSH onboarding, surfaced without a new trust engine.
         "mesh_onboard": 1,
         # TYPED CREDENTIAL APPROVAL: `POST /v1/desktop/approvals/{id}/approve-credential`

@@ -76,7 +76,11 @@ def hub_receipt_marker(message: object) -> dict[str, Any] | None:
     for flag in ("expects_reply", "steer"):
         value = normalized.get(flag)
         normalized[flag] = value if isinstance(value, bool) else None
-    for advisory in ("label", "job_id"):
+    # ``actor``/``surface`` are the operator composer's additive advisories
+    # (docs/SUBAGENT_COMPOSER.md §3.2): ``actor: "operator"`` lets a reader
+    # label the row "You" instead of as the parent's words. Same rule as
+    # label/job_id — a non-string value is dropped, never rendered.
+    for advisory in ("label", "job_id", "actor", "surface"):
         if advisory in normalized and not isinstance(normalized[advisory], str):
             normalized.pop(advisory)
     return normalized

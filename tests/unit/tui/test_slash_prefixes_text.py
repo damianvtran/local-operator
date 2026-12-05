@@ -105,6 +105,9 @@ PREFIXES_TEXT_POLICY = {
     # WHICH message is chosen in the picker the command opens, so there is
     # nothing typed for the command to own.
     "copy": False,
+    # The id after the word is the command's argument, not prose: a desktop
+    # must not spend a paid turn on `/ask a-745e` typed at it.
+    "ask": False,
     # Takes no argument at all, for `/copy`'s reason: WHICH url is chosen in the
     # picker the command opens.
     "links": False,
@@ -217,6 +220,11 @@ PREFIXES_TEXT_POLICY = {
     "tags": False,
     # `/sound`'s words are a SUBCOMMAND vocabulary (below), not an inline list.
     "sound": False,
+    # FALSE: `/guard` opens a screen and `_cmd_guard()` takes no argument, so
+    # there is no list value for the trailing text to be. A sentence after the
+    # word stays a message. The command is TUI-only by decision (see the
+    # argument-shape row below), so no desktop path ever plans it.
+    "guard": False,
 }
 
 
@@ -346,6 +354,8 @@ ARGUMENT_SHAPE_POLICY = {
     "exit": ArgumentShape.NONE,
     "clear": ArgumentShape.NONE,
     "copy": ArgumentShape.NONE,
+    # One word: an ask id (`a-745e`, or `745e`).
+    "ask": ArgumentShape.WORD,
     "links": ArgumentShape.NONE,
     "update": ArgumentShape.NONE,
     "sidebar": ArgumentShape.NONE,
@@ -359,6 +369,11 @@ ARGUMENT_SHAPE_POLICY = {
     "radient": ArgumentShape.SUBCOMMAND,
     # The page is the receipt and takes no argument at all.
     "library": ArgumentShape.NONE,
+    # ANY: `/guard` opens the Guard screen when bare AND accepts `/guard work
+    # ...` work-session controls (finish, private, start, pause, resume, toggle,
+    # report), so trailing text after `/guard` must never be treated as model
+    # prose. Still TUI-only (`desktop_destination` unset).
+    "guard": ArgumentShape.ANY,
     # The operator's own row, and the reason it is NONE rather than ANY: the
     # desktop runs `/compact` and SILENTLY DROPS what follows (the report was
     # that `/compact hello` "used to run and silently eat `hello`"). A command

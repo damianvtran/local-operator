@@ -775,6 +775,7 @@ _HARNESS_ADVISORY_LEADS = (
     # tier/effort reason, whose remedy sat past the crop as the tail of the
     # ``[selection: …]`` line (design review D1, measured at 100/150 columns).
     "  selection not applied: ",
+    "  skipped role suggestion ",
 )
 #: Per-ARGUMENT cap in the expansion. Much tighter than the output cap because
 #: a payload argument is unbounded by design — `write` carries a whole file in

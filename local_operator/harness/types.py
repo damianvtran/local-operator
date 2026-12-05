@@ -79,6 +79,7 @@ from typing_extensions import TypeVar
 # buy the approval-gate and wake-scheduler contracts on ``ToolContext`` real
 # types instead of ``Any``.
 from local_operator.harness.approval import ApprovalGate
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 
 # ``wake_types``, NOT ``wake``. The scheduler module defines nothing this file
 # needs, so importing it here bought the whole live layer — asyncio timers, the
@@ -1209,6 +1210,12 @@ class Message(BaseModel):
 
     # Admitted input intent only; replay must not reauthorize a future run.
     _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
+    # a child's launch prompt): not a person's message, plus the sender's own
+    # person stamp (``intent.DelegatedInput``). In memory only, for the same
+    # reason as the line above: a replayed or model-written row must never be
+    # able to say when a person spoke.
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
     # Journal-envelope presentation provenance; never serialized as a Message field.
     _inline_ui_source_version: int | None = PrivateAttr(default=None)
     _inline_ui_overlay: dict[str, Any] | None = PrivateAttr(default=None)
@@ -1559,6 +1566,9 @@ class CustomMessage(BaseModel):
     # transient frames (PendingTurn body frames) are skipped when placing the
     # tail prompt-cache breakpoint.
     _ephemeral: bool = PrivateAttr(default=False)
+    # A hub note / ask a parent agent wrote: the sender's person stamp, in
+    # memory only (see ``Message._delegated_input``).
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
 
 
 class StaleAside:
@@ -2389,10 +2399,10 @@ class QueuedHubPull:
 
 @dataclass(frozen=True)
 class DurableWriteIntent:
-    """One TOOL-proposed write that would change the user's ACCOUNT store.
+    """One TOOL-proposed account write or operator-only local routing edit.
 
     The host's consent seam (:attr:`ToolContext.authorize_durable_write`) is
-    handed this value so it can show the user WHAT would become account-wide
+    handed this value so it can show the user WHAT the tool will change
     before answering. It is deliberately a description and carries no authority:
     a model cannot construct one on the wire, and the origin string the seam
     returns is audit only.
@@ -2436,10 +2446,9 @@ class DurableWriteIntent:
         "hub_pull",
     ]
     name: str
-    #: Always ``global`` today: a conversation-scoped write never asks. Kept
-    #: explicit so a future scope cannot be read as "no consent needed" by
-    #: omission.
-    scope: Literal["global"] = "global"
+    #: Usually global. Conversation-local routing choices also need the
+    #: operator: a session scope does not make provider selection harmless.
+    scope: Literal["global", "session"] = "global"
     #: The fields this call would change, in the tool's vocabulary, and a short
     #: human diff summary of them. DESCRIPTION ONLY, like the rest of this type:
     #: the seam renders them on the approval card so the person approves the
@@ -2455,6 +2464,10 @@ class DurableWriteIntent:
     #: binds session/anchor/expiry when filing the signed operation request.
     proposal: dict[str, Any] | None = None
     tool_call_id: str = ""
+    #: Provider selection is the operator's, not an autonomous profile edit.
+    operator_only: bool = False
+    #: Validated selector/depth changes, separate from the clip-able prose diff.
+    routing_summary: tuple[str, ...] = ()
     #: ``hub_pull`` only: the HOST-COMPUTED plan (tenant, kinds, new items,
     #: linked items with an available update and their revisions, links to
     #: re-subscribe). Built by the tool from the catalogue and the sync check,
@@ -2752,6 +2765,12 @@ class ToolContext(BaseModel):
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Host-held operator-turn witness (``harness/owner_turn.py``): called with
+    #: the exact command the operator must have typed, it answers
+    #: whether THIS run's own operator turn asked for it, and which entry did.
+    #: For tool ops that act AS the human owner. ``None`` (SDK hosts, children
+    #: built without a session) is a refusal, never a permission.
+    owner_turn_witness: Callable[[str], Any] | None = Field(default=None, exclude=True, repr=False)
     # Session-named variables behind the list_variables / read_variable tools.
     # Values are never baked into the prompt; the model lists names and reads
     # single values on demand. ``None`` degrades those tools to the process
@@ -2822,6 +2841,9 @@ class ToolContext(BaseModel):
     # (createIf) rather than advertised and always failing — the same
     # convention ``wake_scheduler`` uses.
     subagent_launcher: "SubagentLauncher | None" = None
+    # A scoped preflight for delegated model defaults before tool registration.
+    # Reduced hosts with a sync-only launcher keep their existing behavior.
+    subagent_suggestion_selector: Callable[[str], str | None] | None = None
     # Whether THIS session's live tool inventory holds ``task`` — i.e. whether
     # its role may delegate at all. DERIVED, never configured: the session sets
     # it in ``Session._build_tool_context`` from ``self._tools``, and the
@@ -4335,6 +4357,19 @@ class LoopConfig(BaseModel):
     #: ``redact_tool_result`` for backwards compatibility.
     redact_tool_arguments: Callable[[str], str] | None = Field(default=None, exclude=True)
 
+    #: Reads the host's INPUT EPOCH: an opaque token the session replaces each
+    #: time a PERSON-authored message enters the conversation, and at no other
+    #: time (see ``harness.intent.CURRENT_INPUT_EPOCH``). ``None`` for a host
+    #: with nobody to have spoken. A CALLABLE, not a value: the token can change
+    #: between two tool calls of one loop run (a steer folded in at a tool
+    #: boundary), and a value captured when the run started would hide exactly
+    #: that. It returns the token AND the time a person began it as one
+    #: ``InputEpoch``, so the pair is taken in a single read and a rotation can
+    #: never pair a new token with the previous start time. The loop only
+    #: republishes what it returns around ``tool.execute``; nothing in the loop
+    #: branches on it.
+    input_epoch: Callable[[], InputEpoch] | None = Field(default=None, exclude=True)
+
     #: Report one tool call's outcome to the host, as
     #: ``(tool_name, origin, fault, duration_ms)``. A CALLBACK rather than a
     #: direct analytics call because this package has no analytics dependency
@@ -4776,6 +4811,9 @@ class ModelSpec(BaseModel):
     # request would silently drop.
     reasoning_efforts: tuple[str, ...] = ()
     reasoning_effort: str | None = None
+    # A role-local default is not a portable session preference: another
+    # model in the retry chain must not pick up the suggestion's depth.
+    reasoning_effort_model_only: bool = Field(default=False, exclude=True)
     # The level this model runs at when nothing is chosen — what ``/effort auto``
     # RESTORES, as distinct from ``reasoning_effort`` above, which is what is
     # selected right now. Carried on the spec rather than re-derived by the

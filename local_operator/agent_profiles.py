@@ -255,6 +255,10 @@ class AgentProfile:
     #: Provider/model selector (``provider/model-id``) the profile pins, if any.
     model: str = ""
     hosting: str = ""
+    #: Not seed defaults or top-level chat pins: these are device-local,
+    #: optional defaults for delegated launches of this registered persona.
+    suggested_model: str = ""
+    suggested_effort: str = ""
 
     @property
     def preamble(self) -> str:
@@ -556,6 +560,8 @@ def profile_from_agent(
         agent_id=agent.id,
         model=agent.model,
         hosting=str(agent.hosting or ""),
+        suggested_model=agent.suggested_model,
+        suggested_effort=agent.suggested_effort,
     )
 
 
@@ -569,6 +575,8 @@ def profile_from_definition(
     agent_id: str,
     model: str | None,
     hosting: str,
+    suggested_model: str = "",
+    suggested_effort: str = "",
 ) -> AgentProfile:
     """Project authored values without inventing a registry or reading live state.
 
@@ -615,6 +623,8 @@ def profile_from_definition(
         agent_id=agent_id,
         model=str(model or ""),
         hosting=hosting,
+        suggested_model=suggested_model,
+        suggested_effort=suggested_effort,
     )
 
 

@@ -38,6 +38,7 @@ Two tests at the bottom pin the mutants and the exclusions.
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 import pytest
@@ -292,6 +293,50 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "<path>.unlink",
         "Unlinks the task record under the config dir's supervisor/ dir, never a session path.",
     ),
+    # The VPN supervisor's registration files and config-dir sidecars: every
+    # path is FIXED by module constants under ``Path.home()`` (LaunchAgent /
+    # systemd --user unit) or ``<config_dir>/vpn/`` (``profiles.json``,
+    # ``state.json``, and mkstemp ``.profiles.*.tmp`` / ``.state.*.tmp`` files).
+    # None can name a session directory or a transcript.
+    (
+        "local_operator/vpn/install.py::_remove_launchd",
+        "<path>.unlink",
+        "Unlinks the LaunchAgent plist at the fixed per-user label path, never a session path.",
+    ),
+    (
+        "local_operator/vpn/install.py::_remove_systemd",
+        "<path>.unlink",
+        "Unlinks the fixed systemd --user unit file, never a session path.",
+    ),
+    (
+        "local_operator/vpn/settings.py::save_profile_metadata",
+        "os.replace",
+        (
+            "Atomic swap of a mkstemp .profiles.*.tmp FILE onto "
+            "<config_dir>/vpn/profiles.json; never a session path."
+        ),
+    ),
+    (
+        "local_operator/vpn/settings.py::save_profile_metadata",
+        "<path>.unlink",
+        (
+            "Cleans only this call's mkstemp .profiles.*.tmp FILE on error; "
+            "unlink rejects directories."
+        ),
+    ),
+    (
+        "local_operator/vpn/state.py::StateStore.save",
+        "os.replace",
+        (
+            "Atomic swap of a mkstemp .state.*.tmp FILE onto "
+            "<config_dir>/vpn/state.json; never a session path."
+        ),
+    ),
+    (
+        "local_operator/vpn/state.py::StateStore.save",
+        "<path>.unlink",
+        "Cleans only this call's mkstemp .state.*.tmp FILE on error; unlink rejects directories.",
+    ),
     # The receiver's wake-diagnostics counter: a config-dir sidecar published by
     # atomic replace. ``diagnostics_path()`` is ``<config_dir>/team_bridge/
     # wake_diagnostics.json`` and its temp sibling is that same FIXED name plus
@@ -356,6 +401,31 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "local_operator/team_bridge/reply_guard.py::_digest_key",
         "os.unlink",
         "Removes only the mkstemp temp FILE this call created in the config dir's team_bridge/",
+    ),
+    # Radient Guard's file-backed install key (``LOCAL_OPERATOR_GUARD_KEY_STORE=file``,
+    # the fallback when no Keychain exists). Its only path is ``key_file(config_dir)``
+    # = ``<config_dir>/guard/install.key`` -- the constant KEY_FILENAME under the
+    # fixed ``guard`` component -- plus that name's per-writer temp sibling
+    # ``install.key.<16 hex>.tmp``, created O_EXCL by the same ``store`` call. No
+    # caller input names either path, ``guard/`` is not ``sessions/``, and both
+    # targets are regular FILES: ``os.replace`` publishes the temp file onto the key
+    # file (twice: stale-key replace and the no-hard-link fallback), the ``store``
+    # unlink drops the temp NAME after the publish, and ``delete`` unlinks the key file.
+    (
+        "local_operator/guard/install_key.py::FileKeyStore.store",
+        "os.replace",
+        "Publishes its own O_EXCL temp FILE onto <config>/guard/install.key; never a session path",
+        2,
+    ),
+    (
+        "local_operator/guard/install_key.py::FileKeyStore.store",
+        "<path>.unlink",
+        "Removes only the install.key.<hex>.tmp FILE this call created in <config>/guard/",
+    ),
+    (
+        "local_operator/guard/install_key.py::FileKeyStore.delete",
+        "<path>.unlink",
+        "Removes the fixed <config>/guard/install.key FILE; never a session path",
     ),
     # Dedicated credential-root cache, never a transcript path: path_for hashes
     # the opaque session id under account-affinity/<auth-db namespace>/*.json.
@@ -922,6 +992,27 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.unlink",
         "Removes only this call's own mkstemp temporary FILE after a failed write; "
         "unlink rejects directories",
+    ),
+    # Flat derived settings-intents index under <config_dir>/settings-intents/
+    # (sibling of sessions/, never inside sessions/): marker files are validated
+    # by valid_session_id() and sentinel publication uses a sibling mkstemp FILE.
+    (
+        "local_operator/server/utils/settings_intents.py::IntentStore._sync_marker",
+        "<path>.unlink",
+        "Unlinks only the derived <config_dir>/settings-intents/<sid>.active regular "
+        "marker FILE after valid_session_id(session_id); never under sessions/",
+    ),
+    (
+        "local_operator/server/utils/settings_intents.py::IntentStore.backfill_index",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .migrated.*.tmp FILE onto "
+        "<config_dir>/settings-intents/.migrated-v1; never under sessions/",
+    ),
+    (
+        "local_operator/server/utils/settings_intents.py::IntentStore.backfill_index",
+        "os.unlink",
+        "Removes only this call's failed mkstemp .migrated.*.tmp FILE under "
+        "<config_dir>/settings-intents/; unlink refuses directories and never touches sessions/",
     ),
     (
         "local_operator/server/utils/desktop_presence.py::DesktopDeliveryPublisher.close",
@@ -3670,6 +3761,13 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "widget.remove() / list.remove",
         3,
     ),
+    (
+        # ``self._held_child_steers.remove(entry)``: a LIST of held composer
+        # steers to a child (docs/SUBAGENT_COMPOSER.md §4); no path is involved.
+        "local_operator/tui/app.py::OperatorApp._recall_child_steer",
+        "<path>.remove",
+        "list.remove on the held child-steer tuples",
+    ),
     ("local_operator/tui/app.py::OperatorApp._unmount_prompt", "<path>.remove", "widget.remove()"),
     (
         "local_operator/tui/widgets/subagent_panel.py::SubagentPanel._sync_rows",
@@ -5148,6 +5246,97 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "within that directory (.3 overwritten: the count prune); the paths never carry a "
         "session id and never resolve under sessions/.",
     ),
+    # Flat derived goal-presence index under <config_dir>/wakes/goals/ (a sibling
+    # hierarchy outside sessions/). Every path is either a validated
+    # <session_id>.json marker FILE, the fixed .indexed-v1 sentinel FILE, or a
+    # sibling mkstemp .tmp FILE created by the same call — never a directory and
+    # never under sessions/.
+    (
+        "local_operator/wakes/goals.py::sync_goal_index_entry",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .tmp FILE onto the derived "
+        "<config_dir>/wakes/goals/<session_id>.json regular FILE; never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::sync_goal_index_entry",
+        "os.unlink",
+        "Removes only this call's failed mkstemp .tmp FILE under <config_dir>/wakes/goals/; "
+        "unlink refuses directories and never touches sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::sync_goal_index_entry",
+        "<path>.unlink",
+        "Unlinks only the derived <config_dir>/wakes/goals/<session_id>.json marker FILE "
+        "after _valid_goal_session_id(session_id); never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::backfill_goal_index",
+        "<path>.unlink",
+        "Unlinks only stale derived <config_dir>/wakes/goals/<session_id>.json marker "
+        "FILES during backfill; never under sessions/.",
+    ),
+    (
+        "local_operator/wakes/goals.py::backfill_goal_index",
+        "os.replace",
+        "Atomically publishes this call's sibling mkstemp .indexed.*.tmp FILE onto "
+        "<config_dir>/wakes/goals/.indexed-v1; never under sessions/.",
+    ),
+    (
+        "local_operator/guard/session_scope.py::_atomic_write_binding",
+        "os.replace",
+        "Atomically publishes this call's sibling .guard-work-scope.*.tmp FILE onto "
+        "sessions/<id>/.guard-work-scope.json inside a verified dir_fd; never removes a session.",
+    ),
+    (
+        "local_operator/guard/session_scope.py::_atomic_write_binding",
+        "os.unlink",
+        "Removes only this call's own failed .guard-work-scope.*.tmp FILE after a failed "
+        "atomic write; unlink refuses directories and never removes a session.",
+    ),
+    (
+        "local_operator/wakes/goals.py::backfill_goal_index",
+        "os.unlink",
+        "Removes only this call's failed mkstemp .indexed.*.tmp FILE under "
+        "<config_dir>/wakes/goals/; unlink refuses directories and never touches sessions/.",
+    ),
+    # -- Target-resident evaluation desktop MCP server & guest worker ---------
+    (
+        "local_operator/evaluation/desktop_mcp.py::capture_screen_local",
+        "os.unlink",
+        "Removes only this call's own tempfile.mkstemp(prefix='lop-screen-', suffix='.png') "
+        "screenshot scratch FILE on scrot retry/finally; never touches sessions/.",
+        2,
+    ),
+    (
+        "local_operator/evaluation/desktop_mcp.py::DesktopMcpRuntime.ask_user",
+        "os.replace",
+        "Atomically publishes this call's sibling .<qid>.<rand>.tmp FILE onto "
+        "<ask_dir>/questions/<qid>.json in the caller-supplied ask bridge; never sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::declare_desktop_mcp_server",
+        "os.replace",
+        "Atomically publishes this call's sibling .mcp.json.<rand>.tmp FILE onto "
+        "<config_dir>/mcp.json; never touches sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::_cleanup_sensitive_files",
+        "<path>.unlink",
+        "Unlinks only fixed credential/auth filenames (_SENSITIVE_CONFIG_PATTERNS) directly "
+        "under <config_dir> after checking is_file()/is_symlink(); never directories or sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::_write_events_gzip",
+        "os.replace",
+        "Atomically publishes this call's sibling .events.jsonl.gz.<pid>.<tid>.<rand>.tmp FILE "
+        "onto <output_dir>/events.jsonl.gz in the episode output root; never sessions/.",
+    ),
+    (
+        "local_operator/evaluation/guest_worker.py::_write_outcome_json",
+        "os.replace",
+        "Atomically publishes this call's sibling .outcome.json.<pid>.<tid>.<rand>.tmp FILE onto "
+        "<output_dir>/outcome.json in the episode output root; never sessions/.",
+    ),
 )
 
 
@@ -5282,22 +5471,39 @@ def _shell_remover(node: ast.Call) -> str | None:
     return None
 
 
-def _call_sites() -> list[tuple[str, int, str, str]]:
-    """``(relative path, line, call label, owner)`` for EVERY classified call."""
+@functools.lru_cache(maxsize=1)
+def _call_sites() -> tuple[tuple[str, int, str, str], ...]:
+    """``(relative path, line, call label, owner)`` for EVERY classified call.
+
+    Cached once per module: four separate tests in this file query the same
+    immutable package tree, so caching avoids parsing all ~1,683 ``.py`` files
+    four times without dropping a single assertion.
+    """
+    prefilter_tokens = tuple(_NAMES | {"system", "run", "call", "check_call", "Popen"})
     found: list[tuple[str, int, str, str]] = []
     for path in sorted(PACKAGE.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: every `_classify` and `_shell_remover` match requires
+        # one of `_NAMES` or a shell-runner call name to appear in the source.
+        if not any(tok in source for tok in prefilter_tokens):
+            continue
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        owners = _qualname_index(tree)
+        tree = ast.parse(source, filename=rel)
         aliases = _import_aliases(tree)
+        matched: list[tuple[int, str]] = []
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             label = _classify(node, aliases) or _shell_remover(node)
             if label is None:
                 continue
-            found.append((rel, node.lineno, label, owners.get(node.lineno, "<module>")))
-    return found
+            matched.append((node.lineno, label))
+        if not matched:
+            continue
+        owners = _qualname_index(tree)
+        for lineno, label in matched:
+            found.append((rel, lineno, label, owners.get(lineno, "<module>")))
+    return tuple(found)
 
 
 def _offenders() -> list[tuple[str, int, str, str]]:
@@ -5564,9 +5770,14 @@ def test_the_guard_ignores_string_and_container_methods(source: str) -> None:
     assert all(label is None for label in labels), labels
 
 
-@pytest.mark.parametrize("key", sorted(_ALLOWED))
-def test_every_allowed_entry_has_a_reason(key: str) -> None:
-    assert _ALLOWED[key].strip(), key
+def test_every_allowed_entry_has_a_reason() -> None:
+    """Every ``_ALLOWED`` entry carries a non-empty review justification.
+
+    Checked in one loop rather than ~680 parametrized items so pytest does not
+    pay 680× function-scoped fixture setup/teardown for trivial string checks.
+    """
+    missing = [key for key in sorted(_ALLOWED) if not _ALLOWED[key].strip()]
+    assert not missing, f"_ALLOWED entries missing a reason: {missing}"
 
 
 # -- the temporary-chat pass: the two companion assertions --------------------

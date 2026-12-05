@@ -56,10 +56,11 @@ def test_settling_a_stale_ask_is_stated_in_the_queued_arm_only(queued: str) -> N
     assert "settle every ask the user's messages answered" in queued
     assert "(`moot`: they dropped or handed off the work the question was about" in queued
     assert "or you decided it under a timeout)" in queued
-    assert (
-        "When you report open asks, settle the ones the user's messages answered or made "
-        "irrelevant in that same turn"
-    ) in queued
+    # One sentence covers both moments (ending a turn, reporting open asks) —
+    # merged to pay for the operator-gated-items rule inside the start-context
+    # budget without dropping either trigger or the same-turn requirement.
+    assert "Before you end a turn or report open asks, settle every ask" in queued
+    assert "or you decided it under a timeout), in that same turn" in queued
     assert (
         "An ask the user has not addressed stays open, however old it is; if unsure, leave it open"
     ) in queued
@@ -76,7 +77,7 @@ def test_settling_a_stale_ask_is_stated_in_the_queued_arm_only(queued: str) -> N
     inline = _flat({"ask_queued": False, "ask_inline": True})
     for line in (
         "settle every ask the user's messages answered",
-        "settle the ones the user's messages answered",
+        "or report open asks, settle every ask",
         "however old it is",
         "An answer, even if they used their own words",
         "stays valid for a day",
@@ -159,9 +160,11 @@ def test_peer_messaging_never_shells_out(queued: str) -> None:
 
 def test_guides_skills_and_mcp_are_read_through_their_schemes(queued: str) -> None:
     assert (
-        "Unless current instructions are in view: - `<guides>`: MUST read applicable "
-        "`guide://<name>` before acting or answering. - `<skills>`: before proceeding, "
-        "read applicable `skill://<name>` and needed `skill://<name>/<relpath>`."
+        "Unless current instructions are in view: - `<guides>`: Read a relevant "
+        "`guide://<name>` when you need its specifics or are unsure of a harness "
+        "convention — do not stall urgent direct work to read guides you do not need. "
+        "- `<skills>`: before proceeding, read applicable `skill://<name>` and needed "
+        "`skill://<name>/<relpath>`."
     ) in queued
     assert "Use the authoritative guide, not code search." in queued
     assert "NEVER find or inspect skills with bash, glob or grep" in queued
@@ -249,7 +252,8 @@ def test_condensed_wording_keeps_the_rules_it_leaned_on(queued: str) -> None:
     leans on the stricter delete rule; the tags op list and the `i` example
     live in the tool schemas, leaving the rules themselves here."""
     assert (
-        "Never delete or move a path you did not create this session unless the user named it"
+        "Never delete or move user files, primary repos, credentials, system dirs or "
+        "live session state without explicit user approval"
     ) in queued
     assert "Trust code and guides, not memory." in queued
     assert "Asking spends their attention on work they delegated." in queued

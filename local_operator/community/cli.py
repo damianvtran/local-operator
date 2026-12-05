@@ -56,7 +56,6 @@ page (``tui/widgets/community_view.py``) is fully keyed.
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 from datetime import datetime
@@ -140,6 +139,8 @@ def main(args: argparse.Namespace, *, client_factory: Any = None) -> int:
         _say(args, {"ok": False, "code": "agent_shell", "use": refusal}, refusal)
         return service.EXIT_CODES["agent_shell"]
     try:
+        import asyncio
+
         return asyncio.run(_run(command, args, client_factory))
     except Exception as exc:  # noqa: BLE001 - a CLI reports the refusal it was given
         outcome = service.outcome_from_error(exc)

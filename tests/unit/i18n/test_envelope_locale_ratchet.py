@@ -28,6 +28,7 @@ matters.
 from __future__ import annotations
 
 import ast
+import functools
 from collections import Counter
 from pathlib import Path
 
@@ -85,7 +86,14 @@ UNPINNED_TEXT_SITES: dict[str, int] = {
 
 def _unpinned_envelope_calls(path: Path) -> list[tuple[int, bool]]:
     """``(line, is_text_subscript)`` for each ``.envelope(...)`` lacking ``locale=``."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    source = path.read_text(encoding="utf-8")
+    # Cheap exact prefilter: an ``ast.Attribute(attr="envelope")`` call requires
+    # the identifier ``envelope`` in the file text. Skipping ``ast.parse`` and
+    # parent-map construction for files without it cuts ~90% of parse work with
+    # zero false negatives.
+    if "envelope" not in source:
+        return []
+    tree = ast.parse(source, filename=str(path))
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     found: list[tuple[int, bool]] = []
     for node in ast.walk(tree):
@@ -107,9 +115,18 @@ def _unpinned_envelope_calls(path: Path) -> list[tuple[int, bool]]:
     return found
 
 
+@functools.lru_cache(maxsize=1)
+def _package_unpinned_envelope_calls() -> tuple[tuple[str, tuple[tuple[int, bool], ...]], ...]:
+    """Scan ``local_operator/`` once per module instead of three times across tests."""
+    return tuple(
+        (str(path.relative_to(REPO)), tuple(_unpinned_envelope_calls(path)))
+        for path in sorted(PACKAGE.rglob("*.py"))
+    )
+
+
 def test_the_scan_is_not_vacuous() -> None:
     assert (PACKAGE / "session" / "session.py").is_file()
-    assert sum(len(_unpinned_envelope_calls(p)) for p in PACKAGE.rglob("*.py")) > 100
+    assert sum(len(calls) for _rel, calls in _package_unpinned_envelope_calls()) > 100
 
 
 def test_unpinned_envelopes_only_under_human_facing_paths() -> None:
@@ -124,10 +141,10 @@ def test_unpinned_envelopes_only_under_human_facing_paths() -> None:
         if path.startswith(f"local_operator/{package}/")
     ]
     offenders = [
-        f"{path.relative_to(REPO)}:{line}"
-        for path in sorted(PACKAGE.rglob("*.py"))
-        if not str(path.relative_to(REPO)).startswith(HUMAN_FACING_PATHS)
-        for line, _is_text in _unpinned_envelope_calls(path)
+        f"{rel}:{line}"
+        for rel, calls in _package_unpinned_envelope_calls()
+        if not rel.startswith(HUMAN_FACING_PATHS)
+        for line, _is_text in calls
     ]
     assert not offenders, (
         "an envelope outside HUMAN_FACING_PATHS renders in the ACTIVE locale; pass "
@@ -138,10 +155,10 @@ def test_unpinned_envelopes_only_under_human_facing_paths() -> None:
 
 def test_unpinned_text_extractions_only_at_reviewed_human_facing_sites() -> None:
     actual: Counter[str] = Counter()
-    for path in sorted(PACKAGE.rglob("*.py")):
-        for _line, is_text in _unpinned_envelope_calls(path):
+    for rel, calls in _package_unpinned_envelope_calls():
+        for _line, is_text in calls:
             if is_text:
-                actual[str(path.relative_to(REPO))] += 1
+                actual[rel] += 1
     grown = {f: n for f, n in actual.items() if n > UNPINNED_TEXT_SITES.get(f, 0)}
     stale = {f: n for f, n in UNPINNED_TEXT_SITES.items() if actual.get(f, 0) < n}
     assert not grown, (

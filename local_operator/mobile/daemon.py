@@ -122,6 +122,7 @@ from local_operator.mobile.transfer_receipts import (
     Unclaimed,
 )
 from local_operator.mobile.types import (
+    CHILD_OPS,
     PROJECTION_TRANSCRIPT_LIMIT,
     PROTOCOL_VERSION,
     SessionProjection,
@@ -2317,6 +2318,26 @@ def _slash_receipt(outcome: Any, command: str) -> tuple[str, str, bool]:
     return text, tone, refused
 
 
+def _child_job_owner(daemon: "MobileDaemon", job_id: str) -> str | None:
+    """The session id whose published roster lists ``job_id``, or ``None``.
+
+    POSITIVE evidence only (docs/SUBAGENT_COMPOSER.md §3.7 lineage): a job the
+    relay cannot place anywhere answers ``None`` and the runtime decides — a
+    just-launched child may not have reached a projection yet, and refusing
+    on that absence would be a false ``foreign_job``.
+    """
+    if not job_id:
+        return None
+    for entry in daemon.table.entries.values():
+        projection = entry.projection
+        if projection is None:
+            continue
+        for row in projection.subagents:
+            if row.job_id == job_id:
+                return entry.record.session_id
+    return None
+
+
 def _entry_for_session(daemon: "MobileDaemon", session_id: str) -> SessionEntry | None:
     """Select the newest live generation without exposing its pid publicly."""
     candidates = [
@@ -3015,9 +3036,9 @@ def _durable_projection(
     # The phone's asks sheet lists only the conversation it was opened from, so
     # this screen is the one place a stopped conversation's asks can appear —
     # and with no runtime folding them, the derived index (``asks/store``) is the
-    # only source. Same rows the aggregate serves for this session, capped like
-    # a live runtime's projection, with the tally counted over every row rather
-    # than the cap (the live fold's contract, see ``ProjectionFold.set_asks``).
+    # only source. Apply the live conversation filter before counting or capping
+    # so Requests inbox rows do not reappear when the runtime stops. The tally
+    # spans all visible rows, not just the prefix (``ProjectionFold.set_asks``).
     # No index entry at all leaves BOTH fields absent: ``asks_open: 0`` would
     # claim a live, empty queue, which a stopped conversation does not have. An
     # entry whose rows are all hidden is the other case, handled below.
@@ -3035,7 +3056,9 @@ def _durable_projection(
 
     read_root = root if root is not None else config_dir()
     window = lapsed_visible_ms if lapsed_visible_ms is not None else _lapsed_visible_ms(read_root)
-    ask_rows = ask_store.session_asks(read_root, session_id, lapsed_visible_ms=window)
+    ask_rows = ask_store.session_asks(
+        read_root, session_id, lapsed_visible_ms=window, conversation_only=True
+    )
     if ask_rows:
         outstanding = sum(1 for row in ask_rows if ask_store.is_outstanding(row.get("status")))
         fold.set_asks(ask_rows[:PROJECTION_CAP], outstanding)
@@ -3323,6 +3346,10 @@ def _feature_flags() -> dict[str, Any]:
         flags.update(live_feature_flags())
     except Exception:  # noqa: BLE001 — fail closed: advertise no live key at all
         pass
+    # `guard` is NOT in DESKTOP_ONLY_FEATURES (the relay now serves /api/guard*), but the key
+    # is a promise that those routes exist, so it follows the mount rather than the build.
+    if not _GUARD_TWIN_MOUNTED:
+        flags.pop("guard", None)
     return flags
 
 
@@ -6581,6 +6608,11 @@ class MobileDaemon:
                 # comment above says so — and a silent divergence is exactly how
                 # one of them is forgotten.
                 reason=reply.get("error_reason"),
+                # The child-op family's token + resumable flag (contract §3.3),
+                # the same carriage ``attach_client`` performs.
+                child_code=reply.get("code"),
+                resumable=reply.get("resumable"),
+                job_id=reply.get("job_id"),
             )
             if known is not None:
                 raise known
@@ -7431,6 +7463,34 @@ def _notification_models() -> Any:
     from local_operator.server.routes import desktop_notifications
 
     return desktop_notifications
+
+
+#: Whether this process mounted the Guard relay twin (``/api/guard*``). ``features.guard`` is
+#: the phone's only signal that those routes exist, so :func:`_feature_flags` republishes it
+#: only while this is true: a relay that could not load the twin must not point a phone at
+#: routes that 404. Set by :func:`_guard_relay_routes`, i.e. by ``build_app``.
+_GUARD_TWIN_MOUNTED = False
+
+
+def _guard_relay_routes(gate: Callable[[Request], Response | None]) -> list[Any]:
+    """The Guard twin's routes (``mobile/guard_relay.py``), or none if they cannot load.
+
+    Failing to load them must not take the phone's whole relay down (Guard is one Settings
+    section, sessions are the product), so the failure is logged and the routes, and with
+    them ``features.guard``, are simply absent: the phone then shows its calm "unavailable"
+    line and makes no Guard request.
+    """
+    global _GUARD_TWIN_MOUNTED
+    try:
+        from local_operator.mobile import guard_relay
+        from local_operator.paths import config_dir
+
+        mounted = guard_relay.routes(gate, config_dir=config_dir)
+    except Exception:  # noqa: BLE001 - one section of the app, never the relay's startup
+        logger.warning("relay: Guard twin unavailable", exc_info=True)
+        mounted = []
+    _GUARD_TWIN_MOUNTED = bool(mounted)
+    return mounted
 
 
 def _notification_refusal(error: BaseException) -> Response | None:
@@ -10481,6 +10541,60 @@ def build_app(daemon: MobileDaemon):
             if op == "prompt" and entry is None and _durable_user_session_dir(session_id) is None:
                 raise KeyError(session_id)
             validate_control_frame({"op": op, "session_id": session_id, **body})
+            if op not in (
+                "child_status",
+                "interrupt",
+                "cancel",
+                "cancel_job",
+                "child_pause",
+                "child_recall",
+                "supplement_cancel",
+            ):
+                from local_operator.guard.session_scope import is_session_sealed
+
+                if is_session_sealed(relay_root, session_id):
+                    return JSONResponse(
+                        {
+                            "error": (
+                                "This Guard work session is finished and read-only. "
+                                "Start a new session to continue."
+                            ),
+                            "code": "session_guard_sealed",
+                        },
+                        status_code=409,
+                    )
+            if op in CHILD_OPS:
+                # THE OPERATOR→SUBAGENT FAMILY rides this route as its OWN ops
+                # (docs/SUBAGENT_COMPOSER.md §3.7), never as a ``job_id`` on
+                # ``prompt|steer``: the prompt branches below (cold wake, skill
+                # expansion, busy reconciliation) must not fire for a child,
+                # and an old runtime answers ``unknown op`` rather than
+                # silently steering the root. LINEAGE: the runtime's registry
+                # is the authority (``foreign_job``/``unknown_job``), but a job
+                # the relay can already place under ANOTHER session's roster is
+                # refused here, before a frame is spent on the wrong runtime.
+                foreign = _child_job_owner(daemon, str(body.get("job_id") or ""))
+                if foreign is not None and foreign != session_id:
+                    return JSONResponse(
+                        {
+                            "error": "that subagent belongs to another session",
+                            "code": "foreign_job",
+                        },
+                        status_code=404,
+                    )
+                if entry is None:
+                    raise KeyError(session_id)
+                reply = await daemon.request(entry.record.pid, op, **body)
+                if op == "child_status":
+                    return JSONResponse({"ok": True, "status": reply.get("data")})
+                answer = receipt(reply.get("detail", ""))
+                # The ack's additive fields are the contract's (§3.3):
+                # ``job_id`` is canonical AFTER the call, ``outcome`` says
+                # injected|queued|resumed, ``resumed_from`` the old id.
+                for key in ("job_id", "outcome", "resumed_from", "model_label", "effort"):
+                    if key in reply:
+                        answer[key] = reply[key]
+                return JSONResponse(answer)
             # HTTP is a reconnectable producer boundary, so prompt/steer identity
             # is mandatory even though protocol-v2 loopback clients remain valid.
             if op in ("prompt", "steer"):
@@ -10754,7 +10868,14 @@ def build_app(daemon: MobileDaemon):
             code = getattr(exc, "code", "")
             if isinstance(code, str) and code:
                 body["code"] = code
-            return JSONResponse(body, status_code=422)
+            # The child-op family's one extra fact (§3.3): a settled child's
+            # refusal says whether a ``resume: true`` resend would land.
+            if code in ("child_not_live",) and hasattr(exc, "resumable"):
+                body["resumable"] = bool(getattr(exc, "resumable", False))
+            status = 404 if code in ("unknown_job", "foreign_job") else 422
+            if code == "child_not_live":
+                status = 409
+            return JSONResponse(body, status_code=status)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         if op == "slash_result" and reply.get("op") == "result":
@@ -13641,6 +13762,11 @@ def build_app(daemon: MobileDaemon):
         Route("/api/notifications/{item_id:str}", api_notification_detail),
         Route("/api/notifications", api_notifications_patch, methods=["PATCH"]),
         Route("/api/notifications/seen", api_notifications_seen, methods=["POST"]),
+        # Radient Guard's relay twin (slice L2d, docs/design/guard-relay-twin.md): the SAME
+        # engine calls as the desktop's /v1/desktop/guard, behind this app's own `gate` (the
+        # paired-device cookie + exact-Origin mutation check). `features.guard` is advertised
+        # because, and only while, these are mounted.
+        *_guard_relay_routes(gate),
         # The armed index (mobile parity, read half): one fetch feeds the
         # phone's Schedules surface — the machine-wide wakes and monitors
         # listings, straight off the derived indexes. Read-only by design:

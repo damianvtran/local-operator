@@ -20,6 +20,7 @@ import asyncio
 import dataclasses
 import errno
 import inspect
+import json
 import logging
 import random
 import re
@@ -90,6 +91,7 @@ if TYPE_CHECKING:  # import cycle: both modules import this one at runtime
 #: Names, not codes: nobody reads a status and knows whether to wait, re-login,
 #: or fix their request.
 ProviderErrorKind = Literal[
+    "billing",  # account billing/verification or promo-credit policy notice: do not refresh/rotate
     "quota",  # rate limited or out of quota: wait, or use another credential
     "auth",  # the bearer was rejected: re-login or rotate
     "timeout",  # the request or the stream ran out of time: retry
@@ -123,6 +125,86 @@ _KIND_LABELS: dict[str, str] = {
 #: ``billing``. The label is chosen at render time from the STATUS, so the kind,
 #: and everything that dispatches on it, is untouched.
 _OUT_OF_CREDITS_LABEL = "out of credits"
+
+#: Provider IDs that belong to Radient (OAuth/Pass and pasted-key flavours).
+#: Promotional-credit error classification is strictly scoped to Radient so
+#: unrelated providers' prose or codes can never be reclassified as Radient
+#: billing notices or promo throttles.
+RADIENT_PROVIDERS: frozenset[str] = frozenset({"radient", "radient-key"})
+
+#: Radient promotional-credit HTTP 403 refusal codes (RFC §4.2.4 & §4.4).
+#:
+#: These arrive on a VALID API key when free promotional credits are paused
+#: pending verification or when an endpoint requires a funded account. They are
+#: billing notices, NEVER bearer/auth rejections: they must never classify as
+#: ``auth``, never trigger OAuth/credential refresh or rotation, and never
+#: silently fail over to another provider on the primary target.
+RADIENT_PROMO_BILLING_403_CODES: frozenset[str] = frozenset(
+    {
+        "promo_verification_required",
+        "promo_funded_account_required",
+    }
+)
+
+#: Radient promotional-credit HTTP 429 temporary cap codes (with ``Retry-After``).
+#: Temporary spend-window or concurrency caps, NOT permanent quota/auth errors.
+RADIENT_PROMO_RATE_LIMIT_429_CODES: frozenset[str] = frozenset(
+    {
+        "promo_spend_limit_reached",
+        "promo_concurrency_limit",
+    }
+)
+
+#: Radient promotional-credit HTTP 400 per-request limit codes.
+#: Promotional policy limits on a single request (estimated cost cap or
+#: unsupported feature on promo credits), NOT generic malformed schema bugs.
+RADIENT_PROMO_REQUEST_400_CODES: frozenset[str] = frozenset(
+    {
+        "promo_request_cost_limit",
+        "promo_request_unsupported",
+    }
+)
+
+#: All Radient promo codes that classify as non-retryable billing notices
+#: (never auth, never rotation-eligible, never silent fallback on primary).
+RADIENT_PROMO_BILLING_CODES: frozenset[str] = (
+    RADIENT_PROMO_BILLING_403_CODES | RADIENT_PROMO_REQUEST_400_CODES
+)
+
+#: Complete set of Radient promotional-credit structured error codes.
+RADIENT_PROMO_ERROR_CODES: frozenset[str] = (
+    RADIENT_PROMO_BILLING_403_CODES
+    | RADIENT_PROMO_RATE_LIMIT_429_CODES
+    | RADIENT_PROMO_REQUEST_400_CODES
+)
+
+#: Anchored prefix matchers for serialized machine codes (never incidental prose).
+_RADIENT_PROMO_PREFIX_RE = re.compile(
+    r"^(" + "|".join(sorted(RADIENT_PROMO_ERROR_CODES)) + r")(?:\s*\(|:|\s*$)",
+    re.IGNORECASE,
+)
+_RADIENT_PROMO_BILLING_PREFIX_RE = re.compile(
+    r"^(" + "|".join(sorted(RADIENT_PROMO_BILLING_CODES)) + r")(?:\s*\(|:|\s*$)",
+    re.IGNORECASE,
+)
+_PROVENANCE_PREFIX_RE = re.compile(
+    r"^failed on [^\s:]+(?:\s+after failing over from [^\s:]+)?:\s*",
+    re.IGNORECASE,
+)
+_RENDERED_LABEL_PREFIX_RE = re.compile(
+    r"^(?:"
+    + "|".join(
+        re.escape(label) for label in sorted({*_KIND_LABELS.values(), _OUT_OF_CREDITS_LABEL})
+    )
+    + r")(?:\s*\([^)]*\))?:\s*",
+    re.IGNORECASE,
+)
+
+
+def is_radient_provider(provider: str | None) -> bool:
+    """Whether ``provider`` identifies a Radient provider flavour."""
+    return bool(provider) and provider.strip().lower() in RADIENT_PROVIDERS
+
 
 #: Substrings that mean "you have run out" UNAMBIGUOUSLY, wherever the provider
 #: chose to put them. Matched against the provider's own message because the
@@ -647,6 +729,15 @@ def is_model_routing_flap(exc: "ProviderError", spec: "ModelSpec") -> bool:
     if f"{spec.provider}/{spec.model_id}" not in _SERVED_SELECTORS:
         return False
     lowered = (exc.message or "").lower()
+    # Deterministic per-request refusals (OpenRouter routing filter elimination,
+    # request-too-large, image rejection) never clear by re-sending identical bytes;
+    # fail fast so Session._recover_if_request_too_large / degrade runs immediately.
+    if (
+        _ROUTING_EXHAUSTION_MARKER in lowered
+        or is_request_too_large(exc)
+        or is_image_rejection(exc)
+    ):
+        return False
     return any(marker in lowered for marker in _MODEL_ROUTING_FLAP_MARKERS)
 
 
@@ -694,7 +785,91 @@ def is_fast_mode_refusal_for(exc: "ProviderError", *, fast_requested: bool) -> b
     return is_fast_mode_refusal(exc.status, str(exc))
 
 
-def _is_usage_limit(status: int | None, message: str) -> bool:
+def _promo_codes_for_status(status: int | None) -> frozenset[str]:
+    """Which Radient promo codes are valid for ``status``.
+
+    Strictly status-scoped so a real 401 bearer rejection or 5xx server outage
+    can never be reclassified by an unexpected body string.
+    """
+    if status == 403:
+        return RADIENT_PROMO_BILLING_403_CODES
+    if status == 429:
+        return RADIENT_PROMO_RATE_LIMIT_429_CODES
+    if status == 400:
+        return RADIENT_PROMO_REQUEST_400_CODES
+    if status is None:
+        return RADIENT_PROMO_ERROR_CODES
+    return frozenset()
+
+
+def extract_radient_promo_code(
+    status: int | None,
+    message: str,
+    *,
+    error_code: str | None = None,
+    provider: str | None = None,
+) -> str | None:
+    """Return the matched Radient promo error code for ``(status, message, error_code)``.
+
+    Strictly scoped to Radient (``provider`` must be ``"radient"`` or
+    ``"radient-key"``) and strictly prefers structured evidence over incidental
+    prose so an unrelated provider or an explicit non-promo error code (e.g.
+    ``permission_denied`` whose prose happens to mention a promo identifier) is
+    never reclassified:
+
+    1. Explicit structured ``error_code`` parsed from the response JSON
+       (``error.code`` / ``error.type``). If an explicit non-promo ``error_code``
+       is present, stop immediately — never fall through to prose matching.
+    2. Structured JSON embedded directly in ``message`` (when a caller passed a
+       raw response body straight to :class:`ProviderError`). Only JSON
+       ``code`` / ``type`` fields are inspected, never JSON ``message`` prose.
+    3. Anchored leading machine-code prefix in serialized error text (e.g.
+       ``"promo_verification_required: ..."`` or bare
+       ``"promo_verification_required"``), never arbitrary mid-sentence prose.
+    """
+    if not is_radient_provider(provider):
+        return None
+    eligible = _promo_codes_for_status(status)
+    if not eligible:
+        return None
+    if isinstance(error_code, str) and error_code.strip():
+        normalized = error_code.strip().lower()
+        return normalized if normalized in eligible else None
+    if not message or "promo_" not in message.lower():
+        return None
+    stripped = message.lstrip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            err = parsed.get("error")
+            candidates: list[Any] = []
+            if isinstance(err, Mapping):
+                candidates.extend((err.get("code"), err.get("type")))
+            candidates.extend((parsed.get("code"), parsed.get("type")))
+            for candidate in candidates:
+                if isinstance(candidate, str):
+                    normalized = candidate.strip().lower()
+                    if normalized in eligible:
+                        return normalized
+            return None
+    match = _RADIENT_PROMO_PREFIX_RE.match(stripped)
+    if match:
+        token = match.group(1).lower()
+        if token in eligible:
+            return token
+    return None
+
+
+def _is_usage_limit(
+    status: int | None,
+    message: str,
+    *,
+    error_code: str | None = None,
+    provider: str | None = None,
+) -> bool:
     """429, or a body that SAYS it ran out.
 
     Three bounds, each of which was a real misclassification:
@@ -717,6 +892,16 @@ def _is_usage_limit(status: int | None, message: str) -> bool:
       :func:`is_direct_credential_rotation_error`, without claiming that its
       credential is worth staying on.
     """
+    promo_code = extract_radient_promo_code(
+        status, message, error_code=error_code, provider=provider
+    )
+    if promo_code in RADIENT_PROMO_BILLING_CODES:
+        # Promotional billing/verification (403) and per-request promo limit
+        # (400) refusals are billing notices, never rate-limit/quota windows,
+        # even if their prose contains words like "limit reached" or "usage".
+        return False
+    if promo_code in RADIENT_PROMO_RATE_LIMIT_429_CODES:
+        return True
     if is_fast_mode_refusal(status, message):
         # A fast-mode entitlement refusal wears a 429 but is a PERMISSION
         # answer: the same credential serves this model fine at standard speed.
@@ -737,7 +922,13 @@ def _is_usage_limit(status: int | None, message: str) -> bool:
 
 
 def _classify_fields(
-    status: int | None, message: str, *, retryable: bool, auth_error: bool
+    status: int | None,
+    message: str,
+    *,
+    retryable: bool,
+    auth_error: bool,
+    error_code: str | None = None,
+    provider: str | None = None,
 ) -> ProviderErrorKind:
     """The kind, decided ONCE from the raw fields.
 
@@ -752,20 +943,34 @@ def _classify_fields(
     1. A 401 is always the bearer. Nothing else produces one, and a 401 body
        mentioning "insufficient permissions" must not read as a quota problem.
        :func:`_is_usage_limit` extends the same care to 403 for the same reason.
-    2. Quota next, ahead of 403: google and openrouter both report exhausted
+    2. Radient promotional-credit structured codes next, ahead of generic
+       403/400/quota heuristics: ``promo_verification_required`` /
+       ``promo_funded_account_required`` (HTTP 403) and
+       ``promo_request_cost_limit`` / ``promo_request_unsupported`` (HTTP 400)
+       are ``billing`` notices on a valid key, while
+       ``promo_spend_limit_reached`` / ``promo_concurrency_limit`` (HTTP 429)
+       are temporary ``quota`` caps.
+    3. Quota next, ahead of 403: google and openrouter both report exhausted
        quota with a 403, and telling that user "authentication failed" sends
        them to re-login for a problem that a login cannot fix. This is why the
        display order differs from :func:`is_auth_error`, which stays a pure
        401/403 rotation predicate. 402 joins it here rather than inside
        ``_is_usage_limit`` — see that function for the sticky-credential reason.
-    3. Timeout ahead of transient: both retry, but only one of them tells the
+    4. Timeout ahead of transient: both retry, but only one of them tells the
        user the request was too slow rather than the provider being unwell.
-    4. Anything else in the 4xx range is a request the provider READ and
+    5. Anything else in the 4xx range is a request the provider READ and
        refused — retrying it unchanged burns quota for the same answer.
     """
     if status == 401:
         return "auth"
-    if status == 402 or _is_usage_limit(status, message):
+    promo_code = extract_radient_promo_code(
+        status, message, error_code=error_code, provider=provider
+    )
+    if promo_code in RADIENT_PROMO_BILLING_CODES:
+        return "billing"
+    if promo_code in RADIENT_PROMO_RATE_LIMIT_429_CODES:
+        return "quota"
+    if status == 402 or _is_usage_limit(status, message, error_code=error_code, provider=provider):
         return "quota"
     if auth_error or status == 403:
         return "auth"
@@ -861,16 +1066,41 @@ class ProviderError(RenderedStreamError):
         provider: str = "",
         model: str = "",
         failover_from: str = "",
+        error_code: str | None = None,
+        action_url: str | None = None,
     ) -> None:
         provider_text = message.strip() if isinstance(message, str) else str(message)
+        promo_code = extract_radient_promo_code(
+            status, provider_text, error_code=error_code, provider=provider
+        )
+        resolved_error_code = promo_code or (
+            error_code.strip() if isinstance(error_code, str) and error_code.strip() else None
+        )
+        if promo_code in RADIENT_PROMO_BILLING_CODES:
+            # Promotional billing/verification (403) and per-request promo
+            # limit (400) refusals arrive on a valid credential and are never
+            # auth rejections or immediately retryable blips, even if a caller
+            # naively computed ``auth_error=status in (401, 403)``.
+            auth_error = False
+            retryable = False
+        elif promo_code in RADIENT_PROMO_RATE_LIMIT_429_CODES:
+            auth_error = False
         #: Classified BEFORE the floor text is substituted, so the classifier only
         #: ever reads the provider's own words. Feeding it a message the harness
         #: wrote is how an empty-bodied 507 became a quota exhaustion —
         #: "Insufficient Storage" is the status phrase, not a provider saying it
         #: ran out. Empty text matches no marker, so a wordless failure is
         #: classified from its status alone, which is all the evidence there is.
+        self._explicit_kind = kind is not None
+        self.error_code: str | None = resolved_error_code
+        self.action_url: str | None = action_url
         self.kind: ProviderErrorKind = kind or _classify_fields(
-            status, provider_text, retryable=retryable, auth_error=auth_error
+            status,
+            provider_text,
+            retryable=retryable,
+            auth_error=auth_error,
+            error_code=resolved_error_code,
+            provider=provider,
         )
         text = provider_text or _describe_bare_status(status)
         super().__init__(text)
@@ -1062,16 +1292,59 @@ class ProviderError(RenderedStreamError):
             facts.append(f"HTTP {self.status}")
         if self.retry_after_ms:
             facts.append(f"retry in {_format_retry_delay(self.retry_after_ms)}")
-        # Chosen from the status, not the kind: see ``_OUT_OF_CREDITS_LABEL``.
-        # 402 is the only status this applies to, and it is always ``quota``-kind
-        # unless a caller stated a kind outright (an abort is handled above).
-        label = (
-            _OUT_OF_CREDITS_LABEL
-            if self.status == 402 and self.kind == "quota"
-            else _KIND_LABELS.get(self.kind, _KIND_LABELS["unknown"])
-        )
+        # Chosen from the status/kind, not new English product prose:
+        # - HTTP 402 uses ``_OUT_OF_CREDITS_LABEL`` (pre-existing).
+        # - ``kind="billing"`` renders with the provider's exact wire error code
+        #   (a technical identifier, not a client-authored English label) so no
+        #   untranslated product copy is introduced and canonical billing
+        #   classification survives serialization across statusful and statusless
+        #   paths.
+        # - ``promo_spend_limit_reached`` keeps ``kind="quota"`` and reuses the
+        #   existing quota label so statusless SSE renders stay ``rate-limit``.
+        if self.status == 402 and self.kind == "quota":
+            label = _OUT_OF_CREDITS_LABEL
+        elif self.kind == "billing":
+            label = self.error_code or self.kind
+        else:
+            label = _KIND_LABELS.get(self.kind, _KIND_LABELS["unknown"])
         detail = f" ({', '.join(facts)})" if facts else ""
-        return f"{label}{detail}: {self.message}"
+        body = self.message
+        if self.kind == "billing" and label:
+            lowered_body = body.lower()
+            lowered_label = label.lower()
+            if lowered_body == lowered_label:
+                return f"{label}{detail}"
+            if lowered_body.startswith(f"{lowered_label}:"):
+                body = body[len(label) + 1 :].strip()
+            elif lowered_body.startswith(f"{lowered_label} (") and body.endswith(")"):
+                body = body[len(label) :].strip()[1:-1].strip()
+        return f"{label}{detail}: {body}" if body else f"{label}{detail}"
+
+    def _reclassify_for_radient_provider(self) -> None:
+        """Apply Radient promo classification once ``self.provider`` is stamped.
+
+        Allows failover to classify a ``ProviderError`` raised by a minimal
+        client/test double targeting ``radient/...`` without admitting Radient
+        promo heuristics on unattributed or non-Radient errors.
+        """
+        if self._explicit_kind or not is_radient_provider(self.provider):
+            return
+        promo_code = extract_radient_promo_code(
+            self.status,
+            self.message,
+            error_code=self.error_code,
+            provider=self.provider,
+        )
+        if not promo_code:
+            return
+        self.error_code = promo_code
+        if promo_code in RADIENT_PROMO_BILLING_CODES:
+            self.auth_error = False
+            self.retryable = False
+            self.kind = "billing"
+        elif promo_code in RADIENT_PROMO_RATE_LIMIT_429_CODES:
+            self.auth_error = False
+            self.kind = "quota"
 
 
 #: Provider wordings that mean "THIS MODEL takes no images at all", as opposed
@@ -1248,6 +1521,33 @@ _REQUEST_TOO_LARGE_MARKERS = (
     "payload too large",
 )
 
+#: OpenRouter's routing-exhaustion sentinel paired with a payload or multimodal
+#: size filter. On long multimodal sessions carrying many frames and high
+#: context, OpenRouter returns HTTP 404 (``kind="request"``) listing the routing
+#: filters that eliminated every endpoint (e.g. ``Filter by Image Support
+#: removed ...; Filter by Context Length removed ...``).
+#:
+#: Direct payload/image-size filters match unconditionally alongside the
+#: sentinel. Context/token filters require ``Filter by Image`` alongside them so
+#: pure text+document sessions hitting ``Filter by Context Length`` still fall
+#: through ``Session._recover_if_request_too_large`` to
+#: ``Session._degrade_largest_document_for_context`` instead of triggering image
+#: shedding on a zero-image session. Pure modality refusals (``Filter by Image
+#: Support`` alone) and non-size filters (``Filter by Max Price``) stay excluded.
+_ROUTING_EXHAUSTION_MARKER = "every candidate endpoint was removed during routing"
+_ROUTING_IMAGE_FILTER_MARKER = "filter by image"
+_ROUTING_PAYLOAD_SIZE_FILTER_MARKERS = (
+    "filter by max images",
+    "filter by request size",
+    "filter by payload",
+)
+_ROUTING_CONTEXT_FILTER_MARKERS = (
+    "filter by context length",
+    "filter by max prompt",
+    "filter by max tokens",
+    "filter by max context",
+)
+
 
 def is_request_too_large(error: BaseException | str) -> bool:
     """Did the provider refuse because the REQUEST BODY exceeded its cap?
@@ -1287,7 +1587,46 @@ def is_request_too_large(error: BaseException | str) -> bool:
         haystack = text.lower()
         if not haystack.startswith(_KIND_LABELS["request"]):
             return False
-    return any(marker in haystack for marker in _REQUEST_TOO_LARGE_MARKERS)
+        # Match rendered HTTP 413 from ``ProviderError.__str__`` so exception
+        # and rendered forms agree by construction (never bare "413" in body).
+        if haystack.startswith(f"{_KIND_LABELS['request']} (http 413)") or haystack.startswith(
+            f"{_KIND_LABELS['request']} (http 413,"
+        ):
+            return True
+    if any(marker in haystack for marker in _REQUEST_TOO_LARGE_MARKERS):
+        return True
+    if _ROUTING_EXHAUSTION_MARKER not in haystack:
+        return False
+    if any(marker in haystack for marker in _ROUTING_PAYLOAD_SIZE_FILTER_MARKERS):
+        return True
+    return _ROUTING_IMAGE_FILTER_MARKER in haystack and any(
+        marker in haystack for marker in _ROUTING_CONTEXT_FILTER_MARKERS
+    )
+
+
+def is_context_overflow(error: BaseException | str) -> bool:
+    """Did the provider refuse the request because it exceeded the context window?
+
+    Mirrors :func:`is_request_too_large` and ``Session._degrade_largest_document_for_context``:
+    accepts either :class:`ProviderError` or its rendered form, gated strictly on
+    ``kind == "request"`` (never auth, billing, quota, or 5xx errors).
+    """
+    from local_operator.incidents import CONTEXT_LENGTH_MARKERS
+
+    if isinstance(error, ProviderError):
+        if error.kind != "request":
+            return False
+        haystack = error.message.lower()
+    else:
+        text = error if isinstance(error, str) else str(error)
+        haystack = text.lower()
+        if not haystack.startswith(_KIND_LABELS["request"]):
+            return False
+    if any(marker in haystack for marker in CONTEXT_LENGTH_MARKERS):
+        return True
+    return _ROUTING_EXHAUSTION_MARKER in haystack and any(
+        marker in haystack for marker in _ROUTING_CONTEXT_FILTER_MARKERS
+    )
 
 
 #: The refusal CODE. Alone it is ambiguous about the side -- the same code
@@ -1774,14 +2113,109 @@ def classify_provider_error(error: BaseException) -> ProviderErrorKind:
     return "unknown"
 
 
+def _extract_promo_code_from_rendered_text(rendered: str) -> str | None:
+    """Extract a leading structured Radient promo code from rendered error text.
+
+    Matches ONLY an anchored code prefix (after optional provenance and/or an
+    existing ``ProviderError`` kind label), never incidental prose in the body.
+    """
+    if not rendered or "promo_" not in rendered.lower():
+        return None
+    head = _PROVENANCE_PREFIX_RE.sub("", rendered.strip(), count=1)
+    match = _RADIENT_PROMO_PREFIX_RE.match(head)
+    if match:
+        return match.group(1).lower()
+    # Also recognize a structured promo code immediately following an existing
+    # rendered label (e.g. ``rate limit or quota exceeded (HTTP 429): promo_concurrency_limit: ...``
+    # or legacy ``out of credits (HTTP 402): promo_verification_required: ...``).
+    # Never accept ``authentication failed`` so a 401/403 auth error mentioning a
+    # promo code stays auth.
+    lowered_head = head.lower()
+    if lowered_head.startswith(_KIND_LABELS["auth"]):
+        return None
+    body = _RENDERED_LABEL_PREFIX_RE.sub("", head, count=1)
+    if body != head:
+        match = _RADIENT_PROMO_PREFIX_RE.match(body)
+        if match:
+            return match.group(1).lower()
+    return None
+
+
+def is_radient_promo_error(error: BaseException | str) -> bool:
+    """Whether ``error`` carries any Radient promotional-credit error code."""
+    if isinstance(error, ProviderError):
+        return (
+            extract_radient_promo_code(
+                error.status,
+                error.message,
+                error_code=error.error_code,
+                provider=error.provider,
+            )
+            is not None
+        )
+    if isinstance(error, str):
+        return _extract_promo_code_from_rendered_text(error) is not None
+    return False
+
+
+def is_radient_promo_billing_error(error: BaseException) -> bool:
+    """Whether ``error`` is a non-retryable Radient promo billing notice (403/400)."""
+    if not isinstance(error, ProviderError):
+        return False
+    code = extract_radient_promo_code(
+        error.status, error.message, error_code=error.error_code, provider=error.provider
+    )
+    return code in RADIENT_PROMO_BILLING_CODES
+
+
+def is_radient_promo_rate_limit_error(error: BaseException) -> bool:
+    """Whether ``error`` is a Radient HTTP 429 promo cap (spend or concurrency)."""
+    if not isinstance(error, ProviderError):
+        return False
+    code = extract_radient_promo_code(
+        error.status, error.message, error_code=error.error_code, provider=error.provider
+    )
+    return code in RADIENT_PROMO_RATE_LIMIT_429_CODES
+
+
+def is_radient_promo_spend_limit_error(error: BaseException) -> bool:
+    """Whether ``error`` is Radient's HTTP 429 ``promo_spend_limit_reached`` cap."""
+    if not isinstance(error, ProviderError):
+        return False
+    return (
+        extract_radient_promo_code(
+            error.status, error.message, error_code=error.error_code, provider=error.provider
+        )
+        == "promo_spend_limit_reached"
+    )
+
+
+def is_radient_promo_concurrency_limit_error(error: BaseException) -> bool:
+    """Whether ``error`` is Radient's HTTP 429 ``promo_concurrency_limit`` cap."""
+    if not isinstance(error, ProviderError):
+        return False
+    return (
+        extract_radient_promo_code(
+            error.status, error.message, error_code=error.error_code, provider=error.provider
+        )
+        == "promo_concurrency_limit"
+    )
+
+
 def is_auth_error(error: BaseException) -> bool:
     """401/403-class failures (bearer rejected or denied).
 
     Deliberately NOT ``kind == "auth"``: this is the rotation predicate, and a
     403 whose body says "quota exceeded" must still rotate to a sibling
     credential even though the user is told it is a quota problem.
+
+    Exception: Radient promotional-credit billing 403s
+    (``promo_verification_required``, ``promo_funded_account_required``) arrive
+    on a VALID API key and are billing notices, never auth rejections.
     """
     if isinstance(error, ProviderError):
+        if is_radient_promo_billing_error(error):
+            return False
         return error.auth_error or error.status in (401, 403)
     return False
 
@@ -1873,11 +2307,21 @@ def is_rendered_out_of_credits_error(rendered_error: str) -> bool:
     )
 
 
+def is_rendered_billing_error(rendered_error: str) -> bool:
+    """Whether a RENDERED error string carries a Radient promo billing code prefix."""
+    if not rendered_error:
+        return False
+    head = _PROVENANCE_PREFIX_RE.sub("", rendered_error.strip(), count=1)
+    return bool(_RADIENT_PROMO_BILLING_PREFIX_RE.match(head))
+
+
 def is_usage_limit_error(error: BaseException) -> bool:
     """402/429 or provider-reported quota/rate exhaustion."""
     if not isinstance(error, ProviderError):
         return False
-    return _is_usage_limit(error.status, error.message)
+    return _is_usage_limit(
+        error.status, error.message, error_code=error.error_code, provider=error.provider
+    )
 
 
 def is_timeout_error(error: BaseException) -> bool:
@@ -2381,18 +2825,27 @@ def is_rotation_eligible(error: BaseException) -> bool:
     auth error, or a bare 401/403. A request the provider READ and refused
     (``kind == "request"``: a 4xx that is not auth/quota/timeout) is
     DETERMINISTIC in its bytes — the same request fails identically on every
-    other account — so it is not here, and nothing rotates on it.
+    other account — so it is not here, and nothing rotates on it. Promotional
+    billing/verification refusals (``kind == "billing"``, e.g. Radient 403
+    ``promo_verification_required`` / ``promo_funded_account_required`` or 400
+    ``promo_request_*``) are likewise non-rotatable: the bearer is valid and
+    rotating/refreshing credentials cannot resolve the billing notice.
     """
     if not isinstance(error, ProviderError):
         return False
-    if error.kind == "request" and not error.auth_error and not error.retryable:
-        # A raiser that EXPLICITLY classified a 403 as a request refusal
-        # (Bedrock's per-model access denial: console model access, or an IAM
-        # policy scoped to one model/inference-profile ARN) is saying the
-        # credential is fine for other models. The bare-403 clause below must
-        # not override that: rotating would block the whole credential for
-        # every model. A 403 constructed without an explicit kind derives
-        # ``kind="auth"`` in ``_classify_fields``, so first-party paths are unchanged.
+    if (
+        is_radient_promo_billing_error(error)
+        or is_radient_promo_rate_limit_error(error)
+        or (error.kind in ("request", "billing") and not error.auth_error and not error.retryable)
+    ):
+        # A raiser that EXPLICITLY classified a 403 as a request/billing refusal
+        # (Bedrock's per-model access denial, or Radient's promo billing 403s)
+        # is saying the bearer itself is valid. Radient promo 429 caps
+        # (``promo_spend_limit_reached``, ``promo_concurrency_limit``) are
+        # likewise same-credential-only: rotating to a sibling blocks a valid
+        # credential in ``auth_credential_blocks`` and retries immediately
+        # before the advertised reset window. A 403 constructed without an
+        # explicit kind or Radient promo code still derives ``kind="auth"``.
         return False
     return error.retryable or error.auth_error or error.status in (401, 403)
 
@@ -2427,6 +2880,8 @@ def is_direct_credential_rotation_error(error: BaseException) -> bool:
     """
     if not isinstance(error, ProviderError):
         return False
+    if is_radient_promo_billing_error(error) or is_radient_promo_rate_limit_error(error):
+        return False
     return (
         is_usage_limit_error(error) or error.status in (402, 403) or is_server_side_failure(error)
     )
@@ -2460,6 +2915,7 @@ def retry_after_ms_from_error(error: BaseException) -> int | None:
 #: overwritten by a bare 404 from a fallback selector the account cannot
 #: serve — last-wins reported the least informative failure of the set.
 _KIND_DIAGNOSTIC_RANK: dict[str, int] = {
+    "billing": 5,  # names an actionable billing/verification or promo policy refusal
     "quota": 5,  # names the user's actual problem AND when it clears
     "auth": 4,  # names a credential they have to fix
     "request": 3,  # names something wrong with the request itself
@@ -2487,9 +2943,12 @@ def _attribute_failure(
     would be noise in the one case a reader least needs it.
     """
     provider, _, model_id = target.selector.partition("/")
+    had_provider = bool(error.provider)
     error.provider = provider
     error.model = model_id
     error.failover_from = "" if target.selector == primary_selector else primary_selector
+    if not had_provider and is_radient_provider(provider):
+        error._reclassify_for_radient_provider()
     return error
 
 
@@ -2968,6 +3427,25 @@ def _same_credential_retry_allowed(
 ) -> bool:
     if not error.retryable:
         return False
+    if is_radient_promo_spend_limit_error(error):
+        # Promotional spend-window caps (HTTP 429 ``promo_spend_limit_reached``)
+        # are bounded and same-credential-only: honour a short advertised
+        # Retry-After once; never hammer blindly when Retry-After is absent or
+        # retry early before a long reset window (even on pinned routes).
+        advertised = error.retry_after_ms or 0
+        if advertised <= 0 or advertised > MAX_USAGE_RETRY_AFTER_MS:
+            return False
+        return transport_retries < min(retry.max_retries, 1)
+    if is_radient_promo_concurrency_limit_error(error):
+        # Promotional concurrency caps (HTTP 429 ``promo_concurrency_limit``)
+        # are likewise bounded and same-credential-only: retry in place when no
+        # long reset window is advertised, and surface immediately rather than
+        # retrying early (even on pinned routes) when Retry-After exceeds the
+        # short-wait cap.
+        advertised = error.retry_after_ms or 0
+        if advertised > MAX_USAGE_RETRY_AFTER_MS:
+            return False
+        return transport_retries < min(retry.max_retries, MAX_SAME_CREDENTIAL_USAGE_RETRIES)
     if is_usage_limit_error(error):
         advertised = error.retry_after_ms or 0
         if advertised > MAX_USAGE_RETRY_AFTER_MS:
@@ -3764,7 +4242,7 @@ def _pinned_fallback_disabled_error(pin_selector: str, error: ProviderError) -> 
     )
 
 
-def _carried_effort(base: ModelSpec, target_provider: str) -> str | None:
+def _carried_effort(base: ModelSpec, target_provider: str, target_model: str) -> str | None:
     """The level a hop may carry from ``base`` onto ``target_provider``.
 
     An AGGREGATOR target may receive a user's CHOICE but never an automatic
@@ -3817,6 +4295,11 @@ def _carried_effort(base: ModelSpec, target_provider: str) -> str | None:
     """
     if base.reasoning_effort is None:
         return None
+    if base.reasoning_effort_model_only:
+        # A credential retry of the same model is still the suggested route.
+        if (base.provider, base.model_id) != (target_provider, target_model):
+            return None
+        return base.reasoning_effort
     # Imported at call time, like the sibling `build_model_spec` import below:
     # `registry` is a heavier module and this one sits on the request path.
     from local_operator.providers.registry import AGGREGATOR_PROVIDERS
@@ -3921,7 +4404,8 @@ def spec_for_target(base: ModelSpec, target: FallbackTarget) -> ModelSpec:
                 else resolve_effort_in(
                     target_spec.reasoning_efforts,
                     target_spec.reasoning_default_effort,
-                    _carried_effort(base, provider) or target_spec.reasoning_effort,
+                    _carried_effort(base, target_spec.provider, target_spec.model_id)
+                    or target_spec.reasoning_effort,
                 )
             ),
             # Fast mode carries as a session PREFERENCE but is clamped by what
@@ -5337,10 +5821,12 @@ async def _stream_with_failover_events(
                 vertex_429 = provider == "google-vertex" and exc.status == 429
                 if (
                     exc.kind == "quota"
-                    # Vertex's in-place retries already honor the hint with a
-                    # bounded budget. Don't schedule a second retry wave (or
-                    # a wait on a credential the walk just exhausted).
+                    # Vertex's in-place retries and Radient promo 429s already
+                    # honor the hint with a bounded same-credential budget.
+                    # Don't schedule a second retry wave (or revisit a
+                    # credential whose promo budget is unavailable/exhausted).
                     and not vertex_429
+                    and not is_radient_promo_rate_limit_error(exc)
                     and exc.retry_after_ms
                     and exc.retry_after_ms <= LOOPBACK_MAX_WAIT_MS
                 ):
@@ -5518,7 +6004,16 @@ async def _stream_with_failover_events(
                 # stop the turn here rather than walking the fallback chain,
                 # although another model might serve. The user gets the error
                 # for the model they chose; docs/providers/BEDROCK.md says so.
-                if exc.kind == "request" and is_primary:
+                # Billing/promotional-credit refusals on the primary (e.g.
+                # Radient HTTP 403 ``promo_verification_required`` /
+                # ``promo_funded_account_required`` or HTTP 400
+                # ``promo_request_cost_limit`` / ``promo_request_unsupported``)
+                # must likewise abort the walk and surface the server's clear
+                # recovery message directly rather than silently failing over to
+                # another provider as if the API key were bad. On a fallback hop
+                # they still skip credential rotation and let the chain try the
+                # next reserve target.
+                if exc.kind in ("request", "billing") and is_primary:
                     raise exc
                 break  # non-retryable for this provider
             except Exception as exc:  # network errors et al.

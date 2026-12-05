@@ -75,7 +75,7 @@ from typing import Any, Mapping, Sequence
 from local_operator.aida import state
 from local_operator.harness.wake_types import MAX_WAKE_SCHEDULES, WakeSchedule
 from local_operator.wakes.lock import WakeLockBusy, WakeLockUnavailable
-from local_operator.wakes.store import is_patience_row
+from local_operator.wakes.store import is_patience_row, scheduled_rows
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,13 @@ QUIET_CLAUSE = (
 CADENCE_MESSAGE = (
     "Configured cadence check-in. Review the operator's current state — active and "
     "stale sessions, projects and workstreams, scheduled wakes, usage signals, and "
-    "anything you started earlier that is still in flight — and report ONLY what "
+    "anything you started earlier that is still in flight. Actively unblock stuck "
+    "or circularly-blocked sessions rather than merely reporting them blocked: "
+    "check whether blockers cleared, resolve cross-session dependencies or routing "
+    "questions, and escalate genuine operator gates (never passively accept "
+    "'blocked'). For stale or all-milestone-complete projects, push linked sessions "
+    "to record milestones/evidence or close finished scope (status='done'/'paused') "
+    "without expanding scope or undoing operator-agreed bounds. Report ONLY what "
     "needs the operator's action, in a few short lines. Lead with ONE short "
     "sentence that fits a notification body (about 120 characters) — it is what "
     "the operator sees first — and put the details after it. If there is nothing "
@@ -1030,7 +1036,9 @@ def reconcile(
                             f"({pol.max_extra_per_day}/day)."
                         )
                         continue
-                    if len(kept) + taken >= MAX_WAKE_SCHEDULES:
+                    # The cap is on VISIBLE rows (the wake tool's own rule):
+                    # hidden internal timers must not crowd out her slots.
+                    if len(scheduled_rows(kept)) + taken >= MAX_WAKE_SCHEDULES:
                         notes.append("escalation request refused: the schedule list is full.")
                         continue
                     due, message, refusal = _parse_extra_due(request, now)
@@ -1354,7 +1362,7 @@ def consume_triggers(
         # check-in.
         return TriggerConsume(schedules=current, notes=[], changed=False, settle=token)
 
-    if len(current) >= MAX_WAKE_SCHEDULES:
+    if len(scheduled_rows(current)) >= MAX_WAKE_SCHEDULES:
         # Observable, not silent (design §3.2): the note is journaled and the
         # record stays pending — a later consume with room arms it.
         return TriggerConsume(
@@ -1406,15 +1414,35 @@ def settle_triggers(
 def _trigger_project_still_stale(root: Path, project_id: str) -> bool:
     """The AUTHORITATIVE staleness re-check at consume (design §2.2's belt).
 
-    ``projects.progress_is_stale`` is the rule; a missing/unreadable row
-    answers False — the instance is dropped, because the record is about a
-    project that no longer needs the check-in and an unreadable row is the
-    store's problem to repair, never a reason to wake. Never raises.
+    Mirrors ``project_staleness._is_stale``: returns False if the row is gone,
+    not stale, refreshed within the configured window, or a brand-new
+    empty-progress/unstamped row still inside its ``created_at`` grace period.
+    Never raises.
     """
     try:
-        from local_operator.projects import ProjectRegistry, progress_is_stale
+        from local_operator.projects import (
+            ProjectRegistry,
+            progress_asserted_within,
+            progress_is_stale,
+            stale_after_s,
+        )
 
-        return progress_is_stale(ProjectRegistry(root).get_project(project_id))
+        project = ProjectRegistry(root).get_project(project_id)
+        if project is None:
+            return False
+        now = time.time()
+        window = stale_after_s(root)
+        if not progress_is_stale(project, now=now, window=window):
+            return False
+        if progress_asserted_within(project, now=now, window=window):
+            return False
+        if (
+            (not project.progress or project.progress_updated_at is None)
+            and project.created_at > 0
+            and (now - project.created_at) <= window
+        ):
+            return False
+        return True
     except Exception:  # noqa: BLE001 — a verify failure drops the instance
         logger.debug("aida: could not re-verify project %s", project_id, exc_info=True)
         return False
@@ -1426,13 +1454,14 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
     Every rendered field is clipped (project names/titles are user data and a
     pathological one must not push the instruction out of the message), the
     sessions are summarised, and instances beyond the record's own cap are
-    one line — "and N more". The wake engine's ``MAX_WAKE_MESSAGE_CHARS``
-    bound is the hard stop; this stays well under it for the common case.
+    one line — "and N more". Enriched fields (``name``, milestone counts,
+    ``progress_snippet``, ``refreshed_age_s``, per-session ``busy``) are
+    rendered compactly so Aida can triage without redundant ``project op='show'``
+    loops, while legacy pending records lacking those keys degrade cleanly.
 
-    The contract text is the design's (§2.4 and §3): message, don't do — she
-    never writes a progress line on a session's behalf; one bounded resume is
-    allowed for a dead/stalled session; a project with no live session is
-    surfaced, not spawned.
+    The contract text enforces close-out before pushing (anti-scope-creep),
+    active unblocking, and "message, don't do" — she never writes a project
+    record on a session's behalf.
     """
     lines = [
         "Project check-in. These tracked projects have stale records (no progress "
@@ -1442,9 +1471,44 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
     for entry in list(instances)[:_TRIGGER_MESSAGE_MAX_INSTANCES]:
         payload = entry.get("payload")
         payload = payload if isinstance(payload, Mapping) else {}
-        name = _clip(str(payload.get("display_name") or entry.get("key") or "unknown"))
+        key = _clip(str(entry.get("key") or "unknown"), 60)
+        raw_name = str(payload.get("name") or "").strip()
+        raw_display = str(payload.get("display_name") or "").strip()
+        if raw_name:
+            clipped_name = _clip(raw_name, 60)
+            if raw_display and raw_display.casefold() != raw_name.casefold():
+                heading = f"{clipped_name} ({_clip(raw_display, 80)})"
+            else:
+                heading = clipped_name
+        elif raw_display:
+            heading = f'{key} — "{_clip(raw_display, 80)}"'
+        else:
+            heading = key
         status = _clip(str(payload.get("status") or "unknown"), 40)
+        meta_parts = [f"status {status}"]
+        m_done = payload.get("milestones_done")
+        m_total = payload.get("milestones_total")
+        if (
+            isinstance(m_done, int)
+            and not isinstance(m_done, bool)
+            and isinstance(m_total, int)
+            and not isinstance(m_total, bool)
+            and m_total > 0
+        ):
+            meta_parts.append(f"M {m_done}/{m_total}")
         age = _age_label(payload.get("progress_age_s"))
+        snippet = payload.get("progress_snippet")
+        if isinstance(snippet, str) and snippet.strip():
+            meta_parts.append(f'progress {age}: "{_clip(snippet, 80)}"')
+        else:
+            meta_parts.append(f"last progress {age}")
+        refreshed_age = payload.get("refreshed_age_s")
+        if (
+            not isinstance(refreshed_age, bool)
+            and isinstance(refreshed_age, (int, float))
+            and refreshed_age >= 0
+        ):
+            meta_parts.append(f"refreshed {_age_label(refreshed_age)}")
         sessions = payload.get("sessions")
         sessions = sessions if isinstance(sessions, list) else []
         parts: list[str] = []
@@ -1454,25 +1518,35 @@ def compose_trigger_message(instances: Sequence[Mapping[str, Any]], *, overflow:
             sid = _clip(str(session.get("id") or ""), 20)
             live = _clip(str(session.get("live") or "cold"), 12)
             idle = _age_label(session.get("last_activity_age_s"))
-            parts.append(f"{sid} ({live}, idle {idle})" if idle != "unknown" else f"{sid} ({live})")
+            tags = [live]
+            if live == "live" and session.get("busy") is True:
+                tags.append("busy")
+            if idle != "unknown":
+                tags.append(f"idle {idle}")
+            parts.append(f"{sid} ({', '.join(tags)})")
         if len(sessions) > 4:
             parts.append(f"+{len(sessions) - 4} more")
         where = ", ".join(parts) if parts else "none"
-        lines.append(
-            f"- {_clip(str(entry.get('key') or 'unknown'), 60)} — \"{name}\", "
-            f"status {status}, last progress {age}; linked sessions: {where}"
-        )
+        lines.append(f"- {heading} — {', '.join(meta_parts)}; linked sessions: {where}")
     if overflow > 0:
         lines.append(f"- and {overflow} more stale project(s).")
     lines.extend(
         [
             "",
-            "Wake to check in on them: message each linked session (or the project's "
-            "manager) asking for a status update and a `project` progress refresh — "
-            "do not update the records yourself. For a session that looks dead or "
-            "stalled, one bounded resume/restart attempt is allowed; if a project "
-            "has no live session at all, surface it to the operator with a "
-            "recommendation. Then reply briefly with what needs the operator's action.",
+            "Triage in order (do not update the records yourself):",
+            "1. Check close-out first (anti-scope-creep): if milestones (e.g. M N/N) "
+            "or progress notes show agreed scope is already done, message each linked "
+            "session to verify and close remaining milestones/evidence + status='done' "
+            "(or 'paused') without expanding scope or unraveling operator-agreed bounds.",
+            "2. Actively unblock: for stalled or circularly-blocked sessions, diagnose "
+            "what they wait on, check whether blockers cleared, resolve cross-session "
+            "dependencies/routing, or make one bounded resume/restart attempt (never "
+            "force-stop a wedged runtime), and ask for a status update and `project` "
+            "refresh.",
+            "3. Sessionless projects: surface to the operator with a recommendation "
+            "(close/archive vs resume).",
+            "4. Reply briefly with what you unblocked, what closed, and what needs "
+            "the operator's action.",
         ]
     )
     return "\n".join(lines)
@@ -1947,6 +2021,8 @@ async def _drain_tray_external(
     notes: list[str] = []
     entry = wake_store.read_entry(root, session_id)
     ids = _row_ids(entry)
+    # Visible rows only, as in ``reconcile``: internal timers hold no slot.
+    visible = len(wake_store.scheduled_rows((entry or {}).get("schedules") or ()))
     taken = 0
     # ACQUIRED OFF THE LOOP — `wakes.lock`'s own documented pattern for a lock
     # held across awaits (``WakeWriteLock``'s docstring; ``state.wake_lock``
@@ -1994,7 +2070,7 @@ async def _drain_tray_external(
                     f"({pol.max_extra_per_day}/day)."
                 )
                 continue
-            if len(ids) + taken >= MAX_WAKE_SCHEDULES:
+            if visible + taken >= MAX_WAKE_SCHEDULES:
                 notes.append("escalation request refused: the schedule list is full.")
                 continue
             due, message, refusal = _parse_extra_due(request, now)

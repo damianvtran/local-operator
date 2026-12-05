@@ -437,3 +437,42 @@ async def test_the_open_record_at_ten_thousand_jobs_fits_the_relay_cap(tmp_path,
     record, _, _ = await _open_record_bytes(tmp_path, monkeypatch, 10_000)
 
     assert record <= RELAY_RECORD_CAP, record
+
+
+def test_the_slim_row_keeps_the_subagent_composers_four_facts() -> None:
+    """Round 1, M2: the open snapshot dropped ``streaming``/``queued_steers``/
+    ``input_ready``/``paused`` while ``frontend.update`` deltas kept them
+    (``bound_delta_rows_in_place`` keeps every key), so a desktop child reader
+    read ``queued_steers: 0 / input_ready: false`` until the row's first delta.
+    The slim snapshot row and the delta row must agree on these keys."""
+    from local_operator.session.frontend_state import JobState
+
+    live = JobState(
+        id="job-live",
+        type="task",
+        label="worker",
+        status="running",
+        streaming=True,
+        queued_steers=2,
+        input_ready=True,
+        paused=False,
+    )
+    slim = module.slim_desktop_job_row(live.model_dump(mode="json"))
+    assert slim["streaming"] is True
+    assert slim["queued_steers"] == 2
+    assert slim["input_ready"] is True
+    # ``False`` is omitted on the wire (the app reads absent as false), ``0`` kept.
+    assert "paused" not in slim
+
+    delta = [_job_summary(live)]
+    bound_delta_rows_in_place(delta, roster_size=1)
+    composer_keys = {"streaming", "queued_steers", "input_ready", "paused"}
+    for key in composer_keys:
+        assert delta[0].get(key) == live.model_dump()[key]
+        # Snapshot and delta agree on every composer fact the app can observe.
+        assert slim.get(key, False if key != "queued_steers" else 0) == delta[0][key]
+
+    paused = live.model_copy(update={"streaming": False, "queued_steers": 0, "paused": True})
+    slim_paused = module.slim_desktop_job_row(paused.model_dump(mode="json"))
+    assert slim_paused["paused"] is True and slim_paused["queued_steers"] == 0
+    assert "streaming" not in slim_paused

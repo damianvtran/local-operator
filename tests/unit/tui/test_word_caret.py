@@ -326,18 +326,11 @@ async def test_losing_focus_flushes_a_held_escape() -> None:
 
 @pytest.mark.asyncio
 async def test_real_teardown_settles_a_held_escape_and_leaks_no_callback() -> None:
-    """Drive REAL teardown and pin what actually happens (code round 1, F3).
+    """Drive real removal of a focused editor, not a hand-called unmount.
 
-    An earlier version of this test called ``_on_unmount()`` by hand and
-    asserted the action was dropped. That pinned a path users never take: on a
-    real ``await editor.remove()`` the widget is blurred first, and
-    ``_on_blur`` FLUSHES before ``_on_unmount`` could drop. So a focused
-    composer being torn down runs its held escape, and ``_on_unmount`` is the
-    backstop for the unfocused case rather than the usual path.
-
-    What matters either way is the invariant this asserts: teardown always
-    settles the slot, so no ``call_later`` callback can survive into a widget
-    that is gone.
+    Either blur or the already queued handler can settle the held escape.
+    Teardown must leave it run exactly once with nothing pending, regardless
+    of which handler wins.
     """
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
@@ -348,22 +341,16 @@ async def test_real_teardown_settles_a_held_escape_and_leaks_no_callback() -> No
         editor._defer_escape(lambda: fired.append("escape"))
         assert editor._pending_escape is not None, "the escape is held"
 
-        await editor.remove()
-        # Wait on the REAL unmount conditions, not on a handful of pauses.
-        # ``_settle`` of 5 turns was enough on an idle box and lost under CI
-        # load (#463): a CSS refresh timer then restyled the removed editor
-        # (``KeyError: text-area--gutter``) on the way out of ``run_test``.
-        for _ in range(80):
-            if not editor.is_attached and editor._pending_escape is None:
-                break
-            await pilot.pause()
-        else:
-            raise AssertionError(
-                f"teardown never settled (attached={editor.is_attached}, "
-                f"pending={editor._pending_escape is not None})"
-            )
+        # Removal clears component styles before the compositor forgets the
+        # editor. Batch the layout invalidation with removal so a refresh timer
+        # cannot paint that stale entry (KeyError: text-area--gutter).
+        with app.batch_update():
+            await editor.remove()
+            app.screen.refresh(layout=True)
+        await pilot.pause()
 
-        assert fired == ["escape"], "blur wins the race and flushes"
+        assert not editor.is_attached
+        assert fired == ["escape"], "the held escape runs exactly once"
         assert editor._pending_escape is None, "nothing is left pending"
 
 

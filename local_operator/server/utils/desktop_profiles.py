@@ -76,6 +76,8 @@ def profile_detail(
         ),
         "tools": list(metadata.tools) if metadata.tools is not None else None,
         "effort": metadata.effort,
+        "suggested_model": metadata.suggested_model or None,
+        "suggested_effort": metadata.suggested_effort or None,
         "delegate": metadata.may_delegate,
         # The class, in the EFFECTIVE spelling (absence reads reactive): the
         # route accepts ``action_class`` on write and ``divergent_fields`` can
@@ -173,7 +175,10 @@ def team_effective(
     2026-10-16: 0.06-0.69 s per uncached model, then 0.0000-0.0002 s with the
     network blocked). The route runs it on a worker thread for that reason.
     """
-    from local_operator.harness.subagent import resolve_member_model
+    from local_operator.harness.subagent import (
+        qualify_member_suggestion,
+        resolve_member_model,
+    )
 
     # Freeze one language for all members without mutating the TUI's locale.
     locale = resolve_language() if locale is None else locale
@@ -201,12 +206,14 @@ def team_effective(
             slot_role = role
             role = str(sub.manager)
         try:
-            resolution = resolve_member_model(
-                role,
-                roster=team,
-                slot_kind=slot_kind,
-                slot_role=slot_role,
-                agent_registry=agents,
+            resolution = qualify_member_suggestion(
+                resolve_member_model(
+                    role,
+                    roster=team,
+                    slot_kind=slot_kind,
+                    slot_role=slot_role,
+                    agent_registry=agents,
+                )
             )
         except Exception as exc:  # noqa: BLE001 — reported, never raised
             # Exception prose may contain English or private configuration. Log
@@ -286,6 +293,24 @@ def _effective_member(
         "available": reason is None,
         "reason": "" if envelope is None else envelope["text"],
     }
+    if resolution is not None and (status := getattr(resolution, "suggestion_status", "")):
+        entry["suggestion_status"] = status
+        if resolution.suggestion_spec is not None:
+            # Existing desktop builds have closed source enums. Keep those
+            # values valid and add the precise provenance without sending an
+            # unknown value through their i18n source lookup.
+            spec = resolution.suggestion_spec
+            entry["model"] = {
+                "value": f"{spec.provider}/{spec.model_id}",
+                "source": "session",
+                "selection_source": "role_suggestion",
+            }
+            if resolution.effort_source == "role_suggestion":
+                entry["effort"].update(source="model_default", selection_source="role_suggestion")
+            entry["effort"]["value"] = (
+                _clamped_effort(spec, requested) if requested is not None else spec.reasoning_effort
+            )
+            return entry
     if envelope is not None:
         entry["reason_message"] = envelope
     if reason is not None or resolution is None or resolution.selector is None:

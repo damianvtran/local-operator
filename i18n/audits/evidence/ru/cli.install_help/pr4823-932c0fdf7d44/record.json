@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "audit_id": "pr4823-932c0fdf7d44",
+  "audit_kind": "evidence binding of the PR #4823 independent audit; no new verdict",
+  "locale": "ru",
+  "namespace": "cli.install_help",
+  "status": "passed",
+  "verdict": "passed",
+  "pr": "damianvtran/local-operator#4823",
+  "why": "The initial PR #4823 audit row in i18n/audit-history/ru/cli.install_help.json carried no 'Evidence: <path>' pointer for tests/unit/i18n/test_audit_input_manifests.py::_superseded to parse. Without a parsable pointer to a committed record binding string source_sha256 and target_sha256 hashes, the historical cg1 byte pin kept governing this namespace and failed on the 6 added keys. This record moves the pin to the already-passed independent audit; it is not a new audit or verdict.",
+  "binds": [
+    {
+      "ledger_shard": "i18n/audit-history/ru/cli.install_help.json",
+      "prior_history_sha256": "dc8232badea0d477c9b890014a730ffbd10e0655a6316c94b92454e365061449",
+      "committed_at": "f6da0c3e2518",
+      "audited_worktree_rev": "ecb6a96d9e35",
+      "translator_session": "f9dadb87a728",
+      "auditor_session": "932c0fdf7d44",
+      "model": "google-vertex/gemini-4-neon",
+      "date": "2026-12-04",
+      "findings": 0,
+      "unresolved_blocker_major": 0,
+      "minor": 0,
+      "nit": 0
+    }
+  ],
+  "verification": "Recomputed at e104c65e6e67 from the shipped files via local_operator.i18n.catalogues.catalogue_sha256. Both source_sha256 and target_sha256 match the already-passed audit row (session 932c0fdf7d44) byte for byte. All 5 pre-existing keys are byte-identical to merge-base 99ed33a1c391; the 6 added keys (check, force, generation, no_services, repair, rollback) match the audited catalogue unchanged.",
+  "source_sha256": "1a15fad60551b0db6c86a4771292b97a87d0552e367794c8640c48d1207a1003",
+  "target_sha256": "96c8744a21b39cd3c6624f871d91b6bfdbac614b5049c9621225c5f998730f1a",
+  "input_paths": {
+    "en": "local_operator/i18n/catalogues/en/cli.install_help.json",
+    "target": "local_operator/i18n/catalogues/ru/cli.install_help.json"
+  }
+}

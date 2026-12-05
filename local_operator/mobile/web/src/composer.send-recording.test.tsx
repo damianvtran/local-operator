@@ -189,12 +189,19 @@ describe("slot B while recording", () => {
 		expect(sendRecordingDisc().disabled).toBe(false);
 	});
 
-	it("is Send recording, never Stop, while a turn runs (a tap aimed at it must not interrupt the agent)", async () => {
+	it("keeps Send recording in slot B and can stop the turn without stopping the take", async () => {
 		renderComposer(true);
 		expect(roles()).toEqual(["stop"]);
-		await startRecording();
-		expect(roles()).toEqual(["send-recording"]);
-		expect(screen.queryByRole("button", { name: "stop" })).toBeNull();
+		const recorder = await startRecording();
+		expect(roles()).toEqual(["stop", "send-recording"]);
+		const send = sendRecordingDisc();
+		await act(async () => { fireEvent.click(screen.getByRole("button", { name: "stop" })); });
+		expect(mockedSendCommand).toHaveBeenCalledExactlyOnceWith("p1", { op: "abort" });
+		expect(recorder.state).toBe("recording");
+		expect(mockedTranscribe).not.toHaveBeenCalled();
+		expect(sendRecordingDisc()).toBe(send);
+		expect(send.disabled).toBe(false);
+		expect(roles()).toEqual(["stopping", "send-recording"]);
 	});
 
 	it("goes back to the ordinary role when the take is cancelled", async () => {
@@ -256,7 +263,7 @@ describe("Send recording: stop, transcribe and submit in one press", () => {
 
 		fireEvent.click(sendRecordingDisc());
 
-		await waitFor(() => expect(roles()).toEqual(["send-recording-busy"]));
+		await waitFor(() => expect(roles()).toEqual(["stop", "send-recording-busy"]));
 		const disc = screen.getByRole("button", { name: "send recording" });
 		expect(disc.getAttribute("aria-busy")).toBe("true");
 		/* A second tap is a no-op: one transcription request, no abort, no send, and
@@ -265,14 +272,19 @@ describe("Send recording: stop, transcribe and submit in one press", () => {
 		fireEvent.click(disc);
 		expect(mockedTranscribe).toHaveBeenCalledOnce();
 		expect((mockedTranscribe.mock.calls[0]![1] as { signal: AbortSignal }).signal.aborted).toBe(false);
-		expect(roles()).toEqual(["send-recording-busy"]);
+		expect(roles()).toEqual(["stop", "send-recording-busy"]);
 		expect(mockedSendCommand).not.toHaveBeenCalled();
 		/* The mic is the one spinner and cannot start a second take. */
 		expect((screen.getByRole("button", { name: "transcribing" }) as HTMLButtonElement).disabled).toBe(true);
 
+		// The separate Stop must not cancel or replace the in-flight transcription.
+		await act(async () => { fireEvent.click(screen.getByRole("button", { name: "stop" })); });
+		expect(mockedSendCommand).toHaveBeenCalledExactlyOnceWith("p1", { op: "abort" });
+		expect((mockedTranscribe.mock.calls[0]![1] as { signal: AbortSignal }).signal.aborted).toBe(false);
+		expect(roles()).toEqual(["stopping", "send-recording-busy"]);
 		await act(async () => held.resolve(transcript("go")));
-		await waitFor(() => expect(mockedSendCommand).toHaveBeenCalledOnce());
-		/* No Stop between the send and its settle: the slot goes busy -> connecting -> steer/stop. */
+		await waitFor(() => expect(mockedSendCommand).toHaveBeenCalledTimes(2));
+		expect(mockedSendCommand.mock.lastCall?.[1]).toMatchObject({ op: "steer", text: "go" });
 		await waitFor(() => expect(roles()).not.toContain("send-recording-busy"));
 	});
 

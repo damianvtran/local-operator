@@ -315,6 +315,28 @@ async def test_401_re_resolves_once_then_degrades_to_link_only(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
+async def test_gitea_401_rejected_message_names_tea(tmp_path: Path, monkeypatch) -> None:
+    from local_operator.code_requests.adapters import gitea
+
+    gitea_ref = parse_any("https://codeberg.org/o/r/pulls/3")
+    assert gitea_ref is not None
+
+    def fake_resolve(host, forge, *, home=None, config_dir=None, fresh=False):
+        return code_credentials.Token(host=host, forge=forge, value="tok", source="tea")
+
+    async def unauthorized(ref, validators, token, *, stored=None, client=None):
+        raise base.ForgeHTTPError("unauthorized", "summary", 401)
+
+    monkeypatch.setattr(service, "resolve", fake_resolve)
+    monkeypatch.setattr(gitea.ADAPTER, "fetch", unauthorized)
+    await service.refresh_keys(tmp_path, [gitea_ref])
+    view = service.view_for_ref(tmp_path, gitea_ref)
+    assert view is not None and view["link_only"] is True
+    assert "sign in again with tea" in str(view["link_only_reason"])
+    assert view["fetch_state"] == "unauthenticated"
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_borrowed_login_names_its_lender(tmp_path: Path, monkeypatch) -> None:
     """A mesh node's 401 on a BROKERED token: the sign-in lives on the lender,
     so the row says so instead of "sign in again with gh/glab" here."""
@@ -883,21 +905,50 @@ async def test_a_long_comments_verdict_survives_a_304_rebuild(tmp_path: Path, mo
 
 
 def test_link_only_hints_name_the_right_cli_per_forge() -> None:
-    """X3: gh for GitHub, glab for GitLab, and nothing CLI-specific for
-    detect-and-link-only forges (Codeberg used to say 'sign in with gh')."""
+    """X3: gh for GitHub, glab for GitLab, tea for Gitea/Forgejo/Codeberg,
+    and nothing CLI-specific for detect-and-link-only forges."""
     assert "gh CLI" in service.link_only_hint({"forge": "github", "host": "github.com"})
     assert "gh auth login --hostname ghe.corp" in service.link_only_hint(
         {"forge": "github", "host": "ghe.corp"}
     )
     assert "glab CLI" in service.link_only_hint({"forge": "gitlab", "host": "gitlab.com"})
     codeberg = service.link_only_hint({"forge": "gitea", "host": "codeberg.org"})
-    assert "gh" not in codeberg and "glab" not in codeberg
-    assert "isn't tracked yet" in codeberg
+    assert "tea CLI" in codeberg and "gh" not in codeberg and "glab" not in codeberg
+    assert codeberg == "Link only — sign in with the tea CLI to track this one."
+    gitea_com = service.link_only_hint({"forge": "gitea", "host": "gitea.com"})
+    assert gitea_com == "Link only — sign in with the tea CLI to track this one."
+    self_hosted = service.link_only_hint({"forge": "gitea", "host": "git.corp.example"})
+    assert "tea login add --url https://git.corp.example" in self_hosted
+    bitbucket = service.link_only_hint({"forge": "bitbucket", "host": "bitbucket.org"})
+    assert "gh" not in bitbucket and "glab" not in bitbucket and "tea" not in bitbucket
+    assert "isn't tracked yet" in bitbucket
     unknown = service.link_only_hint(None)
     assert "isn't tracked yet" in unknown
 
 
 def test_the_wire_row_carries_the_hint() -> None:
+    raw = {
+        "key": "bitbucket.org/o/r#3",
+        "ref": {
+            "key": "bitbucket.org/o/r#3",
+            "forge": "bitbucket",
+            "host": "bitbucket.org",
+            "project": "o/r",
+            "number": 3,
+            "url": "https://bitbucket.org/o/r/pull-requests/3",
+            "full": False,
+            "reason": "Bitbucket is detect-and-link: the link opens, no state is fetched",
+        },
+        "relation": "mentioned",
+        "relations": ["mentioned"],
+    }
+    row = service.view_row(raw, None)
+    assert row["link_only"] is True
+    assert row["link_only_hint"] == "Link only — this host isn't tracked yet."
+    assert row["fetch_state"] == "untracked"
+
+
+def test_view_row_merges_a_populated_gitea_cache_entry() -> None:
     raw = {
         "key": "codeberg.org/o/r#3",
         "ref": {
@@ -907,16 +958,48 @@ def test_the_wire_row_carries_the_hint() -> None:
             "project": "o/r",
             "number": 3,
             "url": "https://codeberg.org/o/r/pulls/3",
-            "full": False,
-            "reason": "Gitea/Forgejo is detect-and-link: the link opens, no state is fetched",
+            "full": True,
         },
-        "relation": "mentioned",
-        "relations": ["mentioned"],
+        "relation": "opened",
+        "relations": ["opened"],
     }
-    row = service.view_row(raw, None)
-    assert row["link_only"] is True
-    assert row["link_only_hint"] == "Link only — this host isn't tracked yet."
-    assert row["fetch_state"] == "untracked"
+    entry = {
+        "pieces": {"summary": {"title": "feat: gitea support"}},
+        "summary": {
+            "state": "open",
+            "draft": False,
+            "title": "feat: gitea support",
+            "head_sha": "deadbeef1234",
+            "head_ref": "feat/gitea",
+            "base_ref": "main",
+            "author": "alice",
+            "created_at": 1700000000.0,
+            "updated_at": 1700001000.0,
+        },
+        "ci": {
+            "status": "success",
+            "passed": 2,
+            "failed": 0,
+            "skipped": 0,
+            "neutral": 0,
+            "pending": 0,
+            "total": 2,
+            "url": "https://codeberg.org/o/r/pulls/3",
+        },
+        "lanes": [{"lane": "agent", "state": "clean", "round": 1}],
+        "comments_total": 3,
+        "fetched_at": 1700001001.0,
+        "stale": False,
+        "refresh_error": None,
+    }
+    row = service.view_row(raw, entry)
+    assert row["link_only"] is False
+    assert row["fetch_state"] == "ready"
+    assert row["forge"] == "gitea"
+    assert row["summary"]["title"] == "feat: gitea support"
+    assert row["summary"]["ci"]["status"] == "success"
+    assert row["summary"]["comments"] == 3
+    assert row["lanes"] == [{"lane": "agent", "state": "clean", "round": 1}]
 
 
 # ---------------------------------------------------------------------------
@@ -1197,14 +1280,26 @@ async def test_show_never_fetched_carries_cooling_and_hint(tmp_path: Path) -> No
     assert view["link_only_hint"] == "Link only — sign in with the gh CLI to track this one."
     assert view["fetch_state"] == "cooling"
 
-    gitea = parse_any("https://codeberg.org/o/r/pulls/3")
-    assert gitea is not None
-    plain = await service.show(tmp_path, gitea)
+    bitbucket = parse_any("https://bitbucket.org/o/r/pull-requests/3")
+    assert bitbucket is not None
+    plain = await service.show(tmp_path, bitbucket)
     assert plain["link_only"] is True
     assert "cooling_until" not in plain
     assert plain["link_only_hint"] == "Link only — this host isn't tracked yet."
     assert "detect-and-link" in str(plain["link_only_reason"])
     assert plain["fetch_state"] == "untracked"
+
+    codeberg = parse_any("https://codeberg.org/o/r/pulls/3")
+    assert codeberg is not None
+    cache.note_rate_limited("codeberg.org", retry_after=120.0)
+    try:
+        cooled = await service.show(tmp_path, codeberg)
+    finally:
+        cache._reset_for_tests()
+    assert cooled["link_only"] is True
+    assert isinstance(cooled["cooling_until"], float)
+    assert cooled["link_only_hint"] == "Link only — sign in with the tea CLI to track this one."
+    assert cooled["fetch_state"] == "cooling"
 
 
 @pytest.mark.asyncio
@@ -1720,3 +1815,259 @@ def test_touch_index_is_strictly_monotone_inside_one_millisecond(
     # The client's currency is the revision in ms (route ``_revision``): it
     # must move too, or the frame dedupe swallows the second touch.
     assert int(second * 1000) > int(first * 1000)
+
+
+# ---------------------------------------------------------------------------
+# body_excerpt projection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", [None, "", "   \n\t  ", 123, ["text"], {"body": "x"}])
+def test_body_excerpt_returns_none_for_non_string_or_blank(raw: Any) -> None:
+    assert service._body_excerpt(raw) is None
+
+
+def test_body_excerpt_strips_html_comments_and_comment_only_becomes_none() -> None:
+    only_comments = "<!-- PR template\nmultiline instructions\n-->\n  <!-- another -->  "
+    assert service._body_excerpt(only_comments) is None
+
+    with_template = (
+        "<!-- Describe your changes below.\nDo not leave blank. -->\n"
+        "Fixes the reconnect backoff timer.\n"
+        "<!-- Checklist follows -->"
+    )
+    assert service._body_excerpt(with_template) == "Fixes the reconnect backoff timer."
+
+
+def test_body_excerpt_strips_fenced_code_blocks_images_and_html_tags() -> None:
+    raw = (
+        "Adds retry jitter.\n\n"
+        "```python\n"
+        "def backoff(n):\n"
+        "    return 2 ** n\n"
+        "```\n\n"
+        "~~~bash\n"
+        "echo ignored\n"
+        "~~~\n\n"
+        "![screenshot](https://example.com/screen.png)\n"
+        "[![badge](https://example.com/ci.svg)](https://example.com/builds/1)\n"
+        "<details><summary>Logs</summary><br/>See attached output.</details>\n"
+    )
+    assert service._body_excerpt(raw) == "Adds retry jitter. Logs See attached output."
+
+
+def test_body_excerpt_unwraps_links_and_cleans_markdown_syntax() -> None:
+    raw = (
+        "## Summary\n"
+        "> > Quoted **important** context with __emphasis__ and ~~old~~ `body_excerpt`\n"
+        "- [x] Ship [the docs](https://example.com/docs)\n"
+        "- [ ] Follow up on #1234\n"
+        "* Bullet star\n"
+        "- Bullet dash\n"
+        "+ Bullet plus\n"
+        "1. Numbered step\n"
+    )
+    assert service._body_excerpt(raw) == (
+        "Summary Quoted important context with emphasis and old body_excerpt "
+        "Ship the docs Follow up on #1234 Bullet star Bullet dash Bullet plus Numbered step"
+    )
+
+
+def test_body_excerpt_collapses_whitespace_and_respects_exact_boundary() -> None:
+    exact = "a" * 320
+    assert service._body_excerpt(f"  \n\t{exact}\n  ") == exact
+
+    # 321 chars across words truncates at the last word boundary <= 319 and
+    # strips trailing punctuation before appending U+2026.
+    words = " ".join(f"word{i:03d}" for i in range(60))
+    assert len(words) > 320
+    excerpt = service._body_excerpt(words)
+    assert excerpt is not None
+    assert excerpt.endswith("\u2026")
+    assert len(excerpt) <= 320
+    # Must not cut mid-word: the token before "…" is a full wordNNN.
+    assert excerpt[:-1].split()[-1].startswith("word")
+    assert len(excerpt[:-1].split()[-1]) == 7
+
+    # Trailing punctuation before the word boundary is stripped before "…".
+    punct = ("alpha beta, " * 30).strip()
+    punct_excerpt = service._body_excerpt(punct, max_chars=25)
+    assert punct_excerpt is not None
+    assert len(punct_excerpt) <= 25
+    assert punct_excerpt.endswith("\u2026")
+    assert not punct_excerpt[:-1].endswith((",", " "))
+
+
+def test_body_excerpt_hard_cuts_single_giant_token_safely() -> None:
+    giant = "x" * 500
+    excerpt = service._body_excerpt(giant)
+    assert excerpt is not None
+    assert len(excerpt) == 320
+    assert excerpt == ("x" * 319) + "\u2026"
+
+    # A tiny prefix followed by a giant token also hard-cuts instead of
+    # collapsing to a 2-character excerpt.
+    prefixed = "hi " + ("y" * 500)
+    prefixed_excerpt = service._body_excerpt(prefixed)
+    assert prefixed_excerpt is not None
+    assert len(prefixed_excerpt) == 320
+    assert prefixed_excerpt.startswith("hi yyy")
+    assert prefixed_excerpt.endswith("\u2026")
+
+
+def test_view_row_projects_body_excerpt_without_leaking_raw_body() -> None:
+    raw_body = (
+        "<!-- template -->\n"
+        "## What changed\n"
+        "Project `body_excerpt` from cached [PR bodies](https://example.com/pr).\n"
+    )
+    entry = _entry(
+        summary={
+            "state": "open",
+            "draft": False,
+            "title": "Add excerpt",
+            "head_sha": "a" * 12,
+            "head_ref": "feat/excerpt",
+            "base_ref": "main",
+            "author": "octocat",
+            "created_at": 1759366800.0,
+            "updated_at": 1759366900.0,
+            "body": raw_body,
+        }
+    )
+    row = service.view_row(ROW, entry)
+    assert row["summary"] is not None
+    assert row["summary"]["body_excerpt"] == (
+        "What changed Project body_excerpt from cached PR bodies."
+    )
+    assert "body" not in row["summary"]
+
+    # Absent or empty body projects body_excerpt=None and still omits raw body.
+    for body_case in ({}, {"body": ""}, {"body": "<!-- only comment -->"}):
+        minimal = _entry(summary={"state": "open", "head_sha": "a" * 12, **body_case})
+        empty_row = service.view_row(ROW, minimal)
+        assert empty_row["summary"] is not None
+        assert empty_row["summary"]["body_excerpt"] is None
+        assert "body" not in empty_row["summary"]
+
+
+@pytest.mark.parametrize(
+    ("label", "payload", "expected"),
+    [
+        ("backticks-120k", "`" * 120_000, None),
+        ("unclosed-html-comments", "<!-- " * 25_000, None),
+        ("unclosed-md-images", "![alt" * 25_000, "bounded"),
+        ("unclosed-md-links", "[text" * 25_000, "bounded"),
+        ("unclosed-link-parens", "[a](" * 30_000, "bounded"),
+        ("unclosed-html-tags", "<div " * 25_000, "bounded"),
+        ("unclosed-link-parens-with-tail", ("[a](" * 30_000) + ")", "bounded"),
+        ("unclosed-links-with-tail", ("[text" * 25_000) + "](https://example.com)", "bounded"),
+        ("thematic-break-nonmatch", ("-" * 120_000) + "a", "bounded"),
+    ],
+)
+def test_body_excerpt_adversarial_inputs_run_in_linear_time(
+    label: str, payload: str, expected: str | None
+) -> None:
+    """R1-1 / Q1: untrusted >100 KB adversarial PR bodies must never trigger ReDoS."""
+    start = time.perf_counter()
+    result = service._body_excerpt(payload)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5, f"{label} took {elapsed:.3f}s (expected linear < 0.5s)"
+    if expected is None:
+        assert result is None
+    else:
+        assert isinstance(result, str)
+        assert len(result) <= service.BODY_EXCERPT_MAX_CHARS
+
+
+def test_body_excerpt_preserves_prose_after_large_template_comment() -> None:
+    """A 150 KB HTML comment template before real prose must not truncate the prose away."""
+    raw = f"<!-- {'template instructions ' * 7_000}-->\nFixes the reconnect loop."
+    start = time.perf_counter()
+    result = service._body_excerpt(raw)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5
+    assert result == "Fixes the reconnect loop."
+
+
+def test_body_excerpt_commonmark_fences_preserve_intervening_prose_and_inline_spans() -> None:
+    """R1-2 / Q2: literal triple backticks inside a code block must not close it early,
+    inline triple-backtick spans must survive, and longer fences must hold shorter ones."""
+    raw = (
+        "Intro prose.\n\n"
+        "```python\n"
+        's = "```"\n'
+        "print(s)\n"
+        "```\n\n"
+        "Important prose between two code blocks.\n\n"
+        "```python\n"
+        "second_block()\n"
+        "```\n\n"
+        "````markdown\n"
+        "```python\n"
+        "nested_fence_example()\n"
+        "```\n"
+        "````\n\n"
+        "Inline ```code span``` stays visible.\n"
+        "```leading-inline``` also stays visible.\n"
+    )
+    assert service._body_excerpt(raw) == (
+        "Intro prose. Important prose between two code blocks. "
+        "Inline code span stays visible. leading-inline also stays visible."
+    )
+
+
+def test_body_excerpt_discards_unclosed_comments_and_unclosed_fences() -> None:
+    """R1-1 / R1-2 / Q2: unclosed comments and unclosed code fences discard cleanly to EOF."""
+    assert service._body_excerpt("Lead summary.\n<!-- unclosed template\nsecret") == "Lead summary."
+    assert service._body_excerpt("<!-- unclosed comment only") is None
+
+    assert service._body_excerpt("Before fence.\n```python\nleaked_code()\n") == "Before fence."
+    assert service._body_excerpt("~~~bash\nunclosed tilde fence\n") is None
+
+
+def test_body_excerpt_unwraps_links_with_balanced_parentheses() -> None:
+    """Q2: Wikipedia-style balanced parentheses inside URLs must not leave a stray ')'."""
+    raw = (
+        "See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) and "
+        "[Nested](https://example.com/a_(b_(c))) plus "
+        "[![badge](https://example.com/ci_(v1).svg)](https://example.com/runs/1_(final))."
+    )
+    assert service._body_excerpt(raw) == "See Foo and Nested plus ."
+
+
+def test_body_excerpt_strips_horizontal_rules() -> None:
+    """R1-3: standalone thematic break lines (---, ***, ___) must not leak stray punctuation."""
+    raw = (
+        "First section.\n"
+        "---\n"
+        "Second section.\n"
+        "  * * *  \n"
+        "Third section.\n"
+        "___\n"
+        "> ---\n"
+        "Inline a --- b stays.\n"
+    )
+    assert (
+        service._body_excerpt(raw)
+        == "First section. Second section. Third section. Inline a --- b stays."
+    )
+    assert service._body_excerpt("---\n***\n___\n") is None
+
+
+def test_body_excerpt_max_chars_and_all_punctuation_edges() -> None:
+    """R1-4: cover max_chars <= 0, max_chars == 1, and all-punctuation truncation fallback."""
+    assert service._body_excerpt("hello world", max_chars=0) is None
+    assert service._body_excerpt("hello world", max_chars=-5) is None
+    assert service._body_excerpt("hello world", max_chars=1) == "\u2026"
+    assert service._body_excerpt("a", max_chars=1) == "a"
+
+    # When rstrip(_TRAILING_PUNCT) empties the candidate prefix, fall back to
+    # the hard slice so we never emit a bare ellipsis for non-empty text.
+    punct_words = service._body_excerpt(",,,, ,,,, ,,,,", max_chars=8)
+    assert punct_words == ",,,, ,,\u2026"
+    assert len(punct_words) == 8
+
+    punct_solid = service._body_excerpt("..........", max_chars=5)
+    assert punct_solid == "....\u2026"
+    assert len(punct_solid) == 5

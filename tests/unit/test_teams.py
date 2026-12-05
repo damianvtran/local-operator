@@ -306,6 +306,26 @@ def test_manager_preamble_states_the_projects_tracking_duty(registry: TeamRegist
     ) in team.manager_preamble()
 
 
+def test_manager_preamble_keeps_block_classification_without_a_status_footer(
+    registry: TeamRegistry,
+) -> None:
+    team = registry.create_team(
+        TeamEditFields(name="gated", manager="manager", members=[TeamMember(role="coder")])
+    )
+    brief = team.manager_preamble()
+    assert "status on material deltas." in brief
+    assert "Operator-gated" not in brief
+    for rule in (
+        "`operator:`, `external:` or `deliberate:`",
+        "external waits still record who to chase and when/how",
+        "deliberate holds still record why work was not started",
+        "ask once now if you hold `ask`",
+        "otherwise state the question and your recommendation in your first closing on that gate",
+        "Never proceed past required approval",
+    ):
+        assert rule in brief
+
+
 def test_the_two_manager_prompts_agree_on_the_projects_duty(registry: TeamRegistry) -> None:
     """The duty is stated twice BY DESIGN (the seed §V2.G.1, the team preamble
     §V2.G.2) and the two populations are not fully disjoint — a

@@ -19,11 +19,15 @@ compatibility question -- as long as no field annotation references ``dict``.
 """
 
 import ast
+import re
 from pathlib import Path
 from typing import Iterator, Set
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "local_operator"
 SHADOWABLE_BUILTINS = frozenset({"dict", "list", "set", "tuple", "type", "frozenset"})
+#: Sound prefilter: a class can only shadow one of SHADOWABLE_BUILTINS if the
+#: file defines a `def`/`async def` with that exact name.
+_SHADOW_DEF_RE = re.compile(r"\bdef\s+(?:" + "|".join(sorted(SHADOWABLE_BUILTINS)) + r")\b")
 
 
 def _is_pydantic_model(node: ast.ClassDef) -> bool:
@@ -74,7 +78,10 @@ def _annotation_names(annotation: ast.expr) -> Set[str]:
 
 def _models(path: Path) -> Iterator[ast.ClassDef]:
     """Yield every Pydantic-model class defined in a source file."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    source = path.read_text(encoding="utf-8")
+    if not _SHADOW_DEF_RE.search(source):
+        return
+    tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and _is_pydantic_model(node):
             yield node

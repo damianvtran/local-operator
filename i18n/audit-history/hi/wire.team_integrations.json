@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "wire.team_integrations",
-  "history_sha256": "d11939e56653487c23ee928eb8514577bee7f762f523c709272fce3799772def",
+  "history_sha256": "24d724496041e5ffaff1d34e804a5f45ba13c41fbc87dfd619d561152f68c418",
   "entries": [
     {
       "locale": "hi",
@@ -31,6 +31,52 @@
       },
       "status": "passed",
       "note": "Independent catalogue-only pass: 22/22 keys, exact placeholder parity, actual ICU render_message samples preserve all parameter values; no plural/select branches (CLDR N/A), no manual bidi controls. Three labels fit maxCells=24 using rich.cells.cell_len; Urdu publish label is exactly 24 cells. copy_scan.py: 8 files, 164 candidates, 0 findings (scanner filters some placeholder-bearing strings; all 176 values reviewed separately). English, French, Spanish, Simplified Chinese, Russian, Vietnamese, Urdu and Hindi reviewed against glossary and locale guides. Rendered frame, real UI wrapping, pseudo-layout, RTL shaping/mirroring and real-server E2E UNAVAILABLE in authorized LIGHT lane; this pass does not certify them. Separate C1 MAJOR in approval assembly: create_hook card omits destination channels even when supplied in AskCopy; reproduced locally and reported to manager. C1 is not a translation defect and is NOT waived by these passed catalogue receipts. PR must not be represented as copy-clean until corrected."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "0dc029554b5cb6128634b10ead733d06b5dfb4dd9309f0590025635d0b4cfc89",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt (Hindi): ONE new key, wire.team_integrations.scope.chat_history, added to the 22-key namespace at English head fe5f8329a605 (en source sha256 0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3); the 22 previously audited values are byte-identical to the last passed receipt's target and were not retranslated. The new English value changed the namespace source hash, so the prior passed row is stale and hi must not be treated as carrying an audited wire.team_integrations until an independent i18n-auditor appends a passed receipt against this source hash. Plain-words scope explanation for the read-only chat:history permission (read recent messages in its channels; read-only; cannot post). Glossary i18n/glossary.md and i18n/style-guides/hi.md; 'channel' and 'message' terms match the namespace's existing ask.details.channels / scope.chat_write values. No placeholders, no plural/select branches, no manual bidi controls. Consent-surface copy: the 'cannot post' meaning needs independent semantic audit. No rendered, pseudo, RTL-visual or native-speaker audit claimed."
+    },
+    {
+      "locale": "hi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "0894db13d92aa807ce0ef634781d4805493c15e9406d8ea6262692ef1ef7ddf3",
+      "target_sha256": "0dc029554b5cb6128634b10ead733d06b5dfb4dd9309f0590025635d0b4cfc89",
+      "context_sha256": "5583ad6c01dcaddca4412cf8d14d0626b180b0c31a69c86438de1584d7ae8a53",
+      "translator": {
+        "agent": "minervadev coder (chat:history scope slice; translated the one new key wire.team_integrations.scope.chat_history), session 574296587547; same agent authored the English source",
+        "session": "574296587547",
+        "model": "anthropic/claude-fable-5-1",
+        "fallback": "none observed",
+        "date": "2026-11-30"
+      },
+      "auditor": {
+        "agent": "reviewer (acting i18n auditor; roster has no i18n-auditor)",
+        "session": "0d861b73abe5",
+        "model": "anthropic/claude-opus-5-5",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "note": "Independent audit of new key scope.chat_history: accurate, केवल पढ़ने के लिए / पोस्ट नहीं कर सकता keeps consent meaning; masculine agrees with hi corpus usage of ऐप; terms match namespace. No findings."
     }
   ]
 }

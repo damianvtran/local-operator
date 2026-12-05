@@ -39,6 +39,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 
+from local_operator.harness.types import ModelSpec
 from local_operator.providers.bedrock import auth as bauth
 from local_operator.providers.bedrock import connection as bconn
 from local_operator.providers.bedrock import errors as berrors
@@ -46,6 +47,7 @@ from local_operator.providers.clients import (
     STREAM_READ_TIMEOUT_S,
     USAGE_FILL_EVENT,
     AnthropicClient,
+    _claude_rejects_assistant_prefill,
     _encode_json_body,
 )
 
@@ -246,6 +248,25 @@ class BedrockAnthropicClient(AnthropicClient):
             return
         async for event in super().stream(request, api_key, oauth_access):
             yield event
+
+    def _rejects_assistant_prefill(self, model: ModelSpec) -> bool:
+        from local_operator.model.registry import bedrock_anthropic_id
+
+        if (
+            model.provider != "bedrock"
+            or self._region is None
+            or bconn.runtime_base(self._region)
+            != f"https://bedrock-runtime.{self._region}.amazonaws.com"
+        ):
+            return False
+        # Some application profiles only expose Claude's family through the
+        # discovered foundation IDs. An opaque ARN alone proves nothing.
+        identities = (model.bedrock_metadata or {}).get("foundation_ids") or [model.model_id]
+        return all(
+            isinstance(identity, str)
+            and _claude_rejects_assistant_prefill(bedrock_anthropic_id(identity) or "")
+            for identity in identities
+        )
 
     def _cache_ttl_for(
         self,

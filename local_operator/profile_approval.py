@@ -18,7 +18,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from local_operator.definition_transaction import commitment, definition_lock, transact
 from local_operator.network import approval_ops
@@ -53,6 +61,36 @@ class AgentImage(_Closed):
     categories: list[Annotated[str, Field(max_length=128)]] = Field(max_length=32)
     model: str | None = Field(max_length=512)
     instructions: Text
+    suggested_model: str = Field(default="", max_length=512)
+    suggested_effort: str = Field(default="", max_length=8)
+
+    @field_validator("suggested_model")
+    @classmethod
+    def _selector(cls, value: str) -> str:
+        from local_operator.model.suggestion import role_suggestion_selector
+
+        return role_suggestion_selector(value) if value else ""
+
+    @field_validator("suggested_effort")
+    @classmethod
+    def _depth(cls, value: str) -> str:
+        from local_operator.model.effort import TIER_EFFORTS
+
+        if value and value not in TIER_EFFORTS:
+            raise ValueError("unrecognized suggested_effort")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _authored(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        image = handler(self)
+        # Do not change a pending signed image or its CAS commitment simply
+        # because this build knows two optional columns older builds did not.
+        from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
+
+        for field in ROLE_SUGGESTION_FIELDS:
+            if not image.get(field):
+                image.pop(field, None)
+        return image
 
 
 class TeamImage(_Closed):
@@ -171,24 +209,36 @@ def request_token(value: str) -> str:
     return prefix[: _TOKEN_MAX - len(digest) - 1] + "-" + digest
 
 
+def project_agent_image(row: dict[str, Any], instructions: str) -> dict[str, Any]:
+    """Project captured metadata and prompt without reading the registry again."""
+    data = {key: row[key] for key in AgentImage.model_fields if key != "instructions"}
+    return AgentImage.model_validate({**data, "instructions": instructions}).model_dump(mode="json")
+
+
+def read_agent_image(registry: Any, target_id: str) -> dict[str, Any] | None:
+    """Project a reader's local agent row exactly as the proposal writer does.
+
+    Callers that write must still take the definition lock around their CAS.
+    A read-only continuation can use the resolved registry without creating a
+    lock or replaying definitions; it must also verify the resolved authority.
+    """
+    try:
+        row = registry.get_agent(target_id)
+    except KeyError:
+        return None
+    data = {key: getattr(row, key) for key in AgentImage.model_fields if key != "instructions"}
+    return project_agent_image(data, registry.get_agent_system_prompt(target_id))
+
+
 def snapshot(root: Path, kind: str, target_id: str) -> dict[str, Any] | None:
     """Fresh bounded authored image; runtime state is never replayed by a save."""
-    TokenModel = AgentImage if kind == "agent" else TeamImage
     if not target_id or any(c in target_id for c in "/\\."):
         raise _refuse("profile_target_invalid", "invalid profile target identity")
     with definition_lock(root):
         if kind == "agent":
             from local_operator.agents import AgentRegistry
 
-            registry = AgentRegistry(root, migrate=False)
-            try:
-                row = registry.get_agent(target_id)
-            except KeyError:
-                return None
-            data = {
-                key: getattr(row, key) for key in AgentImage.model_fields if key != "instructions"
-            }
-            data["instructions"] = registry.get_agent_system_prompt(target_id)
+            return read_agent_image(AgentRegistry(root, migrate=False), target_id)
         elif kind == "team":
             from local_operator.teams import read_team_snapshot
 
@@ -198,7 +248,7 @@ def snapshot(root: Path, kind: str, target_id: str) -> dict[str, Any] | None:
             data = {key: row.model_dump(mode="json")[key] for key in TeamImage.model_fields}
         else:
             raise _refuse("profile_kind_invalid", "unknown profile kind")
-        return TokenModel.model_validate(data).model_dump(mode="json")
+        return TeamImage.model_validate(data).model_dump(mode="json")
 
 
 def build(
@@ -416,7 +466,12 @@ def write_image(
             if current is not None:
                 r.delete_agent(target_id)
             return
-        fields = {key: None for key in AgentEditFields.model_fields}
+        # An authored image is a replacement, not a patch. Omitted routing
+        # fields mean unset in a canonical image (including pre-feature reverts).
+        fields: dict[str, Any] = dict.fromkeys(AgentEditFields.model_fields) | {
+            "suggested_model": "",
+            "suggested_effort": "",
+        }
         fields.update(
             {key: value for key, value in image.items() if key not in {"id", "instructions"}}
         )
@@ -442,6 +497,8 @@ def write_image(
                 tags=list(image["tags"]),
                 categories=list(image["categories"]),
                 model=image["model"] or "",
+                suggested_model=image.get("suggested_model", ""),
+                suggested_effort=image.get("suggested_effort", ""),
                 # pyright reads AgentData's Field(...) defaults as required
                 # parameters, so the unauthored fields are spelled out as
                 # create_agent spells them.
@@ -736,6 +793,8 @@ def applied_tool_result(root: Path, receipt_id: str, session_id: str):
                 tags=data["tags"],
                 model=data["model"],
                 hosting=data["hosting"],
+                suggested_model=data.get("suggested_model", ""),
+                suggested_effort=data.get("suggested_effort", ""),
                 instructions=data["instructions"],
                 agent_id=data["id"],
             )
@@ -747,6 +806,8 @@ def applied_tool_result(root: Path, receipt_id: str, session_id: str):
             "instructions": "instructions",
             "model": "model",
             "effort": "effort",
+            "suggested_model": "suggested_model",
+            "suggested_effort": "suggested_effort",
             "tools": "tools",
             "may_delegate": "delegate",
             "saver": "saver",

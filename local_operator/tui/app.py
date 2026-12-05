@@ -161,6 +161,7 @@ from local_operator.i18n.keys import tui_setup_cues as _setup_keys
 from local_operator.i18n.keys import tui_small as _small_keys
 from local_operator.i18n.keys import tui_sound as _sound_keys
 from local_operator.i18n.keys import tui_status_command as _sc_keys
+from local_operator.i18n.keys import tui_subagent_composer
 from local_operator.i18n.keys import tui_tags as _tag_keys
 from local_operator.i18n.keys import tui_update as _upd
 from local_operator.i18n.keys import tui_welcome
@@ -1807,6 +1808,11 @@ TEMPORARY_BAND_TICK_S = 30.0
 #: that a sign-in completed in another window withdraws the card while the user
 #: is still looking at the app.
 TUNNEL_PARK_POLL_S = 5.0
+#: How often the band re-reads Radient Guard's local state. The prompt queue only
+#: changes at an admission point (sign-in, daemon start, the 6 h tick) or on an
+#: answer, so this bounds how late the badge appears, nothing else; it is a UX
+#: cadence, not a correctness bound.
+GUARD_POLL_S = 30.0
 
 #: How often the park watch looks while the SIDEBAR IS CLOSED (see
 #: `_watch_remote_parks`). Five seconds is the tunnel park's own cadence: the
@@ -4556,6 +4562,13 @@ class TranscriptScreen(Screen[None]):
     def action_copy_text(self) -> None:
         raise SkipAction()
 
+    def on_screen_resume(self) -> None:
+        # Flush any splash info updates that were deferred while a modal covered
+        # this screen so the splash catches up immediately on modal dismiss
+        # without having triggered background repaints through the modal.
+        for welcome in self.query(WelcomeView):
+            welcome.flush_deferred_info()
+
     #: How many cells LEFT of the 1-cell scrollbar still count as "grabbing the
     #: bar". The bar is deliberately 1 cell (D4/D21/D27) so it never reads as a
     #: right border, but a 1-cell mouse target is easy to miss by a column — and
@@ -5280,7 +5293,34 @@ class OperatorApp(App[None]):
         warm_session_imports: bool = True,
         start_temporary: bool = False,
     ) -> None:
+        # Dark is the product's island night and the fallback: `theme_name`
+        # arrives from config.yml, and a saved name a build no longer ships
+        # (downgrade, hand-edited config) must not keep the app from booting.
+        # `set_theme` deliberately raises for CODE handing it a bad name; a
+        # CONFIG value is user data, and user data degrades gracefully.
+        #
+        # Set BEFORE `super().__init__()` because Textual's `App.__init__`
+        # immediately constructs `Stylesheet(variables=self.get_css_variables())`.
+        # Setting the theme afterwards previously relied on `on_mount()` assigning
+        # `self.ansi_theme_dark`, which triggered `watch_ansi_theme_dark` ->
+        # `call_next(refresh_css)` and re-parsed the full `local_operator.tcss`
+        # plus restyled the entire DOM a second time on every startup.
+        try:
+            theme_mod.set_theme(theme_name)
+        except KeyError:
+            theme_mod.set_theme(theme_mod.DEFAULT_THEME)
         super().__init__()
+        # Seed the brand ANSI palette without firing `watch_ansi_theme_dark`:
+        # `App.__init__` builds `ANSIToTruecolor` from Textual's default
+        # `MONOKAI` reactive before subclasses run, and assigning the reactive
+        # normally schedules a full `refresh_css()` / `Stylesheet.reparse()` on
+        # the first tick. Updating the reactive silently and refreshing the
+        # truecolor filter applies the identical ANSI mapping with zero second
+        # stylesheet parse.
+        brand_ansi = _brand_terminal_theme()
+        self.set_reactive(OperatorApp.ansi_theme_dark, brand_ansi)
+        if self.current_theme.dark:
+            self._refresh_truecolor_filter(brand_ansi)
         # TEMPORARY CHATS (``tui/temporary_chat.py``). ``_temporary_pending``
         # holds the first prompt for the NEXT session bound (``lop --temporary``
         # and ``/new temporary [prompt]``): the mark needs the session's id,
@@ -5293,15 +5333,6 @@ class OperatorApp(App[None]):
         self._interaction = SessionInteraction(None)
         self._interactions: dict[int, SessionInteraction] = {}
         self._event_sources: dict[EventController, SessionInteraction] = {}
-        # Dark is the product's island night and the fallback: `theme_name`
-        # arrives from config.yml, and a saved name a build no longer ships
-        # (downgrade, hand-edited config) must not keep the app from booting.
-        # `set_theme` deliberately raises for CODE handing it a bad name; a
-        # CONFIG value is user data, and user data degrades gracefully.
-        try:
-            theme_mod.set_theme(theme_name)
-        except KeyError:
-            theme_mod.set_theme(theme_mod.DEFAULT_THEME)
         self._session_factory = session_factory
         # CLI factories only construct a remote facade. Warming the owner stack
         # here duplicates the child process's work and delays eager engagement.
@@ -5438,6 +5469,10 @@ class OperatorApp(App[None]):
         #: card's is "has this park been announced?", the rung's is "is remote
         #: access off right now?" — and only the second must survive a dismissal.
         self._tunnel_parked = False
+        #: The Radient Guard badge the band carries ("" = none). Guard RFC v0.9
+        #: §5.2.3: a pending prompt is a one-line notice plus this badge, never a
+        #: card inside a turn (see `_poll_guard`).
+        self._guard_badge = ""
         #: `(device id, session id) -> parked kind` for parks on PEER devices
         #: this app has seen. The edge rule is `session.peer_rows.park_edges`:
         #: a key that appears, or whose kind changed, is a new episode; a key
@@ -5938,6 +5973,45 @@ class OperatorApp(App[None]):
         self._held_steer_blocks: list[
             tuple[Message, UserBlock, list[ImageBlock], NoticeBlock, dict[int, Marked]]
         ] = []
+        #: The subagent the composer ADDRESSES while its page is open, or
+        #: ``None`` for the conversation itself (docs/SUBAGENT_COMPOSER.md §4).
+        #: Set by `_set_composer_target`, which is the one writer: the view's
+        #: `job_id` is where the reader is LOOKING and this is where Enter GOES,
+        #: and the two are kept equal by construction (open/retarget/close all
+        #: pass through that method) rather than read off each other.
+        self._composer_target: str | None = None
+        #: Per-target drafts: the half-typed prompt and its attachments for the
+        #: conversation (`None`) and for each child page, so a reader who hops
+        #: into a child to ask it something and comes back finds their own
+        #: draft exactly as they left it — and never sends a child's draft to
+        #: the parent or the other way round.
+        self._composer_drafts: dict[str | None, tuple[str, dict[int, Marked]]] = {}
+        #: The last `child_status` payload per child (model, effort rungs,
+        #: liveness), fetched when the composer targets the child and after
+        #: every `child_set_model` ack. Effort rungs are per-model and the
+        #: roster frames deliberately omit them (§3.5), so `/effort` and the
+        #: effort cycle read them from here.
+        self._child_composer_status: dict[str, dict[str, Any]] = {}
+        #: Operator steers to children the composer sent and the child has
+        #: not yet drained: (job id, the Message the queue holds, attachments,
+        #: the text as TYPED). Esc on the child's page recalls the newest one
+        #: (`child_recall`), lifting it back into the composer and taking its
+        #: echo row off the page — the child-page twin of `_held_steer_blocks`.
+        #: The typed text is held separately because the owner `Session`
+        #: hands this very Message to `comms.operator_input`, which rewrites
+        #: its text into the model-facing `<operator-message>` envelope in
+        #: place; reloading `message.text` on Esc put that XML in the composer
+        #: (review round 1, M3).
+        self._held_child_steers: list[tuple[str, Message, dict[int, Marked], str]] = []
+        #: Display labels learnt from a resume ack, keyed by the NEW job id: the
+        #: follower's roster names the relaunched job only on its next frame,
+        #: and until then the placeholder would read the raw id (round 1, n2).
+        self._child_label_hints: dict[str, str] = {}
+        #: Children whose NEXT send carries ``resume=True`` because the owner
+        #: answered ``child_not_live (resumable)`` to the last one: the child
+        #: settled between the page's paint and the press, the refusal row said
+        #: "press enter again to resume", and this is what makes that true.
+        self._child_resume_armed: set[str] = set()
         #: The one `UNSENT_RUNTIME_NOTICE` row currently on screen, if any.
         #:
         #: HELD SO THE STATE DOES NOT STACK. The row describes a STANDING fact —
@@ -6426,6 +6500,13 @@ class OperatorApp(App[None]):
         #: sidebar mark (`_fleet_marks`) count ANSWERABLE rows only, so neither a
         #: settled nor a timed-out row inflates a count of what is still owed.
         self._ask_rows: list[AskRow] = []
+        #: ``{ask_id: status}`` of THIS conversation's asks, handed to every
+        #: assistant block so a cited id in the agent's prose can be painted as a
+        #: link with its state (``tui/ask_ink.py``). A copy of the statuses rather
+        #: than the block reading `_ask_rows` itself: a widget reaching into the
+        #: app's fold is the second reader that drifts, and the map is also what
+        #: an equal-check compares to decide whether a repaint is owed.
+        self._ask_mark_states: dict[str, str] = {}
         #: Which queue the ONE expanded list is reading: this conversation's, or
         #: every conversation's. Set by the DOOR the user came through — the bar
         #: (session) or the sidebar's fleet note (fleet) — and never by the list
@@ -12948,7 +13029,9 @@ class OperatorApp(App[None]):
             self._markdown_theme_pushed = True
         except Exception:
             pass  # headless consoles without a pushable theme keep defaults
-        self.ansi_theme_dark = _brand_terminal_theme()
+        # `ansi_theme_dark` and the ANSI-to-truecolor filter were already seeded
+        # in `__init__` so mount avoids a redundant `watch_ansi_theme_dark` ->
+        # `refresh_css()` full stylesheet reparse.
         self._sync_row_density_class()
 
         transcript = self._transcript_view()
@@ -13071,6 +13154,17 @@ class OperatorApp(App[None]):
         # for this, and the notice and the band rung are the only places the
         # terminal admits it.
         self.set_interval(TUNNEL_PARK_POLL_S, self._poll_tunnel_park)
+        # Radient Guard's passive indicator (RFC v0.9 slice L2b). Local reads
+        # only (the cached membership record, then the Guard SQLite files when
+        # they exist); a non-Team account returns at the first, memoised read.
+        try:
+            from local_operator.guard.work_runtime import ensure_work_runtime_sinks
+
+            ensure_work_runtime_sinks()
+        except Exception:  # noqa: BLE001 -- Guard telemetry never blocks TUI boot
+            pass
+        self.set_interval(GUARD_POLL_S, self._poll_guard)
+        self.call_after_refresh(self._poll_guard)
         # ALWAYS ON, and deliberately NOT the sidebar's timer: that poll is
         # registered paused and pauses whenever the list is closed, which is the
         # app's DEFAULT state (`tui.sidebar_visible` = False) — hanging the park
@@ -14705,6 +14799,16 @@ class OperatorApp(App[None]):
 
             await catch_up_at_surface_start(config_dir(), surface="tui")
         except Exception:  # noqa: BLE001 — a surface start never fails for this
+            pass
+
+    async def _vpn_service_sync(self) -> None:
+        """Reconcile the opt-in VPN keep-alive supervisor off the UI thread."""
+        try:
+            from local_operator.paths import config_dir
+            from local_operator.vpn.install import sync_vpn_service
+
+            await asyncio.to_thread(sync_vpn_service, config_dir())
+        except Exception:  # noqa: BLE001 — best-effort live sync never fails TUI
             pass
 
     async def _boot_session(self) -> None:
@@ -24880,6 +24984,41 @@ class OperatorApp(App[None]):
 
         self.push_screen(CopyPickerScreen(targets), _copy_choice)
 
+    def _cmd_ask(self, arg: str, notice: NoticeFn) -> None:
+        """``/ask [<id>]`` — open the ask list, on one ask when an id is given.
+
+        Without an id this is f4's OPEN half: the list appears (or is
+        re-pointed at this conversation if it was reading another scope), which
+        is the typed route for a user whose hands are already on the composer.
+        The toggle half is the key's own: a typed command that CLOSED the
+        surface would be a surprise, and the list is the receipt either way.
+
+        With an id, both spellings are taken (``a-745e`` and ``745e``): the
+        suffix is what a person reads off a row or a sentence, and retyping the
+        prefix to satisfy a parser is friction with no upside. The reveal
+        itself is :meth:`_reveal_ask`, shared with a click on a cited id, so the
+        two doors cannot land on different rows or say different things about a
+        settled one.
+
+        An id from ANOTHER conversation is not looked up (Q1, decided): ids are
+        unique per conversation only, so a fleet-wide search would open a
+        stranger's question from a cited token — and the not-found sentence says
+        "in this conversation" for exactly that reason.
+
+        The NOT-FOUND sentence quotes what was TYPED (`/ask zzz` says "No ask
+        zzz …", not an `a-` prefix the user never wrote): the prefix is accepted
+        as a convenience, and inventing it back in the refusal would point at an
+        id nobody asked for. The lookup uses the normalised id either way.
+        """
+        typed = arg.strip()
+        token = typed.lower()
+        if not token:
+            self._expand_asks()
+            return
+        if not token.startswith("a-"):
+            token = f"a-{token}"
+        self._reveal_ask(token, shown=typed)
+
     def _cmd_links(self, notice: NoticeFn) -> None:
         """``/links`` — pick a URL out of the conversation and open it.
 
@@ -27948,6 +28087,28 @@ class OperatorApp(App[None]):
                 self._append_block(NoticeBlock("draft cleared — ↑ to recover", "note"))
                 return
 
+        # STOP ON A CHILD'S PAGE = PAUSE THAT CHILD (docs/SUBAGENT_COMPOSER.md
+        # §4, §9). Two-stage, the way the conversation already stages Esc: the
+        # first press on a page whose child is live pauses the child and stays
+        # on the page (the pause is resumable from this very composer); the
+        # parent's own interrupt is reached only when the child is NOT live —
+        # or by a second press, now that nothing on the page is running. The
+        # press is absorbed WITHOUT arming the exit ladder, for the reason the
+        # draft rung gives: a reflexive double-tap on a live child must never
+        # quit the app.
+        target = self._composer_target
+        if (
+            target is not None
+            and self._subagent_view is not None
+            and self._child_composer_live(target)
+        ):
+            self._pause_child(target)
+            self._last_interrupt_at = 0.0
+            if self._exit_hint is not None:
+                self._transcript_view().remove_block(self._exit_hint)
+                self._exit_hint = None
+            return
+
         now = time.monotonic()
         if now - self._last_interrupt_at < DOUBLE_INTERRUPT_WINDOW_S:
             self._interrupt()  # stop the work before dropping the terminal
@@ -28181,6 +28342,13 @@ class OperatorApp(App[None]):
         if self._close_aside():
             return
         if self._subagent_view is not None and self._session is not None:
+            # Esc on a child's page recalls the newest queued operator steer
+            # FIRST (docs/SUBAGENT_COMPOSER.md §4) — the same precedence the
+            # conversation gives `_recall_queued_steers` below: a message not
+            # yet delivered is the cheapest thing the key can take back, and a
+            # press that climbed the page instead would leave it in flight.
+            if self._recall_child_steer():
+                return
             comms = getattr(self._session, "_subagent_comms", None)
             parent = comms.parent(self._subagent_view.job_id) if comms is not None else None
             if parent is not None:
@@ -29173,6 +29341,9 @@ class OperatorApp(App[None]):
             # cleared HERE rather than left to go stale on a switch flipped
             # mid-session.
             self._ask_rows = []
+            # No asks, no citations to decorate: the prose goes plain again (the
+            # defined empty state — never a stale mark over a queue that is gone).
+            self._sync_ask_prose_marks()
             # A session `x` mark rides only on `_ask_rows`; with the rows gone no
             # snapshot would ever sweep it (#2481 review round 3, m2).
             for ask_id in list(self._ask_dismiss_in_flight):
@@ -29189,6 +29360,11 @@ class OperatorApp(App[None]):
             self._paint_sidebar_asks()
             return
         self._ask_rows = list(rows)
+        # The prose marks are a PAINT-TIME reading of this same frame (§3): hand
+        # the transcript the statuses before anything else reads them, so the
+        # message under the reader's eyes turns its `●` into `✓` in the frame the
+        # answer arrives rather than on the next unrelated repaint.
+        self._sync_ask_prose_marks()
         # A session-scope `x` holds its row in flight until the row stops being a
         # thing the gesture can act on: ABSENT from this frame (the old sweep —
         # the row left the queue), or PRESENT, SETTLED and NOT LAPSED (SA-D8) —
@@ -29975,6 +30151,13 @@ class OperatorApp(App[None]):
             return ASIDE_PLACEHOLDER
         if editor.shell_mode:
             return SHELL_PLACEHOLDER
+        if self._composer_target is not None and self._subagent_view is not None:
+            # The composer ADDRESSES a child (docs/SUBAGENT_COMPOSER.md §4):
+            # the one line a reader has to learn where Enter goes names the
+            # child, in the resting placeholder's own voice.
+            return self._child_composer_text(
+                tui_subagent_composer.placeholder(label=self._composer_target_label())
+            )
         if self._setup_state:
             # The setup state's ONE action, where the eye already is (audit
             # D7): the composer said "Message Local Operator…" while every send
@@ -31084,6 +31267,76 @@ class OperatorApp(App[None]):
             return None
         return next((item for item in self._ask_fleet_rows if item.ask_id == ask_id), None)
 
+    def _reveal_ask(self, ask_id: str, *, shown: str | None = None) -> None:
+        """Open the ask list with the cursor on ``ask_id`` — the ONE reveal.
+
+        ``/ask <id>`` and a click on a cited id in prose are the same gesture:
+        bring the list up on that row (design §5.2/§5.4). The lookup is THIS
+        conversation's rows only, and that is a decision rather than an
+        omission: ids are unique per conversation, the same ``a-745e`` names a
+        different ask in another log, and a route that searched the fleet would
+        open a stranger's question from a cited id (Q1, decided).
+
+        A SETTLED row lands on the All half with a sentence saying so: the list
+        opens on All, but a reader arriving from prose has no reason to know the
+        row they asked for is a finished one, and a bare highlight on a chip row
+        reads as "still open" unless it says otherwise.
+
+        THE REVEAL RETURNS THE LIST TO THIS CONVERSATION (QA round 1, Q3), with
+        ``_expand_asks``' own shape. A FLEET list already on screen would
+        otherwise re-point INSIDE fleet scope, where the highlight is the first
+        row with that id — another conversation's, because ids are unique per
+        session only — and the cursor would land on a question this user was
+        never asked, one ``enter`` away from answering it. The rows the reveal
+        resolved are this conversation's, so the surface it lands on has to be
+        that same queue.
+        """
+        row = next((item for item in self._ask_rows if item.ask_id == ask_id), None)
+        if row is None:
+            self._notice(_t_asks(_ask_keys.list_no_such_ask(ask_id=shown or ask_id)), "warning")
+            return
+        if self._ask_scope == SCOPE_FLEET or self._ask_fleet_rows:
+            self._ask_scope = SCOPE_SESSION
+            self._ask_fleet_rows = []
+            self._sync_ask_tick()
+        self._mount_ask_list(highlight=ask_id)
+        listing = self._ask_list
+        if row.settled and listing is not None:
+            listing.action_filter_all()
+            self._notice(_t_asks(_ask_keys.list_showing_all_settled(ask_id=ask_id)))
+
+    def action_open_ask_id(self, ask_id: str) -> None:
+        """A clicked cited id in agent prose opens its ask (design §5.4).
+
+        The target rides as Textual action meta on the painted span, so this is
+        reached by the app's own click broker — no rich ``link=`` and no OSC-8
+        URL ever leaves the frame for a terminal to offer to a desktop.
+        """
+        self._reveal_ask(ask_id)
+
+    def _sync_ask_prose_marks(self) -> None:
+        """Hand every assistant block the asks its prose may cite (§3).
+
+        The mark beside a cited id is STATE AT PAINT TIME, so the decision lives
+        here, at the one seam that already holds this conversation's asks, and
+        never inside a block — a block cannot know a queue, and two readers of
+        the same fold is how a prose mark and the list row come to disagree.
+
+        A status map rather than the rows: the blocks need nothing else, and the
+        map's equality is what makes a repaint a real change instead of one per
+        snapshot.
+        """
+        states = {row.ask_id: row.status for row in self._ask_rows}
+        if states == self._ask_mark_states:
+            return
+        self._ask_mark_states = states
+        try:
+            view = self.query_one(TranscriptView)
+        except Exception:  # noqa: BLE001 — a snapshot can land before the transcript mounts
+            return
+        for block in view.query(AssistantBlock):
+            block.set_ask_states(states)
+
     def on_ask_queue_list_picked(self, message: AskQueueList.Picked) -> None:
         """Enter on a list row: mount that ask's card, which takes the keyboard."""
         message.stop()
@@ -31106,6 +31359,23 @@ class OperatorApp(App[None]):
         # The list owns the two-choice card, so a reason arrives set for an OPEN
         # ask and unset for a lapsed one; both end in the same door.
         self._dismiss_ask(message.ask_id, reason=message.reason)
+
+    def on_ask_queue_list_copied(self, message: AskQueueList.Copied) -> None:
+        """`y` on a list row: the id goes to the clipboard, with its receipt.
+
+        ``copy_to_clipboard`` directly rather than ``_put_on_clipboard``: that
+        helper's receipt reports the SHAPE of a selection (characters, lines),
+        and here the payload is one id the reader asked for by name — the
+        receipt that helps is the id itself, which is also what a locale
+        translates. One write either way: the same OSC 52 call every copy
+        gesture in this app shares.
+        """
+        message.stop()
+        self.copy_to_clipboard(message.ask_id)
+        self.query_one(Toast).show(
+            _t_asks(_ask_keys.list_copied_id(ask_id=message.ask_id)),
+            yield_to_actionable=True,
+        )
 
     def _notify_mobile_title(self, name: str) -> None:
         """Push a title (generated, renamed, or provisional) to the phone.
@@ -33085,13 +33355,35 @@ class OperatorApp(App[None]):
             self._welcome = self._ensure_welcome_view()
         if self._welcome is not None:
             self._welcome.set_visible(visible)
-        self._sync_boot_layout_class()
+        # Batch `boot` and `boot-card` class transitions into a single
+        # `screen.update_node_styles()` cascade instead of paying two full-DOM
+        # `Stylesheet.apply()` sweeps (one when adding/removing `boot`, a second
+        # when `_sync_boot_layout` -> `_sync_boot_card` adds/removes
+        # `boot-card`). Flush the batched style update BEFORE
+        # `_sync_boot_column_width` and `_sync_boot_layout` so their reads of
+        # `transcript.styles.gutter` and dock child gutters/margins see the
+        # resolved styles of the new class state.
+        screen = self.screen
+        classes_before = frozenset(screen.classes)
+        self._sync_boot_layout_class(update=False)
         if not visible:
             # The card is gone for good once the conversation starts, so every
             # boot notice sheds the column back to the spine NOW rather than on
             # the next resize — `_sync_boot_card`, the other reconciliation
             # point, does not run on this transition.
-            self.screen.remove_class(BOOT_CARD_CLASS)
+            screen.remove_class(BOOT_CARD_CLASS, update=False)
+        else:
+            box = self._boot_lane_width(self.size.width)
+            card = boot_card_width(box)
+            card_up = (
+                screen.has_class(BOOT_LAYOUT_CLASS)
+                and not self._prompt_is_live()
+                and box - card >= BOOT_CARD_MIN_INSET
+            )
+            screen.set_class(card_up, BOOT_CARD_CLASS, update=False)
+        if frozenset(screen.classes) != classes_before:
+            screen.update_node_styles()
+        if not visible:
             self._sync_boot_column_width(self.size.width)
         self._sync_boot_layout()
 
@@ -33176,7 +33468,7 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — density is cosmetic; never fail a boot for it
             logger.debug("settings: row density class not applied", exc_info=True)
 
-    def _sync_boot_layout_class(self) -> None:
+    def _sync_boot_layout_class(self, *, update: bool = True) -> None:
         """Put ``Screen.boot`` on only while no full-page MODE is up.
 
         ``Screen.boot`` is not a decoration on the conversation layout, it is a
@@ -33241,7 +33533,7 @@ class OperatorApp(App[None]):
             and self._library_view is None
             and self._notifications_view is None
         )
-        self.screen.set_class(boot, BOOT_LAYOUT_CLASS)
+        self.screen.set_class(boot, BOOT_LAYOUT_CLASS, update=update)
 
     def _start_terminal_title(self) -> None:
         """Take over the window/tab title and hand it to the status band.
@@ -36240,6 +36532,29 @@ class OperatorApp(App[None]):
         images = images or []
         sent = text if sent is None else sent
         named = typed or text
+        # Durable one-way Guard work seal: block new turns on a finished session.
+        if self._session is not None:
+            try:
+                from local_operator.guard.session_scope import is_session_sealed
+                from local_operator.paths import config_dir
+
+                if is_session_sealed(config_dir(), self._session.session_id):
+                    self._system_notice(
+                        "This Guard work session is finished and read-only. "
+                        "Use /new to continue in a fresh unshared session."
+                    )
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        # The composer ADDRESSES a child while its page is open
+        # (docs/SUBAGENT_COMPOSER.md §4): the row is painted on that page and
+        # the message goes to the child, never to the conversation under it.
+        # Decided before any main-transcript paint so a child send leaves the
+        # parent transcript byte-identical.
+        target = self._composer_target
+        if target is not None and self._subagent_view is not None:
+            self._submit_to_child(target, text, images, attachments, sent=sent, delivery=delivery)
+            return
         user_block = UserBlock(text, len(images))
         self._append_block(user_block)
         # The pictures themselves, under the prompt that cites them. The
@@ -40483,9 +40798,11 @@ class OperatorApp(App[None]):
                         exclusive=False,
                     )
             # Retargeting is opening another child's page; it owes the same
-            # fetch a first open does.
+            # fetch a first open does — and the composer follows the page, with
+            # the previous child's draft parked under its own key.
             self._load_subagent_trajectory(job_id)
             self._refresh_subagent_view(job_id)
+            self._set_composer_target(job_id)
             return
         # Captured before anything is blurred: this is where Esc puts the
         # user back, and it is almost always the composer.
@@ -40507,7 +40824,11 @@ class OperatorApp(App[None]):
         self._sync_boot_layout_class()
         self._sync_boot_layout()
         self._sync_subagent_compact_layout(self.size.height)
-        self._set_composer_read_only(True)
+        # The composer stays LIVE and addresses the child (docs/SUBAGENT_COMPOSER.md
+        # §4): the page is where the reader is looking, so it is where Enter
+        # goes. The read-only treatment this line used to apply is now the org
+        # chart's and the projects page's alone.
+        self._set_composer_target(job_id)
         # A follower has no trajectory until it asks for one: attach snapshots
         # omit retained events because they overflow the control socket's line
         # limit. Started before the first paint so the fetch overlaps the
@@ -40611,7 +40932,9 @@ class OperatorApp(App[None]):
         # still be mounted underneath this one.
         self._sync_boot_layout_class()
         self._sync_boot_layout()
-        self._set_composer_read_only(False)
+        # Back to the conversation: the child's draft is parked under its job
+        # id and the parent's own draft comes back into the buffer.
+        self._set_composer_target(None)
         if self._todo_panel is not None and self._session is not None:
             self._todo_panel.sync(self._session)
         # The band goes back to describing THIS session. Dropping the overlay
@@ -42110,6 +42433,8 @@ class OperatorApp(App[None]):
         Only installed profile rows are editable. A packaged starter is a
         discoverable template, not permission to create a shadow registry row.
         """
+        from dataclasses import fields
+
         from local_operator.agent_profiles import is_role, is_specialist, load_seed
         from local_operator.harness.subagent import configured_effort_tiers
         from local_operator.hub_sync.definition import definition_revision
@@ -42145,13 +42470,11 @@ class OperatorApp(App[None]):
                 return
             assert data is not None
             revision = definition_revision("agent", str(row.id), data)
-            initial = AgentDraft(
-                **{
-                    **data,
-                    "tools": ", ".join(data["tools"] or []),
-                    "effort": data["effort"] or "inherit",
-                }
-            )
+            # CAS signs the whole definition, including metadata this form cannot edit.
+            draft_fields = {field.name: data[field.name] for field in fields(AgentDraft)}
+            draft_fields["tools"] = ", ".join(data["tools"] or [])
+            draft_fields["effort"] = data["effort"] or "inherit"
+            initial = AgentDraft(**draft_fields)
         if self._agent_form is not None:
             # Do not discard an existing draft when an integration invokes a
             # second command while the full-page editor owns the keyboard.
@@ -42226,6 +42549,7 @@ class OperatorApp(App[None]):
                 # this save into a conversation-only row by defaulting session.
                 scope="global",
                 expected_definition_revision=revision,
+                user_prose_editor="tui",
             )
         except DefinitionRevisionMismatch:
             page.receipt(translate(keys.revision_changed()))
@@ -43433,6 +43757,12 @@ class OperatorApp(App[None]):
                     thread=False,
                     group="bridge-receiver-setting",
                 )
+            if message.key.startswith("vpn."):
+                self.run_worker(
+                    self._vpn_service_sync(),
+                    thread=False,
+                    group="vpn-service-setting",
+                )
             if message.key.startswith("notifications.sound."):
                 self._audition_sound_commit(message.key, message.value)
             if message.key == "tui.theme" and message.value:
@@ -43812,14 +44142,34 @@ class OperatorApp(App[None]):
             cost = "$—"
         else:
             cost = ""
+        # The COMPOSER's reading wins over the roster's when the page is the
+        # composer's target (docs/SUBAGENT_COMPOSER.md §4): `child_status` is
+        # the live spec after an operator `/model` or `/effort`, while the
+        # job row's `model_label`/`effort` are launch-time records that an
+        # operator switch does not rewrite. Fetched on demand, so until it
+        # lands the roster's reading stands.
+        model_label = stats.model_label
+        effort = str(getattr(job, "effort", None) or "")
+        composer_status = (
+            self._child_composer_status.get(job_id) if job_id == self._composer_target else None
+        )
+        if composer_status:
+            live_label = str((composer_status.get("model") or {}).get("label") or "")
+            if live_label:
+                model_label = live_label
+            effort = str(composer_status.get("effort") or "") or effort
         self._status.set_subagent(
             SubagentBand(
-                model_label=stats.model_label,
+                model_label=model_label,
                 requested_model_label=stats.requested_model_label,
                 label=strip_control_sequences(str(getattr(job, "label", "") or "")),
                 context_tokens=stats.context_tokens,
                 context_window=stats.context_window,
                 cost=cost,
+                # `⇢` marks the model/effort cells as the CHILD's — the one the
+                # composer now addresses — so the band never reads as the
+                # parent's while a send would go somewhere else (§4).
+                addressed=job_id == self._composer_target,
                 # The child's own effort tier, recorded at launch on
                 # `AsyncJob.effort`. Carried so the band names the level even
                 # for a child on a DIFFERENT model than the parent — the case
@@ -43828,7 +44178,7 @@ class OperatorApp(App[None]):
                 # recorded, and the band then falls back to inherit-if-same-
                 # model. Role is deliberately NOT carried: it is an identity
                 # fact the page title owns, not a property of the model segment.
-                effort=str(getattr(job, "effort", None) or ""),
+                effort=effort,
                 # No duration. The page's title carries the child's age three
                 # rows above this, and the band's right group was otherwise
                 # reproducing the row beneath it cell for cell. The band keeps
@@ -43875,6 +44225,493 @@ class OperatorApp(App[None]):
             # `Screen.subagent` chevron rule then states the same thing a
             # second time, because it is a property of the MODE.
             self.screen.set_focus(None)
+
+    # ------------------------------------------------------------------
+    # Composer → subagent (docs/SUBAGENT_COMPOSER.md §4)
+    # ------------------------------------------------------------------
+
+    def _set_composer_target(self, job_id: str | None) -> None:
+        """Point the composer at one child (or back at the conversation).
+
+        The ONE writer of ``_composer_target``. Parks the outgoing target's
+        draft — text and attachment map — under its own key and restores the
+        incoming target's, so a reader who hops into a child to ask it
+        something and comes back finds their own draft exactly as they left it,
+        and can never send a child's draft to the parent or vice versa.
+
+        Gives the composer back if an earlier mode left it read-only: the
+        subagent page used to hold it inert, and the aside's docstring still
+        describes that; this method is what replaced the greying. Focus goes to
+        the composer when a child is targeted — the page is where the reader is
+        looking and now also where Enter goes, so the caret belongs there. The
+        cost is that the footer's letter hints (`p`/`c`/`r`/`[`/`]`) become
+        mouse targets while the composer holds the caret; Esc still climbs.
+        """
+        try:
+            editor = self._editor()
+        except Exception:
+            return  # a stripped harness with no composer
+        previous = self._composer_target
+        if previous == job_id:
+            if job_id is not None:
+                # Re-opened on the same child (the 1 Hz refresh path): keep
+                # the draft, refresh only what the status strip reads.
+                self._fetch_child_composer_status(job_id)
+            return
+        # Park the OUTGOING draft only when it carries something: the dict is
+        # per child and children settle and are swept, so an empty entry per
+        # page visited would be a leak with no reader.
+        outgoing = (editor.text, editor.attachments())
+        if outgoing[0] or outgoing[1]:
+            self._composer_drafts[previous] = outgoing
+        else:
+            self._composer_drafts.pop(previous, None)
+        editor.clear_content()
+        self._composer_target = job_id
+        if editor.read_only or not editor.can_focus:
+            editor.read_only = False
+            editor.can_focus = True
+        draft_text, draft_attachments = self._composer_drafts.pop(job_id, ("", {}))
+        editor.load_text(draft_text)
+        # AFTER `load_text`: adoption re-keys onto the markers now in the
+        # buffer (same order `_close_aside` restores a stashed draft in).
+        editor.adopt_attachments(draft_attachments)
+        editor.placeholder = self._composer_placeholder_for(editor)
+        if job_id is not None:
+            self._fetch_child_composer_status(job_id)
+            # Focus moves to the composer only on a FIRST open (the page's
+            # mount hook, `focus_composer_for_page`). A RETARGET keeps the
+            # focus where the reader put it: a reader stepping siblings with
+            # `[`/`]` from the body must not have the second press land in the
+            # composer as a typed bracket, and a reader typing in the composer
+            # keeps the caret the same way.
+            if previous is None and self.focused is not editor:
+                editor.focus()
+
+    def focus_composer_for_page(self, view: SubagentView) -> bool:
+        """``SubagentView.on_mount``'s focus hook: the caret goes to the composer.
+
+        True when the composer took focus (the page then leaves its body
+        unfocused). Only while the composer actually addresses THAT page's
+        child — a mount the app did not retarget for (never, in practice, but
+        the contract is stated) keeps the old body focus. The trade the
+        focused composer makes is documented on `_set_composer_target`: the
+        footer's letter hints become mouse targets while the caret is in the
+        composer, and navigate again the moment it is not.
+        """
+        if self._composer_target is None or self._composer_target != view.job_id:
+            return False
+        try:
+            editor = self._editor()
+        except Exception:
+            return False
+        if editor.read_only or not editor.can_focus:
+            return False
+        editor.focus()
+        return True
+
+    def _composer_target_label(self, job_id: str | None = None) -> str:
+        """The child's display label for notices and the placeholder."""
+        job_id = job_id or self._composer_target
+        if not job_id:
+            return ""
+        comms = getattr(self._session, "_subagent_comms", None)
+        node = (
+            comms.node(job_id)
+            if comms is not None and callable(getattr(comms, "node", None))
+            else None
+        )
+        label = str(getattr(node, "label", "") or "")
+        if not label:
+            manager = getattr(self._session, "jobs", None)
+            job = manager.get(job_id) if manager is not None else None
+            label = str(getattr(job, "label", "") or "")
+        if not label:
+            # A relaunch keeps its predecessor's label (`comms.resume` passes
+            # `record.label`), so the hint is the truth the roster will confirm.
+            label = self._child_label_hints.get(job_id, "")
+        return strip_control_sequences(label or job_id)
+
+    def _child_composer_text(self, msg: Any) -> str:
+        from local_operator.i18n.text import tr
+
+        return str(tr("tui.subagent_composer")(msg))
+
+    def _fetch_child_composer_status(self, job_id: str) -> None:
+        """Refresh the child's model/effort snapshot for the status strip.
+
+        On demand (§3.5): the roster frames carry no effort rungs, so the
+        composer asks once when it targets the child and after every model
+        change. Best effort — a refusal (unknown job, old runtime) leaves the
+        strip reading the roster's own label, and an ``unknown op`` answer
+        latches the page's unsupported note.
+        """
+        session = self._session
+        fetch = getattr(session, "child_status", None)
+        if session is None or not callable(fetch):
+            return
+
+        async def run() -> None:
+            try:
+                payload = await cast(Callable[..., Awaitable[Any]], fetch)(job_id)
+            except RuntimeError as error:
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                return
+            except Exception:  # noqa: BLE001 — a status read must never take the app down
+                return
+            if isinstance(payload, dict):
+                self._child_composer_status[job_id] = payload
+                if self._composer_target == job_id:
+                    self._refresh_band()
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    @staticmethod
+    def _is_unknown_child_op(error: BaseException) -> bool:
+        """An owner older than the child-op family answers ``unknown op``."""
+        text = str(error)
+        return text.startswith("unknown op") and "child_" in text
+
+    def _note_child_ops_unsupported(self) -> None:
+        view = self._subagent_view
+        if view is not None:
+            view.set_composer_unsupported(True)
+
+    def _child_composer_resume_armed(self, job_id: str) -> bool:
+        """Whether the next send to ``job_id`` relaunches it (§3.1 "wake").
+
+        Read off the PAGE's own state so the footer note and the press agree
+        — the note says "sending will resume" exactly when this is True. A
+        ``child_not_live`` refusal also arms it for the one job it named, so a
+        child that settled between paint and press resumes on the NEXT press
+        (the refusal's notice says so) rather than being refused twice.
+        """
+        if job_id in self._child_resume_armed:
+            return True
+        view = self._subagent_view
+        if view is None or view.job_id != job_id:
+            return False
+        return view.composer_state() in ("paused", "settled")
+
+    def _hand_back_to_composer(self, text: str, attachments: Mapping[int, Marked]) -> None:
+        """Return a refused child message to the composer, if it is free."""
+        try:
+            editor = self._editor()
+        except Exception:
+            return
+        if editor.text.strip():
+            return  # a newer draft is in the buffer; the refusal row keeps the text
+        editor.forget_prompt(text)
+        editor.load_text(text)
+        editor.adopt_attachments(attachments)
+        editor.move_cursor(editor._end_of_buffer())
+
+    def _submit_to_child(
+        self,
+        job_id: str,
+        text: str,
+        images: list[ImageContent],
+        attachments: Mapping[int, Marked] | None,
+        *,
+        sent: str,
+        delivery: str | None,
+    ) -> None:
+        """Send one composer row to the targeted child (``child_input``).
+
+        The child-page twin of :meth:`_submit_prompt`'s steer arm. The row is
+        painted on the PAGE (echo, actor "You"), never in the main transcript
+        hidden under it; the chord's ``delivery`` rides as-is; ``resume`` is
+        set only when the page shows the child settled/paused, so a stale
+        snapshot never relaunches a child nobody saw settle (§3.1). The ack's
+        ``job_id`` is canonical: on ``resumed`` the page, draft key and status
+        re-key to the new id.
+        """
+        session = self._session
+        view = self._subagent_view
+        send = getattr(session, "child_input", None)
+        if session is None or view is None or view.job_id != job_id:
+            return
+        if not callable(send):
+            # A session object without the op family at all (a build older
+            # than the feature, or a reduced test double): the note is the
+            # honest answer and the text is not lost.
+            self._note_child_ops_unsupported()
+            self._hand_back_to_composer(text, dict(attachments or {}))
+            return
+        from local_operator.session.session import stamp_tui_composer_steer
+
+        message = Message.user(sent, images)
+        stamp_tui_composer_steer(message)
+        mode = delivery or self._busy_delivery_mode()
+        resume = self._child_composer_resume_armed(job_id)
+        held_attachments = dict(attachments or {})
+        view.echo_operator_message(message.id, text, delivery=mode)
+        view.clear_composer_notice()
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                result = await cast(Callable[..., Awaitable[Any]], send)(
+                    job_id, message, delivery=mode, resume=resume
+                )
+            except ChildInputRefused as refusal:
+                view.remove_operator_echo(message.id)
+                self._hand_back_to_composer(text, held_attachments)
+                if refusal.code == "child_not_live" and refusal.resumable:
+                    self._child_resume_armed.add(job_id)
+                    view.set_composer_notice(t(k.refused_child_not_live(label=label)), "warning")
+                    self._refresh_subagent_view(job_id)
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
+                        "warning",
+                    )
+                return
+            except Exception as error:  # noqa: BLE001 — every refusal keeps the text
+                view.remove_operator_echo(message.id)
+                self._hand_back_to_composer(text, held_attachments)
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=str(error))), "warning"
+                    )
+                return
+            self._child_resume_armed.discard(job_id)
+            outcome = str(result.get("outcome", "")) if isinstance(result, dict) else ""
+            if outcome == "resumed":
+                new_id = str(result.get("job_id") or job_id)
+                view.set_composer_notice(t(k.receipt_resumed(label=label)), "note")
+                if new_id != job_id:
+                    self._rekey_child_composer(job_id, new_id)
+                return
+            if outcome == "queued":
+                view.set_composer_notice(t(k.receipt_queued(label=label)), "note")
+                return
+            # ``injected``: recallable until the child drains it. The TYPED
+            # text rides along: `message.text` may already be the envelope.
+            self._held_child_steers.append((job_id, message, held_attachments, text))
+            view.set_composer_notice(t(k.receipt_injected(label=label)), "note")
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _rekey_child_composer(self, old_id: str, new_id: str) -> None:
+        """After ``outcome: resumed`` the ack's id is canonical (§3.5).
+
+        The page, the draft key, the status snapshot and the held steers all
+        follow the new id; the old one is kept only as the alias ``comms``
+        resolves. ``_open_subagent_view`` retargets the page and, through
+        ``_set_composer_target``, the composer.
+        """
+        if old_id in self._composer_drafts:
+            self._composer_drafts[new_id] = self._composer_drafts.pop(old_id)
+        if old_id in self._child_composer_status:
+            self._child_composer_status[new_id] = self._child_composer_status.pop(old_id)
+        self._child_resume_armed.discard(old_id)
+        # Resolved BEFORE the page retargets, while the old id still names a
+        # roster row this side knows.
+        self._child_label_hints[new_id] = self._composer_target_label(old_id)
+        self._held_child_steers = [
+            (new_id if held_id == old_id else held_id, message, atts, typed)
+            for held_id, message, atts, typed in self._held_child_steers
+        ]
+        self._open_subagent_view(new_id)
+        self._refresh_subagent_view(new_id)
+
+    def _recall_child_steer(self) -> bool:
+        """Esc on a child's page: lift the newest queued operator steer back.
+
+        True when the press was SPENT — a steer was recalled, or the recall
+        declined with a row saying why — so the caller does not also climb
+        the page or stop anything. False when there was nothing to recall.
+        """
+        job_id = self._composer_target
+        session = self._session
+        view = self._subagent_view
+        recall = getattr(session, "child_recall", None)
+        if job_id is None or session is None or view is None or not callable(recall):
+            return False
+        # A held row whose journal twin has landed on the page was READ by the
+        # child: it is no longer recallable, and keeping it would make Esc
+        # "recall" a delivered steer (echo gone, text reloaded, press spent)
+        # before climbing out (round 1, m2). Pruned here, on the press, from
+        # the page's own confirmation set rather than on every roster tick.
+        confirmed = getattr(view, "delivered_operator_echoes", None)
+        delivered: set[str] = (
+            set(cast(Callable[[], set[str]], confirmed)()) if callable(confirmed) else set()
+        )
+        if delivered:
+            self._held_child_steers = [
+                entry
+                for entry in self._held_child_steers
+                if not (entry[0] == job_id and str(entry[1].id) in delivered)
+            ]
+        held = [entry for entry in self._held_child_steers if entry[0] == job_id]
+        if not held:
+            return False
+        _, message, attachments, typed = held[-1]
+        editor = self._editor()
+        if editor.text.strip():
+            # Same rule as the parent recall: a half-typed draft is never
+            # displaced on the cancel key, and the decline says so.
+            self._replace_stop_notice(RECALL_DECLINE_NOTICE, "note")
+            return True
+        # The text as typed, never `message.text`: on the owner path the
+        # Message now carries the `<operator-message>` envelope (M3).
+        row_text = typed
+        editor.forget_prompt(row_text)
+        editor.load_text(row_text)
+        editor.adopt_attachments(attachments)
+        editor.move_cursor(editor._end_of_buffer())
+        self._held_child_steers.remove(held[-1])
+        view.remove_operator_echo(message.id)
+        view.clear_composer_notice()
+
+        async def run() -> None:
+            try:
+                taken = bool(
+                    await cast(Callable[..., Awaitable[Any]], recall)(job_id, str(message.id))
+                )
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                taken = False
+            if not taken:
+                # Already drained at a boundary; the composer keeps the text
+                # (the same posture as `RECALL_UNCONFIRMED_NOTICE`).
+                view.set_composer_notice(RECALL_UNCONFIRMED_NOTICE, "warning")
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+        return True
+
+    def _pause_child(self, job_id: str) -> None:
+        """Stop on a child's page = pause (resumable), per §9."""
+        session = self._session
+        view = self._subagent_view
+        pause = getattr(session, "child_pause", None)
+        if session is None or view is None or not callable(pause):
+            return
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                await cast(Callable[..., Awaitable[Any]], pause)(
+                    job_id, reason="stopped from the composer"
+                )
+            except ChildInputRefused as refusal:
+                view.set_composer_notice(
+                    t(k.refused_generic(label=label, detail=refusal.detail or refusal.code)),
+                    "warning",
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_generic(label=label, detail=str(error))), "warning"
+                    )
+                return
+            # The pause drains the child's queue with it: nothing held is
+            # recallable any more.
+            self._held_child_steers = [e for e in self._held_child_steers if e[0] != job_id]
+            view.set_composer_notice(t(k.receipt_paused(label=label)), "note")
+            self._refresh_subagent_view(job_id)
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _child_composer_live(self, job_id: str) -> bool:
+        """Whether Stop on the page has a live child to pause."""
+        view = self._subagent_view
+        if view is None or view.job_id != job_id:
+            return False
+        return view.composer_state() in ("live", "pending")
+
+    def _set_child_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> None:
+        """``/model`` / ``/effort`` / effort cycle on the targeted child.
+
+        Bypasses the delegating model's ``model_choice`` gate by design (the
+        operator is not the model). The ack carries the child's new label,
+        effort and rungs; they land in the status snapshot the strip reads.
+        """
+        session = self._session
+        view = self._subagent_view
+        setter = getattr(session, "child_set_model", None)
+        label = self._composer_target_label(job_id)
+        t = self._child_composer_text
+        k = tui_subagent_composer
+        if session is None or view is None:
+            return
+        if not callable(setter):
+            self._note_child_ops_unsupported()
+            return
+
+        async def run() -> None:
+            from local_operator.session.errors import ChildInputRefused
+
+            try:
+                result = await cast(Callable[..., Awaitable[Any]], setter)(
+                    job_id, provider=provider, model_id=model_id, effort=effort
+                )
+            except ChildInputRefused as refusal:
+                view.set_composer_notice(
+                    t(k.refused_model(label=label, detail=refusal.detail or refusal.code)),
+                    "warning",
+                )
+                return
+            except Exception as error:  # noqa: BLE001
+                if self._is_unknown_child_op(error):
+                    self._note_child_ops_unsupported()
+                else:
+                    view.set_composer_notice(
+                        t(k.refused_model(label=label, detail=str(error))), "warning"
+                    )
+                return
+            if isinstance(result, dict):
+                status = dict(self._child_composer_status.get(job_id, {}))
+                model_label = str(result.get("model_label") or "")
+                if model_label:
+                    status["model"] = {**(status.get("model") or {}), "label": model_label}
+                status["effort"] = str(result.get("effort") or "")
+                status["effort_choices"] = list(result.get("effort_choices") or [])
+                self._child_composer_status[job_id] = status
+                if effort is not None:
+                    view.set_composer_notice(
+                        t(k.model_effort_set(label=label, effort=status["effort"] or "auto")),
+                        "note",
+                    )
+                elif model_label:
+                    view.set_composer_notice(
+                        t(k.model_switched(label=label, model=model_label)), "note"
+                    )
+            self._refresh_band()
+            self._refresh_subagent_view(job_id)
+
+        self.run_worker(run(), group="child-composer", exclusive=False)
+
+    def _child_effort_levels(self, job_id: str) -> tuple[str, ...]:
+        status = self._child_composer_status.get(job_id) or {}
+        return tuple(str(rung) for rung in status.get("effort_choices") or ())
+
+    def _child_effort(self, job_id: str) -> str:
+        status = self._child_composer_status.get(job_id) or {}
+        return str(status.get("effort") or "")
 
     def _job_count(self, kind: str) -> int:
         """Jobs of one ``kind`` the band counts — ``task`` (subagents),
@@ -45791,6 +46628,20 @@ class OperatorApp(App[None]):
         # refusal always meant: would this write reach the runtime's machine?
         if command == "/model" and arg.strip().lower().split(" ")[0] == "default":
             remote_capability = None
+        # ``/model <p>/<id>`` and ``/effort`` WHILE THE COMPOSER ADDRESSES A
+        # CHILD (docs/SUBAGENT_COMPOSER.md §4) are pulled back to the local
+        # handlers, which route them to the CHILD through ``child_set_model``
+        # (over the socket on a follower). Routed as the owner's own slash
+        # they would switch the PARENT's model — measured on an attached
+        # viewer: `/effort low` on a child's page answered with the parent
+        # model's ladder refusal in the main transcript.
+        if (
+            command in {"/model", "/effort"}
+            and self._composer_target is not None
+            and self._subagent_view is not None
+            and arg.strip().lower().split(" ")[0] not in {"default", "saved", "--all"}
+        ):
+            remote_capability = None
         # ``/team chart`` is the same shape: the org chart is a VIEW this
         # terminal paints, so charting is pulled back to the local handler
         # while every other ``/team`` form routes to the owner that holds the
@@ -45977,6 +46828,14 @@ class OperatorApp(App[None]):
             # ...and for the ``/model default`` pullback, which is a local
             # config write rather than an unadvertised command.
             and not (command == "/model" and arg.strip().lower().split(" ")[0] == "default")
+            # ...and for the child-page pullback of `/model <p>/<id>` and
+            # `/effort`: those reach the owner through `child_set_model` on
+            # the control socket, not as the owner's own slash.
+            and not (
+                command in {"/model", "/effort"}
+                and self._composer_target is not None
+                and self._subagent_view is not None
+            )
         ):
             # A command the registry classifies as shared (not follower-local)
             # that the owner's capability list does NOT advertise would fall
@@ -46147,6 +47006,8 @@ class OperatorApp(App[None]):
             self._cmd_highlights(arg, notice)
         elif command == "/copy":
             self._cmd_copy(notice)
+        elif command == "/ask":
+            self._cmd_ask(arg, notice)
         elif command == "/links":
             self._cmd_links(notice)
         elif command == "/approvals":
@@ -46175,6 +47036,8 @@ class OperatorApp(App[None]):
             self._cmd_logout(arg, notice)
         elif command == "/credential":
             self._cmd_credential(arg, notice)
+        elif command == "/guard":
+            self._cmd_guard(arg, notice)
         elif command == "/team":
             self._cmd_team(arg, notice, attachments)
         elif command == "/aida":
@@ -47204,6 +48067,24 @@ class OperatorApp(App[None]):
             # on this route and on the keystroke route alike.
             self._open_model_picker()
             return
+        # WHILE THE COMPOSER ADDRESSES A CHILD (docs/SUBAGENT_COMPOSER.md §4) a
+        # selector switches the CHILD's model, as the operator, through
+        # `child_set_model`. Only the plain `/model <provider>/<id>` form: the
+        # persisting words (`default`, `saved`, `--all`) are about THIS
+        # session's configuration and keep their meaning, so a reader on a
+        # child page is never one typo from rewriting their own default.
+        child = self._composer_target
+        lowered_head = arg.strip().lower().split(" ")[0]
+        if (
+            child is not None
+            and self._subagent_view is not None
+            and lowered_head not in ("default", "saved", "--all")
+            and "/" in arg
+        ):
+            provider, _, model_id = arg.strip().partition("/")
+            if provider and model_id:
+                self._set_child_model(child, provider=provider, model_id=model_id)
+                return
         # ``/model default [<provider>/<id>]`` PERSISTS the choice as the boot
         # default (config ``hosting`` + ``model_name``), so later launches
         # open on it. Distinct from ``/model <p>/<id>``, which only switches
@@ -48843,6 +49724,48 @@ class OperatorApp(App[None]):
         settings row is (U2).
         """
         session = self._session
+        # WHILE THE COMPOSER ADDRESSES A CHILD (docs/SUBAGENT_COMPOSER.md §4)
+        # the dial is the CHILD's: its rungs come from the `child_status`
+        # snapshot (per-model, fetched on target; §3.5), the set goes through
+        # `child_set_model`, and the parent's own effort is not touched.
+        child = self._composer_target
+        if child is not None and self._subagent_view is not None:
+            child_levels = self._child_effort_levels(child)
+            child_label = self._composer_target_label(child)
+            t = self._child_composer_text
+            k = tui_subagent_composer
+            if not child_levels:
+                self._subagent_view.set_composer_notice(
+                    t(k.model_effort_unavailable(label=child_label)), "warning"
+                )
+                return
+            wanted = arg.strip().lower()
+            if not wanted:
+                self._subagent_view.set_composer_notice(
+                    t(
+                        k.model_effort_listing(
+                            label=child_label,
+                            current=self._child_effort(child) or "auto",
+                            levels=" ".join(child_levels),
+                        )
+                    ),
+                    "note",
+                )
+                return
+            if wanted != "auto" and wanted not in child_levels:
+                self._subagent_view.set_composer_notice(
+                    t(
+                        k.model_effort_listing(
+                            label=child_label,
+                            current=self._child_effort(child) or "auto",
+                            levels=" ".join(child_levels),
+                        )
+                    ),
+                    "warning",
+                )
+                return
+            self._set_child_model(child, effort=wanted)
+            return
         spec = _model_spec(session)
         if session is None or spec is None:
             self._system_notice("session is still starting…", "warning")
@@ -49366,7 +50289,14 @@ class OperatorApp(App[None]):
             self._markdown_theme_pushed = True
         except Exception:
             pass  # headless consoles without a pushable theme keep defaults
-        self.ansi_theme_dark = _brand_terminal_theme()
+        # Update the ANSI palette without firing `watch_ansi_theme_dark`: the
+        # explicit `refresh_css(animate=False)` immediately below already
+        # reparses and restyles synchronously, so assigning the reactive
+        # normally would queue a redundant second `call_next(refresh_css)`.
+        brand_ansi = _brand_terminal_theme()
+        self.set_reactive(OperatorApp.ansi_theme_dark, brand_ansi)
+        if self.current_theme.dark:
+            self._refresh_truecolor_filter(brand_ansi)
         self.refresh_css(animate=False)
         self._repaint_themed_widgets(visible_only=preview)
 
@@ -50326,6 +51256,29 @@ class OperatorApp(App[None]):
             # suggestion" everywhere else. Cycling under either changes a
             # billable setting with the receipt hidden, and pins a choice onto a
             # model the user is in the middle of choosing.
+            return
+        # ON A CHILD'S PAGE the dial is the CHILD's (docs/SUBAGENT_COMPOSER.md
+        # §4): step its own ladder (from the `child_status` snapshot) and set
+        # through `child_set_model`; the band's `⇢`-prefixed effort cell is the
+        # receipt. The refusal for a ladderless child is latched per child the
+        # same way the parent's is per model.
+        child = self._composer_target
+        if child is not None and self._subagent_view is not None:
+            child_levels = self._child_effort_levels(child)
+            child_label = self._composer_target_label(child)
+            if not child_levels:
+                if self._effort_refusal_shown != child:
+                    self._effort_refusal_shown = child
+                    self._subagent_view.set_composer_notice(
+                        self._child_composer_text(
+                            tui_subagent_composer.model_effort_unavailable(label=child_label)
+                        ),
+                        "warning",
+                    )
+                return
+            current = self._child_effort(child)
+            index = child_levels.index(current) if current in child_levels else -1
+            self._set_child_model(child, effort=child_levels[(index + 1) % len(child_levels)])
             return
         levels = self._effort_levels()
         label = getattr(self._session, "model_label", "") or "this model"
@@ -57936,6 +58889,352 @@ class OperatorApp(App[None]):
         editor can ask it BEFORE taking a secret off the operator.
         """
         return not (self._session is None and self._setup_state)
+
+    def _cmd_guard(self, arg: str = "", notice: NoticeFn | None = None) -> None:
+        """``/guard`` — Radient Guard consent, reports, and ``/guard work`` controls.
+
+        Subcommands:
+        - ``/guard`` — open the Guard overview / consent / report screen.
+        - ``/guard work`` — open work-session settings (teams, pause/resume, reports).
+        - ``/guard work finish`` — seal current session, run local checker, promote/upload.
+        - ``/guard work private`` — mark current session ``.guard-private`` irreversibly.
+        - ``/guard work start [<org> <team>]`` — bind a fresh work session explicitly.
+        - ``/guard work pause [<org>]`` / ``resume [<org>]`` / ``report <kind> [<org>]``.
+        """
+        from local_operator.guard import surface as guard_surface
+        from local_operator.paths import config_dir
+        from local_operator.server.utils import desktop_guard as _dg
+        from local_operator.tui.widgets.guard_view import (
+            GuardScreen,
+            GuardWorkScreen,
+            format_work_status,
+            load_trial_eligibility,
+            parse_guard_work_command,
+        )
+
+        root = config_dir()
+        emit = notice or self._system_notice
+        verb, rest = parse_guard_work_command(arg)
+
+        def _done(_result: str | None) -> None:
+            self._poll_guard()
+
+        if verb == "screen":
+            self.push_screen(
+                GuardScreen(root, eligibility_loader=lambda: load_trial_eligibility(root)),
+                _done,
+            )
+            return
+
+        if verb == "work_settings":
+            self.push_screen(GuardWorkScreen(root), _done)
+            return
+
+        if verb == "work_finish":
+            if self._session is None:
+                emit("No active session to finish.")
+                return
+            sid = self._session.session_id
+            can_answer = guard_surface.host_can_answer()
+            emit("Finished · Checking on this device.")
+
+            async def _finish_worker() -> None:
+                try:
+                    status = await asyncio.to_thread(
+                        _dg.finish_session, root, sid, can_answer=can_answer
+                    )
+                    emit(f"Guard work session: {format_work_status(status)}")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not finish Guard work session.")
+                self._poll_guard()
+
+            self.run_worker(_finish_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_private":
+            if self._session is None:
+                emit("No active session to mark private.")
+                return
+            sid = self._session.session_id
+
+            async def _private_worker() -> None:
+                try:
+                    status = await asyncio.to_thread(_dg.mark_session_private, root, sid)
+                    emit(f"Guard work session: {format_work_status(status)}")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not mark session private.")
+                self._poll_guard()
+
+            self.run_worker(_private_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_start":
+            if not rest:
+                self.push_screen(GuardWorkScreen(root), _done)
+                return
+            if self._session is None:
+                emit("No active session to bind. Open a fresh session first.")
+                return
+            if len(rest) < 2:
+                emit("Usage: /guard work start <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            sid = self._session.session_id
+            can_answer = guard_surface.host_can_answer()
+
+            async def _start_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                        ),
+                        org_ref,
+                    )
+                    scope = await asyncio.to_thread(_dg.work_scope, root, tenant)
+                    team_id = next(
+                        (
+                            t["id"]
+                            for t in scope.get("teams") or []
+                            if t["id"] == team_ref
+                            or str(t.get("name", "")).casefold() == team_ref.casefold()
+                        ),
+                        team_ref,
+                    )
+                    status = await asyncio.to_thread(
+                        _dg.bind_session,
+                        root,
+                        sid,
+                        tenant,
+                        team_id,
+                        can_answer=can_answer,
+                    )
+                    emit(
+                        f"Bound work session to {status.get('org_name') or tenant} / "
+                        f"{status.get('team_name') or team_id}."
+                    )
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not bind Guard work session.")
+                self._poll_guard()
+
+            self.run_worker(_start_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_toggle":
+            if len(rest) < 2:
+                emit("Usage: /guard work toggle <org> <team>")
+                return
+            org_ref, team_ref = rest[0], rest[1]
+            can_answer = guard_surface.host_can_answer()
+
+            async def _toggle_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == org_ref or s.org.casefold() == org_ref.casefold()
+                        ),
+                        org_ref,
+                    )
+                    scope = await asyncio.to_thread(_dg.work_scope, root, tenant)
+                    team_id = next(
+                        (
+                            t["id"]
+                            for t in scope.get("teams") or []
+                            if t["id"] == team_ref
+                            or str(t.get("name", "")).casefold() == team_ref.casefold()
+                        ),
+                        team_ref,
+                    )
+                    selected = list(scope.get("selected_team_ids") or [])
+                    if team_id in selected:
+                        selected = [item for item in selected if item != team_id]
+                    else:
+                        selected.append(team_id)
+                    updated = await asyncio.to_thread(
+                        _dg.update_work_scope,
+                        root,
+                        tenant,
+                        selected,
+                        can_answer=can_answer,
+                    )
+                    count = len(updated.get("selected_team_ids") or [])
+                    emit(f"Updated work team selection ({count} selected).")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not update Guard work team selection.")
+                self._poll_guard()
+
+            self.run_worker(_toggle_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb in ("work_pause", "work_resume"):
+            can_answer = guard_surface.host_can_answer()
+            if verb == "work_pause":
+                emit("Pausing… · Confirming that the host has stopped new sends.")
+
+            async def _pause_resume_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = rest[0] if rest else (states[0].tenant if len(states) == 1 else "")
+                    if not tenant:
+                        emit(f"Usage: /guard work {verb.removeprefix('work_')} <org>")
+                        return
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                        ),
+                        tenant,
+                    )
+                    if verb == "work_pause":
+                        await asyncio.to_thread(_dg.pause_work_scope, root, tenant)
+                        emit("Work-session sharing paused; pending queue discarded.")
+                    else:
+                        await asyncio.to_thread(
+                            _dg.resume_work_scope, root, tenant, can_answer=can_answer
+                        )
+                        emit("Work-session sharing resumed for future work sessions.")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not update Guard work sharing state.")
+                self._poll_guard()
+
+            self.run_worker(_pause_resume_worker(), exclusive=True, group="guard-work")
+            return
+
+        if verb == "work_report":
+            if not rest:
+                emit(
+                    "Usage: /guard work report "
+                    "<credential_exposure|excessive_guardrail|other> [org]"
+                )
+                return
+            kind = rest[0]
+            can_answer = guard_surface.host_can_answer()
+
+            async def _report_worker() -> None:
+                try:
+                    states = await asyncio.to_thread(guard_surface.org_states, root)
+                    tenant = (
+                        rest[1] if len(rest) > 1 else (states[0].tenant if len(states) == 1 else "")
+                    )
+                    if not tenant:
+                        emit("Specify an organization: /guard work report <kind> <org>")
+                        return
+                    tenant = next(
+                        (
+                            s.tenant
+                            for s in states
+                            if s.tenant == tenant or s.org.casefold() == tenant.casefold()
+                        ),
+                        tenant,
+                    )
+                    receipt = await asyncio.to_thread(
+                        _dg.send_report,
+                        root,
+                        tenant,
+                        kind,
+                        can_answer=can_answer,
+                        surface_name="tui",
+                    )
+                    emit(f"Guard report sent ({kind}, receipt {receipt['receipt_id']}).")
+                except _dg.GuardRefusal as exc:
+                    emit(exc.message)
+                except Exception:  # noqa: BLE001
+                    emit("Could not send Guard report.")
+
+            self.run_worker(_report_worker(), exclusive=True, group="guard-work")
+            return
+
+        emit(
+            "Usage: /guard [work | work start <org> <team> | work toggle <org> <team> | "
+            "work finish | work private | work pause [org] | work resume [org] | "
+            "work report <kind> [org]]"
+        )
+
+    def _poll_guard(self) -> None:
+        """Keep the Guard badge and the once-a-day notice in step. Never raises.
+
+        The notice (§15.4' C6) is shown at most once per local day on this
+        surface (``guard.surface.should_show_notice``); the badge on every
+        attach for as long as a choice is waiting.
+        """
+        try:
+            from local_operator.guard import surface as guard_surface
+            from local_operator.guard.consent import GuardConsentHost
+            from local_operator.guard.reports import GuardReports
+            from local_operator.guard.session_scope import (
+                SessionScopeError,
+                get_session_guard_status,
+            )
+            from local_operator.paths import config_dir
+            from local_operator.tui.widgets.guard_view import (
+                badge_text,
+                format_work_status,
+                notice_text,
+                receipt_text,
+            )
+
+            root = config_dir()
+            if not guard_surface.guard_available(root):
+                self._assert_guard_badge("")
+                return
+            states = guard_surface.org_states(root)
+            known = {s.tenant for s in states}
+            drafts = [d for d in GuardReports(root).drafts() if d.tenant in known]
+            badge_kind = guard_surface.badge_kind(states, reports_waiting=len(drafts))
+            badge = badge_text(states, reports_waiting=len(drafts))
+            if badge_kind not in ("waiting", "report_waiting", "sharing_pending"):
+                session = self._session
+                if session is not None:
+                    try:
+                        session_status = get_session_guard_status(root, session.session_id)
+                    except SessionScopeError:
+                        session_status = None
+                    if session_status is not None and (
+                        session_status.get("share_state") != "unshared" or badge_kind == "sharing"
+                    ):
+                        badge = f"Guard · {format_work_status(session_status)}"
+            self._assert_guard_badge(badge)
+            # The C6 line announces an org turning Guard ON; a widening is said
+            # by the badge ("new items waiting") alone, never by this sentence.
+            waiting = [s for s in states if s.state == guard_surface.STATE_WAITING]
+            if waiting and guard_surface.should_show_notice(root, surface="tui"):
+                self._system_notice(notice_text(waiting[0]))
+            # §15.4' C3 grant receipts ("... Not you? Stop sharing in /guard"):
+            # each shown once, then marked, so a grant this person did not make
+            # (the same-user residual, RFC §5.7c) is surfaced on the next poll.
+            host = GuardConsentHost(root, transport=None, mirror=False)
+            for notice in host.notices(unshown_only=True):
+                text = receipt_text(notice)
+                if text is None:
+                    continue
+                self._system_notice(text)
+                host.mark_notice_shown(int(notice["id"]))
+        except Exception:  # noqa: BLE001 - a passive indicator never breaks the app
+            logger.debug("guard poll failed", exc_info=True)
+
+    def _assert_guard_badge(self, text: str) -> None:
+        if text == self._guard_badge:
+            return
+        self._guard_badge = text
+        status = self._status
+        if status is not None:
+            status.update(guard_badge=text)
 
     def _cmd_credential(self, arg: str, notice: NoticeFn) -> None:
         """``/credential`` — list, store, or forget a session-only secret.
@@ -66764,7 +68063,7 @@ def _is_viewer(session: Any) -> TypeGuard[ViewerSessionProtocol]:
 
     **Why a predicate and not ``isinstance(session, ViewerSessionProtocol)``.**
     The obvious conversion is the honest-looking one and it costs three orders
-    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 159
+    of magnitude (~10^3x): that protocol is ``runtime_checkable`` with 165
     public members, and a positive ``isinstance`` walks every one of them.
     (The figure is RECOMPUTED with ``len(typing._get_protocol_attrs(...))`` at
     the time of measurement rather than adjusted by the size of one's own

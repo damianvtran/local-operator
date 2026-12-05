@@ -414,6 +414,7 @@ def atomic_edit(
     restore: Callable[[Any], None],
     backup: Callable[[Any], None] | None = None,
     transaction_id: str | None = None,
+    completed_binding: Callable[[Any, Any], dict[str, Any] | None] | None = None,
 ) -> Iterator[None]:
     """Exception-atomic legacy edit; signed continuations use ``transact``.
 
@@ -469,6 +470,10 @@ def atomic_edit(
                 backup(before)
             try:
                 yield
+                after = read()
+                binding = (
+                    completed_binding(before, after) if completed_binding is not None else None
+                )
             except Exception as primary:
                 try:
                     # Read only the published row. Recovery here could rename a
@@ -490,7 +495,9 @@ def atomic_edit(
                     )
                     raise primary from secondary
                 raise
-            record.update(state="complete", after=commitment(read()))
+            record.update(state="complete", after=commitment(after))
+            if binding is not None:
+                record["binding"] = binding
             _durable_json(path, record)
             _mark_consumed(consume_key)
         finally:

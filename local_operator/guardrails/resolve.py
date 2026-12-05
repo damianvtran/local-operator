@@ -3795,7 +3795,12 @@ def _case_header_end(text: str) -> int | None:
     scan(rest, spans=spans)
     at = 0
     for lo, hi in spans:
-        if rest[lo:hi] not in _DEFINITION_LEAD_WORDS | {"{", "("}:
+        word = rest[lo:hi]
+        if word not in _DEFINITION_LEAD_WORDS | {"{", "("}:
+            break
+        # ``-p`` leads only as ``time -p``; a bare ``-p`` is a command name,
+        # so ``-p case x in`` is no header (#4646 R3-B1).
+        if word == "-p" and (at == 0 or rest[slice(*spans[at - 1])] != "time"):
             break
         at += 1
     head = spans[at : at + 3]
@@ -3805,6 +3810,62 @@ def _case_header_end(text: str) -> int | None:
     if rest[a:b] == "case" and rest[e:f] == "in" and rest[c:d] not in {"(", ")"}:
         return len(text) - len(rest) + f
     return None
+
+
+def _case_pattern_positions(pieces: list[tuple[str, bool, str]]) -> list[bool]:
+    """Which pieces stand where bash accepts only a ``case`` pattern (or ``esac``).
+
+    That is the piece right after a bare ``case WORD in`` header, or after an
+    arm's ``;;`` while a case is open. ``;&``/``;;&`` are not distinguished
+    by the legacy lexer, so arms after them are NOT marked: they stay
+    dynamic words, judged (fail closed). See :func:`_case_pattern_head`.
+    """
+    marks = [False] * len(pieces)
+    open_cases = 0
+    after_header = False
+    for index, (text, _piped, op) in enumerate(pieces):
+        stripped = text.strip()
+        if after_header or (open_cases and index and pieces[index - 1][2] == ";;"):
+            marks[index] = True
+        after_header = False
+        if _CASE_END_RE.match(stripped):
+            open_cases = max(0, open_cases - 1)
+            continue
+        end = _case_header_end(stripped)
+        if end is not None:
+            open_cases += 1
+            after_header = not stripped[end:].strip()
+    return marks
+
+
+def _case_pattern_head(text: str) -> bool:
+    """Does this segment open with a ``case`` arm's pattern (``"x/$y"*)``)?
+
+    WHY (field case, PR #4475's agent, guards 0.112.5-0.113.17): the legacy
+    segmentation (``case_arms=False``, kept so a re-segmented arm can never
+    LOWER a rank) leaves an arm's closing ``)`` as the token right after its
+    pattern. A pattern holding an expansion then looked like a command word
+    only known at run time; inside a function body that "reached" every
+    defined function, the one being walked included, and a plain
+    PR-comment helper was refused as "shell function … recurses".
+
+    Bash cannot run a word followed by a BARE ``)``: outside a case arm that
+    is a syntax error, so nothing executes from it. Only that token shape
+    counts (the scanner keeps a quoted ``")"`` inside its word, and a
+    ``$(…)`` closes inside its own span), so every other dynamic word still
+    reaches the functions, failing closed. The arm's body is walked by the
+    ``case_arms=True`` pass, where a real dynamic word in it still reaches.
+    """
+    spans: list[tuple[int, int]] = []
+    scan(text, spans=spans)
+    tokens = [text[lo:hi] for lo, hi in spans]
+    # Only ``{`` is skipped: ``{ WORD )`` is a syntax error. A leading ``(``
+    # is NOT skipped (#4646 R1-B1): ``( "$cmd" )`` is a subshell that runs
+    # ``$cmd``, and reads exactly like the ``(pat)`` arm form. That form
+    # therefore stays a judged false positive, the safe side.
+    while tokens and tokens[0] == "{":
+        tokens = tokens[1:]
+    return len(tokens) >= 2 and tokens[0] != ")" and tokens[1] == ")"
 
 
 def _case_pattern(text: str) -> tuple[str, str] | None:
@@ -4322,6 +4383,12 @@ class _Walker:
             prior = definitions.get(at)
             opened = opened or (prior.nested if prior is not None else _may_nest(piece_text))
             nest_at.append(opened)
+        # #4646 R2-B1: a piece is in case-PATTERN position only right after
+        # a bare ``case … in`` header or an arm's ``;;`` while inside a case.
+        # Bash allows nothing but a pattern (or ``esac``) there, so a dynamic
+        # word in that position is never run. Anywhere else (``( true;
+        # "$cmd" )`` splits into a ``"$cmd" )`` piece) it is a command.
+        pattern_position = _case_pattern_positions(pieces)
         for index, (text, _flag, op) in enumerate(pieces):
             if op == "case-arm":
                 # Patterns may expand substitutions, but their literal words
@@ -4408,12 +4475,24 @@ class _Walker:
             if isolated:
                 snap = self._save()
                 self._segment(
-                    text, depth, heredocs, stdin_piped=piped, pipeline=pipeline, feed=feed
+                    text,
+                    depth,
+                    heredocs,
+                    stdin_piped=piped,
+                    pipeline=pipeline,
+                    feed=feed,
+                    case_position=pattern_position[index],
                 )
                 self._restore(snap)
             else:
                 self._segment(
-                    text, depth, heredocs, stdin_piped=piped, pipeline=pipeline, feed=feed
+                    text,
+                    depth,
+                    heredocs,
+                    stdin_piped=piped,
+                    pipeline=pipeline,
+                    feed=feed,
+                    case_position=pattern_position[index],
                 )
             produced = heredocs + _herestring_texts(text)
             upstream_bodies = upstream_bodies + produced
@@ -4456,7 +4535,14 @@ class _Walker:
             return
         self.functions_version += 1
 
-    def _function_call(self, raw_words: list[_RawWord], words: list[Expanded], depth: int) -> bool:
+    def _function_call(
+        self,
+        raw_words: list[_RawWord],
+        words: list[Expanded],
+        depth: int,
+        *,
+        case_pattern: bool = False,
+    ) -> bool:
         """Walk a called function's body here; ``True`` when the segment WAS a call.
 
         Also notes ``export -f`` and walks every body for calls it cannot pin
@@ -4482,7 +4568,7 @@ class _Walker:
         if name is not None and name in self.functions:
             self._call_candidates(name, depth)
             return True
-        self._opaque_function_call(raw_words, head, depth)
+        self._opaque_function_call(raw_words, head, depth, case_pattern=case_pattern)
         return False
 
     def _alias_targets(self, head: list[Expanded]) -> list[str]:
@@ -4627,7 +4713,12 @@ class _Walker:
                 self._call_candidates(name, depth)
 
     def _opaque_function_call(
-        self, raw_words: list[_RawWord], head: list[Expanded], depth: int
+        self,
+        raw_words: list[_RawWord],
+        head: list[Expanded],
+        depth: int,
+        *,
+        case_pattern: bool = False,
     ) -> None:
         """Walk every body when this segment could call one the walker can't name."""
         name = head[0].text if head and not head[0].opaque else ""
@@ -4659,8 +4750,12 @@ class _Walker:
             ),
             None,
         )
-        dynamic = command is not None and (
-            command.broken or any(p.kind in ("pbare", "pdq", "sub") for p in command.parts)
+        # ``case_pattern`` (:func:`_case_pattern_head`): the "command word" is
+        # a case arm's pattern, which bash never runs.
+        dynamic = (
+            not case_pattern
+            and command is not None
+            and (command.broken or any(p.kind in ("pbare", "pdq", "sub") for p in command.parts))
         )
         why: str | None = None
         if dynamic:
@@ -4835,7 +4930,11 @@ class _Walker:
         stdin_piped: bool = False,
         pipeline: str = "",
         feed: _Feed | None = None,
+        case_position: bool = False,
     ) -> None:
+        # Both the POSITION (``_case_pattern_positions``) and the shape: read
+        # before ``_strip_grouping``, which drops the arm's bare ``)``.
+        case_pattern = case_position and _case_pattern_head(text)
         text = _strip_grouping(text)
         if not text:
             return
@@ -4908,7 +5007,9 @@ class _Walker:
             if self.functions:
                 self._opaque_function_call(raw_words, words, depth)
             return
-        if self.functions is not None and self._function_call(raw_words, words, depth):
+        if self.functions is not None and self._function_call(
+            raw_words, words, depth, case_pattern=case_pattern
+        ):
             return
         name = os.path.basename(words[0].text)
         if name in _DECLARE_WORDS:
@@ -6738,17 +6839,15 @@ class _Walker:
     def _add(self, exp: Expanded, op: str, program: str, *, selected: bool = False) -> None:
         if exp.vanished and not exp.empty:
             return
-        pinned = self._for_glob_words(exp) if op in ("overwrite", "append") else None
+        pinned = (
+            self._for_glob_words(exp) if op in ("delete", "move", "overwrite", "append") else None
+        )
         if pinned is not None:
-            # ``$f`` from ``for f in <glob>``: one target per list word, each
-            # the glob (or literal) bash iterates — never the opaque cwd.
-            # WRITES ONLY (in-place edits and redirections here; a copy's
-            # overwritten destination is folded the same way in
-            # ``_add_overwrite_dest``):
-            # a delete/move keeps the opaque reading, because a glob DELETE
-            # ranks by rules that are looser than the opaque judge for some
-            # shapes (``rm -rf .worktrees/*`` ranks LOW today, foreign trees
-            # included), and this fix must not widen what a loop may remove.
+            # ``$f`` (or ``$f/<clean-suffix>``) from ``for f in <glob>``: one
+            # target per list word, each the glob (or literal) bash iterates —
+            # never collapsing onto an opaque cwd/$HOME. Downstream ranking
+            # still checks CRITICAL globs, _reached_worktrees and cache rules
+            # on every expanded target.
             for word in pinned:
                 self._add(word, op, program, selected=selected)
             return
@@ -7094,16 +7193,31 @@ class _Walker:
             self._set_link(key, pointee)
 
     def _for_glob_words(self, exp: Expanded) -> list[Expanded] | None:
-        """The list words a whole-word ``$VAR`` bound by a glob ``for`` stands for.
+        """The list words a ``$VAR`` (or ``$VAR/<clean-suffix>``) bound by a
+        glob ``for`` stands for.
 
-        Only when the word is EXACTLY that one value (``$f``, ``"$f"``,
-        ``${f}``): a prefix, suffix or second expansion leaves it opaque, the
-        fail-closed reading it had before.
+        Accepts either the exact binding (``$f``, ``"$f"``, ``${f}``) or the
+        binding followed by a clean literal subpath starting with ``/`` (no
+        ``..`` and no opaque/temp/credential markers, e.g. ``"$wt/target"``).
+        Any prefix, traversal or second expansion stays opaque (fail closed).
         """
         text = exp.text
-        if not text.startswith(FOR_GLOB_MARK) or not text.endswith(OPAQUE_MARK):
+        if not text.startswith(FOR_GLOB_MARK):
             return None
-        key = text[len(FOR_GLOB_MARK) : -len(OPAQUE_MARK)]
+        end = text.find(OPAQUE_MARK, len(FOR_GLOB_MARK))
+        if end == -1:
+            return None
+        key = text[len(FOR_GLOB_MARK) : end]
+        suffix = text[end + len(OPAQUE_MARK) :]
+        if suffix:
+            if (
+                not suffix.startswith("/")
+                or ".." in suffix.split("/")
+                or OPAQUE_MARK in suffix
+                or TEMP_MARK in suffix
+                or CREDENTIAL_MARK in suffix
+            ):
+                return None
         binding = self.for_globs.get(key)
         if binding is None or exp.substitutions or exp.empty or exp.temp:
             return None
@@ -7115,7 +7229,16 @@ class _Walker:
             # unknowable one, cwd ``None``) in the body; the pin would name
             # the wrong file. The opaque reading is the fail-closed one.
             return None
-        return [Expanded(text=t, pattern=p, opaque_contained=False) for t, p in entries]
+        if not suffix:
+            return [Expanded(text=t, pattern=p, opaque_contained=False) for t, p in entries]
+        return [
+            Expanded(
+                text=t.rstrip("/") + suffix,
+                pattern=(p.rstrip("/") + suffix) if p is not None else None,
+                opaque_contained=False,
+            )
+            for t, p in entries
+        ]
 
     def _iterations(self, exp: Expanded) -> list[tuple[tuple[str, ...], dict[str, str]]] | None:
         """``(loop vars, {ref name: value})`` for every iteration after the first.
@@ -7562,29 +7685,259 @@ _GH_BODY_FILE_COMMANDS = frozenset(
     }
 )
 _GH_BODY_FILE_FLAGS = ("-F", "--body-file", "--notes-file")
+_GH_PROSE_COMMANDS = frozenset(
+    {
+        ("pr", "comment"),
+        ("pr", "create"),
+        ("pr", "edit"),
+        ("issue", "comment"),
+        ("issue", "create"),
+        ("issue", "edit"),
+    }
+)
+_GLAB_PROSE_COMMANDS = frozenset(
+    {
+        ("mr", "note"),
+        ("mr", "create"),
+        ("mr", "update"),
+        ("issue", "note"),
+        ("issue", "create"),
+        ("issue", "update"),
+    }
+)
+_GIT_PROSE_SUBCOMMANDS = frozenset({"commit", "tag", "notes"})
+_GIT_GLOBAL_VALUE_FLAGS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+)
+_GIT_PROSE_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-C",
+        "--reuse-message",
+        "-c",
+        "--reedit-message",
+        "-t",
+        "--template",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--ref",
+        "-o",
+        "--output",
+    }
+)
+_GIT_PROSE_BOOL_SHORT: dict[str, str] = {
+    "commit": "asnvqeoi",
+    "tag": "asvf",
+    "notes": "f",
+}
+_GH_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--body-file",
+        "--notes-file",
+        "-R",
+        "--repo",
+        "-B",
+        "--base",
+        "-H",
+        "--head",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-m",
+        "--milestone",
+        "-p",
+        "--project",
+        "-r",
+        "--reviewer",
+        "-T",
+        "--template",
+    }
+)
+_GLAB_OTHER_VALUE_FLAGS = frozenset(
+    {
+        "-F",
+        "--file",
+        "-R",
+        "--repo",
+        "-a",
+        "--assignee",
+        "-l",
+        "--label",
+        "-b",
+        "--target-branch",
+        "-s",
+        "--source-branch",
+        "--milestone",
+        "--reviewer",
+        "--template",
+    }
+)
+
+
+def _prose_flag_word_ids(
+    args: list[Expanded],
+    short_flags: tuple[str, ...],
+    long_flags: tuple[str, ...],
+    *,
+    skip_value_flags: frozenset[str] = frozenset(),
+    bool_short_chars: str = "",
+) -> set[int]:
+    """Collect word ids for prose-only flag values (both ``-m val``, combined
+    short flags like ``-am val`` when preceding letters are known boolean
+    switches, and glued ``-mval`` / ``--message=val``).
+
+    Skips value tokens of preceding value-taking flags (such as ``-F`` /
+    ``--file`` / ``-C``) so ``git commit -F -m <file>`` or ``gh pr comment 42
+    -F -b <file>`` never exempts ``<file>``. Never exempts file flags.
+    """
+    short_chars = {sf[1:] for sf in short_flags if len(sf) == 2 and sf.startswith("-")}
+    skip_short_chars = {sf[1:] for sf in skip_value_flags if len(sf) == 2 and sf.startswith("-")}
+    out: set[int] = set()
+    i = 0
+    while i < len(args):
+        text = args[i].text
+        if text == "--":
+            break
+        if text in skip_value_flags:
+            i += 2
+            continue
+        if text in short_flags or text in long_flags:
+            if i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if any(text.startswith(f"{lf}=") for lf in long_flags):
+            out.add(id(args[i]))
+            i += 1
+            continue
+        if text.startswith("-") and not text.startswith("--") and len(text) > 2:
+            # Combined short options: walk known boolean switches until we hit a
+            # prose short flag (taking the remainder or next arg) or a
+            # non-prose value flag (consuming the remainder or next arg).
+            consumed_next = False
+            for idx, ch in enumerate(text[1:]):
+                if ch in short_chars:
+                    if idx + 1 == len(text) - 1:
+                        if i + 1 < len(args):
+                            out.add(id(args[i + 1]))
+                        consumed_next = True
+                    else:
+                        out.add(id(args[i]))
+                    break
+                if ch in skip_short_chars:
+                    if idx + 1 == len(text) - 1:
+                        consumed_next = True
+                    break
+                if ch not in bool_short_chars:
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        i += 1
+    return out
+
+
+def _git_subcommand_with_index(args: list[Expanded]) -> tuple[str | None, int]:
+    """Return ``(subcommand, index)`` skipping leading global git options."""
+    i = 0
+    while i < len(args):
+        t = args[i].text
+        if t == "--":
+            return None, i
+        if t in _GIT_GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        return t, i
+    return None, len(args)
 
 
 def _read_inputs(name: str, args: list[Expanded]) -> set[int]:
-    """Ids of words a non-read-only program provably only READS.
+    """Ids of words a non-read-only program provably only READS or treats as
+    pure prose (never filesystem mutations).
 
-    The backstop skips them, exactly like the identified sources of a fully
-    modelled copy. Deliberately narrow: today only ``gh``'s body/notes file;
-    every other word of the call (``--repo``, a positional path) still meets
-    the backstop, and a glued ``--body-file=<p>`` is a read too.
+    The backstop skips them so mentioning a path inside a commit message, PR
+    comment/body/title or MR note/description does not trigger a false-positive
+    path touch. File flags (``-F``/``--file``/``--body-file``) are NEVER treated
+    as prose; ``gh``'s documented body/notes file reads keep their narrow
+    read-input exemption.
     """
+    if name == "git":
+        sub, sub_idx = _git_subcommand_with_index(args)
+        if sub in _GIT_PROSE_SUBCOMMANDS:
+            return _prose_flag_word_ids(
+                args[sub_idx + 1 :],
+                ("-m",),
+                ("--message",),
+                skip_value_flags=_GIT_PROSE_OTHER_VALUE_FLAGS,
+                bool_short_chars=_GIT_PROSE_BOOL_SHORT.get(sub, ""),
+            )
+        return set()
+    if name == "glab":
+        positional = [w.text for w in args if not w.text.startswith("-")][:2]
+        if tuple(positional) in _GLAB_PROSE_COMMANDS:
+            return _prose_flag_word_ids(
+                args,
+                ("-m", "-d", "-t"),
+                ("--message", "--description", "--title"),
+                skip_value_flags=_GLAB_OTHER_VALUE_FLAGS,
+            )
+        return set()
     if name != "gh":
         return set()
     positional = [w.text for w in args if not w.text.startswith("-")][:2]
-    if tuple(positional) not in _GH_BODY_FILE_COMMANDS:
-        return set()
     out: set[int] = set()
-    for i, w in enumerate(args):
-        if w.text in _GH_BODY_FILE_FLAGS and i + 1 < len(args):
-            out.add(id(args[i + 1]))
-        elif w.text.startswith(("--body-file=", "--notes-file=")):
-            out.add(id(w))
-        elif w.text.startswith("-F") and len(w.text) > 2 and not w.text.startswith("--"):
-            out.add(id(w))
+    body_file_ok = tuple(positional) in _GH_BODY_FILE_COMMANDS
+    prose_ok = tuple(positional) in _GH_PROSE_COMMANDS
+    if not body_file_ok and not prose_ok:
+        return out
+    # Single left-to-right pass so a value token for ``-F`` (e.g. ``-F -b file``)
+    # is never misread as ``-b`` (and vice versa for ``-b -F file``).
+    i = 0
+    while i < len(args):
+        w = args[i]
+        text = w.text
+        if text == "--":
+            break
+        if text in _GH_BODY_FILE_FLAGS:
+            if body_file_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body-file=", "--notes-file=")) or (
+            text.startswith("-F") and len(text) > 2 and not text.startswith("--")
+        ):
+            if body_file_ok:
+                out.add(id(w))
+            i += 1
+            continue
+        if text in ("-b", "-t", "--body", "--title"):
+            if prose_ok and i + 1 < len(args):
+                out.add(id(args[i + 1]))
+            i += 2
+            continue
+        if text.startswith(("--body=", "--title=")) or (
+            (text.startswith("-b") or text.startswith("-t"))
+            and len(text) > 2
+            and not text.startswith("--")
+        ):
+            if prose_ok:
+                out.add(id(w))
+            i += 1
+            continue
+        if text in _GH_OTHER_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
     return out
 
 

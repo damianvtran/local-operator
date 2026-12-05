@@ -28,6 +28,12 @@ Removing one is a product decision, never a code cleanup.
 **Translations are idiomatic, never literal.** An LLM translator produces them
 from `i18n/glossary.md` and the locale's style guide, then an **independent**
 auditor (never the same agent) passes them before the ledger row ships.
+Routine PR deltas (≤ ~30 new/changed keys) batch that work: one translator pass
+across all changed locales, then one independent consolidated auditor pass
+across them; per-locale splits are for bulk migrations (> ~50 keys) or a new
+language. Batching changes the shape of the work, not what is required: the
+second audit, per-(locale, namespace) receipts and the coverage/evidence gates
+all stay in full.
 Placeholders, ICU syntax and plural arms are preserved exactly; RTL locales
 follow the direction rules in their style guide.
 
@@ -5082,3 +5088,127 @@ could otherwise use. And when a tool's cost is in doubt, measure it: add it,
 run `/context`, and confirm the schema delta is justified by the capability.
 Adding a second gating convention beside `createIf` is itself a footprint
 regression — extend the table, do not invent a parallel mechanism.
+
+## CI and test efficiency standards
+
+This repository maintains a strict GitHub Actions runner-minute and concurrency
+budget (40 standard slots / 5 macOS slots account-wide). Both test authors and
+workflow authors must follow these rules so the suite stays fast and affordable.
+
+### Merge gate tiers and cadence
+
+* **Risk-tiered PR `Merge gate (full suite)`** (`scripts/merge_gate_plan.py` in
+  `.github/workflows/full-suite.yml`):
+  * **Tier 0 (`skip`)**: inert changes (`docs/**`, `mobile/web/**`, `extension/**`)
+    and verified 1-line `release_bump` PRs boot zero unit/e2e VMs.
+  * **Tier 1 (`tests-only`)**: changes confined to `tests/**` or non-infra
+    `scripts/**` (no root/shared `conftest.py`) run only changed + directly
+    affected tests on 1 dynamic shard (e2e only if `tests/e2e/**` or e2e helpers
+    changed).
+  * **Tier 2 (`scoped-prod`)**: non-hub `local_operator/**` changes run selected
+    tests on 1–2 dynamic shards, plus 1 fast Linux e2e smoke shard only when
+    `tui/`, `session/`, `harness/`, or `mcp/` is touched.
+  * **Tier 3A (`hub-subsystem`)**: high-churn hub files (`session/session.py`,
+    `harness/types.py`, `harness/loop.py`, `tui/app.py`, `tui/local_operator.tcss`,
+    `cli.py`, `session_factory.py`) run the owning subsystem's tests + direct
+    importers + curated cross-subsystem smoke pack on 2 dynamic shards + 1 fast
+    Linux e2e smoke shard.
+  * **Tier 3B (`full`)**: hard-denylisted paths (`.github/**`, root/unit/e2e
+    `conftest.py`, `tests/shard_*.py`, CI scoping scripts, non-version
+    `pyproject.toml`, `uv.lock`, `local_operator/{__init__,paths,config,types}.py`,
+    unplaced product modules) or PRs carrying the opt-in **`run-full-suite`**
+    label run the full 6-shard Python 3.13 unit suite + 2-shard Linux `tui-e2e`.
+* **Post-merge & nightly backstop**:
+  * Ordinary `push: main` merges are batched (and verified 1-line `release_bump`
+    pushes skip heavy work when `HEAD^` already has a green `full-suite.yml`
+    verdict; unverified or red-parent release commits still run in full).
+  * A **6-hourly rolling batch** (`41 */6 * * *`) tests `main`'s tip on Python
+    3.13 + Linux `tui-e2e` (skipping tips already covered, and reusing verified
+    unchanged pure-Python unit test results from `main`'s shared content-addressed
+    cache while always running cache misses, `GUARD_TESTS`, and subprocess/walk
+    tests).
+  * A **daily nightly** (`17 7 * * *` in `full-suite.yml` and `17 6 * * *` in
+    `ci.yml`) runs the full **100% uncached** 3.12 + 3.13 + Linux/macOS `tui-e2e`
+    + `--cov` (`core = "sysmon"`) + whole-tree `pyright`/`lint`/`pip-audit`/
+    `xplat-probe` backstop.
+* **Shared CI test-result cache** (`full-suite.yml`, Python 3.13 only):
+  * **Writes happen only on `refs/heads/main`** (nightly, dispatch, non-batched
+    pushes, 6-hourly): shards record with `-p tests.ci_test_cache`, and the
+    `update-test-cache` job merges fragments into one gzipped
+    `test-cache-v1-linux-py3.13-<env16>-<run>` entry, saves only when bytes
+    changed, then prunes to the newest 2 generations. Retention: 14 days, 4
+    passing digests per file, 2 env keys (~hundreds of KiB total). Every
+    bookkeeping step is `continue-on-error`, so cache trouble never reds a green
+    suite.
+  * **Reads are read-only** (`actions/cache/restore`) and happen only on tiered
+    PR merge gates (helpers extracted from trusted `HEAD^1`) and the 6-hourly
+    batch. Nightly, `workflow_dispatch`, `push: main`, and Tier 3B / the
+    `run-full-suite` label always run uncached. A 100% hit still runs one smoke
+    file so JUnit and the serial-control proof stay valid.
+  * Do not add `actions/cache@`/`cache/save` to the `test` job or let PR runs
+    write the test cache; branch-scoped entries are invisible to other branches
+    and only consume quota.
+
+### Local & cross-branch test caching (`make test-cached`)
+
+Use `make test-cached` (or `make test-cached TESTS=tests/unit/<pkg>/`) to run
+unit tests with the shared cross-worktree cache
+(`~/.cache/local-operator/test-cache/v1/`):
+
+* Pure in-process unit test files (~78.6% of `tests/unit/`) record their exact
+  runtime executed `.py` files (`sys.monitoring`), imported modules
+  (`builtins.__import__` / `importlib.import_module`), top-level static import
+  closure, opened non-`.py` repo files, scanned directories (`os.scandir` /
+  `os.listdir`), touched `local_operator/<subpkg>` package-data trees, and
+  environment fingerprint (`env_key`).
+* Up to 8 recent passing digests are kept per `(env_key, test_file)`, so
+  branches cut off `main` (and sibling worktrees) reuse `main`'s passing results
+  automatically until any direct or transitive input changes.
+* **Fail-closed exclusions (never cached):** `GUARD_TESTS`, `tests/e2e/`, any
+  test mentioning or triggering a subprocess/fork/exec (`sys.addaudithook`),
+  repo-walk/manifest/snapshot/version-metadata tests, repo-tree writers
+  (`test-artifacts/**`), partial runs (`-k`, `-m`, `--deselect`, `path::node`),
+  and failing tests (which actively evict stale entries). Bypass lookup
+  explicitly with `NO_CACHE=1 make test-cached` (or
+  `python scripts/test_cache.py run --no-cache ...`).
+
+### Test authoring rules
+
+1. **No tautological, source-grepping, or historical migration-slice pin tests.**
+   Test observable runtime behaviour and contracts, not doc-prose wording,
+   comment text, or historical refactor trivia. Keep AST/manifest guards only
+   for real security, packaging, import-graph, or workflow-safety invariants.
+2. **No uncached whole-repo AST scans or graph builds per test.** Any test that
+   parses the repository (`build_import_graph`, `rglob("*.py")`, catalogue loads)
+   must share a module- or session-scoped fixture and avoid O(N×U) per-file
+   re-computation.
+3. **No booting Textual `OperatorApp` inside loops.** Reuse one mounted app/pilot
+   and drive `pilot.resize_terminal(...)` or state resets instead of repeatedly
+   constructing and tearing down `app.run_test()` across width/state matrices.
+4. **No unpatched multi-second sleeps or production crypto cost in unit tests.**
+   Inject clocks/events/short intervals instead of sleeping seconds, and patch
+   production KDF parameters (e.g., `SCRYPT_N`) to fast test values outside
+   explicit crypto-parameter assertions.
+5. **No uncached `load_catalogue()` or repeated subprocess/interpreter builds.**
+   Cache read-only fixtures (`i18n` catalogues, built wheels, synthetic venvs) at
+   module scope; prefer fast pure-Python unit tests over spawning real
+   subprocesses unless the subprocess boundary itself is under test.
+
+### Workflow authoring rules
+
+1. **Use `uv` + caching everywhere.** Set up dependencies with
+   `astral-sh/setup-uv@v5` (`enable-cache: true`) + `uv pip install --system`
+   rather than uncached `pip install --upgrade pip && pip install`.
+2. **Dynamic `fromJSON` shards — zero idle VMs.** Never boot static matrix legs
+   just to skip their steps with `LEG_IDLE`-style guards; size the matrix from
+   the planner's output.
+3. **Scope checks on PRs; run whole-tree nightly.** PR pushes run scoped `lint`
+   and scoped `pyright` (changed `.py` + depth-1 importers via
+   `scripts/pyright_scope.py`), without `--cov` or `coverage-report`; reserve
+   whole-tree scans, dual-Python matrices, and macOS `tui-e2e` for nightly and
+   release runs.
+4. **Never add hourly/sub-hourly crons or duplicate `push: main` full matrices
+   without a measured runner-minute budget.** Background sweeps run at most
+   hourly/daily; ordinary post-merge pushes rely on the PR gate + 6-hourly/nightly
+   batches rather than duplicating PR CI per commit.
+

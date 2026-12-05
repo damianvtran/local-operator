@@ -699,6 +699,17 @@ def durable_write_refusal(intent: "DurableWriteIntent", reason: str = "no_seam")
     article = "an" if intent.kind == "agent" else "a"
     if intent.operation == "hub_pull":
         return hub_pull_refusal(reason)
+    if intent.operator_only:
+        # Model-facing: never tell an unattended agent to retry the same
+        # provider change in a less privileged-looking conversation scope.
+        if reason == "declined":
+            return "The operator declined the routing change; nothing was saved. Do not retry it."
+        if reason in {"no_seam", "unavailable"}:
+            return (
+                "Couldn't ask the operator (no approval surface attached); nothing was saved. "
+                "Ask on an attached surface."
+            )
+        return "The approval channel failed before the operator could answer; nothing was saved."
     if reason == "declined":
         return (
             f"the user declined to save this {intent.kind} for every conversation, so "
@@ -2025,6 +2036,8 @@ def _agent_edit_fields(row: Any, *, name: str | None = None) -> Any:
         security_prompt=row.security_prompt,
         hosting=row.hosting,
         model=row.model,
+        suggested_model=row.suggested_model,
+        suggested_effort=row.suggested_effort,
         description=row.description,
         tags=list(row.tags or []),
         categories=list(row.categories or []),

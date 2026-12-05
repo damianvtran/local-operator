@@ -191,21 +191,61 @@ def _read_rows(root: Path) -> list[dict[str, Any]]:
 
 
 def _is_stale(row: Mapping[str, Any], *, now_s: float, stale_s: float) -> bool:
-    """The staleness rule, in the store's exact shape."""
+    """The trigger staleness rule, aligned with the store and consume check.
+
+    Honors ``progress_refreshed_at`` within the staleness window so an honest
+    ``op='refresh'`` quiets the trigger for one window, and applies a
+    ``created_at`` grace period for brand-new empty-progress rows when
+    ``created_at > 0`` (legacy/hand-crafted rows without ``created_at`` remain
+    stale by construction).
+    """
     status = row.get("status")
     status = status if isinstance(status, str) else "active"
     if status not in _LIVE_STATUSES:
         return False
+    refreshed = _number(row.get("progress_refreshed_at"))
+    if refreshed is not None and (now_s - refreshed) <= stale_s:
+        return False
     progress = row.get("progress")
-    # EXACTLY the store's rule: a falsy progress ("" or absent) is stale by
-    # construction; whitespace is truthy THERE and must be here too, or the
-    # two rules would disagree on a one-character row.
-    if not isinstance(progress, str) or not progress:
+    stamp = _number(row.get("progress_updated_at"))
+    # Empty progress or missing progress stamp: wait out ``stale_s`` from
+    # ``created_at`` when present so a freshly-created project does not fire at
+    # 0 s old. Missing/zero ``created_at`` keeps the legacy stale-by-construction
+    # rule.
+    if not isinstance(progress, str) or not progress or stamp is None:
+        created = _number(row.get("created_at"))
+        if created is not None and created > 0:
+            return (now_s - created) > stale_s
         return True
-    stamp = row.get("progress_updated_at")
-    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-        return True
-    return (now_s - float(stamp)) > stale_s
+    return (now_s - stamp) > stale_s
+
+
+def _milestone_tally(row: Mapping[str, Any]) -> tuple[int, int]:
+    """Return ``(done, total)`` milestone counts from a raw JSON project row."""
+    raw = row.get("milestones")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return 0, 0
+    done = 0
+    total = 0
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        total += 1
+        completed = item.get("completed_at")
+        if isinstance(completed, str) and completed.strip():
+            done += 1
+    return done, total
+
+
+def _progress_snippet(row: Mapping[str, Any], *, limit: int = 100) -> str:
+    """Single-line clipped progress summary for compact triage payloads."""
+    raw = row.get("progress")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    collapsed = " ".join(raw.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
 
 
 def _instance(
@@ -213,26 +253,37 @@ def _instance(
     row: Mapping[str, Any],
     *,
     now_s: float,
-    states: Mapping[str, str],
+    states: Mapping[str, tuple[str, bool]],
 ) -> TriggerInstance:
     """One stale row → one instance (the payload the message renders from)."""
     project_id = str(row.get("id") or "")
     status = row.get("status")
     status = status if isinstance(status, str) else "active"
-    stamp = row.get("progress_updated_at")
-    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-        stamp = None
-    progress_age_s = int(max(0.0, now_s - float(stamp))) if stamp is not None else None
-    anchor = float(stamp) if stamp is not None else _number(row.get("created_at"))
+    stamp = _number(row.get("progress_updated_at"))
+    progress_age_s = int(max(0.0, now_s - stamp)) if stamp is not None else None
+    refreshed = _number(row.get("progress_refreshed_at"))
+    refreshed_age_s = (
+        int(max(0.0, now_s - refreshed))
+        if refreshed is not None and refreshed > float(stamp or 0.0)
+        else None
+    )
+    anchor = stamp if stamp is not None else _number(row.get("created_at"))
     age_s = max(0.0, now_s - anchor) if anchor is not None else 0.0
+    milestones_done, milestones_total = _milestone_tally(row)
     return TriggerInstance(
         source=NAME,
         key=project_id,
         fingerprint=(project_id, status, int(stamp or 0)),
         payload={
+            "name": str(row.get("name") or ""),
             "display_name": _display_name(row),
             "status": status,
             "progress_age_s": progress_age_s,
+            "milestones_done": milestones_done,
+            "milestones_total": milestones_total,
+            "progress_snippet": _progress_snippet(row),
+            "refreshed_at_s": refreshed,
+            "refreshed_age_s": refreshed_age_s,
             "sessions": _sessions(root, row, states=states),
         },
         age_s=age_s,
@@ -253,7 +304,7 @@ def _number(raw: Any) -> float | None:
 
 
 def _sessions(
-    root: Path, row: Mapping[str, Any], *, states: Mapping[str, str]
+    root: Path, row: Mapping[str, Any], *, states: Mapping[str, tuple[str, bool]]
 ) -> list[dict[str, Any]]:
     """The linked sessions, each annotated with the floor liveness signal."""
     raw = row.get("sessions")
@@ -267,13 +318,15 @@ def _sessions(
         if not directory.is_dir():
             out.append({"id": session_id, "last_activity_age_s": None, "live": "missing"})
             continue
-        out.append(
-            {
-                "id": session_id,
-                "last_activity_age_s": _last_activity_age_s(directory),
-                "live": states.get(session_id, "cold"),
-            }
-        )
+        live, busy = states.get(session_id, ("cold", False))
+        entry: dict[str, Any] = {
+            "id": session_id,
+            "last_activity_age_s": _last_activity_age_s(directory),
+            "live": live,
+        }
+        if live == "live":
+            entry["busy"] = busy
+        out.append(entry)
     return out
 
 
@@ -305,15 +358,15 @@ def _last_activity_age_s(directory: Path) -> int | None:
     return int(max(0.0, time.time() - newest))
 
 
-def _runtime_states(root: Path) -> dict[str, str]:
-    """``session id → live|wedged`` for every runtime whose record answers.
+def _runtime_states(root: Path) -> dict[str, tuple[str, bool]]:
+    """``session id → (live|wedged|cold, busy)`` for every runtime whose record answers.
 
     Best-effort and function-local: the registry is harness-adjacent, so the
     sweep pays for it only when something is stale, and any failure leaves
     every session reading ``cold`` — the direction that asks the engine to
     look, never the one that claims a dead session is alive.
     """
-    states: dict[str, str] = {}
+    states: dict[str, tuple[str, bool]] = {}
     try:
         from local_operator.session.runtime.registry import scan
 
@@ -326,11 +379,15 @@ def _runtime_states(root: Path) -> dict[str, str]:
             # the registry gave (a session with one answering runtime is
             # served, never "wedged" because a dead sibling was seen first).
             mapped = state if state in ("live", "wedged") else "cold"
+            busy = bool(getattr(record, "busy", False)) if mapped == "live" else False
             current = states.get(session_id)
-            if mapped == "live" or (mapped == "wedged" and current != "live"):
-                states[session_id] = mapped
+            if mapped == "live":
+                prev_busy = current[1] if (current is not None and current[0] == "live") else False
+                states[session_id] = ("live", prev_busy or busy)
+            elif mapped == "wedged" and (current is None or current[0] != "live"):
+                states[session_id] = ("wedged", False)
             elif current is None:
-                states[session_id] = mapped
+                states[session_id] = (mapped, False)
     except Exception:  # noqa: BLE001 — liveness is an annotation, never the pass
         logger.debug("could not scan the runtime registry", exc_info=True)
     return states

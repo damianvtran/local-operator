@@ -299,6 +299,41 @@ async def test_tool_surface_matches_create_tools_for_the_same_allow_list(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy_only", [False, True])
+async def test_mcp_only_declaration_never_builds_excluded_builtins(
+    scratch: SessionRoots, monkeypatch: pytest.MonkeyPatch, policy_only: bool
+) -> None:
+    from local_operator.tools.registry import TOOL_BUILDERS
+
+    built: list[str] = []
+    # Record rather than raising: capability merges deliberately catch builder
+    # failures. Both the initial and late capability passes must stay empty.
+    for name in TOOL_BUILDERS:
+        monkeypatch.setitem(TOOL_BUILDERS, name, lambda ctx, name=name: built.append(name))
+    tools = ("mcp__fixture_search",)
+    spec = _mock_spec(
+        tools=None if policy_only else tools, approvals=ApprovalPolicy.declared(tools)
+    )
+    async with sdk.open_session(spec, roots=scratch) as session:
+        cast(Any, session)._merge_capability_tools()
+    assert built == []
+
+
+@pytest.mark.asyncio
+async def test_late_named_capability_arrives_on_cold_open_and_resume(scratch: SessionRoots) -> None:
+    spec = _mock_spec(tools=("read", "ask"))
+    for resumed in (False, True):
+        async with sdk.open_session(spec, roots=scratch) as session:
+            live = cast(Any, session)
+            assert set(live.tool_inventory) == {"read"}
+            live.set_ask_handler(_never_gate)  # Presence gates construction; never called.
+            assert set(live.tool_inventory) == {"read", "ask"}
+            if not resumed:
+                await live.prompt("seed")  # The mock provider creates a resumable transcript.
+                spec = spec.with_resume(live.session_id)
+
+
+@pytest.mark.asyncio
 async def test_the_default_surface_is_the_same_set_as_create_tools(scratch: SessionRoots) -> None:
     """An unrestricted SDK session reaches the same surface a session built
     anywhere else with the same context reaches — the full default registry
@@ -1272,7 +1307,7 @@ async def test_open_session_applies_the_output_contract_through_the_session_meth
         assert contract.format == "json"
         assert contract.max_attempts == 2
         blocks = await concrete._prepare_system_blocks(commit_state=False)
-        assert any(block.startswith("Output contract:") for block in blocks)
+        assert contract.system_block() in blocks
         assert any('"required"' in block for block in blocks)
 
 

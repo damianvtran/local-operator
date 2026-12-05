@@ -9,7 +9,7 @@ import { useScrollCues } from "../lib/use-scroll-cues";
  * Auto-scroll: the view follows the tail only while the user is already at
  * the bottom. Scrolling up to read must never be yanked back by a repaint.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AssistantPart, InlineUiMessages } from "../inline-ui-parts";
 import { AssistantContent } from "./inline-ui";
 import { AskRow } from "./ask-row";
@@ -18,7 +18,7 @@ import { BridgeCardBodyPanel, isBridgeCardNotice } from "./bridge-card-body";
 import { AttachmentImage } from "./attachment-image";
 import { ImageGenCard } from "./image-gen-card";
 import { SupplementBlock } from "./supplement-block";
-import { ToolRow } from "./tool-row"
+import { hasToolRowDetails, ToolRow, ToolRowDetails } from "./tool-row";
 import { RowBoundary } from "./row-boundary";
 import { JumpToLatest } from "./jump-to-latest";
 import { Disclosure } from "./ui/disclosure";
@@ -28,6 +28,7 @@ import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follo
 import { getHistory, getSubagentHistory, type TranscriptPage } from "../api";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
+import { isPrivateAskQuestion } from "../lib/asks";
 import { IMAGE_GEN_TOOLS } from "../lib/image-gen";
 import {
 	hubReceiptLabel,
@@ -36,16 +37,30 @@ import {
 	quietGroupLabel,
 	type QuietGroup,
 } from "../lib/quiet-groups";
-import { contextualQuietGroupsOf } from "../lib/peer-cycles";
 import { beatLive, type SupplementBeat } from "../lib/supplement";
 import { pendingEchoCaption, type PendingEcho } from "../pending-echo";
 import type { TranscriptEntry } from "../types";
-import { rowKey } from "../lib/condense-records";
+import {
+	bridgeReceiptSenderOf,
+	cleanReceiptSender,
+	peerPrimaryNameOf,
+	peerSenderNameOf,
+	positivePidLabel,
+	rowKey,
+} from "../lib/condense-records";
 import { firstHistoryCursor, projectionHeadPinned } from "../lib/history-cursor";
 import { UserText } from "./user-text";
-import { composeCondensedEntries, type CondenseEntry } from "../lib/condense-view";
-import { FoldBar, TurnBar } from "./condense-rows";
-import { listenForReducedMotion, revealRow, settleReveals } from "../lib/stream-reveal";
+import {
+	canonicalQuietGroupsOf,
+	composeCondensedEntries,
+	isCalmAskTool,
+	probeNewestTurn,
+	stepPendingClock,
+	type CondenseEntry,
+	type PendingTurnClock,
+} from "../lib/condense-view";
+import { CalmReceiptBar, InlineChevron, PendingTurnBar, TurnBar } from "./condense-rows";
+import { listenForRevealInterrupts, revealRow, settleReveals } from "../lib/stream-reveal";
 
 const PAGE = 120;
 
@@ -122,11 +137,151 @@ function NoticeRow({ entry }: { entry: TranscriptEntry }) {
 	);
 }
 
-function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
+const JOB_RESULT_LINE_BREAK = /\r?\n/;
+const JOB_RESULT_LABEL_RE =
+	/^(?:background job|subagent)\s+(['"])([^\n]+?)\1(?:\s+(?:completed|failed|cancelled|paused|finished)\b|\s*[:.\u2014-]|$)/i;
+
+/** Extract a clean job/subagent label from a `job_result` notice (`details.label`
+    or first line `background job '<label>' ...`), handling CRLF and apostrophes. */
+function jobResultLabelOf(entry: TranscriptEntry): string | null {
+	const detailLabel = cleanReceiptSender(entry.details?.label);
+	if (detailLabel) return detailLabel;
+	const trimmed = entry.text.trim();
+	if (!trimmed) return null;
+	const firstLine = trimmed.split(JOB_RESULT_LINE_BREAK, 1)[0] ?? "";
+	const match = JOB_RESULT_LABEL_RE.exec(firstLine);
+	if (!match) return null;
+	const parsed = cleanReceiptSender(match[2]);
+	return parsed || null;
+}
+
+function isCalmJobResultNotice(entry: TranscriptEntry): boolean {
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	if (customType !== "job_result") return false;
+	if (
+		entry.details?.severity === "error" ||
+		entry.details?.severity === "warning" ||
+		entry.terminal === true
+	) {
+		return false;
+	}
+	if (entry.details?.material === "music") return false;
+	return true;
+}
+
+const RAW_ASK_ARG_RE = /^(?:questions?|timeout|relay)\s*=/i;
+const RAW_COLLECTION_RE = /^(?:\[\s*[\[{'"]|\{\s*(?:['"]|[\w-]+\s*:)|\[\s*(?:object object|\.{3}|…)?\s*\]$|\{\s*\}$)/i;
+const RAW_SCALAR_LIST_RE = /^\[\s*(?:[+-]?\d+(?:\.\d+)?|true|false|null|none)\s*(?:,|\]$)/i;
+const BARE_ASK_WAIT_RE = /^(?:\d+(?:[.,]\d+)?\s*(?:ms|[smhdw]|secs?(?:onds?)?|mins?(?:utes?)?|hrs?|hours?|days?|weeks?)\s*)+$/i;
+
+const isRawCollection = (text: string) => RAW_COLLECTION_RE.test(text) || RAW_SCALAR_LIST_RE.test(text);
+
+function readableAskQuestion(value: unknown): string {
+	const text = cleanReceiptSender(value);
+	// Reject serialized arguments, not bracketed or duration-led human prose.
+	return text.toLowerCase() === "ask" || RAW_ASK_ARG_RE.test(text) ||
+		isRawCollection(text) || BARE_ASK_WAIT_RE.test(text)
+		? "" : text;
+}
+
+function askToolQuestionSummary(entry: TranscriptEntry): string {
+	if (entry.ask_caption_safe === false) return "";
+	const raw = entry.details?.args;
+	const args = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : undefined;
+	const questions: unknown = args?.questions;
+	// An explicitly protected member wins even on mixed-version rows that also
+	// carry a summary. Only Core can attest to compacted prose; a neutral
+	// canonical summary must never fall through to the expansion arguments.
+	if (args?.relay || isPrivateAskQuestion(args) ||
+		(Array.isArray(questions) ? questions.some(isPrivateAskQuestion) : isPrivateAskQuestion(questions))) {
+		return "";
+	}
+	if (entry.ask_caption_safe === true) return readableAskQuestion(entry.summary);
+	// Older summaries have unknown provenance. Use only the legacy structured
+	// form, never scalar `questions` (it may be a compacted collection).
+	if (questions == null) return readableAskQuestion(args?.question);
+	if (!Array.isArray(questions)) return "";
+	let caption = "";
+	for (const item of questions) {
+		const prompt = item && typeof item === "object" && !Array.isArray(item)
+			? (item as Record<string, unknown>).question : item;
+		if (typeof prompt !== "string") return "";
+		caption ||= readableAskQuestion(prompt);
+	}
+	return caption;
+}
+
+function isCalmWakeNotice(entry: TranscriptEntry): boolean {
+	const customType = entry.custom_type || entry.details?.custom_kind;
+	if (entry.details?.notice_kind !== "wake" && customType !== "wake_prompt") return false;
+	if (
+		entry.details?.severity === "error" ||
+		entry.details?.severity === "warning" ||
+		entry.terminal === true
+	) {
+		return false;
+	}
+	return true;
+}
+
+const WAKE_DIVIDER = " — ";
+const WAKE_ALIAS_RE = /^(?:wake(?:[_ -]prompt)?|scheduled wake|\(alarm\))[.!]?$/i;
+// Older Relay joins the schedule headline and the delivered prompt on one
+// line. Only split a recognizable schedule headline, not an em dash in prose.
+const LEGACY_WAKE_HEADLINE_RE = /^(?:[\w-]+|.+ \(\d+(?:\/\d+)?(?:, every [^)]+)?\)\.?)$/;
+
+function wakeReceiptContent(entry: TranscriptEntry, label: string): { headline?: string; body?: string } {
+	const text = typeof entry.text === "string" ? entry.text.trim() : "";
+	const visibleHeadline = (value: string) => {
+		const line = cleanReceiptSender(value);
+		return WAKE_ALIAS_RE.test(line) || line.toLowerCase() === label.toLowerCase() ||
+			isRawCollection(line) || /^\(alarm\)\s/i.test(line) ? "" : line;
+	};
+	if (!visibleHeadline(text)) return {};
+
+	const split = entry.details?.wake_headline_chars;
+	let head: string;
+	let rest: string;
+	if (split !== undefined) {
+		// Core counts code points on the already-capped legacy line, so no
+		// copy of the body is needed and astral characters do not move the cut.
+		const chars = Array.from(text);
+		if (!Number.isInteger(split) || split < 0 || split > chars.length) return {};
+		head = chars.slice(0, split).join("");
+		rest = chars.slice(split).join("");
+	} else {
+		const divider = text.indexOf(WAKE_DIVIDER);
+		head = divider === -1 ? text : text.slice(0, divider);
+		if (!LEGACY_WAKE_HEADLINE_RE.test(head)) return { body: text };
+		if (divider === -1) return visibleHeadline(head) === head ? { headline: head } : { body: text };
+		rest = text.slice(divider);
+	}
+	const headline = visibleHeadline(head);
+	const body = rest.startsWith(WAKE_DIVIDER) ? rest.slice(WAKE_DIVIDER.length).trim() : "";
+	return {
+		headline,
+		body: cleanReceiptSender(body) && body.replace(/\s+/g, " ") !== head.trim() ? body : undefined,
+	};
+}
+
+/** Return an explicit advisory sender name for a hub receipt matching
+    `singleReceiptSenderOf` (`label` -> `peerPrimaryNameOf(sender)` -> `job_id`),
+    or null when unnamed (never inventing hardcoded English "Parent" / "Subagent"). */
+function hubReceiptExplicitSender(entry: TranscriptEntry): string | null {
+	const label = cleanReceiptSender(entry.details?.label);
+	if (label) return label;
+	const senderName = peerPrimaryNameOf(entry.details?.sender);
+	if (senderName) return senderName;
+	const jobId = cleanReceiptSender(entry.details?.job_id);
+	return jobId || null;
+}
+
+function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = false, overlay }: {
 	entry: TranscriptEntry;
 	pid: string;
 	condensed?: boolean;
 	liveText?: boolean;
+	insideGroup?: boolean;
 	overlay?: readonly AssistantPart[];
 }) {
 	/* A CHIP NEEDS A SCREEN THAT OWNS ITS ASKS. The context is that screen's
@@ -206,30 +361,96 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 			) : (
 				<div className="min-w-0 rounded-sm border-s-2 border-s-hairline ps-3"><span className="block text-meta text-ink-dim">Subagent</span><p className="text-body-sm text-ink whitespace-pre-wrap break-words">{entry.text}</p>{media}</div>
 			);
-			// A receipt is internal traffic, not a end-aligned human turn. Reuse
-			// the existing disclosure so the full body remains reachable on demand.
+			// A receipt is internal traffic, not an end-aligned human turn.
 			const label = hubReceiptLabel(entry);
 			const intent = [entry.details?.expects_reply === true ? "Reply requested" : "", entry.details?.steer === true ? "Steered" : ""].filter(Boolean);
+			const bodyText = typeof entry.details?.body === "string" ? entry.details.body : entry.text;
+			const isOperatorHub =
+				typeof entry.details?.actor === "string" && entry.details.actor.trim() === "operator";
+			if (!insideGroup && !isOperatorHub) {
+				const explicitSender = hubReceiptExplicitSender(entry);
+				const barLabel = explicitSender
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: explicitSender })
+					: messageRuntime.t("relay.transcript.label.peer");
+				const cleanedLabel = cleanReceiptSender(entry.details?.label);
+				const cleanedJobId = cleanReceiptSender(entry.details?.job_id);
+				const metaParts = [
+					explicitSender ?? "",
+					entry.details?.direction ? `${entry.details.direction}` : "",
+					cleanedJobId && cleanedLabel ? `Job ${cleanedJobId}` : "",
+					...intent,
+				].filter(Boolean);
+				const hasBody = bodyText.trim().length > 0;
+				const hasDetails = metaParts.length > 0 || hasBody || media.length > 0;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="hub">
+						{hasDetails ? (
+							<div className="flex flex-col gap-2">
+								{metaParts.length > 0 ? (
+									<p className="text-meta text-ink-muted">
+										<bdi dir="auto">{metaParts.join(" · ")}</bdi>
+									</p>
+								) : null}
+								{hasBody ? (
+									<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+										<bdi dir="auto">{bodyText}</bdi>
+									</p>
+								) : null}
+								{media.length > 0 ? (
+									<div className="flex flex-wrap gap-1.5">{media}</div>
+								) : null}
+							</div>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			return <Disclosure header={<span className="text-meta text-ink-dim">Hub · From {label}{intent.length ? ` · ${intent.join(" · ")}` : ""}</span>}>
 				<div className="flex flex-col gap-2 ps-3">
 					<p className="text-meta text-ink-muted">{label}{entry.details?.direction ? ` · ${entry.details.direction}` : ""}{entry.details?.job_id && entry.details?.label ? ` · Job ${entry.details.job_id}` : ""}</p>
-					<p className="text-body-sm text-ink whitespace-pre-wrap break-words">{typeof entry.details?.body === "string" ? entry.details.body : entry.text}</p>
+					<p className="text-body-sm text-ink whitespace-pre-wrap break-words">{bodyText}</p>
 					{media}
 				</div>
 			</Disclosure>;
 		}
 		case "peer_message": {
 			/* An inbound message from another local lop session (`lop send`).
-			   It must read as cross-session (not the user's own turn and not a
-			   hub parent): a ↔ glyph and a sender label name who reached in.
-			   The sender fields are advisory, so the label degrades to a bare
-			   "Peer session" when the sender omitted them. */
+			   Standalone receipts use the calm one-line disclosure; inside an
+			   expanded tool/quiet group they keep the technical `↔` row. */
 			const sender = entry.details?.sender ?? {};
+			const primaryName = peerPrimaryNameOf(sender);
+			const pidLabel = positivePidLabel(sender.pid);
+			const modelLabel = cleanReceiptSender(sender.model_label);
 			const parts: string[] = [];
-			if (sender.conversation_name) parts.push(sender.conversation_name);
-			if (sender.pid != null) parts.push(`pid ${sender.pid}`);
-			if (sender.model_label) parts.push(sender.model_label);
+			if (primaryName) parts.push(primaryName);
+			if (pidLabel) parts.push(pidLabel);
+			if (modelLabel) parts.push(modelLabel);
 			const label = parts.length > 0 ? parts.join(" · ") : "Peer session";
+			if (!insideGroup) {
+				const senderName = peerSenderNameOf(sender);
+				const barLabel = senderName
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: senderName })
+					: messageRuntime.t("relay.transcript.label.peer");
+				const hasBody = entry.text.trim().length > 0;
+				const hasDetails = parts.length > 0 || hasBody;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="peer">
+						{hasDetails ? (
+							<>
+								{parts.length > 0 ? (
+									<span className="block text-meta text-ink-dim">
+										<bdi dir="auto">{parts.join(" · ")}</bdi>
+									</span>
+								) : null}
+								{hasBody ? (
+									<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+										<bdi dir="auto">{entry.text}</bdi>
+									</p>
+								) : null}
+							</>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			return (
 				<div className="min-w-0 rounded-md bg-surface px-3 py-1.5">
 					<span className="block text-meta text-ink-dim">↔ {label}</span>
@@ -250,28 +471,115 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 					<AssistantContent text={entry.text} overlay={overlay} live={liveText} askChips={askChips} />
 				</div>
 			);
-		case "tool":
+		case "tool": {
+			/* A flat Ask opens directly to tool details. Keep the technical
+			   state cues for failed/interrupted calls and for every grouped row. */
+			if (!insideGroup && isCalmAskTool(entry)) {
+				const askLabel = messageRuntime.t("relay.transcript.label.ask");
+				const question = askToolQuestionSummary(entry);
+				const labelDetail = question.toLowerCase() === askLabel.toLowerCase() ? undefined : question;
+				const images = entry.images ?? [];
+				const showDetails = hasToolRowDetails(entry);
+				const hasBody = showDetails || images.length > 0;
+				return (
+					<CalmReceiptBar label={askLabel} labelDetail={labelDetail} dataKind="ask">
+						{hasBody ? (
+							<div className="flex flex-col gap-1.5">
+								{showDetails ? <ToolRowDetails entry={entry} /> : null}
+								{images.length > 0 ? (
+									<div className="flex flex-wrap gap-1.5" data-tool-images="">
+										{images.map((img) => (
+											<AttachmentImage
+												key={img.index}
+												pid={pid}
+												entryId={entry.id}
+												index={img.index}
+											/>
+										))}
+									</div>
+								) : null}
+							</div>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
 			/* Image-generation calls get the progress card; every other tool
-			   keeps the plain one-line row. The detection constant
-			   (`lib/image-gen.ts`) is the ONE place the tool name lives —
-			   normalised at the lookup the way `tool-row.tsx` normalises its
-			   own set — so this branch and the card's tests cannot disagree
-			   about what an image-gen tool is. */
+			   keeps the plain one-line row. Picture-bearing `read` (or other
+			   non-generator) calls render their full attachment images directly
+			   beneath the row when expanded so the reader sees them inline with
+			   tap-to-enlarge lightbox support. */
 			return IMAGE_GEN_TOOLS.has(entry.tool_name.toLowerCase()) ? (
 				<ImageGenCard entry={entry} pid={pid} />
 			) : (
-				<ToolRow entry={entry} />
+				<ToolRow entry={entry}>
+					{(entry.images ?? []).length > 0 ? (
+						<div className="flex flex-wrap gap-1.5 pb-1 ps-6" data-tool-images="">
+							{(entry.images ?? []).map((img) => (
+								<AttachmentImage
+									key={img.index}
+									pid={pid}
+									entryId={entry.id}
+									index={img.index}
+								/>
+							))}
+						</div>
+					) : null}
+				</ToolRow>
 			);
+		}
 		case "notice":
 			/* An inbound Team Bridge card keeps its receipt line and, on a relay
-			   that can answer bodies, gains the body panel under it. The panel
-			   renders nothing on an older relay, so that card is unchanged. */
+			   that can answer bodies, gains the body panel under it. Standalone
+			   cards sit behind the calm one-line disclosure so one tap expands
+			   both metadata and the body panel; inside an expanded group they
+			   keep the flat technical notice row. */
 			if (isBridgeCardNotice(entry)) {
-				return (
+				const bridgeContent = (
 					<div className="flex min-w-0 flex-col">
 						<NoticeRow entry={entry} />
 						<BridgeCardBodyPanel pid={pid} entryId={entry.id} />
 					</div>
+				);
+				if (!insideGroup) {
+					const sender = bridgeReceiptSenderOf(entry.details);
+					const barLabel = sender
+						? messageRuntime.t("relay.transcript.tool_group.message_from", { name: sender })
+						: messageRuntime.t("relay.transcript.label.peer");
+					return (
+						<CalmReceiptBar label={barLabel} dataKind="bridge">
+							{bridgeContent}
+						</CalmReceiptBar>
+					);
+				}
+				return bridgeContent;
+			}
+			if (!insideGroup && isCalmJobResultNotice(entry)) {
+				const jobLabel = jobResultLabelOf(entry);
+				const barLabel = jobLabel
+					? messageRuntime.t("relay.transcript.tool_group.message_from", { name: jobLabel })
+					: messageRuntime.t("relay.transcript.label.job");
+				const hasBody = entry.text.trim().length > 0;
+				return (
+					<CalmReceiptBar label={barLabel} dataKind="job">
+						{hasBody ? (
+							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+								<bdi dir="auto">{entry.text}</bdi>
+							</p>
+						) : undefined}
+					</CalmReceiptBar>
+				);
+			}
+			if (!insideGroup && isCalmWakeNotice(entry)) {
+				const wakeLabel = messageRuntime.t("relay.transcript.label.wake");
+				const { headline, body } = wakeReceiptContent(entry, wakeLabel);
+				return (
+					<CalmReceiptBar label={wakeLabel} labelDetail={headline} dataKind="wake">
+						{body ? (
+							<p className="text-body-sm text-ink whitespace-pre-wrap break-words">
+								<bdi dir="auto">{body}</bdi>
+							</p>
+						) : undefined}
+					</CalmReceiptBar>
 				);
 			}
 			return <NoticeRow entry={entry} />;
@@ -287,6 +595,52 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
 		default:
 			return null;
 	}
+}
+
+function CondensedRows({
+	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle, activeFallbackElapsedS, pendingSeed = null, insideGroup = false,
+}: {
+	items: readonly CondenseEntry[];
+	liveTextIds: ReadonlySet<string>;
+	pid: string;
+	overlayFor: (entry: TranscriptEntry) => readonly AssistantPart[] | undefined;
+	supplements: Record<string, SupplementBeat>;
+	supplementLive: (beat: SupplementBeat) => boolean;
+	openRuns: ReadonlySet<string>;
+	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => void;
+	activeFallbackElapsedS?: number | null;
+	/** The pending bar's clock, for the ONE grouped bar that replaced it (`stepPendingClock`). */
+	pendingSeed?: { key: string; elapsedS: number } | null;
+	insideGroup?: boolean;
+}) {
+	return items.map((item) => {
+		if (item.kind === "row") {
+			const beat = supplements[item.entry.id];
+			const showBeat = beat && item.entry.kind === "assistant" && !item.condensed;
+			return <RowBoundary key={item.key}>
+				<div data-completion-anchor={item.entry.id} data-completion-complete={item.entry.final && item.entry.text_complete === true ? "true" : "false"}>
+					<Entry entry={item.entry} pid={pid} condensed={item.condensed} insideGroup={insideGroup} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
+				</div>
+				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
+			</RowBoundary>;
+		}
+		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
+			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} activeFallbackElapsedS={activeFallbackElapsedS} insideGroup />;
+		const seeded = pendingSeed !== null && pendingSeed.key === item.key;
+		return (
+			<TurnBar
+				key={item.key}
+				entry={item}
+				pid={pid}
+				open={openRuns.has(item.segment.key)}
+				activeFallbackElapsedS={seeded ? Math.max(activeFallbackElapsedS ?? 0, pendingSeed.elapsedS) : activeFallbackElapsedS}
+				inheritsPendingClock={seeded}
+				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}
+			>
+				{children}
+			</TurnBar>
+		);
+	});
 }
 
 /** The row for one command that is in flight — what the user just sent.
@@ -307,45 +661,10 @@ function Entry({ entry, pid, condensed = false, liveText = false, overlay }: {
  * the caption. The edge is the settled row's own, so reconciliation is the
  * caption leaving, not a box changing.
  *
- * It carries NO spinner and no shimmer. `WorkingLine` is this surface's ONE
- * in-progress animation (D25), and a second one per row is exactly the
- * competing-patterns defect that rule exists for — so the pending state is said
- * in words and ink, not in motion. */
-function CondensedRows({
-	items, pid, overlayFor, liveTextIds, supplements, supplementLive, openRuns, onToggle,
-}: {
-	items: readonly CondenseEntry[];
-	liveTextIds: ReadonlySet<string>;
-	pid: string;
-	overlayFor: (entry: TranscriptEntry) => readonly AssistantPart[] | undefined;
-	supplements: Record<string, SupplementBeat>;
-	supplementLive: (beat: SupplementBeat) => boolean;
-	openRuns: ReadonlySet<string>;
-	onToggle: (entry: Extract<CondenseEntry, { kind: "turn" | "fold" }>, open: boolean) => void;
-}) {
-	return items.map((item) => {
-		if (item.kind === "row") {
-			const beat = supplements[item.entry.id];
-			const showBeat = beat && item.entry.kind === "assistant" && !item.condensed;
-			return <RowBoundary key={item.key}>
-				<div data-completion-anchor={item.entry.id} data-completion-complete={item.entry.final && item.entry.text_complete === true ? "true" : "false"}>
-					<Entry entry={item.entry} pid={pid} condensed={item.condensed} overlay={overlayFor(item.entry)} liveText={liveTextIds.has(rowKey(item.entry))} />
-				</div>
-				{showBeat ? <SupplementBlock beat={beat} sessionId={pid} jobLive={supplementLive(beat)} /> : null}
-			</RowBoundary>;
-		}
-		const children = <CondensedRows items={item.children} pid={pid} overlayFor={overlayFor} liveTextIds={liveTextIds} supplements={supplements}
-			supplementLive={supplementLive} openRuns={openRuns} onToggle={onToggle} />;
-		return item.kind === "turn" ? (
-			<TurnBar key={item.key} entry={item} open={openRuns.has(item.segment.key)}
-				onToggle={() => onToggle(item, !openRuns.has(item.segment.key))}>{children}</TurnBar>
-		) : (
-			<FoldBar key={item.key} entry={item} open={openRuns.has(item.key)}
-				onToggle={() => onToggle(item, !openRuns.has(item.key))}>{children}</FoldBar>
-		);
-	});
-}
-
+ * It carries NO spinner and no shimmer. The turn bar (`PendingTurnBar`, then
+ * the grouped bar) is a live main-session turn's ONE in-progress animation, and
+ * a second one per row is exactly the competing-patterns defect that rule exists
+ * for — so the pending state is said in words and ink, not in motion. */
 function PendingEchoRow({ echo, streaming }: { echo: PendingEcho; streaming: boolean }) {
 	const count = echo.imageCount;
 	const attachments = count > 0 ? (
@@ -419,35 +738,68 @@ function QuietGroupRow({
 	partial: boolean;
 	children: ReactNode;
 }) {
+	const [open, setOpen] = useState(false);
+	const bodyId = useId();
 	const countTitle = partial
 		? `At least ${group.count} messages — earlier rows are not loaded`
 		: undefined;
+	const clauses = quietGroupClauseFacts(group, { partial }).filter(
+		(fact) => !fact.startsWith("count:"),
+	);
+	const label = quietGroupLabel(group.family);
+	const countText = partial ? `${group.count}+` : `${group.count}`;
+	const summaryText = [label, countText, ...clauses.map(clauseText)].join(" · ");
+	const buttonTitle = countTitle ? `${summaryText} — ${countTitle}` : summaryText;
 	return (
-		<Disclosure
-			header={
-				<span className="flex min-w-0 items-center gap-1 text-meta text-ink-dim">
-					<span className="shrink-0">{quietGroupLabel(group.family)}</span>
-					<span aria-hidden className="shrink-0">·</span>
-					<span className="shrink-0" title={countTitle} aria-label={countTitle}>
-						{partial ? `${group.count}+` : `${group.count}`}
-					</span>
-					{/* The clause set (presence AND order) comes from the SHARED
-					    derivation, never from inline conditions here: the desktop and
-					    the phone disagreed for exactly as long as each decided its own
-					    gate, so the one place that decides is `quietGroupClauseFacts`
-					    - the same function the parity fixture pins. `count:` is the
-					    line's leading number and is not rendered as a clause, so it is
-					    filtered out rather than duplicated. */}
-					{quietGroupClauseFacts(group, { partial })
-						.filter((fact) => !fact.startsWith("count:"))
-						.map((fact) => (
-							<span key={fact}>· {clauseText(fact)}</span>
+		<div data-quiet-group={group.key}>
+			<button
+				type="button"
+				aria-expanded={open}
+				aria-controls={bodyId}
+				title={buttonTitle}
+				onClick={() => setOpen((was) => !was)}
+				className="group lo-tool-group-trigger flex min-h-11 w-full items-center gap-1.5 rounded-md px-2 py-2 text-start text-body-sm font-normal text-ink-dim transition-colors select-none hover:bg-surface hover:text-ink active:bg-surface focus-visible:text-ink"
+			>
+				{/* Block-level `truncate` (never `flex`) restores real CSS
+				    `text-overflow: ellipsis` on narrow viewports; `<bdi dir="auto">`
+				    keeps the English summary clause order natural under RTL locales. */}
+				<span className="block min-w-0 truncate">
+					<bdi dir="auto">
+						<span>{label}</span>
+						<span aria-hidden> · </span>
+						<span title={countTitle} aria-label={countTitle}>
+							{countText}
+						</span>
+						{/* The clause set (presence AND order) comes from the SHARED
+						    derivation, never from inline conditions here: the desktop and
+						    the phone disagreed for exactly as long as each decided its own
+						    gate, so the one place that decides is `quietGroupClauseFacts`
+						    - the same function the parity fixture pins. `count:` is the
+						    line's leading number and is not rendered as a clause, so it is
+						    filtered out rather than duplicated. */}
+						{clauses.map((fact) => (
+							<span key={fact}>
+								{" "}
+								<span>· {clauseText(fact)}</span>
+							</span>
 						))}
+					</bdi>
 				</span>
-			}
-		>
-			{children}
-		</Disclosure>
+				<InlineChevron
+					open={open}
+					className="text-ink-dim group-hover:text-ink-muted group-focus-visible:text-ink-muted"
+				/>
+			</button>
+			{open ? (
+				<div
+					id={bodyId}
+					data-tool-group-rail=""
+					className="mt-1 ms-1 flex flex-col gap-1 border-s border-hairline ps-3 py-1"
+				>
+					{children}
+				</div>
+			) : null}
+		</div>
 	);
 }
 
@@ -581,6 +933,10 @@ export function Transcript({
 	scrollKey = `${pid}:${jobId ?? "root"}`,
 	pending = [],
 	streaming = false,
+	activeTurn,
+	activeBlocked = false,
+	activeFallbackElapsedS = null,
+	liveThinkingBar = false,
 	revealEpoch,
 	journalArrivals,
 	topInset = 0,
@@ -590,7 +946,8 @@ export function Transcript({
 	peerCycles = false,
 	headPinned,
 	hasOlder,
-	tailContent,
+	renderTailContent,
+	renderAfterScroller,
 	emptyContent,
 }: {
 	pid: string;
@@ -633,6 +990,18 @@ export function Transcript({
 	 *  message rather than for the step running now. Defaults to false, which is
 	 *  what the subagent transcript (no pending rows) means by it. */
 	streaming?: boolean;
+	/** Whether the enclosing turn is still open (defaults to `streaming`); a gate or outage only pauses activity. */
+	activeTurn?: boolean;
+	/** Whether active shimmer/timer is suppressed (e.g. waiting on a pending approval/ask or disconnected). */
+	activeBlocked?: boolean;
+	/** Optional live activity age (seconds) from the projection for rejoin timer seeding. */
+	activeFallbackElapsedS?: number | null;
+	/** Paint the turn bar's `Thinking` state while a live turn has no row that can
+	 *  carry it yet (between submit and the first tool/text row). The MAIN session
+	 *  opts in because nothing else says the agent is working there; a subagent's
+	 *  read-only conversation keeps its own `WorkingLine` and leaves this off, so
+	 *  the two never stack. */
+	liveThinkingBar?: boolean;
 	/** Present only for accepted live transport frames, never a history page. */
 	revealEpoch?: object;
 	/** Finalized arrivals proven by the selected child's newest journal poll. */
@@ -648,9 +1017,10 @@ export function Transcript({
 	 *  height here; zero (the default) means nothing overlays this scroller and
 	 *  the spacer is not rendered at all. */
 	topInset?: number;
-	/** Lifecycle outcomes belong in the conversation's one discoverable scroll
-	 * surface, not in a clipped nested footer beneath it. */
-	tailContent?: ReactNode;
+	/** Lifecycle outcomes belong in the conversation's one discoverable scroll surface. */
+	renderTailContent?: (hasActiveToolGroup: boolean) => ReactNode;
+	/** Controls such as the main session's Stop stay reachable outside the scroller. */
+	renderAfterScroller?: (hasActiveToolGroup: boolean) => ReactNode;
 	emptyContent?: ReactNode;
 }) {
 	const [windowSize, setWindowSize] = useState(PAGE);
@@ -680,10 +1050,13 @@ export function Transcript({
 	const [hasMore, setHasMore] = useState(true);
 	const [loadingOlder, setLoadingOlder] = useState(false);
 	const [olderError, setOlderError] = useState(false);
-	const [openRuns, setOpenRuns] = useState<ReadonlySet<string>>(new Set());
+	const [openRunsMap, setOpenRunsMap] = useState<ReadonlyMap<string, readonly string[]>>(
+		() => new Map(),
+	);
 	const heldRowsRef = useRef<import("../lib/condense-rows").Row[]>([]);
-	const foldLatchRef = useRef<Set<string>>(new Set());
-	const condensedRunsRef = useRef<Set<string>>(new Set());
+	/* The pre-first-row bar's clock and its one-shot hand-off latch, per turn
+	   opener (see `stepPendingClock`). */
+	const thinkingClockRef = useRef<PendingTurnClock | null>(null);
 	const watchedRunRef = useRef<string | null>(null);
 	const [watchedRunId, setWatchedRunId] = useState<string | null>(null);
 	const latchSeenRef = useRef<{ seen: boolean; tailId: string | null }>({ seen: false, tailId: null });
@@ -691,45 +1064,58 @@ export function Transcript({
 	const userPagedRef = useRef(false);
 	const pressedHeaderRef = useRef<{ id: string; top: number; sel?: string } | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
-	const paintedFrame = useRef<{ entries: TranscriptEntry[]; epoch?: object; scrollKey: string } | null>(null);
+	const paintedFrame = useRef<{ entries: TranscriptEntry[]; epoch?: object; scrollKey: string; streaming: boolean } | null>(null);
 	const motion = useMemo(() => {
 		const prev = paintedFrame.current;
 		const liveTextIds = new Set<string>();
 		const arrivals: string[] = [];
-		const settle: string[] = [];
-		const advanced: string[] = [];
+		const rewritten: string[] = [];
+		const settleRow: string[] = [];
+		const finished = new Set<string>();
 		const continuous = !!revealEpoch && prev?.epoch === revealEpoch && prev.scrollKey === scrollKey;
-		if (continuous && streaming && prev) {
+		const ending = continuous && prev?.streaming === true && !streaming;
+		if (continuous && prev && (streaming || ending)) {
 			const old = new Map(prev.entries.map((row) => [rowKey(row), row]));
 			const tail = prev.entries.at(-1);
 			const seam = tail ? entries.findIndex((row) => rowKey(row) === rowKey(tail)) : -1;
 			entries.forEach((row, index) => {
 				const key = rowKey(row);
 				const before = old.get(key);
-				if (row.kind === "assistant" && !row.final && before?.final === false) {
-					liveTextIds.add(key);
-					if (row.text.length > before.text.length) advanced.push(row.id);
+				if (row.kind === "assistant" && before) {
+					const append = row.text.startsWith(before.text);
+					if (ending) {
+						if (row.final && append) finished.add(row.id);
+					} else if (!append) rewritten.push(row.id);
+					else if (!before.final) {
+						if (!row.final) liveTextIds.add(key);
+						if (row.final || row.text.length > before.text.length) settleRow.push(row.id);
+					}
 				}
-				if (row.kind === "assistant" && before && !before.final &&
-					(row.final || !row.text.startsWith(before.text))) settle.push(row.id);
 				/* Unknown overlap is a replacement, not evidence of append. Ask,
 				   error and command controls never enter an arrival animation. */
-				if (!before && (!tail || (seam >= 0 && index > seam)) &&
+				if (streaming && !before && (!tail || (seam >= 0 && index > seam)) &&
 					(row.kind === "tool" || (row.kind === "assistant" && !row.final && row.text))) arrivals.push(row.id);
 			});
 		}
-		return { liveTextIds, arrivals, settle, advanced, continuous };
+		return { liveTextIds, arrivals, rewritten, settleRow, finished, continuous, ending };
 	}, [entries, revealEpoch, scrollKey, streaming]);
 	useLayoutEffect(() => {
 		const root = scrollRef.current;
-		paintedFrame.current = { entries, epoch: revealEpoch, scrollKey };
-		if (!motion.continuous || !streaming) settleReveals(root);
+		paintedFrame.current = { entries, epoch: revealEpoch, scrollKey, streaming };
+		if (!motion.continuous) settleReveals(root);
+		else if (motion.ending) settleReveals(root, { keep: (target) => {
+			// Only suffixes in a confirmed append-compatible final may finish
+			// naturally. Row arrivals and interrupted/unknown rows still cancel.
+			const row = target.closest<HTMLElement>("[data-completion-anchor]");
+			const id = row?.dataset.completionAnchor;
+			return id !== undefined && row !== target && motion.finished.has(id);
+		} });
 		if (!root) return;
 		const anchor = (id: string) => root.querySelector<HTMLElement>(`[data-completion-anchor="${CSS.escape(id)}"]`);
-		for (const id of motion.settle) settleReveals(anchor(id));
-		// Once there is a distinct suffix, don't multiply its opacity by the
-		// initial whole-row arrival. Existing inline fades keep their timing.
-		for (const id of motion.advanced) settleReveals(anchor(id), false);
+		for (const id of motion.rewritten) settleReveals(anchor(id));
+		// Don't multiply a suffix by the initial row fade or carry that row
+		// effect past final. Already-started suffixes keep their own timing.
+		for (const id of motion.settleRow) settleReveals(anchor(id), { subtree: false });
 		for (const id of motion.arrivals) revealRow(anchor(id));
 	}, [entries, motion, revealEpoch, scrollKey, streaming]);
 	useLayoutEffect(() => {
@@ -738,7 +1124,7 @@ export function Transcript({
 			revealRow(scrollRef.current?.querySelector<HTMLElement>(`[data-completion-anchor="${CSS.escape(id)}"]`) ?? null);
 		}
 	}, [journalArrivals, streaming]);
-	useLayoutEffect(() => listenForReducedMotion(() => scrollRef.current), []);
+	useLayoutEffect(() => listenForRevealInterrupts(() => scrollRef.current), []);
 
 	const scrollCue = useScrollCues();
 	const pinnedRef = useRef(true);
@@ -751,9 +1137,7 @@ export function Transcript({
 	   reader to the row they left instead of the latest token. */
 	useEffect(() => {
 		setOlder([]);
-		setOpenRuns(new Set());
-		foldLatchRef.current.clear();
-		condensedRunsRef.current.clear();
+		setOpenRunsMap(new Map());
 		watchedRunRef.current = null;
 		setWatchedRunId(null);
 		latchSeenRef.current = { seen: false, tailId: null };
@@ -771,19 +1155,30 @@ export function Transcript({
 		});
 	}, [scrollKey]);
 
-	/* The auto-scroll trigger. It must fire ONLY when the transcript actually
-	   grew or the tail streamed more text — never on a same-content re-render.
-	   The projection SSE sends a fresh `entries` array identity on every
-	   repaint, so an effect that depends on the array runs constantly; an
-	   expansion that re-rendered then snapped scrollTop to the very bottom
-	   and the tapped row flew off-screen (read as "the screen went blank"). */
+	/* Fire only on content growth, never on a same-content re-render. SSE
+	   sends a fresh `entries` array identity on every repaint. Depending on
+	   it let a tapped expansion snap the reader to the bottom and throw the
+	   expanded row off-screen (read as "the screen went blank"). */
 	const tail = entries[entries.length - 1];
+	/* A tool can become the tail while the fold is still appending to the
+	   assistant above it. Read just the latest assistant's length from this
+	   snapshot, not held history. Keep it through finalization: an equal-text
+	   final above the tool must not trigger another follow. */
+	let assistantLength = 0;
+	if (tail?.kind !== "assistant") {
+		for (let i = entries.length - 2; i >= 0; i -= 1) {
+			const entry = entries[i];
+			if (entry.kind !== "assistant") continue;
+			assistantLength = entry.text?.length ?? 0;
+			break;
+		}
+	}
 	/* The pending row is part of the tail for the SAME reason a new entry is: a
 	   row that appeared below the fold with no scroll is a send the user watches
 	   happen off-screen. Keyed by id, so resolution (which swaps the pending row
 	   for the real one, one entry longer) is a change here too. */
 	const pendingKey = pending.map((echo) => echo.commandId).join(",");
-	const growthSignal = `${entries.length}:${tail?.id ?? ""}:${tail?.text?.length ?? 0}:${tail?.final ?? ""}:${pendingKey}`;
+	const growthSignal = `${entries.length}:${tail?.id ?? ""}:${tail?.text?.length ?? 0}:${tail?.final ?? ""}:${assistantLength}:${pendingKey}`;
 	/* THE WAY BACK TO THE TAIL, and the two states it is decided from. `seen` is
 	   the content key at the reader's last pinned frame: the chip is offered when
 	   `growthSignal` moves away from it while they are NOT pinned (`jumpOffered`,
@@ -802,11 +1197,6 @@ export function Transcript({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [scrollKey]);
 
-	/* One ordered held list, upserted by the live/replay-stable row key. Rows
-	   falling out of the daemon's sliding projection stay held: deleting them
-	   would create a hole and make a turn summary claim a shorter run. */
-	const heldMap = new Map<string, TranscriptEntry>();
-	for (const entry of [...older, ...heldLive]) heldMap.set(rowKey(entry), entry);
 	/* THE PIN COMES FROM THE WIRE WHEN THE DAEMON SAYS SO. `headPinned` is the
 	   projection's own `transcript_head_pinned`; absent on an older daemon, where
 	   the length-and-kind test is the only signal available. Any user-headed
@@ -823,8 +1213,6 @@ export function Transcript({
 	   prompt at `entries[0]` is NOT the conversation's opener (QA Q1). */
 	const cappedProjection = pinnedHead || hasOlder === true;
 	const pinnedOpener = pinnedHead && entries.length > 1 && entries[0]?.kind === "user" ? entries[0] : null;
-	const liveTail = pinnedOpener ? entries.slice(1) : entries;
-	for (const entry of liveTail) heldMap.set(rowKey(entry), entry);
 	const openerJoined = pinnedOpener !== null && older.some((entry) => rowKey(entry) === rowKey(pinnedOpener));
 	/* DETACHED FROM THE FIRST PAINT, not only once a page lands. Left in the merged
 	   list the opener and the disjoint tail are ADJACENT rows, so the fold would
@@ -832,11 +1220,17 @@ export function Transcript({
 	   place between them to say rows are missing. Out of it, the seam can sit
 	   exactly where the hole is. */
 	const detachedOpener = pinnedOpener && !openerJoined ? pinnedOpener : null;
-	if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
-	/* Only unsolicited live retention is capped. Explicitly fetched history
-	   must survive the join: trimming its oldest page here both hides the
-	   rows the reader requested and pins the next cursor to that same page. */
-	const merged = [...heldMap.values()];
+	const merged = useMemo(() => {
+		/* One ordered list upserted by live/replay-stable row identity. Keep
+		   rows that slide out of the wire frame and all explicit history pages;
+		   trimming either creates a hole or pins the cursor to the same page. */
+		const heldMap = new Map<string, TranscriptEntry>();
+		for (const entry of older) heldMap.set(rowKey(entry), entry);
+		for (const entry of heldLive) heldMap.set(rowKey(entry), entry);
+		for (const entry of pinnedOpener ? entries.slice(1) : entries) heldMap.set(rowKey(entry), entry);
+		if (detachedOpener) heldMap.delete(rowKey(detachedOpener));
+		return [...heldMap.values()];
+	}, [older, heldLive, pinnedOpener, entries, detachedOpener]);
 	/* Long projections pin the opening user row ahead of a disjoint tail. It is
 	   already retained, but it is not the tail's chronological history cursor;
 	   anchor at the next row so the API can return the missing middle. The
@@ -875,35 +1269,109 @@ export function Transcript({
 			? older[0].id
 			: firstHistoryCursor(merged, cursorStart === 1);
 
-	/* THE QUIET GROUPS over the rows on hand (design §5, slice S4): pure per
-	   render — rows only append, so a closed group's facts cannot move and the
-	   open tail grows in place under its stable key. The definition lives once
-	   in `lib/quiet-groups` and is pinned across clients by the shared parity
-	   fixture. */
-	/* Quiet grouping speaks wire IDs; the condense join speaks canonical tool
-	   identities (`call:<tool_call_id>`). Normalize ownership once so both the
-	   fold exclusion and disclosure children refer to the exact same rows. */
-	const canonicalIds = new Map(merged.map((entry) => [entry.id, rowKey(entry)]));
-	const groups = contextualQuietGroupsOf(merged, pid, peerCycles).map((group) => ({
-		...group,
-		rowIds: group.rowIds.map((id) => canonicalIds.get(id) ?? id),
-	}));
-	const quietRowIds = new Set(groups.flatMap((group) => group.rowIds));
+	/* The working lines read this same memoized plan below rather than
+	   replanning the wire slice. Only this scroller knows about held/replayed
+	   rows, the detached opener, and whether an older page remains. */
+	const { groups, quietRowIds } = useMemo(
+		() => canonicalQuietGroupsOf(merged, pid, peerCycles),
+		[merged, pid, peerCycles],
+	);
+	const openRunsKeys = useMemo(() => new Set(openRunsMap.keys()), [openRunsMap]);
 	const live = streaming || pending.length > 0;
+	const effectiveActiveTurn = activeTurn ?? streaming;
 	const condensed = useMemo(() => composeCondensedEntries(merged, {
-		live, openRuns, olderRowsExist: hasMore || detachedOpener !== null,
+		live,
+		activeTurn: effectiveActiveTurn,
+		activeBlocked,
+		openRuns: openRunsKeys,
+		olderRowsExist: hasMore || detachedOpener !== null,
 		watchedRunId,
 		previousRows: heldRowsRef.current,
-		latchedFoldIds: live || watchedRunId ? foldLatchRef.current : new Set(),
 		quietRowIds,
-		condensedRunIds: condensedRunsRef.current,
-	}), [merged, live, openRuns, hasMore, detachedOpener, watchedRunId]);
-	if (!live) {
-		for (const item of condensed.entries) if (item.kind === "turn") condensedRunsRef.current.add(item.run.key);
-	}
+	}), [merged, live, effectiveActiveTurn, activeBlocked, openRunsKeys, hasMore, detachedOpener, watchedRunId, quietRowIds]);
+	/* Overlap transfer for user-expanded bars (mirrors Desktop's
+	   `internalEpisodeKeys` transfer): when an appendable live tool group
+	   (`qg:<firstId>`) settles into `seg:<nextId>` (or a head-cut bar grows on
+	   prepend), transfer its open state onto the overlapping new segment key in
+	   the same render so an open bar never snaps shut, then persist the
+	   reconciled map after commit. Scoped per `scrollKey` via the reset effect. */
+	const openReconciled = useMemo(() => {
+		if (openRunsMap.size === 0) {
+			return {
+				keys: new Set<string>(),
+				nextMap: null as Map<string, readonly string[]> | null,
+			};
+		}
+		const allSegments = condensed.runs.flatMap((run) => run.segments);
+		const byKey = new Map(allSegments.map((seg) => [seg.key, seg]));
+		const keys = new Set<string>();
+		const nextMap = new Map<string, readonly string[]>();
+		let changed = false;
+		for (const [openedKey, memberIds] of openRunsMap.entries()) {
+			const direct = byKey.get(openedKey);
+			if (direct) {
+				keys.add(openedKey);
+				nextMap.set(openedKey, direct.segmentIds);
+				if (
+					direct.segmentIds.length !== memberIds.length ||
+					direct.segmentIds.some((id, idx) => id !== memberIds[idx])
+				) {
+					changed = true;
+				}
+				continue;
+			}
+			const memberSet = new Set(memberIds);
+			const matched = allSegments.filter((seg) =>
+				seg.segmentIds.some((id) => memberSet.has(id)),
+			);
+			if (matched.length > 0) {
+				changed = true;
+				for (const seg of matched) {
+					keys.add(seg.key);
+					nextMap.set(seg.key, seg.segmentIds);
+				}
+			} else {
+				keys.add(openedKey);
+				nextMap.set(openedKey, memberIds);
+			}
+		}
+		return { keys, nextMap: changed ? nextMap : null };
+	}, [openRunsMap, condensed.runs]);
+	const openRuns = openReconciled.keys;
+	useLayoutEffect(() => {
+		if (openReconciled.nextMap !== null) {
+			setOpenRunsMap(openReconciled.nextMap);
+		}
+	}, [openReconciled.nextMap]);
 	heldRowsRef.current = condensed.rows;
-	if (live) foldLatchRef.current = condensed.foldIds;
-	else foldLatchRef.current.clear();
+	/* THE ONE LIVE INDICATOR BEFORE THE FIRST ROW. A live turn with an opener and
+	   nothing after it that can carry liveness shows the turn bar's own first
+	   state (`PendingTurnBar`); the moment a tool/text row exists the real bar (or
+	   the text) takes over in the same slot, and exactly one of them is mounted -
+	   never both. It yields to a live grouped bar (e.g. above a delivered steer
+	   row), pulsing OR stilled: `hasLiveToolGroup` keeps that answer through an
+	   outage or approval, when `hasActiveToolGroup` reads false. It does NOT yield
+	   to an outage or approval when there is no grouped bar: this bar stays
+	   mounted and stilled there, as the grouped bar would (same box, shimmer
+	   stopped, clock hidden). Unmounting it dropped 52 px out of the column and
+	   brought them back on reconnect, which moved the user's bubble. */
+	const newestTurn = liveThinkingBar ? probeNewestTurn(condensed.entries) : null;
+	const showThinkingBar = newestTurn !== null && !newestTurn.hasCarrier && streaming && !condensed.hasLiveToolGroup;
+	/* The clock must survive the handoff, to the ONE bar that replaces the pending
+	   bar and to no other: see `stepPendingClock` for the latch and when it is
+	   spent. Idempotent writes only: a re-render or a strict double render cannot
+	   move it. */
+	const pendingStep = stepPendingClock(thinkingClockRef.current, {
+		newest: newestTurn,
+		showBar: showThinkingBar,
+		streaming,
+		blocked: activeBlocked,
+		phaseAgeS: activeFallbackElapsedS !== null && Number.isFinite(activeFallbackElapsedS) ? activeFallbackElapsedS : 0,
+		nowMs: Date.now(),
+		entries: condensed.entries,
+	});
+	thinkingClockRef.current = pendingStep.clock;
+	const pendingSeed = pendingStep.seed;
 	const visibleItems = condensed.entries.slice(-windowSize);
 	const hiddenCount = Math.max(0, condensed.entries.length - visibleItems.length);
 	const groupsByFirstId = new Map(groups.map((group) => [group.rowIds[0], group]));
@@ -956,10 +1424,10 @@ export function Transcript({
 	   the row renderer, so a grouped row and a plain row carry it by
 	   construction — the fold (origin/main) and the quiet groups (S4) cannot
 	   drift on where a beat paints. */
-	const transcriptRow = (entry: TranscriptEntry) => (
+	const transcriptRow = (entry: TranscriptEntry, insideGroup = false) => (
 		<RowBoundary key={entry.id}>
 			<div data-completion-anchor={entry.id} data-completion-complete={entry.final && entry.text_complete === true}>
-				<Entry entry={entry} pid={pid} overlay={overlayFor(entry)} liveText={motion.liveTextIds.has(rowKey(entry))} />
+				<Entry entry={entry} pid={pid} insideGroup={insideGroup} overlay={overlayFor(entry)} liveText={motion.liveTextIds.has(rowKey(entry))} />
 			</div>
 			{(() => {
 				/* The supplement block's seat: under the FINAL answer, outside
@@ -1120,17 +1588,27 @@ export function Transcript({
 		}
 	}, [entries, inlineUi]);
 
-	const toggleCondensed = (item: Extract<CondenseEntry, { kind: "turn" | "fold" }>, open: boolean) => {
-		const id = item.kind === "turn" ? item.segment.key : item.key;
+	const toggleCondensed = (item: Extract<CondenseEntry, { kind: "turn" }>, open: boolean) => {
+		const id = item.segment.key;
+		const memberSet = new Set(item.segment.segmentIds);
 		const header = scrollRef.current?.querySelector(`[data-condense-header="${CSS.escape(item.key)}"]`);
 		if (header && scrollRef.current) pressedHeaderRef.current = {
 			id: item.key,
 			top: header.getBoundingClientRect().top - scrollRef.current.getBoundingClientRect().top,
 		};
 		pinnedRef.current = false;
-		setOpenRuns((current) => {
-			const next = new Set(current);
-			if (open) next.add(id); else next.delete(id);
+		setOpenRunsMap((current) => {
+			const next = new Map(current);
+			if (open) {
+				next.set(id, item.segment.segmentIds);
+			} else {
+				next.delete(id);
+				for (const [existingKey, existingMembers] of current.entries()) {
+					if (existingMembers.some((member) => memberSet.has(member))) {
+						next.delete(existingKey);
+					}
+				}
+			}
 			return next;
 		});
 	};
@@ -1374,11 +1852,11 @@ export function Transcript({
 		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
 	};
 
-	return (
-		/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
+	return (<>
+		{/* THE CHIP'S BOX. The scroller is the only child that scrolls; this
 		   wrapper adds no padding and no gap, so the transcript's geometry is
 		   exactly what it was, and the chip floats over the scroller's own
-		   bottom-right corner without ever entering its flow. */
+		   bottom-right corner without ever entering its flow. */}
 		<div className="relative flex min-h-0 flex-1 flex-col">
 			<div
 				ref={node => { scrollRef.current = node; return scrollCue(node); }}
@@ -1474,18 +1952,15 @@ export function Transcript({
 							<QuietGroupRow group={item.group} partial={headCut && item.group.rowIds[0] === (merged[0] ? rowKey(merged[0]) : undefined)}>
 								{item.group.rowIds.map((id) => {
 									const member = merged.find((entry) => rowKey(entry) === id);
-									return member ? transcriptRow(member) : null;
+									return member ? transcriptRow(member, true) : null;
 								})}
 							</QuietGroupRow>
 						</RowBoundary>;
 					}
-					if (item.kind !== "row") {
-						return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-							supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} />;
-					}
 					return <CondensedRows liveTextIds={motion.liveTextIds} key={item.key} items={[item]} pid={pid} supplements={supplements ?? {}}
-						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} />;
+						supplementLive={(beat) => beatLive(beat, projectionPid ?? pid)} openRuns={openRuns} onToggle={toggleCondensed} overlayFor={overlayFor} activeFallbackElapsedS={activeFallbackElapsedS} pendingSeed={pendingSeed} />;
 				})}
+				{showThinkingBar && thinkingClockRef.current ? <PendingTurnBar startedAtMs={thinkingClockRef.current.startMs} stilled={activeBlocked} /> : null}
 				{pagedItems.length === 0 && pending.length === 0 ? emptyContent : null}
 				{/* After the last projected row, because that is where the session will
 				    write them. */}
@@ -1494,9 +1969,10 @@ export function Transcript({
 						<PendingEchoRow echo={echo} streaming={streaming} />
 					</RowBoundary>
 				))}
-				{tailContent}
+				{renderTailContent?.(condensed.hasActiveToolGroup)}
 			</div>
 			{jumpChip ? <JumpToLatest onJump={jumpToLatest} /> : null}
 		</div>
-	);
+		{renderAfterScroller?.(condensed.hasActiveToolGroup)}
+	</>);
 }

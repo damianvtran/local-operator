@@ -106,7 +106,7 @@ async def _journal(
 
 @pytest.mark.asyncio
 async def test_desktop_recovers_checkpoint_just_below_row_bound(tmp_path: Path) -> None:
-    directory = await _journal(tmp_path, turns=150, checkpoint_first=True)
+    directory = await _journal(tmp_path, turns=550, checkpoint_first=True)
     writer = Transcript(directory)
     await writer.append_message(
         Message(id="receipt", role="assistant", usage=Usage(input_tokens=1, output_tokens=2))
@@ -149,7 +149,8 @@ _SPEND = _custom_row(WANTED[1], {"version": 1, "micro": 310, "calls": 1, "priced
 _RECEIPT = _encoded("receipt", "message", role="assistant", usage={"context_tokens": 125})
 _LOOKALIKE = _custom_row("unrelated", {"custom_type": WANTED[0]})
 _DENSE_LINE = _encoded("filler", "message", role="user")
-_FILLER = b"".join(_encoded(f"row-{i}", "message", role="user") for i in range(256))
+_DEFAULT_TAIL_ROWS = 1024
+_FILLER = b"".join(_encoded(f"row-{i}", "message", role="user") for i in range(_DEFAULT_TAIL_ROWS))
 _SHRINK = _encoded("compact", "compaction", first_kept_entry_id="row-0")
 
 
@@ -226,9 +227,9 @@ def test_desktop_checkpoint_recovery_matrix(
     assert front is not None and spend is not None
     if not in_window:
         assert actual is None
-        # The cold tail parses 256 rows as before. The dense continuation adds
+        # The cold tail parses 1024 rows as before. The dense continuation adds
         # bytes, not even one parse or a second prefix scan.
-        assert parses == 256
+        assert parses == _DEFAULT_TAIL_ROWS
         assert stats["lookup_rows"] == stats["lookup_candidates"] == 0
         assert stats["lookup_bytes"] == 4 << 20
         assert stats["lookup_outcome"] == "no_spelling"
@@ -411,17 +412,17 @@ def test_only_newer_rows_can_change_checkpoint_order(tmp_path: Path, shape: str)
     real = _custom_row(WANTED[0], {"checkpoint_id": "compact"}, id_="real")
     if shape == "false-newer":
         prefix = real + _LOOKALIKE
-        candidates, order, expected = 2, 261, "compact"
+        candidates, order, expected = 2, _DEFAULT_TAIL_ROWS + 5, "compact"
     elif shape == "real-newer":
         prefix = _LOOKALIKE + real
-        candidates, order, expected = 1, 260, "compact"
+        candidates, order, expected = 1, _DEFAULT_TAIL_ROWS + 4, "compact"
     else:
         # The candidate admits the walk, not the answer. A newer valid row
         # written with different whitespace still wins by eager's rule.
         alternate = _custom_row(WANTED[0], {"checkpoint_id": "alternate"}, id_="alt")
         alternate = alternate.replace(b'"custom_type":', b'"custom_type" : ')
         prefix = real + alternate
-        candidates, order, expected = 1, 260, "alternate"
+        candidates, order, expected = 1, _DEFAULT_TAIL_ROWS + 4, "alternate"
     directory, _ = _raw_journal(
         tmp_path, prefix + b"\n \t\n" + _SHRINK + _FILLER + _SPEND + _RECEIPT
     )
@@ -436,7 +437,7 @@ def test_only_newer_rows_can_change_checkpoint_order(tmp_path: Path, shape: str)
     assert actual.seed_usage is not None
     assert actual.seed_usage.model_dump(mode="json") == eager["seed"]
     assert stats["lookup_candidates"] == candidates
-    assert stats["lookup_rows"] == order - 256 + (shape == "alternate-writer")
+    assert stats["lookup_rows"] == order - _DEFAULT_TAIL_ROWS + (shape == "alternate-writer")
     assert stats["lookup_outcome"] == "matched" and stats["absence_scan_bytes"] == 0
 
 
@@ -663,10 +664,10 @@ def test_archive_declines_read_only(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_a_legacy_journal_is_claimed_with_eager_facts(tmp_path: Path) -> None:
-    directory = await _journal(tmp_path, turns=400)
+    directory = await _journal(tmp_path, turns=600)
     suffix = read_cold_tail(directory, checkpoint_types=WANTED)
     assert suffix is not None, "nothing exists below the tail, so absence is proven"
-    assert suffix.rows_read == 256, "the walk stopped at the row bound"
+    assert suffix.rows_read == _DEFAULT_TAIL_ROWS, "the walk stopped at the row bound"
     assert suffix.usage_proven_absent
     assert 0 < suffix.absence_scan_bytes < (directory / "transcript.jsonl").stat().st_size
     assert tail_facts(directory) == eager_facts(directory)
@@ -684,7 +685,7 @@ async def test_a_fact_buried_below_the_tail_declines(tmp_path: Path, buried: str
         directory = tmp_path / "session"
         transcript = Transcript(directory)
         await transcript.append_custom(SESSION_SPEND_CUSTOM_TYPE, {"usd": 4.2, "calls": 7})
-        for turn in range(300):
+        for turn in range(1100):
             await transcript.append_message(
                 Message(id=f"m{turn}", role="user", content=[TextContent(text="x")])
             )
@@ -694,7 +695,7 @@ async def test_a_fact_buried_below_the_tail_declines(tmp_path: Path, buried: str
         return
     directory = await _journal(
         tmp_path,
-        turns=400,
+        turns=600,
         checkpoint_first=buried == "checkpoint",
         usage=buried == "usage",
     )
@@ -713,7 +714,7 @@ async def test_the_type_name_inside_message_text_is_not_a_row(tmp_path: Path) ->
     The tail claims the journal, and it agrees with eager, which also sees no row.
     """
     text = f'see "custom_type":"{FRONTEND_CHECKPOINT_CUSTOM_TYPE}" in the docs'
-    directory = await _journal(tmp_path, turns=400, text=text)
+    directory = await _journal(tmp_path, turns=600, text=text)
     raw = (directory / "transcript.jsonl").read_bytes()
     spellings = _custom_type_spellings(FRONTEND_CHECKPOINT_CUSTOM_TYPE)
     assert spellings is not None
@@ -737,7 +738,7 @@ async def test_an_unescaped_spelling_in_another_row_is_a_safe_false_presence(
     await transcript.append_custom(
         "some_other_type", {"echo": {"custom_type": FRONTEND_CHECKPOINT_CUSTOM_TYPE}}
     )
-    for turn in range(300):
+    for turn in range(1100):
         await transcript.append_message(
             Message(id=f"m{turn}", role="user", content=[TextContent(text="x")])
         )
@@ -777,7 +778,7 @@ def test_a_spelling_only_reaching_past_the_range_end_does_not_count() -> None:
 async def test_a_journal_over_the_scan_cap_declines_without_scanning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    directory = await _journal(tmp_path, turns=400)
+    directory = await _journal(tmp_path, turns=600)
     assert read_cold_tail(directory, checkpoint_types=WANTED) is not None
 
     def no_scan(*args: Any, **kwargs: Any) -> bool:
@@ -1003,7 +1004,7 @@ async def _journal_with_spaced_row_below_the_tail(tmp_path: Path, buried: str) -
     assert b'": ' in spaced and row.to_json().encode() not in spaced
     (directory / "transcript.jsonl").write_bytes(spaced)
     transcript = Transcript(directory)
-    for turn in range(300):
+    for turn in range(1100):
         await transcript.append_message(
             Message(id=f"m{turn}", role="user", content=[TextContent(text="x")])
         )

@@ -4920,9 +4920,9 @@ class TestASwitchedModelTakesEffectAtTheNextCall:
         async def blocks(model_label: str) -> list[str]:
             labels.append(model_label)
             await asyncio.sleep(0)
-            # Call 1 is the turn-start snapshot; call 3 builds the second
-            # provider step after the tool result.
-            if len(labels) == 3:
+            # Call 1 builds provider step 1; call 2 builds the second provider
+            # step after the tool result (one prompt build per provider step).
+            if len(labels) == 2:
                 holder["session"].set_model(self.OTHER)
             return [f"Model: {model_label}"]
 

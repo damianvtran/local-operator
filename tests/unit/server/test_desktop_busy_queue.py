@@ -325,3 +325,211 @@ async def test_a_non_capable_owner_delivery_is_refused_at_the_capability_gate(
         finally:
             park.set()
             await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_admit_prompt_converts_turn_in_flight_to_steer_preserving_all_metadata() -> None:
+    """``admit_prompt`` sends ``wait_for_turn=False`` and steers on ``TurnInFlight``.
+
+    Verifies same ``command_id`` and full attachment/metadata preservation across
+    ``images``, ``files``, ``audio``, ``input_mode``, ``input_path``, ``delivery``,
+    and ``inline_ui``, while omitting ``wait_for_turn`` on the ``steer`` resend.
+    """
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from local_operator.session.attached import AttachedSession
+    from local_operator.session.errors import TURN_IN_FLIGHT
+
+    class _TurnInFlightClient:
+        connected = True
+        _document_attachments_supported = True
+        _busy_delivery_supported = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def request_ack_with_duplicate(self, op: str, **fields: Any) -> tuple[str, bool]:
+            self.calls.append((op, dict(fields)))
+            if op == "prompt":
+                assert fields.get("wait_for_turn") is False
+                # Wire-shape refusal (plain RuntimeError carrying TURN_IN_FLIGHT).
+                raise RuntimeError(TURN_IN_FLIGHT)
+            return ("steered", False)
+
+    session = object.__new__(AttachedSession)
+    client = _TurnInFlightClient()
+    cast(Any, session)._client = client
+    cast(Any, session)._owner = SimpleNamespace(placement=SimpleNamespace(is_local=True))
+
+    async def _bound() -> None:
+        return None
+
+    cast(Any, session)._ensure_bound = _bound
+
+    cmd_id = str(uuid.uuid4())
+    images = [{"data": "aGVsbG8=", "mime_type": "image/png"}]
+    files = [{"digest": "a" * 32, "name": "spec.pdf", "bytes": 42}]
+    audio = [{"data": "AAAA", "mime_type": "audio/wav"}]
+    detail, duplicate = await session.admit_prompt(
+        "follow up",
+        command_id=cmd_id,
+        images=images,
+        steer=False,
+        input_mode="dictated",
+        input_path="provider_stt_radient",
+        audio=audio,
+        files=files,
+        delivery="queue",
+        inline_ui=True,
+    )
+
+    assert (detail, duplicate) == ("steered", False)
+    assert [op for op, _ in client.calls] == ["prompt", "steer"]
+    prompt_fields = client.calls[0][1]
+    steer_fields = client.calls[1][1]
+    assert prompt_fields["wait_for_turn"] is False
+    assert "wait_for_turn" not in steer_fields
+    expected_shared = {
+        "text": "follow up",
+        "images": images,
+        "command_id": cmd_id,
+        "input_mode": "dictated",
+        "input_path": "provider_stt_radient",
+        "audio": audio,
+        "files": files,
+        "delivery": "queue",
+        "inline_ui": True,
+    }
+    assert steer_fields == expected_shared
+    assert {k: v for k, v in prompt_fields.items() if k != "wait_for_turn"} == expected_shared
+
+
+@pytest.mark.asyncio
+async def test_admit_prompt_does_not_convert_other_runtime_errors_to_steer() -> None:
+    """Negative control: unrelated RuntimeErrors propagate instead of steering."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from local_operator.session.attached import AttachedSession
+
+    class _RefusingClient:
+        connected = True
+
+        def __init__(self) -> None:
+            self.ops: list[str] = []
+
+        async def request_ack_with_duplicate(self, op: str, **fields: Any) -> tuple[str, bool]:
+            self.ops.append(op)
+            raise RuntimeError("context compaction is running")
+
+    session = object.__new__(AttachedSession)
+    client = _RefusingClient()
+    cast(Any, session)._client = client
+    cast(Any, session)._owner = SimpleNamespace(placement=SimpleNamespace(is_local=True))
+
+    async def _bound() -> None:
+        return None
+
+    cast(Any, session)._ensure_bound = _bound
+
+    with pytest.raises(RuntimeError, match="context compaction is running"):
+        await session.admit_prompt("hello", command_id=str(uuid.uuid4()), images=[])
+    assert client.ops == ["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_busy_runtime_returning_turn_in_flight_admits_immediately_over_http(
+    tmp_path: Path,
+) -> None:
+    """Real desktop ``POST /messages`` against a busy owner that answers ``TurnInFlight``.
+
+    Proves the message is steered under the same ``command_id`` and returns HTTP
+    200 ``admitted`` immediately (no 15 s ``OwnerAckTimeout`` and zero inbox
+    spooling).
+    """
+    from typing import Any
+
+    from local_operator.session.errors import TURN_IN_FLIGHT
+
+    class _TurnInFlightOwner(_FakeOwner):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.received: list[dict[str, Any]] = []
+
+        async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            self.conns += 1
+            self._writers.append(writer)
+            try:
+                await reader.readline()
+                await self._write(
+                    writer,
+                    {
+                        "op": "welcome",
+                        "data": {
+                            "session_id": self.welcome_session_id,
+                            "cwd": self.cwd,
+                            "pid": 0,
+                        },
+                    },
+                )
+                await self._write(writer, self._sync_frame())
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        return
+                    frame = json.loads(line.decode("utf-8", "replace"))
+                    op = frame.get("op")
+                    if op == "desktop_watch":
+                        await self._write(
+                            writer, {"op": "ack", "req": frame.get("req"), "data": {}}
+                        )
+                    elif op == "prompt":
+                        self.received.append(frame)
+                        await self._write(
+                            writer,
+                            {
+                                "op": "error",
+                                "req": frame.get("req"),
+                                "message": TURN_IN_FLIGHT,
+                            },
+                        )
+                    elif op == "steer":
+                        self.received.append(frame)
+                        await self._write(
+                            writer,
+                            {
+                                "op": "ack",
+                                "req": frame.get("req"),
+                                "detail": "steered",
+                                "duplicate": False,
+                            },
+                        )
+            finally:
+                writer.close()
+
+    async with _Harness(tmp_path) as harness:
+        owner = _TurnInFlightOwner(harness.session_id, tmp_path, sync_on_connect=True)
+        await owner.start()
+        _publish(tmp_path, owner, harness.session_id, live_inbox=True, busy_delivery=True)
+        try:
+            assert harness.client is not None
+            request_id = str(uuid.uuid4())
+            response = await asyncio.wait_for(
+                harness.client.post(
+                    f"/v1/desktop/sessions/{harness.session_id}/messages",
+                    json={"request_id": request_id, "text": "quick follow-up"},
+                ),
+                DEADLOCK_GUARD_S,
+            )
+            assert response.status_code == 200, response.text
+            result = response.json()["result"]
+            assert result["status"] == "admitted", result
+            assert result["command_id"] == request_id
+            assert [f["op"] for f in owner.received] == ["prompt", "steer"]
+            assert owner.received[0].get("wait_for_turn") is False
+            assert "wait_for_turn" not in owner.received[1]
+            assert owner.received[0]["command_id"] == owner.received[1]["command_id"] == request_id
+            assert peek_inbox(tmp_path / "sessions" / harness.session_id) == []
+        finally:
+            await owner.stop()

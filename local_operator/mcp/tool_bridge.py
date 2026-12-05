@@ -328,6 +328,38 @@ def _model_block_text(block: ContentBlock) -> str | None:
     return None
 
 
+#: Raw decoded-byte floor above which an opaque, non-animated MCP PNG is
+#: considered for same-dimension JPEG re-encoding (mirrors
+#: ``imaging.PNG_WIRE_COMPRESS_MIN_BYTES`` without importing ``imaging`` at
+#: module load time). Small PNGs (< 64 KiB: icons, compact crops, flat
+#: captures) stay verbatim to avoid unnecessary decode/encode work and lossy
+#: compression on already-compact assets.
+_MCP_PNG_COMPRESS_MIN_BYTES = 64 * 1024
+
+#: JPEG quality for same-dimension re-encoding of opaque MCP PNGs (mirrors
+#: ``imaging.PNG_WIRE_JPEG_QUALITY``). Slightly higher than
+#: ``imaging.IMAGE_JPEG_QUALITY`` (85) because MCP screenshots carry sharp UI
+#: text kept at native pixel resolution for visual grounding and click-
+#: coordinate accuracy.
+_MCP_JPEG_QUALITY = 88
+
+
+def _maybe_compress_mcp_png(decoded: bytes, *, max_pixels: int) -> bytes | None:
+    """Re-encode an opaque non-animated MCP PNG to JPEG at identical dimensions.
+
+    Delegates to :func:`local_operator.imaging.maybe_compress_opaque_png_to_jpeg`
+    (imported lazily so text-only MCP traffic never pays for ``imaging``).
+    """
+    from local_operator.imaging import maybe_compress_opaque_png_to_jpeg
+
+    return maybe_compress_opaque_png_to_jpeg(
+        decoded,
+        max_pixels=max_pixels,
+        min_bytes=_MCP_PNG_COMPRESS_MIN_BYTES,
+        quality=_MCP_JPEG_QUALITY,
+    )
+
+
 def _image_content(data: str, mime_type: str) -> ImageContent | None:
     """One image block as model content, or ``None`` when it may not be shown.
 
@@ -345,14 +377,22 @@ def _image_content(data: str, mime_type: str) -> ImageContent | None:
       one content block from an arbitrary configured server could claim an
       unbounded slice of a session's context.
 
-    Bytes that fit are forwarded VERBATIM. Re-encoding someone else's media
-    here would make the harness a second definition of what a server
-    published -- and for evaluation frames it would silently break the
-    adapter's own pixel geometry, which clicks are calibrated against.
+    Opaque non-animated PNGs (>= :data:`_MCP_PNG_COMPRESS_MIN_BYTES`) are
+    re-encoded to quality-88 JPEG at the exact original ``(width, height)``
+    when doing so cuts raw wire bytes by at least 2x. Visual MCP servers
+    (Playwright, desktop, Figma, simulator) commonly emit 100-950 KiB
+    uncompressed PNG screenshots that trip wire-byte flush ceilings every few
+    turns and invalidate the prompt cache. Preserving exact pixel dimensions
+    keeps click/tap coordinates calibrated against the server's screenshot
+    100% accurate while avoiding multi-MB screenshot wire bloat. Small PNGs
+    (< 64 KiB), transparent or animated PNGs, low-color high-contrast line
+    art (including RGB-expanded glyphs), bilevel/palette/high-bit-depth PNGs,
+    compact flat PNGs without >=2x savings, non-PNG media, and environments
+    without Pillow are all forwarded verbatim.
     """
     if not data or not mime_type:
         return None
-    from local_operator.imaging import IMAGE_MAX_BYTES
+    from local_operator.imaging import IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
 
     try:
         decoded = base64.b64decode(data, validate=True)
@@ -360,6 +400,16 @@ def _image_content(data: str, mime_type: str) -> ImageContent | None:
         return None
     if len(decoded) > IMAGE_MAX_BYTES:
         return None
+    if (
+        mime_type.split(";", 1)[0].strip().lower() == "image/png"
+        and len(decoded) >= _MCP_PNG_COMPRESS_MIN_BYTES
+    ):
+        jpeg_bytes = _maybe_compress_mcp_png(decoded, max_pixels=IMAGE_MAX_PIXELS)
+        if jpeg_bytes is not None:
+            return ImageContent(
+                data=base64.b64encode(jpeg_bytes).decode("ascii"),
+                mime_type="image/jpeg",
+            )
     return ImageContent(data=data, mime_type=mime_type)
 
 

@@ -642,8 +642,14 @@ def test_source_route_defaults_are_plain_python_values():
         for _, value in inspect.getmembers(desktop_sessions, inspect.isfunction)
         if "journal_order" in inspect.signature(value).parameters
     ]
-    assert len(handlers) == 3
+    # Four routes accept ``journal_order``: snapshot, history, history_span, events.
+    # ``history_span`` returns raw rows in [from_id..to_id] and takes no ``order_ids``.
+    assert len(handlers) == 4
+    order_ids_handlers = 0
     for handler in handlers:
         parameters = inspect.signature(handler).parameters
         assert parameters["journal_order"].default == 0
-        assert parameters["order_ids"].default is None
+        if "order_ids" in parameters:
+            assert parameters["order_ids"].default is None
+            order_ids_handlers += 1
+    assert order_ids_handlers == 3

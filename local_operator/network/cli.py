@@ -41,7 +41,6 @@ THE TWO REFUSALS THAT ARE FEATURES, NOT FRUSTRATIONS:
 from __future__ import annotations
 
 import argparse
-import asyncio  # stdlib, so add_parser's import graph stays stdlib-only.
 import json
 import logging
 import os
@@ -2787,6 +2786,8 @@ def _repair_borrowed(
             )
         elif not wanted and not skipped:
             skipped.append(_skip("", "no placement entry was askable — see above"))
+        import asyncio
+
         outcomes = asyncio.run(_repair_each(client, wanted, self_name=self_name))
     finally:
         close = getattr(client, "close", None)
@@ -8651,6 +8652,8 @@ def _cmd_pilot(
     # of the turn (see ``PILOT_PEEK_TIMEOUT_S``).
     bound = PILOT_PEEK_TIMEOUT_S if verb == "peek" else PILOT_ACT_TIMEOUT_S
     try:
+        import asyncio
+
         payload, lines = asyncio.run(
             asyncio.wait_for(
                 _pilot_act(
@@ -8699,6 +8702,8 @@ async def _pilot_act(
     the resolution works on the RESOLVED id, so a name is one spelling of an
     address rather than a second kind of session.
     """
+    import asyncio
+
     from local_operator.network.projection import ProjectionRefusal
     from local_operator.network.types import MeshRefusal
     from local_operator.session.remote_open import (
@@ -9041,6 +9046,8 @@ async def _pilot_mailbox_direct(
     viewer path exactly as before. ``--peek`` never comes here: a read of the
     live display window is a view, and may still refuse honestly.
     """
+    import asyncio
+
     from local_operator.network.projection import (
         PeerRow,
         ProjectionRefusal,
@@ -9141,6 +9148,8 @@ async def _pilot_wait_for_runtime_record(
     No second engage or write is allowed here. Both send paths remain unable to
     hand over the text until this returns a record and the normal dial succeeds.
     """
+    import asyncio
+
     from local_operator.i18n.text import tr
     from local_operator.network.types import MeshRefusal
     from local_operator.session.attached import (
@@ -9258,6 +9267,8 @@ async def _deliver_mailbox(
     the two cannot disagree about what "delivered" means: both take the same
     keywords and return the owner's reply frame.
     """
+    import asyncio
+
     from local_operator.mobile.peer_send import (
         mint_peer_message_id,
         peer_sender_identity_async,
@@ -9375,6 +9386,8 @@ async def _pilot_send(
     instead; this path serves ``sessions resume peer= prompt=``, a shell's
     ``--send`` and an owner too old for the mailbox.
     """
+    import asyncio
+
     from local_operator.session.errors import RuntimeRetiring
 
     payload: dict[str, Any] = {"session_id": session_id, "peer": peer, "verb": "send"}
@@ -9449,6 +9462,8 @@ async def _pilot_steer(
     stale in the other direction the owner still QUEUES the steer for its next
     turn and says so in its receipt, which this verb prints verbatim.
     """
+    import asyncio
+
     from local_operator.network.types import MeshRefusal
 
     if not bool(getattr(viewer, "is_streaming", False)):
@@ -9501,6 +9516,8 @@ async def _pilot_slash(
     report: this receipt named NO device before (QA round 1, Q1's sibling on this
     verb), and a slash that changes state on another machine has to say which one.
     """
+    import asyncio
+
     from local_operator.network.types import MeshRefusal
 
     command, _, arguments = text.lstrip("/").partition(" ")

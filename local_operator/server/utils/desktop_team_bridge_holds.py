@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -551,7 +552,13 @@ def decide(
     )
     try:
         signature, key_id = hr.sign_release(config_dir, message)
-    except hr.ReleaseSigningUnavailable:
+    except hr.ReleaseSigningUnavailable as exc:
+        # The one trace a failed click leaves: without it a refused Deliver or
+        # Discard is invisible in the logs. Closed codes only (content law).
+        # WARNING: the desktop sets no LOG_LEVEL, so its serve root drops INFO.
+        hr.log_release(
+            f"signing_unavailable word={word} reason={exc.reason}", level=logging.WARNING
+        )
         raise HoldRefused(409, "release_signing_unavailable") from None
     release_row = {
         "message_id": message_id,

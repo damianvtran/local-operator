@@ -430,11 +430,20 @@ DU_CASES = [
     ("du -sh /", True),
     ("du -sh ~", True),
     ("du -sh *", True),
-    ("du -sh node_modules", True),
+    # Measuring heavy/build dirs is the exact purpose of `du` (allowed).
+    ("du -sh node_modules", False),
+    ("du -sh target", False),
+    ("du -sh .worktrees", False),
+    ("du -sh .venv", False),
+    ("du -sh build", False),
+    ("du -sh dist", False),
     ("du -h --max-depth=2 .", True),  # a reporting bound is not a walk bound
     ("du -sh src/", False),
     ("du -d 1 src", False),
     ("du -sh ~/Downloads", False),  # the author's own named scope
+    ("du -sh $HOME", True),  # bare $HOME collapses to ~ and stays blocked
+    ("du -sh $HOME/Library/Caches", False),  # $HOME/<subdir> expands cleanly
+    ("du -sh $(pwd)", True),  # unresolved command substitution stays blocked
 ]
 
 
@@ -462,7 +471,8 @@ def test_a_repository_root_is_unbounded(tmp_path: object) -> None:
     (repo / ".git").mkdir(parents=True)
     assert C(f"grep -rn p {repo}") is not None
     assert C(f"find {repo} -name '*.py'") is not None
-    assert C(f"du -sh {repo}") is not None
+    # `du` on a named repository root is allowed (disk usage measurement).
+    assert C(f"du -sh {repo}") is None
     # …while a directory INSIDE the checkout is the author's own scope.
     inner = repo / "src"
     inner.mkdir()
@@ -738,3 +748,41 @@ def test_a_repo_root_keeps_its_own_label(tmp_path: object) -> None:
     message = C(f"grep -rn p {repo}")
     assert message is not None
     assert "a repository root" in message
+
+
+def test_known_env_expansion_extensionless_file_and_du_loop_vars(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """$HOME/<subdir>, $TMPDIR, existing extensionless files, and safe `for`
+    loop variables inside `du` pass while bare $HOME and `/` loops stay blocked."""
+    from pathlib import Path
+
+    root = Path(str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(root))
+    assert C("du -sh $TMPDIR") is None
+    assert C("find $TMPDIR -name '*.log'") is None
+    assert C("grep -rn needle $HOME/Library/Caches") is None
+    assert C("grep -rn needle $HOME") is not None
+
+    # Existing extensionless file is never treated as a directory walk.
+    makefile = root / "target" / "Makefile"
+    makefile.parent.mkdir(parents=True)
+    makefile.write_text("all:\n")
+    assert C(f"grep -rn all {makefile}") is None
+    assert C(f"du -sh {makefile}") is None
+
+    # Safe `for` loop variable in `du` passes; root/root-glob/unresolved/reused
+    # and traversal loops stay blocked.
+    assert C('for d in ~/Library/Caches/*; do\n du -sh "$d"\ndone') is None
+    assert C('for d in /; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in ~; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in ~/*; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in /*; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in "$FOO"; do\n du -sh "$d"\ndone') is not None
+    assert C('for d in $UNBOUND; do\n du -sh "$d"\ndone') is not None
+    assert (
+        C('for d in ~/Library/Caches/*; do echo "$d"; done; for d in /; do\n du -sh "$d"\ndone')
+        is not None
+    )
+    assert C('for d in ~/Library/Caches/*; do\n du -sh "$d/../../.."\ndone') is not None
+    assert C('for d in ~/Library/Caches/*; do d=/; du -sh "$d"; done') is not None

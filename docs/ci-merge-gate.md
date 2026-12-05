@@ -315,6 +315,7 @@ for `tui-e2e`) and varies `python-version`, `os`, and `fail-fast` by
 |---|---|---|
 | `test` | Python `3.13` × 6 shards (`fail-fast: true`) | Python `3.12` + `3.13` × 6 shards (`fail-fast: false`) |
 | `coverage-report` | Python `3.13` (`fail-fast: true`, skipped on `affected` lane) | Python `3.12` + `3.13` (`fail-fast: false`) |
+| `update-test-cache` | skipped (PRs never write the shared test cache) | `refs/heads/main` only: merges Python 3.13 shard fragments, saves the gzipped cache when changed, prunes to 2 generations |
 | `tui-e2e` | `ubuntu-latest` × 2 shards (`fail-fast: true`) | `ubuntu-latest` + `macos-latest` × 2 shards (`fail-fast: false`) |
 
 Why this split: Python 3.12 compatibility is already verified on every PR push
