@@ -24,6 +24,7 @@ _API_KEY_NAMES: dict[SearchProviderId, str] = {
     "brave": "BRAVE_API_KEY",
     "exa": "EXA_API_KEY",
     "parallel": "PARALLEL_API_KEY",
+    "keenable": "KEENABLE_API_KEY",
     "serpapi": "SERPAPI_API_KEY",
 }
 TAVILY_MCP_URL = "https://mcp.tavily.com/mcp/"
@@ -234,7 +235,7 @@ def _setup_provider(args: argparse.Namespace) -> int:
                     "paid band -- tried only after the free providers. Pass --api-key "
                     "to store a separate key."
                 )
-        elif provider_id in ("exa", "parallel"):
+        elif provider_id in ("exa", "parallel", "keenable"):
             if args.api_key:
                 _store_api_key(provider_id)
             else:
@@ -262,7 +263,7 @@ def _setup_provider(args: argparse.Namespace) -> int:
         print(f"error: {error}")
         return 1
 
-    if provider_id in ("exa", "parallel"):
+    if provider_id in ("exa", "parallel", "keenable"):
         # Their free tier is the DEFAULT, and the key switches transports rather
         # than merely raising a limit, so the landing line has to say which one is
         # now in use -- a keyed exa is billed at the published REST rate, not free.

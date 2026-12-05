@@ -210,7 +210,7 @@ def test_the_search_route_evaluates_the_shared_schedule_not_its_own_copy() -> No
 
 def test_the_keyless_mcp_tiers_are_free_and_the_keyed_paths_are_not() -> None:
     """A keyless flag is a FREE TIER, not a missing price -- and not the reverse."""
-    for provider in ("exa", "parallel"):
+    for provider in ("exa", "parallel", "keenable"):
         keyless = estimate_search_cost(provider, SearchUsage(keyless=True))
         assert keyless.usd == 0.0, provider
         assert keyless.basis == "free (keyless tier)"
@@ -218,6 +218,7 @@ def test_the_keyless_mcp_tiers_are_free_and_the_keyed_paths_are_not() -> None:
     # Exa's REST API keeps its published rate; Parallel's keyed Search API has no
     # rate we can verify, so it is UNPRICED -- which must never render as $0.00.
     assert estimate_search_cost("exa", SearchUsage(keyless=False)).usd == pytest.approx(0.005)
+    assert estimate_search_cost("keenable", SearchUsage(keyless=False)).usd == pytest.approx(0.004)
     unpriced = estimate_search_cost("parallel", SearchUsage(keyless=False))
     assert unpriced.usd is None
     assert unpriced.basis == "no published rate"
@@ -227,6 +228,7 @@ def test_the_keyless_mcp_tiers_are_free_and_the_keyed_paths_are_not() -> None:
     # rate-bearing provider); Parallel has no verifiable rate, so it stays
     # unpriced. Neither case may be reported as free.
     assert estimate_search_cost("exa", None).usd == pytest.approx(0.005)
+    assert estimate_search_cost("keenable", None).usd == pytest.approx(0.004)
     assert estimate_search_cost("parallel", None).usd is None
     assert "free" not in estimate_search_cost("parallel", None).basis
 

@@ -88,6 +88,8 @@ WEB_SEARCH_PROVIDER_IDS: tuple[str, ...] = (
     # `parallel` sits beside `exa` because the pair is the same family --
     # credential-free MCP endpoints.
     "parallel",
+    # Opt-in only: not in AUTO_PROVIDER_TIERS, so it never auto-joins.
+    "keenable",
     "serpapi",
     "searxng",
     # The native-search family (``web_search/native/``): a model vendor's own
