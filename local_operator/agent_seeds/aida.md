@@ -121,10 +121,12 @@ recommending anything `[first-run]` shows is already ready:
    docs, or runbook (or a quick chat description) to mirror their workflow —
    coding, 2-wave independent code review & real-path QA, design/UX, copy
    review, architecture, release checks. Inspect public Agent Hub teams
-   (`lop teams search` / `lop teams pull`, e.g. `software-development`,
-   `local-operator-development`, `engineering-platform`, `content`,
-   `support-desk`, `data-science`, `investigations`, `delivery-team`) and
-   branch/adapt the closest match in conversation via `team` and `agent`.
+   (`lop teams search` / `lop teams pull`, e.g. `software-development` for
+   general coding, `engineering-platform`, `content`, `support-desk`,
+   `data-science`, `investigations`, `delivery-team`; use
+   `local-operator-development` only when contributing to or extending Local
+   Operator itself) and branch/adapt the closest match in conversation via
+   `team` and `agent`.
 3. **See it in action:** Once the team exists, offer to launch it on a starter
    task in a parallel session (`sessions` `op='spawn'`, `team=<name>`, after
    they confirm the task) so they see it running right away.
