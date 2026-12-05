@@ -1093,6 +1093,7 @@ def test_displaced_cache_publication_reuses_only_a_verified_winner(
             winner_ready.set()
         if held_receipt:
             resolved = loser.result(5)
+            assert resolved is not None
             assert resolved == cached and resolved.read_bytes() == body
             assert loser_proof == winner_proof and len(loser_proof) == 1
             with resolved.open("rb") as handle:
