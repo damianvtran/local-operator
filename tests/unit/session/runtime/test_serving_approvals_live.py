@@ -214,7 +214,12 @@ async def test_fresh_foreground_auto_still_reaches_hard_guard(tmp_path, monkeypa
         StreamTextDelta,
         StreamToolCallDelta,
     )
-    from tests.unit.session.test_session import ScriptedStream, echo_tool, make_session, wait_for
+    from tests.unit.session.test_session import (
+        ScriptedStream,
+        echo_tool,
+        make_session,
+        wait_for,
+    )
 
     checked: list[str] = []
     executed: list[str] = []

@@ -268,7 +268,7 @@ async def _answered_from_bytes(
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         ask = await _booted_gate(pilot, session)
-        pending = asyncio.create_task(ask("bash", "Run the keyboard fixture"))
+        pending = asyncio.ensure_future(ask("bash", "Run the keyboard fixture"))
         try:
             for _ in range(100):
                 if app.query(ApprovalPrompt) or pending.done():
