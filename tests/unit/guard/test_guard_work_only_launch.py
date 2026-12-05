@@ -39,6 +39,7 @@ import json
 import logging
 import threading
 import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -594,12 +595,14 @@ def test_ws1_two_consented_orgs_zero_cross_org_fanout(
         policy_gen=pol_a.policy_gen,
     )
 
+    upload_ts = time.time()
+    upload_day = datetime.fromtimestamp(upload_ts, UTC).date().isoformat()
     WR.ensure_work_runtime_sinks()
     with WR.active_work_session(tmp_path, "sess_org_a"):
         _emit_sample_decision()
         buf = WR.get_session_buffer(tmp_path, "sess_org_a")
         assert buf is not None
-        buf.add_task_time(_sample_task())
+        buf.add_task_time(_sample_task(day=upload_day))
         WR.record_attributed_review_cycle({"key": "pr#42", "state": "open"})
         WR.record_attributed_review_cycle(
             {
@@ -628,6 +631,7 @@ def test_ws1_two_consented_orgs_zero_cross_org_fanout(
         "sess_org_a",
         transport_factory=lambda: (guard_server.client(), ACCOUNT),
         key_store=key_store,
+        clock=lambda: upload_ts,
         enable_loopback_llm=False,
     )
     assert finished["sealed"] is True
