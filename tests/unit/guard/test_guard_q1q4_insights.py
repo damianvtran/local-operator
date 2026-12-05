@@ -19,6 +19,7 @@ import json
 import sqlite3
 import threading
 import time
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1874,19 +1875,22 @@ def test_wave1_b2_corrupt_or_symlinked_work_scope_fails_closed_everywhere(
         == 0
     )
 
-    V2Q.GuardV2Queue(tmp_path).promote(
+    upload_ts = time.time()
+    upload_day = datetime.fromtimestamp(upload_ts, UTC).date().isoformat()
+    V2Q.GuardV2Queue(tmp_path, clock=lambda: upload_ts).promote(
         account_id=ACCOUNT,
         tenant_id=ORG_A,
         install_id=install_id,
         team_id=team_id,
         policy_gen=pol.policy_gen,
         session_id=sid_corrupt,
-        traces=[_sample_trace()],
+        traces=[_sample_trace({"day": upload_day})],
     )
     uploader = WR.WorkV2Uploader(
         tmp_path,
         transport_factory=lambda: (guard_server.client(), ACCOUNT),
         key_store=key_store,
+        clock=lambda: upload_ts,
     )
     uploader.flush_destination(ACCOUNT, ORG_A, install_id)
     assert guard_server.traces == []
