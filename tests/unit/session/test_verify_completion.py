@@ -1416,3 +1416,219 @@ async def test_usage_line_is_never_registered_as_typed_evidence() -> None:
         "\n[1 of 2 commands used]",
     ]
     assert set(typed.registry) == {"inspection-1"}
+
+
+def test_role_text_instructs_command_batching_and_early_stop() -> None:
+    flat = " ".join(VERIFIER_INSTRUCTIONS.split())
+    assert "Batch independent read-only checks into 1-2 commands" in flat
+    assert (
+        "stop inspecting as soon as every requirement is evidenced or a decisive "
+        "unmet requirement is proven."
+    ) in flat
+    from local_operator.harness.verifier import build_verdict_challenge
+
+    challenge = build_verdict_challenge("FAIL", "UNMET: B2 holds 42")
+    assert (
+        "Fix only these listed unmet requirements directly without rebuilding unrelated work."
+        in challenge
+    )
+
+
+def test_host_inspector_only_local_tool_allowance_zero_caps_at_10_requests() -> None:
+    from local_operator.harness.verifier import DEFAULT_LOCAL_TOOL_ALLOWANCE
+
+    assert DEFAULT_LOCAL_TOOL_ALLOWANCE == 4
+    assert VerifierLimits(max_commands=8, local_tool_allowance=0).max_requests == 10
+    assert VerifierLimits(max_commands=8).max_requests == 14
+
+
+@pytest.mark.asyncio
+async def test_verifier_reasoning_effort_lowers_child_model_without_mutating_parent(
+    tmp_path, config_dir
+) -> None:
+    """``Session.verify_completion(reasoning_effort=...)`` resolves through a real
+    child ``ModelSpec`` via the model's validated ladder, never mutates the
+    parent ``ModelSpec``, and never raises an already-lower parent effort."""
+    from local_operator.harness.types import ModelSpec
+
+    high_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_effort="high",
+    )
+    stream = TreeStream(lambda request: text_turn("VERDICT: PASS"))
+    parent = Session(
+        model=high_model,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_high"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    verdict = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="medium",
+    )
+    assert verdict.status == "PASS" and verdict.job_id is not None
+    child_req = stream.by_job[verdict.job_id][0]
+    assert child_req.model.reasoning_effort == "medium"
+    assert parent.model.reasoning_effort == "high"
+
+    # None inherits parent effort unchanged.
+    verdict_inherit = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort=None,
+    )
+    assert verdict_inherit.job_id is not None
+    assert stream.by_job[verdict_inherit.job_id][0].model.reasoning_effort == "high"
+    await parent.dispose()
+
+    # Already-lower parent effort ("low") is NEVER raised to "medium".
+    low_model = high_model.model_copy(update={"reasoning_effort": "low"})
+    stream_low = TreeStream(lambda request: text_turn("VERDICT: PASS"))
+    parent_low = Session(
+        model=low_model,
+        stream_fn=stream_low,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_low"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    verdict_low = await parent_low.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="medium",
+    )
+    assert verdict_low.status == "PASS" and verdict_low.job_id is not None
+    assert stream_low.by_job[verdict_low.job_id][0].model.reasoning_effort == "low"
+    assert parent_low.model.reasoning_effort == "low"
+    await parent_low.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verifier_model_reseller_empty_ladder_wire_effort_and_no_launch_pin(
+    tmp_path, config_dir
+) -> None:
+    """R1-M3:
+    1. Reseller routes with hosting-restricted effort tables (e.g.
+       ``github-copilot/gemini-3-pro``) return ``None`` (stay unchanged).
+    2. Fallback copies from an empty parent ladder populate ``reasoning_efforts``
+       so ``providers.clients._reasoning_effort`` sends ``"medium"`` on the wire.
+    3. Lowering verifier effort on the parent's same model never invokes
+       ``mark_launch_pin`` (keeps inherit-child failover semantics).
+    """
+    from local_operator.harness.subagent import run_subagent
+    from local_operator.harness.types import ModelSpec
+    from local_operator.providers.clients import _reasoning_effort
+
+    # 1) Reseller route must not leak native Google Gemini effort ladders.
+    reseller_model = ModelSpec(
+        provider="github-copilot",
+        model_id="gemini-3-pro",
+        context_window=200_000,
+        reasoning_efforts=(),
+    )
+    reseller_parent = Session(
+        model=reseller_model,
+        stream_fn=TreeStream(lambda request: text_turn("VERDICT: PASS")),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_reseller"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    assert reseller_parent._resolve_verifier_model("medium") is None
+    await reseller_parent.dispose()
+
+    # 2) Sparse native spec (empty ladder) gets populated ladder so wire sends "medium".
+    sparse_native = ModelSpec(
+        provider="anthropic",
+        model_id="claude-opus-4-6",
+        context_window=200_000,
+        reasoning_efforts=(),
+        reasoning_effort=None,
+    )
+    sparse_parent = Session(
+        model=sparse_native,
+        stream_fn=TreeStream(lambda request: text_turn("VERDICT: PASS")),
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_sparse"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    resolved_sparse = sparse_parent._resolve_verifier_model("medium")
+    assert resolved_sparse is not None
+    assert resolved_sparse.reasoning_effort == "medium"
+    assert "medium" in resolved_sparse.reasoning_efforts
+    assert (
+        _reasoning_effort(ChatRequest(model=resolved_sparse, system_blocks=["s"], messages=[]))
+        == "medium"
+    )
+    await sparse_parent.dispose()
+
+    # 3) Effort-only verifier downgrade must NOT call mark_launch_pin on child stream,
+    # while an explicit pinned subagent launch still marks the launch pin.
+    class PinRecordingStream(TreeStream):
+        def __init__(self, reply: Reply, *, root: "PinRecordingStream | None" = None) -> None:
+            super().__init__(reply, root=root)
+            if root is None:
+                self.launch_pins: list[str] = []
+
+        def fork(self, _name: str) -> "PinRecordingStream":
+            return PinRecordingStream(self.reply, root=self.root)  # type: ignore[arg-type]
+
+        def mark_launch_pin(self, selector: str) -> None:
+            self.root.launch_pins.append(selector)  # type: ignore[attr-defined]
+
+    high_model = ModelSpec(
+        provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        context_window=200_000,
+        reasoning_efforts=("low", "medium", "high"),
+        reasoning_effort="high",
+    )
+    pin_stream = PinRecordingStream(lambda request: text_turn("VERDICT: PASS"))
+    parent = Session(
+        model=high_model,
+        stream_fn=pin_stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_nopin"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    verdict = await parent.verify_completion(
+        request="r",
+        claim="c",
+        reasoning_effort="medium",
+    )
+    assert verdict.status == "PASS" and verdict.job_id is not None
+    child_req = pin_stream.by_job[verdict.job_id][0]
+    assert child_req.model.reasoning_effort == "medium"
+    assert _reasoning_effort(child_req) == "medium"
+    assert pin_stream.launch_pins == []
+    verifier_job = parent.jobs.get(verdict.job_id)
+    assert verifier_job is not None
+    assert verifier_job.owns_model is False
+    assert verifier_job.requested_model_label is None
+
+    # Control: an explicit model pin STILL marks launch_pin as before.
+    pinned_model = high_model.model_copy(update={"model_id": "claude-opus-4-6"})
+    pinned_job_id = run_subagent(
+        "pinned-control",
+        "say hi",
+        parent_session=parent,
+        jobs_manager=parent.jobs,
+        model_spec=pinned_model,
+        announce=False,
+    )
+    await wait_for(
+        lambda: (j := parent.jobs.get(pinned_job_id)) is not None
+        and j.status in ("completed", "failed")
+    )
+    assert pin_stream.launch_pins == ["anthropic/claude-opus-4-6"]
+    pinned_job = parent.jobs.get(pinned_job_id)
+    assert pinned_job is not None and pinned_job.owns_model is True
+    await parent.dispose()

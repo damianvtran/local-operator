@@ -346,22 +346,38 @@ def legacy_lineage_cutoff(state_root: str | os.PathLike[str] | None = None) -> f
     return live if live is not None else registry_born
 
 
-def read_lineage(state_root: str | os.PathLike[str] | None = None) -> dict[str, dict[str, Any]]:
-    """``child → row``; the FIRST row for a child wins (a later row cannot re-parent it)."""
+def read_lineage(
+    state_root: str | os.PathLike[str] | None = None, *, strict: bool = False
+) -> dict[str, dict[str, Any]]:
+    """``child → row``; the FIRST row for a child wins (a later row cannot re-parent it).
+
+    A missing registry is normal before the first recorded spawn. Use ``strict``
+    when absence of a row affects authority: read and parse errors must not look
+    like an empty registry. Evidence collectors keep their best-effort default.
+    """
     out: dict[str, dict[str, Any]] = {}
     try:
-        fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
+        try:
+            fd = _open_lineage_nofollow(lineage_path(state_root), os.O_RDONLY)
+        except FileNotFoundError:
+            return out
+        with os.fdopen(fd, encoding="utf-8", errors="strict" if strict else "replace") as fh:
             for line in fh:
                 try:
                     row = json.loads(line)
                 except ValueError:
+                    if strict:
+                        raise
                     continue
                 child = row.get("child") if isinstance(row, dict) else None
-                if isinstance(child, str) and child and child not in out:
+                if not isinstance(child, str) or not child:
+                    if strict:
+                        raise ValueError("lineage row has no child session id")
+                elif child not in out:
                     out[child] = row
     except OSError:
-        pass
+        if strict:
+            raise
     return out
 
 

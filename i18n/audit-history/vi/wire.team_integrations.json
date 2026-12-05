@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "wire.team_integrations",
-  "history_sha256": "ca2d08a877e8def93e9039d068e1a3e573292bec99a102214e10669f1a90f8ed",
+  "history_sha256": "05b38e78c05bc207ca4e3c45bf42828f16ea7270caa6623f22a3a58f321d6b27",
   "entries": [
     {
       "locale": "vi",
@@ -77,6 +77,35 @@
       },
       "status": "passed",
       "note": "Independent audit of new key scope.chat_history: accurate, chỉ đọc / không thể đăng keeps consent meaning; 'của nó' matches sibling 'của chính nó'; kênh/đăng match namespace terms. No findings."
+    },
+    {
+      "locale": "vi",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "43ea06d95e087d4a4de54f4c80b9b90c1791c69b4933ed12cd9333f6f076d0bf",
+      "target_sha256": "f51c150babed8674c3a30f4938f72deb8096de837e0d2c363647041e758b4266",
+      "context_sha256": "d23d1db22bd75ca4d5682073aaebbd9e453b6e31cfb0d1d72ca61d169657506b",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-05",
+        "provenance": "Translated in commit 7b45c02e660f908d3e295b7347a488b2710ff380 (feat/integrations-hook-control, 2026-12-05); translator subagent session and model were not named in the commit message or audit brief and are not fabricated here. The independent auditor did not author any catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "e247040b0eaf",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed in this session",
+        "date": "2026-12-05",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 24,
+      "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: 'Bật tự động hóa {source} “{hook_name}” cho “{app_name}” trong {org_name}?' accurately conveys turning on the named automation for the app/org, matches pronoun-dropped verb-initial sibling question register and vi.md/corpus 'Bật' ('on') and 'tự động hóa' with first-vowel tone placement ('hóa', U+00F3) per vi.md, uses typographic quotes “ ” and '?' with no leading space, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized with 0 bidi controls. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered UI frame or native-speaker review claimed."
     }
   ]
 }

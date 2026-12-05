@@ -6621,6 +6621,13 @@ class AgentLoop:
         forwarding_refusal = self._one_turn_forwarding_refusal(item, context, config)
         if forwarding_refusal is not None:
             return forwarding_refusal
+        if config.tool_gate is not None:
+            gate_refusal = config.tool_gate()
+            if gate_refusal is not None:
+                # Refuse BEFORE approvals, guardrails, file_provenance, and
+                # post-tool hooks so a budget-gated call never prompts the user
+                # or records an "executed" side effect for an unexecuted tool.
+                return self._synthetic_result(call, gate_refusal)
 
         tool_context = context.tool_context
         # A per-call tier override wins over the tool's static tier: a tool

@@ -2508,6 +2508,7 @@ export type MessageParams = {
   "wire.team_integrations.ask.details.credential_token": { "secret_name": string };
   "wire.team_integrations.ask.details.none": undefined;
   "wire.team_integrations.ask.details.permissions": { "permissions": string };
+  "wire.team_integrations.ask.enable_hook.question": { "source": string; "hook_name": string; "app_name": string; "org_name": string };
   "wire.team_integrations.ask.mint_token.question": { "app_name": string; "org_name": string };
   "wire.team_integrations.ask.publish.question": { "app_name": string; "org_name": string };
   "wire.team_integrations.ask.rotate_token.question": { "token_id": string; "app_name": string; "org_name": string };
@@ -2617,6 +2618,9 @@ export type MessageParams = {
   "wire.tool_rows.bridge.verb_settled.shared_history": undefined;
   "wire.tool_rows.bridge.verb_settled.take_up": undefined;
   "wire.tool_rows.bridge.verb_settled.unknown": undefined;
+  "wire.tool_rows.bridge.roster.verb.failed": undefined;
+  "wire.tool_rows.bridge.roster.verb.running": undefined;
+  "wire.tool_rows.bridge.roster.verb.settled": undefined;
   "wire.tool_rows.bridge.skipped.expanded": undefined;
   "wire.tool_rows.bridge.skipped.verb.channel_post": undefined;
   "wire.tool_rows.bridge.skipped.verb.dm": undefined;

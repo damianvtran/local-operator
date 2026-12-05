@@ -24,6 +24,8 @@ import time
 from typing import Any
 
 import pytest
+from rich.cells import cell_len
+from textual import events
 
 from local_operator.asks import policy, store
 from local_operator.asks.render import NOT_IN_QUEUE
@@ -713,25 +715,36 @@ async def test_a_click_on_a_reason_sends_that_reason(enabled) -> None:
         listing = await _open_list(pilot, app, [_row("a1"), _row("a2")])
         await pilot.press("x")
         await _settle(pilot)
-        # Wait until the chooser's taller layout has actually settled on the
-        # widget's region & top inset so `pilot.click` cannot compute screen
-        # coordinates against a pre-chooser height/inset and land on choice 0.
+        screen = app.screen
+        label = "Answered in chat"
+        # Wait for the actual screen paint, not the list's model or desired height.
         for _ in range(20):
-            width = max(1, int(listing.content_size.width))
-            owners = listing._line_owners(width)
-            if (
-                listing.choosing
-                and listing._top_inset() > 0
-                and listing.region.height
-                >= listing._top_inset() + listing.HEADER_ROWS + len(owners)
-            ):
-                break
-            await pilot.pause()
-        width = max(1, int(listing.content_size.width))
-        owners = listing._line_owners(width)
-        second = owners.index(("reason", 1))
-        y = listing._top_inset() + listing.HEADER_ROWS + second
-        await pilot.click(listing, offset=(10, y))
+            await screen.wait_for_refresh()
+            lines = [strip.text for strip in screen._compositor.render_strips()]
+            y = next((y for y, line in enumerate(lines) if label in line), None)
+            if y is None:
+                continue
+            x = cell_len(lines[y].split(label, 1)[0])
+            assert screen.get_widget_at(x, y)[0] is listing
+            # Pilot.click yields before dispatch and can keep a stale point even
+            # when it is still inside this widget. Let the screen hit-test a real
+            # Click in the same turn as the paint read.
+            click = events.Click(
+                widget=None,
+                x=x,
+                y=y,
+                delta_x=0,
+                delta_y=0,
+                button=1,
+                shift=False,
+                meta=False,
+                ctrl=False,
+            )
+            app.mouse_position = click.screen_offset
+            screen._forward_event(click)
+            break
+        else:
+            pytest.fail(f"chooser never painted {label!r}")
         await _settle(pilot)
         assert session.dismissed == [("a1", "terminal", "answered_in_chat")]
 

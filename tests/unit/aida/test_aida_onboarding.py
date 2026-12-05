@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -658,3 +659,202 @@ def test_the_cadence_message_carries_one_tip_clause(isolated_root: Path) -> None
     message = proactive.cadence_message(isolated_root, 1_800_000_000_000)
     assert message.count(onboarding.TIP_CLAUSE_PREFIX) == 1
     assert "quiet-day tip" in proactive.CADENCE_MESSAGE
+
+
+def test_greeting_message_carries_factual_readiness_tokens_without_secrets(
+    isolated_root: Path,
+) -> None:
+    """The hidden [first-run] line reflects local readiness so Aida skips what is already set up."""
+    from local_operator.providers.auth_store import AuthStore
+
+    baseline = onboarding.greeting_message(isolated_root, surface="desktop")
+    assert "teams=0" in baseline
+    assert "mcp=0" in baseline
+    assert "mobile=not_configured" in baseline
+    assert "browser_ext=not_paired" in baseline
+    assert "providers=" not in baseline
+
+    # Populate providers, team, MCP server, tunnel config, and paired browser bridge.
+    dummy_api_key = "dummy-test-key-value-not-secret"
+    dummy_oauth = "dummy-oauth-token-value"
+    store = AuthStore(isolated_root / "auth.db", config_dir=isolated_root)
+    try:
+        store.upsert_credential("openai", {"type": "oauth", "access_token": dummy_oauth})
+        store.upsert_credential("anthropic", {"type": "api_key", "key": dummy_api_key})
+    finally:
+        store.close()
+    (isolated_root / "teams" / "my-team").mkdir(parents=True)
+    (isolated_root / "mcp.json").write_text(
+        json.dumps({"mcpServers": {"linear": {"url": "https://mcp.linear.app"}}}),
+        encoding="utf-8",
+    )
+    (isolated_root / "tunnel").mkdir(parents=True)
+    (isolated_root / "tunnel" / "config.json").write_text("{}", encoding="utf-8")
+    (isolated_root / "run" / "browser").mkdir(parents=True)
+    (isolated_root / "run" / "browser" / "bridge.json").write_text(
+        json.dumps({"paired": True, "extension_connected": True}),
+        encoding="utf-8",
+    )
+
+    populated = onboarding.greeting_message(isolated_root, surface="desktop")
+    assert "providers=anthropic,openai" in populated
+    assert "teams=1" in populated
+    assert "mcp=1" in populated
+    assert "mobile=configured" in populated
+    assert "browser_ext=paired" in populated
+    assert dummy_api_key not in populated
+    assert dummy_oauth not in populated
+
+
+def test_browser_ext_tip_skips_when_already_paired(isolated_root: Path) -> None:
+    """Pairing via persistent browser/pairing.json suppresses the quiet-day tip."""
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_BROWSER_EXT) is True
+    (isolated_root / "browser").mkdir(parents=True)
+    (isolated_root / "browser" / "pairing.json").write_text(
+        json.dumps({"schema": 2, "identities": [{"extension_id": "ext-abc", "token_sha256": "h"}]}),
+        encoding="utf-8",
+    )
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_BROWSER_EXT) is False
+    assert "browser_ext=paired" in onboarding.greeting_message(isolated_root, surface="desktop")
+
+
+def test_browser_ext_tip_fails_closed_on_corrupt_pairing_json(isolated_root: Path) -> None:
+    """Corrupt browser/pairing.json fails closed for the tip and never crashes greeting."""
+    (isolated_root / "browser").mkdir(parents=True)
+    (isolated_root / "browser" / "pairing.json").write_text("{corrupt json", encoding="utf-8")
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_BROWSER_EXT) is False
+    msg = onboarding.greeting_message(isolated_root, surface="desktop")
+    assert "browser_ext=" not in msg
+
+
+def test_greeting_readiness_filters_non_chat_providers_staging_teams_and_disabled_mcp(
+    isolated_root: Path,
+) -> None:
+    """Non-chat auth rows, dot-prefixed team staging dirs, and disabled MCP servers are excluded."""
+    from local_operator.providers.auth_store import AuthStore
+
+    store = AuthStore(isolated_root / "auth.db", config_dir=isolated_root)
+    try:
+        store.upsert_credential("openai", {"type": "oauth", "access_token": "tok"})
+        store.upsert_credential("mcp-oauth", {"type": "oauth", "access_token": "tok"})
+        store.upsert_credential("qwencloud-console", {"type": "api_key", "key": "k"})
+        store.upsert_credential("elevenlabs", {"type": "api_key", "key": "k"})
+        store.upsert_credential("fal", {"type": "api_key", "key": "k"})
+    finally:
+        store.close()
+
+    (isolated_root / "teams" / ".tmp-staging-123").mkdir(parents=True)
+    (isolated_root / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "disabled_inline": {"url": "https://a.example", "enabled": False},
+                    "disabled_list": {"url": "https://b.example"},
+                },
+                "disabledServers": ["disabled_list"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    msg = onboarding.greeting_message(isolated_root, surface="tui")
+    assert "providers=openai" in msg
+    for non_chat in ("mcp-oauth", "qwencloud-console", "elevenlabs", "fal"):
+        assert non_chat not in msg
+    assert "teams=0" in msg
+    assert "mcp=0" in msg
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_FIRST_TEAM) is True
+    assert onboarding._tip_applicable(isolated_root, onboarding.TIP_INTEGRATIONS) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "cred", "oauth"),
+    [
+        (
+            "radient",
+            {"type": "oauth", "access_token": "tok", "email": "u@example.com", "name": "Ada"},
+            True,
+        ),
+        ("openai", {"type": "oauth", "access_token": "tok"}, True),
+        ("anthropic", {"type": "oauth", "access_token": "tok"}, True),
+        ("openai", {"type": "api_key", "key": "dummy-openai-key"}, False),
+        ("anthropic", {"type": "api_key", "key": "dummy-anthropic-key"}, False),
+    ],
+)
+async def test_first_run_becomes_pending_and_greets_after_any_provider_login(
+    isolated_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    cred: dict[str, str],
+    oauth: bool,
+) -> None:
+    """Radient, subscription OAuth, and API-key logins all unlock first-run Aida greeting."""
+    from local_operator.config import ConfigManager
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.login_defaults import (
+        apply_login_defaults,
+        plan_login_defaults,
+    )
+
+    for env_key in list(os.environ):
+        if any(
+            prefix in env_key
+            for prefix in ("OPENAI_", "ANTHROPIC_", "RADIENT_", "GOOGLE_", "GEMINI_")
+        ):
+            monkeypatch.delenv(env_key, raising=False)
+
+    _root_with_session(isolated_root)
+    assert onboarding.first_run_pending(isolated_root) is False
+
+    store = AuthStore(isolated_root / "auth.db", config_dir=isolated_root)
+    try:
+        store.upsert_credential(provider, cred)
+    finally:
+        store.close()
+    manager = ConfigManager(config_dir=isolated_root)
+    plan = plan_login_defaults(
+        provider,
+        manager.get_config_value("hosting"),
+        manager.get_config_value("model_name"),
+        oauth=oauth,
+        accessible={provider},
+        config_dir=isolated_root,
+    )
+    apply_login_defaults(manager, plan)
+
+    assert onboarding.provider_configured(isolated_root) is True
+    assert onboarding.first_run_pending(isolated_root) is True
+    assert await onboarding.greet(isolated_root, SESSION_ID, surface="desktop") == "greeted"
+    entry = wake_store.read_entry(isolated_root, SESSION_ID) or {}
+    row = next(
+        row for row in entry.get("schedules") or [] if row["id"] == onboarding.GREETING_WAKE_ID
+    )
+    assert row["hidden"] is True
+    assert f"providers={provider}" in row["message"]
+
+
+def test_aida_first_contact_routes_to_packaged_first_run_guide() -> None:
+    """Aida's seed routes first contact to guide://first-run with all walkthrough topics."""
+    from local_operator.agent_profiles import load_seed
+    from local_operator.guides import discover_guides, make_guide_resolver
+
+    seed = load_seed("aida")
+    assert seed is not None
+    assert "guide://first-run" in seed.instructions
+    assert len(seed.instructions) <= 8000
+
+    resolver = make_guide_resolver({g.name: g for g in discover_guides()})
+    body = resolver("guide://first-run")
+    assert body is not None
+    for required in (
+        "software-development",
+        "local-operator-development",
+        "lop teams search",
+        "guide://mcp",
+        "1Password",
+        "guide://inline-ui",
+        "guide://mobile",
+        'op="spawn"',
+    ):
+        assert required in body, f"Missing {required!r} in guide://first-run"

@@ -35,8 +35,8 @@ runtime. Trust code and guides, not memory.
   as callouts under your answer: name each deliverable and path; never deny you
   can attach, send or share one. Standalone `.html` can preview inline (desktop
   UI); structured numbers can become a graphic. Never deny a visual you can produce.
-{{/if}}- **Parallelize only calls needed whatever the others return**{{#if has_subagents}}; delegate self-contained slices
-  to concurrent `task` subagents. Keep contextual interpretation here{{/if}}.
+{{/if}}- **Parallelize only calls needed whatever the others return**{{#if has_subagents}}. Fresh `task` children pay
+  context cost: delegate work justifying it or per team policy; one owner per mutable state{{/if}}.
 {{#if has_files}}- **Edit, don't rewrite.** Batch `edit` hunks in `edits`; `write` re-emits
   whole files. Re-read in-context spans only if changed.
 {{/if}}{{#if has_workspace}}- **Reuse existing patterns** and **fix problems at the source** — no
