@@ -71,6 +71,7 @@ spends can be rotated (or listed) ahead of a free leg.
 | Tavily | Keyless, `TAVILY_API_KEY`, or OAuth MCP | Priority prefix (keyed: paid band) |
 | Exa | Keyless MCP (no key needed), or `EXA_API_KEY` | Automatic (free; keyed: paid band) |
 | Parallel | Keyless MCP (no key needed), or `PARALLEL_API_KEY` | Automatic (free; keyed: paid band) |
+| Keenable | Keyless MCP (no key needed), or `KEENABLE_API_KEY` | Opt-in (add to `web_search.providers` or `lop search enable keenable`; not automatic) |
 | Perplexity | Anonymous or `PERPLEXITY_API_KEY` | Automatic (best-effort; keyed: paid band) |
 | DeepSeek | Model login or `DEEPSEEK_API_KEY` | Automatic (paid) |
 | Brave | `BRAVE_API_KEY` | Automatic (paid) |
