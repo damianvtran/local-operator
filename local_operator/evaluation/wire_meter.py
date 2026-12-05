@@ -30,8 +30,11 @@ from __future__ import annotations
 import argparse
 import codecs
 import email.message
+import gzip
 import hashlib
 import http.server
+import importlib
+import io
 import json
 import math
 import os
@@ -42,6 +45,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -51,7 +55,19 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from local_operator.atomic_files import atomic_write_text
-from local_operator.redaction_shapes import scrub_secrets
+from local_operator.redaction_shapes import REDACTION_MARKER, scrub_secrets
+
+
+def _optional_import(module_name: str) -> Any:
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+# PEP 784 stdlib zstd (Python 3.14+), official backport (3.12/3.13), or optional zstandard.
+_zstd_pep784: Any = _optional_import("compression.zstd") or _optional_import("backports.zstd")
+_zstandard_mod: Any = _optional_import("zstandard")
 
 #: Strictly supported proxy paths (query strings such as ``?beta=true`` are preserved).
 ANTHROPIC_MESSAGES_PATHS: frozenset[str] = frozenset({"/v1/messages", "/messages"})
@@ -65,10 +81,28 @@ _ERROR_TRUNCATION_SUFFIX = "... [truncated]"
 #: Maximum characters accepted for a wire-reported served model identifier.
 _MAX_WIRE_MODEL_CHARS = 256
 
+#: Maximum buffered bytes decoded for error-body secret scrubbing BEFORE slicing
+#: to :data:`MAX_ERROR_CHARS`, so a secret straddling byte 512 is always intact
+#: when :func:`scrub_secrets` runs.
+_MAX_ERROR_SCRUB_BYTES = 64 * 1024
+
 #: Maximum buffered bytes for non-streaming JSON response inspection (64 MiB).
 _MAX_JSON_INSPECT_BYTES = 64 * 1024 * 1024
 
-#: RFC 7230 §6.1 hop-by-hop headers plus framing/encoding headers managed by the proxy.
+#: Maximum accepted incoming (and decompressed) POST request body size (64 MiB).
+_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+
+#: Maximum single chunk-size or trailer header line length in chunked requests.
+_MAX_CHUNK_LINE_BYTES = 8192
+
+_HEX_DIGITS_RE = re.compile(rb"^[0-9A-Fa-f]+$")
+_UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
+
+#: RFC 7230 §6.1 hop-by-hop headers plus framing headers managed by the proxy.
+#: ``content-encoding`` is intentionally NOT here: on requests it is stripped
+#: only when the proxy actually decompresses/rewrites the body, whereas on
+#: responses :data:`_RESPONSE_STRIP_HEADERS` always strips it because ``httpx``
+#: transparently decompresses response streams in ``iter_bytes()``.
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     {
         "connection",
@@ -82,10 +116,11 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "upgrade",
         "host",
         "content-length",
-        "content-encoding",
         "accept-encoding",
     }
 )
+
+_RESPONSE_STRIP_HEADERS: frozenset[str] = _HOP_BY_HOP_HEADERS | frozenset({"content-encoding"})
 
 _AUTH_HEADER_NAMES: frozenset[str] = frozenset({"authorization", "x-api-key"})
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -309,9 +344,23 @@ def _validate_http_url(value: str) -> str:
         raise ValueError(
             f"upstream_base_url must be a valid http:// or https:// URL (got {value!r})"
         )
-    parsed = urllib.parse.urlsplit(stripped)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"upstream_base_url must use http:// or https:// scheme (got {value!r})")
+    if "?" in stripped or "#" in stripped:
+        raise ValueError(f"upstream_base_url must not include query or fragment (got {value!r})")
+    try:
+        parsed = urllib.parse.urlsplit(stripped)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"upstream_base_url is malformed (got {value!r}): {exc}") from exc
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(
+            f"upstream_base_url must use http:// or https:// with a host (got {value!r})"
+        )
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"upstream_base_url must not contain userinfo (got {value!r})")
+    if parsed.netloc.endswith(":") or (port is not None and not (1 <= port <= 65535)):
+        raise ValueError(f"upstream_base_url has an invalid port (got {value!r})")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"upstream_base_url must not include query or fragment (got {value!r})")
     return stripped.rstrip("/")
 
 
@@ -419,12 +468,176 @@ def _bounded_wire_model(value: Any) -> str | None:
     return trimmed
 
 
+def _scrubbed_bounded_model(value: str | None, secrets: Sequence[str]) -> str | None:
+    if value is None:
+        return None
+    normalized = value.encode("utf-8", errors="replace").decode("utf-8")
+    return _bounded_wire_model(scrub_secrets(normalized, secrets))
+
+
 def _bounded_scrubbed_error(text: str, secrets: Sequence[str]) -> str:
-    cleaned = scrub_secrets(text, secrets).replace("\r", " ").replace("\n", " ").strip()
+    # Normalize any lone surrogates before scrubbing, and ALWAYS scrub the full
+    # text BEFORE truncating to MAX_ERROR_CHARS so a secret straddling the
+    # truncation boundary can never survive as a plaintext prefix.
+    normalized = text.encode("utf-8", errors="replace").decode("utf-8")
+    cleaned = scrub_secrets(normalized, secrets).replace("\r", " ").replace("\n", " ").strip()
     if len(cleaned) <= MAX_ERROR_CHARS:
         return cleaned
     keep = max(0, MAX_ERROR_CHARS - len(_ERROR_TRUNCATION_SUFFIX))
     return cleaned[:keep] + _ERROR_TRUNCATION_SUFFIX
+
+
+def _scrub_secret_from_bytes(body: bytes, secret: str | None) -> bytes:
+    """Redact an upstream-injected secret from echoed 4xx/5xx error bytes."""
+    if not body or not secret:
+        return body
+    result = body
+    candidates = [secret]
+    quoted = urllib.parse.quote(secret, safe="")
+    if quoted and quoted != secret:
+        candidates.append(quoted)
+    marker_bytes = REDACTION_MARKER.encode("utf-8")
+    for candidate in candidates:
+        needle = candidate.encode("utf-8")
+        if needle and needle in result:
+            result = result.replace(needle, marker_bytes)
+    return result
+
+
+def _format_http_error_preview(http_status: int, body_bytes: bytes, secrets: Sequence[str]) -> str:
+    """Decode a bounded error window, scrub secrets FIRST, then cap length."""
+    if not body_bytes:
+        return f"HTTP {http_status}"
+    decoded = body_bytes[:_MAX_ERROR_SCRUB_BYTES].decode("utf-8", errors="replace")
+    return _bounded_scrubbed_error(f"HTTP {http_status}: {decoded}", secrets)
+
+
+def _decompress_gzip(data: bytes, max_bytes: int) -> bytes:
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+            out = gz.read(max_bytes + 1)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise ValueError(f"invalid gzip request body: {exc}") from exc
+    if len(out) > max_bytes:
+        raise ValueError(f"decompressed request body exceeds maximum size ({max_bytes} bytes)")
+    return out
+
+
+def _decompress_deflate(data: bytes, max_bytes: int) -> bytes:
+    for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+        try:
+            dec = zlib.decompressobj(wbits)
+            out = dec.decompress(data, max_bytes + 1)
+            if len(out) > max_bytes or dec.unconsumed_tail:
+                raise ValueError(
+                    f"decompressed request body exceeds maximum size ({max_bytes} bytes)"
+                )
+            out += dec.flush()
+            if len(out) > max_bytes:
+                raise ValueError(
+                    f"decompressed request body exceeds maximum size ({max_bytes} bytes)"
+                )
+            if not dec.eof:
+                raise ValueError("truncated deflate request body")
+            return out
+        except zlib.error:
+            if wbits == -zlib.MAX_WBITS:
+                raise ValueError("invalid deflate request body") from None
+    raise ValueError("invalid deflate request body")
+
+
+def _decompress_zstd(data: bytes, max_bytes: int) -> bytes:
+    if _zstd_pep784 is not None:
+        try:
+            with _zstd_pep784.ZstdFile(io.BytesIO(data)) as zf:
+                out = zf.read(max_bytes + 1)
+        except Exception as exc:  # noqa: BLE001 — zstd codec errors vary across stdlib/backport
+            raise ValueError(f"invalid zstd request body: {exc}") from exc
+        if len(out) > max_bytes:
+            raise ValueError(f"decompressed request body exceeds maximum size ({max_bytes} bytes)")
+        return out
+    if _zstandard_mod is not None:
+        try:
+            dctx = _zstandard_mod.ZstdDecompressor()
+            with dctx.stream_reader(io.BytesIO(data)) as reader:
+                out = reader.read(max_bytes + 1)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"invalid zstd request body: {exc}") from exc
+        if len(out) > max_bytes:
+            raise ValueError(f"decompressed request body exceeds maximum size ({max_bytes} bytes)")
+        return out
+    raise ValueError("zstd decoder unavailable")
+
+
+def _has_zstd_decoder() -> bool:
+    return _zstd_pep784 is not None or _zstandard_mod is not None
+
+
+def _decompress_request_body(
+    raw_body: bytes,
+    incoming_headers: email.message.Message,
+) -> tuple[bytes | None, bool]:
+    """Decode supported compressed POST bodies for inspection and forwarding.
+
+    Returns ``(decoded_bytes, was_decompressed)``:
+    - Uncompressed (no ``Content-Encoding`` or ``identity`` only): ``(raw_body, False)``.
+    - Supported compression (``gzip`` / ``x-gzip`` / ``deflate`` / ``zstd``):
+      decompresses in reverse coding order up to :data:`_MAX_REQUEST_BODY_BYTES`
+      and returns ``(decoded_bytes, True)`` so callers strip ``Content-Encoding``.
+    - Unrecognized encoding (e.g. ``br`` or custom): returns ``(None, False)``
+      so callers pass ``raw_body`` and ``Content-Encoding`` through unmodified.
+    """
+    raw_headers = incoming_headers.get_all("Content-Encoding") or []
+    codings = [tok.strip().lower() for hdr in raw_headers for tok in hdr.split(",") if tok.strip()]
+    if not codings or all(c == "identity" for c in codings):
+        return raw_body, False
+    if not raw_body:
+        return b"", False
+
+    supported = {"identity", "gzip", "x-gzip", "deflate"}
+    if _has_zstd_decoder():
+        supported.add("zstd")
+    if any(c not in supported for c in codings):
+        return None, False
+
+    current = raw_body
+    for coding in reversed(codings):
+        if coding == "identity":
+            continue
+        if coding in ("gzip", "x-gzip"):
+            current = _decompress_gzip(current, _MAX_REQUEST_BODY_BYTES)
+        elif coding == "deflate":
+            current = _decompress_deflate(current, _MAX_REQUEST_BODY_BYTES)
+        elif coding == "zstd":
+            current = _decompress_zstd(current, _MAX_REQUEST_BODY_BYTES)
+    return current, True
+
+
+def _extract_sse_error_text(payload: Mapping[str, Any], *, event_name: str | None = None) -> str:
+    """Format a concise diagnostic for an Anthropic or Responses SSE error frame."""
+    event_type = payload.get("type")
+    label = (
+        str(event_type) if isinstance(event_type, str) and event_type else (event_name or "error")
+    )
+    err_obj = payload.get("error")
+    if not isinstance(err_obj, Mapping):
+        resp_obj = payload.get("response")
+        if isinstance(resp_obj, Mapping) and isinstance(resp_obj.get("error"), Mapping):
+            err_obj = resp_obj.get("error")
+    if isinstance(err_obj, Mapping):
+        err_kind = err_obj.get("type") or err_obj.get("code")
+        err_msg = err_obj.get("message")
+        parts: list[str] = []
+        if isinstance(err_kind, str) and err_kind.strip():
+            parts.append(err_kind.strip())
+        if isinstance(err_msg, str) and err_msg.strip():
+            parts.append(err_msg.strip())
+        if parts:
+            return f"sse_error ({label}): {': '.join(parts)}"
+    msg = payload.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return f"sse_error ({label}): {msg.strip()}"
+    return f"sse_error ({label}): {json.dumps(dict(payload), ensure_ascii=False)}"
 
 
 def _extract_tool_names(tools: Any) -> list[str]:
@@ -484,13 +697,17 @@ class _WireUsageAccumulator:
         self.reasoning_tokens: int = 0
         self.provider_reported_usd: float | None = None
         self.usage_reported: bool = False
+        self.saw_terminal_event: bool = False
+        self.stream_error: str | None = None
         self._saw_anthropic_cache_split: bool = False
 
-    def observe_sse_event(self, payload: Mapping[str, Any]) -> None:
+    def observe_sse_event(
+        self, payload: Mapping[str, Any], *, event_name: str | None = None
+    ) -> None:
         if self.wire_family == "anthropic":
-            self._observe_anthropic_sse(payload)
+            self._observe_anthropic_sse(payload, event_name=event_name)
         else:
-            self._observe_responses_sse(payload)
+            self._observe_responses_sse(payload, event_name=event_name)
 
     def observe_json_body(self, payload: Mapping[str, Any]) -> None:
         if self.wire_family == "anthropic":
@@ -500,6 +717,8 @@ class _WireUsageAccumulator:
             usage = payload.get("usage")
             if isinstance(usage, Mapping):
                 self._apply_anthropic_usage(usage)
+            if payload.get("type") == "error":
+                self.stream_error = _extract_sse_error_text(payload)
             return
 
         # OpenAI Responses JSON (top-level response object or wrapped under "response").
@@ -515,8 +734,12 @@ class _WireUsageAccumulator:
             usage = payload.get("usage")
         if isinstance(usage, Mapping):
             self._apply_responses_usage(usage)
+        if payload.get("type") == "error" or target.get("status") == "failed":
+            self.stream_error = _extract_sse_error_text(payload)
 
-    def _observe_anthropic_sse(self, event: Mapping[str, Any]) -> None:
+    def _observe_anthropic_sse(
+        self, event: Mapping[str, Any], *, event_name: str | None = None
+    ) -> None:
         event_type = event.get("type")
         if event_type == "message_start":
             message = event.get("message")
@@ -531,6 +754,10 @@ class _WireUsageAccumulator:
             usage = event.get("usage")
             if isinstance(usage, Mapping):
                 self._apply_anthropic_usage(usage)
+        elif event_type == "message_stop":
+            self.saw_terminal_event = True
+        elif event_type == "error" or event_name == "error":
+            self.stream_error = _extract_sse_error_text(event, event_name=event_name)
 
     def _apply_anthropic_usage(self, usage: Mapping[str, Any]) -> None:
         inp = _nonneg_int(usage, "input_tokens")
@@ -583,7 +810,9 @@ class _WireUsageAccumulator:
         if cost is not None:
             self.provider_reported_usd = cost
 
-    def _observe_responses_sse(self, event: Mapping[str, Any]) -> None:
+    def _observe_responses_sse(
+        self, event: Mapping[str, Any], *, event_name: str | None = None
+    ) -> None:
         response_obj = event.get("response")
         if isinstance(response_obj, Mapping):
             model = _bounded_wire_model(response_obj.get("model"))
@@ -599,6 +828,15 @@ class _WireUsageAccumulator:
             usage = event.get("usage")
             if isinstance(usage, Mapping):
                 self._apply_responses_usage(usage)
+
+        event_type = event.get("type")
+        if event_type in ("response.completed", "response.incomplete"):
+            if isinstance(response_obj, Mapping) and response_obj.get("status") == "failed":
+                self.stream_error = _extract_sse_error_text(event, event_name=event_name)
+            else:
+                self.saw_terminal_event = True
+        elif event_type in ("response.failed", "error") or event_name == "error":
+            self.stream_error = _extract_sse_error_text(event, event_name=event_name)
 
     def _apply_responses_usage(self, usage: Mapping[str, Any]) -> None:
         inp = _nonneg_int(usage, "input_tokens")
@@ -642,6 +880,8 @@ class _IncrementalSseParser:
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
         self._data_lines: list[str] = []
+        self._event_name: str | None = None
+        self._first_line: bool = True
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -677,10 +917,20 @@ class _IncrementalSseParser:
             self._handle_line(line)
 
     def _handle_line(self, line: str) -> None:
+        if self._first_line:
+            self._first_line = False
+            if line.startswith("\ufeff"):
+                line = line[1:]
         if not line:
             self._flush_event()
             return
         if line.startswith(":"):
+            return
+        if line.startswith("event:"):
+            value = line[6:]
+            if value.startswith(" "):
+                value = value[1:]
+            self._event_name = value.strip() or None
             return
         if line.startswith("data:"):
             value = line[5:]
@@ -689,6 +939,8 @@ class _IncrementalSseParser:
             self._data_lines.append(value)
 
     def _flush_event(self) -> None:
+        event_name = self._event_name
+        self._event_name = None
         if not self._data_lines:
             return
         raw = "\n".join(self._data_lines).strip()
@@ -698,9 +950,11 @@ class _IncrementalSseParser:
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
+            if event_name == "error":
+                self._accumulator.stream_error = f"sse_error (error): {raw}"
             return
         if isinstance(parsed, Mapping):
-            self._accumulator.observe_sse_event(parsed)
+            self._accumulator.observe_sse_event(parsed, event_name=event_name)
 
 
 # ---------------------------------------------------------------------------
@@ -737,41 +991,67 @@ class _WireMeterRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _read_request_body(self) -> bytes:
-        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
-        if "chunked" in transfer_encoding:
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        te_tokens = [
+            tok.strip().lower() for hdr in te_headers for tok in hdr.split(",") if tok.strip()
+        ]
+        if "chunked" in te_tokens:
             chunks: list[bytes] = []
+            total_bytes = 0
             while True:
-                size_line = self.rfile.readline()
+                size_line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES)
                 if not size_line:
-                    break
+                    raise ValueError("truncated chunked request body: missing chunk size line")
+                if not size_line.endswith(b"\n"):
+                    raise ValueError("chunk size line exceeds limit or missing newline")
                 size_token = size_line.split(b";", 1)[0].strip()
-                if not size_token:
-                    break
+                # Strictly require unsigned ASCII hex digits so signed values
+                # such as "-1" can never reach rfile.read(-1) and hang.
+                if not size_token or not _HEX_DIGITS_RE.fullmatch(size_token):
+                    raise ValueError(f"invalid chunk size: {size_token!r}")
                 chunk_len = int(size_token, 16)
                 if chunk_len == 0:
-                    # Consume trailing headers / final CRLF.
                     while True:
-                        trailer = self.rfile.readline()
-                        if not trailer or trailer in (b"\r\n", b"\n"):
+                        trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES)
+                        if not trailer:
+                            raise ValueError("truncated chunked request body: missing final CRLF")
+                        if not trailer.endswith(b"\n"):
+                            raise ValueError("chunk trailer line exceeds limit")
+                        if trailer in (b"\r\n", b"\n"):
                             break
                     break
-                chunks.append(self.rfile.read(chunk_len))
-                # Consume CRLF after chunk payload.
-                crlf = self.rfile.read(2)
-                if crlf not in (b"\r\n", b"\n", b""):
-                    pass
+                if total_bytes + chunk_len > _MAX_REQUEST_BODY_BYTES:
+                    raise ValueError(
+                        f"request body exceeds maximum size ({_MAX_REQUEST_BODY_BYTES} bytes)"
+                    )
+                chunk_data = self.rfile.read(chunk_len)
+                if len(chunk_data) < chunk_len:
+                    raise ValueError("truncated chunked request body")
+                chunks.append(chunk_data)
+                total_bytes += chunk_len
+                crlf = self.rfile.readline(_MAX_CHUNK_LINE_BYTES)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError(f"invalid chunk terminator: {crlf!r}")
             return b"".join(chunks)
 
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None:
+        raw_lengths = self.headers.get_all("Content-Length") or []
+        if not raw_lengths:
             return b""
-        try:
-            content_length = int(raw_length.strip())
-        except ValueError as exc:
-            raise ValueError(f"invalid Content-Length header: {raw_length!r}") from exc
-        if content_length <= 0:
+        normalized_lengths = [val.strip() for val in raw_lengths]
+        if len(set(normalized_lengths)) > 1:
+            raise ValueError(f"conflicting Content-Length headers: {raw_lengths!r}")
+        raw_length = normalized_lengths[0]
+        if not _UNSIGNED_INT_RE.fullmatch(raw_length):
+            raise ValueError(f"invalid Content-Length header: {raw_length!r}")
+        content_length = int(raw_length)
+        if content_length > _MAX_REQUEST_BODY_BYTES:
+            raise ValueError(f"request body exceeds maximum size ({_MAX_REQUEST_BODY_BYTES} bytes)")
+        if content_length == 0:
             return b""
-        return self.rfile.read(content_length)
+        data = self.rfile.read(content_length)
+        if len(data) < content_length:
+            raise ValueError("truncated request body")
+        return data
 
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler verb
         parsed = urllib.parse.urlsplit(self.path)
@@ -816,6 +1096,10 @@ class WireMeterProxy:
     def __init__(self, config: WireMeterConfig) -> None:
         self._config = config
         self._lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._inflight_requests: int = 0
+        self._stopping: bool = False
         self._server: _LoopbackThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._http_client: httpx.Client | None = None
@@ -908,6 +1192,8 @@ class WireMeterProxy:
             self._http_client = None
             raise
 
+        with self._inflight_cond:
+            self._stopping = False
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             kwargs={"poll_interval": 0.05},
@@ -918,18 +1204,29 @@ class WireMeterProxy:
         return self
 
     def stop(self) -> None:
-        """Stop accepting requests, wait for server thread exit, and close client."""
+        """Stop accepting requests, drain active handlers, and close client."""
+        with self._inflight_cond:
+            self._stopping = True
         server = self._server
         thread = self._thread
-        client = self._http_client
         self._server = None
         self._thread = None
-        self._http_client = None
         if server is not None:
             server.shutdown()
             server.server_close()
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
+        # Drain in-flight handler threads before closing the shared httpx.Client
+        # so active requests finish streaming and persist their final ledger row.
+        deadline = time.monotonic() + 5.0
+        with self._inflight_cond:
+            while self._inflight_requests > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._inflight_cond.wait(timeout=remaining)
+        client = self._http_client
+        self._http_client = None
         if client is not None:
             client.close()
 
@@ -959,7 +1256,12 @@ class WireMeterProxy:
                     _add(stripped[7:].strip())
         return secrets
 
-    def _build_forward_headers(self, incoming_headers: email.message.Message) -> dict[str, str]:
+    def _build_forward_headers(
+        self,
+        incoming_headers: email.message.Message,
+        *,
+        strip_content_encoding: bool = False,
+    ) -> list[tuple[str, str]]:
         connection_tokens: set[str] = set()
         for conn_val in incoming_headers.get_all("Connection") or ():
             for token in conn_val.split(","):
@@ -968,25 +1270,27 @@ class WireMeterProxy:
                     connection_tokens.add(tok)
 
         strip_auth = bool(self._config.upstream_api_key_env)
-        forwarded: dict[str, str] = {}
+        forwarded: list[tuple[str, str]] = []
         for name, value in incoming_headers.items():
             lower = name.lower()
             if lower in _HOP_BY_HOP_HEADERS or lower in connection_tokens:
                 continue
+            if strip_content_encoding and lower == "content-encoding":
+                continue
             if strip_auth and lower in _AUTH_HEADER_NAMES:
                 continue
-            forwarded[name] = value
+            forwarded.append((name, value))
 
         # Request identity encoding from upstream so SSE/JSON parsing always
         # observes plain UTF-8 bytes and downstream chunked relay never sends
         # mismatched Content-Encoding headers.
-        forwarded["Accept-Encoding"] = "identity"
+        forwarded.append(("Accept-Encoding", "identity"))
 
         if self._upstream_api_key is not None:
             if self._config.upstream_auth_mode == "bearer":
-                forwarded["Authorization"] = f"Bearer {self._upstream_api_key}"
+                forwarded.append(("Authorization", f"Bearer {self._upstream_api_key}"))
             elif self._config.upstream_auth_mode == "x-api-key":
-                forwarded["x-api-key"] = self._upstream_api_key
+                forwarded.append(("x-api-key", self._upstream_api_key))
         return forwarded
 
     def _record_ledger_row(
@@ -1029,6 +1333,10 @@ class WireMeterProxy:
         scrubbed_error = (
             _bounded_scrubbed_error(error, secrets) if error is not None and error != "" else None
         )
+        scrubbed_request_model = _scrubbed_bounded_model(request_model, secrets)
+        scrubbed_upstream_model = _scrubbed_bounded_model(upstream_model, secrets)
+        scrubbed_wire_model = _scrubbed_bounded_model(wire_served_model, secrets)
+        row_ok = (not refused_by_cap) and (200 <= http_status < 300) and (scrubbed_error is None)
 
         with self._lock:
             self._seq += 1
@@ -1042,9 +1350,10 @@ class WireMeterProxy:
                 "latency_s": round(max(0.0, latency_s), 6),
                 "path": scrubbed_path,
                 "http_status": http_status,
-                "request_model": request_model,
-                "upstream_model": upstream_model,
-                "wire_served_model": wire_served_model,
+                "ok": row_ok,
+                "request_model": scrubbed_request_model,
+                "upstream_model": scrubbed_upstream_model,
+                "wire_served_model": scrubbed_wire_model,
                 "outgoing_tools": outgoing_tools,
                 "outgoing_tools_sha256": outgoing_tools_sha256,
                 "input_tokens": input_tokens,
@@ -1098,8 +1407,9 @@ class WireMeterProxy:
                 "latency_s": round(max(0.0, latency_s), 6),
                 "path": scrub_secrets(path, secrets),
                 "http_status": 402,
-                "request_model": request_model,
-                "upstream_model": upstream_model,
+                "ok": False,
+                "request_model": _scrubbed_bounded_model(request_model, secrets),
+                "upstream_model": _scrubbed_bounded_model(upstream_model, secrets),
                 "wire_served_model": None,
                 "outgoing_tools": outgoing_tools,
                 "outgoing_tools_sha256": outgoing_tools_sha256,
@@ -1146,6 +1456,21 @@ class WireMeterProxy:
         handler: _WireMeterRequestHandler,
         parsed: urllib.parse.SplitResult,
     ) -> None:
+        with self._inflight_cond:
+            self._inflight_requests += 1
+        try:
+            self._handle_post_inner(handler, parsed)
+        finally:
+            with self._inflight_cond:
+                self._inflight_requests = max(0, self._inflight_requests - 1)
+                if self._inflight_requests == 0:
+                    self._inflight_cond.notify_all()
+
+    def _handle_post_inner(
+        self,
+        handler: _WireMeterRequestHandler,
+        parsed: urllib.parse.SplitResult,
+    ) -> None:
         ts_start = time.time()
         mono_start = time.monotonic()
         display_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
@@ -1153,6 +1478,7 @@ class WireMeterProxy:
 
         try:
             raw_body = handler._read_request_body()
+            decoded_body, was_decompressed = _decompress_request_body(raw_body, handler.headers)
         except ValueError as exc:
             err_msg = _bounded_scrubbed_error(str(exc), secrets)
             handler._send_json_response(
@@ -1186,16 +1512,20 @@ class WireMeterProxy:
                 secrets=secrets,
             )
             return
+
         request_model: str | None = None
         upstream_model: str | None = None
         outgoing_tools: list[str] = []
         outgoing_tools_sha256 = _canonical_tools_sha256([])
-        forward_body = raw_body
+        forward_body = decoded_body if was_decompressed and decoded_body is not None else raw_body
+        strip_content_encoding = was_decompressed
 
-        try:
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            payload = None
+        payload: Any = None
+        if decoded_body is not None:
+            try:
+                payload = json.loads(decoded_body.decode("utf-8")) if decoded_body else None
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                payload = None
 
         if isinstance(payload, dict):
             raw_model = payload.get("model")
@@ -1214,12 +1544,13 @@ class WireMeterProxy:
             if (
                 parsed.path in OPENAI_RESPONSES_PATHS
                 and self._config.force_stateless_responses
-                and payload.get("store") is True
+                and payload.get("store") is not False
             ):
                 payload["store"] = False
                 modified = True
             if modified:
                 forward_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                strip_content_encoding = True
 
         # Controller-side USD spend stop checked under lock BEFORE upstream I/O.
         if self._check_and_record_cap_refusal(
@@ -1244,7 +1575,9 @@ class WireMeterProxy:
             parsed.path,
             parsed.query,
         )
-        forward_headers = self._build_forward_headers(handler.headers)
+        forward_headers = self._build_forward_headers(
+            handler.headers, strip_content_encoding=strip_content_encoding
+        )
         http_status = 0
         error_text: str | None = None
         response_headers_sent = False
@@ -1303,14 +1636,14 @@ class WireMeterProxy:
                 for name, value in upstream_resp.headers.multi_items():
                     lower = name.lower()
                     if (
-                        lower in _HOP_BY_HOP_HEADERS
+                        lower in _RESPONSE_STRIP_HEADERS
                         or lower in resp_conn_tokens
                         or lower in _AUTH_HEADER_NAMES
                     ):
                         continue
                     downstream_headers.append((name, value))
 
-                if is_sse:
+                if is_sse and 200 <= http_status < 300:
                     # Stream chunk-by-chunk over HTTP/1.1 chunked encoding so
                     # clients receive every SSE event immediately.
                     handler.close_connection = True
@@ -1333,6 +1666,19 @@ class WireMeterProxy:
                     sse_parser.finish()
                     handler.wfile.write(b"0\r\n\r\n")
                     handler.wfile.flush()
+
+                    if accumulator.stream_error is not None:
+                        error_text = accumulator.stream_error
+                    elif not accumulator.saw_terminal_event:
+                        expected = (
+                            "message_stop"
+                            if wire_family == "anthropic"
+                            else "response.completed/response.incomplete"
+                        )
+                        error_text = (
+                            "incomplete_sse_stream: stream ended before terminal event "
+                            f"({expected})"
+                        )
                 else:
                     body_chunks: list[bytes] = []
                     total_bytes = 0
@@ -1343,7 +1689,11 @@ class WireMeterProxy:
                         total_bytes += len(chunk)
                     body_bytes = b"".join(body_chunks)
 
-                    if total_bytes <= _MAX_JSON_INSPECT_BYTES:
+                    if is_sse:
+                        sse_parser = _IncrementalSseParser(accumulator)
+                        sse_parser.feed(body_bytes[:_MAX_JSON_INSPECT_BYTES])
+                        sse_parser.finish()
+                    elif total_bytes <= _MAX_JSON_INSPECT_BYTES:
                         try:
                             parsed_body = json.loads(body_bytes.decode("utf-8"))
                         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1352,8 +1702,14 @@ class WireMeterProxy:
                             accumulator.observe_json_body(parsed_body)
 
                     if http_status >= 400:
-                        preview = body_bytes[:MAX_ERROR_CHARS].decode("utf-8", errors="replace")
-                        error_text = f"HTTP {http_status}: {preview}"
+                        # Scrub any proxy-injected upstream API key before
+                        # echoing a 4xx/5xx error body back to the client and
+                        # scrub the full bounded error preview BEFORE slicing
+                        # to MAX_ERROR_CHARS for ledger.jsonl.
+                        body_bytes = _scrub_secret_from_bytes(body_bytes, self._upstream_api_key)
+                        error_text = _format_http_error_preview(http_status, body_bytes, secrets)
+                    elif accumulator.stream_error is not None:
+                        error_text = accumulator.stream_error
 
                     handler.close_connection = True
                     handler.send_response(http_status)
@@ -1366,7 +1722,7 @@ class WireMeterProxy:
                     if body_bytes:
                         handler.wfile.write(body_bytes)
                     handler.wfile.flush()
-        except (httpx.HTTPError, OSError, socket.error) as exc:
+        except (httpx.HTTPError, OSError, socket.error, RuntimeError) as exc:
             error_text = f"{type(exc).__name__}: {exc}"
             if not response_headers_sent:
                 err_payload = json.dumps(
@@ -1459,9 +1815,27 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
 
                 refused = bool(row.get("refused_by_cap"))
                 status = int(row.get("http_status") or 0)
+                has_error = bool(row.get("error"))
+                explicit_ok = row.get("ok")
+                is_ok = (
+                    (not refused)
+                    and (200 <= status < 300)
+                    and (not has_error)
+                    and (explicit_ok is not False)
+                )
+
+                req_in = _nonneg_int(row, "input_tokens") or 0
+                req_cached = _nonneg_int(row, "cached_input_tokens") or 0
+                req_w5 = _nonneg_int(row, "cache_write_5m_tokens") or 0
+                req_w1 = _nonneg_int(row, "cache_write_1h_tokens") or 0
+                req_out = _nonneg_int(row, "output_tokens") or 0
+                req_reason = _nonneg_int(row, "reasoning_tokens") or 0
+                total_req_tokens = req_in + req_cached + req_w5 + req_w1 + req_out + req_reason
+                is_billed_or_ok = is_ok or ((not refused) and total_req_tokens > 0)
+
                 if refused:
                     cap_refusals += 1
-                elif 200 <= status < 300:
+                elif is_ok:
                     ok_requests += 1
                 else:
                     failed_requests += 1
@@ -1469,7 +1843,7 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                 wire_model = _bounded_wire_model(row.get("wire_served_model"))
                 if wire_model is not None:
                     wire_served_models.add(wire_model)
-                elif not refused and 200 <= status < 300:
+                elif is_billed_or_ok:
                     missing_wire_model_requests += 1
 
                 if not refused:
@@ -1480,13 +1854,6 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                     tools_hash = row.get("outgoing_tools_sha256")
                     if isinstance(tools_hash, str) and tools_hash:
                         outgoing_tools_sha256_sets.add(tools_hash)
-
-                req_in = _nonneg_int(row, "input_tokens") or 0
-                req_cached = _nonneg_int(row, "cached_input_tokens") or 0
-                req_w5 = _nonneg_int(row, "cache_write_5m_tokens") or 0
-                req_w1 = _nonneg_int(row, "cache_write_1h_tokens") or 0
-                req_out = _nonneg_int(row, "output_tokens") or 0
-                req_reason = _nonneg_int(row, "reasoning_tokens") or 0
 
                 input_tokens += req_in
                 cached_input_tokens += req_cached
@@ -1509,13 +1876,8 @@ def summarize_ledger(path: str | Path) -> dict[str, Any]:
                 if eff_usd is not None:
                     effective_usd += Fraction(str(eff_usd))
 
-                total_req_tokens = req_in + req_cached + req_w5 + req_w1 + req_out + req_reason
                 cost_basis = row.get("cost_basis")
-                if (
-                    not refused
-                    and cost_basis == "unknown"
-                    and ((200 <= status < 300) or total_req_tokens > 0)
-                ):
+                if not refused and cost_basis == "unknown" and is_billed_or_ok:
                     unknown_cost_requests += 1
 
     return {
@@ -1755,7 +2117,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--force-stateless-responses",
         action="store_true",
-        help="Rewrite store=true to store=false on /responses requests.",
+        help="Force store=false on /responses requests (sets omitted or true store to false).",
     )
     serve.add_argument(
         "--max-usd",
@@ -1806,20 +2168,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command == "summarize":
-        summary = summarize_ledger(args.ledger)
+        try:
+            summary = summarize_ledger(args.ledger)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"wire_meter: summarize failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "check-parity":
-        summary_a = summarize_ledger(args.ledger_a)
-        summary_b = summarize_ledger(args.ledger_b)
-        report = check_parity(
-            summary_a,
-            summary_b,
-            allowed_models=set(args.allowed_model),
-            require_tool_parity=not args.no_require_tool_parity,
-            require_tools_sha256_parity=bool(args.require_tools_sha256_parity),
-        )
+        try:
+            summary_a = summarize_ledger(args.ledger_a)
+            summary_b = summarize_ledger(args.ledger_b)
+            report = check_parity(
+                summary_a,
+                summary_b,
+                allowed_models=set(args.allowed_model),
+                require_tool_parity=not args.no_require_tool_parity,
+                require_tools_sha256_parity=bool(args.require_tools_sha256_parity),
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(
+                f"wire_meter: check-parity failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0 if report["passed"] else 1
 

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import http.server
+import importlib
 import json
+import socket
 import threading
 import time
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,10 +26,12 @@ from local_operator.evaluation.wire_meter import (
     WireMeterConfig,
     WireMeterProxy,
     _build_upstream_url,
+    _has_zstd_decoder,
     check_parity,
     main,
     summarize_ledger,
 )
+from local_operator.redaction_shapes import REDACTION_MARKER
 
 
 class _MockUpstreamServer:
@@ -98,6 +104,7 @@ class _MockUpstreamHandler(http.server.BaseHTTPRequestHandler):
             {
                 "path": self.path,
                 "headers": {k.lower(): v for k, v in self.headers.items()},
+                "header_pairs": [(k.lower(), v) for k, v in self.headers.items()],
                 "raw_body": body,
                 "json": parsed_body,
             }
@@ -188,11 +195,30 @@ class TestRateCardAndConfig:
         assert sonnet_cost == pytest.approx(expected_sonnet)
 
     def test_config_validation_and_upstream_url_join(self, tmp_path: Path) -> None:
-        with pytest.raises(ValidationError):
-            WireMeterConfig(
-                upstream_base_url="ftp://example.com",
-                ledger_path=tmp_path / "l.jsonl",
-            )
+        for bad_url in (
+            "ftp://example.com",
+            "http://:8080",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://user@127.0.0.1:8080",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080?q=1",
+            "http://127.0.0.1:8080#frag",
+            "http://[::1",
+        ):
+            with pytest.raises(ValidationError):
+                WireMeterConfig(
+                    upstream_base_url=bad_url,
+                    ledger_path=tmp_path / "l.jsonl",
+                )
+        # IPv6 loopback URL is accepted.
+        ipv6_cfg = WireMeterConfig(
+            upstream_base_url="http://[::1]:8080/",
+            ledger_path=tmp_path / "l.jsonl",
+        )
+        assert ipv6_cfg.upstream_base_url == "http://[::1]:8080"
         with pytest.raises(ValidationError):
             WireMeterConfig(
                 upstream_base_url="https://api.openai.com/v1",
@@ -822,3 +848,631 @@ class TestSummarizeAndParity:
         assert card.active_rates(600_000).input_per_m == 4.0
         # Ensure real wall-clock latency is non-negative via monotonic timing check.
         assert time.monotonic() >= 0.0
+
+
+class TestWave1RemediationRegressions:
+    """Targeted regression tests for B2, B3, M1, M2, m1-m5, and n1-n2."""
+
+    def test_secret_straddling_512_byte_error_boundary_scrubbed_in_ledger_and_client_body(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B2 + m4: multi-byte UTF-8 prefix places an opaque secret right across
+        # byte 512; neither ledger.jsonl nor echoed 401 client body may leak any
+        # plaintext prefix/fragment of the upstream secret.
+        opaque_secret = "opaque_live_secret_token_9876543210"
+        monkeypatch.setenv("BOUNDARY_UPSTREAM_KEY", opaque_secret)
+
+        # 115 * 4-byte emoji = 460 UTF-8 bytes + JSON wrapper puts the secret
+        # right across raw byte 512 (offset ~505) while decoded char count stays < 512.
+        prefix = ("🚀" * 115) + " " + ("A" * 20) + " "
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            raw_json = json.dumps(
+                {"error": {"message": f"{prefix}{opaque_secret} trailing-details"}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            # Confirm the secret genuinely straddles raw byte 512.
+            secret_offset = raw_json.index(opaque_secret.encode("utf-8"))
+            assert secret_offset < 512 < secret_offset + len(opaque_secret)
+            handler.send_response(401)
+            handler.send_header("Content-Type", "application/json; charset=utf-8")
+            handler.send_header("Content-Length", str(len(raw_json)))
+            handler.end_headers()
+            handler.wfile.write(raw_json)
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger = tmp_path / "boundary_scrub.jsonl"
+            cfg = WireMeterConfig(
+                upstream_base_url=upstream.base_url,
+                ledger_path=ledger,
+                upstream_auth_mode="bearer",
+                upstream_api_key_env="BOUNDARY_UPSTREAM_KEY",
+            )
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    resp = client.post(
+                        f"{proxy.base_url}/v1/messages",
+                        json={"model": "anthropic/claude-sonnet-5.5", "messages": []},
+                    )
+                    assert resp.status_code == 401
+                    # m4: Upstream-injected key scrubbed from client error echo
+                    # with valid JSON and matching Content-Length.
+                    assert opaque_secret not in resp.text
+                    assert "opaque_li" not in resp.text
+                    assert REDACTION_MARKER in resp.text
+                    assert int(resp.headers["content-length"]) == len(resp.content)
+                    assert resp.json()["error"]["message"].endswith(
+                        f"{REDACTION_MARKER} trailing-details"
+                    )
+
+            raw_ledger = ledger.read_text(encoding="utf-8")
+            assert opaque_secret not in raw_ledger
+            assert "opaque_li" not in raw_ledger
+            rows = _read_ledger(ledger)
+            assert len(rows) == 1
+            assert rows[0]["ok"] is False
+            assert REDACTION_MARKER in rows[0]["error"]
+            assert len(rows[0]["error"]) <= MAX_ERROR_CHARS
+
+        # Also verify a client-supplied secret straddling byte 512 (not
+        # upstream-injected, so scrubbed strictly by _format_http_error_preview
+        # before truncation) never leaks a plaintext prefix into ledger.jsonl.
+        client_opaque = "client_opaque_" + "boundary_val_88776655"
+
+        def handle_client_secret_echo(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            raw_json = json.dumps(
+                {"error": {"message": f"{prefix}{client_opaque} end"}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            secret_offset = raw_json.index(client_opaque.encode("utf-8"))
+            assert secret_offset < 512 < secret_offset + len(client_opaque)
+            handler.send_response(401)
+            handler.send_header("Content-Type", "application/json; charset=utf-8")
+            handler.send_header("Content-Length", str(len(raw_json)))
+            handler.end_headers()
+            handler.wfile.write(raw_json)
+
+        with _MockUpstreamServer(handle_client_secret_echo) as upstream2:
+            ledger2 = tmp_path / "boundary_scrub_client.jsonl"
+            cfg2 = WireMeterConfig(upstream_base_url=upstream2.base_url, ledger_path=ledger2)
+            with WireMeterProxy(cfg2) as proxy2:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    resp2 = client.post(
+                        f"{proxy2.base_url}/v1/messages",
+                        headers={"x-api-key": client_opaque},
+                        json={"model": "anthropic/claude-sonnet-5.5", "messages": []},
+                    )
+                    assert resp2.status_code == 401
+            raw_ledger2 = ledger2.read_text(encoding="utf-8")
+            assert client_opaque not in raw_ledger2
+            assert "client_op" not in raw_ledger2
+            rows2 = _read_ledger(ledger2)
+            assert REDACTION_MARKER in rows2[0]["error"]
+
+    def test_compressed_post_bodies_and_repeated_headers_preserved(self, tmp_path: Path) -> None:
+        # B3 + m1 + m2(store omitted -> false): gzip/deflate/zstd POST bodies
+        # are transparently decompressed for inspection/aliasing/stateless
+        # rewrite, unrecognized encodings pass through intact with their
+        # Content-Encoding header preserved, and repeated headers survive.
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.send_json(
+                200,
+                {
+                    "id": "resp_comp",
+                    "model": "openai/gpt-6.2-sol",
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                },
+            )
+
+        body_obj = {
+            "model": "gpt-6.2-sol",
+            # Deliberately omit "store" to verify force_stateless_responses sets
+            # store=False even when omitted (m2/m3).
+            "tools": [
+                {"type": "function", "function": {"name": "desktop_actions"}},
+            ],
+            "input": "hello compressed",
+        }
+        raw_json = json.dumps(body_obj).encode("utf-8")
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger = tmp_path / "compressed.jsonl"
+            cfg = WireMeterConfig(
+                upstream_base_url=upstream.base_url,
+                ledger_path=ledger,
+                model_alias_map={"gpt-6.2-sol": "openai/gpt-6.2-sol"},
+                force_stateless_responses=True,
+            )
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    # 1) gzip-compressed POST + duplicate anthropic-beta headers
+                    gz_resp = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        headers=[
+                            ("Content-Type", "application/json"),
+                            ("Content-Encoding", "gzip"),
+                            ("anthropic-beta", "beta-one"),
+                            ("anthropic-beta", "beta-two"),
+                        ],
+                        content=gzip.compress(raw_json),
+                    )
+                    assert gz_resp.status_code == 200
+
+                    # 2) raw deflate-compressed POST
+                    deflate_comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+                    deflate_bytes = deflate_comp.compress(raw_json) + deflate_comp.flush()
+                    df_resp = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Encoding": "deflate",
+                        },
+                        content=deflate_bytes,
+                    )
+                    assert df_resp.status_code == 200
+
+                    # 3) zstd-compressed POST (Codex CLI default) when decoder available
+                    zstd_tested = False
+                    if _has_zstd_decoder():
+                        zstd_bytes: bytes | None = None
+                        for mod_name in ("compression.zstd", "backports.zstd"):
+                            try:
+                                zstd_mod: Any = importlib.import_module(mod_name)
+                            except ImportError:
+                                continue
+                            zstd_bytes = zstd_mod.compress(raw_json)
+                            break
+                        if zstd_bytes is not None:
+                            zstd_resp = client.post(
+                                f"{proxy.base_url}/v1/responses",
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Content-Encoding": "zstd",
+                                },
+                                content=zstd_bytes,
+                            )
+                            assert zstd_resp.status_code == 200
+                            zstd_tested = True
+
+                    # 4) unrecognized encoding passes raw bytes + Content-Encoding intact
+                    opaque_payload = b"\x01\x02\x03custom-compressed"
+                    br_resp = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Encoding": "x-custom-enc",
+                        },
+                        content=opaque_payload,
+                    )
+                    assert br_resp.status_code == 200
+
+                    # 5) corrupt gzip payload rejected with HTTP 400 (not forwarded)
+                    bad_gz = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Encoding": "gzip",
+                        },
+                        content=b"not-valid-gzip",
+                    )
+                    assert bad_gz.status_code == 400
+
+            # Verify upstream received decompressed JSON without Content-Encoding
+            # for gzip/deflate(/zstd) and preserved repeated anthropic-beta headers.
+            gzip_req = upstream.requests[0]
+            assert "content-encoding" not in gzip_req["headers"]
+            assert gzip_req["json"]["model"] == "openai/gpt-6.2-sol"
+            assert gzip_req["json"]["store"] is False
+            betas = [v for k, v in gzip_req["header_pairs"] if k == "anthropic-beta"]
+            assert betas == ["beta-one", "beta-two"]
+
+            deflate_req = upstream.requests[1]
+            assert "content-encoding" not in deflate_req["headers"]
+            assert deflate_req["json"]["model"] == "openai/gpt-6.2-sol"
+            assert deflate_req["json"]["store"] is False
+
+            idx = 2
+            if zstd_tested:
+                zstd_req = upstream.requests[idx]
+                assert "content-encoding" not in zstd_req["headers"]
+                assert zstd_req["json"]["model"] == "openai/gpt-6.2-sol"
+                assert zstd_req["json"]["store"] is False
+                idx += 1
+
+            custom_req = upstream.requests[idx]
+            assert custom_req["headers"].get("content-encoding") == "x-custom-enc"
+            assert custom_req["raw_body"] == opaque_payload
+
+            rows = _read_ledger(ledger)
+            assert rows[0]["request_model"] == "gpt-6.2-sol"
+            assert rows[0]["upstream_model"] == "openai/gpt-6.2-sol"
+            assert rows[0]["outgoing_tools"] == ["desktop_actions"]
+            assert len(rows[0]["outgoing_tools_sha256"]) == 64
+            assert rows[-1]["http_status"] == 400
+            assert rows[-1]["ok"] is False
+
+    def test_sse_midstream_disconnect_error_events_bom_and_parity_after_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M1 + m5:
+        # Attempt 1: HTTP 200 SSE mid-stream TCP disconnect (0 tokens).
+        # Attempt 2: HTTP 200 SSE Anthropic overloaded_error event.
+        # Attempt 3: HTTP 200 SSE ending cleanly without message_stop (0 tokens).
+        # Attempt 4: HTTP 429 with Content-Type: text/event-stream echoing upstream key.
+        # Attempt 5: Clean retry with leading UTF-8 BOM on first SSE line -> ok!
+        upstream_secret = "opaque_sse_err_secret_445566"
+        monkeypatch.setenv("SSE_ERR_UPSTREAM_KEY", upstream_secret)
+        attempt_counter = {"n": 0}
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            attempt_counter["n"] += 1
+            n = attempt_counter["n"]
+            if n == 1:
+                # Truncated chunked stream: upstream drops connection mid-SSE.
+                handler.start_sse(200)
+                handler.wfile.write(b"10\r\n: keepalive")
+                handler.wfile.flush()
+                return
+            if n == 2:
+                handler.start_sse(200)
+                handler.write_sse_chunk(
+                    'event: error\ndata: {"type":"error","error":{"type":"overloaded_error",'
+                    '"message":"Overloaded"}}\n\n'
+                )
+                handler.finish_sse()
+                return
+            if n == 3:
+                # Clean EOF without terminal message_stop event.
+                handler.start_sse(200)
+                handler.write_sse_chunk('event: ping\ndata: {"type":"ping"}\n\n')
+                handler.finish_sse()
+                return
+            if n == 4:
+                handler.start_sse(429)
+                handler.write_sse_chunk(
+                    f'event: error\ndata: {{"type":"error","error":{{"message":"rate limit '
+                    f'{upstream_secret}"}}}}\n\n'
+                )
+                handler.finish_sse()
+                return
+            # Attempt 5: valid SSE stream with leading UTF-8 BOM (\ufeff).
+            handler.start_sse(200)
+            msg_start = {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_ok",
+                    "model": "anthropic/claude-sonnet-5.5",
+                    "usage": {"input_tokens": 500, "output_tokens": 10},
+                },
+            }
+            handler.write_sse_chunk(
+                f"\ufeffevent: message_start\ndata: {json.dumps(msg_start)}\n\n"
+            )
+            handler.write_sse_chunk(
+                'event: message_delta\ndata: {"type":"message_delta","usage":'
+                '{"output_tokens":50}}\n\n'
+            )
+            handler.write_sse_chunk('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+            handler.finish_sse()
+
+        payload = {
+            "model": "anthropic/claude-sonnet-5.5",
+            "stream": True,
+            "tools": [{"name": "desktop_actions"}],
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger_a = tmp_path / "sse_retry_a.jsonl"
+            cfg = WireMeterConfig(
+                upstream_base_url=upstream.base_url,
+                ledger_path=ledger_a,
+                upstream_auth_mode="x-api-key",
+                upstream_api_key_env="SSE_ERR_UPSTREAM_KEY",
+            )
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    # Attempt 1: truncated chunked SSE triggers RemoteProtocolError on client.
+                    with pytest.raises(httpx.HTTPError):
+                        client.post(f"{proxy.base_url}/v1/messages", json=payload)
+                    # Attempt 2: HTTP 200 SSE error frame
+                    r2 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
+                    assert r2.status_code == 200
+                    # Attempt 3: HTTP 200 SSE without message_stop
+                    r3 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
+                    assert r3.status_code == 200
+                    # Attempt 4: HTTP 429 text/event-stream
+                    r4 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
+                    assert r4.status_code == 429
+                    assert upstream_secret not in r4.text
+                    # Attempt 5: Clean retry with BOM
+                    r5 = client.post(f"{proxy.base_url}/v1/messages", json=payload)
+                    assert r5.status_code == 200
+
+            raw_ledger = ledger_a.read_text(encoding="utf-8")
+            assert upstream_secret not in raw_ledger
+            rows = _read_ledger(ledger_a)
+            assert len(rows) == 5
+            assert [r["ok"] for r in rows] == [False, False, False, False, True]
+            assert rows[0]["error"] is not None
+            assert "overloaded_error" in rows[1]["error"]
+            assert "incomplete_sse_stream" in rows[2]["error"]
+            assert rows[3]["http_status"] == 429 and rows[3]["error"].startswith("HTTP 429:")
+            assert rows[4]["wire_served_model"] == "anthropic/claude-sonnet-5.5"
+            assert rows[4]["input_tokens"] == 500
+            assert rows[4]["output_tokens"] == 50
+
+            summary_a = summarize_ledger(ledger_a)
+            assert summary_a["requests"] == 5
+            assert summary_a["ok_requests"] == 1
+            assert summary_a["failed_requests"] == 4
+            assert summary_a["missing_wire_model_requests"] == 0
+            assert summary_a["unknown_cost_requests"] == 0
+
+            # Parity passes when retried cleanly against matching clean arm B.
+            parity = check_parity(
+                summary_a,
+                summary_a,
+                allowed_models={"anthropic/claude-sonnet-5.5"},
+                require_tool_parity=True,
+            )
+            assert parity["passed"] is True
+
+            # Failed attempt WITH tokens > 0 and missing wire model STILL fails parity!
+            billed_fail_ledger = tmp_path / "billed_fail.jsonl"
+            billed_fail_ledger.write_text(
+                json.dumps(rows[4])
+                + "\n"
+                + json.dumps(
+                    {
+                        **rows[1],
+                        "seq": 6,
+                        "input_tokens": 250,
+                        "wire_served_model": None,
+                        "cost_basis": "unknown",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            billed_fail_summary = summarize_ledger(billed_fail_ledger)
+            assert billed_fail_summary["missing_wire_model_requests"] == 1
+            assert billed_fail_summary["unknown_cost_requests"] == 1
+            billed_fail_parity = check_parity(
+                summary_a,
+                billed_fail_summary,
+                allowed_models={"anthropic/claude-sonnet-5.5"},
+            )
+            assert billed_fail_parity["passed"] is False
+            codes = {f["code"] for f in billed_fail_parity["failures"]}
+            assert {"missing_wire_model", "unknown_cost"} <= codes
+
+            # Only failed attempts (ok_requests == 0) STILL fails parity!
+            only_fail_ledger = tmp_path / "only_fail.jsonl"
+            only_fail_ledger.write_text(json.dumps(rows[1]) + "\n", encoding="utf-8")
+            only_fail_parity = check_parity(
+                summary_a,
+                summarize_ledger(only_fail_ledger),
+                allowed_models={"anthropic/claude-sonnet-5.5"},
+            )
+            assert only_fail_parity["passed"] is False
+            assert any(f["code"] == "no_ok_requests" for f in only_fail_parity["failures"])
+
+    def test_responses_sse_response_failed_marked_not_ok(self, tmp_path: Path) -> None:
+        # M1: OpenAI Responses HTTP 200 SSE emitting response.failed is marked ok=False.
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.start_sse(200)
+            failed = {
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_fail",
+                    "model": "openai/gpt-6.2-sol",
+                    "status": "failed",
+                    "error": {"code": "server_error", "message": "upstream boom"},
+                },
+            }
+            handler.write_sse_chunk(f"event: response.failed\ndata: {json.dumps(failed)}\n\n")
+            handler.finish_sse()
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger = tmp_path / "resp_failed.jsonl"
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    resp = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        json={"model": "openai/gpt-6.2-sol", "stream": True, "input": "hi"},
+                    )
+                    assert resp.status_code == 200
+
+            rows = _read_ledger(ledger)
+            assert len(rows) == 1
+            assert rows[0]["ok"] is False
+            assert "server_error" in rows[0]["error"]
+            summary = summarize_ledger(ledger)
+            assert summary["ok_requests"] == 0
+            assert summary["failed_requests"] == 1
+
+    def test_strict_chunked_and_content_length_framing_rejects_negative_values(
+        self, tmp_path: Path
+    ) -> None:
+        # M2: negative chunk size "-1" and negative Content-Length "-5" MUST
+        # return HTTP 400 immediately without hanging.
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.send_json(
+                200,
+                {
+                    "id": "resp_ok",
+                    "model": "openai/gpt-6.2-sol",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+
+        def raw_send(port: int, raw_request: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+                sock.settimeout(3.0)
+                sock.sendall(raw_request)
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks)
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger = tmp_path / "framing.jsonl"
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                # 1) Negative chunk size "-1\r\n" -> HTTP 400 immediately, no hang!
+                t0 = time.monotonic()
+                resp_neg_chunk = raw_send(
+                    proxy.port,
+                    (
+                        b"POST /v1/responses HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"\r\n"
+                        b"-1\r\n"
+                    ),
+                )
+                assert time.monotonic() - t0 < 2.0
+                assert resp_neg_chunk.startswith(b"HTTP/1.1 400 ")
+
+                # 2) Negative Content-Length "-5" -> HTTP 400 immediately!
+                resp_neg_cl = raw_send(
+                    proxy.port,
+                    (
+                        b"POST /v1/responses HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Length: -5\r\n"
+                        b"\r\n"
+                    ),
+                )
+                assert resp_neg_cl.startswith(b"HTTP/1.1 400 ")
+
+                # 3) Valid chunked POST with bare LF terminators still succeeds!
+                body = b'{"model":"openai/gpt-6.2-sol","input":"lf"}'
+                resp_lf_chunk = raw_send(
+                    proxy.port,
+                    (
+                        b"POST /v1/responses HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"\r\n" + f"{len(body):x}\n".encode("ascii") + body + b"\n0\n\n"
+                    ),
+                )
+                assert resp_lf_chunk.startswith(b"HTTP/1.1 200 ")
+
+            assert len(upstream.requests) == 1
+            rows = _read_ledger(ledger)
+            assert [r["http_status"] for r in rows] == [400, 400, 200]
+            assert [r["ok"] for r in rows] == [False, False, True]
+
+    def test_proxy_stop_drains_inflight_request_before_closing_client(self, tmp_path: Path) -> None:
+        # m3 (review m2): stop() waits for active handler threads before closing
+        # the shared httpx.Client so in-flight requests finish cleanly.
+        entered_upstream = threading.Event()
+        release_upstream = threading.Event()
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            entered_upstream.set()
+            assert release_upstream.wait(timeout=5.0)
+            handler.send_json(
+                200,
+                {
+                    "id": "resp_drain",
+                    "model": "openai/gpt-6.2-sol",
+                    "usage": {"input_tokens": 50, "output_tokens": 10},
+                },
+            )
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger = tmp_path / "drain.jsonl"
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            proxy = WireMeterProxy(cfg).start()
+            result: dict[str, Any] = {}
+
+            def run_client() -> None:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    resp = client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        json={"model": "openai/gpt-6.2-sol", "input": "slow"},
+                    )
+                    result["status"] = resp.status_code
+
+            client_thread = threading.Thread(target=run_client)
+            client_thread.start()
+            assert entered_upstream.wait(timeout=5.0)
+
+            stop_thread = threading.Thread(target=proxy.stop)
+            stop_thread.start()
+            time.sleep(0.1)
+            release_upstream.set()
+
+            client_thread.join(timeout=5.0)
+            stop_thread.join(timeout=5.0)
+            assert result.get("status") == 200
+            rows = _read_ledger(ledger)
+            assert len(rows) == 1
+            assert rows[0]["ok"] is True
+
+    def test_cli_error_exit_code_2_and_request_model_scrubbing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # n1: corrupt JSONL and unreadable directory return exit code 2 with stderr.
+        corrupt = tmp_path / "corrupt.jsonl"
+        corrupt.write_text("{not valid json\n", encoding="utf-8")
+        assert main(["summarize", "--ledger", str(corrupt)]) == 2
+        assert "summarize failed" in capsys.readouterr().err
+
+        assert (
+            main(
+                [
+                    "check-parity",
+                    "--ledger-a",
+                    str(corrupt),
+                    "--ledger-b",
+                    str(tmp_path),
+                    "--allowed-model",
+                    "openai/gpt-6.2-sol",
+                ]
+            )
+            == 2
+        )
+        assert "check-parity failed" in capsys.readouterr().err
+
+        # n2: request_model is scrubbed and bounded before logging to ledger.jsonl.
+        client_secret = "opaque_model_secret_123456"
+
+        def handle_upstream(handler: _MockUpstreamHandler, _body: bytes) -> None:
+            handler.send_json(
+                200,
+                {
+                    "id": "resp_m",
+                    "model": "openai/gpt-6.2-sol",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            )
+
+        with _MockUpstreamServer(handle_upstream) as upstream:
+            ledger = tmp_path / "model_scrub.jsonl"
+            cfg = WireMeterConfig(upstream_base_url=upstream.base_url, ledger_path=ledger)
+            with WireMeterProxy(cfg) as proxy:
+                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                    client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        headers={"Authorization": f"Bearer {client_secret}"},
+                        json={"model": f"bad-{client_secret}", "input": "hi"},
+                    )
+                    client.post(
+                        f"{proxy.base_url}/v1/responses",
+                        json={"model": "m" * 400, "input": "hi"},
+                    )
+
+            raw = ledger.read_text(encoding="utf-8")
+            assert client_secret not in raw
+            rows = _read_ledger(ledger)
+            assert rows[0]["request_model"] == f"bad-{REDACTION_MARKER}"
+            assert rows[1]["request_model"] is None

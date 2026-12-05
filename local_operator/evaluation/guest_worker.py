@@ -412,9 +412,23 @@ class GuestWorkerConfig(BaseModel):
             raise ValueError(
                 f"endpoint URL must not contain whitespace/control chars (got {value!r})"
             )
-        parsed = urllib.parse.urlsplit(stripped)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"endpoint URL must use http:// or https:// scheme (got {value!r})")
+        if "?" in stripped or "#" in stripped:
+            raise ValueError(f"endpoint URL must not include query or fragment (got {value!r})")
+        try:
+            parsed = urllib.parse.urlsplit(stripped)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"endpoint URL is malformed (got {value!r}): {exc}") from exc
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(
+                f"endpoint URL must use http:// or https:// with a host (got {value!r})"
+            )
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError(f"endpoint URL must not contain userinfo (got {value!r})")
+        if parsed.netloc.endswith(":") or (port is not None and not (1 <= port <= 65535)):
+            raise ValueError(f"endpoint URL has an invalid port (got {value!r})")
+        if parsed.query or parsed.fragment:
+            raise ValueError(f"endpoint URL must not include query or fragment (got {value!r})")
         return stripped
 
     @field_validator("max_usd")

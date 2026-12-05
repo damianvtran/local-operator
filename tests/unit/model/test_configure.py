@@ -189,29 +189,75 @@ def test_configure_model_anthropic_and_openai_base_url_env_overrides(
 ):
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    assert (
-        configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
-        == "https://api.anthropic.com"
-    )
-    assert (
-        configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
-        == "https://api.openai.com/v1"
-    )
+    for ant_provider in ("anthropic", "anthropic-key"):
+        assert (
+            configure_model(
+                ant_provider, "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
+            build_model_spec(ant_provider, "claude-sonnet-5-5").base_url
+            == "https://api.anthropic.com"
+        )
+    for oai_provider in ("openai", "openai-api-key", "openai-device"):
+        assert (
+            configure_model(oai_provider, "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+        assert build_model_spec(oai_provider, "gpt-6.2-sol").base_url == "https://api.openai.com/v1"
 
-    # Valid http/https overrides take effect with trailing slash stripped.
+    # Valid http/https overrides take effect with trailing slash stripped across
+    # canonical providers and all login flavours (including build_model_spec).
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:41234/")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.com/v1/")
+    for ant_provider in ("anthropic", "anthropic-key"):
+        assert (
+            configure_model(
+                ant_provider, "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "http://127.0.0.1:41234"
+        )
+        assert (
+            build_model_spec(ant_provider, "claude-sonnet-5-5").base_url == "http://127.0.0.1:41234"
+        )
+    for oai_provider in ("openai", "openai-api-key", "openai-device"):
+        assert (
+            configure_model(oai_provider, "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://proxy.example.com/v1"
+        )
+        assert (
+            build_model_spec(oai_provider, "gpt-6.2-sol").base_url == "https://proxy.example.com/v1"
+        )
+
+    # IPv6 loopback URLs remain valid.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1]:8080/")
     assert (
-        configure_model("anthropic", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
-        == "http://127.0.0.1:41234"
-    )
-    assert (
-        configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
-        == "https://proxy.example.com/v1"
+        configure_model("anthropic-key", "claude-sonnet-5-5", mock_credential_manager).spec.base_url
+        == "http://[::1]:8080"
     )
 
     # Non-http(s) or malformed strings are strictly ignored; defaults remain intact.
-    for bad in ("file:///etc/passwd", "ftp://proxy.local", "not-a-url", "   ", "http://bad url"):
+    for bad in (
+        "file:///etc/passwd",
+        "ftp://proxy.local",
+        "not-a-url",
+        "   ",
+        "http://bad url",
+        "http://:8080",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://user@127.0.0.1:8080",
+        "http://user:pass@127.0.0.1:8080",
+        "http://@127.0.0.1:8080",
+        "http://127.0.0.1:8080?q=1",
+        "http://127.0.0.1:8080?",
+        "http://127.0.0.1:8080#frag",
+        "http://127.0.0.1:8080#",
+        "http://[::1",
+    ):
         monkeypatch.setenv("ANTHROPIC_BASE_URL", bad)
         monkeypatch.setenv("OPENAI_BASE_URL", bad)
         assert (
@@ -219,7 +265,17 @@ def test_configure_model_anthropic_and_openai_base_url_env_overrides(
             == "https://api.anthropic.com"
         )
         assert (
+            configure_model(
+                "anthropic-key", "claude-sonnet-5-5", mock_credential_manager
+            ).spec.base_url
+            == "https://api.anthropic.com"
+        )
+        assert (
             configure_model("openai", "gpt-6.2-sol", mock_credential_manager).spec.base_url
+            == "https://api.openai.com/v1"
+        )
+        assert (
+            configure_model("openai-api-key", "gpt-6.2-sol", mock_credential_manager).spec.base_url
             == "https://api.openai.com/v1"
         )
 

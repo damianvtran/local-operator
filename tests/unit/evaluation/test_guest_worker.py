@@ -2452,8 +2452,18 @@ class TestMatchedEvaluationHooks:
         assert stock_cfg.openai_api is None
         assert build_kickoff_prompt(stock_cfg) != "EXACT UPSTREAM TASK BYTES"
 
-        with pytest.raises(ValidationError):
-            _base_config(tmp_path, base_url="file:///etc/passwd")
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://:8080",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:0",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080?q=1",
+            "http://127.0.0.1:8080#frag",
+            "http://[::1",
+        ):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, base_url=bad_url)
         with pytest.raises(ValidationError):
             _base_config(tmp_path, tool_surface_mode="invalid")
 
