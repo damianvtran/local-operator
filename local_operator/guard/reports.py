@@ -347,6 +347,7 @@ def send_settings_report(
     client_version: str | None = None,
     team_label: str | None = None,
     model_id: str | None = None,
+    session_id: str | None = None,
     guardrails_enabled: bool | None = None,
     critical_override: bool | None = None,
     include_diagnostics: bool = True,
@@ -459,7 +460,12 @@ def send_settings_report(
     if include_diagnostics:
         from local_operator.guard import work_runtime as _wr
 
-        active_ctx = _wr.active_report_context(root, tenant)
+        if session_id:
+            # Explicit session_id resolves context strictly for that tenant-verified
+            # session (never falling back to an unrelated session or tenant).
+            active_ctx = _wr.resolve_session_report_context(root, session_id, tenant)
+        else:
+            active_ctx = _wr.active_report_context(root, tenant)
         diag = _diag.collect_report_diagnostics(
             root,
             team_label=active_ctx.get("team_label"),

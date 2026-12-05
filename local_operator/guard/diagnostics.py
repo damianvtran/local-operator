@@ -344,10 +344,9 @@ def collect_skills_and_teams_freshness(
                 for candidate in (item.get("local_id"), item.get("name")):
                     if isinstance(candidate, str) and candidate.strip():
                         norm = candidate.strip().lower()
-                        if (
-                            ingest._TRACE_SKILL_SLUG_RE.fullmatch(norm) is not None
-                            and not ingest._looks_like_secret_or_path(norm)
-                        ):
+                        if ingest._TRACE_SKILL_SLUG_RE.fullmatch(
+                            norm
+                        ) is not None and not ingest._looks_like_secret_or_path(norm):
                             skill_slugs.add(norm)
                             break
             if skill_slugs:
@@ -474,9 +473,7 @@ def collect_report_diagnostics(
     if isinstance(posture.get("guardrails_critical_override"), bool):
         out["critical_override"] = posture["guardrails_critical_override"]
     if team_label is not None or model_id is not None:
-        extra = ingest.sanitize_decision_metadata(
-            {"team_label": team_label, "model_id": model_id}
-        )
+        extra = ingest.sanitize_decision_metadata({"team_label": team_label, "model_id": model_id})
         if "team_label" in extra:
             out["team_label"] = extra["team_label"]
         if "model_id" in extra:
@@ -540,9 +537,7 @@ def classify_guard_error(
             if raw_status is None:
                 raw_status = getattr(error, "status", None)
         status_int = (
-            raw_status
-            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
-            else None
+            raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
         )
 
         raw_kind = error_kind

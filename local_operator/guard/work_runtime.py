@@ -796,6 +796,169 @@ def set_turn_context(
         buf.set_active_context(model_id=model_id, team_label=team_label)
 
 
+def _resolve_session_team_id_from_attachment(root: Path, session_dir: Path) -> str:
+    """Resolve an attached team's local ID from ``attachment.json`` via TeamRegistry."""
+
+    try:
+        from local_operator.resume import read_session_attachment
+        from local_operator.teams import TeamRegistry
+
+        att = read_session_attachment(session_dir)
+        if att is None or not att.team:
+            return ""
+        raw_ref = att.team.strip()
+        if not raw_ref:
+            return ""
+        reg = TeamRegistry(root)
+        # Iterate list_teams() directly: TeamRegistry.get_team() raises KeyError for
+        # team names, and attachment.json stores the team name rather than UUID.
+        teams = reg.list_teams()
+        for team in teams:
+            tid = str(getattr(team, "id", "") or "")
+            if tid and tid == raw_ref:
+                return tid
+        for team in teams:
+            if (
+                str(getattr(team, "name", "") or "").casefold() == raw_ref.casefold()
+                or str(getattr(team, "label", "") or "").casefold() == raw_ref.casefold()
+            ):
+                tid = str(getattr(team, "id", "") or "")
+                if tid:
+                    return tid
+    except Exception:  # noqa: BLE001 -- fail closed on unreadable attachment sidecar
+        return ""
+    return ""
+
+
+def _read_session_model_id(session_dir: Path) -> str | None:
+    """Read durable ``model_id`` from ``session_dir`` without mutating the transcript."""
+
+    try:
+        from local_operator.session.model_selection import read_model_selection
+
+        sel = read_model_selection(session_dir, read_only=True)
+        if sel is not None and isinstance(sel.model_id, str) and sel.model_id.strip():
+            return sel.model_id.strip()
+    except Exception:  # noqa: BLE001 -- best-effort metadata read
+        return None
+    return None
+
+
+def resolve_session_report_context(
+    config_dir: Path | str,
+    session_id: str,
+    tenant_id: str,
+) -> dict[str, str]:
+    """Resolve scrubbed ``team_label``/``model_id`` for ``session_id`` bound to ``tenant_id``.
+
+    Verifies that ``session_id`` is non-private, non-temporary, and authorized for
+    THAT exact ``tenant_id`` via either:
+    1. An explicit ``.guard-work-scope.json`` binding pinned to ``tenant_id`` (corrupt
+       or cross-tenant bindings fail closed and NEVER fall through to auto-bound mode); or
+    2. An active session team (live ``_SESSION_TEAMS``, live buffer for ``tenant_id``,
+       or durable ``attachment.json``) resolving via :func:`resolve_auto_work_destination`
+       to ``tenant_id``.
+
+    Never substitutes another session or another tenant's context; returns ``{}``
+    when unavailable or belonging to a different tenant.
+    """
+
+    if not isinstance(session_id, str) or not isinstance(tenant_id, str):
+        return {}
+    sid = session_id.strip()
+    tid_tenant = tenant_id.strip()
+    if not sid or not tid_tenant or not _temp._plain_id(sid):
+        return {}
+    root = Path(config_dir)
+    session_dir = root / "sessions" / sid
+    if not session_dir.is_dir() or session_dir.is_symlink():
+        return {}
+    if not _temp.guard_privacy_markers_absent(root, sid, expected_session_dir=session_dir):
+        return {}
+
+    buf = get_session_buffer(root, sid)
+    verified_team_label = ""
+
+    if os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        binding = read_work_binding(root, sid)
+        if binding is None or binding.tenant_id != tid_tenant:
+            return {}
+        account_id = account_id_for_config(root)
+        if account_id and binding.account_id != account_id:
+            return {}
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        if host.namespace_reset_pending():
+            return {}
+        if not any(c["tenant"] == tid_tenant for c in host.live_consents()):
+            return {}
+        store = WorkScopeStore(root)
+        eligible, _gen, resolved_name = store.is_team_eligible(
+            binding.account_id,
+            binding.tenant_id,
+            binding.team_id,
+            expected_policy_gen=binding.policy_gen,
+        )
+        if not eligible:
+            return {}
+        if buf is not None and buf.tenant_id == tid_tenant:
+            verified_team_label = str(
+                buf._active_context.get("team_label")
+                or buf.team_name
+                or binding.team_name
+                or resolved_name
+                or ""
+            )
+        else:
+            verified_team_label = str(binding.team_name or resolved_name or "")
+    else:
+        key = _buffer_key(root, sid)
+        with _BUFFERS_LOCK:
+            has_live_team = key in _SESSION_TEAMS
+            live_team_id = _SESSION_TEAMS.get(key, "")
+        if has_live_team:
+            effective_team_id = live_team_id
+        elif buf is not None:
+            if buf.tenant_id != tid_tenant:
+                return {}
+            effective_team_id = buf.team_id
+        else:
+            effective_team_id = _resolve_session_team_id_from_attachment(root, session_dir)
+        if not effective_team_id:
+            return {}
+        dest = resolve_auto_work_destination(root, sid, effective_team_id)
+        if dest is None or dest.tenant_id != tid_tenant:
+            return {}
+        if buf is not None and buf.tenant_id == tid_tenant:
+            verified_team_label = str(
+                buf._active_context.get("team_label") or buf.team_name or dest.team_name or ""
+            )
+        else:
+            verified_team_label = str(dest.team_name or "")
+
+    raw: dict[str, Any] = {}
+    if verified_team_label.strip():
+        raw["team_label"] = verified_team_label.strip()
+
+    model_id: str | None = None
+    if buf is not None and buf.tenant_id == tid_tenant:
+        cand_active = buf._active_context.get("model_id")
+        if isinstance(cand_active, str) and cand_active.strip():
+            model_id = cand_active.strip()
+        if not model_id and buf.traces:
+            for tr_rec in reversed(buf.traces):
+                cand = tr_rec.get("model_id")
+                if isinstance(cand, str) and cand.strip():
+                    model_id = cand.strip()
+                    break
+    if not model_id:
+        model_id = _read_session_model_id(session_dir)
+    if isinstance(model_id, str) and model_id.strip():
+        raw["model_id"] = model_id.strip()
+
+    cleaned = ingest.sanitize_decision_metadata(raw)
+    return {k: v for k, v in cleaned.items() if k in ("team_label", "model_id")}
+
+
 def active_report_context(config_dir: Path | str, tenant_id: str) -> dict[str, str]:
     """Return scrubbed active-session ``team_label``/``model_id`` strictly for ``tenant_id``."""
 
@@ -2094,6 +2257,7 @@ __all__ = [
     "on_session_team_changed",
     "record_attributed_review_cycle",
     "resolve_auto_work_destination",
+    "resolve_session_report_context",
     "set_session_team",
     "set_turn_context",
     "settle_auto_work_turn",

@@ -253,6 +253,7 @@ async def guard_send_report(request: Request, body: GuardReportSendRequest):
                 surface_name=guard.SURFACE,
                 team_label=body.team_label,
                 model_id=body.model_id,
+                session_id=body.session_id,
             ),
         )
     )

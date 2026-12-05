@@ -112,12 +112,41 @@ _TIER_TAGS = {
     "MED": "MED",
     "LOW": "LOW",
 }
-_SECRET_RULE_KEYS = frozenset(
-    {"url", "webhook_url", "secret", "signing_secret", "token", "api_key", "password"}
-)
 _SECRET_DETAIL_KEYS = frozenset(
-    {"webhook_url", "secret", "signing_secret", "api_key", "password"}
+    {"webhook_url", "secret", "signing_secret", "token", "api_key", "password"}
 )
+_NOTIFICATION_RULE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$")
+_NOTIFICATION_GUARDRAIL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,95}$")
+_NOTIFICATION_RULE_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
+_NOTIFICATION_RULE_EVENT_TYPES = frozenset(
+    {
+        "credential_exposure",
+        "guardrail_block",
+        "guardrail_ask",
+        "guardrail_error",
+        "excessive_guardrail",
+        "other_report",
+    }
+)
+_NOTIFICATION_RULE_CHANNELS = frozenset({"in_app", "email"})
+_NOTIFICATION_RULE_RECIPIENT_SCOPES = frozenset(
+    {"owners_and_admins", "owners_only", "all_members", "specific_users"}
+)
+_ADVISORY_DIMENSION_KINDS = frozenset(
+    {
+        "error_types",
+        "retry_types",
+        "models",
+        "mcp_servers",
+        "stale_items",
+        "guardrails",
+        "versions",
+        "latency",
+        "spans",
+        "cache_breaks",
+    }
+)
+_ADVISORY_SEVERITIES = frozenset({"CRITICAL", "HIGH", "MEDIUM", "LOW", "WARNING", "INFO"})
 
 DetectionCategoryLiteral = Literal[
     "api_key",
@@ -709,19 +738,32 @@ def _format_advisories(advisories: Any, *, indent: str = "") -> list[str]:
     for item in advisories[:_MAX_DISPLAY_ROWS]:
         if not isinstance(item, Mapping):
             continue
-        sev = _safe_text(item.get("severity") or "info", cap=16).upper()
-        cat = _safe_text(item.get("category") or "", cap=24)
-        code = _safe_text(item.get("code") or "", cap=64)
-        title = _safe_text(item.get("title") or code, cap=120)
+        sev_raw = _safe_text(item.get("severity") or "info", cap=16).upper()
+        sev_disp = (
+            sev_raw if sev_raw in _ADVISORY_SEVERITIES else json.dumps(sev_raw, ensure_ascii=False)
+        )
+        cat_raw = _safe_text(item.get("category") or "", cap=24)
+        cat_disp = (
+            cat_raw
+            if cat_raw and _SAFE_SLUG_RE.fullmatch(cat_raw) is not None
+            else (json.dumps(cat_raw, ensure_ascii=False) if cat_raw else "")
+        )
+        code_raw = _safe_text(item.get("code") or "", cap=64)
+        code_disp = (
+            code_raw
+            if code_raw and _SAFE_SLUG_RE.fullmatch(code_raw) is not None
+            else (json.dumps(code_raw, ensure_ascii=False) if code_raw else "")
+        )
+        title = _safe_text(item.get("title") or code_raw, cap=120)
         detail = _safe_text(item.get("detail") or "", cap=_TEXT_CAP)
         rec = _safe_text(item.get("recommended_action") or "", cap=_TEXT_CAP)
         header = (
-            f"{indent}- [{sev}]"
-            + (f" ({cat})" if cat else "")
+            f"{indent}- [{sev_disp}]"
+            + (f" ({cat_disp})" if cat_disp else "")
             + f" {json.dumps(title, ensure_ascii=False)}"
         )
-        if code and code != title:
-            header += f" [{code}]"
+        if code_disp and code_raw != title:
+            header += f" [{code_disp}]"
         lines.append(header)
         if detail:
             lines.append(
@@ -747,7 +789,10 @@ def _format_advisories(advisories: Any, *, indent: str = "") -> list[str]:
                     dim_items = dim.get("items")
                     if not isinstance(dim_items, list) or not dim_items:
                         continue
-                    dim_kind = _safe_text(dim.get("kind") or "", cap=32)
+                    raw_dim_kind = _safe_text(dim.get("kind") or "", cap=32)
+                    # Only render structural [kind] brackets for known closed-enum kinds so
+                    # untrusted server strings cannot forge delimiter syntax (e.g. "a] b [").
+                    dim_kind = raw_dim_kind if raw_dim_kind in _ADVISORY_DIMENSION_KINDS else ""
                     dim_title = _safe_text(dim.get("title") or dim_kind or "Breakdown", cap=80)
                     dim_hdr = f"{indent}  {json.dumps(dim_title, ensure_ascii=False)}"
                     if dim_kind and dim_kind != dim_title:
@@ -756,9 +801,7 @@ def _format_advisories(advisories: Any, *, indent: str = "") -> list[str]:
                     for entry in dim_items[:10]:
                         if not isinstance(entry, Mapping):
                             continue
-                        label_raw = _safe_text(
-                            entry.get("label") or entry.get("key") or "", cap=96
-                        )
+                        label_raw = _safe_text(entry.get("label") or entry.get("key") or "", cap=96)
                         key_raw = _safe_text(entry.get("key") or "", cap=64)
                         if not label_raw:
                             continue
@@ -1201,85 +1244,147 @@ def _format_diagnostics(org_name: str, data: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
+    """Strictly project one notification rule to closed-enum/bounded fields.
+
+    Uses an explicit allowlist rather than key denylisting so secret/webhook/token
+    values and unknown server fields can never enter either prose or tool details.
+    """
+
+    raw_id = _safe_text(rule.get("id") or "", cap=64)
+    rule_id = raw_id if _NOTIFICATION_RULE_ID_RE.fullmatch(raw_id) is not None else ""
+    name = _safe_text(rule.get("name") or "", cap=120)
+    enabled = rule.get("enabled") is True
+
+    raw_sev = _safe_text(rule.get("min_severity") or "", cap=24).lower()
+    min_severity = raw_sev if raw_sev in _NOTIFICATION_RULE_SEVERITIES else "unknown"
+
+    event_types: list[str] = []
+    seen_events: set[str] = set()
+    raw_events = rule.get("event_types")
+    if isinstance(raw_events, list):
+        for ev in raw_events:
+            if not isinstance(ev, str):
+                continue
+            norm_ev = ev.strip().lower()
+            if norm_ev in _NOTIFICATION_RULE_EVENT_TYPES and norm_ev not in seen_events:
+                seen_events.add(norm_ev)
+                event_types.append(norm_ev)
+
+    channels: list[str] = []
+    seen_channels: set[str] = set()
+    raw_channels = rule.get("channels")
+    if isinstance(raw_channels, list):
+        for ch in raw_channels:
+            if not isinstance(ch, str):
+                continue
+            norm_ch = ch.strip().lower()
+            if norm_ch in _NOTIFICATION_RULE_CHANNELS and norm_ch not in seen_channels:
+                seen_channels.add(norm_ch)
+                channels.append(norm_ch)
+
+    raw_scope = _safe_text(rule.get("recipient_scope") or "", cap=32).lower()
+    recipient_scope = raw_scope if raw_scope in _NOTIFICATION_RULE_RECIPIENT_SCOPES else "unknown"
+
+    guardrail_ids: list[str] = []
+    seen_gids: set[str] = set()
+    raw_gids = rule.get("guardrail_ids")
+    if isinstance(raw_gids, list):
+        for gid in raw_gids:
+            if not isinstance(gid, str):
+                continue
+            clean_gid = _safe_text(gid, cap=96)
+            if (
+                clean_gid
+                and "://" not in clean_gid
+                and _NOTIFICATION_GUARDRAIL_ID_RE.fullmatch(clean_gid) is not None
+                and clean_gid not in seen_gids
+            ):
+                seen_gids.add(clean_gid)
+                guardrail_ids.append(clean_gid)
+                if len(guardrail_ids) >= 50:
+                    break
+
+    raw_recipients = rule.get("recipient_account_ids")
+    recipient_count = len(raw_recipients) if isinstance(raw_recipients, list) else 0
+
+    return {
+        "id": rule_id,
+        "name": name,
+        "enabled": enabled,
+        "min_severity": min_severity,
+        "event_types": event_types,
+        "channels": channels,
+        "recipient_scope": recipient_scope,
+        "guardrail_ids": guardrail_ids,
+        "recipient_count": recipient_count,
+    }
+
+
+def _project_notification_rules(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Project raw ``GET /v1/guard/insights/notification-rules`` response via strict allowlist."""
+
+    raw_rules = raw.get("rules")
+    projected_rules: list[dict[str, Any]] = []
+    if isinstance(raw_rules, list):
+        for item in raw_rules[:100]:
+            if isinstance(item, Mapping):
+                projected_rules.append(_project_one_notification_rule(item))
+    return {
+        "rule_count": len(projected_rules),
+        "enabled_count": sum(1 for rule in projected_rules if rule["enabled"]),
+        "rules": projected_rules,
+    }
+
+
 def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
-    """Format configured Guard security alert broadcast rules without exposing secrets/URLs."""
+    """Format strictly projected Guard security alert rules without exposing secrets/URLs."""
 
     lines = [f"Guard notification rules for {_org_label(org_name)}:"]
-    summary = data.get("summary")
-    if isinstance(summary, Mapping):
-        parts = [
-            f"{_safe_text(k, cap=48)}={_safe_text(v, cap=48)}"
-            for k, v in list(summary.items())[:12]
-            if not isinstance(v, (Mapping, list)) and str(k).lower() not in _SECRET_RULE_KEYS
-        ]
-        if parts:
-            lines.append("Summary: " + ", ".join(parts))
-
-    rules = data.get("rules")
-    if isinstance(rules, list) and rules:
-        enabled_count = sum(1 for r in rules if isinstance(r, Mapping) and bool(r.get("enabled")))
-        lines.append(f"Rules ({len(rules)} total, {enabled_count} enabled):")
-        for rule in rules[:_MAX_DISPLAY_ROWS]:
-            if not isinstance(rule, Mapping):
-                continue
-            name_raw = _safe_text(
-                rule.get("name") or rule.get("title") or rule.get("id") or "rule", cap=80
-            )
-            status = "enabled" if bool(rule.get("enabled")) else "disabled"
-            bits: list[str] = [f"status={status}"]
-
-            sev = _safe_text(rule.get("min_severity") or rule.get("severity") or "", cap=24)
-            if sev:
-                bits.append(f"min_severity={sev}")
-
-            raw_events = rule.get("event_types")
-            if isinstance(raw_events, list) and raw_events:
-                ev_str = ",".join(
-                    _safe_text(e, cap=48) for e in raw_events[:8] if _safe_text(e, cap=48)
-                )
-                if ev_str:
-                    bits.append(f"events=[{ev_str}]")
-            elif rule.get("event_type"):
-                ev_one = _safe_text(rule.get("event_type"), cap=48)
-                if ev_one:
-                    bits.append(f"events=[{ev_one}]")
-
-            raw_channels = rule.get("channels")
-            channel_bits: list[str] = []
-            if isinstance(raw_channels, list):
-                for ch in raw_channels[:6]:
-                    if isinstance(ch, Mapping):
-                        ch_type = _safe_text(ch.get("type") or ch.get("channel_type") or "", cap=32)
-                        ch_name = _safe_text(ch.get("name") or ch.get("target") or "", cap=48)
-                        if ch_type and ch_name and "://" not in ch_name:
-                            channel_bits.append(
-                                f"{ch_type}:{json.dumps(ch_name, ensure_ascii=False)}"
-                            )
-                        elif ch_type:
-                            channel_bits.append(ch_type)
-                    elif isinstance(ch, str):
-                        ch_text = _safe_text(ch, cap=32)
-                        if ch_text and "://" not in ch_text:
-                            channel_bits.append(ch_text)
-            elif rule.get("channel_type") or rule.get("channel"):
-                ch_one = _safe_text(rule.get("channel_type") or rule.get("channel"), cap=32)
-                if ch_one and "://" not in ch_one:
-                    channel_bits.append(ch_one)
-            if channel_bits:
-                bits.append("channels=[" + ", ".join(channel_bits) + "]")
-
-            for num_key in ("throttle_minutes", "cooldown_minutes"):
-                num_val = _finite_number(rule.get(num_key))
-                if num_val is not None:
-                    bits.append(f"{num_key}={_safe_count(num_val)}")
-
-            last_trig = _safe_text(rule.get("last_triggered_at") or "", cap=32)
-            if last_trig:
-                bits.append(f"last_triggered={last_trig}")
-
-            lines.append(f"- {json.dumps(name_raw, ensure_ascii=False)}: " + ", ".join(bits))
-    else:
+    raw_rules = data.get("rules")
+    if not isinstance(raw_rules, list) or not raw_rules:
         lines.append("Rules: none configured.")
+        return "\n".join(lines)
+
+    # Normalize every rule defensively even if called directly without _project_notification_rules.
+    rules: list[dict[str, Any]] = []
+    for item in raw_rules[:_MAX_DISPLAY_ROWS]:
+        if not isinstance(item, Mapping):
+            continue
+        proj = _project_one_notification_rule(item)
+        if "recipient_account_ids" not in item and type(item.get("recipient_count")) is int:
+            proj["recipient_count"] = max(0, min(item["recipient_count"], 100_000))
+        rules.append(proj)
+
+    raw_total = data.get("rule_count")
+    total_count = raw_total if type(raw_total) is int and raw_total >= len(rules) else len(rules)
+    raw_enabled = data.get("enabled_count")
+    enabled_count = (
+        raw_enabled
+        if type(raw_enabled) is int and 0 <= raw_enabled <= total_count
+        else sum(1 for r in rules if r["enabled"])
+    )
+    lines.append(f"Rules ({total_count} total, {enabled_count} enabled):")
+    for rule in rules:
+        display_name = rule["name"] or rule["id"] or "rule"
+        status = "enabled" if rule["enabled"] else "disabled"
+        bits: list[str] = [
+            f"status={status}",
+            f"min_severity={rule['min_severity']}",
+        ]
+        if rule["event_types"]:
+            bits.append("events=[" + ",".join(rule["event_types"]) + "]")
+        if rule["channels"]:
+            bits.append("channels=[" + ", ".join(rule["channels"]) + "]")
+        bits.append(f"recipient_scope={rule['recipient_scope']}")
+        if rule["recipient_count"] > 0:
+            bits.append(f"recipients={rule['recipient_count']}")
+        if rule["guardrail_ids"]:
+            gids_q = ", ".join(
+                json.dumps(gid, ensure_ascii=False) for gid in rule["guardrail_ids"][:10]
+            )
+            bits.append(f"guardrails=[{gids_q}]")
+        lines.append(f"- {json.dumps(display_name, ensure_ascii=False)}: " + ", ".join(bits))
     return "\n".join(lines)
 
 
@@ -1421,6 +1526,8 @@ def _call_insights_api(
     root: Path,
     caller: Any,
     formatter: Any,
+    projector: Any = None,
+    has_extended_security_filters: bool = False,
 ) -> ToolResult:
     from local_operator.tools.builtin import _error, _text
 
@@ -1435,7 +1542,35 @@ def _call_insights_api(
     try:
         raw = caller(client)
     except Exception as exc:  # noqa: BLE001 -- S-7: never interpolate raw exception text
-        code = _safe_text(getattr(exc, "code", "") or "guard_insights_unavailable", cap=64)
+        status_code = getattr(exc, "status_code", None)
+        raw_code = str(getattr(exc, "code", "") or "")
+        code = _safe_text(raw_code or "guard_insights_unavailable", cap=64)
+        # Degrade cleanly against older agent-server versions lacking the native
+        # notification-rules route (404 without a Guard domain error code) or
+        # the expanded security-events query grammar (never silently dropping filters).
+        if (
+            action == "notification_rules"
+            and status_code == 404
+            and raw_code not in {"guard_tenant_not_found", "guard_not_available"}
+        ):
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "Guard notification rules are not supported by this server version yet.",
+                details={"action": action, "tenant": tenant, "code": "guard_unsupported_server"},
+            )
+        if (
+            action == "security_events"
+            and has_extended_security_filters
+            and raw_code in {"guard_invalid_request", "guard_invalid_param"}
+        ):
+            return _error(
+                tool_call_id,
+                TOOL_NAME,
+                "Guard security_events rejected the harness/team/model filter on this server "
+                f"version ({code}); upgrade the server or retry without those filters.",
+                details={"action": action, "tenant": tenant, "code": code},
+            )
         return _error(
             tool_call_id,
             TOOL_NAME,
@@ -1449,7 +1584,7 @@ def _call_insights_api(
             f"Radient returned an invalid Guard {action} response.",
             details={"action": action, "tenant": tenant, "code": "guard_insights_invalid"},
         )
-    sanitized = _sanitize_data(raw)
+    sanitized = projector(raw) if projector is not None else _sanitize_data(raw)
     return _text(
         tool_call_id,
         TOOL_NAME,
@@ -1525,6 +1660,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                     limit=params.limit,
                 ),
                 formatter=_format_security_events,
+                has_extended_security_filters=bool(params.harness or params.team or params.model),
             )
 
         if params.action == "notification_rules":
@@ -1536,6 +1672,7 @@ def _execute(tool_call_id: str, params: GuardParams, root: Path) -> ToolResult:
                 root=root,
                 caller=lambda client: client.get_guard_insights_notification_rules(tenant),
                 formatter=_format_notification_rules,
+                projector=_project_notification_rules,
             )
 
         if params.action == "usage_adoption":

@@ -557,6 +557,7 @@ def send_report(
     surface_name: str = SURFACE,
     team_label: str | None = None,
     model_id: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """``POST /v1/desktop/guard/reports/send``: deliberate settings-only one-shot signed send."""
 
@@ -575,6 +576,7 @@ def send_report(
             transport=None,
             team_label=team_label,
             model_id=model_id,
+            session_id=session_id,
         )
     except GuardReportRefused as exc:
         raise _engine(exc) from None

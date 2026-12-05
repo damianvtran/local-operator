@@ -458,9 +458,7 @@ def _looks_like_secret_or_path(value: str, *, allow_slash: bool = False) -> bool
     return False
 
 
-def _valid_breakdown_map(
-    value: Any, *, allowed_keys: frozenset[str], max_keys: int
-) -> bool:
+def _valid_breakdown_map(value: Any, *, allowed_keys: frozenset[str], max_keys: int) -> bool:
     """Validate a bounded closed-enum counter map (values ``1.._TRACE_MAX_COUNT``)."""
 
     if not isinstance(value, Mapping) or len(value) > max_keys:
@@ -556,9 +554,7 @@ def sanitize_decision_metadata(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         if norm and _valid_trace_optional_field("client_version", norm):
             clean["client_version"] = norm
     team_label = raw.get("team_label")
-    if isinstance(team_label, str) and not any(
-        ord(ch) < 32 or ord(ch) == 127 for ch in team_label
-    ):
+    if isinstance(team_label, str) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in team_label):
         norm = " ".join(team_label.strip().split())
         if norm and _valid_trace_optional_field("team_label", norm):
             clean["team_label"] = norm
@@ -713,9 +709,7 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                     clean[key] = norm
             continue
         if key == "team_label":
-            if isinstance(value, str) and not any(
-                ord(ch) < 32 or ord(ch) == 127 for ch in value
-            ):
+            if isinstance(value, str) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
                 norm = " ".join(value.strip().split())
                 if norm and _valid_trace_optional_field(key, norm):
                     clean[key] = norm
@@ -846,14 +840,27 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if type(value) is bool:
                 clean[key] = value
             continue
-    # Cross-field billing invariant: when estimated_usd_cost > 0, clamp billed + subscription
-    # proportionally if caller arithmetic drifted above estimated_usd_cost + 0.01.
+    # Cross-field billing invariant:
+    # - When estimated_usd_cost is absent, drop any non-zero split amounts rather than
+    #   emitting unprovable billed/subscription figures without an estimate baseline.
+    # - When estimated_usd_cost == 0.0, drop split amounts exceeding the 0.01 tolerance.
+    # - When estimated_usd_cost > 0.0, clamp billed + subscription proportionally if
+    #   caller arithmetic drifted above estimated_usd_cost + 0.01.
     est = clean.get("estimated_usd_cost")
-    if isinstance(est, float) and est > 0.0:
-        billed = float(clean.get("billed_usd_cost", 0.0) or 0.0)
-        sub = float(clean.get("subscription_usd_cost", 0.0) or 0.0)
-        total_split = billed + sub
-        if total_split > est + 0.01:
+    billed = float(clean.get("billed_usd_cost", 0.0) or 0.0)
+    sub = float(clean.get("subscription_usd_cost", 0.0) or 0.0)
+    total_split = billed + sub
+    if est is None:
+        if billed > 0.0:
+            clean.pop("billed_usd_cost", None)
+        if sub > 0.0:
+            clean.pop("subscription_usd_cost", None)
+    elif isinstance(est, float):
+        if est <= 0.0:
+            if total_split > 0.01:
+                clean.pop("billed_usd_cost", None)
+                clean.pop("subscription_usd_cost", None)
+        elif total_split > est + 0.01:
             scale = est / total_split
             if "billed_usd_cost" in clean:
                 clean["billed_usd_cost"] = round(billed * scale, 6)
@@ -940,13 +947,18 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
     for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
             return False
-    # Cross-field cost split bound (frozen wire contract): when estimated_usd_cost > 0,
-    # billed_usd_cost + subscription_usd_cost must not exceed estimated_usd_cost + 0.01.
-    raw_est = record.get("estimated_usd_cost")
-    if raw_est is not None and float(raw_est) > 0.0:
-        billed = float(record.get("billed_usd_cost") or 0.0)
-        sub = float(record.get("subscription_usd_cost") or 0.0)
-        if billed + sub > float(raw_est) + 0.01:
+    # Cross-field cost split bound (frozen wire contract):
+    # - Any non-zero billed_usd_cost or subscription_usd_cost requires estimated_usd_cost.
+    # - Unconditionally enforce billed_usd_cost + subscription_usd_cost <= est + 0.01,
+    #   including when estimated_usd_cost == 0.0. Legacy traces with no split remain valid.
+    has_est = "estimated_usd_cost" in record
+    billed = float(record.get("billed_usd_cost") or 0.0)
+    sub = float(record.get("subscription_usd_cost") or 0.0)
+    if not has_est:
+        if billed > 0.0 or sub > 0.0:
+            return False
+    else:
+        if billed + sub > float(record["estimated_usd_cost"]) + 0.01:
             return False
     return True
 
