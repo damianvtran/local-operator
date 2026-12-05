@@ -37,7 +37,7 @@ from local_operator.harness.message_types import (
     ASK_RESPONSE_MESSAGE_TYPE,
     PEER_MESSAGE_MESSAGE_TYPE,
 )
-from local_operator.harness.types import CustomMessage
+from local_operator.harness.types import CustomMessage, ToolContext
 from local_operator.session.runtime import registry
 
 ME = "aaaaaaaaaaa1"  # the cleaning session
@@ -359,7 +359,7 @@ async def test_plain_own_checkout_holds_unverified_payload(
         monkeypatch.setattr(
             prov,
             "_git_quiet",
-            lambda args, cwd: None if "--ignored=matching" in args else original(args, cwd),
+            lambda args, cwd, **kw: None if "status" in args else original(args, cwd, **kw),
         )
     command = f"git -C {repo} worktree remove -- {wt.relative_to(repo)}" if relative else canonical
     ranked = _rank(home, command)
@@ -403,9 +403,81 @@ async def test_plain_own_checkout_holds_unverified_payload(
         assert "tracked deletions remain" in text
         assert (home / "preserved-a.txt").read_text() == "a\n"
     else:
-        assert "could not verify ignored files" in text
-        assert "could not verify the worktree's ignored files" in text
-        assert "commit or stash" not in text and "push commits" not in text
+        assert "Git cleanliness could not be verified" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["closed-unmerged", "local-unrecorded"])
+async def test_plain_registered_worktree_needs_no_ignored_inventory_or_merge_proof(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    name = "lokal prøve"
+    wt = repo / ".worktrees" / name
+    branch = "fix/plain-registered"
+    _git("worktree", "add", "-qb", branch, str(wt), "origin/main", cwd=repo)
+    (wt / "a.txt").write_text("a durable local commit\n")
+    _git("commit", "-qam", "keep local work", cwd=wt)
+    head = _git("rev-parse", "HEAD", cwd=wt).strip()
+    assert not _git("branch", "--list", "main", "--contains", head, cwd=repo)
+    assert not prov.recorded_creators(str(wt))
+    _git("config", "core.excludesFile", str(home / "excludes"), cwd=repo)
+    (home / "excludes").write_text("*.cache\n")
+    for i in range(93):
+        (wt / f"build-{i}.cache").touch()
+    assert _git("status", "--porcelain", "--untracked-files=normal", cwd=wt) == ""
+    assert len(_git("status", "--porcelain", "--ignored", cwd=wt).splitlines()) == 93
+    if case == "closed-unmerged":
+        monkeypatch.setattr(
+            prov, "worktree_activity", lambda *_: prov.WorktreeActivity(branch, "none")
+        )
+    else:
+        # No forge and no creation record: a strictly local repository.
+        _git("remote", "remove", "origin", cwd=repo)
+        monkeypatch.setattr(prov, "_github_repo", lambda _: None)
+        monkeypatch.setattr(prov, "_gitlab_repo", lambda _: None)
+        for output in wt.glob("*.cache"):
+            output.unlink()
+
+    ignored_probes: list[tuple[str, ...]] = []
+    original = prov._git_quiet
+
+    def git_quiet(args: list[str], cwd: str, **kw: Any) -> str | None:
+        if "--ignored=matching" in args:
+            ignored_probes.append(tuple(args))
+            return None  # _git_quiet's real return on subprocess timeout.
+        return original(args, cwd, **kw)
+
+    monkeypatch.setattr(prov, "_git_quiet", git_quiet)
+    from local_operator.guardrails.removals import snapshot
+    from local_operator.tools.builtin import bash_guard_environment, execute_bash
+
+    # This fixture is isolated; don't ask the runtime to prove against a
+    # different config than the shell itself uses.
+    monkeypatch.delenv("GIT_CONFIG_SYSTEM")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")
+    tool_context = ToolContext(cwd=str(home), session_id=ME)
+    env, scratchpad = bash_guard_environment(tool_context)
+    operand = wt if case == "closed-unmerged" else wt.relative_to(repo)
+    command = f"git -C {shlex.quote(str(repo))} worktree remove -- {shlex.quote(str(operand))}"
+    context = CallContext(
+        cwd=str(home), env=env, scratchpad=scratchpad, session_id=ME, removal_paths={}
+    )
+    args = {"command": command}
+    report = preview_tool_call("bash", args, context, settings=GuardSettings())
+    judge = _Judge()
+    result = await check_tool_call(
+        "bash", args, context, settings=GuardSettings(), judge=judge, forked_judge=judge
+    )
+    assert report.builtin_effect == BUILTIN_PASS, report.render()
+    assert not result.blocked and not judge.prompts, result
+    assert context.removal_paths == {str(wt): True}
+    assert len(snapshot(context.removal_paths)) == 1
+    result = await execute_bash("worktree-test", args, None, None, tool_context)
+    assert not result.is_error, result
+    assert not ignored_probes
+    assert not wt.exists()
+    assert str(wt) not in _git("worktree", "list", "--porcelain", cwd=repo)
+    assert _git("rev-parse", branch, cwd=repo).strip() == head
 
 
 @pytest.mark.asyncio

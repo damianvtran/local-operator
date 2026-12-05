@@ -2670,16 +2670,26 @@ class CleanupIdentity:
     origin: str
 
 
-def cleanup_identity(path: str) -> CleanupIdentity | None:
-    """Pin both sides of the linked registration across the proof's I/O."""
+def _cleanup_registration(
+    path: str, *, root: str | None = None
+) -> tuple[tuple[str, int, int, int], ...] | None:
+    """Pin both sides of the linked registration; ``root`` pins plain Git's repo."""
     dotgit = os.path.join(path, ".git")
-    dirs = _git(
-        ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"], path
-    )
-    lines = (dirs or "").splitlines()
-    if len(lines) != 2 or os.path.realpath(path) != path:
+    args = ["rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir"]
+    if root is not None:
+        args.append("--show-toplevel")
+    lines = (_git(args, path) or "").splitlines()
+    if os.path.realpath(path) != path or len(lines) != (3 if root is not None else 2):
         return None
-    git_dir, common = lines
+    git_dir, common = lines[:2]
+    if root is not None:
+        if common != os.path.join(root, ".git") or lines[2] != path:
+            return None
+        if os.path.realpath(git_dir) != git_dir:
+            return None
+        primary = _git(["rev-parse", "--absolute-git-dir", "--show-toplevel"], root)
+        if (primary or "").splitlines() != [common, root]:
+            return None
     if os.path.dirname(git_dir) != os.path.join(common, "worktrees"):
         return None
     back = os.path.join(git_dir, "gitdir")
@@ -2699,17 +2709,117 @@ def cleanup_identity(path: str) -> CleanupIdentity | None:
         with open(back, encoding="utf-8") as fh:
             if os.path.realpath(os.path.join(git_dir, fh.read().rstrip("\n"))) != dotgit:
                 return None
+        if root is not None:
+            # Git changes HEAD via lock + rename. Pin it on this route so a
+            # new checkout/detach during the disk walk invalidates its proof.
+            head = os.path.join(git_dir, "HEAD")
+            st = os.lstat(head)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            items.append((head, st.st_dev, st.st_ino, creation_stamp(st)))
     except (OSError, UnicodeError):
         return None
+    return tuple(items)
+
+
+def _cleanup_head(path: str) -> tuple[str | None, str] | None:
     symbolic = _git_proc(["symbolic-ref", "--quiet", "HEAD"], path)
     if symbolic is None or symbolic.returncode not in (0, 1):
         return None
     ref = symbolic.stdout.rstrip("\n") if symbolic.returncode == 0 else None
     if ref is not None and not ref.startswith("refs/heads/"):
         return None
-    head = (_git(["rev-parse", "--verify", "HEAD"], path) or "").strip()
+    head = (_git(["rev-parse", "--verify", "HEAD^{commit}"], path) or "").strip()
+    return (ref, head) if head else None
+
+
+def cleanup_identity(path: str) -> CleanupIdentity | None:
+    """Pin registration, commit and remote for cleanup that needs merge proof."""
+    registration = _cleanup_registration(path)
+    head = _cleanup_head(path) if registration is not None else None
+    if registration is None or head is None:
+        return None
     origin = (_git(["remote", "get-url", "origin"], path) or "").rstrip("\n")
-    return CleanupIdentity(path, tuple(items), ref, head, origin) if head and origin else None
+    return CleanupIdentity(path, registration, *head, origin) if origin else None
+
+
+def registered_plain_worktree(
+    path: str, root: str, session_id: str, *, own: Callable[[], bool]
+) -> tuple[str, WorktreeActivity | None]:
+    """Prove one exact plain removal without forge merge or ignored-file inventory."""
+    registration = _cleanup_registration(path, root=root)
+    if registration is None:
+        return "exact Git registration could not be verified", None
+    head = _cleanup_head(path)
+    if head is None:
+        return "Git HEAD could not be verified", None
+    ref, commit = head
+    activity = worktree_activity(path, session_id)
+    if activity.pr_state == "open":
+        return "open change", activity
+    branch = ref.removeprefix("refs/heads/") if ref is not None else None
+    if activity.branch != branch:
+        return "Git branch could not be verified", activity
+    if activity.owners_running:
+        return "busy", activity
+    if (activity.pr_state != "none" or activity.git_merged) and not (
+        (activity.pr_detail == "no GitHub or GitLab remote" and _only_local_remotes(path)) or own()
+    ):
+        return "open PR/MR could not be ruled out", activity
+    lock = os.path.join(os.path.dirname(registration[-1][0]), "locked")  # beside HEAD
+    try:
+        os.lstat(lock)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "Git lock could not be verified", activity
+    else:
+        return "locked", activity
+    if _live_cwd_inside(path, fresh=True) is not False:
+        return "busy", activity
+    if ref is None:
+        refs = _git(
+            ["for-each-ref", "--count=1", "--contains", commit,
+             "refs/heads", "refs/remotes", "refs/tags"],
+            path,
+        )
+        if not (refs or "").strip():
+            return "detached HEAD has no durable ref", activity
+    payload = registered_plain_payload(path, own=own)
+    if payload != "clean":
+        return payload, activity
+    # The registration could change while the forge, status or disk is read.
+    # Recheck identity cheaply without running a second set of Git probes.
+    try:
+        for name, dev, ino, stamp in registration:
+            st = os.lstat(name)
+            if (st.st_dev, st.st_ino, creation_stamp(st)) != (dev, ino, stamp):
+                return "exact Git registration changed during verification", activity
+        os.lstat(lock)
+    except FileNotFoundError as exc:
+        if exc.filename == lock:
+            return "clean", activity
+    except OSError:
+        pass
+    return "exact Git registration or lock changed during verification", activity
+
+
+def _only_local_remotes(path: str) -> bool:
+    """Distinguish an offline-only repo from an unknown/unreadable forge."""
+    remotes = _git(["remote", "-v"], path)
+    if remotes is None:
+        return False
+    checked: set[str] = set()
+    for row in remotes.splitlines():
+        _, sep, url = row.partition("\t")
+        target, _, kind = url.rpartition(" ")
+        if not sep or kind not in ("(fetch)", "(push)") or not os.path.isabs(target):
+            return False
+        if target not in checked:
+            if (_git(["rev-parse", "--is-bare-repository"], target) or "").strip() != "true":
+                return False
+            checked.add(target)
+    return True
 
 
 def cleanup_activity_known(identity: CleanupIdentity, activity: WorktreeActivity) -> bool:
@@ -3109,25 +3219,17 @@ def _tagged_cache_has_no_repository(physical: str) -> bool:
     return True
 
 
+_CLEANUP_STATUS_ARGS = (
+    "-c", "core.ignorestat=false",
+    "-c", "core.trustctime=true",
+    "-c", "core.checkStat=default",
+    "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal",
+    "--ignore-submodules=none",
+)
+
+
 def _strict_cleanup_status(real: str) -> str | None:
-    return _git_quiet(
-        [
-            "-c",
-            "core.ignorestat=false",
-            "-c",
-            "core.trustctime=true",
-            "-c",
-            "core.checkStat=default",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=normal",
-            "--ignored=matching",
-            "--ignore-submodules=none",
-        ],
-        real,
-    )
+    return _git_quiet([*_CLEANUP_STATUS_ARGS, "--ignored=matching"], real)
 
 
 def _cleanup_status_path(row: str) -> str | None:
@@ -3194,6 +3296,98 @@ def _no_sensitive_below(physical: str) -> bool:
     except OSError:
         return False
     return True
+
+
+def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
+    """Read ordinary Git cleanliness once, then look only for payload Git would not protect.
+
+    `--untracked-files=normal` checks the same classes of changes as plain
+    `git worktree remove`, even when config hides them from ordinary status.
+    Git need not enumerate ignored paths: after a clean status, an on-disk
+    file absent from the index is local payload. Walk all physical directories
+    (including caches), but don't open file contents or recurse down links.
+    """
+    status = _git_quiet(_CLEANUP_STATUS_ARGS, real, timeout=_WORKTREE_STATUS_TIMEOUT_S)
+    if status is None:
+        return "Git cleanliness could not be verified"
+    if any(row.startswith(("D  ", " D ")) for row in status.split("\0")):
+        return "tracked deletions remain"
+    if status:
+        return "dirty"
+    # Git can report clean despite these index flags, and a gitlink would
+    # otherwise treat an independently valuable submodule as an ordinary file.
+    index = _git_quiet(["ls-files", "-v", "--stage", "-z"], real)
+    if index is None:
+        return "Git index could not be verified"
+    tracked: set[str] = set()
+    for row in index.split("\0"):
+        if not row:
+            continue
+        header, sep, name = row.partition("\t")
+        if not sep or not header.startswith(("H 100644 ", "H 100755 ", "H 120000 ")):
+            return "dirty (hidden index entries or submodules)"
+        tracked.add(name)
+    return _registered_plain_disk_payload(real, tracked, own=own)
+
+
+def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
+    tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
+    stack = [(real, "", False)]
+    seen = 0
+    try:
+        dev = os.lstat(real).st_dev
+        while stack:
+            current, relative, sensitive_parent = stack.pop()
+            current_stat = os.lstat(current)
+            if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
+                return "local payload could not be verified"
+            markers: set[str] = set()
+            with os.scandir(current) as entries:
+                for child in entries:
+                    seen += 1
+                    if seen > _MERGED_WALK_ENTRIES:
+                        return "local payload could not be verified"
+                    if not relative and child.name == ".git":
+                        continue  # the one .git file pinned by registration
+                    name = child.name.casefold()
+                    if name == ".git":
+                        return "nested Git repository"
+                    if name in ("head", "objects", "refs"):
+                        markers.add(name)
+                    key = os.path.join(relative, child.name)
+                    sensitive = sensitive_parent or _is_sensitive_ignored_name(name)
+                    if child.is_symlink() and key not in tracked:
+                        # Do not recurse through arbitrary links. Only admit
+                        # ignored links with a known harmless witness; links
+                        # to other directories may conceal a nested repo.
+                        if own():
+                            continue  # existing own payload rule: only the link is removed
+                        if sensitive:
+                            return "sensitive ignored payload"
+                        if _shared_dependencies_link(real, key):
+                            continue
+                        target = os.path.realpath(child.path)
+                        target_stat = os.stat(target)
+                        if os.path.basename(target).casefold() == ".git" or stat.S_ISDIR(
+                            target_stat.st_mode
+                        ):
+                            return "unverified local payload"
+                    if child.is_dir(follow_symlinks=False):
+                        if (
+                            child.name in _OS_METADATA_FILES or name.startswith("._")
+                            or name == "next-env.d.ts"
+                        ) and not own():
+                            return "unverified local payload"
+                        if sensitive and key not in tracked_dirs and not own():
+                            return "sensitive ignored payload"
+                        stack.append((child.path, key, sensitive))
+                    elif sensitive and key not in tracked and not own():
+                        return "sensitive ignored payload"
+            if {"head", "objects", "refs"} <= markers:
+                return "nested Git repository"
+    except OSError:
+        return "local payload could not be verified"
+    return "clean"
 
 
 def _plain_non_sensitive_sheds(real: str, entry: str) -> bool:
@@ -5256,14 +5450,17 @@ def content_merged(real: str, tip: str, default_tip: str) -> bool:
     return not ({p for p in changed.split("\0") if p} & {p for p in differs.split("\0") if p})
 
 
-def _git_quiet(args: Sequence[str], real: str) -> str | None:
+def _git_quiet(
+    args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S
+) -> str | None:
     """:func:`_git` with repo-configured programs switched off (review m1, PR #4098).
 
     ``core.fsmonitor`` and hooks are the configured executables a read-only
     probe could otherwise start; the object-store reads that use this need
     neither.
     """
-    return _git(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args], real)
+    quiet = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
+    return _git(quiet, real, timeout=timeout) if timeout != _GIT_TIMEOUT_S else _git(quiet, real)
 
 
 def _ignored_unregenerable(real: str) -> bool:
