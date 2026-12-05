@@ -376,8 +376,9 @@ def preview_tool_call(
 
     forge_token = prov.FORGE_AUTH.set(context.forge_auth)
     try:
-        command = args.get("command") if tool_name == "bash" else ""
-        if tool_name == "bash" and isinstance(command, str) and command.strip():
+        raw_command = args.get("command") if tool_name == "bash" else None
+        command = raw_command if isinstance(raw_command, str) else ""
+        if tool_name == "bash" and command.strip():
             verdict = classify_bash(
                 command,
                 cwd=context.cwd,

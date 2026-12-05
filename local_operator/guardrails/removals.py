@@ -80,6 +80,9 @@ def capture_targets(
                 recursive.add(path)
     for path in python_paths:
         candidates.setdefault(path, False)
+        if recursive is not None:
+            # Literal rmtree has the same recursive effect as a resolved rm -r.
+            recursive.add(path)
     if python_paths:
         reached_worktrees(prov.linked_worktrees_reached(python_paths) or ())
 
@@ -295,13 +298,11 @@ def _open_audit(state_root: Path | None) -> sqlite3.Connection:
 
 
 def _pid_gone(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        pass
-    return False
+    from local_operator.procstate import pid_alive
+
+    # Only retire a claim on proven death; os.kill(pid, 0) is not a probe
+    # on Windows and can terminate the process that still owns the claim.
+    return not pid_alive(pid)
 
 
 def claim(observations: Iterable[Observation], *, state_root: Path | None = None) -> str | None:

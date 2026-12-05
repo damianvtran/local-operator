@@ -8192,6 +8192,7 @@ class AgentLoop:
                         guard_check.eval_delete_ranking, paths, session_id
                     )
                     item.removal_paths.update(dict.fromkeys(paths, False))
+                    item.recursive_removals.update(paths)
                     item.removal_paths.update(
                         dict.fromkeys(
                             await asyncio.to_thread(provenance.linked_worktrees_reached, paths)

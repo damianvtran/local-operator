@@ -395,6 +395,46 @@ async def test_recursive_bash_audits_current_recorded_child_of_unrecorded_parent
 
 
 @pytest.mark.parametrize("name", ["bash", "eval"])
+@pytest.mark.parametrize("kind", ["mkdir", "worktree"])
+@pytest.mark.asyncio
+async def test_recursive_python_audits_recorded_descendant(
+    repo: Path, name: str, kind: str
+) -> None:
+    parent = repo.parent / "unrecorded"
+    child = parent / "nested" / "child"
+    child.parent.mkdir(parents=True)
+    if kind == "worktree":
+        git(repo, "worktree", "add", "-qb", "nested-child", str(child))
+        # The primary checkout is a sibling of the operand, and the linked
+        # child is deeper than the direct-child Git reach probe. This fixture
+        # must use the creation ledger to discover it.
+        assert provenance.linked_worktrees_reached([str(parent)]) == []
+    else:
+        child.mkdir()
+    record(child, kind, owner=ACTOR)
+    code = f"import shutil; shutil.rmtree({str(parent)!r})"
+    try:
+        if name == "bash":
+            result = await run(
+                repo,
+                f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}",
+                judge=Judge("ALLOW operator"),
+                user_text=f"Please delete {parent}",
+            )
+        else:
+            result = await run(repo, code, name="eval")
+        assert not result.is_error and not parent.exists(), result.content
+        (row,) = query(repo, child)
+        assert row["source"] == name and row["creating_owner"] == row["acting_session"] == ACTOR
+        expected = False if kind == "worktree" else None
+        assert row["dirty"] is row["untracked"] is expected
+        assert query(repo, parent) == []
+    finally:
+        if name == "eval":
+            await close_session_kernel(ACTOR)
+
+
+@pytest.mark.parametrize("name", ["bash", "eval"])
 @pytest.mark.asyncio
 async def test_background_job_settles_the_removal(repo: Path, name: str) -> None:
     path = repo / "background-fixture"
