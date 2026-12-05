@@ -1682,7 +1682,7 @@ def write_profile(
     consent_checked: bool = False,
     before_write: Callable[[], None] | None = None,
     after_write: Callable[[], None] | None = None,
-    desktop_prose_edit: bool = False,
+    user_prose_editor: Literal["desktop", "tui"] | None = None,
 ) -> tuple[str, str, str]:
     """Keep CAS, metadata, instructions and backup within one authored edit.
 
@@ -1742,22 +1742,29 @@ def write_profile(
         )
         transaction_id = "save-" + save_identity if save_identity else None
         completed_binding = None
-        prose_only = (
-            desktop_prose_edit
+        prose_only = False
+        if (
+            user_prose_editor is not None
             and not creating
             and target == "global"
             and existing is not None
             and context is None
             and authorized_by is None
-        )
-        if prose_only:
+            and params.model_fields_set <= {"op", "name", "description", "instructions"}
+            and (
+                user_prose_editor == "desktop"
+                or (expected_definition_revision is not None and is_role(existing))
+            )
+        ):
             from uuid import uuid4
 
-            from local_operator.profile_proposals import desktop_prose_binding
+            from local_operator.profile_proposals import user_editor_prose_binding
 
-            # The existing journal family also holds pre-prose Desktop receipts.
-            transaction_id = "desktop-instructions-" + uuid4().hex
-            completed_binding = desktop_prose_binding
+            # Preserve pre-prose Desktop journals; TUI is a separate writer.
+            family = "desktop-instructions" if user_prose_editor == "desktop" else "tui-prose"
+            transaction_id = family + "-" + uuid4().hex
+            completed_binding = partial(user_editor_prose_binding, actor=user_prose_editor)
+            prose_only = True
         elif (
             not creating
             and target == "global"

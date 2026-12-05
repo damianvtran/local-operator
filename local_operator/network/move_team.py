@@ -17,7 +17,7 @@ from dataclasses import field as dataclass_field
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from local_operator.i18n.keys import wire_teams_effective as keys
 from local_operator.i18n.messages import render_resolved
@@ -33,6 +33,7 @@ KEY = "team_identity"
 CAPABILITY = "authority-ceiling-v2"
 CODE = "team_definition_unavailable"
 LOCAL_BINDING_NAME = "local-team-binding.json"
+_PROSE_OWNER_SESSION_ID = "prose_owner_session_id"
 _REAUTHORIZE = {"reauthorize": True}
 _UNREADABLE_STAMP = object()
 
@@ -215,7 +216,9 @@ def inherit_fork_binding(parent: Path, child: Path) -> None:
     if binding is None or binding is _UNREADABLE_STAMP:
         require_replica_reauthorization(child)
     else:
-        _write_local_binding(child, binding)
+        # Copy the source ceiling and its role suggestions intact. A legacy
+        # source without an owner still gives the new child no continuation.
+        _write_local_binding(child, {_PROSE_OWNER_SESSION_ID: None, **binding})
 
 
 def _grandfather_fork(parent: Path, child: Path) -> bool:
@@ -243,7 +246,7 @@ def _grandfather_fork(parent: Path, child: Path) -> bool:
 
         AgentRegistry(parent.parent.parent).require_complete_metadata()
         authorize_named_team(
-            parent.parent.parent, child, stored.team, legacy_migration=True
+            parent.parent.parent, child, stored.team, legacy_migration="fork"
         )  # parent = <root>/sessions/<id>
     except Exception as error:  # noqa: BLE001 — any failure keeps the fail-closed record
         logger.info("fork of legacy session %s not grandfathered: %s", parent.name, error)
@@ -506,7 +509,7 @@ def grandfather_legacy_local(
         return False
     try:
         bind_runtime_authority(
-            directory, team, registry, agents, restoring=False, legacy_migration=True
+            directory, team, registry, agents, restoring=False, legacy_migration="restore"
         )
     except Exception as error:  # noqa: BLE001 — no binding written means no authority
         logger.warning("legacy session %s not grandfathered: %s", Path(directory).name, error)
@@ -891,6 +894,7 @@ def _compare(
 def _local_instruction_continuation(root: Path, directory: Path, expected: Any) -> bool:
     """Only a device-local authorization can consume this device's decisions."""
     from local_operator.fork import FORK_BOUNDARY_NAME
+    from local_operator.resume import ORIGIN_FORK
     from local_operator.session.placement import MESH_STAMP_NAME
 
     if not isinstance(expected, dict) or expected.get("explicit_local") is not True:
@@ -906,6 +910,16 @@ def _local_instruction_continuation(root: Path, directory: Path, expected: Any) 
             except FileNotFoundError:
                 continue
             return False
+        # Session consumes the one-shot boundary before checking attachment.
+        # A previously stored fork may have copied explicit_local with no owner
+        # field. Fall back to durable origin for that legacy record only.
+        if _PROSE_OWNER_SESSION_ID in expected:
+            if expected[_PROSE_OWNER_SESSION_ID] != directory.name:
+                return False
+        else:
+            origin = _origin_record(directory)
+            if origin is not None and origin.get("origin") == ORIGIN_FORK:
+                return False
         return not _arrival_lineage(root, directory)
     except (OSError, RuntimeError, ValueError, TypeError):
         return False  # Unreadable placement or local journal proves nothing.
@@ -1309,9 +1323,9 @@ def _compare_with_approved_instructions(
     """Substitute only independently proved old digests in a temporary record.
 
     The runtime still attaches the exact NEW snapshot. Every identity, tool,
-    delegation, shell and roster check runs unchanged against it. Proposals
-    still require one direct instruction edge; Desktop and host-authorized
-    account saves can prove a contiguous chain, never an unapproved gap.
+    delegation, shell and roster check runs unchanged against it. A contiguous
+    chain of local prose saves may include one human-approved instruction edge,
+    never an unapproved gap.
     """
     from local_operator.agent_profiles import (
         MAX_INSTRUCTIONS_CHARS,
@@ -1323,11 +1337,7 @@ def _compare_with_approved_instructions(
         agent_image,
         definition_lock,
     )
-    from local_operator.profile_approval import project_agent_image
-    from local_operator.profile_proposals import (
-        LocalRoleProseReceipts,
-        approved_instruction_preimages,
-    )
+    from local_operator.profile_proposals import LocalRoleProseReceipts
     from local_operator.profile_scope import scope_agent_registry, scope_dir_for
 
     prior_roles = expected["delegation"]["roles"]
@@ -1373,7 +1383,7 @@ def _compare_with_approved_instructions(
                     and scoped_row is not None
                     and scoped.scope_of(scoped_row) == "global"
                 ):
-                    # Bind both receipt formats to ONE exact canonical image.
+                    # Bind all receipt formats to ONE exact canonical image.
                     # A second registry read can lend another after-image's
                     # receipt to the prompt already resolved for this session.
                     current = agent_image(registry, live.name)
@@ -1383,19 +1393,12 @@ def _compare_with_approved_instructions(
                         and current["row"] == scoped_row.model_dump(mode="json")
                         and live.instructions == current["instructions"][:MAX_INSTRUCTIONS_CHARS]
                     ):
-                        proposal_image = project_agent_image(
-                            current["row"], current["instructions"]
-                        )
-                        proposed = approved_instruction_preimages(root, proposal_image)
                         if receipts is None:
                             receipts = LocalRoleProseReceipts(root)
                         preimages[key] = (
                             live,
                             live_prompt,
-                            (
-                                *((text, live.description) for text in proposed),
-                                *receipts.preimages(current),
-                            ),
+                            tuple(receipts.preimages(current, include_proposals=True)),
                         )
             except (OSError, ValueError, KeyError):
                 return meta  # Missing or unreadable proof leaves the original comparison.
@@ -1713,7 +1716,7 @@ def is_pending_definition(error: BaseException) -> bool:
 
 
 def authorize_named_team(
-    root: Path, directory: Path, name: str, *, legacy_migration: bool = False
+    root: Path, directory: Path, name: str, *, legacy_migration: Literal["fork"] | None = None
 ) -> str:
     from local_operator.agents import AgentRegistry
     from local_operator.teams import TeamRegistry
@@ -1741,7 +1744,7 @@ def bind_runtime_authority(
     *,
     restoring: bool,
     readonly_shell: bool = False,
-    legacy_migration: bool = False,
+    legacy_migration: Literal["fork", "restore"] | None = None,
     pending_move: PendingMovedTeam | None = None,
     pending_local_instructions: PendingLocalInstructions | None = None,
 ) -> TeamAuthority:
@@ -1830,6 +1833,17 @@ def bind_runtime_authority(
         ):
             raise TeamIdentityRefused(team.name)
     if directory is not None:
+        # A restore can refresh the ceiling but cannot become a fresh user
+        # choice. Only an explicit attachment can supersede inherited ownership.
+        provenance = {}
+        if restoring and isinstance(expected, dict) and _PROSE_OWNER_SESSION_ID in expected:
+            provenance[_PROSE_OWNER_SESSION_ID] = expected[_PROSE_OWNER_SESSION_ID]
+        elif not restoring:
+            if legacy_migration == "fork":
+                # This path runs before the fork writes its origin marker.
+                provenance[_PROSE_OWNER_SESSION_ID] = None
+            elif legacy_migration is None:
+                provenance[_PROSE_OWNER_SESSION_ID] = directory.name
         # Tightening must survive reopen and the next hop. In particular, an
         # intermediate owner's reopened brief is not pinned to an old digest.
         _write_local_binding(
@@ -1837,6 +1851,7 @@ def bind_runtime_authority(
             {
                 **record,
                 "explicit_local": explicit_local,
+                **provenance,
                 MEMBER_TIERS_KEY: _member_tiers(snapshot),
                 ROLE_EFFORTS_KEY: _role_efforts(snapshot),
                 **(

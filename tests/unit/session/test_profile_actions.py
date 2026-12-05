@@ -112,10 +112,12 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
     agents = AgentRegistry(tmp_path)
     lead, peer = [
         agents.create_agent(
-            AgentEditFields(
-                name=name,
-                tags=["role", "tools:read"],
-                categories=[] if case == "current" else ["role"],
+            AgentEditFields.model_validate(
+                {
+                    "name": name,
+                    "tags": ["role", "tools:read"],
+                    "categories": [] if case == "current" else ["role"],
+                }
             )
         )
         for name in ("continuity-lead", "continuity-peer")
@@ -136,6 +138,11 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
         assert "Original brief for continuity-lead." in stream.requests[0].model_dump_json()
         binding = tmp_path / "sessions" / owner.session_id / move_team.LOCAL_BINDING_NAME
         original = json.loads(binding.read_bytes())[move_team.KEY]
+        if case == "legacy":
+            # Older founders had no owner field. An original on-device
+            # attachment must keep working without user intervention.
+            del original[move_team._PROSE_OWNER_SESSION_ID]
+            binding.write_text(json.dumps({move_team.KEY: original}))
     finally:
         await owner.dispose()
 
@@ -201,6 +208,7 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
     else:
         assert all(row["binding"]["actor"] == "local-agent" for row in saves.values())
 
+    hidden_receipt: tuple[Path, Path] | None = None
     if case in {"legacy", "missing-action", "changed-backup", "wrong-origin", "wrong-cas"}:
         # Match the old release: no typed completion binding, only a generic
         # save + independent prepared inverse + committed source backup.
@@ -212,6 +220,7 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
         if case == "missing-action":
             hidden_action = action_path.with_suffix(".hidden")
             action_path.rename(hidden_action)
+            hidden_receipt = (hidden_action, action_path)
         elif case != "legacy":
             assert context.session_dir
             backup_path = (
@@ -271,7 +280,8 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
                 return
             # Publishing the missing evidence changes the transaction generation;
             # the same already-open owner must recover on its next send.
-            hidden_action.rename(action_path)
+            assert hidden_receipt is not None
+            hidden_receipt[0].rename(hidden_receipt[1])
         else:
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
         assert await send() and handle.has_admitted_command(command_id)
@@ -289,6 +299,261 @@ async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case
             after = current["delegation"]["roles"][member.name]
             assert before["digest"] != after["digest"]
             assert before == {**after, "digest": before["digest"]}
+    finally:
+        await resumed.dispose()
+
+
+def _continuity_team(root: Path):
+    from local_operator.agents import AgentEditFields, AgentRegistry
+    from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+
+    agents = AgentRegistry(root)
+    lead = agents.create_agent(
+        AgentEditFields.model_validate(
+            {
+                "name": "continuity-lead",
+                "tags": ["role", "tools:read"],
+                "suggested_model": "openai/gpt-5",
+            }
+        )
+    )
+    agents.set_agent_system_prompt(lead.id, "Original briefing.")
+    team = TeamRegistry(root).create_team(
+        TeamEditFields(
+            name="continuity-team", manager=lead.name, members=[TeamMember(role=lead.name)]
+        )
+    )
+    return lead, team
+
+
+async def _save_account_prose(editor, root: Path, name: str, **fields: str) -> None:
+    from local_operator.harness.types import ToolContext
+
+    context = ToolContext(
+        cwd=str(root),
+        agent_registry=editor.agent_registry,
+        session_dir=str(root / "sessions" / editor.session_id),
+        authorize_durable_write=editor._authorize_account_profile_write,
+    )
+    result = await execute_agent(
+        "account-save",
+        {
+            "op": "update",
+            "name": name,
+            **fields,
+            **await deliberate_rewrite(execute_agent, name, context),
+        },
+        None,
+        None,
+        context,
+    )
+    assert not result.is_error, result.content
+    assert result.details is not None and result.details["authorized_by"].startswith("local-agent:")
+
+
+async def _send_continuity(session: Session, root: Path, text: str) -> str:
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(root))
+    return await handle.prompt(
+        text,
+        command_id="00000000-0000-4000-8000-000000004668",
+        input_surface="mobile",
+        wait_complete=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_fork", [False, True], ids=["current-fork", "legacy-fork"])
+async def test_fork_keeps_exact_binding_but_not_parent_continuation(tmp_path, legacy_fork):
+    from local_operator.fork import FORK_BOUNDARY_NAME, fork_session
+    from local_operator.network import move_team
+    from local_operator.session.errors import AttachmentUnavailable
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    lead, team = _continuity_team(tmp_path)
+    owner, _ = _session_with_stored_attachment(tmp_path, scoped_profiles=True)
+    try:
+        owner.attach_team(team)
+        await owner.prompt("Make a real transcript to fork.")
+        parent_binding = tmp_path / "sessions" / owner.session_id / move_team.LOCAL_BINDING_NAME
+        parent_before = parent_binding.read_bytes()
+        child_id = await asyncio.to_thread(fork_session, tmp_path, owner.session_id)
+    finally:
+        await owner.dispose()
+    child_dir = tmp_path / "sessions" / child_id
+    child_binding = child_dir / move_team.LOCAL_BINDING_NAME
+    boundary = child_dir / FORK_BOUNDARY_NAME
+    assert boundary.is_file() and parent_binding.read_bytes() == parent_before
+    inherited = json.loads(child_binding.read_bytes())
+    if legacy_fork:
+        # Reproduce the prior release's record shape; the real fork's origin
+        # and boundary are left untouched and Session consumes the latter.
+        inherited[move_team.KEY].pop("prose_owner_session_id", None)
+        child_binding.write_text(json.dumps(inherited))
+    suggestions = inherited[move_team.KEY][move_team.ROLE_SUGGESTIONS_KEY]
+    assert suggestions and inherited[move_team.KEY]["manager"]["pins"] == ["read"]
+
+    def open_child():
+        return _session_with_stored_attachment(
+            tmp_path, session_id=child_id, team=team.name, scoped_profiles=True
+        )
+
+    child, stream = open_child()
+    try:
+        assert not boundary.exists() and child.active_team_name == team.name
+        await child.prompt("Send on the still-exact inherited binding.")
+        assert "Original briefing." in stream.requests[0].model_dump_json()
+    finally:
+        await child.dispose()
+    child_before = child_binding.read_bytes()
+    journal = json.loads(child_before)[move_team.KEY]
+    assert journal[move_team.ROLE_SUGGESTIONS_KEY] == suggestions
+    assert journal["manager"] == inherited[move_team.KEY]["manager"]
+
+    editor, _ = _session_with_stored_attachment(
+        tmp_path, session_id="abcdef123456", scoped_profiles=True
+    )
+    try:
+        await _save_account_prose(editor, tmp_path, lead.name, instructions="Parent can follow.")
+        child, stream = open_child()
+        try:
+            assert child.active_team is None and child.attachment_restore_notice
+            with pytest.raises(AttachmentUnavailable):
+                await _send_continuity(
+                    child, tmp_path, "Inherited authority cannot follow this edit."
+                )
+            assert not stream.requests and child_binding.read_bytes() == child_before
+            assert parent_binding.read_bytes() == parent_before
+            # Test a separate explicit choice, not a reattachment requirement
+            # for the originating conversation or the normal fork workflow.
+            child.attach_team(team)
+            assert child.active_team_name == team.name
+        finally:
+            await child.dispose()
+        await _save_account_prose(editor, tmp_path, lead.name, instructions="Child can now follow.")
+    finally:
+        await editor.dispose()
+
+    for session_id in (owner.session_id, child_id):
+        resumed, stream = _session_with_stored_attachment(
+            tmp_path, session_id=session_id, team=team.name, scoped_profiles=True
+        )
+        try:
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            await resumed.prompt("Follow the exact authorized update on this owner.")
+            assert "Child can now follow." in stream.requests[0].model_dump_json()
+        finally:
+            await resumed.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "proposal-first",
+        "proposal-last",
+        "same-image-budgets",
+        "two-proposals",
+        "rebased",
+        "unapproved",
+        "malformed",
+    ],
+)
+async def test_local_continuation_composes_only_one_exact_proposal(tmp_path, case):
+    from local_operator import profile_approval, profile_proposals
+    from local_operator.network import move_team
+    from local_operator.session.errors import AttachmentUnavailable
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    lead, team = _continuity_team(tmp_path)
+    owner, _ = _session_with_stored_attachment(tmp_path, scoped_profiles=True)
+    try:
+        owner.attach_team(team)
+        binding = tmp_path / "sessions" / owner.session_id / move_team.LOCAL_BINDING_NAME
+        bound = json.loads(binding.read_bytes())[move_team.KEY]
+    finally:
+        await owner.dispose()
+
+    def propose(text: str, *, actor: str = "desktop"):
+        current = profile_approval.snapshot(tmp_path, "agent", lead.id)
+        assert current is not None
+        proposal = profile_proposals.file(
+            tmp_path,
+            profile_kind="agent",
+            operation="update",
+            target_id=lead.id,
+            name=lead.name,
+            before=current,
+            after={**current, "instructions": text},
+            session_id=owner.session_id,
+        )
+        profile_proposals.apply(tmp_path, proposal["id"], actor=actor)
+        return proposal["id"]
+
+    editor, _ = _session_with_stored_attachment(
+        tmp_path, session_id="abcdef123456", scoped_profiles=True
+    )
+
+    async def save(text: str, **fields: str):
+        await _save_account_prose(editor, tmp_path, lead.name, instructions=text, **fields)
+
+    final = "Authorized final briefing."
+    try:
+        if case == "same-image-budgets":
+            # Both reverse paths get to the same middle image. If the proposal
+            # edge gets there first, that path cannot use the earlier proposal;
+            # the local-only route to the middle still has one approval left.
+            propose("Middle briefing.")
+            propose(final)
+            await save("Middle briefing.")
+            await save(final)
+        elif case == "proposal-last":
+            await save("Middle briefing.", description="New routing prose.")
+            propose(final, actor=f"conversation:{owner.session_id}")
+        else:
+            proposal_id = propose(
+                "Middle briefing.",
+                actor=f"agent:{owner.session_id}" if case == "unapproved" else "desktop",
+            )
+            await save(
+                final if case != "two-proposals" else "Second middle briefing.",
+                description="New routing prose.",
+            )
+            if case == "two-proposals":
+                propose(final)
+            if case in {"rebased", "malformed"}:
+                if case == "rebased":
+                    receipt = profile_proposals.proposals_dir(tmp_path) / f"{proposal_id}.json"
+                else:
+                    (receipt,) = (tmp_path / "profile-transactions").glob(f"{proposal_id}-*.json")
+                row = json.loads(receipt.read_bytes())
+                if case == "rebased":
+                    row["applied"]["rebased"] = True
+                else:
+                    row["before"] = row["after"]
+                receipt.write_text(json.dumps(row))
+    finally:
+        await editor.dispose()
+
+    resumed, stream = _session_with_stored_attachment(
+        tmp_path, team=team.name, scoped_profiles=True
+    )
+    try:
+        if case in {"two-proposals", "rebased", "unapproved", "malformed"}:
+            assert not resumed.active_team_name and resumed.attachment_restore_notice
+            with pytest.raises(AttachmentUnavailable):
+                await _send_continuity(
+                    resumed, tmp_path, "The chain did not prove the old ceiling."
+                )
+            assert not stream.requests and json.loads(binding.read_bytes())[move_team.KEY] == bound
+        else:
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+            await resumed.prompt("Follow the approved chain without manual reattachment.")
+            assert final in stream.requests[0].model_dump_json()
+            after = json.loads(binding.read_bytes())[move_team.KEY]
+            assert bound["manager"]["digest"] != after["manager"]["digest"]
+            assert bound["manager"] == {**after["manager"], "digest": bound["manager"]["digest"]}
     finally:
         await resumed.dispose()
 

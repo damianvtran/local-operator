@@ -51,6 +51,7 @@ import logging
 import re
 import stat
 import time
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
 
@@ -369,9 +370,11 @@ def instruction_receipt_generation(root: Path) -> tuple[int, ...] | None:
     return tuple(generation) if generation else None
 
 
-def desktop_prose_binding(before: Any, after: Any) -> dict[str, Any] | None:
-    """Seal only exact prose changes from the authenticated Desktop writer."""
-    return _agent_prose_binding(before, after, actor="desktop")
+def user_editor_prose_binding(
+    before: Any, after: Any, *, actor: Literal["desktop", "tui"]
+) -> dict[str, Any] | None:
+    """Seal only exact prose changes from a trusted user editor."""
+    return _agent_prose_binding(before, after, actor=actor)
 
 
 def account_prose_actor(origin: str | None, session_id: str) -> str | None:
@@ -439,20 +442,25 @@ def _regular_receipt(path: Path) -> dict[str, Any] | None:
 
 
 class LocalRoleProseReceipts:
-    """Exact local Desktop and account-save evidence, never authority to replay.
+    """Exact local prose evidence, never authority to replay a profile.
 
     Build the index once for the restore, even when several roster roles have
     changed. Only edges reachable from each current canonical image are used.
     """
 
-    def __init__(self, root: Path, *, account_saves: bool = True) -> None:
+    def __init__(self, root: Path, *, desktop_only: bool = False) -> None:
         self.root = root
         self.transactions = root / "profile-transactions"
         self.incoming: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._actions: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] | None = None
+        self._proposals: dict[str, list[tuple[str, dict[str, Any]]]] | None = None
         if self.transactions.is_symlink():
             return
-        families = ("desktop-instructions", "save") if account_saves else ("desktop-instructions",)
+        families = (
+            ("desktop-instructions",)
+            if desktop_only
+            else ("desktop-instructions", "tui-prose", "save")
+        )
         for family in families:
             for path in self.transactions.glob(f"{family}-*.json"):
                 if family == "save" and not re.fullmatch(r"save-[a-f0-9]{32}", path.stem):
@@ -488,42 +496,85 @@ class LocalRoleProseReceipts:
             for name, binding in self._actions.get((commitment(current), commitment(prior)), ())
         )
 
-    def preimages(self, current: dict[str, Any] | None) -> Iterable[tuple[str, str]]:
-        """Walk completed saves back from the exact image, across trusted writer families."""
+    def _save_preimages(self, token: str, image: dict[str, Any]) -> Iterable[dict[str, Any]]:
+        for family, row in self.incoming.get(token, ()):
+            before = row.get("before_image")
+            if not isinstance(before, dict) or row.get("before") != commitment(before):
+                continue
+            binding = row.get("binding")
+            if family in {"desktop-instructions", "tui-prose"}:
+                exact = user_editor_prose_binding(
+                    before, image, actor="desktop" if family == "desktop-instructions" else "tui"
+                )
+                if exact is None or exact != binding:
+                    continue
+            elif "binding" in row:
+                actor = binding.get("actor") if isinstance(binding, dict) else None
+                if not isinstance(actor, str):
+                    continue
+                exact = account_prose_binding(before, image, actor=actor)
+                if exact is None or exact != binding:
+                    continue
+            elif account_prose_binding(
+                before, image, actor="local-agent"
+            ) is None or not self._legacy_account_save(before, image):
+                continue
+            yield before
+
+    def _proposal_preimages(self, image: dict[str, Any]) -> Iterable[dict[str, Any]]:
+        from local_operator.profile_approval import project_agent_image
+
+        if self._proposals is None:
+            self._proposals = {}
+            directory = proposals_dir(self.root)
+            if not directory.is_symlink() and not self.transactions.is_symlink():
+                for path in directory.glob("pp_*.json"):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    row = _read(path)
+                    after = row.get("after_commitment") if row else None
+                    if (
+                        row is not None
+                        and row.get("state") == STATE_ACCEPTED
+                        and isinstance(after, str)
+                    ):
+                        self._proposals.setdefault(after, []).append((path.stem, row))
+        projected = project_agent_image(image["row"], image["instructions"])
+        token = commitment(projected)
+        for instructions in _approved_instruction_preimages(
+            self.root, projected, token, self._proposals.get(token, ())
+        ):
+            # The approved projection differs ONLY in instructions. Lift that
+            # one field onto this exact raw row, never onto another store read.
+            yield {**image, "instructions": instructions}
+
+    def preimages(
+        self, current: dict[str, Any] | None, *, include_proposals: bool = False
+    ) -> Iterable[tuple[str, str]]:
+        """Walk exact saves, optionally allowing one human approval on each path."""
         if current is None:
             return
         current_token = commitment(current)
-        pending = [(current_token, current)]
-        seen = {current_token}
+        # Text can recur. The same image may have two routes back to it, of
+        # which only the one not already using a proposal can take another.
+        pending = [(current_token, current, include_proposals)]
+        seen = {(current_token, include_proposals)}
         while pending:
-            token, image = pending.pop()
-            for family, row in self.incoming.get(token, ()):
-                before = row.get("before_image")
-                if not isinstance(before, dict):
-                    continue
+            token, image, can_use_proposal = pending.pop()
+            edges: Iterable[tuple[dict[str, Any], bool]] = (
+                (before, can_use_proposal) for before in self._save_preimages(token, image)
+            )
+            if can_use_proposal:
+                edges = chain(
+                    edges, ((before, False) for before in self._proposal_preimages(image))
+                )
+            for before, budget in edges:
                 predecessor = commitment(before)
-                if row.get("before") != predecessor or predecessor in seen:
+                state = (predecessor, budget)
+                if state in seen:
                     continue
-                binding = row.get("binding")
-                if family == "desktop-instructions":
-                    exact = desktop_prose_binding(before, image)
-                    if exact is None or exact != binding:
-                        continue
-                elif "binding" in row:
-                    actor = binding.get("actor") if isinstance(binding, dict) else None
-                    if not isinstance(actor, str):
-                        continue
-                    exact = account_prose_binding(before, image, actor=actor)
-                    if exact is None or exact != binding:
-                        continue
-                elif account_prose_binding(
-                    before, image, actor="local-agent"
-                ) is None or not self._legacy_account_save(before, image):
-                    continue
-                # The same image can recur in a legitimate chain (e.g. an editor
-                # puts the earlier prompt back). It only needs to be visited once.
-                seen.add(predecessor)
-                pending.append((predecessor, before))
+                seen.add(state)
+                pending.append((predecessor, before, budget))
                 yield before["instructions"], before["row"]["description"]
 
 
@@ -601,10 +652,15 @@ def desktop_prose_preimages(
     root: Path, current: dict[str, Any] | None
 ) -> Iterable[tuple[str, str]]:
     """Walk only Desktop saves (including pre-description-proof receipts)."""
-    return LocalRoleProseReceipts(root, account_saves=False).preimages(current)
+    return LocalRoleProseReceipts(root, desktop_only=True).preimages(current)
 
 
-def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Iterable[str]:
+def _approved_instruction_preimages(
+    root: Path,
+    current: dict[str, Any],
+    current_token: str,
+    candidates: Iterable[tuple[str, dict[str, Any]]],
+) -> Iterable[str]:
     """Read direct, human-approved local instruction edges ending at this image.
 
     Do not use ``get``/``list_proposals`` here: those can import legacy records.
@@ -612,24 +668,14 @@ def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Itera
     independently ties both commitments to that decision on this device. This
     is evidence for continuation, never permission to write or replay a profile.
     """
-    proposals = proposals_dir(root)
     transactions = root / "profile-transactions"
-    if proposals.is_symlink() or transactions.is_symlink():
-        return
-    current_token = commitment(current)
-    for path in proposals.glob("pp_*.json"):
-        if path.is_symlink() or not path.is_file():
-            continue
-        row = _read(path)
+    for stem, row in candidates:
         if (
-            row is None
-            or row.get("state") != STATE_ACCEPTED
-            or row.get("kind") != "agent"
+            row.get("kind") != "agent"
             or row.get("operation") != "update"
             or row.get("target_id") != current["id"]
             or row.get("name") != current["name"]
             or row.get("fields") != ["instructions"]
-            or row.get("after_commitment") != current_token
             or row.get("after") != current
         ):
             continue
@@ -657,7 +703,7 @@ def approved_instruction_preimages(root: Path, current: dict[str, Any]) -> Itera
         if (
             not isinstance(proposal_id, str)
             or row.get("base_commitment") != before_token
-            or proposal_id != path.stem
+            or proposal_id != stem
         ):
             continue
         try:

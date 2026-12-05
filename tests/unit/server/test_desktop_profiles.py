@@ -498,7 +498,17 @@ async def test_desktop_prompt_edit_proves_a_cold_team_continuation(api):
 
 
 @pytest.mark.parametrize(
-    "case", ["intact", "missing", "modified", "autonomous", "unattributed", "widened-peer"]
+    "case",
+    [
+        "intact",
+        "missing",
+        "modified",
+        "autonomous",
+        "unattributed",
+        "widened-peer",
+        "proposal-first",
+        "proposal-last",
+    ],
 )
 @pytest.mark.parametrize("change_prompt", [False, True], ids=["description", "both"])
 async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, change_prompt):
@@ -552,7 +562,8 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
     path = "/v1/desktop/profiles/chain-lead"
     revision = (await client.get(path)).json()["result"]["definition_revision"]
     middle = "Intermediate briefing."
-    if case == "autonomous":
+
+    def apply_instruction_proposal(text: str, actor: str) -> None:
         before = profile_approval.snapshot(root, "agent", lead.id)
         assert before is not None
         proposal = profile_proposals.file(
@@ -562,10 +573,15 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
             target_id=lead.id,
             name=lead.name,
             before=before,
-            after={**before, "instructions": middle},
+            after={**before, "instructions": text},
             session_id="test-owner",
         )
-        profile_proposals.apply(root, proposal["id"], actor="agent:test-owner")
+        profile_proposals.apply(root, proposal["id"], actor=actor)
+
+    if case in {"autonomous", "proposal-first"}:
+        apply_instruction_proposal(
+            middle, "desktop" if case == "proposal-first" else "agent:test-owner"
+        )
     elif case == "unattributed":
         # Keep the original instructions: a valid later receipt must still
         # prove the actual historical description, not just a matching prompt.
@@ -600,14 +616,20 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
     assert saved.status_code == 200, saved.text
     final = await client.patch(path, json=mutation(description="Current routing text."))
     assert final.status_code == 200, final.text
+    expected_instructions = payload.get("instructions", middle)
+    if case == "proposal-last":
+        expected_instructions = "Accepted after the Desktop saves."
+        apply_instruction_proposal(expected_instructions, "desktop")
     current = agent_image(agents, lead.name)
     assert current == {
         "row": {**original["row"], "description": "Current routing text."},
-        "instructions": payload.get("instructions", middle),
+        "instructions": expected_instructions,
     }
     resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
     try:
-        if case == "intact" or (case == "widened-peer" and change_prompt):
+        if case in {"intact", "proposal-first", "proposal-last"} or (
+            case == "widened-peer" and change_prompt
+        ):
             assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
             assert resumed.session_id == owner.session_id
             assert binding.read_bytes() != saved_binding
@@ -630,7 +652,7 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
             assert any(
                 "[session-state]" in state
                 and "## Team" in state
-                and payload.get("instructions", middle) in state
+                and expected_instructions in state
                 and "Original chain briefing." not in state
                 for state in states
             )
@@ -684,18 +706,17 @@ async def test_desktop_receipt_cannot_authorize_a_different_already_resolved_pro
         return "published"
 
     comparisons = []
-    original = profile_proposals.approved_instruction_preimages
+    original = profile_proposals.LocalRoleProseReceipts.preimages
 
-    def interleave(root, image):
-        # The proposal-format image already describes the unapproved snapshot.
-        # Try switching the store to the genuinely approved alternate image
-        # before the continuation can begin checking Desktop evidence.
+    def interleave(receipts, image, *, include_proposals=False):
+        # The canonical image already describes the unapproved snapshot. Try
+        # switching to the approved alternate before traversing any proofs.
         assert image["instructions"] == unapproved
         with ThreadPoolExecutor(max_workers=1) as executor:
             comparisons.append(executor.submit(compete_for_definition_write).result(timeout=5))
-        return original(root, image)
+        return original(receipts, image, include_proposals=include_proposals)
 
-    monkeypatch.setattr(profile_proposals, "approved_instruction_preimages", interleave)
+    monkeypatch.setattr(profile_proposals.LocalRoleProseReceipts, "preimages", interleave)
     resumed, _ = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
     try:
         assert not resumed.active_team_name and resumed.attachment_restore_notice
