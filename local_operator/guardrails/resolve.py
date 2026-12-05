@@ -1175,6 +1175,7 @@ class Target:
     #: ``find ROOT <selecting predicate> -delete``: removes a SUBSET of ROOT's
     #: descendants, so ROOT is ranked only against CRITICAL ancestry (R6).
     selected: bool = False
+    recursive_delete: bool = False
     #: The opaque part is a fresh ``$(mktemp …)`` entry (R6).
     temp: bool = False
     #: A ``..`` follows an unknowable component: the real target is somewhere
@@ -5494,6 +5495,11 @@ class _Walker:
             for w in operands:
                 before = len(self.result.targets)
                 self._add(w, "delete", name)
+                if name in ("rm", "grm") and (
+                    _has_short(_flags, "r") or _has_short(_flags, "R") or "--recursive" in _flags
+                ):
+                    for target in self.result.targets[before:]:
+                        target.recursive_delete = True
                 if record_case_targets and w.text:
                     for target in self.result.targets[before:]:
                         # Recording can mark a literal spelling opaque (e.g. a

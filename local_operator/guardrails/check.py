@@ -333,9 +333,11 @@ class CallContext:
     forge_auth: Callable[[], Mapping[str, str]] | None = None
     # Only concrete foreign dirty eval targets enter the existing delete gate.
     eval_delete_paths: tuple[str, ...] = ()
+    eval_cwd_unverified: bool = False
     # Private witness for the real tool executor, never part of a guard
     # result, judge prompt, preview, or transcript.
     removal_paths: dict[str, bool] | None = field(default=None, repr=False, compare=False)
+    recursive_removals: set[str] | None = field(default=None, repr=False, compare=False)
 
 
 #: How far a refusal reaches, appended to every refusal text. Model-facing
@@ -2556,16 +2558,21 @@ async def _dangerous_delete(
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
-    from local_operator.guardrails.removals import CANDIDATES
+    from local_operator.guardrails.removals import CANDIDATES, RECURSIVE
 
     resolved_removals: dict[str, bool] | None = {} if ctx.removal_paths is not None else None
+    recursive: set[str] = set()
     token = CANDIDATES.set(resolved_removals)
+    recursive_token = RECURSIVE.set(recursive if resolved_removals is not None else None)
     try:
         verdict = classify_bash(
             command, cwd=ctx.cwd, env=ctx.env, scratchpad=ctx.scratchpad, session_id=ctx.session_id
         )
     finally:
+        RECURSIVE.reset(recursive_token)
         CANDIDATES.reset(token)
+    if ctx.recursive_removals is not None:
+        ctx.recursive_removals.update(path for path in recursive if _safe_text(path) == path)
     if ctx.removal_paths is not None and resolved_removals is not None:
         for path, worktree in resolved_removals.items():
             # Never use a masked spelling as an identity or persist the raw
@@ -2573,6 +2580,71 @@ async def _dangerous_delete(
             if _safe_text(path) == path:
                 ctx.removal_paths[path] = worktree
     return await _decide_delete(command, verdict, ctx, settings, judge, rule, forked_judge)
+
+
+def eval_delete_ranking(paths: Sequence[str], session_id: str) -> tuple[str, ...]:
+    """Foreign literal targets needing review, independently of audit availability."""
+    from functools import partial
+
+    from local_operator.guardrails import provenance as prov
+    from local_operator.guardrails.classify import (
+        _REACH_LOOKUP_BUDGET_S,
+        _bounded_lookups,
+    )
+    from local_operator.guardrails.removals import change_flags, is_linked_worktree
+
+    reached = prov.linked_worktrees_reached(paths) or ()
+    # Even when the bounded ancestor scan cannot finish, check exact roots.
+    roots = set(reached)
+    for path in paths:
+        if os.path.islink(path):
+            continue
+        real = os.path.realpath(path)
+        if real not in roots and is_linked_worktree(real):
+            roots.add(real)
+    foreign = sorted(
+        root
+        for root in roots
+        if any(c != session_id for c in prov.recorded_creators(root, worktree_generation=True))
+    )
+    looked = _bounded_lookups(
+        {root: partial(change_flags, root) for root in foreign},
+        time.monotonic() + _REACH_LOOKUP_BUDGET_S,
+    )
+    # A failed or budget-expired status read is NOT a clean bill for a known
+    # foreign tree. Unlike the audit snapshot, no count cap admits a path.
+    return tuple(root for root in foreign if looked.get(root) != (False, False))
+
+
+def eval_delete_verdict(paths: Sequence[str]) -> Verdict:
+    from local_operator.guardrails.classify import RankedTarget
+    from local_operator.guardrails.resolve import Target
+
+    return Verdict(
+        risk=Risk.HIGH,
+        targets=[
+            RankedTarget(
+                Target(path=path, op="delete", program="shutil.rmtree"),
+                Risk.HIGH,
+                "foreign worktree with tracked or untracked changes, or unreadable Git status",
+            )
+            for path in paths
+        ],
+    )
+
+
+def eval_cwd_refusal() -> GuardOutcome:
+    return GuardOutcome(
+        blocked=True,
+        rule=DANGEROUS_DELETE_RULE,
+        risk="high",
+        destructive=True,
+        text=review_text(
+            DANGEROUS_DELETE_RULE,
+            "the Python worker's current directory could not be verified; use an absolute path",
+            "shutil.rmtree (relative path)",
+        ),
+    )
 
 
 async def _decide_delete(
@@ -3006,21 +3078,11 @@ async def _check_tool_call(
         outcome = await _dangerous_delete(args, ctx, settings, judge, builtin, forked_judge)
         if outcome is not None and outcome.blocked:
             return outcome
+    elif tool_name == "eval" and ctx.eval_cwd_unverified:
+        _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, "shutil.rmtree (relative path)")
+        return eval_cwd_refusal()
     elif tool_name == "eval" and ctx.eval_delete_paths:
-        from local_operator.guardrails.classify import RankedTarget
-        from local_operator.guardrails.resolve import Target
-
-        verdict = Verdict(
-            risk=Risk.HIGH,
-            targets=[
-                RankedTarget(
-                    Target(path=path, op="delete", program="shutil.rmtree"),
-                    Risk.HIGH,
-                    "foreign worktree with tracked or untracked changes",
-                )
-                for path in ctx.eval_delete_paths
-            ],
-        )
+        verdict = eval_delete_verdict(ctx.eval_delete_paths)
         # Judge the exact effect, not the Python source. The established
         # delete brief still applies its normal evidence and consent rules.
         outcome = await _decide_delete(

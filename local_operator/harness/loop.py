@@ -1455,7 +1455,8 @@ class _PlannedCall:
     # An empty tuple is a valid declaration of no exclusive resources.
     resources: tuple[str, ...] | None = None
     removal_paths: dict[str, bool] = field(default_factory=dict, repr=False)
-    eval_removals: tuple[Observation, ...] = field(default=(), repr=False)
+    recursive_removals: set[str] = field(default_factory=set, repr=False)
+    eval_removal_cwd: tuple[str, str, float] | None = field(default=None, repr=False)
 
 
 #: Appended to a bash TIMEOUT whose command the guardrail classified as
@@ -1510,28 +1511,22 @@ def _commit_guard_creations(pending: Any, tool_context: Any) -> None:
         logger.debug("guardrail creation record failed", exc_info=True)
 
 
-def _plan_guard_removals(item: _PlannedCall, tool_context: ToolContext) -> tuple[Observation, ...]:
+def _plan_guard_removals(item: _PlannedCall) -> tuple[Observation, ...]:
     try:
-        from local_operator.guardrails.removals import python_removals, snapshot
+        from local_operator.guardrails.removals import snapshot
 
-        paths = item.removal_paths
-        if item.call.name == "eval" and isinstance(code := item.args.get("code"), str):
-            # A persistent kernel can retain an earlier chdir, so its
-            # relative literals have no host-side ground truth.
-            cwd = tool_context.cwd if item.args.get("background") is True else None
-            from local_operator.guardrails.provenance import linked_worktrees_reached
-
-            paths = dict.fromkeys(python_removals(code, cwd), False)
-            if paths:
-                paths.update(dict.fromkeys(linked_worktrees_reached(paths) or (), True))
-        return snapshot(paths)
+        return snapshot(item.removal_paths, item.recursive_removals)
     except Exception:  # noqa: BLE001 — audit failure does not change the guard's verdict
         logger.warning("removal audit snapshot unavailable", exc_info=True)
         return ()
 
 
 def _commit_guard_removals(
-    pending: tuple[Observation, ...], item: _PlannedCall, ctx: ToolContext, guard: Any
+    token: str | None,
+    pending: tuple[Observation, ...],
+    item: _PlannedCall,
+    ctx: ToolContext,
+    guard: Any,
 ) -> None:
     try:
         from local_operator.guardrails.removals import commit
@@ -1539,6 +1534,7 @@ def _commit_guard_removals(
 
         label = ctx.job_label
         commit(
+            token,
             pending,
             source=item.call.name,
             guard_decision=(
@@ -7017,26 +7013,15 @@ class AgentLoop:
                 )
             pending_creations = _plan_guard_creations(tool.name, item.args, execution_context)
             pending_removals = (
-                item.eval_removals
-                if tool.name == "eval"
-                else (
-                    await asyncio.to_thread(_plan_guard_removals, item, execution_context)
-                    if item.removal_paths
-                    else ()
-                )
+                await asyncio.to_thread(_plan_guard_removals, item) if item.removal_paths else ()
             )
             from local_operator.guardrails.removals import (
                 CURRENT_SETTLEMENT,
                 Settlement,
+                claim,
             )
 
-            removal = (
-                Settlement(
-                    lambda: _commit_guard_removals(pending_removals, item, execution_context, guard)
-                )
-                if pending_removals
-                else None
-            )
+            removal = None
             from local_operator.session.file_provenance import EXECUTION_SOURCE
 
             native_source = {
@@ -7078,7 +7063,19 @@ class AgentLoop:
             epoch_token = CURRENT_INPUT_EPOCH.set(
                 config.input_epoch() if config.input_epoch is not None else InputEpoch()
             )
+            # Claim only at the last host boundary, after approval and hooks.
+            if pending_removals and (receipt := claim(pending_removals)) is not None:
+                removal = Settlement(
+                    lambda: _commit_guard_removals(
+                        receipt, pending_removals, item, execution_context, guard
+                    )
+                )
             removal_token = CURRENT_SETTLEMENT.set(removal)
+            cwd_token = None
+            if item.eval_removal_cwd is not None:
+                from local_operator.tools.eval import REMOVAL_CWD
+
+                cwd_token = REMOVAL_CWD.set(item.eval_removal_cwd)
             try:
                 from local_operator.guard import _trace_recorder as _guard_tr
                 from local_operator.guard import decisions as _guard_dec
@@ -7092,6 +7089,10 @@ class AgentLoop:
                         call.id, item.args, signal, on_update, execution_context
                     )
             finally:
+                if cwd_token is not None:
+                    from local_operator.tools.eval import REMOVAL_CWD
+
+                    REMOVAL_CWD.reset(cwd_token)
                 CURRENT_SETTLEMENT.reset(removal_token)
                 # A nonzero exit can still remove some operands. An actual
                 # background job takes custody and settles after it stops.
@@ -8138,7 +8139,12 @@ class AgentLoop:
             from local_operator.scratchpad import scratchpad_dir_of
 
             scratchpad = scratchpad_dir_of(tool_context)
+        eval_literals: list[str] = []
         try:
+            if tool.name == "eval" and isinstance(code := item.args.get("code"), str):
+                from local_operator.guardrails.removals import python_literals
+
+                eval_literals = python_literals(code)
             authorised = (
                 config.guard_override_authorised()
                 if config.guard_override_authorised is not None
@@ -8167,17 +8173,32 @@ class AgentLoop:
             if tool.name != "bash":
                 hits = self._policy_hits(tool.name, item.args, cwd, settings, scratchpad)
             eval_delete_paths: tuple[str, ...] = ()
-            if tool.name == "eval" and tool_context is not None:
-                item.eval_removals = await asyncio.to_thread(
-                    _plan_guard_removals, item, tool_context
-                )
-                eval_delete_paths = tuple(
-                    obs.path
-                    for obs in item.eval_removals
-                    if obs.creating_owner
-                    and obs.creating_owner != session_id
-                    and (obs.dirty or obs.untracked)
-                )
+            eval_cwd_unverified = False
+            if eval_literals:
+                from local_operator.guardrails import provenance
+                from local_operator.tools.eval import removal_cwd
+
+                if any(not os.path.isabs(path) for path in eval_literals):
+                    item.eval_removal_cwd = await asyncio.to_thread(
+                        removal_cwd, tool_context, background=item.args.get("background") is True
+                    )
+                    eval_cwd_unverified = item.eval_removal_cwd is None or "chdir" in str(
+                        item.args.get("code", "")
+                    )
+                if not eval_cwd_unverified:
+                    eval_cwd = item.eval_removal_cwd[0] if item.eval_removal_cwd else cwd
+                    paths = [os.path.join(eval_cwd, path) for path in eval_literals]
+                    eval_delete_paths = await asyncio.to_thread(
+                        guard_check.eval_delete_ranking, paths, session_id
+                    )
+                    item.removal_paths.update(dict.fromkeys(paths, False))
+                    item.removal_paths.update(
+                        dict.fromkeys(
+                            await asyncio.to_thread(provenance.linked_worktrees_reached, paths)
+                            or (),
+                            True,
+                        )
+                    )
             operator = None
             # ``operator_brief`` scans up to 400 history rows: bash needs it for
             # every call, a file/setting/eval call only when it touches the
@@ -8205,7 +8226,9 @@ class AgentLoop:
                 operator=operator,
                 messages=context.messages if tool.name == "bash" else None,
                 eval_delete_paths=eval_delete_paths,
+                eval_cwd_unverified=eval_cwd_unverified,
                 removal_paths=item.removal_paths if tool.name == "bash" else None,
+                recursive_removals=item.recursive_removals if tool.name == "bash" else None,
                 forge_auth=forge_auth,
             )
             return await guard_check.check_tool_call(
@@ -8220,7 +8243,7 @@ class AgentLoop:
             raise
         except Exception:
             logger.error("guardrail checkpoint raised for %s", tool.name, exc_info=True)
-            if tool.name != "bash":
+            if tool.name != "bash" and not eval_literals:
                 # Narrow on purpose: only a call that edits the guard's own
                 # policy, reaches for Radient Guard key material or a Guard
                 # consent route (guard-credential is pure and needs no setup,

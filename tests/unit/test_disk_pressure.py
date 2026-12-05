@@ -743,10 +743,10 @@ def test_receipt_is_written_before_the_first_removal(fx: Fx, monkeypatch: Any) -
     seen: list[dict[str, Any]] = []
     real = dp.remove_worktree
 
-    def spy(item: dp.Item) -> str | None:
+    def spy(item: dp.Item, *, config_root: Path | None = None) -> str | None:
         files = list((fx.cfg / dp.RECEIPT_DIRNAME).glob("*.json"))
         seen.append(json.loads(files[0].read_text()))
-        return real(item)
+        return real(item, config_root=config_root)
 
     monkeypatch.setattr(dp, "remove_worktree", spy)
     dp.apply(plan_for(fx), fx.cfg, confirmation=dp.CONFIRMATION_TYPED)
@@ -986,10 +986,11 @@ def test_refused_category_outranks_an_item_failure(fx: Fx, monkeypatch: pytest.M
     """R1-5: exit 2 (refusal) is not masked by exit 1 (an item failed)."""
     wt = fx.worktree("failing")
     fx.idle(wt)
-    monkeypatch.setattr(dp, "remove_worktree", lambda item: "git refused")
+    monkeypatch.setattr(dp, "remove_worktree", lambda item, **_kw: "git refused")
     sel = dp.Selection(repos=(str(fx.primary), str(fx.root / "not-a-repo")))
     result = dp.apply(dp.plan(sel, fx.cfg), fx.cfg, confirmation=dp.CONFIRMATION_TYPED)
     assert result.payload["status"] == "partial" and result.exit_code == 2
+    assert any(item["detail"] == "git refused" for item in result.payload["items"])
 
 
 @pytest.mark.parametrize("json_mode", [False, True])

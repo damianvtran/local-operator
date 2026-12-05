@@ -1975,6 +1975,8 @@ def test_a_stale_bundle_lock_does_not_block_the_next_pass(root: Path) -> None:
 
 
 def test_a_merged_clean_linked_worktree_is_removed_not_bundled(root: Path) -> None:
+    from local_operator.guardrails.removals import history
+
     pad = _kept_pad(root, "wtpad")
     owner = _worktree_owner(root, "owner1")
     tree = _linked_worktree(owner, pad / "lo-before")
@@ -1991,6 +1993,9 @@ def test_a_merged_clean_linked_worktree_is_removed_not_bundled(root: Path) -> No
         pad / "reap-rescue-lo-before.bundle"
     ).exists(), "a worktree's objects are the shared store's; nothing is bundled"
     assert list(pad.iterdir()) == [], "no bundle, no leftovers"
+    (receipt,) = history(tree, state_root=root)
+    assert receipt["source"] == "session_cleanup" and receipt["guard_decision"] == "allow:policy"
+    assert receipt["dirty"] is receipt["untracked"] is False
 
 
 def test_a_worktree_copy_whose_pointer_escapes_is_kept(root: Path) -> None:

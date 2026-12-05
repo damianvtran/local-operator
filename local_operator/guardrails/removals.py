@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 import stat
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 # The collector exists only while the live checkpoint classifies this call.
 # Previews/judges don't observe removals. Booleans mark proven worktree roots.
 CANDIDATES: ContextVar[dict[str, bool] | None] = ContextVar("removal_candidates", default=None)
+RECURSIVE: ContextVar[set[str] | None] = ContextVar("recursive_removal_paths", default=None)
 
 
 @dataclass
@@ -53,6 +55,7 @@ def capture_targets(
         return
     from local_operator.guardrails.classify import _expand_glob
 
+    recursive = RECURSIVE.get()
     for target in targets:
         if (
             target.op != "delete"
@@ -68,10 +71,13 @@ def capture_targets(
             continue
         if target.pattern is not None:
             matches = _expand_glob(target.pattern, globstar=globstar)
-            for path, _ in matches or ():
-                candidates.setdefault(path, False)
+            paths = [path for path, _ in matches or ()]
         else:
-            candidates.setdefault(target.raw_path or target.path, target.worktree_remove)
+            paths = [target.raw_path or target.path]
+        for path in paths:
+            candidates.setdefault(path, target.worktree_remove)
+            if recursive is not None and target.recursive_delete:
+                recursive.add(path)
     for path in python_paths:
         candidates.setdefault(path, False)
     if python_paths:
@@ -85,6 +91,14 @@ def python_removals(code: str, cwd: str | None) -> list[str]:
     untaken branches are harmless candidates: only a disappearing directory
     is recorded. Relative literals inside code that changes cwd are skipped.
     """
+    return [
+        path if os.path.isabs(path) else os.path.join(cwd or "", path)
+        for path in python_literals(code)
+        if os.path.isabs(path) or (cwd is not None and "chdir" not in code)
+    ]
+
+
+def python_literals(code: str) -> list[str]:
     if "rmtree" not in code:
         return []
     try:
@@ -125,11 +139,7 @@ def python_removals(code: str, cwd: str | None) -> list[str]:
             or "\0" in arg.value
         ):
             continue
-        value = arg.value
-        if os.path.isabs(value):
-            paths.append(value)
-        elif cwd and "chdir" not in code:
-            paths.append(os.path.join(cwd, value))
+        paths.append(arg.value)
     return paths
 
 
@@ -138,7 +148,12 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS removed (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL, removed_at TEXT NOT NULL,
     acting_session TEXT, subagent_label TEXT, creating_owner TEXT,
     dirty INTEGER, untracked INTEGER, guard_decision TEXT NOT NULL,
-    source TEXT NOT NULL
+    source TEXT NOT NULL, claim_group TEXT NOT NULL UNIQUE
+)"""
+_CLAIMS_SCHEMA = """CREATE TABLE IF NOT EXISTS removal_claims (
+    token TEXT NOT NULL, path TEXT NOT NULL, dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL, birth INTEGER NOT NULL, claim_group TEXT NOT NULL,
+    ambiguous INTEGER NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY (token, path)
 )"""
 
 
@@ -149,15 +164,57 @@ class Observation:
     dirty: bool | None
     untracked: bool | None
     is_worktree: bool
+    generation: tuple[int, int, int]
+
+
+def _generation(st: os.stat_result) -> tuple[int, int, int]:
+    return st.st_dev, st.st_ino, prov.creation_stamp(st)
 
 
 def _path(state_root: Path | None) -> Path:
     return prov.ledger_path(state_root).with_name(FILENAME)
 
 
-def snapshot(paths: dict[str, bool]) -> tuple[Observation, ...]:
-    from local_operator.guardrails.classify import _MAX_OWN_CHECKED
+def is_linked_worktree(path: str) -> bool:
+    if not os.path.isfile(os.path.join(path, ".git")):
+        return False
+    common = prov._common_dir(path)
+    return common is not None and path in prov._registered_worktrees(common)
 
+
+def change_flags(path: str) -> tuple[bool | None, bool | None]:
+    # Porcelain -z keeps a rename's extra filename out of the status parser.
+    status = prov._git(["status", "--porcelain=v1", "-z", "--untracked-files=normal"], path)
+    if status is None:
+        return None, None
+    dirty = untracked = False
+    entries = iter(status.split("\0"))
+    for entry in entries:
+        if entry.startswith("?? "):
+            untracked = True
+        elif len(entry) > 2 and entry[2] == " ":
+            dirty = True
+            if "R" in entry[:2] or "C" in entry[:2]:
+                next(entries, None)
+    return dirty, untracked
+
+
+def snapshot(paths: dict[str, bool], recursive: Iterable[str] = ()) -> tuple[Observation, ...]:
+    from local_operator.guardrails.classify import _GLOB_CAP, _MAX_OWN_CHECKED
+    from local_operator.secrets.runtime import scrub
+
+    roots = {
+        os.path.realpath(p)
+        for p in recursive
+        if os.path.isdir(p)
+        and (not os.path.islink(p) or p.endswith(os.sep))
+        and scrub(p) == p
+        and scrub(os.path.realpath(p)) == os.path.realpath(p)
+    }
+    # Same breadth as the existing glob cap. Only read row keys in each
+    # explicit root's index range; do not walk the directory or the ledger.
+    top = sorted(p for p in roots if not any(str(q) in roots for q in Path(p).parents))
+    paths = {**dict.fromkeys(prov.recorded_descendant_paths(top, limit=_GLOB_CAP), False), **paths}
     observations: dict[str, Observation] = {}
     worktrees = 0
     for path, worktree in paths.items():
@@ -183,7 +240,8 @@ def observe(
 
     try:
         path = os.fspath(path)
-        if not stat.S_ISDIR(os.lstat(path).st_mode):
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
             return None
         real = os.path.realpath(path)
     except (OSError, ValueError):
@@ -195,34 +253,19 @@ def observe(
     # the family. The actual creating session is `creator`, not one of those
     # aliases. Require an exact, current-generation match, never an ancestor's
     # record or an old row for a now-reused path.
-    creators = prov.recorded_creators(real, state_root=state_root)
-
-    if not worktree and os.path.isfile(os.path.join(real, ".git")):
-        # Unlike an ancestor reach query, this lookup starts at the exact
-        # candidate. Its own common-dir registration must name this root.
-        common = prov._common_dir(real)
-        worktree = common is not None and real in prov._registered_worktrees(common)
+    worktree = worktree or is_linked_worktree(real)
+    creators = prov.recorded_creators(real, state_root=state_root, worktree_generation=worktree)
     sessions = os.path.realpath(prov.ledger_path(state_root).parent.parent / "sessions")
     if not (worktree or session_directory or creators or real.startswith(sessions + os.sep)):
         return None
-    dirty = untracked = None
-    if worktree and read_git:
-        # Porcelain v1 -z preserves newline/space names. A changed tracked
-        # record and an untracked record are separate facts; renames may
-        # carry a second filename and must not be parsed as a status record.
-        status = prov._git(["status", "--porcelain=v1", "-z", "--untracked-files=normal"], real)
-        if status is not None:
-            dirty = untracked = False
-            entries = iter(status.split("\0"))
-            for entry in entries:
-                if entry.startswith("?? "):
-                    untracked = True
-                elif len(entry) > 2 and entry[2] == " ":
-                    dirty = True
-                    if "R" in entry[:2] or "C" in entry[:2]:
-                        next(entries, None)
+    dirty, untracked = change_flags(real) if worktree and read_git else (None, None)
     return Observation(
-        real, creators[0] if len(creators) == 1 else None, dirty, untracked, worktree
+        real,
+        creators[0] if len(creators) == 1 else None,
+        dirty,
+        untracked,
+        worktree,
+        _generation(st),
     )
 
 
@@ -236,7 +279,85 @@ def _absent(path: str | Path) -> bool:
     return False
 
 
+def _open_audit(state_root: Path | None) -> sqlite3.Connection:
+    db = _path(state_root)
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db, timeout=prov._DB_TIMEOUT_S)
+    try:
+        conn.execute(_SCHEMA)
+        conn.execute(_CLAIMS_SCHEMA)
+        conn.execute("CREATE INDEX IF NOT EXISTS removed_path ON removed(path)")
+        conn.execute("CREATE INDEX IF NOT EXISTS removal_claim_path ON removal_claims(path)")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _pid_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def claim(observations: Iterable[Observation], *, state_root: Path | None = None) -> str | None:
+    """Register the contender immediately before the executor can mutate a path.
+
+    Recheck existence in the writer transaction: a late no-op must not join a
+    settled removal or create another receipt. On Linux root ctime may move
+    during a recursive deletion; an already active same-inode claim is then
+    ambiguous rather than being split into two apparently independent removals.
+    """
+    token = uuid.uuid4().hex
+    try:
+        with closing(_open_audit(state_root)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for obs in observations:
+                try:
+                    current = os.lstat(obs.path)
+                except OSError:
+                    continue
+                if _generation(current) != obs.generation or not stat.S_ISDIR(current.st_mode):
+                    continue
+                dev, ino, stamp = obs.generation
+                # A zero birth stamp matches only active same-inode claims on
+                # platforms without stable directory birth time.
+                birth = stamp if getattr(current, "st_birthtime", 0) else 0
+                active = conn.execute(
+                    "SELECT token, claim_group, pid FROM removal_claims AS active"
+                    " WHERE path=? AND dev=? AND ino=? AND birth=? AND NOT EXISTS"
+                    " (SELECT 1 FROM removed WHERE claim_group=active.claim_group)",
+                    (obs.path, dev, ino, birth),
+                ).fetchall()
+                live: list[str] = []
+                for other, group, pid in active:
+                    if _pid_gone(pid):
+                        conn.execute(
+                            "DELETE FROM removal_claims WHERE token=? AND path=?", (other, obs.path)
+                        )
+                    else:
+                        live.append(group)
+                group = live[0] if live else uuid.uuid4().hex
+                if live:
+                    conn.execute(
+                        "UPDATE removal_claims SET ambiguous=1 WHERE claim_group=?", (group,)
+                    )
+                conn.execute(
+                    "INSERT INTO removal_claims VALUES (?,?,?,?,?,?,?,?)",
+                    (token, obs.path, dev, ino, birth, group, bool(live), os.getpid()),
+                )
+        return token
+    except (OSError, sqlite3.Error, ValueError):
+        logger.warning("removal audit claimant unavailable", exc_info=True)
+        return None
+
+
 def commit(
+    token: str | None,
     observations: Iterable[Observation],
     *,
     source: str,
@@ -252,37 +373,50 @@ def commit(
     case verify the removal there, but retain the original path in the receipt.
     A replacement or inaccessible path is not proof of absence.
     """
-    now = datetime.now(timezone.utc).isoformat()
-    rows = [
-        (
-            obs.path,
-            now,
-            acting_session,
-            subagent_label,
-            obs.creating_owner,
-            obs.dirty,
-            obs.untracked,
-            guard_decision,
-            source,
-        )
-        for obs in dict.fromkeys(observations)
-        if _absent(obs.path) and (removed_at_path is None or _absent(removed_at_path))
-    ]
-    if not rows:
+    if token is None:
         return
+    now = datetime.now(timezone.utc).isoformat()
     try:
-        db = _path(state_root)
-        db.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(db, timeout=prov._DB_TIMEOUT_S)) as conn, conn:
-            conn.execute(_SCHEMA)
-            conn.execute("CREATE INDEX IF NOT EXISTS removed_path ON removed(path)")
-            conn.executemany(
-                "INSERT INTO removed (path, removed_at, acting_session, subagent_label,"
-                " creating_owner, dirty, untracked, guard_decision, source)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                rows,
+        with closing(_open_audit(state_root)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            claims = dict(
+                (path, (group, ambiguous))
+                for path, group, ambiguous in conn.execute(
+                    "SELECT path, claim_group, ambiguous FROM removal_claims WHERE token=?",
+                    (token,),
+                )
             )
-    except (OSError, sqlite3.Error):
+            for obs in observations:
+                claimed_path = os.fspath(removed_at_path) if removed_at_path else obs.path
+                if (
+                    claimed_path not in claims
+                    or not _absent(obs.path)
+                    or (removed_at_path is not None and not _absent(removed_at_path))
+                ):
+                    continue
+                group, ambiguous = claims[claimed_path]
+                # First observed absence wins; overlapping calls cannot prove
+                # whose effect it was, so none gets attributed, even if one
+                # settles later. The receipt is immutable once published.
+                conn.execute(
+                    "INSERT INTO removed (path, removed_at, acting_session, subagent_label,"
+                    " creating_owner, dirty, untracked, guard_decision, source, claim_group)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_group) DO NOTHING",
+                    (
+                        obs.path,
+                        now,
+                        None if ambiguous else acting_session,
+                        None if ambiguous else subagent_label,
+                        obs.creating_owner,
+                        obs.dirty,
+                        obs.untracked,
+                        "unknown" if ambiguous else guard_decision,
+                        "overlap" if ambiguous else source,
+                        group,
+                    ),
+                )
+            conn.execute("DELETE FROM removal_claims WHERE token=?", (token,))
+    except (OSError, sqlite3.Error, ValueError):
         # This audit is not an admission control, particularly after a real
         # deletion. Do not turn a completed cleanup into a retryable failure.
         logger.warning("removal audit record unavailable", exc_info=True)
@@ -329,18 +463,27 @@ def audited_removal(
         path, state_root=state_root, worktree=worktree, session_directory=session_directory
     )
     actor, label = _subprocess_actor(state_root) if seen is not None else (None, None)
+    current = (
+        observe(path, state_root=state_root, session_directory=True, read_git=False)
+        if (moved_from is not None)
+        else seen
+    )
+    # A handoff claims the real quarantine generation before rmtree but its
+    # receipt answers for the original path, not the temporary landing.
+    token = claim((current,), state_root=state_root) if current is not None else None
     try:
         yield
     finally:
         if seen is not None:
             commit(
+                token,
                 (seen,),
                 source=source,
                 guard_decision="allow:policy",
                 acting_session=actor,
                 subagent_label=label,
                 state_root=state_root,
-                removed_at_path=Path(path) if moved_from is not None else None,
+                removed_at_path=Path(current.path) if moved_from is not None and current else None,
             )
 
 

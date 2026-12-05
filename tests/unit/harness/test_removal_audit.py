@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -221,12 +222,176 @@ async def test_literal_python_removals_and_symlink_non_effect(repo: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_literal_eval_foreign_dirty_uses_existing_judge(repo: Path) -> None:
+    from local_operator.guardrails.check import CallContext
+    from local_operator.guardrails.preview import preview_tool_call
+
     path = tree(repo)
     (path / "tracked").write_text("local edit")
     code = f"import shutil; shutil.rmtree({str(path)!r})"
+    preview = preview_tool_call(
+        "eval", {"code": code}, ctx=CallContext(str(repo), {}, None, session_id=ACTOR)
+    )
+    assert preview.action == "review" and preview.builtin_effect == "judge"
+    assert str(path) in preview.builtin_targets
     block = Judge("BLOCK: preserve the other session's work")
     result = await run(repo, code, name="eval", judge=block)
     assert result.is_error and block.calls and path.exists() and removals.history(path) == []
+
+
+@pytest.mark.asyncio
+async def test_relative_eval_allows_own_and_clean_merged_foreign_without_judge(repo: Path) -> None:
+    paths = [tree(repo, "own-eval", owner=ACTOR), tree(repo, "merged-foreign-eval")]
+    (paths[0] / "tracked").write_text("own unfinished change")
+    judge = Judge("BLOCK: unexpected consultation")
+    try:
+        for path in paths:
+            code = f"import shutil; shutil.rmtree({str(path.relative_to(repo))!r})"
+            result = await run(repo, code, name="eval", judge=judge)
+            assert not result.is_error and not path.exists(), result.content
+            assert removals.history(path)[0]["acting_session"] == ACTOR
+        assert judge.calls == []
+    finally:
+        await close_session_kernel(ACTOR)
+
+
+@pytest.mark.parametrize("resident", [False, True], ids=["fresh", "resident-chdir"])
+@pytest.mark.asyncio
+async def test_relative_literal_eval_uses_real_worker_cwd(repo: Path, resident: bool) -> None:
+    path = tree(repo)
+    (path / "tracked").write_text("unfinished")
+    try:
+        if resident:
+            result = await run(repo, f"import os; os.chdir({str(path.parent)!r})", name="eval")
+            assert not result.is_error, result.content
+        literal = path.name if resident else str(path.relative_to(repo))
+        judge = Judge("BLOCK: preserve unfinished work")
+        result = await run(
+            repo, f"import shutil; shutil.rmtree({literal!r})", name="eval", judge=judge
+        )
+        assert result.is_error and judge.calls and path.exists(), result.content
+        assert removals.history(path) == []
+    finally:
+        await close_session_kernel(ACTOR)
+
+
+@pytest.mark.asyncio
+async def test_linux_root_ctime_drift_does_not_erase_foreign_creator(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provenance, "creation_stamp", lambda st: st.st_ctime_ns)
+    path = tree(repo)
+    record(path / ".git", provenance.WORKTREE_GITFILE_KIND)
+    with sqlite3.connect(provenance.ledger_path()) as conn:
+        (before,) = conn.execute("SELECT stamp FROM created WHERE path=?", (str(path),)).fetchone()
+    (path / "untracked").touch()
+    assert path.stat().st_ctime_ns != before
+    judge = Judge("BLOCK: preserve untracked work")
+    result = await run(
+        repo, f"import shutil; shutil.rmtree({str(path)!r})", name="eval", judge=judge
+    )
+    assert result.is_error and judge.calls and path.exists(), result.content
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["dirty", "status-unknown"])
+@pytest.mark.asyncio
+async def test_foreign_eval_review_is_independent_of_audit_probe_budget(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable: bool,
+) -> None:
+    from local_operator.guardrails import classify
+
+    # An unreadable audit DB and exhausted audit status budget cannot grant
+    # admission, even with many clean roots before the last foreign target.
+    actual_git = provenance._git
+    paths = [tree(repo, f"tree-{i:02}") for i in range(17)]
+    dirty = paths[-1]
+    (dirty / "tracked").write_text("unfinished")
+    monkeypatch.setattr(classify, "_MAX_OWN_CHECKED", 0)
+    removals._path(None).mkdir(parents=True)
+    monkeypatch.setattr(
+        provenance,
+        "_git",
+        lambda args, cwd, **kw: (
+            None
+            if unreadable and cwd == str(dirty) and args[0] == "status"
+            else actual_git(args, cwd, **kw)
+        ),
+    )
+    judge = Judge("BLOCK: unreadable status is not clean")
+    code = "import shutil; " + "; ".join(f"shutil.rmtree({str(p)!r})" for p in paths)
+    result = await run(repo, code, name="eval", judge=judge)
+    assert result.is_error and judge.calls and all(p.exists() for p in paths), result.content
+    assert str(dirty) in judge.calls[0]
+    assert str(paths[0]) not in judge.calls[0]
+
+
+def query(repo: Path, path: Path) -> list[dict[str, Any]]:
+    return json.loads(
+        subprocess.check_output(
+            [sys.executable, "-m", "local_operator", "disk", "removals", str(path)],
+            cwd=repo,
+            text=True,
+            timeout=30,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlapping_background_and_foreground_have_one_unattributed_receipt(
+    repo: Path,
+) -> None:
+    path = repo / "target"
+    path.mkdir()
+    record(path, owner=ACTOR)
+    release = repo / "release"
+    finished = asyncio.Event()
+
+    async def on_complete(_id: str, _text: str, _job: Any) -> None:
+        finished.set()
+
+    jobs = AsyncJobManager(on_job_complete=on_complete)
+    try:
+        # A has claimed its target but cannot remove until B's real rm returns.
+        result = await run(
+            repo,
+            f"while ! test -f {shlex.quote(str(release))}; do sleep 0.1; done; "
+            f"rm -rf {shlex.quote(str(path))}",
+            jobs=jobs,
+            background=True,
+        )
+        assert result.details["backgrounded"] and path.exists()
+        result = await run(repo, f"rm -rf {shlex.quote(str(path))}", sid=OWNER)
+        assert not result.is_error and not path.exists(), result.content
+        release.touch()
+        await asyncio.wait_for(finished.wait(), timeout=15)
+        (row,) = query(repo, path)
+        assert row["acting_session"] is row["subagent_label"] is None
+        assert row["source"] == "overlap" and row["guard_decision"] == "unknown"
+        assert row["creating_owner"] == ACTOR
+    finally:
+        await jobs.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recursive_bash_audits_current_recorded_child_of_unrecorded_parent(
+    repo: Path,
+) -> None:
+    parent = repo / "unrecorded"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    record(child, owner=ACTOR)
+    stale = parent / "stale"
+    stale.mkdir()
+    record(stale, owner=ACTOR)
+    stale.rename(parent / "moved")
+    stale.mkdir()
+    assert not (await run(repo, f"rm -rf {shlex.quote(str(parent))}")).is_error
+    assert not parent.exists()
+    (row,) = query(repo, child)
+    assert row["creating_owner"] == row["acting_session"] == ACTOR
+    assert query(repo, parent) == query(repo, stale) == []
 
 
 @pytest.mark.parametrize("name", ["bash", "eval"])

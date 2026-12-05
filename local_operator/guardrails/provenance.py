@@ -912,7 +912,8 @@ class ForeignCreations:
                 self._identity[path] = (st.st_dev, st.st_ino, creation_stamp(st))
         return self._identity[path]
 
-    def _gitfile_holds(self, conn: sqlite3.Connection, rec: CreationRecord, owner: str) -> bool:
+    @staticmethod
+    def _gitfile_holds(conn: sqlite3.Connection, rec: CreationRecord, owner: str) -> bool:
         """A ``worktree`` row whose dir stamp moved is still live via its ``.git`` row.
 
         WHY (rebase of PR #3987 onto #3835): ``owned_record`` already accepts
@@ -3698,7 +3699,12 @@ def linked_worktrees_reached(paths: Iterable[str], *, resolved: bool = False) ->
     return sorted(reached)
 
 
-def recorded_creators(path: str, *, state_root: str | os.PathLike[str] | None = None) -> list[str]:
+def recorded_creators(
+    path: str,
+    *,
+    state_root: str | os.PathLike[str] | None = None,
+    worktree_generation: bool = False,
+) -> list[str]:
     """Creators of the ledger rows recording exactly ``path`` (same inode generation).
 
     For the judge brief of a FOREIGN worktree: whose work it is, which this
@@ -3710,21 +3716,55 @@ def recorded_creators(path: str, *, state_root: str | os.PathLike[str] | None = 
         if conn is None:
             return []
         try:
+            st = os.stat(real)
+            stamp = creation_stamp(st)
+            creators = set()
             rows = conn.execute(
-                "SELECT dev, ino, creator, stamp FROM created WHERE path = ?", (real,)
+                "SELECT owner, path, dev, ino, created_at, creator, kind, command, stamp"
+                " FROM created WHERE path = ?",
+                (real,),
             ).fetchall()
+            for owner, *fields in rows:
+                rec = CreationRecord(*fields)
+                if (rec.dev, rec.ino) == (st.st_dev, st.st_ino) and (
+                    rec.stamp == stamp
+                    or (worktree_generation and ForeignCreations._gitfile_holds(conn, rec, owner))
+                ):
+                    creators.add(rec.creator)
+            return sorted(creators)
         finally:
             conn.close()
-        st = os.stat(real)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, ValueError):
         return []
-    return sorted(
-        {
-            creator
-            for dev, ino, creator, stamp in rows
-            if (dev, ino) == (st.st_dev, st.st_ino) and stamp == creation_stamp(st)
-        }
-    )
+
+
+def recorded_descendant_paths(
+    roots: Iterable[str], *, state_root: Path | None = None, limit: int
+) -> list[str]:
+    """Read a bounded index prefix; callers still verify each directory generation."""
+    try:
+        conn = _connect(ledger_path(state_root), create=False)
+        if conn is None:
+            return []
+        try:
+            paths: list[str] = []
+            for root in roots:
+                if len(paths) >= limit:
+                    break
+                prefix = root.rstrip("/")
+                paths.extend(
+                    path
+                    for (path,) in conn.execute(
+                        "SELECT DISTINCT path FROM created WHERE path >= ? AND path < ?"
+                        " AND kind NOT IN ('symlink', 'worktree-gitfile') ORDER BY path LIMIT ?",
+                        (prefix + "/", prefix + "0", limit - len(paths)),
+                    )
+                )
+            return paths
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return []
 
 
 #: How many dirty entries a judge brief or refusal reason shows per worktree.

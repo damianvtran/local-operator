@@ -50,9 +50,12 @@ import contextlib
 import json
 import os
 import signal as process_signal
+import subprocess
+import sys
 import time
 import uuid
 from collections import OrderedDict
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -374,6 +377,45 @@ def _session_key(context: ToolContext | None) -> str:
     if context is None:
         return "no-context"
     return context.session_id or f"ctx-{id(context):x}"
+
+
+REMOVAL_CWD: ContextVar[tuple[str, str, float] | None] = ContextVar(
+    "eval_removal_cwd", default=None
+)
+
+
+def removal_cwd(context: ToolContext | None, *, background: bool) -> tuple[str, str, float] | None:
+    """Host-observed cwd and worker generation, never a Python-supplied reply."""
+    key = _session_key(context)
+    if not background and key in _ACTIVE_KERNELS:
+        return None
+    idle = None if background else _KERNELS.get(key)
+    if idle is None or idle.process.returncode is not None:
+        cwd = os.path.realpath(_safe_cwd(context))
+        return (cwd, "fresh", 0.0) if os.path.isdir(cwd) else None
+    pid = idle.process.pid
+    last_used = idle.last_used
+    try:
+        if sys.platform.startswith("linux"):
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        elif sys.platform == "darwin":
+            from local_operator.guardrails.provenance import _CWD_INVENTORY_TIMEOUT_S
+
+            info = subprocess.check_output(
+                ["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn", "-w"],
+                text=True,
+                timeout=_CWD_INVENTORY_TIMEOUT_S,
+                stderr=subprocess.DEVNULL,
+            )
+            candidates = [line[1:] for line in info.splitlines() if line.startswith("n")]
+            if len(candidates) != 1:
+                return None
+            cwd = candidates[0]
+        else:
+            return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return (cwd, idle.generation, last_used) if os.path.isabs(cwd) and os.path.isdir(cwd) else None
 
 
 def _session_id_of(context: ToolContext | None) -> str:
@@ -1402,11 +1444,32 @@ async def execute_eval(
             _secret_sink_refusal(cell, text=params.code, tool_name="eval"),
         )
 
+    if not params.background:
+        _reap_idle(time.monotonic())
+    if (expected := REMOVAL_CWD.get()) is not None:
+        witnessed = await asyncio.to_thread(removal_cwd, context, background=params.background)
+        if witnessed != expected:
+            from local_operator.guardrails.check import eval_cwd_refusal
+
+            return _error(tool_call_id, "eval", eval_cwd_refusal().text)
+        if not params.background:
+            # No await before taking the live kernel below: another eval
+            # cannot replace it between this generation check and acquisition.
+            key = _session_key(context)
+            idle = _KERNELS.get(key)
+            current = (
+                (idle.generation, idle.last_used)
+                if (idle and idle.process.returncode is None)
+                else ("fresh", 0.0)
+            )
+            if current != expected[1:] or key in _ACTIVE_KERNELS:
+                from local_operator.guardrails.check import eval_cwd_refusal
+
+                return _error(tool_call_id, "eval", eval_cwd_refusal().text)
     if params.background:
         return await _run_in_background(tool_call_id, params, context)
 
     key = _session_key(context)
-    _reap_idle(time.monotonic())
     idle = _KERNELS.get(key)
     if idle is not None and idle.process.returncode is not None:
         # OS-killed interpreters lose the same namespace as LRU/TTL eviction;

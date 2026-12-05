@@ -206,7 +206,10 @@ saw absent after it settled, even when the call returned a nonzero exit. This
 is not a filesystem watcher: computed paths, external deletions, and every
 intermediate filesystem change are not observable. `git worktree prune` only
 changes Git registration and does not take credit for an already missing
-checkout. A quarantine move alone is not a completed removal.
+checkout. A quarantine move alone is not a completed removal. When observed
+executions overlap on the same directory generation and the remover cannot be
+proved, there is one receipt with `source: "overlap"`, `guard_decision:
+"unknown"`, and no acting session or subagent label.
 
 ## Never touched
 
