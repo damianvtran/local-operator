@@ -637,7 +637,7 @@ jobs:
         env:
           # actions/cache defaults to a 10-minute segment timeout; fail fast instead.
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.test_cache_prep.outputs.cache_path }}
           key: ${{ steps.test_cache_prep.outputs.restore_key }}
@@ -1092,7 +1092,7 @@ jobs:
         env:
           # actions/cache defaults to a 10-minute segment timeout; fail fast instead.
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.env_key.outputs.cache_path }}
           key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-merge-base
@@ -1140,7 +1140,7 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.merge.outputs.changed == 'true'
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.env_key.outputs.cache_path }}
           key: test-cache-v1-linux-py3.13-${{ steps.env_key.outputs.key_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
