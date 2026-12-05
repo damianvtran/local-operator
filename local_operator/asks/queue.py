@@ -50,7 +50,6 @@ import asyncio
 import copy
 import hashlib
 import inspect
-import json
 import logging
 import os
 import re
@@ -678,23 +677,14 @@ class AskQueue:
         if bounds_error is not None:
             return {"ok": False, "error": bounds_error}
         now = self._now()
-        # The lock fd must be opened on the log itself, so the per-session
-        # directory has to exist first — the same discipline as
-        # ``store.append_event`` for every other writer. A first-ever ask for a
-        # session (the bridge's usual shape) otherwise died on FileNotFoundError.
+        # ``AskLogWriter`` creates the per-session directory and opens the log
+        # itself — the same discipline as ``store.append_event`` for every other
+        # writer — so a first-ever ask for a session (the bridge's usual shape)
+        # does not die on FileNotFoundError. It is the ONE locked/checked append
+        # path: the decision below and the ``queued`` row share one lock and
+        # ``log.append`` never re-acquires it.
         try:
-            self.session_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(
-                store.asks_log_path(self.session_dir),
-                store.append_flags(),
-                0o600,
-            )
-        except OSError:
-            logger.warning("could not open the ask log in %s", self.session_dir, exc_info=True)
-            return {"ok": False, "error": "the ask log could not be opened; not enqueuing."}
-        try:
-            lock = store._NonBlockingLock(fd)
-            with lock:
+            with store.AskLogWriter(self.session_dir) as lock:
                 if not lock.acquired:
                     # TB-10: the lookup+mint DECISION needs the lock — the
                     # atomic append alone only protects the write — so under
@@ -791,13 +781,17 @@ class AskQueue:
                     "questions": shapes,
                 }
                 event = {"v": store.EVENT_SCHEMA, "kind": store.EVENT_QUEUED, "at": now, **record}
-                os.write(
-                    fd,
-                    json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                    + b"\n",
-                )
-        finally:
-            os.close(fd)
+                if not lock.append(event):
+                    # An I/O or framing failure is NOT a semantic refusal: the
+                    # ask was never durably queued, so say so and let the
+                    # caller retry (the key makes the retry idempotent).
+                    return {
+                        "ok": False,
+                        "error": "the ask log could not be written; not enqueuing.",
+                    }
+        except store.AskLogOpenError:
+            logger.warning("could not open the ask log in %s", self.session_dir, exc_info=True)
+            return {"ok": False, "error": "the ask log could not be opened; not enqueuing."}
         self._arm_deadline_wake(record)
         self._refresh(now)
         receipt = render.receipt_text(record, self._reach())
@@ -1954,29 +1948,21 @@ class AskQueue:
                     return record.get("status") == store.STATUS_OPEN
             return False
 
+        # One checked, locked append (``store.AskLogWriter``). Any failure —
+        # open, contention, framing, short write, sync — answers ``False``, which
+        # is also the "closed ask" answer: the caller then delivers the update
+        # as its own item, so a failed write is a duplicate, never a loss.
         try:
-            self.session_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(store.asks_log_path(self.session_dir), store.append_flags(), 0o600)
-        except OSError:
-            logger.debug("ask context: could not open the ask log", exc_info=True)
-            return False
-        try:
-            lock = store._NonBlockingLock(fd)
-            with lock:
+            with store.AskLogWriter(self.session_dir) as lock:
                 if not lock.acquired or not is_open():
                     return False
                 event["at"] = self._now()
-                os.write(
-                    fd,
-                    json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                    + b"\n",
-                )
+                if not lock.append(event):
+                    return False
                 still_open = is_open()
-        except OSError:
-            logger.debug("ask context: append failed", exc_info=True)
+        except store.AskLogOpenError:
+            logger.debug("ask context: could not open the ask log", exc_info=True)
             return False
-        finally:
-            os.close(fd)
         self._refresh()
         return still_open
 
