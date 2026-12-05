@@ -1,9 +1,13 @@
 """Cache-aware pruning: superseded reads, useless blanking, and every guard."""
 
+import math
 from typing import Any
 
 from local_operator.compaction.pruning import (
     MIN_PRUNE_TOKENS,
+    SESSION_KEEP_RECENT_FRAMES,
+    STALE_FLUSH_MAX_FRAMES,
+    STALE_FLUSH_WIRE_TRIGGER_SHARE,
     STALE_FRAME_NOTICE,
     SUPERSEDED_NOTICE,
     USELESS_NOTICE,
@@ -559,20 +563,62 @@ def test_image_ceiling_does_not_fire_with_nothing_to_flush():
 
 
 def test_stale_frame_count_ceiling():
-    frames = [_frame(f"/shots/{i}.png") for i in range(9)]  # 7 stale
+    assert STALE_FLUSH_MAX_FRAMES == 24
+    # (STALE_FLUSH_MAX_FRAMES - 1) stale + retained window stays below the ceiling.
+    below_count = STALE_FLUSH_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    frames = [_frame(f"/shots/{i}.png") for i in range(below_count)]
     assert stale_flush_due(frames, context_window=1_000_000) is False
-    frames.append(_frame("/shots/9.png"))  # 8 stale
+    # One more stale frame reaches STALE_FLUSH_MAX_FRAMES and triggers the batch flush.
+    frames.append(_frame(f"/shots/{below_count}.png"))
     assert stale_flush_due(frames, context_window=1_000_000) is True
 
 
 def test_stale_wire_bytes_ceiling():
     """A few huge stale frames flush before the wire trigger would summarize."""
+    assert STALE_FLUSH_WIRE_TRIGGER_SHARE == 0.65
+
     big = [_frame(f"/shots/{i}.png") for i in range(4)]
     for message in big:
         message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
-    # 2 stale frames, ~2 MB: over 25% of a 4 MB trigger, under 25% of 16 MB.
-    assert stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=4_000_000) is True
+    # 2 stale frames (~2 MB): derive exact boundary triggers from STALE_FLUSH_WIRE_TRIGGER_SHARE.
+    stale_bytes = estimate_wire_bytes(big[:2])
+    trigger_at_boundary = math.floor(stale_bytes / STALE_FLUSH_WIRE_TRIGGER_SHARE)
+    trigger_above_boundary = math.ceil(stale_bytes / STALE_FLUSH_WIRE_TRIGGER_SHARE) + 2
+    assert (
+        stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=trigger_at_boundary)
+        is True
+    )
+    assert (
+        stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=trigger_above_boundary)
+        is False
+    )
     assert stale_flush_due(big, context_window=1_000_000, wire_bytes_trigger=16_000_000) is False
+
+    # On a 16 MB wire trigger (65% = 10.4 MB), 4 stale ~1 MB frames stay below
+    # the share (no premature flush); 5 stale ~2 MB frames (~10 MB) still stay
+    # below, and 6 stale ~2 MB frames (~12 MB) cross it before hitting STALE_FLUSH_MAX_FRAMES.
+    four_stale_1mb = [_frame(f"/shots/m1-{i}.png") for i in range(6)]
+    for message in four_stale_1mb:
+        message.content[1] = ImageContent(data="A" * 1_000_000, mime_type="image/png")
+    assert (
+        stale_flush_due(four_stale_1mb, context_window=1_000_000, wire_bytes_trigger=16_000_000)
+        is False
+    )
+
+    seven_frames_2mb = [_frame(f"/shots/m2-{i}.png") for i in range(7)]  # 5 stale (~10 MB)
+    for message in seven_frames_2mb:
+        message.content[1] = ImageContent(data="A" * 2_000_000, mime_type="image/png")
+    assert (
+        stale_flush_due(seven_frames_2mb, context_window=1_000_000, wire_bytes_trigger=16_000_000)
+        is False
+    )
+    extra = _frame("/shots/m2-7.png")
+    extra.content[1] = ImageContent(data="A" * 2_000_000, mime_type="image/png")
+    seven_frames_2mb.append(extra)  # 6 stale (~12 MB >= 10.4 MB)
+    assert (
+        stale_flush_due(seven_frames_2mb, context_window=1_000_000, wire_bytes_trigger=16_000_000)
+        is True
+    )
 
 
 def test_flush_lifts_the_sent_prefix_guard_for_both_sweeps():
@@ -1264,12 +1310,13 @@ def test_mixed_message_blanks_only_reclaimable_capture_and_protects_sibling_imag
 def test_stale_flush_due_counts_only_reclaimable_captures_not_protected_images():
     """Protected unstamped images neither pad the stale-frame count nor wire bytes."""
     unstamped = [_frame(f"/docs/doc-{i}.png") for i in range(5)]
-    # 7 superseded captures + 2 kept = 9 captures (under STALE_FLUSH_MAX_FRAMES = 8).
-    captures = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(9)]
+    # (STALE_FLUSH_MAX_FRAMES - 1) superseded captures + retained window stays below ceiling.
+    below_count = STALE_FLUSH_MAX_FRAMES - 1 + SESSION_KEEP_RECENT_FRAMES
+    captures = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(below_count)]
     assert stale_flush_due(unstamped + captures, context_window=1_000_000) is False
 
-    # Adding an 8th superseded capture crosses STALE_FLUSH_MAX_FRAMES.
-    captures.append(_mcp_capture("s-9", revision_id="obs-9"))
+    # Adding one more superseded capture crosses STALE_FLUSH_MAX_FRAMES.
+    captures.append(_mcp_capture(f"s-{below_count}", revision_id=f"obs-{below_count}"))
     assert stale_flush_due(unstamped + captures, context_window=1_000_000) is True
 
     # A mixed message with a huge protected unstamped sibling and a tiny reclaimable capture
@@ -1293,11 +1340,13 @@ def test_stale_flush_due_counts_only_reclaimable_captures_not_protected_images()
         ],
     )
     tail = [_mcp_capture(f"s-{i}", revision_id=f"obs-{i}") for i in range(1, 4)]
+    # Pick a trigger whose share is strictly below the 5 MB protected sibling so
+    # this negative control would fail if the protected sibling were counted.
     assert (
         stale_flush_due(
             [mixed, *tail],
             context_window=1_000_000,
-            wire_bytes_trigger=16_000_000,
+            wire_bytes_trigger=int(5_000_000 / STALE_FLUSH_WIRE_TRIGGER_SHARE) - 500_000,
         )
         is False
     )

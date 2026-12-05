@@ -553,6 +553,13 @@ _AMBIENT_VARS = (
     "LOCAL_OPERATOR_SKILL_MAX_DEPTH",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    # SDK base-URL overrides read by ``model/configure.py`` for Anthropic and
+    # OpenAI (including login flavours such as ``anthropic-key`` /
+    # ``openai-api-key``). Inherited from a developer's shell or an active
+    # matched-evaluation proxy, they would redirect unit-test specs away from
+    # the registry defaults; tests covering the overrides set them explicitly.
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
     # The provider registry's ONLY callable ``env_keys`` resolver prefers this
     # over the API key, so leaving it ambient can flip both the value a test
     # resolves and the credential KIND reported for it.

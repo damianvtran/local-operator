@@ -146,7 +146,7 @@ it — and where the tool is absent, the CLI fallback is `lop exec --workstream
 task(label="review-135", prompt="Review PR #135 ...", agent="reviewer")
 ```
 
-Roles resolve from the operator's registry first, then from packaged starters (`reviewer`, `coder`, `architect`, `manager`, `designer`, `scout`, `ux-reviewer`, `tui-designer`, `copy-reviewer`). An unknown name is not an error: it launches an ordinary full child.
+Roles resolve from the operator's registry first, then from packaged starters (`reviewer`, `coder`, `architect`, `manager`, `designer`, `scout`, `ux-reviewer`, `tui-designer`, `copy-reviewer`). `designer` is the consolidated Design + UX role (covering both visual craft and live interaction flows in one pass); `ux-reviewer`, `tui-designer`, and `copy-reviewer` remain focused specialist starters when a narrow pass is needed. An unknown name is not an error: it launches an ordinary full child.
 
 A role's tool allowlist is a capability boundary, not advice. A `reviewer` has no `edit`/`write` — it reads and runs tests but cannot alter what it reviews, which is what stops a reviewer from silently reviewing its own patch. Roles that do not coordinate also lose `task` (and every child loses `wake`); a child that can still start a background `bash` keeps `jobs` and `wait` for its own jobs, so it can block on one without going deaf to hub messages.
 

@@ -102,7 +102,13 @@ from local_operator.providers.documents import (
     document_text_cap,
     fallback_document_text,
 )
-from local_operator.providers.failover import ProviderError
+from local_operator.providers.failover import (
+    RADIENT_PROMO_BILLING_CODES,
+    RADIENT_PROMO_ERROR_CODES,
+    ProviderError,
+    extract_radient_promo_code,
+    is_radient_provider,
+)
 from local_operator.providers.image_rejection import stream_with_rejected_image_retry
 from local_operator.providers.replay import (
     REASONING_ECHO_PLACEHOLDER,
@@ -577,18 +583,180 @@ def _extract_error_message(response: httpx.Response, payload: Any = _UNSET) -> s
             upstream = _openrouter_upstream_text(error)
             if message and upstream and upstream not in message:
                 return _capped(f"{message}: {upstream}")
-            resolved = message or upstream or _first_text(error.get("status"), error.get("code"))
+            resolved = (
+                message
+                or upstream
+                or _first_text(error.get("status"), error.get("code"), error.get("type"))
+            )
             if resolved:
                 return _capped(resolved)
         else:
-            direct = _first_text(error, payload.get("message"), payload.get("detail"))
+            direct = _first_text(
+                error,
+                payload.get("message"),
+                payload.get("detail"),
+                payload.get("code"),
+                payload.get("type"),
+            )
             if direct:
                 return _capped(direct)
+        # Never fall back to dumping raw JSON containing an unvalidated
+        # ``action_url`` field when a structured payload has no text.
+        if "action_url" in payload or (isinstance(error, Mapping) and "action_url" in error):
+            return ""
     return _capped(response.text)
 
 
 def _capped(text: str) -> str:
     return text.strip()[:MAX_ERROR_MESSAGE_CHARS].strip()
+
+
+_RESPONSES_EVENT_DISCRIMINATORS: frozenset[str] = frozenset({"response.failed", "error"})
+
+
+def _response_request_url(response: httpx.Response) -> httpx.URL | None:
+    """Return ``response.request.url`` when attached, else ``None``."""
+    try:
+        return response.request.url
+    except RuntimeError:
+        return None
+
+
+def _is_radient_request(
+    provider: str | None = None,
+    url: str | httpx.URL | None = None,
+) -> bool:
+    """Whether a wire error came from Radient (provider flavour or official host).
+
+    Mirrors :meth:`OpenAICompatClient._radient_correlation_headers`: an explicit
+    ``radient`` / ``radient-key`` provider matches even against custom or
+    loopback base URLs, and a custom provider targeting ``api.radienthq.com``
+    matches by host. Any other provider or host stays isolated from Radient
+    promo handling.
+    """
+    if is_radient_provider(provider):
+        return True
+    if url is not None:
+        try:
+            parsed = url if isinstance(url, httpx.URL) else httpx.URL(str(url))
+            if (parsed.host or "").lower() == "api.radienthq.com":
+                return True
+        except Exception:
+            return False
+    return False
+
+
+def _extract_error_code_from_mapping(
+    mapping: Mapping[str, Any],
+    *,
+    prefer_radient_promo: bool = False,
+    skip_types: frozenset[str] = frozenset(),
+) -> str | None:
+    """Extract ``code`` / ``type`` from one error mapping."""
+    candidates: list[str] = []
+    for key in ("code", "type"):
+        raw = mapping.get(key)
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if key == "type" and cleaned in skip_types:
+            continue
+        candidates.append(cleaned)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _extract_error_code(payload: Any, *, prefer_radient_promo: bool = False) -> str | None:
+    """Extract a structured string error code/type from an error JSON payload.
+
+    Inspects nested ``error`` (or ``response.error``) before top-level
+    ``code`` / ``type`` and ignores SSE event discriminators
+    (``response.failed`` / ``error``). Prefers a known Radient promo code over a
+    generic envelope type ONLY when ``prefer_radient_promo=True`` (Radient
+    requests), so e.g. ``{"type": "invalid_request_error", "code":
+    "promo_request_cost_limit"}`` keeps the promo code without affecting other
+    providers.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    candidates: list[str] = []
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        nested = _extract_error_code_from_mapping(error, prefer_radient_promo=prefer_radient_promo)
+        if nested is not None:
+            candidates.append(nested)
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            nested = _extract_error_code_from_mapping(
+                resp_error, prefer_radient_promo=prefer_radient_promo
+            )
+            if nested is not None:
+                candidates.append(nested)
+    top = _extract_error_code_from_mapping(
+        payload,
+        prefer_radient_promo=prefer_radient_promo,
+        skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+    )
+    if top is not None:
+        candidates.append(top)
+    if prefer_radient_promo:
+        for candidate in candidates:
+            if candidate.lower() in RADIENT_PROMO_ERROR_CODES:
+                return candidate.lower()
+    return candidates[0] if candidates else None
+
+
+def _safe_action_url(value: Any) -> str | None:
+    """Validate a provider-supplied ``action_url`` as a plain ``https://`` URL.
+
+    Rejects non-https schemes, whitespace, terminal control/format characters
+    (C0/C1/bidi), and ``userinfo@`` netlocs before the URL can reach a terminal.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    for char in value:
+        if char.isspace() or unicodedata.category(char) in ("Cc", "Cf"):
+            return None
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not parts.netloc or "@" in parts.netloc:
+        return None
+    return value
+
+
+def _extract_action_url(payload: Any, *, error: Any = None) -> str | None:
+    """Extract and validate an optional ``action_url`` from an error payload."""
+    if isinstance(error, Mapping):
+        resolved = _safe_action_url(error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    if not isinstance(payload, Mapping):
+        return None
+    nested_error = payload.get("error")
+    if isinstance(nested_error, Mapping):
+        resolved = _safe_action_url(nested_error.get("action_url"))
+        if resolved is not None:
+            return resolved
+    response_obj = payload.get("response")
+    if isinstance(response_obj, Mapping):
+        resp_error = response_obj.get("error")
+        if isinstance(resp_error, Mapping):
+            resolved = _safe_action_url(resp_error.get("action_url"))
+            if resolved is not None:
+                return resolved
+        resolved = _safe_action_url(response_obj.get("action_url"))
+        if resolved is not None:
+            return resolved
+    return _safe_action_url(payload.get("action_url"))
 
 
 def _attributed_relay_message(message: str, error: Mapping[str, Any]) -> str:
@@ -1093,7 +1261,12 @@ def _has_competing_stream_choice(chunk: Mapping[str, Any]) -> bool:
 
 
 def _compat_stream_error(
-    chunk: Mapping[str, Any], *, prior_disposition: bool = False, wire_data: str | None = None
+    chunk: Mapping[str, Any],
+    *,
+    prior_disposition: bool = False,
+    wire_data: str | None = None,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
 ) -> ProviderError:
     """An in-band mid-stream failure on an OpenAI-compatible stream.
 
@@ -1147,15 +1320,33 @@ def _compat_stream_error(
         relayed_upstream = _relayed_upstream_failure(status, error)
     else:
         message = _first_text(error)
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(chunk, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(chunk) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
     if not message:
         message = error_type or "provider ended the stream with an error"
     elif error_type and error_type not in message:
         message = f"{error_type}: {message}"
+    if promo_code and action_url and action_url not in message:
+        message = f"{message} ({action_url})"
     failure = ProviderError(
         status,
         _capped(message),
         retryable=(relayed_upstream or status is None or status == 429 or status >= 500),
         auth_error=status in (401, 403),
+        provider=resolved_provider,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     failure.in_band_h2_body_read_failure = (
         not prior_disposition
@@ -1278,7 +1469,7 @@ def _encode_json_body(body: Any) -> bytes:
     )
 
 
-def raise_for_status(response: httpx.Response) -> None:
+def raise_for_status(response: httpx.Response, *, provider: str = "") -> None:
     """Map HTTP errors onto ProviderError with failover-relevant flags.
 
     The body is parsed ONCE and handed to both extractors: the message and the
@@ -1311,12 +1502,36 @@ def raise_for_status(response: httpx.Response) -> None:
     # bad-request 404 stays a request defect.
     if _openrouter_no_route(status, message):
         retryable = True
+    req_url = _response_request_url(response)
+    is_radient = _is_radient_request(provider, req_url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    error_code = _extract_error_code(payload, prefer_radient_promo=is_radient)
+    action_url = _extract_action_url(payload) if is_radient else None
+    promo_code = (
+        extract_radient_promo_code(
+            status, message, error_code=error_code, provider=resolved_provider
+        )
+        if is_radient
+        else None
+    )
+    if promo_code and not message:
+        message = promo_code
+    if promo_code and action_url and action_url not in message:
+        message = _capped(f"{message} ({action_url})")
+    if promo_code in RADIENT_PROMO_BILLING_CODES:
+        # Radient promo 403/400 codes are billing/policy notices on a valid
+        # credential: never flag them as rejected auth or retryable blips.
+        auth_error = False
+        retryable = False
     error = ProviderError(
         status,
         message,
         retryable=retryable,
         retry_after_ms=_parse_retry_after(response, payload),
         auth_error=auth_error,
+        provider=resolved_provider,
+        error_code=promo_code or error_code,
+        action_url=action_url,
     )
     # Verdict match on the error's own FIELDS, uncapped (PR #4212, S-7 / S-12):
     # an upstream echoing the input ahead of its verdict must not push the
@@ -3213,22 +3428,77 @@ _OPENAI_RESPONSE_ERROR_STATUS = {
 }
 
 
-def _openai_response_error(payload: Mapping[str, Any]) -> ProviderError:
+def _openai_response_error(
+    payload: Mapping[str, Any],
+    *,
+    provider: str = "",
+    url: str | httpx.URL | None = None,
+) -> ProviderError:
     """Failed/top-level Responses terminal event -> shared ProviderError."""
     response_obj = payload.get("response") or {}
-    error = payload.get("error") or (
+    raw_error = payload.get("error") or (
         response_obj.get("error") if isinstance(response_obj, Mapping) else None
     )
-    if not isinstance(error, Mapping):
-        error = {"message": str(error or payload)}
-    code = str(error.get("code") or error.get("type") or "")
-    message = _first_text(error.get("message")) or code or "OpenAI Responses request failed"
+    is_radient = _is_radient_request(provider, url)
+    resolved_provider = provider or ("radient" if is_radient else "")
+    if isinstance(raw_error, Mapping):
+        error: Mapping[str, Any] = raw_error
+        # Read code/type from the resolved inner error object FIRST so the
+        # outer SSE event discriminator (``response.failed`` / ``error``) can
+        # never shadow the actual error code.
+        code = _extract_error_code_from_mapping(error, prefer_radient_promo=is_radient) or ""
+    else:
+        # Never dump ``str(payload)`` when ``raw_error`` is absent: a payload
+        # with no error message may carry an unvalidated ``action_url``.
+        error_text = _first_text(raw_error) if isinstance(raw_error, str) else ""
+        error = {"message": error_text} if error_text else {}
+        code = (
+            _extract_error_code_from_mapping(
+                payload,
+                prefer_radient_promo=is_radient,
+                skip_types=_RESPONSES_EVENT_DISCRIMINATORS,
+            )
+            or ""
+        )
+    action_url = _extract_action_url(payload, error=error) if is_radient else None
+    raw_message = _first_text(error.get("message"), error.get("detail"), error.get("msg"))
     status = _OPENAI_RESPONSE_ERROR_STATUS.get(code)
+    promo_code = (
+        extract_radient_promo_code(
+            status,
+            raw_message or code,
+            error_code=code or None,
+            provider=resolved_provider,
+        )
+        if is_radient
+        else None
+    )
+    if promo_code:
+        message = raw_message or promo_code
+        if action_url and action_url not in message:
+            message = _capped(f"{message} ({action_url})")
+        else:
+            message = _capped(message)
+        is_billing = promo_code in RADIENT_PROMO_BILLING_CODES
+        return ProviderError(
+            status,
+            message,
+            retryable=not is_billing,
+            auth_error=False,
+            provider=resolved_provider,
+            error_code=promo_code,
+            action_url=action_url,
+        )
+    message = raw_message or code or "OpenAI Responses request failed"
+    rendered_message = f"{code}: {message}" if code and code not in message else message
     return ProviderError(
         status,
-        f"{code}: {message}" if code and code not in message else message,
+        _capped(rendered_message),
         retryable=status is None or status == 429 or status >= 500,
         auth_error=status in (401, 403),
+        provider=resolved_provider,
+        error_code=code or None,
+        action_url=action_url,
     )
 
 
@@ -4530,31 +4800,75 @@ class OpenAICompatClient:
         self, request: ChatRequest, oauth_access: "OAuthAccess | None"
     ) -> bool:
         """Whether an ordinary OpenAI API key should use public Responses."""
+        endpoint = f"{self._base_url}/responses"
         return (
             not self._codex_responses_mode(oauth_access)
             and self._openai_api == "responses"
             and (
                 request.model.supports_responses_api
                 # Discovery can omit the capability for newer GPT-6 models.
-                # Keep this exception on the built-in public route; automatic
-                # caching there does not require changing cache-key eligibility.
-                or self._uses_developer_instructions(request.model, f"{self._base_url}/responses")
+                # Keep this exception strictly on the built-in public OpenAI
+                # route; automatic caching there does not require changing
+                # cache-key eligibility or auto-routing custom/loopback bases.
+                or (
+                    endpoint == "https://api.openai.com/v1/responses"
+                    and self._uses_developer_instructions(request.model, endpoint)
+                )
             )
         )
 
     def _uses_developer_instructions(self, model: ModelSpec, endpoint: str) -> bool:
-        if not openai_developer_instructions_model(model.model_id):
-            return False
+        is_openai_dev_model = model.provider == "openai" and openai_developer_instructions_model(
+            model.model_id
+        )
+        is_openrouter_openai_dev_model = (
+            model.provider == "openrouter"
+            and model.model_id.lower().startswith("openai/")
+            and openai_developer_instructions_model(model.model_id[len("openai/") :])
+        )
         if endpoint == "https://api.openai.com/v1/responses":
-            return model.provider == "openai"
+            return is_openai_dev_model
         # Codex's standard HTTP client also moved its base instructions into
         # input (openai/codex#51156). Restrict that contract to the built-in
         # subscription route, not a compatible client with a custom base.
-        return (
-            endpoint == CODEX_RESPONSES_URL
-            and self._base_url == "https://api.openai.com/v1"
-            and model.provider in {"openai", "openai-device"}
-        )
+        if endpoint == CODEX_RESPONSES_URL:
+            return (
+                self._base_url == "https://api.openai.com/v1"
+                and model.provider in {"openai", "openai-device"}
+                and openai_developer_instructions_model(model.model_id)
+            )
+        # OpenRouter forwards OpenAI Responses requests upstream to OpenAI,
+        # where GPT-6.2+ places top-level `instructions` after the last
+        # eligible cache breakpoint (billing the system prompt uncached every
+        # turn).
+        if endpoint == "https://openrouter.ai/api/v1/responses":
+            return is_openrouter_openai_dev_model
+        # Loopback `/responses` proxies (local wire-metering or evaluation
+        # relays forwarding to OpenAI/OpenRouter) preserve the Responses schema
+        # and need the same developer-role prefix placement so prefix caching
+        # stays warm. Fail closed on malformed URLs and reject userinfo,
+        # queries, fragments, or invalid ports so this stays as strict as the
+        # exact-match routes above.
+        try:
+            parsed = urllib.parse.urlsplit(endpoint)
+            port = parsed.port
+        except ValueError:
+            return False
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.username is None
+            and parsed.password is None
+            and "@" not in parsed.netloc
+            and (port is None or 1 <= port <= 65535)
+            and not parsed.query
+            and not parsed.fragment
+            and "?" not in endpoint
+            and "#" not in endpoint
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+            and parsed.path.rstrip("/").endswith("/responses")
+        ):
+            return is_openai_dev_model or is_openrouter_openai_dev_model
+        return False
 
     def _build_responses_body(
         self, request: ChatRequest, *, endpoint: str | None = None, scope: str | None = None
@@ -4807,7 +5121,7 @@ class OpenAICompatClient:
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
-                    raise_for_status(response)
+                    raise_for_status(response, provider=request.model.provider)
                 payloads = (
                     _iter_deepseek_sse_events(response)
                     if direct_deepseek
@@ -4839,7 +5153,11 @@ class OpenAICompatClient:
                         # Raise it NAMED; swallowing it left turns dying as
                         # wordless interruptions (see _compat_stream_error).
                         raise _compat_stream_error(
-                            chunk, prior_disposition=prior_disposition, wire_data=data
+                            chunk,
+                            prior_disposition=prior_disposition,
+                            wire_data=data,
+                            provider=request.model.provider,
+                            url=url,
                         )
                     if not prior_disposition:
                         # A refusal/finish can arrive in a separate SSE frame.
@@ -5342,7 +5660,7 @@ class OpenAICompatClient:
                 await response.aread()
                 self._observe_responses_headers(response.headers)
                 self._observe_responses_error(response)
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)
@@ -5362,7 +5680,9 @@ class OpenAICompatClient:
                     # response.completed and must reach the observer above;
                     # late output deltas must not mutate pending calls.
                     if event_type in ("response.failed", "error"):
-                        raise _openai_response_error(payload)
+                        raise _openai_response_error(
+                            payload, provider=request.model.provider, url=url
+                        )
                     continue
                 if event_type == "response.created":
                     created = payload.get("response") or {}
@@ -5645,7 +5965,7 @@ class OpenAICompatClient:
                                 retryable=False,
                             )
                 elif event_type in ("response.failed", "error"):
-                    raise _openai_response_error(payload)
+                    raise _openai_response_error(payload, provider=request.model.provider, url=url)
 
         if terminal_stop is None:
             raise ProviderError(
@@ -7247,7 +7567,7 @@ class AnthropicClient:
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         """Map an HTTP error response (already read) onto ``ProviderError``."""
-        raise_for_status(response)
+        raise_for_status(response, provider="anthropic")
 
     @contextlib.asynccontextmanager
     async def _open_messages_stream(
@@ -8365,7 +8685,7 @@ class GoogleClient:
                 "thinkingConfig" in body.get("generationConfig", {})
                 and _refuses_thinking_level(response)
             ):
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
         generation_config = dict(body["generationConfig"])
         refused = generation_config.pop("thinkingConfig")
         refused_level = refused.get("thinkingLevel") if isinstance(refused, Mapping) else None
@@ -8385,7 +8705,7 @@ class GoogleClient:
         async with self._http.stream("POST", url, json=retry_body, headers=headers) as response:
             if response.status_code >= 400:
                 await response.aread()
-                raise_for_status(response)
+                raise_for_status(response, provider=request.model.provider)
             yield response, retry_body
 
     def _vertex_endpoint_and_headers(

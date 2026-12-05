@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -1224,3 +1226,310 @@ class TestResultTextRenderingSetting:
             ConfigManager(tmp_path / "cfg"), settings_io.BY_KEY["mcp.result_text_rendering"], False
         )
         assert read_result_text_rendering() is False
+
+
+class TestMcpPngCompression:
+    """Same-dimension opaque PNG -> JPEG re-encoding at the MCP bridge boundary.
+
+    Preserves exact ``(width, height)`` pixel geometry for click/tap coordinate
+    calibration while cutting multi-hundred-KiB uncompressed screenshot wire
+    bloat that otherwise trips the wire-byte flush ceiling every few turns.
+    """
+
+    @staticmethod
+    def _make_screenshot_like_rgb(width: int = 1280, height: int = 720) -> Any:
+        from PIL import Image, ImageFilter
+
+        rng = random.Random(42)
+        canvas = Image.new("RGB", (width, height), (245, 246, 248))
+        patch_w, patch_h = min(800, width), min(480, height)
+        small = Image.frombytes(
+            "RGB",
+            (max(1, patch_w // 4), max(1, patch_h // 4)),
+            rng.randbytes(max(1, patch_w // 4) * max(1, patch_h // 4) * 3),
+        )
+        patch = small.resize((patch_w, patch_h), Image.Resampling.BICUBIC).filter(
+            ImageFilter.GaussianBlur(radius=2.0)
+        )
+        canvas.paste(patch, ((width - patch_w) // 2, (height - patch_h) // 2))
+        return canvas
+
+    @staticmethod
+    def _save_bytes(image: Any, fmt: str, **kwargs: Any) -> bytes:
+        buf = io.BytesIO()
+        image.save(buf, format=fmt, **kwargs)
+        return buf.getvalue()
+
+    def test_large_opaque_rgb_png_converts_to_same_dimension_jpeg(self) -> None:
+        from PIL import Image
+
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        src = self._make_screenshot_like_rgb(1280, 720)
+        png_bytes = self._save_bytes(src, "PNG")
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(png_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        result = CallToolResult(
+            content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+            is_error=False,
+        )
+        formatted = format_mcp_result(result)
+        assert len(formatted.content) == 1
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/jpeg"
+
+        decoded_jpeg = base64.b64decode(block.data)
+        assert len(decoded_jpeg) * 2 <= len(png_bytes)
+        with Image.open(io.BytesIO(decoded_jpeg)) as out:
+            assert out.format == "JPEG"
+            assert out.size == (1280, 720)
+
+    def test_large_fully_opaque_rgba_png_converts_with_identical_geometry_and_claim(self) -> None:
+        from PIL import Image
+
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import (
+            _MCP_PNG_COMPRESS_MIN_BYTES,
+            CAPTURE_CLAIM_META_KEY,
+        )
+
+        rgba = self._make_screenshot_like_rgb(1280, 720).convert("RGBA")
+        png_bytes = self._save_bytes(rgba, "PNG")
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(png_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        result = CallToolResult(
+            content=[
+                ImageContent(
+                    type="image",
+                    data=payload,
+                    mime_type="image/png",
+                    _meta={CAPTURE_CLAIM_META_KEY: {"stream_id": "screen", "revision_id": "r1"}},
+                )
+            ],
+            is_error=False,
+        )
+        formatted = format_mcp_result(result, producer_scope="mcp:sess:desktop:screenshot")
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/jpeg"
+        assert block.captured_frame == CapturedFrame(
+            stream_id="screen", revision_id="r1", producer_scope="mcp:sess:desktop:screenshot"
+        )
+        decoded_jpeg = base64.b64decode(block.data)
+        assert len(decoded_jpeg) * 2 <= len(png_bytes)
+        with Image.open(io.BytesIO(decoded_jpeg)) as out:
+            assert out.size == (1280, 720)
+
+    def test_transparent_rgba_png_stays_verbatim_png(self) -> None:
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        rgba = self._make_screenshot_like_rgb(1280, 720).convert("RGBA")
+        rgba.putpixel((0, 0), (10, 20, 30, 128))
+        png_bytes = self._save_bytes(rgba, "PNG")
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(png_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    def test_rgb_png_with_trns_transparency_chunk_stays_verbatim_png(self) -> None:
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        rgb = self._make_screenshot_like_rgb(1280, 720)
+        png_bytes = self._save_bytes(rgb, "PNG", transparency=(245, 246, 248))
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(png_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    def test_small_png_at_or_below_threshold_stays_verbatim_png(self) -> None:
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        small = self._make_screenshot_like_rgb(320, 180)
+        png_bytes = self._save_bytes(small, "PNG")
+        assert len(png_bytes) <= _MCP_PNG_COMPRESS_MIN_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    def test_compact_sharp_png_without_2x_jpeg_savings_stays_verbatim_png(self) -> None:
+        from PIL import Image
+
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import (
+            _MCP_JPEG_QUALITY,
+            _MCP_PNG_COMPRESS_MIN_BYTES,
+        )
+
+        # Crisp 6-color 2x2 pixel grid: PNG compresses efficiently while JPEG bloats.
+        rng = random.Random(7)
+        bw, bh = 640, 360
+        palette = [
+            (255, 255, 255),
+            (0, 0, 0),
+            (220, 30, 30),
+            (30, 180, 30),
+            (30, 60, 220),
+            (240, 220, 0),
+        ]
+        raw = bytearray(bw * bh * 3)
+        for idx in range(bw * bh):
+            r, g, b = palette[rng.randrange(len(palette))]
+            raw[idx * 3] = r
+            raw[idx * 3 + 1] = g
+            raw[idx * 3 + 2] = b
+        sharp = Image.frombytes("RGB", (bw, bh), bytes(raw)).resize(
+            (1280, 720), Image.Resampling.NEAREST
+        )
+        png_bytes = self._save_bytes(sharp, "PNG")
+        jpeg_bytes = self._save_bytes(sharp, "JPEG", quality=_MCP_JPEG_QUALITY, optimize=True)
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(png_bytes) <= IMAGE_MAX_BYTES
+        assert len(jpeg_bytes) * 2 > len(png_bytes)
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    def test_bilevel_mode_1_png_stays_verbatim_png(self) -> None:
+        from PIL import Image
+
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        rng = random.Random(99)
+        bilevel = Image.frombytes("1", (1600, 1600), rng.randbytes((1600 // 8) * 1600))
+        png_bytes = self._save_bytes(bilevel, "PNG")
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(png_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(png_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    def test_animated_apng_stays_verbatim_png(self) -> None:
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _MCP_PNG_COMPRESS_MIN_BYTES
+
+        frame1 = self._make_screenshot_like_rgb(640, 360)
+        frame2 = self._make_screenshot_like_rgb(640, 360).transpose(0)  # flip left-right
+        apng_bytes = self._save_bytes(frame1, "PNG", save_all=True, append_images=[frame2])
+        assert _MCP_PNG_COMPRESS_MIN_BYTES < len(apng_bytes) <= IMAGE_MAX_BYTES
+
+        payload = base64.b64encode(apng_bytes).decode("ascii")
+        formatted = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block = formatted.content[0]
+        assert isinstance(block, HarnessImageContent)
+        assert block.mime_type == "image/png"
+        assert block.data == payload
+
+    @pytest.mark.parametrize("mime_type", ["image/jpeg", "image/webp"])
+    def test_non_png_formats_stay_verbatim(self, mime_type: str) -> None:
+        from local_operator.mcp.tool_bridge import (
+            _MCP_PNG_COMPRESS_MIN_BYTES,
+            _image_content,
+        )
+
+        raw = b"\x00" * (_MCP_PNG_COMPRESS_MIN_BYTES + 1024)
+        payload = base64.b64encode(raw).decode("ascii")
+        image = _image_content(payload, mime_type)
+        assert image is not None
+        assert image.mime_type == mime_type
+        assert image.data == payload
+
+    def test_corrupt_and_oversized_images_still_return_none(self) -> None:
+        from local_operator.imaging import IMAGE_MAX_BYTES
+        from local_operator.mcp.tool_bridge import _image_content
+
+        assert _image_content("not valid base64!!!", "image/png") is None
+        oversized = base64.b64encode(b"x" * (IMAGE_MAX_BYTES + 1)).decode("ascii")
+        assert _image_content(oversized, "image/png") is None
+
+    def test_missing_or_failing_pillow_degrades_gracefully_to_verbatim_png(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import local_operator.helpers as helpers_module
+
+        src = self._make_screenshot_like_rgb(1280, 720)
+        png_bytes = self._save_bytes(src, "PNG")
+        payload = base64.b64encode(png_bytes).decode("ascii")
+
+        # Case 1: pillow_image_module returns None
+        monkeypatch.setattr(helpers_module, "pillow_image_module", lambda: None)
+        formatted_none = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block_none = formatted_none.content[0]
+        assert isinstance(block_none, HarnessImageContent)
+        assert block_none.mime_type == "image/png"
+        assert block_none.data == payload
+
+        # Case 2: pillow_image_module raises
+        def _boom() -> Any:
+            raise RuntimeError("pillow unavailable")
+
+        monkeypatch.setattr(helpers_module, "pillow_image_module", _boom)
+        formatted_err = format_mcp_result(
+            CallToolResult(
+                content=[ImageContent(type="image", data=payload, mime_type="image/png")],
+                is_error=False,
+            )
+        )
+        block_err = formatted_err.content[0]
+        assert isinstance(block_err, HarnessImageContent)
+        assert block_err.mime_type == "image/png"
+        assert block_err.data == payload

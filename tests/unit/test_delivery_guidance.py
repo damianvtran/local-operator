@@ -59,11 +59,17 @@ def _fields(**overrides):
 # but asks already visible in the conversation no longer need a status footer.
 # Removing that repeat requirement reduced the measured seed body 4718 -> 4495
 # chars (``len(body.split('---', 2)[2].strip())``), so 4750 -> 4500.
+# Consolidated Design + UX (2026-12-04): `designer` absorbed the live end-to-end
+# UX walkthrough plus product-agnostic anti-vibe-coding, progressive-disclosure,
+# rhythm, honest-data, forgiving-forms, stillness, and direct-copy criteria
+# (routing full checklists to `guide://design`, `skill://frontend-design`, and
+# `skill://design-qa`). Measured 6924 chars (well below the 8000 desktop cap),
+# so 5650 -> 7000; `ux-reviewer` compressed to stay within its 4650 budget (4590).
 BUDGETS = {
     "coder": 2800,
     "reviewer": 3740,
     "manager": 4500,
-    "designer": 5650,
+    "designer": 7000,
     "ux-reviewer": 4650,
     "aida": 8000,
     "qa-tester": 2780,

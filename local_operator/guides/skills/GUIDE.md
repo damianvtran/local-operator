@@ -17,8 +17,8 @@ Fourteen builtin skills are packaged inside Local Operator itself. They are rele
 - `engineering-principles` — smallest change, subtract before adding, data structures before logic, idempotency.
 - `code-review` — diff-first review with severity classification and terminal verdicts.
 - `responding-to-review` — record a disposition for each finding: verify, fix/reject/defer with evidence, one batched round (not per-finding commit/review cycles).
-- `design-qa` — deterministic UI/UX checks (contrast, spacing, overlap, clipping, copy) plus judgement rules for the rest.
-- `frontend-design` — deliberate interface design: plan before pixels, avoid the generic default look, hold a quality floor.
+- `design-qa` — deterministic UI/UX gate (contrast, spacing, overlap, clipping, copy) plus anti-vibe-coding, progressive-disclosure, and flow judgement rules.
+- `frontend-design` — deliberate UI/UX craft: job-first framing, progressive disclosure, relational rhythm, honest data, forgiving UX, stillness, direct copy, and anti-vibe-coded discipline.
 - `browser-qa` — exercise a web app through a real browser: recon, selectors, console errors, screenshot evidence.
 - `data-analysis` — profile before trust: schema, keys, missingness, reproducible queries, provenance.
 - `financial-analysis` — periods, units and currencies, reconciliation, magnitude sanity checks.
