@@ -2725,10 +2725,12 @@ def _rank_target(
         strict = _exact_linked_cleanup(target, path, prot, session_id, foreign)
         if strict is not None:
             return strict
+    plain_activity: WorktreeActivity | None = None
     if exact_cleanup and target.worktree_remove and not target.forced:
         plain = _exact_plain_cleanup(target, path, prot, session_id, env)
-        if plain is not None:
+        if isinstance(plain, RankedTarget):
             return plain
+        plain_activity = plain
     if target.worktree_remove and target.pattern is None:
         # ``git worktree remove`` without --force: git refuses tracked or
         # untracked changes itself, but deletes IGNORED files and a detached
@@ -2791,7 +2793,7 @@ def _rank_target(
             # before that fact was on the table, so it cannot cover it. A
             # running owner or an unknown PR state only withholds the LOW, so
             # the judge sees those facts. ``worktree_activity`` explains both.
-            activity = worktree_activity(path, session_id)
+            activity = plain_activity or worktree_activity(path, session_id)
             facts = _with_scan_note(activity.facts(), path)
             if own is None:
                 # Whose tree it is (QA Q1, PR #3964): the foreign-tree path
@@ -3801,8 +3803,8 @@ def _literal_worktree_remove(
 
 def _exact_plain_cleanup(
     target: Target, path: str, prot: _Protected, session_id: str, env: Mapping[str, str]
-) -> RankedTarget | None:
-    """Plain Git's own cleanliness gate makes exact registered cleanup different from force."""
+) -> RankedTarget | WorktreeActivity | None:
+    """Rank exact plain cleanup, or pass its forge observation to legacy ranking."""
     from local_operator.guardrails import provenance as prov
 
     container = os.path.dirname(path)
@@ -3818,9 +3820,13 @@ def _exact_plain_cleanup(
         # a different repository, index or config.
         or any(
             key.startswith("GIT_")
-            and key not in {
-                "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_OPTIONAL_LOCKS",
-                "GIT_PAGER", "GIT_EDITOR",
+            and key
+            not in {
+                "GIT_TERMINAL_PROMPT",
+                "GIT_ASKPASS",
+                "GIT_OPTIONAL_LOCKS",
+                "GIT_PAGER",
+                "GIT_EDITOR",
             }
             for key in env
         )
@@ -3846,23 +3852,26 @@ def _exact_plain_cleanup(
     if state == "clean":
         return RankedTarget(target, Risk.LOW, f"a clean linked git worktree ({facts})")
     if state == "open PR/MR could not be ruled out":
-        # When forge state is unknown, preserve the existing merge-proof
-        # policy; a durable ref alone does not establish that a PR is closed.
-        return None
+        # A durable ref alone does not establish that a PR is closed. Keep
+        # legacy merge-proof ranking without repeating the same forge lookup.
+        return activity
     if state == "tracked deletions remain":
         return RankedTarget(
-            target, Risk.HIGH,
+            target,
+            Risk.HIGH,
             "linked worktree state: tracked deletions remain; only preview can verify "
             "a planned literal --force removal",
             cleanup_hold=True,
         )
     review = state.startswith("dirty") or state in (
-        "sensitive ignored payload", "unverified local payload"
+        "sensitive ignored payload",
+        "unverified local payload",
     )
     if state == "busy":
         state = prov.state_phrase(path, state, session_id)
     return RankedTarget(
-        target, Risk.HIGH,
+        target,
+        Risk.HIGH,
         f"linked worktree state: {state}" + (f"; {facts}" if facts else ""),
         cleanup_hold=not review,
         hold_conditions=(HOLD_IGNORED_UNVERIFIED,) if state == "sensitive ignored payload" else (),

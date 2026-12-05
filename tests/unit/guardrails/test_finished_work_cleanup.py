@@ -435,6 +435,8 @@ async def test_plain_registered_worktree_needs_no_ignored_inventory_or_merge_pro
         _git("remote", "remove", "origin", cwd=repo)
         monkeypatch.setattr(prov, "_github_repo", lambda _: None)
         monkeypatch.setattr(prov, "_gitlab_repo", lambda _: None)
+        monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+        registry.run_dir(None).mkdir(parents=True)
         for output in wt.glob("*.cache"):
             output.unlink()
 
@@ -469,15 +471,90 @@ async def test_plain_registered_worktree_needs_no_ignored_inventory_or_merge_pro
         "bash", args, context, settings=GuardSettings(), judge=judge, forked_judge=judge
     )
     assert report.builtin_effect == BUILTIN_PASS, report.render()
-    assert not result.blocked and not judge.prompts, result
-    assert context.removal_paths == {str(wt): True}
-    assert len(snapshot(context.removal_paths)) == 1
-    result = await execute_bash("worktree-test", args, None, None, tool_context)
-    assert not result.is_error, result
+    assert result is not None and not result.blocked and not judge.prompts, result
+    paths = context.removal_paths
+    assert paths is not None and paths == {str(wt): True}
+    assert len(snapshot(paths)) == 1
+    execution = await execute_bash("worktree-test", args, None, None, tool_context)
+    assert not execution.is_error, execution
     assert not ignored_probes
     assert not wt.exists()
     assert str(wt) not in _git("worktree", "list", "--porcelain", cwd=repo)
     assert _git("rev-parse", branch, cwd=repo).strip() == head
+
+
+@pytest.mark.parametrize(("change", "risk"), [("closed", Risk.LOW), ("open", Risk.CRITICAL)])
+def test_plain_worktree_uses_branch_name_when_tag_collides(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, change: str, risk: Risk
+) -> None:
+    branch = "fix/tag-collision"
+    wt = _branch_tree(home, repo, "tag-collision")
+    _git("tag", branch, "main", cwd=repo)
+    # A raw Git short ref is disambiguated for Git consumers, not for a forge.
+    assert _git("symbolic-ref", "--short", "HEAD", cwd=wt).strip() == f"heads/{branch}"
+    queries: list[str] = []
+
+    def forge(_repo: str, head: str) -> list[prov.ForgeChange]:
+        queries.append(head)
+        return [prov.ForgeChange(93, change, "")] if head == branch else []
+
+    monkeypatch.setattr(prov, "_gh_prs", forge)
+    ranked = _rank(home, f"git -C {repo} worktree remove -- {wt}")
+    assert ranked.risk is risk, ranked.reasons
+    assert queries == [branch]
+
+
+@pytest.mark.parametrize(
+    ("owners", "risk"),
+    [
+        ("empty", Risk.LOW),
+        ("missing-registry", Risk.HIGH),
+        ("incomplete-registry", Risk.HIGH),
+        ("unreadable-ledger", Risk.HIGH),
+        ("dangling-ledger", Risk.HIGH),
+        ("live-owner", Risk.HIGH),
+    ],
+)
+def test_plain_local_worktree_requires_complete_owner_proof(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, owners: str, risk: Risk
+) -> None:
+    wt = repo / ".worktrees" / "local-owner-proof"
+    _git("worktree", "add", "-qb", "fix/local-owner-proof", str(wt), "origin/main", cwd=repo)
+    _git("remote", "remove", "origin", cwd=repo)
+    monkeypatch.setattr(prov, "_github_repo", lambda _: None)
+    monkeypatch.setattr(prov, "_gitlab_repo", lambda _: None)
+    monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+    # Exercise the real read-only registry scan and ledger in the isolated HOME.
+    directory = registry.run_dir(None)
+    if owners != "missing-registry":
+        directory.mkdir(parents=True)
+    if owners == "incomplete-registry":
+        (directory / f"{LIVE}.json").write_text("{torn")
+    elif owners in {"unreadable-ledger", "dangling-ledger"}:
+        ledger = prov.ledger_path()
+        ledger.parent.mkdir(parents=True)
+        if owners == "dangling-ledger":
+            ledger.symlink_to(home / "missing-ledger.sqlite")
+        else:
+            ledger.write_text("not a database")
+    elif owners == "live-owner":
+        record = registry.SessionRecord(
+            pid=os.getpid(),
+            kind="exec",
+            session_id=LIVE,
+            conversation_name="fixture owner",
+            cwd=str(wt),
+            model_label="fixture",
+            control_port=0,
+            control_key="",
+        )
+        registry.record_path(record.pid).write_text(json.dumps(record.to_json()))
+    ranked = _rank(home, f"git -C {repo} worktree remove -- {wt}")
+    assert ranked.risk is risk, ranked.reasons
+    if owners == "live-owner":
+        assert LIVE in ranked.targets[0].reason
+    elif risk is Risk.HIGH:
+        assert "worktree owners could not be verified" in ranked.targets[0].reason
 
 
 @pytest.mark.asyncio

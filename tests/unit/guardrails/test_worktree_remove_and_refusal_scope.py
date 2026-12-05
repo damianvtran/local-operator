@@ -36,6 +36,7 @@ from local_operator.guardrails.check import (
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.rules import Rule
+from local_operator.session.runtime import registry
 
 SID = "bbbbbbbbbbbb"
 # The real PR-lookup helpers, kept before the ``home`` fixture stubs them.
@@ -61,6 +62,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(prov, "_cwd_inventory_cache", None)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
+    # These synthetic sessions have a complete, empty owner registry.
+    registry.run_dir(state).mkdir(parents=True)
     for key in [k for k in os.environ if k.startswith(("CMUX_", "GIT_"))]:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -582,8 +585,6 @@ def test_running_owner_session_goes_to_the_judge(
     """Owner = ledger creator of the ``worktree add`` or a live session cwd inside."""
     from types import SimpleNamespace
 
-    from local_operator.session.runtime import registry
-
     wt = _add(repo, repo / ".worktrees" / "own", "own")
     real = os.path.realpath(wt)
     other = "cccccccccccc"
@@ -745,6 +746,8 @@ def test_gitlab_open_mr_refuses_and_no_mr_stays_low(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, mrs, risk: Risk
 ) -> None:
     monkeypatch.setattr(prov, "_github_repo", _REAL_GITHUB_REPO)  # real remote parsing
+    # An unavailable forge falls back to locally fetched refs, not a real host.
+    monkeypatch.setattr(prov, "_git_net", lambda *_a, **_kw: None)
     seen: list[tuple[str, str]] = []
 
     def lookup(project: str, branch: str):

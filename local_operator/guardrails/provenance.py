@@ -2779,8 +2779,15 @@ def registered_plain_worktree(
         return "busy", activity
     if ref is None:
         refs = _git(
-            ["for-each-ref", "--count=1", "--contains", commit,
-             "refs/heads", "refs/remotes", "refs/tags"],
+            [
+                "for-each-ref",
+                "--count=1",
+                "--contains",
+                commit,
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ],
             path,
         )
         if not (refs or "").strip():
@@ -2788,6 +2795,16 @@ def registered_plain_worktree(
     payload = registered_plain_payload(path, own=own)
     if payload != "clean":
         return payload, activity
+    # Activity is best-effort. For a new LOW, a missing attribution is fine
+    # only if the ledger is readable or absent and the fresh registry is complete.
+    try:
+        owners = _running_owners(
+            path, session_id, strict=True, allow_unattributed=True, allow_ancestor_creators=True
+        )
+    except Exception:  # noqa: BLE001 — incomplete owner facts are unknown, not idle
+        return "worktree owners could not be verified", None
+    if owners:
+        return "busy", replace(activity, owners_running=owners)
     # The registration could change while the forge, status or disk is read.
     # Recheck identity cheaply without running a second set of Git probes.
     try:
@@ -3220,10 +3237,17 @@ def _tagged_cache_has_no_repository(physical: str) -> bool:
 
 
 _CLEANUP_STATUS_ARGS = (
-    "-c", "core.ignorestat=false",
-    "-c", "core.trustctime=true",
-    "-c", "core.checkStat=default",
-    "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal",
+    "-c",
+    "core.ignorestat=false",
+    "-c",
+    "core.trustctime=true",
+    "-c",
+    "core.checkStat=default",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--no-renames",
+    "--untracked-files=normal",
     "--ignore-submodules=none",
 )
 
@@ -3374,7 +3398,8 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                             return "unverified local payload"
                     if child.is_dir(follow_symlinks=False):
                         if (
-                            child.name in _OS_METADATA_FILES or name.startswith("._")
+                            child.name in _OS_METADATA_FILES
+                            or name.startswith("._")
                             or name == "next-env.d.ts"
                         ) and not own():
                             return "unverified local payload"
@@ -4527,7 +4552,17 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
     """Current generation attribution for strict cleanup (missing is unknown)."""
     creators: set[str] = set()
     try:
-        conn = _connect(ledger_path(), create=False)
+        path = ledger_path()
+        conn = _connect(path, create=False)
+        if conn is None and strict:
+            # Path.exists() can swallow I/O errors, and follows symlinks. On
+            # a strict read only an actually absent ledger means no records.
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise OSError("creation ledger could not be opened")
         if conn is not None:
             try:
                 st = os.stat(real) if strict else None
@@ -4553,7 +4588,12 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
 
 
 def _running_owners(
-    real: str, session_id: str, *, strict: bool = False, allow_unattributed: bool = False
+    real: str,
+    session_id: str,
+    *,
+    strict: bool = False,
+    allow_unattributed: bool = False,
+    allow_ancestor_creators: bool = False,
 ) -> tuple[str, ...]:
     """Running sessions (not the caller) that own the worktree at ``real``.
 
@@ -4565,12 +4605,15 @@ def _running_owners(
     owner. ``strict`` requires current-generation attribution and a complete
     registry, raising on missing/unreadable facts rather than claiming idle.
 
-    ``allow_unattributed`` (strict only; the operator's exact-path approval
-    waiver, PR #4493 Q-R2-1): a tree made in a terminal, before the ledger,
-    or whose Linux ctime stamp drifted has NO recorded creator, so the only
-    owner left to find is a live session whose cwd is inside it, and the
-    strict registry scan below still finds that (and still raises when the
-    registry is incomplete). An unreadable ledger still raises.
+    ``allow_unattributed`` (strict only; exact plain cleanup and the operator's
+    exact-path approval waiver, PR #4493 Q-R2-1): a tree made in a terminal,
+    before the ledger, or whose Linux ctime stamp drifted has NO recorded
+    creator. The strict registry scan still finds a live session whose cwd is
+    inside it and raises if the registry is incomplete or the ledger unreadable.
+
+    ``allow_ancestor_creators`` preserves plain cleanup's delegator exemption
+    while requiring complete owner evidence. Strict force/consent reads keep
+    counting running ancestors.
     """
     try:
         creators = worktree_creators(real, strict=strict)
@@ -4585,7 +4628,7 @@ def _running_owners(
     # Parent links only (``subagent_ancestors``). A family member whose CWD is
     # inside the tree still counts below, and a running sibling or cousin
     # creator always counts: only the delegation chain above is waived.
-    if session_id and not strict and creators:
+    if session_id and creators and (not strict or allow_ancestor_creators):
         creators -= set(subagent_ancestors(session_id))
     running: list[str] = []
     try:
@@ -4617,11 +4660,17 @@ def worktree_activity(path: str, session_id: str = "") -> WorktreeActivity:
     """Open-PR and owning-session facts for a linked worktree (see the class)."""
     real = os.path.realpath(path)
     owners = _running_owners(real, session_id)
-    branch = _git(["symbolic-ref", "--quiet", "--short", "HEAD"], real)
-    branch = (branch or "").strip() or None
-    if branch is None:
+    # Git's abbreviated ref can be `heads/name` when a tag shares the name.
+    # Forge lookups and the pinned cleanup identity need the literal branch name.
+    ref = (_git(["symbolic-ref", "--quiet", "HEAD"], real) or "").rstrip("\n")
+    if not ref:
         # Detached: no branch, so no PR can be headed by it.
         return WorktreeActivity(None, "none", owners_running=owners)
+    if not ref.startswith("refs/heads/"):
+        return WorktreeActivity(
+            None, "unknown", pr_detail="Git branch could not be verified", owners_running=owners
+        )
+    branch = ref.removeprefix("refs/heads/")
     repo = _github_repo(real)
     tool, label, lookup, open_lookup = "gh", "PR #", _gh_prs, _gh_open_prs
     if repo is None:
@@ -5450,9 +5499,7 @@ def content_merged(real: str, tip: str, default_tip: str) -> bool:
     return not ({p for p in changed.split("\0") if p} & {p for p in differs.split("\0") if p})
 
 
-def _git_quiet(
-    args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S
-) -> str | None:
+def _git_quiet(args: Sequence[str], real: str, *, timeout: float = _GIT_TIMEOUT_S) -> str | None:
     """:func:`_git` with repo-configured programs switched off (review m1, PR #4098).
 
     ``core.fsmonitor`` and hooks are the configured executables a read-only
