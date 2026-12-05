@@ -3767,13 +3767,16 @@ def recorded_descendant_paths(
             for root in roots:
                 if len(paths) >= limit:
                     break
-                prefix = root.rstrip("/")
+                prefix = root.rstrip(os.sep)
+                # SQLite's binary order puts every longer key with the native
+                # separator in this interval. The strict lower bound excludes
+                # the root itself even when its canonical spelling ends in sep.
                 paths.extend(
                     path
                     for (path,) in conn.execute(
-                        "SELECT DISTINCT path FROM created WHERE path >= ? AND path < ?"
+                        "SELECT DISTINCT path FROM created WHERE path > ? AND path < ?"
                         " AND kind NOT IN ('symlink', 'worktree-gitfile') ORDER BY path LIMIT ?",
-                        (prefix + "/", prefix + "0", limit - len(paths)),
+                        (prefix + os.sep, prefix + chr(ord(os.sep) + 1), limit - len(paths)),
                     )
                 )
             return paths

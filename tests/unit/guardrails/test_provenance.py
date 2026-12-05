@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -125,6 +126,27 @@ def test_resolver_detects_creation_shapes(tmp_path: Path) -> None:
 
 
 # -- ledger ranking --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("sep", "root"), [("/", "/"), ("\\", "C:\\")], ids=["posix", "windows"])
+def test_recorded_descendants_use_native_ledger_separator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sep: str, root: str
+) -> None:
+    parent = f"{root}outside"
+    child = sep.join((parent, "nested", "recorded"))
+    sibling = f"{parent}{chr(ord(sep) + 1)}sibling"
+    entries = [(path, "mkdir") for path in (root, parent, child, sibling)]
+    # Exercise the real SQLite writer and reader on either host. Only the
+    # platform separator and stat of synthetic ledger paths are simulated.
+    st = tmp_path.stat()
+    monkeypatch.setattr(prov, "os", SimpleNamespace(sep=sep, stat=lambda _: st))
+    assert prov.write_records(
+        entries, owners=[SID], creator=SID, command="", state_root=tmp_path
+    ) == [root, parent, child, sibling]
+    assert prov.recorded_descendant_paths([parent], state_root=tmp_path, limit=10) == [child]
+    assert prov.recorded_descendant_paths([root], state_root=tmp_path, limit=10) == sorted(
+        [parent, child, sibling]
+    )
 
 
 def test_own_mkdir_ranks_low_and_unrecorded_stays_high(home: Path) -> None:
