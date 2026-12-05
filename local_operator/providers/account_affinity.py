@@ -41,6 +41,8 @@ _LIFETIMES = {
     },
     "openai:chat": {(300_000, "bounded-heuristic")},
     "codex:responses": {(300_000, "bounded-heuristic")},
+    "google:content": {(300_000, "bounded-heuristic"), (3_600_000, "bounded-heuristic")},
+    "google-vertex:content": {(300_000, "bounded-heuristic"), (3_600_000, "bounded-heuristic")},
 }
 _MAX_RECEIPT_BYTES = 64 * 1024
 

@@ -34283,27 +34283,49 @@ class Session:
             )
         else:
             frames = _history_captured_browser_views(llm_history)
+        default_idle_flush_ms = int(getattr(compaction_api, "IDLE_FLUSH_MS", 5_400_000))
+        model = getattr(self, "effective_model", None)
+        idle_resolver: Any = getattr(compaction_api, "idle_flush_ms_for_model", None)
+        resolved_idle: Any = (
+            idle_resolver(model) if callable(idle_resolver) else default_idle_flush_ms
+        )
+        idle_flush_ms = int(resolved_idle)
         flush = False
         stale: Any = None
         compute: Any = getattr(compaction_api, "stale_set", None)
         due: Any = getattr(compaction_api, "stale_flush_due", None)
         if callable(compute) and callable(due):
             stale = compute(swept, frames=frames)
+            default_max_frames = int(getattr(compaction_api, "STALE_FLUSH_MAX_FRAMES", 8))
+            default_max_text_bytes = int(
+                getattr(compaction_api, "STALE_FLUSH_MAX_TEXT_BYTES", 128_000)
+            )
+            ceilings_resolver: Any = getattr(compaction_api, "stale_flush_ceilings_for_model", None)
+            due_extra: dict[str, Any] = {}
+            if callable(ceilings_resolver):
+                resolved_ceilings: Any = ceilings_resolver(model)
+                max_frames, max_text_bytes = resolved_ceilings
+                if (max_frames, max_text_bytes) != (default_max_frames, default_max_text_bytes):
+                    due_extra["max_frames"] = max_frames
+                    due_extra["max_text_bytes"] = max_text_bytes
             flush = bool(
                 due(
                     swept,
                     context_window=self.effective_model.context_window,
                     wire_bytes_trigger=self._wire_trigger_bytes(compaction_api, settings) or 0,
                     stale=stale,
+                    **due_extra,
                 )
             )
         if only_if_due and not flush:
             return False
         pruned_before = _pruned_ids(llm_history)
-        # ``flush`` and ``victims`` are passed only when set, so a duck-typed
-        # hook that predates the parameters (the suite has several) keeps its
-        # old signature.
+        # ``flush``, ``idle_flush_ms`` and ``victims`` are passed only when they
+        # differ from the default, so duck-typed hooks that predate the
+        # parameters (the suite has several) keep their old signature.
         extra: dict[str, Any] = {"flush": True} if flush else {}
+        if idle_flush_ms != default_idle_flush_ms:
+            extra["idle_flush_ms"] = idle_flush_ms
         try:
             compaction_api.prune_tool_outputs(swept, now_ms, last_ms, **extra)
         except (ImportError, AttributeError):
@@ -34382,7 +34404,14 @@ class Session:
         settings = self._compaction_settings or compaction_api.CompactionSettings()
         if not getattr(settings, "enabled", True):
             return
-        idle_flush_ms = int(getattr(compaction_api, "IDLE_FLUSH_MS", 5_400_000))
+        default_idle_flush_ms = int(getattr(compaction_api, "IDLE_FLUSH_MS", 5_400_000))
+        idle_resolver: Any = getattr(compaction_api, "idle_flush_ms_for_model", None)
+        resolved_idle: Any = (
+            idle_resolver(getattr(self, "effective_model", None))
+            if callable(idle_resolver)
+            else default_idle_flush_ms
+        )
+        idle_flush_ms = int(resolved_idle)
         if int(time.time() * 1000) - last_ms < idle_flush_ms:
             return
         # The same cold-cache proof licenses shrinking the tools array: this
@@ -37006,18 +37035,18 @@ class Session:
         whole conversation at full/cache-write price instead of a cache READ.
         Sending the SAME tool schema the turn sends is what keeps the aside
         warm against the turn's cached prefix. ``tool_choice="none"`` states
-        the "reads the turn, calls nothing" intent, and the OpenAI-compatible
-        and Gemini builders put it on the wire literally (Gemini is taught to
-        honour it, since it otherwise ignores ``tool_choice`` and non-empty
-        tools would newly ALLOW a call).
+        the "reads the turn, calls nothing" intent, and non-Gemini
+        OpenAI-compatible builders put it on the wire literally.
 
-        On Anthropic the wire says ``auto``, NOT ``none``. The prompt-caching
-        docs list ``tool_choice`` as invalidating the MESSAGES level of that
-        provider's cache hierarchy (tools -> system -> messages), which made a
-        differing value the prime suspect for the fleet's head-only cache
-        events; measured live, ``none`` reads the turn's full prefix just as
-        well (``scripts/measure_aside_tool_choice_cache.py``), so the mapping
-        is hygiene against that documented rule rather than a measured saving.
+        On Anthropic and Gemini wires (native ``GoogleClient`` and Gemini
+        models routed over ``OpenAICompatClient`` such as OpenRouter/Radient),
+        the wire says ``auto``/``AUTO``, NOT ``none``/``NONE``. Anthropic's
+        prompt-caching docs list ``tool_choice`` as invalidating the MESSAGES
+        level of its cache hierarchy (tools -> system -> messages), and on
+        Gemini 4 sending ``toolConfig.functionCallingConfig.mode="NONE"`` strips
+        Position #2 (``tools``) from prompt tokenization and invalidates 100%
+        of ``systemInstruction`` + ``contents`` (measured live on Vertex
+        ``gemini-4-neon``: 21/21 = 0% cache read on first warm-prefix forks).
         The contract is enforced HERE: the loop below consumes text and
         usage only, never a ``StreamToolCallDelta``, so a ``tool_use`` block
         in the answer is inert — nothing runs, nothing joins the history. The

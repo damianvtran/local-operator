@@ -75,6 +75,7 @@ from local_operator.model import tariff
 from local_operator.model.ids import (
     _strip_gemini_segment,
     gemini_model_version,
+    is_gemini_2_5_or_later,
     is_gemini_3_or_later,
     is_gemini_4_or_later,
     is_gemini_model,
@@ -4175,9 +4176,23 @@ class OpenAICompatClient:
                     body["tools"] = _tools_to_openai(request.tools)
             else:
                 body["tools"] = _tools_to_openai(request.tools)
-                body["tool_choice"] = {"auto": "auto", "none": "none", "required": "required"}.get(
-                    request.tool_choice, "auto"
-                )
+                # For Gemini models over OpenAI-compatible gateways (OpenRouter,
+                # Radient, custom), translating ``tool_choice="none"`` to Gemini's
+                # ``mode="NONE"`` strips Position #2 (``tools``) from prompt
+                # tokenization and invalidates 100% of ``systemInstruction`` +
+                # ``contents`` on warm-prefix forks (``complete_aside``,
+                # ``_complete_warm_fork``, ``advise_compaction``,
+                # ``_cache_keepalive_ping``). Those callers deliberately send the
+                # turn's tool schema to read the cached prefix, ignore
+                # ``StreamToolCallDelta`` in Python, and retry once with
+                # ``tools=[]`` on a bare tool call. Non-Gemini models keep literal
+                # ``"none"`` byte-identical.
+                none_choice = "auto" if is_gemini_model(request.model.model_id) else "none"
+                body["tool_choice"] = {
+                    "auto": "auto",
+                    "none": none_choice,
+                    "required": "required",
+                }.get(request.tool_choice, "auto")
         max_tokens = _effective_max_tokens(request)
         if max_tokens and max_tokens > 0:
             body["max_tokens"] = max_tokens
@@ -7111,10 +7126,12 @@ class AnthropicClient:
             #
             # The no-tools callers (naming, compaction summary, server operator)
             # send ``tools=[]`` and never reach this branch, so they carry no
-            # ``tool_choice`` key at all, exactly as before. The OpenAI and
-            # Gemini builders keep a literal ``none``: neither documents a
-            # cache penalty for it, and Gemini's mode MUST stay ``NONE`` because
-            # its default with tools present is to allow calls.
+            # ``tool_choice`` key at all, exactly as before. Gemini wires
+            # (native ``GoogleClient`` and Gemini models on
+            # ``OpenAICompatClient``) apply the same ``none`` -> ``auto``/``AUTO``
+            # mapping because Gemini ``mode="NONE"`` strips Position #2
+            # (``tools``) from prompt tokenization and invalidates the cached
+            # prefix; non-Gemini OpenAI-compatible wires keep a literal ``none``.
             body["tool_choice"] = {
                 "auto": {"type": "auto"},
                 "none": {"type": "auto"},
@@ -7563,6 +7580,53 @@ class AnthropicClient:
 GOOGLE_API_URL = "https://generativelanguage.googleapis.com"
 VERTEX_API_URL = "https://aiplatform.googleapis.com"
 
+#: Official Vertex AI HTTPS hosts: global ``aiplatform.googleapis.com``,
+#: regional ``<region>-aiplatform.googleapis.com`` (e.g.
+#: ``us-central1-aiplatform.googleapis.com``, ``us-aiplatform.googleapis.com``),
+#: subdomain ``<label>.aiplatform.googleapis.com``, and multi-region
+#: ``aiplatform.(us|eu).rep.googleapis.com``.
+_VERTEX_OFFICIAL_HOST_RE = re.compile(
+    r"^(?:(?:[a-z0-9-]+(?:\.|-))?aiplatform\.googleapis\.com"
+    r"|aiplatform\.(?:us|eu)\.rep\.googleapis\.com)$"
+)
+
+
+def _is_official_google_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is Google's official AI Studio HTTPS origin."""
+    if base_url == GOOGLE_API_URL:
+        return True
+    parsed = urllib.parse.urlsplit(base_url)
+    if (
+        parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    return (parsed.hostname or "").casefold() == "generativelanguage.googleapis.com"
+
+
+def _is_official_vertex_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is an official Vertex AI HTTPS origin."""
+    if base_url == VERTEX_API_URL:
+        return True
+    parsed = urllib.parse.urlsplit(base_url)
+    if (
+        parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    host = (parsed.hostname or "").casefold()
+    return _VERTEX_OFFICIAL_HOST_RE.fullmatch(host) is not None
+
 
 # ``@`` closes the major too: Vertex model ids carry a version suffix
 # (``gemini-4@001``, ``gemini-4-neon@default``), and without it a bare major
@@ -7906,6 +7970,21 @@ class GoogleClient:
         if self._owns_client:
             await self._http.aclose()
 
+    def account_cache_endpoint_mode(
+        self, request: ChatRequest, oauth_access: "OAuthAccess | None" = None
+    ) -> str | None:
+        """Selection-time cache affinity mode for official Google / Vertex routes.
+
+        Fails closed (``None``) for models before Gemini 2.5 (no implicit
+        caching) and for any custom/third-party base URL so proxies or test
+        gateways never inherit Google-origin account stickiness.
+        """
+        if not is_gemini_2_5_or_later(request.model.model_id):
+            return None
+        if self._is_vertex(request):
+            return "google-vertex:content" if _is_official_vertex_base_url(self._base_url) else None
+        return "google:content" if _is_official_google_base_url(self._base_url) else None
+
     def _build_body(self, request: ChatRequest, *, scope: str | None = None) -> dict[str, Any]:
         # Request-time document policy: Gemini's row is the only one this wire
         # may use, and its limits are checked per block (contract amendment 6).
@@ -8103,22 +8182,38 @@ class GoogleClient:
                 }
             ]
             # Gemini has no per-request tool_choice field; it takes the mode
-            # under toolConfig.functionCallingConfig instead. It defaults to
-            # AUTO, so before an aside started sending the live tool schema this
-            # branch was never reached with tools present and the mode never
-            # mattered. Now that complete_aside sends tools with
-            # tool_choice="none" (to stay on the working turn's cache prefix),
-            # the mode MUST be pinned or the aside could newly call a tool — the
-            # opposite of the "reads the turn, calls nothing" contract. Map the
-            # cross-provider tool_choice onto Gemini's mode; unknown values fall
-            # back to AUTO, matching the other builders' safe default.
+            # under toolConfig.functionCallingConfig instead. ``none`` is
+            # DELIBERATELY sent as ``AUTO`` when ``request.tools`` is non-empty,
+            # mirroring ``AnthropicClient._build_body``.
+            #
+            # Every caller sending non-empty ``tools`` + ``tool_choice="none"``
+            # (``complete_aside``, ``_complete_warm_fork``, ``advise_compaction``,
+            # ``_cache_keepalive_ping``) sends the turn's tool schema ONLY to
+            # read the cached prefix, ignores ``StreamToolCallDelta`` in Python,
+            # and (``complete_aside`` / ``_complete_warm_fork``) retries once
+            # with ``tools=[]`` if the model emits a bare tool call. Sending
+            # ``mode="NONE"`` caused Gemini 4 to omit Position #2 (``tools``)
+            # from prompt tokenization and invalidate 100% of
+            # ``systemInstruction`` + ``contents`` (measured live on Vertex
+            # ``gemini-4-neon``: 21/21 = 0% cache read on first forks, ~14-16k
+            # token drop in ``promptTokenCount``). Callers with empty
+            # ``request.tools`` never enter this branch and omit both ``tools``
+            # and ``toolConfig``.
             body["toolConfig"] = {
                 "functionCallingConfig": {
-                    "mode": {"auto": "AUTO", "none": "NONE", "required": "ANY"}.get(
+                    "mode": {"auto": "AUTO", "none": "AUTO", "required": "ANY"}.get(
                         request.tool_choice, "AUTO"
                     )
                 }
             }
+        mode = self.account_cache_endpoint_mode(request)
+        if mode is not None:
+            # Google implicit caching carries no wire-guaranteed TTL; use a
+            # bounded-heuristic lease (60m cap for Gemini 4+ durable SSD cache,
+            # 5m for Gemini 2.5/3) so multi-account OAuth routing preserves
+            # per-account/per-project cache stickiness.
+            ttl_ms = 3_600_000 if is_gemini_4_or_later(request.model.model_id) else 300_000
+            set_wire_hint(request, mode, ttl_ms, "bounded-heuristic")
         return body
 
     @staticmethod
