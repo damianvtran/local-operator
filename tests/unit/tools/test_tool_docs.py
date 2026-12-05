@@ -749,7 +749,9 @@ MEASURED_TOKENS: dict[str, int] = {
     "hub": 876,
     # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
-    "integrations": 532,
+    # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``
+    # and ``disable_hook`` to the op enum, description, and ``hook_id`` field.
+    "integrations": 558,
     # 350 -> 351 (video phase, 2026-10-10): the ``jobs`` description now says
     # "(task/bash/video)" — the video job type is a model-visible part of what
     # ``op='list'`` shows. One token, re-measured.
