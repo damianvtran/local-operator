@@ -20,7 +20,8 @@ Key properties:
 * **Native completion verification.** Runs up to ``verifier_rounds`` (0..2)
   fresh-context :meth:`Session.verify_completion` checks with visual evidence,
   challenging the same session via :func:`build_verdict_challenge` on
-  ``FAIL``/``INCONCLUSIVE`` verdicts.
+  ``FAIL`` verdicts and (when ``verifier_challenge_on_inconclusive`` is true)
+  on ``INCONCLUSIVE`` verdicts.
 * **Secret hygiene.** Reads only the named ``api_key_env`` variable, scrubs
   credential values from every persisted artifact (``events.jsonl.gz``,
   ``outcome.json``, ``verifier/*.jsonl``), and removes sensitive auth files on
@@ -342,6 +343,7 @@ class GuestWorkerConfig(BaseModel):
     wall_s: float = Field(default=3600.0, gt=0.0)
     max_usd: float | None = Field(default=None, gt=0.0)
     verifier_rounds: int = Field(default=2, ge=0, le=2)
+    verifier_challenge_on_inconclusive: bool = True
     verifier_max_commands: int = Field(default=20, ge=1)
     verifier_wall_s: float = Field(default=300.0, gt=0.0)
     compaction_threshold_tokens: int | None = Field(default=None, gt=0)
@@ -1881,9 +1883,18 @@ async def run_guest_worker(
                         break
 
                     round_idx += 1
+                    # FAIL always challenges when another verifier round remains;
+                    # INCONCLUSIVE (e.g. unreachable/stopped external state with zero
+                    # failed checks) challenges only when configured, otherwise stop
+                    # cleanly rather than paying for a redundant agent + verifier turn.
+                    should_challenge = verdict.status == "FAIL" or (
+                        verdict.status == "INCONCLUSIVE"
+                        and config.verifier_challenge_on_inconclusive
+                    )
+                    if not should_challenge:
+                        break
                     if (
-                        verdict.status in ("FAIL", "INCONCLUSIVE")
-                        and round_idx < config.verifier_rounds
+                        round_idx < config.verifier_rounds
                         and not wall_fired
                         and (admission is None or admission.stop is None)
                     ):
@@ -2050,6 +2061,17 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to the guest worker JSON configuration file.",
     )
+    parser.add_argument(
+        "--verifier-challenge-on-inconclusive",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override config.verifier_challenge_on_inconclusive: challenge the agent "
+            "after an INCONCLUSIVE verifier verdict (use "
+            "--no-verifier-challenge-on-inconclusive to stop cleanly on INCONCLUSIVE "
+            "while still challenging FAIL)."
+        ),
+    )
     return parser
 
 
@@ -2069,6 +2091,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as error:  # noqa: BLE001 — clean CLI error exit
         print(f"guest_worker: invalid config: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
+    if args.verifier_challenge_on_inconclusive is not None:
+        config = config.model_copy(
+            update={
+                "verifier_challenge_on_inconclusive": bool(args.verifier_challenge_on_inconclusive)
+            }
+        )
     try:
         outcome = asyncio.run(_run_with_sigterm(config))
     except asyncio.CancelledError:

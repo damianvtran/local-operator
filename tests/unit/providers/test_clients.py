@@ -1723,6 +1723,203 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
 
 
 @pytest.mark.parametrize(
+    ("provider", "model_id", "base_url", "api_mode", "placement"),
+    [
+        ("openrouter", "openai/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "input"),
+        (
+            "openrouter",
+            "openai/gpt-6.2-astra",
+            "https://openrouter.ai/api/v1",
+            "responses",
+            "input",
+        ),
+        ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "OpenAI/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
+        ("openai", "gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://127.0.0.1:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://localhost:8080/v1", "responses", "input"),
+        ("openrouter", "openai/gpt-6.2-sol", "http://[::1]:8080/v1", "responses", "input"),
+        # Negative controls: unsupported model, non-openai/ OpenRouter model,
+        # unprefixed OpenRouter model, spoofed loopback host, and Codex custom base.
+        ("openai", "gpt-6.2-unknown", "http://127.0.0.1:8080/v1", "responses", "instructions"),
+        (
+            "openrouter",
+            "anthropic/claude-4.5",
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "anthropic/claude-4.5",
+            "https://openrouter.ai/api/v1",
+            "responses",
+            "instructions",
+        ),
+        ("openrouter", "gpt-6.2-sol", "https://openrouter.ai/api/v1", "responses", "instructions"),
+        ("openrouter", "gpt-6.2-sol", "http://localhost:8080/v1", "responses", "instructions"),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1.evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openrouter",
+            "openai/gpt-6.2-sol",
+            "https://openrouter.ai.evil.com/api/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://[bad]@evil.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://gwuser:pass[1]@gateway.invalid/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://user:pw@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://@127.0.0.1:8080/v1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses?x=1",
+            "responses",
+            "instructions",
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "http://127.0.0.1:8080/v1/responses#frag",
+            "responses",
+            "instructions",
+        ),
+        ("openai", "gpt-6.2-sol", "http://127.0.0.1:8080/v1", "codex", "instructions"),
+    ],
+)
+async def test_responses_developer_instructions_support_openrouter_and_loopback_proxies(
+    provider: str, model_id: str, base_url: str, api_mode: str, placement: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+    from local_operator.providers.clients import CODEX_RESPONSES_URL
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=_public_responses_sse(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    spec = build_model_spec(provider, model_id)
+    if not spec.supports_responses_api:
+        spec = spec.model_copy(update={"supports_responses_api": True})
+    request = ChatRequest(
+        model=spec, system_blocks=["Reusable guidance."], messages=[Message.user("hi")]
+    )
+    access = (
+        OAuthAccess(access_token="fixture", credential_id=1, org_id="org", kind="oauth")
+        if api_mode == "codex"
+        else None
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = OpenAICompatClient(
+            base_url, http_client=http, openai_api="responses" if access else api_mode
+        )
+        await _collect(client.stream(request, "fixture", access))
+
+    body = captured["body"]
+    expected_url = CODEX_RESPONSES_URL if access else str(httpx.URL(f"{base_url}/responses"))
+    assert captured["url"] == expected_url
+    if placement == "input":
+        assert "instructions" not in body
+        assert body["input"][0] == {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Reusable guidance."}],
+        }
+        assert body["input"][1]["role"] == "user"
+    else:
+        assert body["instructions"] == "Reusable guidance."
+        assert body["input"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://openrouter.ai.evil.com/api/v1/responses",
+        "http://127.0.0.1@evil.invalid/v1",
+        "http://127.0.0.1@evil.invalid/v1/responses",
+        "http://[bad]@evil.invalid/v1",
+        "http://[bad]@evil.invalid/v1/responses",
+        "http://gwuser:pass[1]@gateway.invalid/v1",
+        "http://gwuser:pass[1]@gateway.invalid/v1/responses",
+        "http://user:pw@127.0.0.1:8080/v1/responses",
+        "http://@127.0.0.1:8080/v1/responses",
+        "http://127.0.0.1:8080/v1/responses?x=1",
+        "http://127.0.0.1:8080/v1/responses?",
+        "http://127.0.0.1:8080/v1/responses#frag",
+        "http://127.0.0.1:8080/v1/responses#",
+        "http://127.0.0.1:badport/v1/responses",
+        "http://127.0.0.1:99999/v1/responses",
+        "http://127.0.0.1:0/v1/responses",
+        "http://[::1/v1/responses",
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "http://127.0.0.1:8080/v1/myresponses",
+        "http://127.0.0.1:8080/v1/responses/extra",
+    ],
+)
+@pytest.mark.parametrize(
+    ("provider", "model_id"),
+    [
+        ("openai", "gpt-6.2-sol"),
+        ("openrouter", "openai/gpt-6.2-sol"),
+        ("openrouter", "OpenAI/gpt-6.2-sol"),
+    ],
+)
+def test_uses_developer_instructions_rejects_adversarial_and_malformed_endpoints(
+    provider: str, model_id: str, endpoint: str
+) -> None:
+    from local_operator.model.configure import build_model_spec
+
+    spec = build_model_spec(provider, model_id)
+    client = OpenAICompatClient("http://127.0.0.1:8080/v1", openai_api="responses")
+    assert client._uses_developer_instructions(spec, endpoint) is False
+
+
+@pytest.mark.parametrize(
     (
         "model_id",
         "discovered_only",
@@ -1746,6 +1943,16 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
             False,
             None,
         ),
+        (
+            "gpt-6.2-sol",
+            True,
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "chat/completions",
+            False,
+            False,
+            None,
+        ),
         ("gpt-6.1-sol", True, None, "responses", "responses", False, True, None),
         ("gpt-5.6-sol", False, None, "responses", "responses", False, True, None),
         ("gpt-6.2-sol", False, None, "responses", "responses", True, True, None),
@@ -1760,16 +1967,28 @@ async def test_responses_developer_instructions_are_scoped_to_official_models_an
             True,
             "24h",
         ),
+        (
+            "gpt-6.2-sol",
+            False,
+            "http://127.0.0.1:8080/v1",
+            "responses",
+            "responses",
+            True,
+            True,
+            "24h",
+        ),
     ],
     ids=[
         "default-responses",
         "explicit-chat",
         "custom-base",
+        "discovered-loopback",
         "older-discovered",
         "catalogue",
         "curated-responses",
         "curated-explicit-chat",
         "curated-custom-base",
+        "curated-loopback",
     ],
 )
 async def test_openai_model_preserves_endpoint_and_cache_key_contract(

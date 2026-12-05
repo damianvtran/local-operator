@@ -34,9 +34,11 @@ from local_operator.evaluation.guest_worker import (
     _write_outcome_json,
     build_kickoff_prompt,
     build_local_verifier_inspector,
+    build_parser,
     declare_desktop_mcp_server,
     guest_worker_tool_surface,
     load_config,
+    main,
     run_guest_worker,
 )
 from local_operator.harness.request_admission import RequestAdmissionRefused
@@ -227,8 +229,25 @@ class TestConfigAndSurface:
         assert loaded.model == "gpt-5.4"
         assert loaded.max_usd == 2.5
         assert loaded.verifier_wall_s == 300.0
+        assert loaded.verifier_challenge_on_inconclusive is True
         assert loaded.compaction_threshold_tokens is None
         assert MAX_RECOVERABLE_ERROR_RETRIES == 4
+
+        cfg_no_inc = tmp_path / "worker-no-inconclusive.json"
+        cfg_no_inc.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out2"),
+                    "config_dir": str(tmp_path / "cfg2"),
+                    "verifier_challenge_on_inconclusive": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert load_config(cfg_no_inc).verifier_challenge_on_inconclusive is False
 
         with_threshold = _base_config(tmp_path, compaction_threshold_tokens=150_000)
         assert with_threshold.compaction_threshold_tokens == 150_000
@@ -547,6 +566,208 @@ class TestGuestWorkerExecution:
         assert [v["status"] for v in outcome["verifier_verdicts"]] == ["FAIL", "PASS"]
         assert outcome["final_text"] == "Fixed missing footer."
         assert outcome["requests"] == 2
+
+    @pytest.mark.asyncio
+    async def test_verifier_inconclusive_challenge_toggle(self, tmp_path: Path) -> None:
+        async def on_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del images
+            reply = "Retried after challenge." if len(sess.prompts) > 1 else "Initial completion."
+            msg = Message(role="assistant", content=[TextContent(text=reply)], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        # Case 1: Default (verifier_challenge_on_inconclusive=True) challenges on INCONCLUSIVE.
+        inc_round = {"n": 0}
+
+        def on_verify_inc_then_pass(**kwargs: Any) -> VerifierVerdict:
+            del kwargs
+            inc_round["n"] += 1
+            if inc_round["n"] == 1:
+                return VerifierVerdict(
+                    status="INCONCLUSIVE",
+                    findings="UNVERIFIED: External service is stopped.",
+                    ended_by="verdict",
+                    job_id="v-inc-1",
+                )
+            return VerifierVerdict(
+                status="PASS",
+                findings="All reachable checks verified.",
+                ended_by="verdict",
+                job_id="v-inc-2",
+            )
+
+        fake_default = FakeSession(on_prompt=on_prompt, on_verify=on_verify_inc_then_pass)
+
+        @asynccontextmanager
+        async def opener_default(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_default
+
+        cfg_default = _base_config(tmp_path / "default_true", verifier_rounds=2)
+        assert cfg_default.verifier_challenge_on_inconclusive is True
+        outcome_default = await run_guest_worker(
+            cfg_default,
+            session_opener=opener_default,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_default["status"] == "completed"
+        assert len(fake_default.prompts) == 2
+        assert len(fake_default.verify_calls) == 2
+        assert [v["status"] for v in outcome_default["verifier_verdicts"]] == [
+            "INCONCLUSIVE",
+            "PASS",
+        ]
+
+        # Case 2: verifier_challenge_on_inconclusive=False stops cleanly on INCONCLUSIVE
+        # without issuing a challenge prompt or a redundant second verifier round.
+        fake_no_inc = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="INCONCLUSIVE",
+                findings="UNVERIFIED: External service is stopped.",
+                ended_by="verdict",
+                job_id="v-no-inc-1",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener_no_inc(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_inc
+
+        cfg_no_inc = _base_config(
+            tmp_path / "disabled_inc",
+            verifier_rounds=2,
+            verifier_challenge_on_inconclusive=False,
+        )
+        outcome_no_inc = await run_guest_worker(
+            cfg_no_inc,
+            session_opener=opener_no_inc,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_no_inc["status"] == "completed"
+        assert len(fake_no_inc.prompts) == 1
+        assert len(fake_no_inc.verify_calls) == 1
+        assert [v["status"] for v in outcome_no_inc["verifier_verdicts"]] == ["INCONCLUSIVE"]
+        assert outcome_no_inc["final_text"] == "Initial completion."
+
+        # Case 3: verifier_challenge_on_inconclusive=False STILL challenges on FAIL.
+        fail_round = {"n": 0}
+
+        def on_verify_fail_then_pass(**kwargs: Any) -> VerifierVerdict:
+            del kwargs
+            fail_round["n"] += 1
+            if fail_round["n"] == 1:
+                return VerifierVerdict(
+                    status="FAIL",
+                    findings="UNMET: Output file missing required header.",
+                    ended_by="verdict",
+                    job_id="v-fail-1",
+                )
+            return VerifierVerdict(
+                status="PASS",
+                findings="Required header verified present.",
+                ended_by="verdict",
+                job_id="v-fail-2",
+            )
+
+        fake_fail = FakeSession(on_prompt=on_prompt, on_verify=on_verify_fail_then_pass)
+
+        @asynccontextmanager
+        async def opener_fail(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_fail
+
+        cfg_fail = _base_config(
+            tmp_path / "disabled_fail",
+            verifier_rounds=2,
+            verifier_challenge_on_inconclusive=False,
+        )
+        outcome_fail = await run_guest_worker(
+            cfg_fail,
+            session_opener=opener_fail,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_fail["status"] == "completed"
+        assert len(fake_fail.prompts) == 2
+        assert len(fake_fail.verify_calls) == 2
+        assert [v["status"] for v in outcome_fail["verifier_verdicts"]] == ["FAIL", "PASS"]
+
+    def test_cli_verifier_challenge_on_inconclusive_flag_and_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        parser = build_parser()
+        assert parser.parse_args(["--config", "c.json"]).verifier_challenge_on_inconclusive is None
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--no-verifier-challenge-on-inconclusive"]
+            ).verifier_challenge_on_inconclusive
+            is False
+        )
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--verifier-challenge-on-inconclusive"]
+            ).verifier_challenge_on_inconclusive
+            is True
+        )
+
+        seen_configs: list[GuestWorkerConfig] = []
+
+        async def fake_run(config: GuestWorkerConfig) -> dict[str, Any]:
+            seen_configs.append(config)
+            return {"status": "completed"}
+
+        monkeypatch.setattr(gw_mod, "_run_with_sigterm", fake_run)
+
+        cfg_true_path = tmp_path / "cfg_true.json"
+        cfg_true_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out_true"),
+                    "config_dir": str(tmp_path / "cfg_true"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_false_path = tmp_path / "cfg_false.json"
+        cfg_false_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out_false"),
+                    "config_dir": str(tmp_path / "cfg_false"),
+                    "verifier_challenge_on_inconclusive": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Default JSON (omitted -> True), CLI omitted -> True
+        assert main(["--config", str(cfg_true_path)]) == 0
+        # Default JSON (True), CLI --no-verifier-challenge-on-inconclusive -> False
+        assert (
+            main(["--config", str(cfg_true_path), "--no-verifier-challenge-on-inconclusive"]) == 0
+        )
+        # JSON explicit false, CLI omitted -> preserves False
+        assert main(["--config", str(cfg_false_path)]) == 0
+        # JSON explicit false, CLI --verifier-challenge-on-inconclusive -> overrides to True
+        assert main(["--config", str(cfg_false_path), "--verifier-challenge-on-inconclusive"]) == 0
+
+        assert [c.verifier_challenge_on_inconclusive for c in seen_configs] == [
+            True,
+            False,
+            False,
+            True,
+        ]
 
     @pytest.mark.asyncio
     async def test_wall_bound_aborts_turn_and_skips_verifier(self, tmp_path: Path) -> None:

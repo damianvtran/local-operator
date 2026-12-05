@@ -295,7 +295,10 @@ async def test_stale_frames_flush_in_one_batch_at_the_ceiling(tmp_path):
         STALE_FLUSH_MAX_FRAMES,
     )
 
-    reads = [SCREENS[index % len(SCREENS)] for index in range(16)]
+    reads = [
+        SCREENS[index % len(SCREENS)]
+        for index in range(STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES + 4)
+    ]
     stream = RecordingStream(reads)
     session = _session(tmp_path, stream)
     try:
@@ -405,11 +408,16 @@ async def test_a_long_run_on_a_200k_model_stays_under_the_image_limit(tmp_path):
         for path in paths:
             _PIXELS.pop(path, None)
 
+    from local_operator.compaction.pruning import (
+        SESSION_KEEP_RECENT_FRAMES,
+        STALE_FLUSH_MAX_FRAMES,
+    )
+
     assert len(stream.frames_sent) == len(paths) + 2
     # 90 is the provider limit (100) less the margin; the frame ceiling holds
-    # the run far below it (8 stale + 2 retained at most).
+    # the run well below it (STALE_FLUSH_MAX_FRAMES - 1 stale + retained at most).
     assert max(stream.frames_sent) <= 90
-    assert max(stream.frames_sent) <= 10
+    assert max(stream.frames_sent) <= STALE_FLUSH_MAX_FRAMES + SESSION_KEEP_RECENT_FRAMES
 
 
 @pytest.mark.asyncio
