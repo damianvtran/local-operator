@@ -832,3 +832,29 @@ async def test_first_run_becomes_pending_and_greets_after_any_provider_login(
     )
     assert row["hidden"] is True
     assert f"providers={provider}" in row["message"]
+
+
+def test_aida_first_contact_routes_to_packaged_first_run_guide() -> None:
+    """Aida's seed routes first contact to guide://first-run with all walkthrough topics."""
+    from local_operator.agent_profiles import load_seed
+    from local_operator.guides import discover_guides, make_guide_resolver
+
+    seed = load_seed("aida")
+    assert seed is not None
+    assert "guide://first-run" in seed.instructions
+    assert len(seed.instructions) <= 8000
+
+    resolver = make_guide_resolver({g.name: g for g in discover_guides()})
+    body = resolver("guide://first-run")
+    assert body is not None
+    for required in (
+        "software-development",
+        "local-operator-development",
+        "lop teams search",
+        "guide://mcp",
+        "1Password",
+        "guide://inline-ui",
+        "guide://mobile",
+        'op="spawn"',
+    ):
+        assert required in body, f"Missing {required!r} in guide://first-run"
