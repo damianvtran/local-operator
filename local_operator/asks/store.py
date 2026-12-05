@@ -368,6 +368,12 @@ def _unlock(fd: int) -> None:
         pass
 
 
+# What a checked append knows (see :meth:`AskLogWriter.append_outcome`).
+APPEND_OK = "appended"
+APPEND_REFUSED = "refused"  # verified zero-write: nothing reached the log
+APPEND_UNCONFIRMED = "unconfirmed"  # bytes may be present; durability not proven
+
+
 class AskLogWriter:
     """The ONE way a row reaches ``asks.jsonl``: an acquired lock plus a checked append.
 
@@ -411,6 +417,20 @@ class AskLogWriter:
         self.acquired = False
 
     def __enter__(self) -> "AskLogWriter":
+        # R1-4: ``__exit__`` never runs when ``__enter__`` itself raises, so an
+        # interruption (SIGINT, a cancelled task) between the open and the end
+        # of lock acquisition would leak the descriptor — and on POSIX the flock
+        # lives exactly as long as that descriptor, leaving the journal locked
+        # for every later writer. ``BaseException`` (not ``Exception``) because
+        # ``KeyboardInterrupt`` is the case that matters.
+        try:
+            self._acquire()
+        except BaseException:
+            self._release()
+            raise
+        return self
+
+    def _acquire(self) -> None:
         try:
             self._directory.mkdir(parents=True, exist_ok=True)
             flags = (append_flags() & ~os.O_WRONLY) | os.O_RDWR
@@ -422,7 +442,7 @@ class AskLogWriter:
                     0o600,
                 )
         except OSError as exc:
-            self._close()
+            self._release()
             raise AskLogOpenError(str(exc)) from exc
         lock_fd = self._lock_target()
         for attempt in range(_LOCK_ATTEMPTS):
@@ -437,13 +457,18 @@ class AskLogWriter:
                 time.sleep(_LOCK_RETRY_S)
         if not self.acquired:
             logger.debug("ask log lock contended; refusing rather than appending unlocked")
-        return self
 
     def __exit__(self, *_exc: object) -> None:
-        if self.acquired:
-            _unlock(self._lock_target())
+        self._release()
+
+    def _release(self) -> None:
+        """Unlock (when held) and close, in a ``finally`` so neither can skip the other."""
+        try:
+            if self.acquired and self._fd is not None:
+                _unlock(self._lock_target())
+        finally:
             self.acquired = False
-        self._close()
+            self._close()
 
     def _lock_target(self) -> int:
         """POSIX locks the log's own descriptor; Windows locks the sidecar's."""
@@ -462,21 +487,63 @@ class AskLogWriter:
                     pass
 
     def _on_current_inode(self) -> bool:
+        # ``is None``, never truthiness: descriptor 0 is a valid fd when the
+        # process has closed stdin, and ``0 or -1`` would call it a replaced log.
+        if self._fd is None:
+            return False
         try:
-            return os.path.samestat(os.fstat(self._fd or -1), os.stat(self._path))
+            return os.path.samestat(os.fstat(self._fd), os.stat(self._path))
         except OSError:
+            return False
+
+    def confirm_current(self) -> bool:
+        """``True`` only when the log THIS lock is held on is current and fsynced.
+
+        R1-1: a keyed retry that finds its row already in the log must not
+        acknowledge it ("existing" / "found") on visibility alone — a row can be
+        readable yet never have reached disk (the first writer's ``fsync``
+        failed), and a path swapped to a new inode would let us read one file
+        while holding the lock on another. So the decision is tied to the one
+        locked inode: it must still be what the path names, the SAME descriptor
+        must sync cleanly, and it must still be what the path names afterwards.
+        Call it AFTER the read it vouches for. It never writes.
+        """
+        fd = self._fd
+        if fd is None or not self.acquired:
+            return False
+        try:
+            if not self._on_current_inode():
+                logger.warning("ask log %s was replaced under the lock; not confirming", self._path)
+                return False
+            os.fsync(fd)
+            return self._on_current_inode()
+        except OSError:
+            logger.warning("ask-log sync check failed in %s", self._path, exc_info=True)
             return False
 
     def append(self, event: Mapping[str, Any]) -> bool:
         """Append one framed row. ``True`` only when it is whole, on the current log, and synced."""
+        return self.append_outcome(event) == APPEND_OK
+
+    def append_outcome(self, event: Mapping[str, Any]) -> str:
+        """Append one framed row and say what is known about it.
+
+        R1-2: ``False`` used to cover two different facts. ``APPEND_REFUSED``
+        means NOTHING reached the log (no lock, replaced inode, torn tail, the
+        write itself raised): the caller may truthfully say "not recorded".
+        ``APPEND_UNCONFIRMED`` means bytes may be there — the write was short, or
+        the full row landed and the sync/inode check after it failed — so a
+        reader may already see the row. The caller must not claim either "not
+        recorded" or "durable", and must never append it again.
+        """
         fd = self._fd
         if fd is None or not self.acquired:
-            return False
+            return APPEND_REFUSED
         payload = json.dumps(dict(event), separators=(",", ":"), sort_keys=True).encode() + b"\n"
         try:
             if not self._on_current_inode():
                 logger.warning("ask log %s was replaced under the lock; not appending", self._path)
-                return False
+                return APPEND_REFUSED
             size = os.fstat(fd).st_size
             if size:
                 os.lseek(fd, size - 1, os.SEEK_SET)
@@ -485,34 +552,47 @@ class AskLogWriter:
                         "ask log %s ends in an unterminated row; refusing to append behind it",
                         self._path,
                     )
-                    return False
+                    return APPEND_REFUSED
+        except OSError:
+            logger.warning("ask-log pre-append check failed in %s", self._path, exc_info=True)
+            return APPEND_REFUSED
+        try:
             written = os.write(fd, payload)
-            if written != len(payload):
-                # The log now ends in a torn row. Do NOT continue or truncate:
-                # the tail check above refuses later appends until an operator
-                # looks at it, and readers already skip a torn final line.
-                logger.warning(
-                    "short ask-log write in %s (%d/%d)", self._path, written, len(payload)
-                )
-                return False
+        except OSError:
+            # ``write(2)`` raising means it stored nothing.
+            logger.warning("ask-log write failed in %s", self._path, exc_info=True)
+            return APPEND_REFUSED
+        if written != len(payload):
+            # The log now ends in a torn row. Do NOT continue or truncate:
+            # the tail check above refuses later appends until an operator
+            # looks at it, and readers already skip a torn final line (but a
+            # row missing only its newline can still parse, hence UNCONFIRMED).
+            logger.warning("short ask-log write in %s (%d/%d)", self._path, written, len(payload))
+            return APPEND_UNCONFIRMED
+        try:
             os.fsync(fd)
             if not self._on_current_inode():
                 logger.warning("ask log %s was replaced during the append", self._path)
-                return False
-            return True
+                return APPEND_UNCONFIRMED
         except OSError:
-            logger.warning("ask-log append failed in %s", self._path, exc_info=True)
-            return False
+            logger.warning("ask-log sync failed in %s", self._path, exc_info=True)
+            return APPEND_UNCONFIRMED
+        return APPEND_OK
+
+
+def append_event_outcome(session_directory: Path | str, event: Mapping[str, Any]) -> str:
+    """One checked append, reported as ``APPEND_OK`` / ``APPEND_REFUSED`` / ``APPEND_UNCONFIRMED``."""
+    try:
+        with AskLogWriter(session_directory) as log:
+            return log.append_outcome(event)
+    except AskLogOpenError:
+        logger.warning("could not open the ask log in %s", session_directory, exc_info=True)
+        return APPEND_REFUSED
 
 
 def append_event(session_directory: Path | str, event: Mapping[str, Any]) -> bool:
     """Append one event row. True only when the checked append succeeded."""
-    try:
-        with AskLogWriter(session_directory) as log:
-            return log.append(event)
-    except AskLogOpenError:
-        logger.warning("could not open the ask log in %s", session_directory, exc_info=True)
-        return False
+    return append_event_outcome(session_directory, event) == APPEND_OK
 
 
 def read_events(session_directory: Path | str, *, strict: bool = False) -> list[dict[str, Any]]:
@@ -1915,6 +1995,10 @@ __all__ = [
     "STATUS_TIMED_OUT",
     "STATUS_WITHDRAWN",
     "append_event",
+    "append_event_outcome",
+    "APPEND_OK",
+    "APPEND_REFUSED",
+    "APPEND_UNCONFIRMED",
     "AskLogWriter",
     "AskLogOpenError",
     "ASKS_LOCK_NAME",

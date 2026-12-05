@@ -25,7 +25,7 @@ import pytest
 
 from local_operator.asks import store
 from local_operator.asks.queue import AskQueue
-from tests.unit.asks.test_queue import BASE, FakeSession
+from tests.unit.asks.test_queue import BASE, FakeSession, _questions
 from tests.unit.asks.test_store import _queued
 from tests.unit.team_bridge.test_h5_queue_idem import FP, _question
 
@@ -250,3 +250,298 @@ def test_add_context_short_write_is_false_not_a_lost_or_garbled_row(
         _short_write(patch, keep=7)
         assert queue.add_context(ask_id, title="t", body="b", source="notify") is False
     assert [e["kind"] for e in store.read_events(queue.session_dir)] == [store.EVENT_QUEUED]
+
+
+# -- review round 1 on #4858 --------------------------------------------------
+#
+# R1-1 visible-but-unsynced rows must not be acknowledged; R1-2 "refused" and
+# "unconfirmed" are different facts; R1-3 a definite refusal keeps the draft's
+# earlier cells; R1-4 an interrupted entry must not leak the lock; R1-5 fd 0.
+
+
+def _fail_sync_for(monkeypatch: pytest.MonkeyPatch, log: Path) -> list[int]:
+    """Make ``fsync`` fail with EIO for the journal's inode ONLY; count the failures."""
+    real_fsync = os.fsync
+    failures: list[int] = []
+
+    def selective(fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), os.stat(log)):
+            failures.append(fd)
+            raise OSError(5, "EIO")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", selective)
+    return failures
+
+
+def _rows(queue: AskQueue) -> list[dict[str, Any]]:
+    return store.read_events(queue.session_dir)
+
+
+def _keyed(queue: AskQueue) -> dict[str, Any]:
+    return queue.enqueue_idempotent(issuance_key="iss-1", fingerprint=FP, questions=[_question()])
+
+
+def test_r1_1_a_visible_row_whose_sync_failed_is_not_acknowledged_as_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    log = store.asks_log_path(queue.session_dir)
+    with monkeypatch.context() as patch:
+        # the first writer's row lands whole and visible, but its sync fails
+        queue.session_dir.mkdir(parents=True, exist_ok=True)
+        log.touch()
+        _fail_sync_for(patch, log)
+        first = _keyed(queue)
+        assert first["ok"] is False and first["unconfirmed"] is True
+        retry = _keyed(queue)  # persistent EIO: still cannot be proven on disk
+        assert retry["ok"] is False and retry["unconfirmed"] is True
+        assert "details" not in retry  # no "existing" acknowledgement
+    assert len(_rows(queue)) == 1  # never a duplicate row behind the visible one
+    ok = _keyed(queue)  # the disk recovers: the SAME ask is now acknowledged
+    assert ok["ok"] is True and ok["details"]["status"] == "existing"
+    assert len(_rows(queue)) == 1
+
+
+def test_r1_1_existing_is_not_acknowledged_when_the_lock_is_on_a_replaced_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    assert _keyed(queue)["ok"]
+    log = store.asks_log_path(queue.session_dir)
+    twin = queue.session_dir / "twin"
+    twin.write_bytes(log.read_bytes())  # same visible row, a DIFFERENT (unsynced) inode
+    real_try_lock = store._try_lock
+
+    def swap_then_lock(fd: int) -> bool:
+        os.replace(twin, log)
+        return real_try_lock(fd)
+
+    monkeypatch.setattr(store, "_try_lock", swap_then_lock)
+    swapped = _keyed(queue)
+    assert swapped["ok"] is False and swapped["unconfirmed"] is True
+    assert len(_rows(queue)) == 1
+
+
+def _bridge_stub(tmp_path: Path) -> Any:
+    import types
+
+    from local_operator.session.session import Session
+
+    stub = types.SimpleNamespace(_config_dir=tmp_path, session_id="s1")
+    stub._scope_fingerprint = Session._scope_fingerprint
+    stub._bridge_ask_scan = lambda m, s: Session._bridge_ask_scan(stub, m, s)
+    stub.lookup = lambda m, s: Session._bridge_ask_lookup(stub, m, s)
+    return stub
+
+
+def test_r1_1_bridge_recovery_finds_only_a_row_confirmed_on_the_locked_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.team_bridge.test_h5_queue_idem import MESSAGE_ID, SCOPE
+
+    queue = _queue(tmp_path)
+    assert _keyed(queue)["ok"]
+    log = store.asks_log_path(queue.session_dir)
+    stub = _bridge_stub(tmp_path)
+    verdict, ask_id, _ = stub.lookup(MESSAGE_ID, SCOPE)
+    assert verdict == "found" and ask_id
+
+    with monkeypatch.context() as patch:  # sync failing: visible, never "found"
+        failures = _fail_sync_for(patch, log)
+        assert stub.lookup(MESSAGE_ID, SCOPE)[0] == "unavailable"
+        assert failures
+
+    twin = queue.session_dir / "twin"  # lock on the old inode, row on the new one
+    twin.write_bytes(log.read_bytes())
+    real_try_lock = store._try_lock
+
+    def swap_then_lock(fd: int) -> bool:
+        os.replace(twin, log)
+        return real_try_lock(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_try_lock", swap_then_lock)
+        assert stub.lookup(MESSAGE_ID, SCOPE)[0] == "unavailable"
+
+    with monkeypatch.context() as patch:  # a contended lock cannot confirm either
+        patch.setattr(store, "_try_lock", lambda fd: False)
+        assert stub.lookup(MESSAGE_ID, SCOPE)[0] == "unavailable"
+    assert stub.lookup(MESSAGE_ID, SCOPE)[0] == "found"
+    assert len(_rows(queue)) == 1
+
+
+def test_r1_2_the_writer_tells_a_zero_write_refusal_from_an_unconfirmed_append(
+    session: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _log(session)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_try_lock", lambda fd: False)
+        assert store.append_event_outcome(session, _queued("a-1")) == store.APPEND_REFUSED
+    assert not log.exists() or log.read_bytes() == b""
+    with monkeypatch.context() as patch:
+        failures = _fail_sync_for(patch, log)
+        assert store.append_event_outcome(session, _queued("a-1")) == store.APPEND_UNCONFIRMED
+        assert failures
+    # the whole row did land; it is neither reported lost nor appended again
+    assert [e["ask_id"] for e in store.read_events(session)] == ["a-1"]
+    assert store.append_event(session, _queued("a-1")) is True  # a caller's own, explicit retry
+    with monkeypatch.context() as patch:
+        _short_write(patch)
+        assert store.append_event_outcome(session, _queued("a-2")) == store.APPEND_UNCONFIRMED
+
+
+def test_r1_2_ordinary_enqueue_reports_uncertainty_not_a_lost_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    queue.session_dir.mkdir(parents=True, exist_ok=True)
+    log = store.asks_log_path(queue.session_dir)
+    log.touch()
+    with monkeypatch.context() as patch:
+        _fail_sync_for(patch, log)
+        outcome = queue.enqueue(_questions(1), None)
+    assert outcome["ok"] is False and outcome["unconfirmed"] is True
+    assert "could not be recorded" not in outcome["error"]
+    assert "may have been recorded" in outcome["error"]
+    assert len(_rows(queue)) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_try_lock", lambda fd: False)
+        refused = queue.enqueue(_questions(1, text="Other?"), None)
+    assert refused == {
+        "ok": False,
+        "error": "the ask could not be recorded on this session's ask log.",
+    }
+
+
+def test_r1_2_a_live_answer_whose_sync_failed_is_uncertain_and_never_reappended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    ask_id = str(queue.enqueue(_questions(1), None)["details"]["ask_id"])
+    log = store.asks_log_path(queue.session_dir)
+    with monkeypatch.context() as patch:
+        failures = _fail_sync_for(patch, log)
+        outcome = queue.respond(ask_id, {"q0": ["yes"]}, by="terminal")
+        assert len(failures) == 1
+    assert outcome["ok"] is False and outcome["unconfirmed"] is True
+    assert "retryable" not in outcome
+    assert "could not be recorded" not in outcome["error"]
+    kinds = [e["kind"] for e in _rows(queue)]
+    assert kinds == [store.EVENT_QUEUED, store.EVENT_ANSWERED]
+    again = queue.respond(ask_id, {"q0": ["no"]}, by="terminal")  # honest "already answered"
+    assert again["ok"] is False
+    assert [e["kind"] for e in _rows(queue)] == kinds  # no second append
+
+
+def test_r1_2_a_zero_write_refusal_keeps_its_established_answer_sentence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    ask_id = str(queue.enqueue(_questions(1), None)["details"]["ask_id"])
+    before = store.asks_log_path(queue.session_dir).read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_try_lock", lambda fd: False)
+        outcome = queue.respond(ask_id, {"q0": ["yes"]}, by="terminal")
+    assert outcome["ok"] is False and outcome["error"] == "the answer could not be recorded."
+    assert store.asks_log_path(queue.session_dir).read_bytes() == before
+
+
+def test_r1_3_a_definite_refusal_on_the_last_cell_keeps_the_earlier_cells(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    ask_id = str(queue.enqueue(_questions(2), None)["details"]["ask_id"])
+    first = queue.answer_one(ask_id, "q0", ["a"], by="mirror")
+    assert first == {"ok": True, "settled": False, "waiting": ["q1"]}
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_try_lock", lambda fd: False)
+        refused = queue.answer_one(ask_id, "q1", ["b"], by="mirror")
+    assert refused["ok"] is False and "retryable" not in refused
+    assert queue.draft_question_ids(ask_id) == ["q0"]  # q0 survives, q1 can retry
+    settled = queue.answer_one(ask_id, "q1", ["b"], by="mirror")
+    assert settled == {"ok": True, "settled": True, "waiting": []}
+    answered = [e for e in _rows(queue) if e["kind"] == store.EVENT_ANSWERED]
+    assert len(answered) == 1 and set(answered[0]["answers"]) == {"q0", "q1"}
+
+
+def test_r1_3_an_unconfirmed_or_lost_settle_still_discards_the_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = _queue(tmp_path)
+    ask_id = str(queue.enqueue(_questions(2), None)["details"]["ask_id"])
+    assert queue.answer_one(ask_id, "q0", ["a"], by="mirror")["ok"]
+    log = store.asks_log_path(queue.session_dir)
+    with monkeypatch.context() as patch:
+        _fail_sync_for(patch, log)
+        outcome = queue.answer_one(ask_id, "q1", ["b"], by="mirror")
+    assert outcome["ok"] is False and outcome["unconfirmed"] is True
+    assert queue.draft_question_ids(ask_id) == []  # the row may be there: no replay
+
+
+def test_r1_4_an_interrupted_entry_closes_the_descriptor_and_frees_the_lock(
+    session: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_try_lock = store._try_lock
+
+    def lock_then_interrupt(fd: int) -> bool:
+        assert real_try_lock(fd)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_try_lock", lock_then_interrupt)
+        writer = store.AskLogWriter(session)
+        with pytest.raises(KeyboardInterrupt):
+            writer.__enter__()
+        assert writer._fd is None and writer.acquired is False
+    with store.AskLogWriter(session) as second:  # nothing is left holding the flock
+        assert second.acquired is True
+        assert second.append(_queued("a-1")) is True
+
+
+def test_r1_4_exit_closes_even_when_the_unlock_is_interrupted(
+    session: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(fd: int) -> None:
+        raise KeyboardInterrupt
+
+    writer = store.AskLogWriter(session)
+    writer.__enter__()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_unlock", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            writer.__exit__(None, None, None)
+    assert writer._fd is None
+    with store.AskLogWriter(session) as second:
+        assert second.acquired is True
+
+
+def test_r1_5_descriptor_zero_is_a_valid_log_descriptor(session: Path) -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from local_operator.asks import store\n"
+        "os.close(0)\n"
+        "with store.AskLogWriter(Path(sys.argv[1])) as log:\n"
+        "    assert log._fd == 0, log._fd\n"
+        "    assert log.acquired\n"
+        "    ok = log.append({'v': 1, 'kind': 'queued', 'ask_id': 'a-fd0', 'at': 1})\n"
+        "print('APPENDED' if ok else 'REFUSED')\n"
+    )
+    root = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(session)],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=root,
+        stdin=subprocess.DEVNULL,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "APPENDED"
+    assert [e["ask_id"] for e in store.read_events(session)] == ["a-fd0"]

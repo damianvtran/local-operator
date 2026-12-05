@@ -15498,7 +15498,34 @@ class Session:
         scope — a question carrying this message id under a DIFFERENT scope is
         AMBIGUOUS (hold: never terminalized as ours, never duplicated). Any
         read/fold failure is UNAVAILABLE, which is not "no ask exists".
+
+        R1-1 (#4858): ``found`` is what lets the caller mark the issuance
+        ``raised`` and stop retrying, so a row that is merely VISIBLE is not
+        enough — it may never have reached disk. A hit is re-read under the ask
+        log's lock and acknowledged only once that same locked inode is proven
+        current and synced; otherwise it is ``unavailable`` (held, retried at the
+        trusted boundary), never ``found`` and never a reason to enqueue again.
         """
+
+        verdict = self._bridge_ask_scan(message_id, scope)
+        if verdict[0] != "found":
+            return verdict
+        try:
+            from local_operator.asks import store as asks_store
+
+            directory = asks_store.session_dir(self._config_dir, self.session_id)
+            with asks_store.AskLogWriter(directory) as log:
+                if not log.acquired:
+                    return ("unavailable", "", "ask_log_unconfirmed")
+                again = self._bridge_ask_scan(message_id, scope)
+                if again == verdict and log.confirm_current():
+                    return again
+        except Exception:  # noqa: BLE001 — unavailable is its own answer
+            logger.warning("bridge ask: could not confirm the ask log", exc_info=True)
+        return ("unavailable", "", "ask_log_unconfirmed")
+
+    def _bridge_ask_scan(self, message_id: str, scope: Mapping[str, Any]) -> tuple[str, str, str]:
+        """One unlocked read-and-match of the ask log (see ``_bridge_ask_lookup``)."""
 
         try:
             from local_operator.asks import store as asks_store
