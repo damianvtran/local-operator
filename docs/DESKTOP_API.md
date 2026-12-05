@@ -4083,7 +4083,14 @@ client supplied: it re-resolves every source itself.
 `GET /v1/desktop/team-bridge/holds?expected_account_id=…` lists every held
 conversation message on this machine, metadata only (no body, sender label or
 screener reason: the renderer joins those itself). `{enabled, key_protection,
-items: [...]}`, oldest hold first. Each item:
+items: [...]}`, oldest hold first. `key_protection` is `hardware` (a signature
+needs the device), `file_only` (any process running as this user can read the
+key), or `unavailable` (no operator anchor is set up, so no Deliver or Discard
+can be signed and verified until `lop operator init` runs). A refused signature
+answers `409 release_signing_unavailable` and logs one closed-code line at
+WARNING, `signing_unavailable word=<word> reason=<no_anchor|no_key|backend_unavailable>`;
+`no_anchor` wins over a broken key backend, since no signature could verify.
+Each item:
 
 | Field | Type | Meaning |
 |---|---|---|
