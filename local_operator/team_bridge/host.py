@@ -94,11 +94,13 @@ def bridge_roster_root_session_id(config_dir: Path, transcript: Transcript) -> s
     A resumed child can reach the same factory without a live parent object.
     Missing origin alone is not evidence: the child sidecar is best effort.
     Require the host-only Aida birth row as well, for the exact designated
-    directory. Any origin sidecar (including a damaged one) vetoes that row:
-    for example, a fork can copy its parent's transcript but not its authority.
+    directory. Any origin sidecar (including a damaged one) or host lineage
+    row vetoes that birth: a restored transcript cannot carry root authority
+    if the host recorded it as a child.
     """
     from local_operator.aida.bootstrap import BIRTH_CUSTOM_TYPE
     from local_operator.aida.state import STATE_SCHEMA, is_aida_session
+    from local_operator.guardrails.provenance import read_lineage
     from local_operator.resume import ORIGIN_NAME
 
     session_id = transcript.directory.name
@@ -116,10 +118,18 @@ def bridge_roster_root_session_id(config_dir: Path, transcript: Transcript) -> s
     try:
         (transcript.directory / ORIGIN_NAME).lstat()
     except FileNotFoundError:
-        return session_id
+        pass
     except OSError:
         return None
-    return None
+    else:
+        return None
+    # This is the registry written by resume.mark_session_origin. Its absence
+    # is normal for a fresh root; an unreadable registry cannot clear the veto.
+    try:
+        registry = read_lineage(config_dir, strict=True)
+    except (OSError, ValueError):
+        return None
+    return None if session_id in registry else session_id
 
 
 #: The ``bridge_credential_pin_gone`` refusals (model-facing tool results, like

@@ -404,11 +404,24 @@ async def test_roster_tool_requires_positive_root_authority(runtime, hub, case):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin", ["root", "unknown", "child", "malformed"])
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "root",
+        "root_with_registry",
+        "unknown",
+        "child",
+        "malformed",
+        "registry_child",
+        "registry_unreadable",
+        "registry_malformed",
+    ],
+)
 async def test_real_host_roster_ancestry(runtime, hub, monkeypatch, origin):
     from local_operator.agents import AgentRegistry
     from local_operator.aida.bootstrap import _create_session_dir
     from local_operator.config import ConfigManager
+    from local_operator.guardrails.provenance import lineage_path, record_lineage
     from local_operator.resume import ORIGIN_NAME, ORIGIN_SUBAGENT, mark_session_origin
     from local_operator.session.session import Session
     from local_operator.session.transcript import Transcript
@@ -417,8 +430,9 @@ async def test_real_host_roster_ancestry(runtime, hub, monkeypatch, origin):
     from local_operator.tools import registry
     from tests.unit.test_session_factory import _args
 
-    rt, _ = runtime
+    rt, auth = runtime
     directory = rt.config_dir / "sessions" / COS
+    retained = None
     if origin == "unknown":
         transcript = Transcript(directory)
         await transcript.append_custom("fixture", {})
@@ -429,6 +443,28 @@ async def test_real_host_roster_ancestry(runtime, hub, monkeypatch, origin):
         mark_session_origin(directory, ORIGIN_SUBAGENT, parent="sess_parent")
     elif origin == "malformed":
         (directory / ORIGIN_NAME).write_text('{"origin":', encoding="utf-8")
+    elif origin == "root_with_registry":
+        record_lineage("sess_other", origin=ORIGIN_SUBAGENT, parent=COS, state_root=rt.config_dir)
+    elif origin == "registry_child":
+        # A retained registration from a root classification must still check
+        # the caller's fresh host context after a restore with child lineage.
+        transcript = Transcript(directory)
+        try:
+            assert host.bridge_roster_root_session_id(rt.config_dir, transcript) == COS
+        finally:
+            transcript.close()
+        root = ToolContext(bridge_runtime=rt, session_id=COS, ancestor_session_ids=())
+        root.bind_bridge_roster_root(COS, ())
+        retained = build_bridge_tool(root)
+        assert retained is not None and "- channel_members:" in render_tool_doc(retained)
+        record_lineage(COS, origin=ORIGIN_SUBAGENT, parent="sess_parent", state_root=rt.config_dir)
+        assert not (directory / ORIGIN_NAME).exists()
+    elif origin == "registry_unreadable":
+        lineage_path(rt.config_dir).mkdir(parents=True)
+    elif origin == "registry_malformed":
+        path = lineage_path(rt.config_dir)
+        path.parent.mkdir(parents=True)
+        path.write_text('{"child":', encoding="utf-8")
 
     def runtime_for_session(*, session_id, **_):
         assert session_id == COS
@@ -455,16 +491,8 @@ async def test_real_host_roster_ancestry(runtime, hub, monkeypatch, origin):
         published = next(tool for tool in session._tools if tool.name == "bridge")
         live = session._build_tool_context()
         [live_bridge] = real_create_tools(live, ["bridge"])
-        expected = origin == "root"
+        expected = origin in {"root", "root_with_registry"}
         assert ("ancestor_session_ids" in warm_context.model_fields_set) is expected
-        assert published.execute is not None
-        listed = await published.execute("host-list", {"op": "channels"}, None, None, live)
-        assert not listed.is_error
-        calls = hub.calls.copy()
-        assert calls == [("GET", LIST_PATH, f"tenant_id={TENANT}&limit=50", 200)]
-        outcome = await published.execute(
-            "host-roster", {"op": "channel_members", "channel_id": ROOM}, None, None, live
-        )
         observations = [
             (
                 "channel_members" in tool.parameters["properties"]["op"]["enum"],
@@ -472,12 +500,18 @@ async def test_real_host_roster_ancestry(runtime, hub, monkeypatch, origin):
             )
             for tool in (warm_bridge, published, live_bridge)
         ]
-        assert (observations, not outcome.is_error, len(hub.calls) - len(calls)) == (
-            [(expected, expected)] * 3,
-            expected,
-            int(expected),
-        ), f"warm ancestry explicit: {'ancestor_session_ids' in warm_context.model_fields_set}"
+        assert observations == [(expected, expected)] * 3
+        assert hub.calls == [] and auth.resolve_requests == 0
         assert all("- channels:" in render_tool_doc(tool) for tool in (published, live_bridge))
+        assert published.execute is not None
+        listed = await published.execute("host-list", {"op": "channels"}, None, None, live)
+        assert not listed.is_error
+        calls = hub.calls.copy()
+        assert calls == [("GET", LIST_PATH, f"tenant_id={TENANT}&limit=50", 200)]
+        credential_requests = auth.resolve_requests
+        args = {"op": "channel_members", "channel_id": ROOM}
+        outcome = await published.execute("host-roster", args, None, None, live)
+        assert (not outcome.is_error) is expected
         assert outcome.details is not None
         if expected:
             assert json.loads(outcome.content[0].model_dump()["text"]) == {
@@ -491,6 +525,12 @@ async def test_real_host_roster_ancestry(runtime, hub, monkeypatch, origin):
             assert hub.calls == [*calls, ("GET", f"{LIST_PATH}/{ROOM}", f"tenant_id={TENANT}", 200)]
         else:
             assert outcome.details["code"] == "not_chief_of_staff"
+            if retained is not None:
+                assert retained.execute is not None
+                rejected = await retained.execute("retained-roster", args, None, None, live)
+                assert rejected.is_error and rejected.details is not None
+                assert rejected.details["code"] == "not_chief_of_staff"
+            assert hub.calls == calls and auth.resolve_requests == credential_requests
     finally:
         await session.dispose()
 
