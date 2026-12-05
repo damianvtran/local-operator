@@ -2424,3 +2424,156 @@ class TestGuestWorkerArchiveDurability:
         assert ver_err2["errno"] is None
         assert ver_err2["errno_name"] is None
         assert (out_dir2 / "outcome.json").is_file()
+
+
+class TestMatchedEvaluationHooks:
+    def test_mcp_only_surface_and_raw_instruction_only(self, tmp_path: Path) -> None:
+        mcp_only_no_ask = guest_worker_tool_surface(ask_enabled=False, mode="mcp_only")
+        assert len(mcp_only_no_ask) > 0
+        assert all(name.startswith("mcp__desktop_") for name in mcp_only_no_ask)
+        assert not (set(mcp_only_no_ask) & set(GUEST_WORKER_NATIVE_TOOLS))
+
+        mcp_only_with_ask = guest_worker_tool_surface(ask_enabled=True, mode="mcp_only")
+        assert "mcp__desktop_ask_user" in mcp_only_with_ask
+        assert not (set(mcp_only_with_ask) & set(GUEST_WORKER_NATIVE_TOOLS))
+
+        raw_cfg = _base_config(
+            tmp_path,
+            instruction="EXACT UPSTREAM TASK BYTES",
+            tool_surface_mode="mcp_only",
+            raw_instruction_only=True,
+        )
+        assert build_kickoff_prompt(raw_cfg) == "EXACT UPSTREAM TASK BYTES"
+
+        stock_cfg = _base_config(tmp_path, instruction="EXACT UPSTREAM TASK BYTES")
+        assert stock_cfg.tool_surface_mode == "stock"
+        assert stock_cfg.raw_instruction_only is False
+        assert stock_cfg.base_url is None
+        assert stock_cfg.openai_api is None
+        assert build_kickoff_prompt(stock_cfg) != "EXACT UPSTREAM TASK BYTES"
+
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://:8080",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:0",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080?q=1",
+            "http://127.0.0.1:8080#frag",
+            "http://[::1",
+        ):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, base_url=bad_url)
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, tool_surface_mode="invalid")
+
+    @pytest.mark.asyncio
+    async def test_base_url_bridging_openai_responses_seeding_and_env_restore(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://previous.example/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai-key-1234567890")
+        captured: dict[str, Any] = {}
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            captured["prompt_text"] = text
+            captured["env_during_session"] = os.environ.get("OPENAI_BASE_URL")
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="ok")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del mode
+            captured["spec"] = spec
+            captured["roots"] = roots
+            yield fake
+
+        cfg = _base_config(
+            tmp_path,
+            provider="openai",
+            model="gpt-6.2-sol",
+            instruction="Run exact prompt",
+            tool_surface_mode="mcp_only",
+            raw_instruction_only=True,
+            base_url="http://127.0.0.1:41234/v1/",
+            verifier_rounds=0,
+            allow_ambient=False,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert captured["prompt_text"] == "Run exact prompt"
+        assert captured["env_during_session"] == "http://127.0.0.1:41234/v1"
+        assert all(t.startswith("mcp__desktop_") for t in captured["spec"].tools)
+        assert not (set(captured["spec"].tools) & set(GUEST_WORKER_NATIVE_TOOLS))
+
+        # Previous OPENAI_BASE_URL is restored in finally.
+        assert os.environ.get("OPENAI_BASE_URL") == "https://previous.example/v1"
+
+        # Seeded config.yml sets providers.openai.api = responses and excludes OPENAI_BASE_URL
+        # from untrusted child shells.
+        seeded = yaml.safe_load((Path(cfg.config_dir) / "config.yml").read_text(encoding="utf-8"))
+        assert seeded["values"]["providers"]["openai"]["api"] == "responses"
+        assert "OPENAI_BASE_URL" in seeded["values"]["shell_environment"]["exclude"]
+
+    @pytest.mark.asyncio
+    async def test_anthropic_base_url_bridging_and_restore_on_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        seen_url: list[str | None] = []
+
+        @asynccontextmanager
+        async def failing_opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            seen_url.append(os.environ.get("ANTHROPIC_BASE_URL"))
+            raise RuntimeError("boom during open")
+            yield  # pragma: no cover
+
+        cfg = _base_config(
+            tmp_path,
+            provider="anthropic",
+            model="claude-sonnet-5-5",
+            base_url="http://127.0.0.1:45555/",
+            verifier_rounds=0,
+            allow_ambient=False,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=failing_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "failed"
+        assert seen_url == ["http://127.0.0.1:45555"]
+        assert "ANTHROPIC_BASE_URL" not in os.environ
+
+    def test_seed_config_dir_explicit_openai_api_mode_and_existing_config(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_dir = tmp_path / "cfg_existing"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "config.yml").write_text(
+            yaml.safe_dump({"values": {"hosting": "openai", "providers": {"openai": {"x": 1}}}}),
+            encoding="utf-8",
+        )
+        cfg = _base_config(
+            tmp_path,
+            config_dir=str(cfg_dir),
+            provider="openai",
+            model="gpt-6.2-sol",
+            openai_api="responses",
+        )
+        _seed_config_dir(cfg, cfg_dir)
+        doc = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
+        assert doc["values"]["providers"]["openai"] == {"x": 1, "api": "responses"}
