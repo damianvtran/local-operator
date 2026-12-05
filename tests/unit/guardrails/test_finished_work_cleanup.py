@@ -255,24 +255,41 @@ def test_unconditioned_cleanup_hold_keeps_general_guidance() -> None:
     assert "ignored files" not in text
 
 
-def test_plain_exact_own_checkout_accepts_shared_link_witness(home: Path, repo: Path) -> None:
-    wt = _branch_tree(home, repo, "plain-shared-link")
+@pytest.mark.parametrize("nested", [None, "checkout", "bare"], ids=["clean", "checkout", "bare"])
+def test_plain_exact_own_checkout_accepts_shared_link_witness(
+    home: Path, repo: Path, nested: str | None
+) -> None:
+    wt = _branch_tree(home, repo, "plain-shared-link", creator=ME)
     _git("remote", "remove", "origin", cwd=repo)
     _git("config", "core.excludesFile", str(home / "excludes"), cwd=repo)
     (home / "excludes").write_text("node_modules\n")
-    (repo / "node_modules").mkdir()
+    shared = repo / "node_modules"
+    shared.mkdir()
+    marker = shared / "outside.txt"
+    marker.write_text("shared bytes\n")
     (wt / "node_modules").symlink_to("../../node_modules")
     _record(home, wt, creator=ME)
     command = f"git -C {repo} worktree remove -- {wt}"
     assert _rank(home, command).risk is Risk.LOW
 
-    # A lockfile mismatch breaks the shared-link witness, but this is the
-    # session's OWN tree: its ``node_modules`` is regenerable output it made
-    # (PR #4493), and removing a link deletes no bytes. Sibling and foreign
-    # trees still need the witness (test_family_delete_ownership).
+    # With a stale lockfile, only the creation witness and a repo-free link
+    # target can authorize unlinking the shared dependency path.
     (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '8.0'\n")
+    foreign = _rank(home, command, sid=DONE)
+    assert foreign.risk is Risk.HIGH, foreign.reasons
+    if nested:
+        flags = ["--bare"] if nested == "bare" else []
+        _git("init", "-q", *flags, str(shared / "package" / "nested"), cwd=repo)
     ranked = _rank(home, command)
-    assert ranked.risk is Risk.LOW, ranked.reasons
+    if nested:
+        assert ranked.risk is Risk.HIGH, ranked.reasons
+        assert "unverified local payload" in ranked.targets[0].reason
+        assert (wt / "node_modules").is_symlink()
+    else:
+        assert ranked.risk is Risk.LOW, ranked.reasons
+        _git("worktree", "remove", "--", str(wt), cwd=repo)
+        assert not wt.exists()
+        assert marker.read_text() == "shared bytes\n"
 
 
 @pytest.mark.parametrize("creator", [ME, DONE], ids=["own", "foreign"])

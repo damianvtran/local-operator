@@ -53,8 +53,6 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for sid in (SID, CHILD, OTHER, ASKER):
         (state / "sessions" / sid / "scratchpad").mkdir(parents=True)
     (state / "config.yml").write_text("version: 1\n")
-    # Exact plain cleanup requires a readable owner inventory even when empty.
-    runtime_registry.ensure_run_dir(state)
     # Synthetic trees are never live process cwd; dedicated worktree-removal
     # controls cover live/unknown inventory without depending on fleet latency.
     monkeypatch.setattr(prov, "_live_cwd_inside", lambda _, **_kw: False)
@@ -297,6 +295,9 @@ def _git(*args: str, cwd: Path) -> None:
 
 @pytest.fixture
 def repo(home: Path) -> Path:
+    # Exact plain worktree cleanup needs a readable owner inventory. Other
+    # provenance tests must not inherit proof that their creator has ended.
+    runtime_registry.ensure_run_dir(home / ".local-operator")
     repo = home / "proj"
     repo.mkdir()
     _git("init", "-q", "-b", "main", cwd=repo)

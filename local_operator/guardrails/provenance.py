@@ -2865,7 +2865,9 @@ def cleanup_activity_known(identity: CleanupIdentity, activity: WorktreeActivity
     )
 
 
-def _shared_dependencies_link(real: str, entry: str) -> bool:
+def _shared_dependencies_link(
+    real: str, entry: str, *, own: Callable[[], bool] | None = None
+) -> bool:
     if entry != "node_modules" or os.path.basename(os.path.dirname(real)) != ".worktrees":
         return False
     root = os.path.dirname(os.path.dirname(real))
@@ -2898,7 +2900,10 @@ def _shared_dependencies_link(real: str, entry: str) -> bool:
             for p in (root, real)
         ):
             return True
-    return False
+    # On the exact plain route only, the legacy creation proof can cover a
+    # stale lockfile. Git unlinks this known external dependency path without
+    # touching its bytes, but an unreadable target or a nested repo still holds.
+    return own is not None and own() and _no_repository_below(os.path.join(root, entry))
 
 
 def _finder_metadata_file(real: str, entry: str) -> bool:
@@ -3365,13 +3370,13 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
 
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
-    stack: list[tuple[str, str, bool, str | None]] = [(real, "", False, None)]
+    stack: list[tuple[str, str, bool, bool, str | None]] = [(real, "", False, False, None)]
     off_list_counts: dict[str, int] = {}
     seen = 0
     try:
         dev = os.lstat(real).st_dev
         while stack:
-            current, relative, sensitive_parent, off_list_root = stack.pop()
+            current, relative, sensitive_parent, regenerable_parent, off_list_root = stack.pop()
             current_stat = os.lstat(current)
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
@@ -3396,7 +3401,7 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     key = os.path.join(relative, child.name)
                     sensitive = sensitive_parent or _is_sensitive_ignored_name(name)
                     if child.is_symlink() and key not in tracked:
-                        if _shared_dependencies_link(real, key):
+                        if _shared_dependencies_link(real, key, own=own):
                             continue
                         # Unlinking an ignored file link (even .env or a
                         # dangling link) removes no target bytes. Do not use
@@ -3421,18 +3426,17 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                             return "unverified local payload"
                         if sensitive and key not in tracked_dirs and not own():
                             return "sensitive ignored payload"
-                        # Keep the legacy bounded proof for off-list ignored
-                        # directories. An inner cache name must not give the
-                        # enclosing directory the regenerable-walk budget.
+                        # A regenerable ignored subtree shares the full walk
+                        # budget, including unnamed children such as target/debug.
+                        # An inner cache name cannot reset an enclosing off-list
+                        # cap; neither budget skips sensitivity or repository checks.
+                        ignored = key not in tracked_dirs
+                        regenerable = regenerable_parent or (ignored and child.name in _REGENERABLE)
                         child_root = off_list_root
-                        if (
-                            child_root is None
-                            and key not in tracked_dirs
-                            and child.name not in _REGENERABLE
-                        ):
+                        if child_root is None and ignored and not regenerable:
                             child_root = key
                             off_list_counts[key] = 0
-                        stack.append((child.path, key, sensitive, child_root))
+                        stack.append((child.path, key, sensitive, regenerable, child_root))
                     elif sensitive and key not in tracked and not own():
                         return "sensitive ignored payload"
             if {"head", "objects", "refs"} <= markers:

@@ -259,6 +259,40 @@ def test_g_exhausted_walk_under_other_name_is_held(home: Path, repo: Path) -> No
     assert v.risk is not Risk.LOW, v.targets[0].reason
 
 
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("sensitive", "sensitive ignored payload"),
+        ("unreadable", "local payload could not be verified"),
+        ("overflow", "local payload could not be verified"),
+    ],
+)
+def test_regenerable_walk_still_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, expected: str
+) -> None:
+    root = os.path.realpath(tmp_path)
+    output = Path(root) / "target" / "debug" / "deps"
+    _bulk(output, n=4)
+    monkeypatch.setattr(prov, "_PYCACHE_SCAN_LIMIT", 3)
+    scan = prov._registered_plain_disk_payload
+    assert scan(root, set(), own=lambda: False) == "clean"
+
+    if failure == "sensitive":
+        (output / ".env.local").touch()
+    elif failure == "overflow":
+        monkeypatch.setattr(prov, "_MERGED_WALK_ENTRIES", 6)
+    else:
+        scandir = os.scandir
+
+        def unreadable(path):
+            if path == str(output):
+                raise PermissionError(path)
+            return scandir(path)
+
+        monkeypatch.setattr(prov.os, "scandir", unreadable)
+    assert scan(root, set(), own=lambda: False) == expected
+
+
 def test_h_deep_nested_repository_in_target_is_held(home: Path, repo: Path) -> None:
     """A ``.git`` below ``_holds_git``'s depth, past its entry bound, still holds."""
     deep = _wt(repo) / "target" / "a" / "b" / "c" / "d" / "e" / "vendored"
