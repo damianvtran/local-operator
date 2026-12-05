@@ -114,8 +114,10 @@ def append_settled(session_directory: Path | str, event: Mapping[str, Any]) -> b
     ``store.append_event`` returns after a single unchecked ``write`` — fine for
     an owner that still holds the answer in memory, not for a receipt that
     promises "saved". A short write is completed rather than abandoned (a torn
-    line would glue itself to the next writer's row); any failure is reported
-    as False and the caller treats the write as unconfirmed.
+    line would glue itself to the next writer's row); if the write still fails
+    part-way, the fragment is neutralised in place
+    (:func:`_neutralise_partial_append`, never truncated). Any failure is
+    reported as False and the caller treats the write as unconfirmed.
 
     Call with :func:`settlement_lock` held.
     """
@@ -134,13 +136,37 @@ def append_settled(session_directory: Path | str, event: Mapping[str, Any]) -> b
         # other appenders queueing behind this one. Same bounded, fall-through
         # semantics as before — the settlement lock is what decides winners.
         with store._NonBlockingLock(fd):  # noqa: SLF001
-            view = memoryview(payload)
-            while view:
-                written = os.write(fd, view)
-                if written <= 0:
-                    raise OSError("ask-log append wrote nothing")
-                view = view[written:]
-            os.fsync(fd)
+            info = os.fstat(fd)
+            start = info.st_size
+            written_total = 0
+            # OWNERSHIP PROOF, kept per write: the file is append-only, so after
+            # OUR write returns, ``size == start + written_total`` holds only if
+            # nothing else was appended since the size was read — no foreign row
+            # ahead of the fragment (one that could even share its first bytes)
+            # and none between two of our own writes. Any other size, or a
+            # failed ``fstat``, means ownership of the bytes is not PROVEN and
+            # the fragment is never touched.
+            proven = True
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("ask-log append wrote nothing")
+                    written_total += written
+                    view = view[written:]
+                    if proven:
+                        try:
+                            proven = os.fstat(fd).st_size == start + written_total
+                        except OSError:
+                            proven = False
+                os.fsync(fd)
+            except OSError:
+                if proven and 0 < written_total < len(payload):
+                    _neutralise_partial_append(
+                        directory, (info.st_dev, info.st_ino), start, payload[:written_total]
+                    )
+                raise
         return True
     except OSError:
         logger.warning("ask-log settled append failed in %s", directory, exc_info=True)
@@ -149,9 +175,117 @@ def append_settled(session_directory: Path | str, event: Mapping[str, Any]) -> b
         os.close(fd)
 
 
+def _read_at(fd: int, offset: int, size: int) -> bytes:
+    """``size`` bytes at ``offset`` (``os.pread`` does not exist on Windows)."""
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, size)
+
+
+def _neutralise_partial_append(
+    directory: Path, identity: tuple[int, int], start: int, ours: bytes
+) -> None:
+    """Turn the unterminated fragment THIS append left into one blank line, in place.
+
+    WHY: a write that lands part of a row and then fails (``ENOSPC``, ``EIO``)
+    leaves bytes with no line feed. The strict reader every admission uses
+    refuses a log whose last row is unterminated, so without this one disk-full
+    moment turns the whole session's saved-first door into a permanent 503, and
+    the next ordinary writer would glue its row onto the fragment.
+
+    WHY NOT TRUNCATE. Truncating back to ``start`` looks like the obvious undo,
+    and it is unsafe: ``store.append_event`` (enqueue, context, the keyed bridge
+    door) deliberately falls through to an UNLOCKED ``O_APPEND`` write when it
+    cannot get the log's ``flock`` within its bounded retry, so no lock this
+    process holds excludes every appender, and a row landing between any check
+    and an ``ftruncate`` would be cut off with the fragment — a silently lost
+    row. Nothing here can make that exclusion real without making enqueue fail
+    on contention, which is another door's contract.
+
+    WHAT IS SAFE INSTEAD: overwrite the fragment's own bytes, same length, and
+    nothing else. The file does not shrink or grow, so a concurrent append is
+    untouched wherever it lands (if a row already follows the fragment, the new
+    line feed is what stops it gluing onto the fragment's tail). The fragment
+    becomes spaces plus a final ``\\n``: a whitespace-only line, which every
+    reader already skips (the tolerant ones) or is told to skip
+    (``read_complete_events``). Only a REGION PROVEN OURS is touched, and
+    anything unproven is left exactly as found, so strict admission keeps
+    refusing it — it never learns to ignore arbitrary corruption:
+
+    * the caller PROVED the region is ours: after each of our writes the file
+      size was exactly ``start + bytes written so far`` (see ``append_settled``).
+      Content alone is NOT identity — a foreign row ahead of ours can share our
+      first bytes (every row starts ``{``) — so a size that disagrees, even once,
+      leaves the fragment alone;
+    * the file reopened here is the very file we appended to (device and inode
+      of the reopened descriptor, checked on that descriptor, so a path replaced
+      since cannot be written through);
+    * belt and braces: the byte before ``start`` ends a line (or ``start`` is
+      0), and the bytes at ``[start, start + len(ours))`` equal our prefix.
+
+    Best-effort and fail-closed: any error leaves the fragment, the caller
+    already reports the append as unconfirmed.
+    """
+    path = store.asks_log_path(directory)
+    try:
+        # NOT the append descriptor: ``O_APPEND`` would send this write to the end.
+        fd = os.open(path, os.O_RDWR | store._O_BINARY)  # noqa: SLF001
+    except OSError:
+        logger.warning("could not reopen the ask log in %s to repair it", directory, exc_info=True)
+        return
+    try:
+        reopened = os.fstat(fd)
+        if (reopened.st_dev, reopened.st_ino) != identity:
+            logger.warning("ask log in %s is not the file we appended to; not repaired", directory)
+            return
+        if start > 0 and _read_at(fd, start - 1, 1) != b"\n":
+            logger.warning("ask-log fragment in %s does not start a line; not repaired", directory)
+            return
+        if _read_at(fd, start, len(ours)) != ours:
+            logger.warning("ask-log bytes in %s are not our fragment; not repaired", directory)
+            return
+        blank = b" " * (len(ours) - 1) + b"\n"
+        os.lseek(fd, start, os.SEEK_SET)
+        if os.write(fd, blank) != len(blank):
+            logger.warning("ask-log fragment in %s only partly repaired", directory)
+            return
+        os.fsync(fd)
+    except OSError:
+        logger.warning("could not repair a partial ask-log append in %s", directory, exc_info=True)
+    finally:
+        os.close(fd)
+
+
+def sync_log(session_directory: Path | str) -> None:
+    """``fsync`` the ask log, or raise :class:`SettlementStorageError`.
+
+    A same-id replay finds its row already on the file and used to acknowledge
+    on that alone — but the first attempt may have failed exactly at its sync,
+    and a line visible in the page cache is not a line on disk. The replay's 2xx
+    claims "saved", so it re-establishes the durability itself. Call with
+    :func:`settlement_lock` held.
+    """
+    try:
+        fd = os.open(
+            store.asks_log_path(session_directory), os.O_WRONLY | os.O_APPEND | store._O_BINARY
+        )  # noqa: SLF001
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise SettlementStorageError(str(error)) from error
+
+
 def busy_refusal() -> dict[str, Any]:
     """The queue-shaped refusal for a contended lock (retry is the remedy)."""
     return {"ok": False, "error": render.STORE_BUSY, "code": CODE_BUSY}
+
+
+_ANSWERED_STATES = (store.STATUS_ANSWERED, store.STATUS_LATE)
+
+
+def _already_answered(record: Mapping[str, Any]) -> str:
+    return render.refusal_copy({**record, "status": store.STATUS_ANSWERED})
 
 
 def held_winner_refusal(record: Mapping[str, Any] | None) -> str:
@@ -166,9 +300,9 @@ def held_winner_refusal(record: Mapping[str, Any] | None) -> str:
     """
     if record is None or not store.submission_marker(record):
         return ""
-    if record.get("status") not in (store.STATUS_ANSWERED, store.STATUS_LATE):
+    if record.get("status") not in _ANSWERED_STATES:
         return ""
-    return render.refusal_copy({**record, "status": store.STATUS_ANSWERED})
+    return _already_answered(record)
 
 
 def submission_digest(cells: Mapping[str, Sequence[str]]) -> str:
@@ -268,11 +402,24 @@ def admit_first_answer(
             normalised = {str(k): [str(v) for v in (vals or ())] for k, vals in answers.items()}
             if submission_digest(normalised) != str(winner.get("submission_digest") or ""):
                 return {"ok": False, "error": render.SUBMISSION_CONFLICT, "code": CODE_CONFLICT}
+            # The first attempt may have written its whole line and then failed
+            # at the sync (a retryable 503). The line is visible in the page
+            # cache, so the replay's 2xx has to establish durability itself.
+            sync_log(directory)
             if after_append is not None:
                 # The repair half of a replay: a publication lost after the
                 # first append is redone before any 2xx is returned.
                 after_append(events)
             return {"ok": True, "replay": True, "delivered": bool(record.get("delivered"))}
+        if submission_id and winner is not None and record.get("status") in _ANSWERED_STATES:
+            # A SAVED answer cannot take over from an ORDINARY first answer that
+            # already won (a legacy late answer, or an older client's): the fold
+            # reads the FIRST ``answered`` event, so a marked row appended after
+            # it would be acknowledged "saved" and then never be the answer, nor
+            # be delivered. Replay was settled above; a request with no
+            # ``submission_id`` keeps the legacy ladder, and a revision is its
+            # own door.
+            return {"ok": False, "error": _already_answered(record)}
         held_out = live_only(record) if live_only is not None else ""
         if held_out in _LIVE_ONLY_BEFORE_LADDER:
             # A relay's answer belongs to its ORIGIN's log (never save against
@@ -464,18 +611,18 @@ def settle_hint(
 def publish_ask_row(
     config_dir: Path | str,
     session_id: str,
-    ask_id: str,
     events: Sequence[Mapping[str, Any]],
     now: int,
 ) -> None:
-    """Publish THIS ask's committed row into the index. Lock held by the caller.
+    """Publish the committed fold into the index. Lock held by the caller.
 
-    The cold publisher has no transcript, so it must not rewrite the session's
-    whole entry (``AskQueue(None)._refresh()`` would compute every sibling's
-    ``delivered`` from a transcript it does not have and erase proven
-    delivery). It patches one row from the committed fold and keeps the rest:
-    siblings, ``cwd``, a prior ``delivered: true`` and the owner-counted card
-    context. A missing or unreadable entry is reconstructed from the log.
+    The cold publisher has no transcript, so it must not call
+    ``AskQueue(None)._refresh()``, which would compute every sibling's
+    ``delivered`` from a transcript it does not have and erase proven delivery.
+    It folds the whole committed log through ``store.refold_rows`` instead,
+    which keeps a prior ``delivered: true`` and the owner-counted card context,
+    and keeps ``cwd``. A missing or unreadable entry is reconstructed from the
+    log.
 
     Raises :class:`SettlementStorageError` when the entry cannot be written —
     before the ACK, so the press is reported unconfirmed and its replay repairs.
@@ -484,19 +631,17 @@ def publish_ask_row(
     try:
         entry = store._parse_entry_file(store.entry_path(config_dir, session_id))  # noqa: SLF001
         prior = store._entry_asks(entry or {})  # noqa: SLF001
+        # THE WHOLE DIRTY FOLD, not this one ask: the entry is stamped below with
+        # the log's CURRENT signature, which tells every reader "this snapshot
+        # already reflects the whole log". If an earlier hold's index write
+        # failed, a sibling still reading ``open`` here would be vouched for
+        # wrongly. ``refold_rows`` keeps what only the owner knows (proven
+        # ``delivered``, the card-context pair, relay rows); a prior row the
+        # fold no longer produces is kept as it was.
         folded = store.refold_rows(events, now, prior)
-        if entry is None:
-            rows = folded
-        else:
-            fresh = next((row for row in folded if row["ask_id"] == ask_id), None)
-            rows = [dict(row) for row in prior]
-            if fresh is not None:
-                for position, row in enumerate(rows):
-                    if str(row.get("ask_id")) == ask_id:
-                        rows[position] = fresh
-                        break
-                else:
-                    rows.append(fresh)
+        by_id = {str(row["ask_id"]): row for row in folded}
+        rows = [by_id.pop(str(row.get("ask_id")), dict(row)) for row in prior]
+        rows.extend(by_id.values())
         store.write_entry(
             config_dir,
             session_id,
@@ -579,7 +724,19 @@ def hold_first_answer(
         return Hold("refused", error=render.refusal_copy(None))
     now = now_ms if now_ms is not None else store.now_ms()
 
+    delivered_proof: list[bool] = []
+
     def find() -> tuple[Mapping[str, Any] | None, Sequence[Mapping[str, Any]]]:
+        # A read or stat ERROR is the same storage fault as an unreadable log:
+        # one retryable 503 at the route, never a 500 (and never an ``open`` ask).
+        try:
+            return _find()
+        except SettlementStorageError:
+            raise
+        except OSError as error:
+            raise SettlementStorageError(str(error)) from error
+
+    def _find() -> tuple[Mapping[str, Any] | None, Sequence[Mapping[str, Any]]]:
         if not store.asks_log_path(directory).exists():
             return None, []
         # STRICT: an unreadable or torn log is a storage fault, never an
@@ -595,21 +752,28 @@ def hold_first_answer(
             (item for item in store.fold(events, now) if str(item.get("ask_id")) == ask_id),
             None,
         )
+        delivered_proof[:] = []
         if record is not None and (prior.get(ask_id) or {}).get("delivered"):
             # The owner's own proof (it writes ``delivered`` from a durable
             # row): what turns a replay's 202 into the 200.
             record = {**record, "delivered": record.get("status") != store.STATUS_OPEN}
+            delivered_proof.append(bool(record["delivered"]))
         return record, events
 
     def publish(events: Sequence[Mapping[str, Any]]) -> None:
-        publish_ask_row(root, session_id, ask_id, events, now)
+        publish_ask_row(root, session_id, events, now)
 
     def before_append() -> None:
         install_hint(root, session_id)
 
     def republish(events: Sequence[Mapping[str, Any]]) -> None:
-        # A replay repairs BOTH halves a crash can lose after the append.
-        if not store.has_delivery_hint(root, session_id):
+        # A replay repairs BOTH halves a crash can lose after the append — but
+        # not the hint of an answer the owner already proved delivered: that
+        # would re-arm delivery (and a cold engage) for nothing owed. A hint a
+        # sibling still needs is never touched here either way.
+        if not (delivered_proof and delivered_proof[0]) and not store.has_delivery_hint(
+            root, session_id
+        ):
             install_hint(root, session_id)
         publish(events)
 

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "wire.errors.desktop",
-  "history_sha256": "d8ec910f3ea6b4fc9e527020ab8ba953b6cac45f8308020ee6d72de2723d01e5",
+  "history_sha256": "2dfb72cf0ba00268e696cd18bf73022d0c09cf496962c92e6bcf38952bbc8ebd",
   "entries": [
     {
       "locale": "fr",
@@ -237,6 +237,78 @@
         "base": "5bb7d2454aea"
       },
       "note": "1-key delta audit of wire.errors.desktop.conversation_deleted against en + context, glossary and style guide; the other keys are byte-identical to the 2026-11-13 passed row (base 5bb7d2454aea en and target hashes match it) and were carried, not re-read. Value corrected by this auditor: I4 (U+202F before the colon, fr style guide); that correction is the auditor's own wording, not independently re-audited. Translator and auditor ran the same model (anthropic/claude-opus-5-5): session independence only, single-model audit disclosed. 0 blocker/major."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "706873c131946b65d3e318570e3e5647f5b15e9499af9063d6fef071e12133e9",
+      "context_sha256": "f21bd0bb2a1a8fa20da64183bfac004a80937dfec162b1c7b0f9cf827068858a",
+      "target_sha256": "6c74a642b3af70ce531172c1a7d159420a95b5cf2ff22cc4857bf22480adf633",
+      "changed_keys": [
+        "wire.errors.desktop.ask_store_busy",
+        "wire.errors.desktop.ask_submission_conflict"
+      ],
+      "translator": {
+        "agent": "coder (lopdev core-answer-localization, PR #4847 i18n slice, acting i18n translator; roster has no i18n-translator)",
+        "session": "76076aa27ab6",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "requested/started as anthropic/claude-fable-5-2; the harness switched this session to anthropic/claude-sonnet-5-5 on a provider quota failure before any translation was written — all values were authored by sonnet-5-5",
+        "date": "2026-12-05",
+        "provenance_source": "self-reported; the served model comes from the session's [model switch] notice, not from a roster record"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "references": {
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7",
+        "pr": "damianvtran/local-operator#4847",
+        "head": "d521870cba7",
+        "base": "9caee470db7"
+      },
+      "note": "Translator-only receipt (French): the two new keys wire.errors.desktop.ask_store_busy and wire.errors.desktop.ask_submission_conflict added to the 108-key en namespace at PR #4847 head d521870cba7 (en source sha256 706873c13194…). The other 106 values are byte-identical to the last passed receipt's target (git diff shows only these two added lines per locale) and were not retranslated or re-read. The new English values changed the namespace source hash, so the prior passed row is stale and fr must not be treated as carrying an audited wire.errors.desktop until an independent i18n-auditor, a different agent than this translator, appends a passed receipt against this source hash. Refusal copy for the queued-ask Send answer path: ask_store_busy is a retryable 503 (nothing saved, question still waiting; says only 'try again', never implies the answer was sent/lost/rejected, never mentions session/agent/reconnect); ask_submission_conflict is a 409 where 'submission' means one press of Send answer (earlier answer stays saved) and is NOT the 'already answered' case. No placeholders, no plural/select branches, no manual bidi controls. Glossary i18n/glossary.md and i18n/style-guides/fr.md read; 'answer' follows the existing answer_epoch_mismatch / conversation_deleted rendering and 'Try again' the attachment_fetch_pending rendering of this namespace. No rendered, pseudo-localized or RTL evidence; not audited."
+    },
+    {
+      "locale": "fr",
+      "namespace": "wire.errors.desktop",
+      "source_sha256": "706873c131946b65d3e318570e3e5647f5b15e9499af9063d6fef071e12133e9",
+      "context_sha256": "f21bd0bb2a1a8fa20da64183bfac004a80937dfec162b1c7b0f9cf827068858a",
+      "target_sha256": "6c74a642b3af70ce531172c1a7d159420a95b5cf2ff22cc4857bf22480adf633",
+      "changed_keys": [
+        "wire.errors.desktop.ask_store_busy",
+        "wire.errors.desktop.ask_submission_conflict"
+      ],
+      "translator": {
+        "agent": "coder (lopdev core-answer-localization, PR #4847 i18n slice, acting i18n translator; roster has no i18n-translator)",
+        "session": "76076aa27ab6",
+        "model": "anthropic/claude-sonnet-5-5",
+        "fallback": "requested/started as anthropic/claude-fable-5-2; the harness switched this session to anthropic/claude-sonnet-5-5 on a provider quota failure before any translation was written — all values were authored by sonnet-5-5",
+        "date": "2026-12-05",
+        "provenance_source": "self-reported; the served model comes from the session's [model switch] notice, not from a roster record"
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev; acting independent i18n auditor for PR #4847)",
+        "session": "75296c31706b",
+        "model": "openai/gpt-6.2-sol",
+        "fallback": "Started as anthropic/claude-fable-5-2; the harness switched on provider quota before the semantic review. The audit was performed by openai/gpt-6.2-sol.",
+        "date": "2026-12-05",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "references": {
+        "glossary_sha256": "5de3929198c3f603ce14bf75fb992c0f5c7a1952c440b496386977f8c636fcc7",
+        "style_guide_sha256": "5315e1ac10c2ce57aac631ba653d08de680ee70c9a022ed3a8345ce2f9902ee7",
+        "pr": "damianvtran/local-operator#4847",
+        "head": "d521870cba7",
+        "base": "9caee470db7"
+      },
+      "note": "Independent two-key delta audit against English and its context, shared glossary, and locale guide. The other 106 source and target entries were retained, not semantically re-audited: target bytes after removing the two added lines match the prior passed target SHA, and the prior English SHA matches the base. 108/108 key parity, source/context/target/reference hashes matched; both new messages are NFC with no ICU arguments, plural/select branches or embedded controls. «Pour l’instant» limits the failed save; «Réessayez» uses the vous register without padding. «Envoi» matches «Envoyer la réponse», with «autre réponse» preserving the conflict distinction. Typographic apostrophe is correct. Isolated real desktop ASGI route rendered both catalogue values after genuine 503 lock contention (nothing saved) and 409 same-id/different-answer (one earlier answer retained), with 202 on retry; unknown locale fell back to English. This is HTTP render evidence, not client-pixel or pseudo-localization evidence."
     }
   ]
 }

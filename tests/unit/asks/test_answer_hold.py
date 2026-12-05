@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import subprocess
 import sys
 import textwrap
@@ -1082,3 +1083,433 @@ def test_owner_state_reads_the_registry_without_a_dial(tmp_path: Path) -> None:
     assert delivery.owner_state(tmp_path, SID)[0] == "legacy"
     registry.record_path(os.getpid(), tmp_path).unlink()  # a live pid, no record
     assert delivery.owner_state(tmp_path, SID)[0] == "legacy"
+
+
+# ---------------------------------------------------------------------------
+# Round-1 remediation (R1-R8): each a defect the review reproduced on the real path
+# ---------------------------------------------------------------------------
+
+
+def _log_inode(root: Path) -> int:
+    return store.asks_log_path(store.session_dir(root, SID)).stat().st_ino
+
+
+def test_r1_a_saved_answer_never_follows_an_ordinary_late_answer(tmp_path: Path) -> None:
+    """The fold reads the FIRST ``answered``; a marked row after it could never win."""
+    ask_id = _ask(tmp_path, timeout_s=120)
+    late = BASE + 121_000
+    legacy = _queue(tmp_path, FakeSession(persist_at_delivery=False), late)
+    assert legacy.respond(ask_id, {"q0": ["old client"]}, by="tui") == {"ok": True}
+    before = _events(tmp_path)
+
+    verdict = _hold(tmp_path, ask_id, {"q0": ["new client"]}, now_ms=late + 5)
+    assert verdict.outcome == "refused" and verdict.error.startswith("already answered")
+    # The same id replayed is the same refusal, not a third ``answered`` event.
+    assert _hold(tmp_path, ask_id, {"q0": ["new client"]}, now_ms=late + 6).outcome == "refused"
+    assert _events(tmp_path) == before
+    assert not store.has_delivery_hint(tmp_path, SID)
+    assert store.fold(_events(tmp_path), late + 7)[0]["answers"] == {"q0": ["old client"]}
+
+
+def test_r1_the_legacy_late_ladder_without_an_id_is_unchanged(tmp_path: Path) -> None:
+    ask_id = _ask(tmp_path, timeout_s=120)
+    late = BASE + 121_000
+    queue = _queue(tmp_path, FakeSession(persist_at_delivery=False), late)
+    assert queue.respond(ask_id, {"q0": ["one"]}, by="tui") == {"ok": True}
+    assert queue.respond(ask_id, {"q0": ["two"]}, by="tui") == {"ok": True}
+
+
+def test_r2_a_replay_is_acknowledged_only_once_the_log_sync_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """503 then 202 used to happen with ZERO successful log syncs in between."""
+    ask_id = _ask(tmp_path)
+    inode = _log_inode(tmp_path)
+    real_fsync = admission.os.fsync
+    outcomes: list[bool] = []
+    failing = [True]
+
+    def _fsync(fd: int) -> None:
+        if admission.os.fstat(fd).st_ino == inode:
+            outcomes.append(not failing[0])
+            if failing[0]:
+                raise OSError(5, "synthetic EIO on the log's sync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(admission.os, "fsync", _fsync)
+    with pytest.raises(admission.SettlementStorageError):  # first press: line written, sync fails
+        _hold(tmp_path, ask_id)
+    with pytest.raises(admission.SettlementStorageError):  # replay while the fault persists
+        _hold(tmp_path, ask_id)
+    assert outcomes == [False, False] and len(_events(tmp_path, store.EVENT_ANSWERED)) == 1
+
+    failing[0] = False  # the fault clears: the same id now succeeds, via a REAL sync
+    assert _hold(tmp_path, ask_id).outcome == "held"
+    assert outcomes[-1] is True
+    assert len(_events(tmp_path, store.EVENT_ANSWERED)) == 1  # never re-appended
+
+
+def test_r3a_a_siblings_publication_repairs_a_dirty_entry_instead_of_vouching_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A's index write failed after its committed append; B's success must not hide A."""
+    first = _ask(tmp_path, text="first?")
+    second = _ask(tmp_path, text="second?")
+    real_write = store.write_entry
+    calls = [0]
+
+    def _write_failing_once(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError(28, "synthetic: index write failed")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(store, "write_entry", _write_failing_once)
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, first, submission_id=SUBMISSION)
+    assert len(_events(tmp_path, store.EVENT_ANSWERED)) == 1  # committed, unpublished
+    assert _hold(tmp_path, second, submission_id=OTHER_SUBMISSION).outcome == "held"
+
+    entry = store.read_entry(tmp_path, SID)
+    assert entry is not None
+    rows = {row["ask_id"]: row for row in entry["asks"]}
+    # The ENTRY ITSELF (the signature it carries is trusted by readers), not an overlay.
+    assert rows[first]["status"] == store.STATUS_ANSWERED
+    assert rows[first]["submission_id"] == SUBMISSION
+    assert rows[second]["submission_id"] == OTHER_SUBMISSION
+    assert entry["log_signature"] == store.log_signature(store.session_dir(tmp_path, SID))
+
+
+def test_r3b_the_hint_outlives_a_failed_owner_index_write_until_it_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Response row durable, hint cleared, index still ``delivered:false``: no retry left."""
+    ask_id = _ask(tmp_path, timeout_s=120)
+    assert _hold(tmp_path, ask_id).outcome == "held"
+    transcript = _DurableTranscript()
+    owner = _Owner(transcript)
+    queue = _queue(tmp_path, owner, BASE + 10)
+    asyncio.run(queue.reconcile())
+
+    real_write = store.write_entry
+    broken = [True]
+
+    def _write(*args: Any, **kwargs: Any) -> Any:
+        if broken[0]:
+            raise OSError(5, "synthetic: the index write fails")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(store, "write_entry", _write)
+    owner.append(queue)  # the durable row lands; its index publication fails
+    assert len(_response_rows(transcript, ask_id)) == 1
+    assert _row(tmp_path, ask_id)["delivered"] is False
+
+    assert queue.held_work() is False  # nothing to hand over...
+    assert store.has_delivery_hint(tmp_path, SID)  # ...but the publication is still owed
+    # The replay cannot be acknowledged as delivered while the index says otherwise.
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+
+    broken[0] = False
+    assert queue.held_work() is False
+    assert not store.has_delivery_hint(tmp_path, SID)
+    assert _row(tmp_path, ask_id)["delivered"] is True
+    assert _hold(tmp_path, ask_id).outcome == "delivered"
+
+
+class _ShortWrite:
+    """``os.write`` that lands ``first`` bytes of the log's row, then ENOSPC."""
+
+    def __init__(self, inode: int, first: int) -> None:
+        self.inode, self.first, self.calls, self.real = inode, first, 0, os.write
+
+    def _is_the_append(self, fd: int) -> bool:
+        """The log's ``O_APPEND`` writer only: the repair reopens it without that flag."""
+        import fcntl
+
+        return os.fstat(fd).st_ino == self.inode and bool(
+            fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND
+        )
+
+    def __call__(self, fd: int, data: Any) -> int:
+        if not self._is_the_append(fd):
+            return self.real(fd, data)
+        self.calls += 1
+        if self.calls == 1:
+            return self.real(fd, bytes(data)[: self.first])
+        raise OSError(28, "No space left on device")
+
+
+def _foreign_row(ask_id: str, *, like_ours: bool = False) -> bytes:
+    """A complete, valid row from some OTHER appender (an enqueue that fell through).
+
+    ``like_ours`` is an ``answered`` row whose serialisation begins with the same
+    bytes as the saved answer ``_hold`` writes (``{"answers":{"q0":["yes"]},
+    "ask_id":"``), the case where content alone cannot tell the rows apart.
+    """
+    if like_ours:
+        row = {
+            "v": 1,
+            "kind": "answered",
+            "ask_id": ask_id,
+            "at": BASE + 2,
+            "by": {"surface": "tui"},
+            "answers": {"q0": ["yes"]},
+        }
+        return json.dumps(row, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    row = {
+        "v": 1,
+        "kind": "queued",
+        "ask_id": ask_id,
+        "at": BASE + 2,
+        "expires_at": BASE + 3_600_000,
+        "questions": _questions(text="foreign?"),
+    }
+    return json.dumps(row, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+
+
+class _ShortWriteBeside(_ShortWrite):
+    """``_ShortWrite`` plus a foreign writer landing a whole row at a chosen moment.
+
+    ``before``: between our size read and our first write (the row sits where
+    ``start`` points). ``inside``: while our first write is in flight, before
+    its return is checked (the row is right behind the fragment but before our
+    ownership proof). ``after``: once our write is checked, before our failure
+    is handled (the row a truncation would have cut off).
+    """
+
+    def __init__(self, inode: int, first: int, path: Path, row: bytes, when: str) -> None:
+        super().__init__(inode, first)
+        self.path, self.row, self.when = path, row, when
+
+    def _foreign(self) -> None:
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            assert self.real(fd, self.row) == len(self.row)
+        finally:
+            os.close(fd)
+
+    def __call__(self, fd: int, data: Any) -> int:
+        if not self._is_the_append(fd):
+            return self.real(fd, data)
+        if self.calls == 0 and self.when == "before":
+            self._foreign()
+        if self.calls == 1 and self.when == "after":
+            self._foreign()
+        landed = super().__call__(fd, data)  # raises ENOSPC from the second call
+        if self.calls == 1 and self.when == "inside":
+            self._foreign()
+        return landed
+
+
+def test_r4_an_interrupted_append_is_neutralised_in_place_and_the_retry_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask_id = _ask(tmp_path, text="first?")
+    other = _ask(tmp_path, text="second?")
+    log = store.asks_log_path(store.session_dir(tmp_path, SID))
+    intact = log.read_bytes()
+    monkeypatch.setattr(admission.os, "write", _ShortWrite(log.stat().st_ino, 40))
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    monkeypatch.undo()
+    damaged = log.read_bytes()
+    # Every existing byte kept; our 40-byte fragment is now one whitespace-only line.
+    assert damaged[: len(intact)] == intact
+    assert damaged[len(intact) :] == b" " * 39 + b"\n"
+    assert store.read_complete_events(store.session_dir(tmp_path, SID)) is not None
+    # The fault cleared: the SAME id, and another ask in the session, both go through.
+    assert _hold(tmp_path, ask_id).outcome == "held"
+    assert _hold(tmp_path, other, submission_id=OTHER_SUBMISSION).outcome == "held"
+    assert len(_events(tmp_path, store.EVENT_ANSWERED)) == 2
+
+
+def test_r4_a_foreign_row_behind_the_fragment_is_never_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """THE RACE a truncating rollback loses: ``store.append_event`` fell through unlocked.
+
+    The foreign row lands directly behind our fragment before our failure is
+    handled. Truncating to the pre-append size would take it with the fragment;
+    the in-place repair must leave it whole and readable.
+    """
+    ask_id = _ask(tmp_path)
+    log = store.asks_log_path(store.session_dir(tmp_path, SID))
+    row = _foreign_row("a-foreign")
+    monkeypatch.setattr(
+        admission.os, "write", _ShortWriteBeside(log.stat().st_ino, 40, log, row, "after")
+    )
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    monkeypatch.undo()
+    assert log.read_bytes().endswith(row)  # byte-for-byte, nothing cut off
+    events = store.read_complete_events(store.session_dir(tmp_path, SID))
+    assert events is not None and "a-foreign" in {event["ask_id"] for event in events}
+    assert _hold(tmp_path, ask_id).outcome == "held"
+
+
+@pytest.mark.parametrize(
+    ("like_ours", "first"),
+    [(False, 40), (True, 1), (True, 30)],
+    ids=["distinct", "one-byte", "30-bytes"],
+)
+def test_r4_a_foreign_row_ahead_of_our_fragment_is_never_modified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, like_ours: bool, first: int
+) -> None:
+    """A foreign row lands between our size read and our write — even one that
+    starts with the SAME bytes as ours (every row starts ``{``; here the first
+    30 bytes are identical). Content equality is not identity: nothing is blanked."""
+    ask_id = _ask(tmp_path, text="first?")
+    other = _ask(tmp_path, text="second?")
+    log = store.asks_log_path(store.session_dir(tmp_path, SID))
+    row = _foreign_row(other, like_ours=like_ours)
+    monkeypatch.setattr(
+        admission.os, "write", _ShortWriteBeside(log.stat().st_ino, first, log, row, "before")
+    )
+    before = log.read_bytes()
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    monkeypatch.undo()
+    raw = log.read_bytes()
+    assert raw[: len(before)] == before
+    assert raw[len(before) : len(before) + len(row)] == row  # the foreign row, byte for byte
+    assert len(raw) == len(before) + len(row) + first
+    assert not raw.endswith(b"\n")  # our fragment untouched: still refused, loudly
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+
+
+def test_r4_a_foreign_row_interleaved_with_our_write_is_never_modified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Landing right behind our first write, before we have checked it: unproven, so untouched."""
+    ask_id = _ask(tmp_path)
+    log = store.asks_log_path(store.session_dir(tmp_path, SID))
+    row = _foreign_row("a-foreign")
+    before = log.read_bytes()
+    monkeypatch.setattr(
+        admission.os, "write", _ShortWriteBeside(log.stat().st_ino, 40, log, row, "inside")
+    )
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    monkeypatch.undo()
+    raw = log.read_bytes()
+    fragment = raw[len(before) : -len(row)]
+    assert raw.endswith(row) and len(fragment) == 40
+    assert fragment.startswith(b'{"answers"') and b"  " not in fragment  # not blanked
+
+
+def test_r4_a_replaced_log_file_is_never_written_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reopened path must be the very file we appended to (same device and inode)."""
+    ask_id = _ask(tmp_path)
+    directory = store.session_dir(tmp_path, SID)
+    log = store.asks_log_path(directory)
+    real_write = os.write
+    swapped = [False]
+
+    def _swap_then_fail(fd: int, data: Any) -> int:
+        if os.fstat(fd).st_ino == original and not swapped[0]:
+            landed = real_write(fd, bytes(data)[:40])
+            swapped[0] = True
+            # Someone replaces the path with a different file whose bytes at the
+            # same offsets happen to look like our fragment.
+            replacement = log.with_name("replacement")
+            replacement.write_bytes(log.read_bytes())
+            os.replace(replacement, log)
+            return landed
+        if swapped[0] and os.fstat(fd).st_ino == original:
+            raise OSError(28, "No space left on device")
+        return real_write(fd, data)
+
+    original = log.stat().st_ino
+    monkeypatch.setattr(admission.os, "write", _swap_then_fail)
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    monkeypatch.undo()
+    assert not log.read_bytes().endswith(b"\n")  # the replacement was not blanked
+
+
+def test_r4_unrelated_corruption_is_never_repaired_or_ignored(tmp_path: Path) -> None:
+    ask_id = _ask(tmp_path)
+    log = store.asks_log_path(store.session_dir(tmp_path, SID))
+    with log.open("ab") as handle:
+        handle.write(b'{"v":1,"kind":"answered","ask_id":"')  # a crash's torn tail
+    before = log.read_bytes()
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    assert log.read_bytes() == before
+    # A blank line is tolerated; any other bad row still refuses the whole log.
+    log.write_bytes(before.rsplit(b"\n", 1)[0] + b"\n" + b"not json\n")
+    assert store.read_complete_events(store.session_dir(tmp_path, SID)) is None
+
+
+def test_r7_a_log_read_error_is_a_retryable_storage_fault_not_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask_id = _ask(tmp_path)
+
+    def _boom(directory: Any) -> Any:
+        raise OSError(5, "synthetic EIO reading asks.jsonl")
+
+    monkeypatch.setattr(store, "read_complete_events", _boom)
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    assert not store.has_delivery_hint(tmp_path, SID)
+
+
+def test_r8_a_delivered_replay_does_not_rearm_delivery(tmp_path: Path) -> None:
+    ask_id = _ask(tmp_path, timeout_s=120, text="first?")
+    other = _ask(tmp_path, text="second?")  # queued first: a queue rebuilds the entry from ITS view
+    assert _hold(tmp_path, ask_id).outcome == "held"
+    transcript = _DurableTranscript()
+    owner = _Owner(transcript)
+    queue = _queue(tmp_path, owner, BASE + 10)
+    asyncio.run(queue.reconcile())
+    owner.append(queue)
+    assert queue.held_work() is False and not store.has_delivery_hint(tmp_path, SID)
+
+    assert _hold(tmp_path, ask_id).outcome == "delivered"
+    assert not store.has_delivery_hint(tmp_path, SID)  # nothing owed: nothing re-armed
+    # A sibling's hold still installs it, and a delivered replay leaves it alone.
+    assert _hold(tmp_path, other, submission_id=OTHER_SUBMISSION).outcome == "held"
+    assert store.has_delivery_hint(tmp_path, SID)
+    assert _hold(tmp_path, ask_id).outcome == "delivered"
+    assert store.has_delivery_hint(tmp_path, SID)  # the sibling's hint is untouched
+
+
+def test_r5_a_rebuilt_index_still_recovers_from_the_sessions_durable_cwd(tmp_path: Path) -> None:
+    """No ``cwd`` in a log-rebuilt entry and a NEW dispatcher: the record decides."""
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    ask_id = _ask(tmp_path)  # queue built with no cwd: the entry carries ``""``
+    store.remove_entry(tmp_path, SID)  # ...and the entry is gone entirely
+    directory = store.session_dir(tmp_path, SID)
+    (directory / "desktop.json").write_text(json.dumps({"version": 1, "cwd": str(workdir)}))
+    assert _hold(tmp_path, ask_id).outcome == "held"
+    assert (store.read_entry(tmp_path, SID) or {}).get("cwd") == ""
+
+    spy = _Spy()
+
+    async def _go() -> None:
+        dispatcher = _dispatcher(tmp_path, spy)  # replaced since the press: no memory of a cwd
+        dispatcher.recover()
+        await dispatcher.drain()
+
+    asyncio.run(_go())
+    assert spy.engaged == [(SID, str(workdir))]
+
+
+def test_r5_no_durable_cwd_is_still_never_guessed(tmp_path: Path) -> None:
+    ask_id = _ask(tmp_path)
+    assert _hold(tmp_path, ask_id).outcome == "held"
+    spy = _Spy()
+
+    async def _go() -> None:
+        dispatcher = _dispatcher(tmp_path, spy)
+        dispatcher.recover()
+        await dispatcher.drain()
+
+    asyncio.run(_go())
+    assert spy.engaged == [] and store.has_delivery_hint(tmp_path, SID)

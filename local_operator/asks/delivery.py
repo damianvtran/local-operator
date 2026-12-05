@@ -117,6 +117,13 @@ def parked(config_dir: Path | str, session_id: str) -> bool:
     return bool(isinstance(marker, dict) and marker.get("deliberate"))
 
 
+def _durable_cwd(config_dir: Path, session_id: str) -> str:
+    """The directory the session recorded for itself, or ``""`` (never HOME)."""
+    from local_operator.session.runtime.launch import _durable_cwd_for_restart
+
+    return _durable_cwd_for_restart(config_dir, session_id)
+
+
 async def _nudge(config_dir: Path, session_id: str, record: Any) -> None:
     """One authenticated, payload-free ``ask_reconcile`` to a live owner."""
     from local_operator.mobile.attach_client import AttachClient
@@ -257,6 +264,13 @@ class HoldDispatcher:
             return
         entry = await asyncio.to_thread(store.read_entry, root, session_id)
         cwd = str((entry or {}).get("cwd") or "") or self._cwd.get(session_id, "")
+        if not cwd:
+            # An index rebuilt from the log (a lost or never-written entry) has
+            # no ``cwd``, and a dispatcher replaced since the press has no memory
+            # of one. The session's OWN durable record is still not a guess: the
+            # same resolver a respawn uses (desktop marker, then the code-request
+            # ledger), accepted only when the directory still exists.
+            cwd = await asyncio.to_thread(_durable_cwd, root, session_id)
         if not cwd:
             # Nothing durable says where this conversation runs, and a runtime
             # started in a guessed directory is worse than a held answer: the

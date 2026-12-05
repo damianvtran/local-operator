@@ -464,6 +464,12 @@ def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] 
     lines = raw.split(b"\n")
     lines.pop()  # The required final LF leaves exactly one empty fragment.
     for line in lines:
+        if not line.strip():
+            # A whitespace-only line holds no data and so hides nothing; it is
+            # what an interrupted saved-first append is repaired into
+            # (``admission._neutralise_partial_append``). Any other bad row
+            # still refuses the whole log below.
+            continue
         try:
             event = parse_stamp_line(line)
         except StampLineRejected:

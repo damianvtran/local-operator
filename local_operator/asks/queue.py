@@ -2072,9 +2072,16 @@ class AskQueue:
         records, _present = self._fold_state(now)
         owed = [record for record in records if store.is_held(record)]
         if not owed:
-            admission.settle_hint(
-                self._config_dir, self._session_id, present_ids=self._present_row_ids
-            )
+            # THE HINT OUTLIVES A FAILED INDEX WRITE. The transcript proves the
+            # delivery, but the index the replay's 200 reads still says
+            # ``delivered: false`` until THIS owner publishes it, and a hint
+            # cleared first would leave nothing to retry that publication.
+            # So the hint is dropped only once a publication has landed;
+            # until then every tick tries again (no counter, no clock).
+            if self._publish_index_checked(now):
+                admission.settle_hint(
+                    self._config_dir, self._session_id, present_ids=self._present_row_ids
+                )
             return False
         pending = False
         for record in owed:
@@ -2933,6 +2940,16 @@ class AskQueue:
         since, last_user_at = pair
         return int(since), int(last_user_at)
 
+    def _publish_index_checked(self, now: int) -> bool:
+        """Try the index write once more and say whether it LANDED."""
+        try:
+            return self._publish_index(now)
+        except Exception:  # noqa: BLE001 — the hint stays; the next tick retries
+            logger.warning(
+                "ask index: could not write entry for %s", self._session_id, exc_info=True
+            )
+            return False
+
     def _refresh(self, now_ms: int | None = None) -> None:
         """Rewrite the derived index. Best-effort by contract, like ``wakes/``."""
         now = now_ms if now_ms is not None else self._now()
@@ -2944,7 +2961,7 @@ class AskQueue:
             )
         self._publish_state()
 
-    def _publish_index(self, now: int) -> None:
+    def _publish_index(self, now: int) -> bool:
         """Write the entry, unless the snapshot it was computed from is stale.
 
         THE STALE-SNAPSHOT GUARD (ask-answer-hold §2.1). A saved-first answer
@@ -2961,13 +2978,17 @@ class AskQueue:
         A session with no log has no admission to race, and taking the lock
         there would create a session directory for a queue that has never asked
         anything — so it writes directly, exactly as before.
+
+        True when the entry (or its deliberate absence) was written; False when
+        the snapshot stayed stale, so a caller that must not forget a retry
+        keeps it.
         """
         for _attempt in range(2):
             signature = store.log_signature(self.session_dir)
             rows = self.projection(now)
             if signature is None:
                 store.write_entry(self._config_dir, self._session_id, cwd=self._cwd, asks=rows)
-                return
+                return True
             try:
                 with admission.settlement_lock(self.session_dir):
                     if store.log_signature(self.session_dir) != signature:
@@ -2979,10 +3000,11 @@ class AskQueue:
                         asks=rows,
                         log_signature=signature,
                     )
-                    return
+                    return True
             except admission.SettlementBusy:
                 continue
         logger.debug("ask index: snapshot for %s stayed stale; next refresh", self._session_id)
+        return False
 
     def _publish_state(self) -> None:
         """Hand the new fold to the host's wire publisher, if it has one.

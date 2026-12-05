@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "Le message d’accueil n’a pas pu être planifié ; réessayez (consultez les journaux).",
   "wire.errors.desktop.aida_no_provider": "Aucun fournisseur n’est encore configuré, {name} n’a donc rien pour vous accueillir. Connectez un fournisseur, puis réessayez.",
   "wire.errors.desktop.answer_epoch_mismatch": "Cette réponse appartient à un précédent propriétaire de la session",
+  "wire.errors.desktop.ask_store_busy": "Cette réponse n’a pas pu être enregistrée pour l’instant. Réessayez.",
+  "wire.errors.desktop.ask_submission_conflict": "Cet envoi a déjà été utilisé pour une autre réponse.",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Confirmez l’ajout de cette remarque à la conversation",
   "wire.errors.desktop.aside_limit_reached": "Fermez une remarque ou attendez qu’elle expire",
   "wire.errors.desktop.aside_max_turns": "Démarrez une nouvelle remarque après 16 échanges",

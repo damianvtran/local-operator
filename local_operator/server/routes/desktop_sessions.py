@@ -6298,6 +6298,17 @@ async def _answer_delegated_ask(
             return reply({"detail": "dismissed", "consent_bearing": None})
         if str(outcome.get("code") or "") != "ask_owner_present":
             raise _dismissal_refusal(outcome.get("error"))
+    if body.submission_id is not None and not body.images:
+        # SAVED FIRST, on this arm too: an indexed subagent ask is an ordinary
+        # ask the operator answers from the same card, so its press must not
+        # wait on the (often muted) subagent runtime and silently drop the id.
+        # The index and retirement gates above and in the wrapper have already
+        # run; no pool door is opened (``bridge=None``: nothing here is a peer
+        # mirror, and the dispatcher reads the session's own durable cwd).
+        # ``None`` keeps this arm's live path exactly as it was.
+        held = await _hold_queued_answer(request, session_id, None, body)
+        if held is not None:
+            return held
     # An engage failure (no provider, a runtime that died in the gap) reaches
     # the caller's ``errors(request)`` ladder as the SAME types the pool arm's
     # facade raises (``AttachedSession._ensure_bound``): a vetted sentence rides
@@ -6391,7 +6402,7 @@ def _ask_store_busy() -> HTTPException:
 
 
 async def _hold_queued_answer(
-    request: Request, session_id: str, bridge: Any, body: Answer
+    request: Request, session_id: str, bridge: Any | None, body: Answer
 ) -> JSONResponse | None:
     """SAVE a whole first ordinary answer and acknowledge without the owner.
 

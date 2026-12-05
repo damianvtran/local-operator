@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "Không thể lên lịch lời chào; hãy thử lại (xem nhật ký).",
   "wire.errors.desktop.aida_no_provider": "Chưa cấu hình nhà cung cấp nào, nên {name} không có gì để chào bạn. Hãy kết nối một nhà cung cấp rồi thử lại.",
   "wire.errors.desktop.answer_epoch_mismatch": "Câu trả lời này thuộc về chủ sở hữu phiên trước đó",
+  "wire.errors.desktop.ask_store_busy": "Chưa thể lưu câu trả lời này. Hãy thử lại.",
+  "wire.errors.desktop.ask_submission_conflict": "Lần gửi này đã được dùng cho một câu trả lời khác.",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Xác nhận thêm ghi chú này vào cuộc trò chuyện",
   "wire.errors.desktop.aside_limit_reached": "Đóng một ghi chú hoặc chờ nó hết hạn",
   "wire.errors.desktop.aside_max_turns": "Bắt đầu ghi chú mới sau 16 lượt trao đổi",

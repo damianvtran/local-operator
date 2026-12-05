@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "Не удалось запланировать приветствие; попробуйте снова (см. журналы).",
   "wire.errors.desktop.aida_no_provider": "Провайдер ещё не настроен, поэтому {name} нечем приветствовать. Подключите провайдера и повторите.",
   "wire.errors.desktop.answer_epoch_mismatch": "Этот ответ принадлежит прежнему владельцу сессии",
+  "wire.errors.desktop.ask_store_busy": "Пока не удалось сохранить этот ответ. Попробуйте снова.",
+  "wire.errors.desktop.ask_submission_conflict": "Эта отправка уже использована для другого ответа.",
   "wire.errors.desktop.aside_adopt_unconfirmed": "Подтвердите добавление этой заметки в разговор",
   "wire.errors.desktop.aside_limit_reached": "Закройте заметку или дождитесь её истечения",
   "wire.errors.desktop.aside_max_turns": "Начните новую заметку после 16 обменов",

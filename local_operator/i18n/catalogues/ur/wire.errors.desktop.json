@@ -7,6 +7,8 @@
   "wire.errors.desktop.aida_greet_failed": "استقبالی پیغام شیڈول نہیں ہو سکا؛ دوبارہ کوشش کریں (لاگ دیکھیں)۔",
   "wire.errors.desktop.aida_no_provider": "ابھی کوئی پرووائیڈر ترتیب نہیں دیا گیا، اس لیے {name} کے پاس آپ کو دینے کے لیے استقبالی پیغام نہیں۔ پرووائیڈر جوڑیں، پھر دوبارہ کوشش کریں۔",
   "wire.errors.desktop.answer_epoch_mismatch": "یہ جواب سیشن کے پچھلے مالک سے تعلق رکھتا ہے",
+  "wire.errors.desktop.ask_store_busy": "یہ جواب ابھی محفوظ نہیں کیا جا سکا۔ دوبارہ کوشش کریں۔",
+  "wire.errors.desktop.ask_submission_conflict": "یہ ارسال پہلے ہی کسی دوسرے جواب کے لیے استعمال ہو چکا ہے۔",
   "wire.errors.desktop.aside_adopt_unconfirmed": "اس ضمنی نوٹ کو گفتگو میں شامل کرنے کی تصدیق کریں",
   "wire.errors.desktop.aside_limit_reached": "کوئی ضمنی نوٹ بند کریں یا اس کی میعاد ختم ہونے کا انتظار کریں",
   "wire.errors.desktop.aside_max_turns": "16 تبادلوں کے بعد نیا ضمنی نوٹ شروع کریں",

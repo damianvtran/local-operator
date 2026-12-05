@@ -589,3 +589,117 @@ async def test_the_feature_key_is_published_desktop_only() -> None:
     assert "ask_answer_hold" in features.DESKTOP_ONLY_FEATURES
     source = Path(features.__file__).read_text(encoding="utf-8")
     assert '"ask_answer_hold": 1' in source
+
+
+# ---------------------------------------------------------------------------
+# Round-1 remediation: R6 (the delegated door) and R7 (a read fault is a 503)
+# ---------------------------------------------------------------------------
+
+SUBAGENT = "subagent0001"
+
+
+async def _post_to(harness: _Harness, session_id: str, **body: Any) -> Any:
+    assert harness.client is not None
+    return await asyncio.wait_for(
+        harness.client.post(_url(harness, session_id), json=body), DEADLOCK_GUARD_S
+    )
+
+
+def _indexed_subagent_ask(root: Path, session_id: str = SUBAGENT) -> str:
+    """A subagent conversation (production origin marker) whose ask the INDEX lists."""
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+
+    directory = store.session_dir(root, session_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    mark_session_origin(directory, ORIGIN_SUBAGENT, label="reviewer")
+    queue = AskQueue(FakeSession(), config_dir=root, session_id=session_id, cwd=str(root))
+    ask_id = queue.enqueue([{"id": "q", "question": "Pick?", "options": ["A", "B"]}], None)[
+        "details"
+    ]["ask_id"]
+    assert store.read_entry(root, session_id) is not None
+    return str(ask_id)
+
+
+@pytest.mark.asyncio
+async def test_r6_an_indexed_subagent_ask_is_saved_first_behind_a_muted_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Was: the delegated arm dialled the muted owner (503 after ~15 s) and dropped the id."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    async with _Harness(tmp_path) as harness:
+        ask_id = _indexed_subagent_ask(tmp_path)
+        owner = _FakeOwner(SUBAGENT, tmp_path, mute=True)
+        await owner.start()
+        try:
+            _publish(tmp_path, owner, SUBAGENT, stale=False, lock=True)
+            async with _held_barrier(harness) as barrier:
+                result = await _post_to(
+                    harness,
+                    SUBAGENT,
+                    ask_id=ask_id,
+                    answers={"q": ["A"]},
+                    submission_id=SUBMISSION,
+                )
+                assert result.status_code == 202, result.text
+                assert result.json()["result"]["code"] == "ask_answer_held"
+                await asyncio.wait_for(barrier.entered.wait(), DEADLOCK_GUARD_S)
+                assert barrier.nudged == [SUBAGENT] and owner.conns == 0
+                events = store.read_events(store.session_dir(tmp_path, SUBAGENT))
+                answered = [e for e in events if e.get("kind") == "answered"]
+                assert [e["submission_id"] for e in answered] == [SUBMISSION]
+                assert answered[0]["by"] == {"surface": "unverified"}
+                # Same press again: the same receipt, never a second answer.
+                again = await _post_to(
+                    harness,
+                    SUBAGENT,
+                    ask_id=ask_id,
+                    answers={"q": ["A"]},
+                    submission_id=SUBMISSION,
+                )
+                assert again.status_code == 202
+                assert len(store.read_events(store.session_dir(tmp_path, SUBAGENT))) == len(events)
+        finally:
+            await owner.stop()
+
+
+@pytest.mark.asyncio
+async def test_r6_the_delegated_door_widening_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subagent id with NO indexed ask is still the door's 404, and holds nothing."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    async with _Harness(tmp_path) as harness:
+        _indexed_subagent_ask(tmp_path)
+        async with _held_barrier(harness, release=True) as barrier:
+            result = await _post_to(
+                harness, SUBAGENT, ask_id="a-nope", answers={"q": ["A"]}, submission_id=SUBMISSION
+            )
+            assert result.status_code == 404, result.text
+            events = store.read_events(store.session_dir(tmp_path, SUBAGENT))
+            assert not any(store.submission_marker(event) for event in events)
+            assert barrier.nudged == [] and barrier.engaged == []
+
+
+@pytest.mark.asyncio
+async def test_r7_an_io_error_reading_the_log_is_503_ask_store_busy_not_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    async with _Harness(tmp_path) as harness:
+        async with _held_barrier(harness, release=True):
+            _queue_ask(tmp_path, harness.session_id)
+            real_read = Path.read_bytes
+
+            def _read_bytes(self: Path) -> bytes:
+                if self.name == store.ASKS_LOG_NAME:
+                    raise OSError(5, "synthetic EIO reading asks.jsonl")
+                return real_read(self)
+
+            monkeypatch.setattr(Path, "read_bytes", _read_bytes)
+            faulted = await _post(harness)
+            monkeypatch.setattr(Path, "read_bytes", real_read)
+            assert faulted.status_code == 503, faulted.text
+            detail = faulted.json()["detail"]
+            assert detail["code"] == "ask_store_busy" and detail["retryable"] is True
+            assert await _log(harness, "answered") == []
+            assert (await _post(harness)).status_code == 202
