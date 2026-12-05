@@ -334,10 +334,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "so it must not travel with a session.",
     ),
     "local_operator/providers/clients.py": (
-        1,
-        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') is a key in the "
-        "provider's native replay JSON embedded in the transcript, not a separate "
-        "session path. Copying the transcript already carries it.",
+        2,
+        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
+        "``_CONTINUATION_PORTABLE_PREFIX`` ('continuation_portable_prefix_sha256_v1') are "
+        "keys in native replay JSON embedded in the transcript, not session paths. "
+        "Copying the transcript already carries both digests.",
     ),
     "local_operator/session/row_clip.py": (
         1,

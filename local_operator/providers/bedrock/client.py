@@ -5,7 +5,8 @@ Messages body almost verbatim, so ``AnthropicClient``'s whole tuned request
 (cache breakpoints, Saver frozen prefix, 1h TTL policy, effort/adaptive
 thinking, native thinking replay) and its event loop (usage incl. cache
 counters, tool_use deltas, thinking signatures) are reused unchanged. Only the
-three transport hooks differ:
+transport hooks differ (and Sonnet 5.5 Messages has an additional local
+native-prefix check):
 
 * ``_messages_request``: URL ``/model/{id}/invoke-with-response-stream``, a
   small body transform (``anthropic_version``, betas moved from headers into
@@ -33,22 +34,31 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 from urllib.parse import quote, unquote
 
 import httpx
 
-from local_operator.harness.types import ModelSpec
+from local_operator.harness.types import ChatRequest, Message, ModelSpec
+from local_operator.model.registry import bedrock_anthropic_id
 from local_operator.providers.bedrock import auth as bauth
 from local_operator.providers.bedrock import connection as bconn
 from local_operator.providers.bedrock import errors as berrors
+from local_operator.providers.bedrock.messages_binding import (
+    THINKING,
+    Prefix,
+    read_witnesses,
+)
 from local_operator.providers.clients import (
     STREAM_READ_TIMEOUT_S,
     USAGE_FILL_EVENT,
     AnthropicClient,
+    _AnthropicWirePrefix,
     _claude_rejects_assistant_prefill,
     _encode_json_body,
+    _NativeCommit,
 )
 
 #: Bedrock's Messages API version string (body field, not a header).
@@ -80,6 +90,11 @@ ALLOWED_BODY_KEYS = frozenset(
 
 #: Betas that are first-party-only and must never reach Bedrock.
 _DROPPED_BETAS = frozenset({"oauth-2025-04-20"})
+
+# Request-local sidecar: the first selected block's native anchor belongs to
+# this render, not to the client, a retry, or Bedrock's wire. The explicit
+# allow-list in transform_body excludes it; the encoder rehashes actual blocks.
+_NATIVE_SEED = "_bedrock_native_seed"
 
 EVENTSTREAM_CONTENT_TYPE = "application/vnd.amazon.eventstream"
 
@@ -250,8 +265,6 @@ class BedrockAnthropicClient(AnthropicClient):
             yield event
 
     def _rejects_assistant_prefill(self, model: ModelSpec) -> bool:
-        from local_operator.model.registry import bedrock_anthropic_id
-
         if (
             model.provider != "bedrock"
             or self._region is None
@@ -283,10 +296,106 @@ class BedrockAnthropicClient(AnthropicClient):
         # each, read 2026-11-18). An unknown/discovered id stays on 5m.
         from local_operator.model.registry import bedrock_supports_1h_cache
 
+        # The transport sidecar is not part of the fallback's wire-size input.
+        if _NATIVE_SEED in body:
+            body = {key: value for key, value in body.items() if key != _NATIVE_SEED}
         ttl = super()._cache_ttl_for(request, body, oauth=oauth, account=account)
         if ttl and not bedrock_supports_1h_cache(request.model.model_id):
             return None
         return ttl
+
+    @staticmethod
+    def _prefix_bound(model_id: str) -> bool:
+        base = bedrock_anthropic_id(model_id)
+        return bool(base and re.fullmatch(r"claude-sonnet-5-5(?:-\d{8})?", base))
+
+    @staticmethod
+    def _binding_route(url: str) -> str:
+        # The invocation path includes model/profile and Region. Never fold
+        # URL auth material (e.g. from a relay override) into the digest.
+        return str(
+            httpx.URL(url).copy_with(username=None, password=None, query=None, fragment=None)
+        )
+
+    def _witnessed_native_replay(self, message: Message, model: ModelSpec) -> bool:
+        if self._region is None or not self._prefix_bound(model.model_id):
+            return False
+        # A portable continuation anchor is only safe if every native block
+        # in this already provenance-checked row has its own v2 suffix proof.
+        replay = (message.provider_payload or {})["native_replay"]
+        witnesses = read_witnesses(replay)
+        return bool(witnesses) and all(
+            (proof := witnesses.get(str(index))) is not None and proof.native is not None
+            for index, block in enumerate(replay["items"])
+            if block["type"] in THINKING
+        )
+
+    def _select_native_replay(
+        self,
+        request: ChatRequest,
+        body: dict[str, Any],
+        native_rows: dict[int, Message],
+        scope: str | None,
+        exact_checkpoints: dict[int, str],
+    ) -> list[Any] | None:
+        if self._region is None or not self._prefix_bound(request.model.model_id):
+            return None
+        messages = body["messages"]
+        witnesses = {
+            row: proof
+            for row, message in native_rows.items()
+            if (proof := read_witnesses((message.provider_payload or {})["native_replay"]))
+        }
+        if witnesses:
+            route = self._binding_route(invoke_url(self._region, request.model.model_id))
+            prefix = Prefix(route, scope, body)
+            original: Prefix | None = None
+            exact: _AnthropicWirePrefix | None = None
+            last_proven = max(max(witnesses), max(exact_checkpoints, default=-1))
+            for row, message in enumerate(messages):
+                if row > last_proven:
+                    break
+                checkpoint = exact_checkpoints.get(row)
+                stale_checkpoint = False
+                if original is not None and checkpoint is not None:
+                    # The provisional check proved this synthetic row belongs
+                    # here, but an exact-only block must now prove the selected
+                    # prefix. Advance over rows already pruned, never the fork.
+                    if exact is None:
+                        exact = _AnthropicWirePrefix(body.get("system", []))
+                    stale_checkpoint = exact.through(messages, row) != checkpoint
+                row_proof = witnesses.get(row, {})
+                if not row_proof and not stale_checkpoint:
+                    prefix.message(message)
+                    if original is not None:
+                        original.message(message)
+                    continue
+                prefix.begin(message["role"])
+                if original is not None:
+                    original.begin(message["role"])
+                kept = []
+                for index, block in enumerate(message["content"]):
+                    expected = row_proof.get(str(index))
+                    drop = block.get("type") in THINKING and (
+                        stale_checkpoint
+                        or (expected is not None and prefix.invalidates(expected, original))
+                    )
+                    if drop and original is None:
+                        original = prefix.fork()
+                    if original is not None:
+                        original.block(block, expected)
+                    if not drop:
+                        kept.append(block)
+                        prefix.block(block, expected)
+                message["content"] = kept
+                prefix.end()
+                if original is not None:
+                    original.end()
+            if prefix.native_seed is not None:
+                body[_NATIVE_SEED] = prefix.native_seed
+        # Use these very blocks for admission, not the pre-filter payload.
+        selected = {id(message): messages[row]["content"] for row, message in native_rows.items()}
+        return [selected.get(id(message)) for message in request.messages]
 
     async def _messages_request(
         self,
@@ -295,11 +404,29 @@ class BedrockAnthropicClient(AnthropicClient):
         api_key: str | None,
         *,
         evidence_binding: Any = None,
-    ) -> tuple[str, bytes, dict[str, str]]:
+        proof_scope: str | None = None,
+    ) -> tuple[str, bytes, dict[str, str], _NativeCommit | None]:
         assert self._region is not None  # only regional instances send
-        resolved = await self._resolve(api_key)
         model_id = str(body.get("model") or "")
+        prefix_bound = self._prefix_bound(model_id)
+        resolved = None if prefix_bound else await self._resolve(api_key)
         url = invoke_url(self._region, model_id)
+        # Do not yield between the replay selection and encoding: mutable
+        # schemas belong to a specific request, even while auth is resolving.
+        wire_body = transform_body(body, headers)
+        content = _encode_json_body(wire_body)
+        commit = None
+        if proof_scope is not None and prefix_bound:
+            # Freeze the actual transformed prefix (including its native tip)
+            # before auth awaits; rejected attempts never mint a witness.
+            prefix = Prefix(
+                self._binding_route(url), proof_scope, wire_body, native_seed=body.get(_NATIVE_SEED)
+            )
+            for message in wire_body["messages"]:
+                prefix.message(message)
+            commit = prefix.bind_assistant
+        if resolved is None:
+            resolved = await self._resolve(api_key)
         if evidence_binding is not None:
             from local_operator.research_evidence import bedrock_wire_identity
 
@@ -322,7 +449,6 @@ class BedrockAnthropicClient(AnthropicClient):
                 # credential or endpoint is not authorized for this evidence.
                 raise berrors.no_credentials_error()
             evidence_binding.selected = identity if url.startswith(aws_runtime) else None
-        content = _encode_json_body(transform_body(body, headers))
         # Exactly the headers botocore's own client sends for
         # ``invoke_model_with_response_stream(contentType=..., accept=...)``:
         # ``accept`` is the MODEL body's MIME type and travels as
@@ -333,7 +459,8 @@ class BedrockAnthropicClient(AnthropicClient):
             "Content-Type": "application/json",
             "X-Amzn-Bedrock-Accept": "application/json",
         }
-        return url, content, bauth.sign_headers(resolved, "POST", url, content, base_headers)
+        signed = bauth.sign_headers(resolved, "POST", url, content, base_headers)
+        return url, content, signed, commit
 
     async def _resolve(self, api_key: str | None) -> bauth.ResolvedAuth:
         if not api_key:
