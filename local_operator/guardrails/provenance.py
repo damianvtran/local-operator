@@ -2762,10 +2762,26 @@ def registered_plain_worktree(
         return "Git branch could not be verified", activity
     if activity.owners_running:
         return "busy", activity
+
+    def owner_hold() -> tuple[str, WorktreeActivity | None] | None:
+        # Best-effort activity can name a holder but cannot prove there is none.
+        # Missing attribution is fine only with a readable or absent ledger
+        # and a complete fresh registry scan.
+        try:
+            owners = _running_owners(
+                path, session_id, strict=True, allow_unattributed=True, allow_ancestor_creators=True
+            )
+        except Exception:  # noqa: BLE001 — incomplete owner facts are unknown, not idle
+            return "worktree owners could not be verified", None
+        if owners:
+            return "busy", replace(activity, owners_running=owners)
+        return None
+
     if (activity.pr_state != "none" or activity.git_merged) and not (
         (activity.pr_detail == "no GitHub or GitLab remote" and _only_local_remotes(path)) or own()
     ):
-        return "open PR/MR could not be ruled out", activity
+        # Legacy can rank LOW on Git merge evidence, which says nothing about owners.
+        return owner_hold() or ("open PR/MR could not be ruled out", activity)
     lock = os.path.join(os.path.dirname(registration[-1][0]), "locked")  # beside HEAD
     try:
         os.lstat(lock)
@@ -2795,16 +2811,9 @@ def registered_plain_worktree(
     payload = registered_plain_payload(path, own=own)
     if payload != "clean":
         return payload, activity
-    # Activity is best-effort. For a new LOW, a missing attribution is fine
-    # only if the ledger is readable or absent and the fresh registry is complete.
-    try:
-        owners = _running_owners(
-            path, session_id, strict=True, allow_unattributed=True, allow_ancestor_creators=True
-        )
-    except Exception:  # noqa: BLE001 — incomplete owner facts are unknown, not idle
-        return "worktree owners could not be verified", None
-    if owners:
-        return "busy", replace(activity, owners_running=owners)
+    # Keep the direct LOW's fresh owner read after the disk walk.
+    if (hold := owner_hold()) is not None:
+        return hold
     # The registration could change while the forge, status or disk is read.
     # Recheck identity cheaply without running a second set of Git probes.
     try:

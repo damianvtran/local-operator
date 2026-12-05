@@ -558,6 +558,83 @@ def test_plain_local_worktree_requires_complete_owner_proof(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "owners", "collision", "risk"),
+    [
+        ("failed", "empty", True, Risk.LOW),
+        ("failed", "torn-registry", True, Risk.HIGH),
+        ("failed", "unreadable-ledger", True, Risk.HIGH),
+        ("failed", "torn-registry", False, Risk.HIGH),
+        ("open", "unreadable-ledger", False, Risk.CRITICAL),
+    ],
+)
+async def test_plain_git_merged_fallback_requires_complete_owner_proof(
+    home: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    owners: str,
+    collision: bool,
+    risk: Risk,
+) -> None:
+    branch = "fix/merged-owner-proof"
+    wt = repo / ".worktrees" / "merged-owner-proof"
+    _git("worktree", "add", "-qb", branch, str(wt), "origin/main", cwd=repo)
+    _git("commit", "-qm", "branch tip", "--allow-empty", cwd=wt)
+    if collision:
+        _git("tag", branch, "main", cwd=repo)
+    head = _git("rev-parse", "HEAD", cwd=wt).strip()
+    _git("update-ref", "refs/remotes/origin/main", head, cwd=repo)
+    _git("remote", "set-url", "origin", "https://github.com/example/repo.git", cwd=repo)
+    monkeypatch.setattr(prov, "_git_net", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(prov, "_running_owners", _REAL_RUNNING_OWNERS)
+    queries: list[str] = []
+
+    def forge(_repo: str, head: str) -> list[prov.ForgeChange] | None:
+        queries.append(head)
+        return [prov.ForgeChange(93, "open", "")] if change == "open" else None
+
+    monkeypatch.setattr(prov, "_gh_prs", forge)
+    directory = registry.run_dir(None)
+    directory.mkdir(parents=True)
+    if owners == "torn-registry":
+        (directory / "101.json").write_text("{torn")
+    elif owners == "unreadable-ledger":
+        ledger = prov.ledger_path()
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("not a database")
+
+    command = shlex.join(["git", "-C", str(repo), "worktree", "remove", "--", str(wt)])
+    ranked = _rank(home, command)
+    assert ranked.risk is risk, ranked.targets
+    assert queries == [branch]
+    queries.clear()
+    judge = _Judge()
+    outcome = await _check(home, command, judge)
+    assert queries == [branch] and not judge.prompts
+    if risk is Risk.LOW:
+        from local_operator.tools.builtin import execute_bash
+
+        assert "state from git" in ranked.targets[0].reason
+        assert outcome is not None and not outcome.blocked, outcome
+        ctx = ToolContext(cwd=str(home), session_id=ME)
+        execution = await execute_bash("merge-fallback", {"command": command}, None, None, ctx)
+        assert not execution.is_error, execution
+        assert not wt.exists()
+        assert f"worktree {wt}" not in _git("worktree", "list", "--porcelain", cwd=repo)
+        assert _git("rev-parse", f"refs/heads/{branch}", cwd=repo).strip() == head
+    else:
+        assert outcome.blocked and outcome.risk == risk.name.lower(), outcome
+        assert wt.is_dir()
+        assert f"worktree {wt}" in _git("worktree", "list", "--porcelain", cwd=repo)
+        if risk is Risk.HIGH:
+            assert ranked.targets[0].cleanup_hold
+            assert "worktree owners could not be verified" in outcome.text
+        else:
+            assert "open PR #93" in outcome.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("creator", [ME, DONE])
 @pytest.mark.parametrize("shared_link", [False, True])
 async def test_interrupted_finished_tree_skips_unavailable_judge(
