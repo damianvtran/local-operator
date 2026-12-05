@@ -1705,6 +1705,7 @@ class RadientClient:
         *,
         from_day: str | None = None,
         to_day: str | None = None,
+        workflow_class: str | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/me/insights``: caller's own Guard usage, health, and advisories."""
 
@@ -1713,6 +1714,8 @@ class RadientClient:
             params["from"] = from_day
         if to_day:
             params["to"] = to_day
+        if workflow_class:
+            params["workflow_class"] = workflow_class
         return self._guard_call(
             "GET",
             "me/insights",
@@ -1774,13 +1777,13 @@ class RadientClient:
         severity: str | None = None,
         guardrail_id: str | None = None,
         account_id: str | None = None,
+        harness: str | None = None,
+        team: str | None = None,
+        model: str | None = None,
         limit: int | None = None,
     ) -> Dict[str, Any]:
         """``GET /v1/guard/insights/security-events``: admin credential/guardrail events (Q1)."""
 
-        # Closed server query grammar (agent-server securityEventsFixedParams):
-        # ``harness`` is rejected with HTTP 400 ``guard_invalid_param``; filter by
-        # ``guardrail_id`` / ``account_id`` instead.
         params: dict[str, Any] = {"tenant_id": tenant_id}
         if from_day:
             params["from"] = from_day
@@ -1794,6 +1797,12 @@ class RadientClient:
             params["guardrail_id"] = guardrail_id
         if account_id:
             params["account_id"] = account_id
+        if harness:
+            params["harness"] = harness
+        if team:
+            params["team_label"] = team
+        if model:
+            params["model_id"] = model
         if limit is not None:
             params["limit"] = int(limit)
         return self._guard_call(
@@ -1801,6 +1810,19 @@ class RadientClient:
             "insights/security-events",
             action="read Radient Guard security events",
             params=params,
+        )
+
+    def get_guard_insights_notification_rules(
+        self,
+        tenant_id: str,
+    ) -> Dict[str, Any]:
+        """``GET /v1/guard/insights/notification-rules``: admin security alert broadcast rules."""
+
+        return self._guard_call(
+            "GET",
+            "insights/notification-rules",
+            action="read Radient Guard notification rules",
+            params={"tenant_id": tenant_id},
         )
 
     def get_guard_insights_diagnostics(

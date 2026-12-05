@@ -210,6 +210,7 @@ from local_operator.harness.types import (
     PeerMessageDeliveredEvent,
     ReasoningDeltaEvent,
     RetryEndEvent,
+    RetryStartEvent,
     SteeringDeliveredEvent,
     StreamEndEvent,
     StreamEvent,
@@ -25621,11 +25622,17 @@ class Session:
             signal.abort("interrupted")
         _guard_ctx_token: Any = None
         _guard_team_token: Any = None
+        _guard_turn_entered = False
         _guard_team_id = ""
         _guard_team_label = ""
         _guard_turn_tool_calls = 0
         _guard_turn_errors = 0
         _guard_turn_retries = 0
+        _guard_turn_error_breakdown: dict[str, int] = {}
+        _guard_turn_retry_breakdown: dict[str, int] = {}
+        _guard_last_retry_error = ""
+        _guard_turn_cache_break_breakdown: dict[str, int] = {}
+        _guard_turn_cache_missed_tokens = 0
         _guard_provider_error = False
         _guard_user_aborted = False
         _guard_compaction_before = self._system_state_compaction_id
@@ -26187,6 +26194,7 @@ class Session:
 
             # Install process-boundary C4 work-session sinks (O(1) no-op for
             # non-Team/unshared sessions) and bind this turn's ContextVar + trace.
+            from local_operator.guard import diagnostics as _guard_diag
             from local_operator.guard import work_runtime as _guard_rt
 
             _guard_active_team = getattr(self, "active_team", None)
@@ -26207,6 +26215,11 @@ class Session:
             _guard_turn_tool_calls = 0
             _guard_turn_errors = 0
             _guard_turn_retries = 0
+            _guard_turn_error_breakdown: dict[str, int] = {}
+            _guard_turn_retry_breakdown: dict[str, int] = {}
+            _guard_last_retry_error = ""
+            _guard_turn_cache_break_breakdown: dict[str, int] = {}
+            _guard_turn_cache_missed_tokens = 0
             _guard_provider_error = False
             _guard_user_aborted = False
             _guard_compaction_before = self._system_state_compaction_id
@@ -26214,6 +26227,7 @@ class Session:
 
             _guard_rt.ensure_work_runtime_sinks()
             _guard_rt.enter_work_turn(self._config_dir, self._session_id)
+            _guard_turn_entered = True
             _guard_rt.set_session_team(self._config_dir, self._session_id, _guard_team_id or None)
             _guard_ctx_token = _guard_rt._ACTIVE_SESSION.set((self._config_dir, self._session_id))
             _guard_team_token = _guard_rt._ACTIVE_TEAM.set(_guard_team_id or None)
@@ -26223,16 +26237,54 @@ class Session:
                 ),
                 team_id=_guard_team_id or None,
             )
+            try:
+                _guard_eff_model = getattr(self, "effective_model", None) or getattr(
+                    self, "_model", None
+                )
+                _guard_rt.set_turn_context(
+                    self._config_dir,
+                    self._session_id,
+                    model_id=(
+                        getattr(_guard_eff_model, "model_id", None)
+                        if _guard_eff_model is not None
+                        else None
+                    ),
+                    team_label=_guard_team_label or None,
+                )
+            except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn setup
+                pass
             new_messages = []
             async for event in self._loop.run(
                 initial, self._context, config, signal, generation=self._generation
             ):
-                if isinstance(event, RetryEndEvent):
+                if isinstance(event, RetryStartEvent):
+                    _guard_last_retry_error = str(getattr(event, "error", "") or "")
+                elif isinstance(event, RetryEndEvent):
                     _guard_turn_retries += 1
-                elif isinstance(event, ModelChangeEvent) and bool(
-                    getattr(event, "is_fallback", False)
-                ):
-                    _guard_turn_retries += 1
+                    _rcat = _guard_diag.classify_guard_retry(error=_guard_last_retry_error)
+                    _guard_turn_retry_breakdown[_rcat] = (
+                        _guard_turn_retry_breakdown.get(_rcat, 0) + 1
+                    )
+                    _guard_last_retry_error = ""
+                elif isinstance(event, ModelChangeEvent):
+                    if bool(getattr(event, "is_fallback", False)):
+                        _guard_turn_retries += 1
+                        _rcat = _guard_diag.classify_guard_retry(
+                            reason=getattr(event, "reason", "")
+                        )
+                        _guard_turn_retry_breakdown[_rcat] = (
+                            _guard_turn_retry_breakdown.get(_rcat, 0) + 1
+                        )
+                    _mc_model = getattr(event, "model_id", None)
+                    if isinstance(_mc_model, str) and _mc_model.strip():
+                        try:
+                            _guard_rt.set_turn_context(
+                                self._config_dir, self._session_id, model_id=_mc_model.strip()
+                            )
+                        except (
+                            Exception
+                        ):  # noqa: BLE001 -- Guard telemetry never fails model events
+                            pass
                 if isinstance(event, AgentStartEvent):
                     if self._logical_generation is None:
                         # First run of the pipeline: this start opens the run
@@ -26294,6 +26346,13 @@ class Session:
                         if event.error is not None:
                             _guard_turn_errors += 1
                             _guard_provider_error = True
+                            _ecat = _guard_diag.classify_guard_error(
+                                error=event.error,
+                                cut_off_cause=getattr(event, "cut_off_cause", None),
+                            )
+                            _guard_turn_error_breakdown[_ecat] = (
+                                _guard_turn_error_breakdown.get(_ecat, 0) + 1
+                            )
                         if event.aborted:
                             _guard_user_aborted = True
                         if event.error is not None:
@@ -26373,6 +26432,14 @@ class Session:
                         # excluding them here avoids double-counting blocks as provider/tool
                         # failures and inflating high_error_or_retry_rate advisories.
                         _guard_turn_errors += 1
+                        _ecat = _guard_diag.classify_guard_error(
+                            tool_name=event.tool_name,
+                            fault=details.get(FAULT_KEY),
+                            error=details.get("error") or details.get("code"),
+                        )
+                        _guard_turn_error_breakdown[_ecat] = (
+                            _guard_turn_error_breakdown.get(_ecat, 0) + 1
+                        )
                     if details.get(FAULT_KEY) == FAULT_DENIED:
                         # The terminal producer must not ask the model to find a
                         # different route around a gate that refused this work.
@@ -26501,60 +26568,93 @@ class Session:
                 from local_operator.guard import diagnostics as _guard_diag
                 from local_operator.guard import work_runtime as _guard_rt
 
-                if _guard_ctx_token is not None:
-                    _live_team = getattr(self, "active_team", None)
-                    _live_team_id = (
-                        str(getattr(_live_team, "id", "") or "") if _live_team is not None else ""
-                    )
-                    _team_changed_mid_turn = _live_team_id != _guard_team_id
-                    # Distinguish provider errors from user-initiated aborts (m-5):
-                    # provider-errored turns record error_count and outcome="dropped"
-                    # into Q3 diagnostics, while user aborts and mid-turn team
-                    # switches/detaches (B-1) discard cleanly.
-                    _user_aborted = _guard_user_aborted or (
-                        self._abort_requested and not _guard_provider_error
-                    )
-                    if _user_aborted:
-                        _outcome = _guard_rt._act.TERMINAL_CANCELLED
-                    elif _guard_provider_error:
-                        _outcome = _guard_rt._act.TERMINAL_DROPPED
-                    else:
-                        _outcome = _guard_rt._act.TERMINAL_DONE
-                    if _team_changed_mid_turn:
-                        _guard_rt.settle_auto_work_turn(
-                            self._config_dir,
-                            self._session_id,
-                            team_id=None,
-                            outcome=_outcome,
-                            enrichment=None,
-                            settled_normally=False,
+                try:
+                    if _guard_ctx_token is not None:
+                        _live_team = getattr(self, "active_team", None)
+                        _live_team_id = (
+                            str(getattr(_live_team, "id", "") or "")
+                            if _live_team is not None
+                            else ""
                         )
-                    else:
-                        _guard_compactions = int(
-                            self._system_state_compaction_id != _guard_compaction_before
+                        _team_changed_mid_turn = _live_team_id != _guard_team_id
+                        # Distinguish provider errors from user-initiated aborts (m-5):
+                        # provider-errored turns record error_count and outcome="dropped"
+                        # into Q3 diagnostics, while user aborts and mid-turn team
+                        # switches/detaches (B-1) discard cleanly.
+                        _user_aborted = _guard_user_aborted or (
+                            self._abort_requested and not _guard_provider_error
                         )
-                        _turn_enrichment = _guard_diag.extract_turn_telemetry(
-                            session=self,
-                            new_messages=new_messages,
-                            tool_call_count=_guard_turn_tool_calls,
-                            error_count=_guard_turn_errors,
-                            retry_count=_guard_turn_retries,
-                            compaction_count=_guard_compactions,
-                            team_label=_guard_team_label or None,
-                        )
-                        _guard_rt.settle_auto_work_turn(
-                            self._config_dir,
-                            self._session_id,
-                            team_id=_live_team_id or None,
-                            outcome=_outcome,
-                            enrichment=_turn_enrichment,
-                            settled_normally=_guard_turn_settled_normally and not _user_aborted,
-                        )
+                        if _user_aborted:
+                            _outcome = _guard_rt._act.TERMINAL_CANCELLED
+                        elif _guard_provider_error:
+                            _outcome = _guard_rt._act.TERMINAL_DROPPED
+                        else:
+                            _outcome = _guard_rt._act.TERMINAL_DONE
+                        if _team_changed_mid_turn:
+                            _guard_rt.settle_auto_work_turn(
+                                self._config_dir,
+                                self._session_id,
+                                team_id=None,
+                                outcome=_outcome,
+                                enrichment=None,
+                                settled_normally=False,
+                            )
+                        else:
+                            _guard_compactions = int(
+                                self._system_state_compaction_id != _guard_compaction_before
+                            )
+                            if _guard_compactions > 0:
+                                _guard_turn_cache_break_breakdown["compaction"] = (
+                                    _guard_turn_cache_break_breakdown.get("compaction", 0)
+                                    + _guard_compactions
+                                )
+                            _turn_enrichment = _guard_diag.extract_turn_telemetry(
+                                session=self,
+                                new_messages=new_messages,
+                                tool_call_count=_guard_turn_tool_calls,
+                                error_count=_guard_turn_errors,
+                                retry_count=_guard_turn_retries,
+                                compaction_count=_guard_compactions,
+                                error_breakdown=_guard_turn_error_breakdown or None,
+                                retry_breakdown=_guard_turn_retry_breakdown or None,
+                                cache_break_breakdown=_guard_turn_cache_break_breakdown or None,
+                                cache_missed_tokens=_guard_turn_cache_missed_tokens or None,
+                                team_label=_guard_team_label or None,
+                            )
+                            _guard_rt.settle_auto_work_turn(
+                                self._config_dir,
+                                self._session_id,
+                                team_id=_live_team_id or None,
+                                outcome=_outcome,
+                                enrichment=_turn_enrichment,
+                                settled_normally=(
+                                    _guard_turn_settled_normally and not _user_aborted
+                                ),
+                            )
+                except Exception:  # noqa: BLE001 -- Guard telemetry never blocks cleanup
+                    pass
+                finally:
+                    # ContextVar and turn-tracking cleanup MUST run independently of
+                    # enrichment/settlement so a failure above can never leak state.
                     if _guard_team_token is not None:
-                        _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
-                    _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
-                    _guard_rt.clear_session_team(self._config_dir, self._session_id)
-                    _guard_rt.exit_work_turn(self._config_dir, self._session_id)
+                        try:
+                            _guard_rt._ACTIVE_TEAM.reset(_guard_team_token)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if _guard_ctx_token is not None:
+                        try:
+                            _guard_rt._ACTIVE_SESSION.reset(_guard_ctx_token)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if _guard_turn_entered or _guard_ctx_token is not None:
+                        try:
+                            _guard_rt.clear_session_team(self._config_dir, self._session_id)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            _guard_rt.exit_work_turn(self._config_dir, self._session_id)
+                        except Exception:  # noqa: BLE001
+                            pass
             except Exception:  # noqa: BLE001 -- Guard telemetry never fails turn teardown
                 pass
             runtime = getattr(self, "bridge_runtime", None)

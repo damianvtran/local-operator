@@ -345,6 +345,9 @@ def send_settings_report(
     rule_source: str | None = None,
     harness: str | None = None,
     client_version: str | None = None,
+    team_label: str | None = None,
+    model_id: str | None = None,
+    session_id: str | None = None,
     guardrails_enabled: bool | None = None,
     critical_override: bool | None = None,
     include_diagnostics: bool = True,
@@ -454,9 +457,26 @@ def send_settings_report(
     observed_epoch = live.get("namespace_epoch")
     now = float(clock())
 
-    diag = _diag.collect_report_diagnostics(root) if include_diagnostics else {}
+    if include_diagnostics:
+        from local_operator.guard import work_runtime as _wr
+
+        if session_id:
+            # Explicit session_id resolves context strictly for that tenant-verified
+            # session (never falling back to an unrelated session or tenant).
+            active_ctx = _wr.resolve_session_report_context(root, session_id, tenant)
+        else:
+            active_ctx = _wr.active_report_context(root, tenant)
+        diag = _diag.collect_report_diagnostics(
+            root,
+            team_label=active_ctx.get("team_label"),
+            model_id=active_ctx.get("model_id"),
+        )
+    else:
+        diag = {}
     resolved_harness = harness if harness is not None else diag.get("harness")
     resolved_version = client_version if client_version is not None else diag.get("client_version")
+    resolved_team = team_label if team_label is not None else diag.get("team_label")
+    resolved_model = model_id if model_id is not None else diag.get("model_id")
     resolved_enabled = (
         guardrails_enabled if guardrails_enabled is not None else diag.get("guardrails_enabled")
     )
@@ -476,6 +496,8 @@ def send_settings_report(
             rule_source=rule_source,
             harness=resolved_harness,
             client_version=resolved_version,
+            team_label=resolved_team,
+            model_id=resolved_model,
             guardrails_enabled=resolved_enabled,
             critical_override=resolved_override,
         )

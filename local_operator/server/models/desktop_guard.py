@@ -349,6 +349,9 @@ class GuardReportSendRequest(BaseModel):
     model_config = {"extra": "forbid", "strict": True}
     tenant_id: str = Field(min_length=1, max_length=128)
     kind: ReportKindName
+    team_label: str | None = Field(default=None, min_length=1, max_length=64)
+    model_id: str | None = Field(default=None, min_length=1, max_length=96)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class GuardReportSendResult(BaseModel):

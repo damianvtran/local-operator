@@ -305,6 +305,9 @@ class WorkSessionBuffer:
     auto_bound: bool = False
     _review_salt: str = field(default_factory=lambda: secrets.token_hex(16))
     _review_seen: dict[str, str] = field(default_factory=dict)
+    _decision_context: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _active_context: dict[str, Any] = field(default_factory=dict)
+    _trace_decision_start_idx: int = 0
     _active_trace: ActiveTraceBuilder | None = None
 
     def clear(self) -> None:
@@ -313,7 +316,31 @@ class WorkSessionBuffer:
         self.review_cycles.clear()
         self.traces.clear()
         self._review_seen.clear()
+        self._decision_context.clear()
+        self._active_context.clear()
+        self._trace_decision_start_idx = 0
         self._active_trace = None
+
+    def set_active_context(
+        self,
+        *,
+        model_id: str | None = None,
+        team_label: str | None = None,
+    ) -> None:
+        """Stash sanitized active turn metadata so decisions capture exact context when firing."""
+
+        raw: dict[str, Any] = {}
+        if model_id is not None:
+            raw["model_id"] = model_id
+        if team_label is not None:
+            raw["team_label"] = team_label
+        if raw:
+            self._active_context.update(ingest.sanitize_decision_metadata(raw))
+
+    def snapshot_decision_contexts(self) -> dict[str, dict[str, Any]]:
+        """Return a shallow copy of per-decision captured attribution contexts."""
+
+        return {rid: dict(ctx) for rid, ctx in self._decision_context.items()}
 
     def drain_records(
         self,
@@ -333,12 +360,27 @@ class WorkSessionBuffer:
         self.task_time.clear()
         self.review_cycles.clear()
         self.traces.clear()
+        self._decision_context.clear()
+        self._trace_decision_start_idx = 0
         return decisions, tasks, reviews, traces
 
-    def add_decision(self, record: _dec.GuardDecisionRecord) -> bool:
+    def add_decision(
+        self,
+        record: _dec.GuardDecisionRecord,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> bool:
         if len(self.decisions) >= _MAX_BUFFER_DECISIONS:
             return False
         self.decisions.append(record)
+        captured: dict[str, Any] = dict(self._active_context)
+        if self.team_name and "team_label" not in captured:
+            captured["team_label"] = self.team_name
+        if context:
+            captured.update(context)
+        clean_ctx = ingest.sanitize_decision_metadata(captured)
+        if clean_ctx:
+            self._decision_context[record.record_id] = clean_ctx
         return True
 
     def add_task_time(self, record: _act.TaskTimeRecord) -> bool:
@@ -402,6 +444,7 @@ class WorkSessionBuffer:
         return record
 
     def begin_trace(self, *, workflow_class: str = _act.WORKFLOW_GENERAL) -> ActiveTraceBuilder:
+        self._trace_decision_start_idx = len(self.decisions)
         self._active_trace = ActiveTraceBuilder(workflow_class=workflow_class)
         return self._active_trace
 
@@ -422,6 +465,15 @@ class WorkSessionBuffer:
         merged: dict[str, Any] = dict(enrichment) if enrichment else {}
         if self.team_name and "team_label" not in merged:
             merged["team_label"] = self.team_name
+        # Backfill per-turn attribution (e.g. model_id, team_label) onto decisions captured
+        # during this trace without overwriting any exact context already captured at emit time.
+        turn_meta = ingest.sanitize_decision_metadata(merged)
+        if turn_meta:
+            start_idx = min(self._trace_decision_start_idx, len(self.decisions))
+            for rec in self.decisions[start_idx:]:
+                existing = self._decision_context.setdefault(rec.record_id, {})
+                for k, v in turn_meta.items():
+                    existing.setdefault(k, v)
         if self.decisions:
             counts = _diag.count_guardrail_decisions(self.decisions)
             for key, val in counts.items():
@@ -728,6 +780,215 @@ def get_session_buffer(config_dir: Path | str, session_id: str) -> WorkSessionBu
 
     with _BUFFERS_LOCK:
         return _BUFFERS.get(_buffer_key(config_dir, session_id))
+
+
+def set_turn_context(
+    config_dir: Path | str,
+    session_id: str,
+    *,
+    model_id: str | None = None,
+    team_label: str | None = None,
+) -> None:
+    """Stash sanitized active turn context on an existing work buffer (O(1) no-op otherwise)."""
+
+    buf = get_session_buffer(config_dir, session_id)
+    if buf is not None:
+        buf.set_active_context(model_id=model_id, team_label=team_label)
+
+
+def _resolve_session_team_id_from_attachment(root: Path, session_dir: Path) -> str:
+    """Resolve an attached team's local ID from ``attachment.json`` via TeamRegistry."""
+
+    try:
+        from local_operator.resume import read_session_attachment
+        from local_operator.teams import TeamRegistry
+
+        att = read_session_attachment(session_dir)
+        if att is None or not att.team:
+            return ""
+        raw_ref = att.team.strip()
+        if not raw_ref:
+            return ""
+        reg = TeamRegistry(root)
+        # Iterate list_teams() directly: TeamRegistry.get_team() raises KeyError for
+        # team names, and attachment.json stores the team name rather than UUID.
+        teams = reg.list_teams()
+        for team in teams:
+            tid = str(getattr(team, "id", "") or "")
+            if tid and tid == raw_ref:
+                return tid
+        for team in teams:
+            if (
+                str(getattr(team, "name", "") or "").casefold() == raw_ref.casefold()
+                or str(getattr(team, "label", "") or "").casefold() == raw_ref.casefold()
+            ):
+                tid = str(getattr(team, "id", "") or "")
+                if tid:
+                    return tid
+    except Exception:  # noqa: BLE001 -- fail closed on unreadable attachment sidecar
+        return ""
+    return ""
+
+
+def _read_session_model_id(session_dir: Path) -> str | None:
+    """Read durable ``model_id`` from ``session_dir`` without mutating the transcript."""
+
+    try:
+        from local_operator.session.model_selection import read_model_selection
+
+        sel = read_model_selection(session_dir, read_only=True)
+        if sel is not None and isinstance(sel.model_id, str) and sel.model_id.strip():
+            return sel.model_id.strip()
+    except Exception:  # noqa: BLE001 -- best-effort metadata read
+        return None
+    return None
+
+
+def resolve_session_report_context(
+    config_dir: Path | str,
+    session_id: str,
+    tenant_id: str,
+) -> dict[str, str]:
+    """Resolve scrubbed ``team_label``/``model_id`` for ``session_id`` bound to ``tenant_id``.
+
+    Verifies that ``session_id`` is non-private, non-temporary, and authorized for
+    THAT exact ``tenant_id`` via either:
+    1. An explicit ``.guard-work-scope.json`` binding pinned to ``tenant_id`` (corrupt
+       or cross-tenant bindings fail closed and NEVER fall through to auto-bound mode); or
+    2. An active session team (live ``_SESSION_TEAMS``, live buffer for ``tenant_id``,
+       or durable ``attachment.json``) resolving via :func:`resolve_auto_work_destination`
+       to ``tenant_id``.
+
+    Never substitutes another session or another tenant's context; returns ``{}``
+    when unavailable or belonging to a different tenant.
+    """
+
+    if not isinstance(session_id, str) or not isinstance(tenant_id, str):
+        return {}
+    sid = session_id.strip()
+    tid_tenant = tenant_id.strip()
+    if not sid or not tid_tenant or not _temp._plain_id(sid):
+        return {}
+    root = Path(config_dir)
+    session_dir = root / "sessions" / sid
+    if not session_dir.is_dir() or session_dir.is_symlink():
+        return {}
+    if not _temp.guard_privacy_markers_absent(root, sid, expected_session_dir=session_dir):
+        return {}
+
+    buf = get_session_buffer(root, sid)
+    verified_team_label = ""
+
+    if os.path.lexists(session_dir / WORK_SCOPE_FILENAME):
+        binding = read_work_binding(root, sid)
+        if binding is None or binding.tenant_id != tid_tenant:
+            return {}
+        account_id = account_id_for_config(root)
+        if account_id and binding.account_id != account_id:
+            return {}
+        host = GuardConsentHost(root, transport=None, mirror=False)
+        if host.namespace_reset_pending():
+            return {}
+        if not any(c["tenant"] == tid_tenant for c in host.live_consents()):
+            return {}
+        store = WorkScopeStore(root)
+        eligible, _gen, resolved_name = store.is_team_eligible(
+            binding.account_id,
+            binding.tenant_id,
+            binding.team_id,
+            expected_policy_gen=binding.policy_gen,
+        )
+        if not eligible:
+            return {}
+        if buf is not None and buf.tenant_id == tid_tenant:
+            verified_team_label = str(
+                buf._active_context.get("team_label")
+                or buf.team_name
+                or binding.team_name
+                or resolved_name
+                or ""
+            )
+        else:
+            verified_team_label = str(binding.team_name or resolved_name or "")
+    else:
+        key = _buffer_key(root, sid)
+        with _BUFFERS_LOCK:
+            has_live_team = key in _SESSION_TEAMS
+            live_team_id = _SESSION_TEAMS.get(key, "")
+        if has_live_team:
+            effective_team_id = live_team_id
+        elif buf is not None:
+            if buf.tenant_id != tid_tenant:
+                return {}
+            effective_team_id = buf.team_id
+        else:
+            effective_team_id = _resolve_session_team_id_from_attachment(root, session_dir)
+        if not effective_team_id:
+            return {}
+        dest = resolve_auto_work_destination(root, sid, effective_team_id)
+        if dest is None or dest.tenant_id != tid_tenant:
+            return {}
+        if buf is not None and buf.tenant_id == tid_tenant:
+            verified_team_label = str(
+                buf._active_context.get("team_label") or buf.team_name or dest.team_name or ""
+            )
+        else:
+            verified_team_label = str(dest.team_name or "")
+
+    raw: dict[str, Any] = {}
+    if verified_team_label.strip():
+        raw["team_label"] = verified_team_label.strip()
+
+    model_id: str | None = None
+    if buf is not None and buf.tenant_id == tid_tenant:
+        cand_active = buf._active_context.get("model_id")
+        if isinstance(cand_active, str) and cand_active.strip():
+            model_id = cand_active.strip()
+        if not model_id and buf.traces:
+            for tr_rec in reversed(buf.traces):
+                cand = tr_rec.get("model_id")
+                if isinstance(cand, str) and cand.strip():
+                    model_id = cand.strip()
+                    break
+    if not model_id:
+        model_id = _read_session_model_id(session_dir)
+    if isinstance(model_id, str) and model_id.strip():
+        raw["model_id"] = model_id.strip()
+
+    cleaned = ingest.sanitize_decision_metadata(raw)
+    return {k: v for k, v in cleaned.items() if k in ("team_label", "model_id")}
+
+
+def active_report_context(config_dir: Path | str, tenant_id: str) -> dict[str, str]:
+    """Return scrubbed active-session ``team_label``/``model_id`` strictly for ``tenant_id``."""
+
+    active = current_work_session()
+    if active is None:
+        return {}
+    active_root, active_sid = active
+    try:
+        if Path(active_root).resolve() != Path(config_dir).resolve():
+            return {}
+    except OSError:
+        return {}
+    buf = get_session_buffer(active_root, active_sid)
+    if buf is None or buf.tenant_id != tenant_id:
+        return {}
+    raw: dict[str, Any] = {}
+    team_label = buf._active_context.get("team_label") or buf.team_name
+    if isinstance(team_label, str) and team_label.strip():
+        raw["team_label"] = team_label.strip()
+    model_id = buf._active_context.get("model_id")
+    if not model_id and buf.traces:
+        for tr_rec in reversed(buf.traces):
+            cand = tr_rec.get("model_id")
+            if isinstance(cand, str) and cand.strip():
+                model_id = cand.strip()
+                break
+    if isinstance(model_id, str) and model_id.strip():
+        raw["model_id"] = model_id.strip()
+    cleaned = ingest.sanitize_decision_metadata(raw)
+    return {k: v for k, v in cleaned.items() if k in ("team_label", "model_id")}
 
 
 def discard_session_buffer(config_dir: Path | str, session_id: str) -> None:
@@ -1554,6 +1815,7 @@ def _serialize_buffer_records(
     *,
     live_scopes: set[str] | frozenset[str],
     env_enrichment: Mapping[str, Any] | None = None,
+    decision_contexts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1565,8 +1827,11 @@ def _serialize_buffer_records(
     reviews_payload: list[dict[str, Any]] = []
     traces_payload: list[dict[str, Any]] = []
     if FAMILY_DECISIONS in live_scopes:
-        decisions_payload = [
-            {
+        # Enrich every decision record with scrubbed optional attribution metadata,
+        # preferring per-decision captured context over session-wide env_enrichment.
+        base_meta = ingest.sanitize_decision_metadata(env_enrichment)
+        for r in decisions:
+            base_entry: dict[str, Any] = {
                 "record_id": r.record_id,
                 "schema": r.schema,
                 "day": r.day,
@@ -1574,8 +1839,16 @@ def _serialize_buffer_records(
                 "rule_class": r.rule_class,
                 "tool_class": r.tool_class,
             }
-            for r in decisions
-        ]
+            merged_meta = dict(base_meta)
+            if decision_contexts and r.record_id in decision_contexts:
+                merged_meta.update(
+                    ingest.sanitize_decision_metadata(decision_contexts[r.record_id])
+                )
+            enriched_entry = {**base_entry, **merged_meta}
+            if ingest.validate_record(FAMILY_DECISIONS, enriched_entry):
+                decisions_payload.append(enriched_entry)
+            else:
+                decisions_payload.append(base_entry)
     if FAMILY_TASK_TIME in live_scopes:
         tasks_payload = [r.wire() for r in task_time]
     if FAMILY_REVIEW_CYCLES in live_scopes:
@@ -1689,6 +1962,7 @@ def settle_auto_work_turn(
         if buf.current_trace() is not None:
             buf.end_trace(outcome=outcome, day=day, enrichment=merged_enrichment)
 
+        decision_contexts = buf.snapshot_decision_contexts()
         decisions, task_time, review_cycles, traces = buf.drain_records()
         decisions_payload, tasks_payload, reviews_payload, traces_payload = (
             _serialize_buffer_records(
@@ -1698,6 +1972,7 @@ def settle_auto_work_turn(
                 traces,
                 live_scopes=dest.live_scopes,
                 env_enrichment=merged_enrichment,
+                decision_contexts=decision_contexts,
             )
         )
         if decisions_payload or tasks_payload or reviews_payload or traces_payload:
@@ -1902,6 +2177,16 @@ def finish_work_session(
             # Finalize any still-open trace on Finish.
             if buf.current_trace() is not None:
                 buf.end_trace(outcome=_act.TERMINAL_DONE, enrichment=finish_enrichment)
+            if "model_id" not in finish_enrichment:
+                active_model = buf._active_context.get("model_id")
+                if isinstance(active_model, str) and active_model.strip():
+                    finish_enrichment["model_id"] = active_model.strip()
+                else:
+                    for tr_rec in reversed(buf.traces):
+                        cand = tr_rec.get("model_id")
+                        if isinstance(cand, str) and cand.strip():
+                            finish_enrichment["model_id"] = cand.strip()
+                            break
             decisions_payload, tasks_payload, reviews_payload, traces_payload = (
                 _serialize_buffer_records(
                     buf.decisions,
@@ -1910,6 +2195,7 @@ def finish_work_session(
                     buf.traces,
                     live_scopes=live_scopes,
                     env_enrichment=finish_enrichment,
+                    decision_contexts=buf.snapshot_decision_contexts(),
                 )
             )
             discard_session_buffer(root, session_id)
@@ -1950,6 +2236,7 @@ __all__ = [
     "WorkSessionDecisionSink",
     "WorkSessionTaskSink",
     "WorkV2Uploader",
+    "active_report_context",
     "active_work_session",
     "begin_active_trace",
     "clear_session_team",
@@ -1970,7 +2257,9 @@ __all__ = [
     "on_session_team_changed",
     "record_attributed_review_cycle",
     "resolve_auto_work_destination",
+    "resolve_session_report_context",
     "set_session_team",
+    "set_turn_context",
     "settle_auto_work_turn",
     "trace_span",
     "trigger_background_v2_flush",

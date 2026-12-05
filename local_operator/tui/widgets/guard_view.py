@@ -947,11 +947,13 @@ class GuardWorkScreen(ModalScreen[str]):
         *,
         can_answer: bool | None = None,
         clock: Callable[[], float] = time.monotonic,
+        session_id: str | None = None,
     ) -> None:
         super().__init__()
         self._config_dir = Path(config_dir)
         self._capable = surface.host_can_answer() if can_answer is None else can_answer
         self._clock = clock
+        self._session_id = session_id
         self._armed_at = 0.0
         self._message = ""
         self._busy = False
@@ -1330,6 +1332,7 @@ class GuardWorkScreen(ModalScreen[str]):
                     self._report_kind,
                     can_answer=self._capable,
                     surface_name="tui",
+                    session_id=self._session_id,
                 )
                 kind_label = next(
                     (lbl for k, lbl in _WORK_REPORT_KINDS if k == self._report_kind),

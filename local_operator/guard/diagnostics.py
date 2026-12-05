@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -39,6 +40,25 @@ from . import ingest
 HARNESS_NAME: Final = "local-operator"
 
 _CACHED_CLIENT_VERSION: str | None = None
+
+_LOCAL_PROVIDERS: Final = frozenset({"ollama", "lmstudio", "vllm", "llama-cpp", "local"})
+_FALLBACK_NO_BREAK_CACHE_TYPES: Final = frozenset(
+    {"baseline", "unchanged", "unchanged_block_tail", "pending"}
+)
+_SHELL_TOOLS: Final = frozenset({"bash", "shell", "console"})
+_FILE_TOOLS: Final = frozenset(
+    {"read", "write", "edit", "grep", "glob", "evidence", "delete", "list_dir"}
+)
+_WEB_TOOLS: Final = frozenset({"web_fetch", "web_search", "web_read"})
+_BROWSER_TOOLS: Final = frozenset({"browser"})
+_VALIDATION_FAULTS: Final = frozenset({"invalid_arguments", "unknown_tool", "duplicate_id"})
+
+_HTTP_401_403_RE: Final = re.compile(r"\b(?:401|403)\b")
+_HTTP_429_RE: Final = re.compile(r"\b429\b")
+_HTTP_529_RE: Final = re.compile(r"\b529\b")
+_HTTP_413_RE: Final = re.compile(r"\b413\b")
+_HTTP_408_504_RE: Final = re.compile(r"\b(?:408|504)\b")
+_HTTP_5XX_RE: Final = re.compile(r"\b5(?:0[0-3]|0[5-9]|[1-9]\d)\b")
 
 _SURFACE_MAP: Final[dict[str, str]] = {
     "tui": "tui",
@@ -299,11 +319,38 @@ def collect_skills_and_teams_freshness(
         scoped_skills = tenant_skills if tenant_id else all_skills
 
         if scoped_teams:
-            stale_teams = sum(1 for item in scoped_teams if effective_state(item) == "available")
-            out["stale_teams_count"] = min(stale_teams, 500)
+            stale_team_items = [
+                item for item in scoped_teams if effective_state(item) == "available"
+            ]
+            out["stale_teams_count"] = min(len(stale_team_items), 500)
+            team_names: set[str] = set()
+            for item in stale_team_items:
+                # Prefer display label/name, falling back to local_id; scrub strictly.
+                for candidate in (item.get("label"), item.get("name"), item.get("local_id")):
+                    if isinstance(candidate, str) and candidate.strip():
+                        cleaned = ingest.sanitize_decision_metadata({"team_label": candidate})
+                        if "team_label" in cleaned:
+                            team_names.add(cleaned["team_label"])
+                            break
+            if team_names:
+                out["stale_team_names"] = sorted(team_names)[:16]
         if scoped_skills:
-            stale_skills = sum(1 for item in scoped_skills if effective_state(item) == "available")
-            out["stale_skills_count"] = min(stale_skills, 500)
+            stale_skill_items = [
+                item for item in scoped_skills if effective_state(item) == "available"
+            ]
+            out["stale_skills_count"] = min(len(stale_skill_items), 500)
+            skill_slugs: set[str] = set()
+            for item in stale_skill_items:
+                for candidate in (item.get("local_id"), item.get("name")):
+                    if isinstance(candidate, str) and candidate.strip():
+                        norm = candidate.strip().lower()
+                        if ingest._TRACE_SKILL_SLUG_RE.fullmatch(
+                            norm
+                        ) is not None and not ingest._looks_like_secret_or_path(norm):
+                            skill_slugs.add(norm)
+                            break
+            if skill_slugs:
+                out["stale_skill_names"] = sorted(skill_slugs)[:16]
 
         if active_team_entry is not None:
             out["team_up_to_date"] = effective_state(active_team_entry) in ("up-to-date", "applied")
@@ -331,6 +378,45 @@ def collect_mcp_unhealthy_count(mcp_manager: Any) -> int | None:
             1 for name in raw_names if str(get_status(name) or "") in _UNHEALTHY_MCP_STATUSES
         )
         return min(unhealthy, 500)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def collect_mcp_unhealthy_servers(mcp_manager: Any) -> list[dict[str, str]] | None:
+    """Return bounded, scrubbed ``[{name, status}]`` for unhealthy MCP servers (in-memory only).
+
+    Emits ONLY validated configured MCP server slugs (never URLs, tokens, or args),
+    deduplicated and sorted by name (max 32).
+    """
+
+    if mcp_manager is None:
+        return None
+    try:
+        get_names = getattr(mcp_manager, "get_all_server_names", None)
+        get_status = getattr(mcp_manager, "get_connection_status", None)
+        if not callable(get_names) or not callable(get_status):
+            return None
+        raw_names = get_names()
+        if not isinstance(raw_names, (list, tuple, set, frozenset)):
+            return None
+        by_name: dict[str, str] = {}
+        for raw_name in raw_names:
+            if not isinstance(raw_name, str):
+                continue
+            status = str(get_status(raw_name) or "").strip().lower()
+            if status not in _UNHEALTHY_MCP_STATUSES:
+                continue
+            norm_name = raw_name.strip().lower()
+            if (
+                not norm_name
+                or ingest._TRACE_MCP_NAME_RE.fullmatch(norm_name) is None
+                or ingest._looks_like_secret_or_path(norm_name)
+            ):
+                continue
+            prev = by_name.get(norm_name)
+            if prev is None or (prev != "auth-required" and status == "auth-required"):
+                by_name[norm_name] = status
+        return [{"name": n, "status": by_name[n]} for n in sorted(by_name)[:32]]
     except Exception:  # noqa: BLE001
         return None
 
@@ -363,10 +449,18 @@ def collect_environment_diagnostics(
     unhealthy_mcp = collect_mcp_unhealthy_count(mcp_manager)
     if unhealthy_mcp is not None:
         raw["mcp_unhealthy_count"] = unhealthy_mcp
+    unhealthy_servers = collect_mcp_unhealthy_servers(mcp_manager)
+    if unhealthy_servers:
+        raw["mcp_unhealthy_servers"] = unhealthy_servers
     return ingest.sanitize_trace_enrichment(raw)
 
 
-def collect_report_diagnostics(config_dir: Path | str) -> dict[str, Any]:
+def collect_report_diagnostics(
+    config_dir: Path | str,
+    *,
+    team_label: str | None = None,
+    model_id: str | None = None,
+) -> dict[str, Any]:
     """Bounded local diagnostic context for ``guard_report_action_v2`` reports."""
 
     out: dict[str, Any] = {"harness": HARNESS_NAME}
@@ -378,7 +472,274 @@ def collect_report_diagnostics(config_dir: Path | str) -> dict[str, Any]:
         out["guardrails_enabled"] = posture["guardrails_enabled"]
     if isinstance(posture.get("guardrails_critical_override"), bool):
         out["critical_override"] = posture["guardrails_critical_override"]
+    if team_label is not None or model_id is not None:
+        extra = ingest.sanitize_decision_metadata({"team_label": team_label, "model_id": model_id})
+        if "team_label" in extra:
+            out["team_label"] = extra["team_label"]
+        if "model_id" in extra:
+            out["model_id"] = extra["model_id"]
     return out
+
+
+def classify_guard_error(
+    *,
+    tool_name: str | None = None,
+    fault: str | None = None,
+    error: Any = None,
+    status_code: int | None = None,
+    error_kind: str | None = None,
+    cut_off_cause: str | None = None,
+) -> str:
+    """Deterministically classify a provider or tool failure into the closed wire enum.
+
+    Returns ONLY one of :data:`local_operator.guard.ingest.TRACE_ERROR_CATEGORIES` and
+    never echoes raw error text, paths, or secrets. Never raises.
+    """
+
+    try:
+        tname = tool_name.strip().lower() if isinstance(tool_name, str) else ""
+        fault_str = fault.strip().lower() if isinstance(fault, str) else ""
+        err_text = (
+            error.lower()
+            if isinstance(error, str)
+            else (str(error).lower() if error is not None else "")
+        )
+
+        if tname:
+            if fault_str in _VALIDATION_FAULTS or "validation" in fault_str:
+                return "tool_validation_error"
+            if (
+                tname.startswith("mcp__")
+                or tname == "mcp"
+                or tname.startswith("mcp:")
+                or tname.startswith("mcp.")
+            ):
+                return "tool_mcp_error"
+            if tname in _SHELL_TOOLS:
+                return "tool_shell_error"
+            if tname in _FILE_TOOLS:
+                return "tool_file_error"
+            if tname in _WEB_TOOLS:
+                return "tool_web_error"
+            if tname in _BROWSER_TOOLS:
+                return "tool_browser_error"
+            if (
+                "validation error" in err_text
+                or "invalid_arguments" in err_text
+                or "invalid arguments" in err_text
+            ):
+                return "tool_validation_error"
+            return "tool_other_error"
+
+        raw_status = status_code
+        if raw_status is None and error is not None and not isinstance(error, str):
+            raw_status = getattr(error, "status_code", None)
+            if raw_status is None:
+                raw_status = getattr(error, "status", None)
+        status_int = (
+            raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
+        )
+
+        raw_kind = error_kind
+        if not raw_kind and error is not None and not isinstance(error, str):
+            raw_kind = getattr(error, "kind", None)
+        kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+        cause = cut_off_cause.strip().lower() if isinstance(cut_off_cause, str) else ""
+
+        if (
+            status_int in (401, 403)
+            or kind == "auth"
+            or _HTTP_401_403_RE.search(err_text)
+            or any(
+                tok in err_text
+                for tok in (
+                    "unauthorized",
+                    "authentication",
+                    "invalid api key",
+                    "invalid_api_key",
+                    "forbidden",
+                    "permission denied",
+                    "credential",
+                    "token expired",
+                    "signed out",
+                    "no api key",
+                )
+            )
+        ):
+            return "provider_auth"
+
+        if (
+            status_int == 429
+            or kind in ("rate_limit", "rate-limit", "quota")
+            or _HTTP_429_RE.search(err_text)
+            or any(
+                tok in err_text
+                for tok in (
+                    "rate limit",
+                    "rate_limit",
+                    "too many requests",
+                    "quota exceeded",
+                    "resource_exhausted",
+                    "throttl",
+                )
+            )
+        ):
+            return "provider_rate_limit"
+
+        if (
+            status_int == 529
+            or kind == "overloaded"
+            or _HTTP_529_RE.search(err_text)
+            or any(
+                tok in err_text
+                for tok in ("overloaded", "high demand", "capacity", "temporarily overloaded")
+            )
+        ):
+            return "provider_overloaded"
+
+        if (
+            status_int == 413
+            or kind in ("context_length", "context_overflow", "prompt_too_long")
+            or cause in ("context-overflow", "prompt-too-long")
+            or _HTTP_413_RE.search(err_text)
+            or any(
+                tok in err_text
+                for tok in (
+                    "context length",
+                    "context_length",
+                    "context window",
+                    "prompt is too long",
+                    "too many tokens",
+                    "maximum context",
+                    "token limit",
+                    "request too large",
+                    "payload too large",
+                )
+            )
+        ):
+            return "provider_context_overflow"
+
+        if (
+            status_int in (408, 504)
+            or kind == "timeout"
+            or cause == "timeout"
+            or isinstance(error, TimeoutError)
+            or _HTTP_408_504_RE.search(err_text)
+            or any(tok in err_text for tok in ("timed out", "timeout", "deadline exceeded"))
+        ):
+            return "provider_timeout"
+
+        if (
+            (status_int is not None and 500 <= status_int < 600)
+            or kind in ("server", "server_error", "internal")
+            or _HTTP_5XX_RE.search(err_text)
+            or any(
+                tok in err_text
+                for tok in (
+                    "internal server error",
+                    "bad gateway",
+                    "service unavailable",
+                    "server error",
+                    "upstream error",
+                )
+            )
+        ):
+            return "provider_server_error"
+
+        if (
+            kind in ("network", "connection", "transport")
+            or isinstance(error, (ConnectionError, OSError))
+            or any(
+                tok in err_text
+                for tok in (
+                    "connection error",
+                    "connection reset",
+                    "connection refused",
+                    "connection closed",
+                    "broken pipe",
+                    "dns",
+                    "nodename nor servname",
+                    "name or service not known",
+                    "network",
+                    "remoteprotocolerror",
+                    "connecterror",
+                    "stream closed",
+                    "ssl",
+                    "tls",
+                    "eof",
+                )
+            )
+        ):
+            return "provider_network"
+
+        return "provider_other"
+    except Exception:  # noqa: BLE001 -- telemetry classifiers must never raise
+        return "tool_other_error" if tool_name else "provider_other"
+
+
+def classify_guard_retry(
+    *,
+    error: Any = None,
+    reason: str | None = None,
+    status_code: int | None = None,
+    error_kind: str | None = None,
+) -> str:
+    """Deterministically classify a provider retry/failover cause into the closed wire enum.
+
+    Returns ONLY one of :data:`local_operator.guard.ingest.TRACE_RETRY_CATEGORIES`. Never raises.
+    """
+
+    try:
+        combined: Any = error
+        if reason:
+            if isinstance(error, str) and error:
+                combined = f"{error} {reason}"
+            elif error is None:
+                combined = reason
+        cat = classify_guard_error(
+            error=combined,
+            status_code=status_code,
+            error_kind=error_kind,
+        )
+        return {
+            "provider_rate_limit": "rate_limit",
+            "provider_overloaded": "overloaded",
+            "provider_timeout": "timeout",
+            "provider_server_error": "server_error",
+            "provider_network": "network",
+        }.get(cat, "other")
+    except Exception:  # noqa: BLE001 -- telemetry classifiers must never raise
+        return "other"
+
+
+def classify_guard_cache_break(miss_type: str | None) -> str | None:
+    """Map a provider ``cache_miss_type`` to the closed ``cache_break_breakdown`` enum.
+
+    Returns ``None`` when ``miss_type`` is absent or represents a non-break state
+    (``baseline``, ``unchanged``, ``unchanged_block_tail``, ``pending``). Never raises.
+    """
+
+    if not isinstance(miss_type, str):
+        return None
+    norm = miss_type.strip().lower()
+    if not norm:
+        return None
+    try:
+        from local_operator.providers.clients import (
+            ANTHROPIC_CACHE_DIAGNOSIS_NO_BREAK,
+            GOOGLE_CACHE_DIAGNOSIS_NO_BREAK,
+        )
+
+        no_break = ANTHROPIC_CACHE_DIAGNOSIS_NO_BREAK | GOOGLE_CACHE_DIAGNOSIS_NO_BREAK
+    except Exception:  # noqa: BLE001
+        no_break = _FALLBACK_NO_BREAK_CACHE_TYPES
+    if norm in no_break:
+        return None
+    if norm in ingest.TRACE_CACHE_BREAK_CATEGORIES:
+        return norm
+    if norm in ("evicted_or_rerouted", "partial_eviction"):
+        return "ttl_expired"
+    return "other"
 
 
 def count_guardrail_decisions(decisions: Sequence[_dec.GuardDecisionRecord]) -> dict[str, int]:
@@ -414,6 +775,34 @@ def _usage_cost(usage: Any) -> float | None:
     return None
 
 
+def _classify_usage_billing_basis(raw_basis: Any, provider: str) -> str:
+    """Map ``Usage.billing_basis`` (plus local-provider identity) onto Guard billing mode.
+
+    Never guesses on unset/unknown cloud bases: returns ``"unknown"`` so costs remain
+    honestly unattributed rather than misclassified as billed or subscription.
+    """
+
+    from local_operator.session.channel_spend import (
+        BASIS_BILLED,
+        BASIS_ESTIMATED,
+        BASIS_NOT_TRACKED,
+        BASIS_SUBSCRIPTION,
+        normalise_basis,
+    )
+
+    norm = normalise_basis(raw_basis)
+    if norm == BASIS_SUBSCRIPTION:
+        return "subscription"
+    if isinstance(raw_basis, str) and raw_basis.strip().lower().replace("-", "_") == "subscription":
+        return "subscription"
+    if norm in (BASIS_BILLED, BASIS_ESTIMATED):
+        return "billed"
+    prov_key = provider.strip().lower() if isinstance(provider, str) else ""
+    if prov_key in _LOCAL_PROVIDERS and (raw_basis is None or norm in (None, BASIS_NOT_TRACKED)):
+        return "local"
+    return "unknown"
+
+
 def extract_turn_telemetry(
     *,
     session: Any = None,
@@ -425,10 +814,16 @@ def extract_turn_telemetry(
     guardrail_allows: int | None = None,
     guardrail_asks: int | None = None,
     guardrail_blocks: int | None = None,
+    error_breakdown: Mapping[str, int] | None = None,
+    retry_breakdown: Mapping[str, int] | None = None,
+    cache_break_breakdown: Mapping[str, int] | None = None,
+    cache_missed_tokens: int | None = None,
     team_label: str | None = None,
     surface: Any = None,
 ) -> dict[str, Any]:
     """Extract scrubbed per-turn model, usage, cost, and health counters for ``guard_trace_v2``."""
+
+    from local_operator.harness.types import cache_diagnosis_of
 
     raw: dict[str, Any] = {}
     in_tok = 0
@@ -438,9 +833,30 @@ def extract_turn_telemetry(
     reasoning = 0
     cost_sum = 0.0
     has_cost = False
+    billed_sum = 0.0
+    has_billed_cost = False
+    sub_sum = 0.0
+    has_sub_cost = False
+    seen_billing_modes: set[str] = set()
     usage_turns = 0
     provider = ""
     model_id = ""
+    merged_cache_breaks: dict[str, int] = {}
+    merged_cache_missed = 0
+
+    eff_model = None
+    session_provider = ""
+    if session is not None:
+        try:
+            eff_model = getattr(session, "effective_model", None) or getattr(
+                session, "_model", None
+            )
+        except Exception:  # noqa: BLE001
+            eff_model = getattr(session, "_model", None)
+    if eff_model is not None:
+        m_prov = getattr(eff_model, "provider", None)
+        if isinstance(m_prov, str) and m_prov.strip():
+            session_provider = m_prov.strip()
 
     for msg in new_messages:
         usage = getattr(msg, "usage", None)
@@ -452,10 +868,7 @@ def extract_turn_telemetry(
         cache_read += max(0, int(getattr(usage, "cache_read_tokens", 0) or 0))
         cache_write += max(0, int(getattr(usage, "cache_write_tokens", 0) or 0))
         reasoning += max(0, int(getattr(usage, "reasoning_tokens", 0) or 0))
-        msg_cost = _usage_cost(usage)
-        if msg_cost is not None:
-            cost_sum += msg_cost
-            has_cost = True
+
         u_prov = getattr(usage, "provider", None)
         u_model = getattr(usage, "model_id", None)
         if isinstance(u_prov, str) and u_prov.strip():
@@ -463,19 +876,35 @@ def extract_turn_telemetry(
         if isinstance(u_model, str) and u_model.strip():
             model_id = u_model.strip()
 
-    eff_model = None
-    if session is not None:
-        try:
-            eff_model = getattr(session, "effective_model", None) or getattr(
-                session, "_model", None
-            )
-        except Exception:  # noqa: BLE001
-            eff_model = getattr(session, "_model", None)
+        msg_provider = (
+            u_prov.strip() if isinstance(u_prov, str) and u_prov.strip() else session_provider
+        )
+        msg_basis = _classify_usage_billing_basis(
+            getattr(usage, "billing_basis", None), msg_provider
+        )
+        seen_billing_modes.add(msg_basis)
+
+        msg_cost = _usage_cost(usage)
+        if msg_cost is not None:
+            cost_sum += msg_cost
+            has_cost = True
+            if msg_basis == "billed":
+                billed_sum += msg_cost
+                has_billed_cost = True
+            elif msg_basis == "subscription":
+                sub_sum += msg_cost
+                has_sub_cost = True
+
+        miss_type, missed_toks = cache_diagnosis_of(usage)
+        break_cat = classify_guard_cache_break(miss_type)
+        if break_cat is not None:
+            merged_cache_breaks[break_cat] = merged_cache_breaks.get(break_cat, 0) + 1
+            if missed_toks > 0:
+                merged_cache_missed += missed_toks
+
     if eff_model is not None:
-        if not provider:
-            m_prov = getattr(eff_model, "provider", None)
-            if isinstance(m_prov, str) and m_prov.strip():
-                provider = m_prov.strip()
+        if not provider and session_provider:
+            provider = session_provider
         if not model_id:
             m_id = getattr(eff_model, "model_id", None)
             if isinstance(m_id, str) and m_id.strip():
@@ -500,6 +929,16 @@ def extract_turn_telemetry(
         raw["turn_count"] = usage_turns
         if has_cost:
             raw["estimated_usd_cost"] = cost_sum
+        if has_billed_cost:
+            raw["billed_usd_cost"] = billed_sum
+        if has_sub_cost:
+            raw["subscription_usd_cost"] = sub_sum
+        if len(seen_billing_modes) == 1:
+            raw["billing_mode"] = next(iter(seen_billing_modes))
+        elif seen_billing_modes & {"billed", "subscription"}:
+            raw["billing_mode"] = "mixed"
+        elif seen_billing_modes:
+            raw["billing_mode"] = "unknown"
     else:
         raw["turn_count"] = 1
 
@@ -514,6 +953,22 @@ def extract_turn_telemetry(
         raw["guardrail_asks"] = max(0, int(guardrail_asks))
     if guardrail_blocks is not None:
         raw["guardrail_blocks"] = max(0, int(guardrail_blocks))
+
+    if isinstance(error_breakdown, Mapping) and error_breakdown:
+        raw["error_breakdown"] = dict(error_breakdown)
+    if isinstance(retry_breakdown, Mapping) and retry_breakdown:
+        raw["retry_breakdown"] = dict(retry_breakdown)
+
+    if isinstance(cache_break_breakdown, Mapping):
+        for k, v in cache_break_breakdown.items():
+            if isinstance(k, str) and type(v) is int and v > 0:
+                merged_cache_breaks[k] = merged_cache_breaks.get(k, 0) + v
+    if type(cache_missed_tokens) is int and cache_missed_tokens > 0:
+        merged_cache_missed += cache_missed_tokens
+    if merged_cache_breaks:
+        raw["cache_break_breakdown"] = merged_cache_breaks
+    if merged_cache_missed > 0:
+        raw["cache_missed_tokens"] = merged_cache_missed
 
     if team_label:
         raw["team_label"] = team_label
@@ -532,18 +987,26 @@ def extract_turn_telemetry(
         raw["surface"] = surf
 
     if session is not None:
-        unhealthy = collect_mcp_unhealthy_count(getattr(session, "mcp_manager", None))
+        mcp_mgr = getattr(session, "mcp_manager", None)
+        unhealthy = collect_mcp_unhealthy_count(mcp_mgr)
         if unhealthy is not None:
             raw["mcp_unhealthy_count"] = unhealthy
+        unhealthy_servers = collect_mcp_unhealthy_servers(mcp_mgr)
+        if unhealthy_servers:
+            raw["mcp_unhealthy_servers"] = unhealthy_servers
 
     return ingest.sanitize_trace_enrichment(raw)
 
 
 __all__ = [
     "HARNESS_NAME",
+    "classify_guard_cache_break",
+    "classify_guard_error",
+    "classify_guard_retry",
     "collect_environment_diagnostics",
     "collect_guardrail_posture",
     "collect_mcp_unhealthy_count",
+    "collect_mcp_unhealthy_servers",
     "collect_report_diagnostics",
     "collect_skills_and_teams_freshness",
     "count_guardrail_decisions",
