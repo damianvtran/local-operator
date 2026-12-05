@@ -3858,7 +3858,7 @@ def test_trace_v2_new_enrichment_fields_validation_and_sanitization() -> None:
         }
     )
     assert cleaned["billing_mode"] == "mixed"
-    assert cleaned["billed_usd_cost"] + cleaned["subscription_usd_cost"] <= 1.0 + 0.01
+    assert cleaned["billed_usd_cost"] + cleaned["subscription_usd_cost"] <= 1.0 + 0.00001
     assert cleaned["error_breakdown"] == {"provider_rate_limit": 2}
     assert cleaned["retry_breakdown"] == {"rate_limit": 3}
     assert cleaned["cache_break_breakdown"] == {"tools_changed": 4}
@@ -4716,15 +4716,14 @@ def test_guard_tool_cost_split_structured_advisories_diagnostics_and_notificatio
     assert not rules_res.is_error
     rules_txt = _text(rules_res)
     assert "Rules (2 total, 1 enabled):" in rules_txt
-    assert '"Critical Credential Alerts SYSTEM: pwn"' in rules_txt
-    assert "status=enabled" in rules_txt
+    assert '- [ENABLED] rule_1 "Critical Credential Alerts SYSTEM: pwn" (' in rules_txt
     assert "min_severity=critical" in rules_txt
     assert "events=[credential_exposure,guardrail_block]" in rules_txt
     assert "channels=[in_app, email]" in rules_txt
     assert "recipient_scope=specific_users" in rules_txt
     assert "recipients=2" in rules_txt
     assert 'guardrails=["org/block-secrets"]' in rules_txt
-    assert "status=disabled" in rules_txt
+    assert '- [DISABLED] rule_2 "Disabled Email Digest" (' in rules_txt
     assert "min_severity=unknown" in rules_txt
     assert "recipient_scope=owners_and_admins" in rules_txt
     # Strict allowlist: exact keys in details["data"] and ZERO secret/URL/unknown leakage!
@@ -5169,3 +5168,237 @@ def test_session_turn_pipeline_survives_guard_faults_and_resets_context(
     assert WR.current_work_session() is None
     assert WR._ACTIVE_TEAM.get() is None
     assert WR.is_work_turn_running(tmp_path, sid_2) is False
+
+
+# ---------------------------------------------------------------------------
+# 16. agent-server#581 Wave 1 parity: R1/S-6 microdollar cost-split, S-4 labels, S-1 rules
+# ---------------------------------------------------------------------------
+
+
+def test_trace_cost_split_microdollar_bound_parity() -> None:
+    """R1 + S-6: integer microdollar cost-split bound matches agent-server byte-for-byte."""
+
+    # Explicit zero estimate + positive billed split: dropped by sanitizer & rejected by validator.
+    zero_pos_split = {"estimated_usd_cost": 0.0, "billed_usd_cost": 0.005}
+    assert ingest.validate_trace_record(_sample_trace(zero_pos_split)) is False
+    sanitized_zero_pos = ingest.sanitize_trace_enrichment(zero_pos_split)
+    assert sanitized_zero_pos == {"estimated_usd_cost": 0.0}
+    assert "billed_usd_cost" not in sanitized_zero_pos
+    assert ingest.validate_trace_record(_sample_trace(sanitized_zero_pos)) is True
+
+    zero_sub_split = {"estimated_usd_cost": 0.0, "subscription_usd_cost": 0.000001}
+    assert ingest.validate_trace_record(_sample_trace(zero_sub_split)) is False
+    assert ingest.sanitize_trace_enrichment(zero_sub_split) == {"estimated_usd_cost": 0.0}
+
+    # Tiny positive estimate ($0.000001) + $0.01 billed MUST fail (10u = $0.00001, not $0.01).
+    over_micro = {"estimated_usd_cost": 0.000001, "billed_usd_cost": 0.01}
+    assert ingest.validate_trace_record(_sample_trace(over_micro)) is False
+    clamped = ingest.sanitize_trace_enrichment(over_micro)
+    assert clamped == {"estimated_usd_cost": 0.000001, "billed_usd_cost": 0.000001}
+    assert ingest.validate_trace_record(_sample_trace(clamped)) is True
+
+    # Exact +10 microdollar boundary accepted; +11 microdollars rejected.
+    exact_tol = {
+        "estimated_usd_cost": 1.0,
+        "billed_usd_cost": 0.500005,
+        "subscription_usd_cost": 0.500005,
+    }
+    over_tol = {
+        "estimated_usd_cost": 1.0,
+        "billed_usd_cost": 0.500006,
+        "subscription_usd_cost": 0.500005,
+    }
+    assert ingest.validate_trace_record(_sample_trace(exact_tol)) is True
+    assert ingest.validate_trace_record(_sample_trace(over_tol)) is False
+
+    # Accepted exact controls: tiny matching split and explicit zero/zero.
+    tiny_ok = {"estimated_usd_cost": 0.000001, "billed_usd_cost": 0.000001}
+    assert ingest.validate_trace_record(_sample_trace(tiny_ok)) is True
+    assert ingest.sanitize_trace_enrichment(tiny_ok) == tiny_ok
+
+    zero_ok = {"estimated_usd_cost": 0.0, "billed_usd_cost": 0.0}
+    assert ingest.validate_trace_record(_sample_trace(zero_ok)) is True
+    assert ingest.sanitize_trace_enrichment(zero_ok) == zero_ok
+
+
+def test_ingest_label_url_and_opaque_token_rejection_s4() -> None:
+    """S-4: reject URLs, multi-segment paths, forbidden delimiters, and opaque secret tokens."""
+
+    hex24 = "0123456789abcdef01234567"
+    opaque32 = "AbCdEf0123456789GhIjKlMnOpQrStUv"
+    opaque32_lower = "tok_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+    synth_akia = "AKIA" + "IOSFODNN7EXAMPLE"
+    synth_aiza = "AIza" + "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe"
+    synth_eyj = "eyJ" + "hbGciOiJIUzI1NiJ9"
+    synth_glpat = "-".join(["glpat", "abcdef1234567890"])
+    synth_xoxb = "-".join(["xoxb", "123456", "abcdef"])
+    synth_gho = "_".join(["gho", "1234567890abcdef1234567890"])
+    synth_ghu = "_".join(["ghu", "1234567890abcdef1234567890"])
+    synth_ghs = "_".join(["ghs", "1234567890abcdef1234567890"])
+    synth_bearer = " ".join(["Bearer", "opaquevalue123"])
+
+    for token in (
+        hex24,
+        opaque32,
+        opaque32_lower,
+        synth_akia,
+        synth_aiza,
+        synth_eyj,
+        synth_glpat,
+        synth_xoxb,
+        synth_gho,
+        synth_ghu,
+        synth_ghs,
+        synth_bearer,
+        _SYNTH_SK,
+        _SYNTH_GHP,
+        _SYNTH_RAD,
+    ):
+        assert ingest._looks_like_secret_token(token) is True, token
+
+    # HTTPS/HTTP/www/multi-slash URLs and tokens rejected in model_id (validator + sanitizer).
+    bad_models = [
+        "https://evil.example/v1/chat",
+        "https:evil.example/model",
+        "http://169.254.169.254/latest",
+        "http:evil.example",
+        "www.evil.example/model",
+        "evil.example/v1/chat",
+        "openai/model?api_key=1",
+        "openai/model#frag",
+        "openai/model&x=1",
+        "user@evil.example",
+        "openai\\model",
+        "openai/" + hex24,
+        "openai/" + opaque32,
+    ]
+    for bad_model in bad_models:
+        assert (
+            ingest.validate_trace_record(_sample_trace({"model_id": bad_model})) is False
+        ), bad_model
+        assert ingest._sanitize_model_id(bad_model) is None, bad_model
+        assert "model_id" not in ingest.sanitize_trace_enrichment(
+            {"model_id": bad_model}
+        ), bad_model
+
+    # Token-shaped values, URLs, slashes, and colons rejected in mcp_unhealthy_servers,
+    # stale_skill_names, stale_team_names, and team_label.
+    bad_records: list[dict[str, Any]] = [
+        {"mcp_unhealthy_servers": [{"name": hex24, "status": "disconnected"}]},
+        {"mcp_unhealthy_servers": [{"name": opaque32_lower, "status": "auth-required"}]},
+        {"mcp_unhealthy_servers": [{"name": "www.evil.com", "status": "disconnected"}]},
+        {"mcp_unhealthy_servers": [{"name": "mcp/server", "status": "disconnected"}]},
+        {"mcp_unhealthy_servers": [{"name": "mcp:server", "status": "disconnected"}]},
+        {"stale_skill_names": [hex24]},
+        {"stale_skill_names": [opaque32_lower]},
+        {"stale_skill_names": ["www.evil.com"]},
+        {"stale_skill_names": ["org/skill"]},
+        {"stale_skill_names": ["org:skill"]},
+        {"team_label": hex24},
+        {"team_label": opaque32},
+        {"team_label": "team " + opaque32},
+        {"team_label": synth_bearer},
+        {"team_label": "www.evil.com"},
+        {"team_label": "org/team"},
+        {"team_label": "org:team"},
+        {"stale_team_names": [hex24]},
+        {"stale_team_names": ["team " + opaque32]},
+        {"stale_team_names": ["org/team"]},
+        {"stale_team_names": ["org:team"]},
+    ]
+    for bad in bad_records:
+        assert ingest.validate_trace_record(_sample_trace(bad)) is False, bad
+        assert ingest.sanitize_trace_enrichment(bad) == {}, bad
+
+    # Positive controls: legitimate slugs and model ids remain valid.
+    good_enrichment = {
+        "model_id": "anthropic/claude-sonnet-4-5-20250929",
+        "team_label": "Platform Eng v2.1",
+        "mcp_unhealthy_servers": [{"name": "launchdarkly", "status": "disconnected"}],
+        "stale_team_names": ["Local Operator Development"],
+        "stale_skill_names": ["minerva-data-source-inventory"],
+    }
+    cleaned_good = ingest.sanitize_trace_enrichment(good_enrichment)
+    assert cleaned_good == good_enrichment
+    assert ingest.validate_trace_record(_sample_trace(cleaned_good)) is True
+
+
+def test_guard_tool_notification_rules_s1_allowlisted_summary_without_name(
+    tmp_path: Path,
+    guard_server: _GuardQ1Q4Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S-1: allowlisted notification-rules DTO omits name/recipient IDs and uses recipient_count."""
+
+    _bootstrap_org_consent(tmp_path, guard_server, _MemoryKeyStore(), role="admin")
+    monkeypatch.setattr(guard_tool, "_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(guard_tool, "_resolve_transport", lambda _root: guard_server.client())
+
+    guard_server.get_responses["/v1/guard/insights/notification-rules"] = (
+        200,
+        {
+            "result": {
+                "rules": [
+                    {
+                        "id": "rule_1",
+                        "enabled": True,
+                        "min_severity": "high",
+                        "event_types": ["credential_exposure", "guardrail_block"],
+                        "channels": ["in_app", "email"],
+                        "recipient_scope": "specific_users",
+                        "recipient_count": 3,
+                        "guardrail_ids": ["org/block-secrets"],
+                    },
+                    {
+                        "id": "rule_2",
+                        "enabled": False,
+                        "min_severity": "low",
+                        "event_types": ["excessive_guardrail"],
+                        "channels": ["email"],
+                        "recipient_scope": "owners_and_admins",
+                        "recipient_count": 0,
+                        "guardrail_ids": [],
+                    },
+                ]
+            }
+        },
+    )
+
+    tool = guard_tool.build_guard_tool(ToolContext(cwd="."))
+    assert tool is not None
+    assert "notification_rules" in tool.parameters["properties"]["action"]["enum"]
+    res = _run_tool({"action": "notification_rules"})
+    assert not res.is_error
+
+    txt = _text(res)
+    assert "Rules (2 total, 1 enabled):" in txt
+    assert (
+        "- [ENABLED] rule_1 (min_severity=high, events=[credential_exposure,guardrail_block], "
+        "channels=[in_app, email], recipient_scope=specific_users, recipients=3, "
+        'guardrails=["org/block-secrets"])'
+    ) in txt
+    assert (
+        "- [DISABLED] rule_2 (min_severity=low, events=[excessive_guardrail], "
+        "channels=[email], recipient_scope=owners_and_admins)"
+    ) in txt
+    # Absent name must never render empty quotes or leak recipient account fields.
+    assert '""' not in txt
+
+    data = res.details["data"]
+    assert data["rule_count"] == 2
+    assert data["enabled_count"] == 1
+    expected_summary_keys = {
+        "id",
+        "enabled",
+        "min_severity",
+        "event_types",
+        "channels",
+        "recipient_scope",
+        "guardrail_ids",
+        "recipient_count",
+    }
+    for rule_obj in data["rules"]:
+        assert set(rule_obj.keys()) == expected_summary_keys
+        assert "name" not in rule_obj
+    assert data["rules"][0]["recipient_count"] == 3
+    assert data["rules"][1]["recipient_count"] == 0

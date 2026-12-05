@@ -176,6 +176,9 @@ _TRACE_MAX_TOKENS: Final = 1_000_000_000
 _TRACE_MAX_COUNT: Final = 1_000_000
 _TRACE_MAX_SMALL_COUNT: Final = 500
 _TRACE_MAX_USD_COST: Final = 100_000.0
+# Rounding tolerance (10 microdollars = $0.00001) on billed + subscription vs estimated cost,
+# matching agent-server's microdollar cost-split bound byte-for-byte (R1 + S-6).
+_TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS: Final = 10
 _TRACE_MAX_ERROR_BREAKDOWN_KEYS: Final = 16
 _TRACE_MAX_RETRY_BREAKDOWN_KEYS: Final = 8
 _TRACE_MAX_CACHE_BREAK_KEYS: Final = 16
@@ -281,6 +284,23 @@ _SEGMENT_SECRET_PREFIXES: Final = (
 _HEADER_SECRET_PREFIXES: Final = ("bearer ", "basic ")
 _SECRET_PREFIXES: Final = _SEGMENT_SECRET_PREFIXES + _HEADER_SECRET_PREFIXES
 _SECRET_SEGMENT_SPLIT_RE: Final = re.compile(r"[\s/+:,=]+")
+_TOKEN_CANDIDATE_SPLIT_RE: Final = re.compile(r"[\s/:]+")
+_PURE_HEX_TOKEN_RE: Final = re.compile(r"^[0-9a-fA-F]{24,}$")
+_OPAQUE_TOKEN_RE: Final = re.compile(r"^[A-Za-z0-9_-]{32,}$")
+_URL_FORBIDDEN_SUBSTRINGS: Final = (
+    "://",
+    "http:",
+    "https:",
+    "www.",
+    "file:",
+    "?",
+    "&",
+    "#",
+    "=",
+    "@",
+    "\\",
+    "..",
+)
 _PATH_ROOT_SEGMENTS: Final = frozenset(
     {"users", "home", "etc", "var", "tmp", "private", "root", "windows"}
 )
@@ -414,46 +434,93 @@ def _valid_span_kind(kind: Any) -> bool:
     return False
 
 
-def _looks_like_secret_or_path(value: str, *, allow_slash: bool = False) -> bool:
-    """True when ``value`` resembles a credential, control sequence, or filesystem path."""
+def _usd_to_microdollars(value: int | float) -> int:
+    """Convert a validated non-negative USD cost into integer microdollars."""
+
+    return round(float(value) * 1_000_000)
+
+
+def _looks_like_secret_token(s: str) -> bool:
+    """True when ``s`` carries a known credential prefix or opaque hex/base64-like token.
+
+    Matches agent-server's S-4 ingest label guard: rejects known credential/auth prefixes
+    (``sk-``, ``ghp_``, ``gho_``, ``ghu_``, ``ghs_``, ``xoxb-``, ``xoxp-``, ``akia``,
+    ``aiza``, ``eyj``, ``glpat-``, ``rad_``, ``bearer ``, etc.) and long uninterrupted
+    token-like strings (>= 24 pure hex chars, or >= 32 alphanumeric/underscore/dash chars
+    without spaces containing both letters and digits).
+    """
+
+    if not s:
+        return False
+    lower = s.lower()
+    if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
+        f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
+    ):
+        return True
+    # Check issuer-prefixed tokens across EVERY segment split on common delimiters
+    # (M-2/S-4: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
+    for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
+        if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
+            return True
+    # Reject long uninterrupted hex (>= 24 hex chars) or opaque token-like strings
+    # (>= 32 [A-Za-z0-9_-] chars without spaces containing both letters and digits)
+    # on both the full string and whitespace/slash/colon-delimited segments.
+    candidates = [s]
+    if _TOKEN_CANDIDATE_SPLIT_RE.search(s) is not None:
+        candidates.extend(seg for seg in _TOKEN_CANDIDATE_SPLIT_RE.split(s) if seg)
+    for seg in candidates:
+        if _PURE_HEX_TOKEN_RE.fullmatch(seg) is not None:
+            return True
+        if (
+            _OPAQUE_TOKEN_RE.fullmatch(seg) is not None
+            and any(ch.isalpha() for ch in seg)
+            and any(ch.isdigit() for ch in seg)
+        ):
+            return True
+    return False
+
+
+def _looks_like_secret_or_path(
+    value: str,
+    *,
+    allow_slash: bool = False,
+    allow_colon: bool = False,
+) -> bool:
+    """True when ``value`` resembles a credential, URL, control sequence, or filesystem path."""
 
     if not value:
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         return True
     lower = value.lower()
-    if ".." in value or "\\" in value or value.startswith("~") or value.startswith("/"):
+    if value.startswith("~") or value.startswith("/"):
         return True
-    if "file:" in lower or "://" in value:
+    if any(sub in lower for sub in _URL_FORBIDDEN_SUBSTRINGS):
+        return True
+    if not allow_colon and ":" in value:
         return True
     if not allow_slash and "/" in value:
         return True
     if allow_slash and "/" in value:
-        # Reject relative filesystem paths embedded in model_id (M-2):
-        # empty segments ("a//b", "a/"), dot-prefixed segments ("foo/.ssh",
-        # "bar/.env"), and common OS root segments ("users/alice/id_rsa",
-        # "etc/passwd", "home/bob/secrets").
+        # S-4 + M-2: allow at most ONE '/' in model_id (reject multi-segment URL/filesystem
+        # paths), plus reject empty segments ("a/"), dot-prefixed segments ("foo/.env"),
+        # and common OS root segments ("etc/passwd", "users/alice").
+        if value.count("/") > 1:
+            return True
         parts = value.split("/")
         if any(not part or part.startswith(".") for part in parts):
             return True
         if parts[0].lower() in _PATH_ROOT_SEGMENTS:
             return True
-    if any(lower.startswith(prefix) for prefix in _HEADER_SECRET_PREFIXES) or any(
-        f" {prefix}" in lower for prefix in _HEADER_SECRET_PREFIXES
-    ):
+    if _looks_like_secret_token(value):
         return True
-    # Check issuer-prefixed tokens across EVERY segment split on common delimiters
-    # (M-2: catches e.g. "openai/sk-..." or "team rad_..." as well as bare values).
-    for segment in _SECRET_SEGMENT_SPLIT_RE.split(lower):
-        if segment and any(segment.startswith(prefix) for prefix in _SEGMENT_SECRET_PREFIXES):
-            return True
     # Check issuer-shaped credentials via the shared shape scrubber (stdlib-only).
     try:
         from local_operator.redaction_shapes import scrub_secrets
 
         if scrub_secrets(value) != value:
             return True
-    except Exception:  # noqa: BLE001 -- explicit prefix checks still run above
+    except Exception:  # noqa: BLE001 -- explicit prefix/token checks still run above
         pass
     return False
 
@@ -532,6 +599,60 @@ def _valid_decision_optional_field(key: str, value: Any) -> bool:
     return False
 
 
+def _sanitize_model_id(raw: Any) -> str | None:
+    """Normalize and validate one ``model_id`` slug, rejecting URLs, paths, and tokens."""
+
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip()
+    if norm and _valid_trace_optional_field("model_id", norm):
+        return norm
+    return None
+
+
+def _sanitize_team_label(raw: Any) -> str | None:
+    """Normalize and validate one ``team_label``, forbidding slashes, colons, URLs, and tokens."""
+
+    if not isinstance(raw, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    norm = " ".join(raw.strip().split())
+    if norm and _valid_trace_optional_field("team_label", norm):
+        return norm
+    return None
+
+
+def _sanitize_mcp_server_name(raw: Any) -> str | None:
+    """Normalize and validate one MCP server slug, forbidding slashes, colons, URLs, and tokens."""
+
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if (
+        norm
+        and _TRACE_MCP_NAME_RE.fullmatch(norm) is not None
+        and not _looks_like_secret_or_path(norm)
+    ):
+        return norm
+    return None
+
+
+def _sanitize_stale_name(raw: Any, *, kind: str = "skill") -> str | None:
+    """Normalize and validate one stale team label or skill slug (no slashes/colons/URLs/tokens)."""
+
+    if kind == "team":
+        return _sanitize_team_label(raw)
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if (
+        norm
+        and _TRACE_SKILL_SLUG_RE.fullmatch(norm) is not None
+        and not _looks_like_secret_or_path(norm)
+    ):
+        return norm
+    return None
+
+
 def sanitize_decision_metadata(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     """Scrub optional ``guard_decision_v1`` / report attribution fields to the closed wire bounds.
 
@@ -553,16 +674,12 @@ def sanitize_decision_metadata(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         norm = client_version.strip()
         if norm and _valid_trace_optional_field("client_version", norm):
             clean["client_version"] = norm
-    team_label = raw.get("team_label")
-    if isinstance(team_label, str) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in team_label):
-        norm = " ".join(team_label.strip().split())
-        if norm and _valid_trace_optional_field("team_label", norm):
-            clean["team_label"] = norm
-    model_id = raw.get("model_id")
-    if isinstance(model_id, str):
-        norm = model_id.strip()
-        if norm and _valid_trace_optional_field("model_id", norm):
-            clean["model_id"] = norm
+    clean_team = _sanitize_team_label(raw.get("team_label"))
+    if clean_team is not None:
+        clean["team_label"] = clean_team
+    clean_model = _sanitize_model_id(raw.get("model_id"))
+    if clean_model is not None:
+        clean["model_id"] = clean_model
     enabled = raw.get("guardrails_enabled")
     if type(enabled) is bool:
         clean["guardrails_enabled"] = enabled
@@ -587,7 +704,7 @@ def _valid_trace_optional_field(key: str, value: Any) -> bool:
         return (
             isinstance(value, str)
             and _TRACE_MODEL_ID_RE.fullmatch(value) is not None
-            and not _looks_like_secret_or_path(value, allow_slash=True)
+            and not _looks_like_secret_or_path(value, allow_slash=True, allow_colon=True)
         )
     if key == "effort":
         return isinstance(value, str) and value in TRACE_EFFORTS
@@ -697,10 +814,9 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                     clean[key] = norm
             continue
         if key == "model_id":
-            if isinstance(value, str):
-                norm = value.strip()
-                if norm and _valid_trace_optional_field(key, norm):
-                    clean[key] = norm
+            clean_model = _sanitize_model_id(value)
+            if clean_model is not None:
+                clean[key] = clean_model
             continue
         if key == "client_version":
             if isinstance(value, str):
@@ -709,10 +825,9 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                     clean[key] = norm
             continue
         if key == "team_label":
-            if isinstance(value, str) and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-                norm = " ".join(value.strip().split())
-                if norm and _valid_trace_optional_field(key, norm):
-                    clean[key] = norm
+            clean_team = _sanitize_team_label(value)
+            if clean_team is not None:
+                clean[key] = clean_team
             continue
         if key == "effort":
             if isinstance(value, str):
@@ -771,18 +886,12 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                 for item in value:
                     if not isinstance(item, Mapping):
                         continue
-                    raw_name = item.get("name")
+                    norm_name = _sanitize_mcp_server_name(item.get("name"))
                     raw_status = item.get("status")
-                    if not isinstance(raw_name, str) or not isinstance(raw_status, str):
+                    if norm_name is None or not isinstance(raw_status, str):
                         continue
-                    norm_name = raw_name.strip().lower()
                     norm_status = raw_status.strip().lower()
-                    if (
-                        not norm_name
-                        or _TRACE_MCP_NAME_RE.fullmatch(norm_name) is None
-                        or _looks_like_secret_or_path(norm_name)
-                        or norm_status not in TRACE_MCP_UNHEALTHY_STATUSES
-                    ):
+                    if norm_status not in TRACE_MCP_UNHEALTHY_STATUSES:
                         continue
                     # Deterministic dedup: keep auth-required over disconnected if both appear.
                     prev = by_name.get(norm_name)
@@ -798,13 +907,9 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
                 names: set[str] = set()
                 for item in value:
-                    if not isinstance(item, str) or any(
-                        ord(ch) < 32 or ord(ch) == 127 for ch in item
-                    ):
-                        continue
-                    norm = " ".join(item.strip().split())
-                    if norm and _valid_trace_optional_field("team_label", norm):
-                        names.add(norm)
+                    clean_name = _sanitize_stale_name(item, kind="team")
+                    if clean_name is not None:
+                        names.add(clean_name)
                 if names:
                     clean[key] = sorted(names)[:_TRACE_MAX_STALE_NAMES]
             continue
@@ -812,15 +917,9 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
                 slugs: set[str] = set()
                 for item in value:
-                    if not isinstance(item, str):
-                        continue
-                    norm = item.strip().lower()
-                    if (
-                        norm
-                        and _TRACE_SKILL_SLUG_RE.fullmatch(norm) is not None
-                        and not _looks_like_secret_or_path(norm)
-                    ):
-                        slugs.add(norm)
+                    clean_slug = _sanitize_stale_name(item, kind="skill")
+                    if clean_slug is not None:
+                        slugs.add(clean_slug)
                 if slugs:
                     clean[key] = sorted(slugs)[:_TRACE_MAX_STALE_NAMES]
             continue
@@ -840,32 +939,29 @@ def sanitize_trace_enrichment(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if type(value) is bool:
                 clean[key] = value
             continue
-    # Cross-field billing invariant:
-    # - When estimated_usd_cost is absent, drop any non-zero split amounts rather than
-    #   emitting unprovable billed/subscription figures without an estimate baseline.
-    # - When estimated_usd_cost == 0.0, drop split amounts exceeding the 0.01 tolerance.
-    # - When estimated_usd_cost > 0.0, clamp billed + subscription proportionally if
-    #   caller arithmetic drifted above estimated_usd_cost + 0.01.
+    # Cross-field billing invariant in integer microdollars (R1 + S-6, matching agent-server):
+    # - When estimated_usd_cost is omitted or rounds to 0 microdollars, both billed_usd_cost
+    #   and subscription_usd_cost MUST be 0 microdollars; drop any non-zero split so the
+    #   producer never signs an explicit-zero or unprovable positive split.
+    # - When est_u > 0, enforce billed_u + sub_u <= est_u + 10 ($0.00001 rounding tolerance),
+    #   clamping proportionally if caller arithmetic drifted above the bound.
     est = clean.get("estimated_usd_cost")
-    billed = float(clean.get("billed_usd_cost", 0.0) or 0.0)
-    sub = float(clean.get("subscription_usd_cost", 0.0) or 0.0)
-    total_split = billed + sub
-    if est is None:
-        if billed > 0.0:
+    est_u = _usd_to_microdollars(est) if isinstance(est, (int, float)) else 0
+    billed_u = _usd_to_microdollars(clean.get("billed_usd_cost", 0.0))
+    sub_u = _usd_to_microdollars(clean.get("subscription_usd_cost", 0.0))
+    if est is None or est_u == 0:
+        if billed_u != 0 or sub_u != 0:
             clean.pop("billed_usd_cost", None)
-        if sub > 0.0:
             clean.pop("subscription_usd_cost", None)
-    elif isinstance(est, float):
-        if est <= 0.0:
-            if total_split > 0.01:
-                clean.pop("billed_usd_cost", None)
-                clean.pop("subscription_usd_cost", None)
-        elif total_split > est + 0.01:
-            scale = est / total_split
+    else:
+        total_u = billed_u + sub_u
+        if total_u > est_u + _TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS:
             if "billed_usd_cost" in clean:
-                clean["billed_usd_cost"] = round(billed * scale, 6)
+                clean["billed_usd_cost"] = round(round(billed_u * est_u / total_u) / 1_000_000, 6)
             if "subscription_usd_cost" in clean:
-                clean["subscription_usd_cost"] = round(sub * scale, 6)
+                clean["subscription_usd_cost"] = round(
+                    round(sub_u * est_u / total_u) / 1_000_000, 6
+                )
     return clean
 
 
@@ -947,19 +1043,20 @@ def validate_trace_record(record: Mapping[str, Any]) -> bool:
     for opt_key in keys - _TRACE_RECORD_REQUIRED_KEYS:
         if not _valid_trace_optional_field(opt_key, record[opt_key]):
             return False
-    # Cross-field cost split bound (frozen wire contract):
-    # - Any non-zero billed_usd_cost or subscription_usd_cost requires estimated_usd_cost.
-    # - Unconditionally enforce billed_usd_cost + subscription_usd_cost <= est + 0.01,
-    #   including when estimated_usd_cost == 0.0. Legacy traces with no split remain valid.
+    # Cross-field cost split bound in integer microdollars (frozen wire contract, R1 + S-6):
+    # - When estimated_usd_cost is omitted or rounds to 0 microdollars, both billed_usd_cost
+    #   and subscription_usd_cost MUST be 0 microdollars.
+    # - When est_u > 0, require billed_u + sub_u <= est_u + 10 ($0.00001 rounding tolerance),
+    #   matching agent-server byte-for-byte. Legacy traces with no split remain valid.
     has_est = "estimated_usd_cost" in record
-    billed = float(record.get("billed_usd_cost") or 0.0)
-    sub = float(record.get("subscription_usd_cost") or 0.0)
-    if not has_est:
-        if billed > 0.0 or sub > 0.0:
+    est_u = _usd_to_microdollars(record["estimated_usd_cost"]) if has_est else 0
+    billed_u = _usd_to_microdollars(record.get("billed_usd_cost") or 0.0)
+    sub_u = _usd_to_microdollars(record.get("subscription_usd_cost") or 0.0)
+    if not has_est or est_u == 0:
+        if billed_u != 0 or sub_u != 0:
             return False
-    else:
-        if billed + sub > float(record["estimated_usd_cost"]) + 0.01:
-            return False
+    elif billed_u + sub_u > est_u + _TRACE_COST_SPLIT_TOLERANCE_MICRODOLLARS:
+        return False
     return True
 
 

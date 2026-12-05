@@ -1249,11 +1249,14 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
 
     Uses an explicit allowlist rather than key denylisting so secret/webhook/token
     values and unknown server fields can never enter either prose or tool details.
+    Matches agent-server's S-1 allowlisted summary DTO (which omits free-text
+    ``name``, ``available_recipients``, and ``recipient_account_ids`` in favor of
+    ``recipient_count``) while remaining backward-compatible with older servers
+    that still send ``name`` or ``recipient_account_ids``.
     """
 
     raw_id = _safe_text(rule.get("id") or "", cap=64)
     rule_id = raw_id if _NOTIFICATION_RULE_ID_RE.fullmatch(raw_id) is not None else ""
-    name = _safe_text(rule.get("name") or "", cap=120)
     enabled = rule.get("enabled") is True
 
     raw_sev = _safe_text(rule.get("min_severity") or "", cap=24).lower()
@@ -1305,12 +1308,17 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
                 if len(guardrail_ids) >= 50:
                     break
 
+    raw_count = rule.get("recipient_count")
     raw_recipients = rule.get("recipient_account_ids")
-    recipient_count = len(raw_recipients) if isinstance(raw_recipients, list) else 0
+    if type(raw_count) is int:
+        recipient_count = max(0, min(raw_count, 100_000))
+    elif isinstance(raw_recipients, list):
+        recipient_count = min(len(raw_recipients), 100_000)
+    else:
+        recipient_count = 0
 
-    return {
+    projected: dict[str, Any] = {
         "id": rule_id,
-        "name": name,
         "enabled": enabled,
         "min_severity": min_severity,
         "event_types": event_types,
@@ -1319,6 +1327,10 @@ def _project_one_notification_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
         "guardrail_ids": guardrail_ids,
         "recipient_count": recipient_count,
     }
+    name = _safe_text(rule.get("name") or "", cap=120)
+    if name:
+        projected["name"] = name
+    return projected
 
 
 def _project_notification_rules(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1351,10 +1363,7 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
     for item in raw_rules[:_MAX_DISPLAY_ROWS]:
         if not isinstance(item, Mapping):
             continue
-        proj = _project_one_notification_rule(item)
-        if "recipient_account_ids" not in item and type(item.get("recipient_count")) is int:
-            proj["recipient_count"] = max(0, min(item["recipient_count"], 100_000))
-        rules.append(proj)
+        rules.append(_project_one_notification_rule(item))
 
     raw_total = data.get("rule_count")
     total_count = raw_total if type(raw_total) is int and raw_total >= len(rules) else len(rules)
@@ -1366,10 +1375,8 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
     )
     lines.append(f"Rules ({total_count} total, {enabled_count} enabled):")
     for rule in rules:
-        display_name = rule["name"] or rule["id"] or "rule"
-        status = "enabled" if rule["enabled"] else "disabled"
+        status_tag = "ENABLED" if rule["enabled"] else "DISABLED"
         bits: list[str] = [
-            f"status={status}",
             f"min_severity={rule['min_severity']}",
         ]
         if rule["event_types"]:
@@ -1384,7 +1391,15 @@ def _format_notification_rules(org_name: str, data: Mapping[str, Any]) -> str:
                 json.dumps(gid, ensure_ascii=False) for gid in rule["guardrail_ids"][:10]
             )
             bits.append(f"guardrails=[{gids_q}]")
-        lines.append(f"- {json.dumps(display_name, ensure_ascii=False)}: " + ", ".join(bits))
+        name = rule.get("name")
+        rule_id = rule["id"] or "rule"
+        if name:
+            # Older servers may still send a free-text rule name; quote it as untrusted data.
+            quoted_name = json.dumps(name, ensure_ascii=False)
+            header = f"{rule_id} {quoted_name}" if rule["id"] else quoted_name
+        else:
+            header = rule_id
+        lines.append(f"- [{status_tag}] {header} (" + ", ".join(bits) + ")")
     return "\n".join(lines)
 
 
