@@ -334,10 +334,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "so it must not travel with a session.",
     ),
     "local_operator/providers/clients.py": (
-        1,
-        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') is a key in the "
-        "provider's native replay JSON embedded in the transcript, not a separate "
-        "session path. Copying the transcript already carries it.",
+        2,
+        "``_CONTINUATION_PREFIX`` ('continuation_prefix_sha256_v1') and "
+        "``_CONTINUATION_PORTABLE_PREFIX`` ('continuation_portable_prefix_sha256_v1') are "
+        "keys in native replay JSON embedded in the transcript, not session paths. "
+        "Copying the transcript already carries both digests.",
     ),
     "local_operator/session/row_clip.py": (
         1,
@@ -457,6 +458,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "under <config>/guardrails/, never an entry of a session directory: the "
         "creation ledger pins this device's inodes and the lineage registry is written "
         "by this device's spawn sites, so neither may travel with a session copy.",
+    ),
+    "local_operator/guardrails/removals.py": (
+        1,
+        "FILENAME ('removed.sqlite') is the per-device removal audit beside the creation "
+        "ledger under <config>/guardrails/, not an entry of any copied session directory.",
     ),
     "local_operator/tools/diff_archive.py": (
         1,

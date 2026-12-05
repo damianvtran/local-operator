@@ -1369,53 +1369,160 @@ def test_error_captured_frame_is_never_swept():
 
 def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
     """Verified >=10x cache-discount routes with >=200k windows extend frame and
-    request-image ceilings while unverified, small-window, or low-discount routes
-    fail closed to legacy defaults."""
+    request-image ceilings: 200k / non-OpenAI <1M stay strictly at (80, base, 90),
+    while >=1M routes and >=400k OpenAI routes unlock (180, 512_000, 200);
+    unverified, small-window, or low-discount routes fail closed to legacy defaults."""
     import types
 
     from local_operator.compaction.pruning import (
         GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES,
+        PROVIDER_IMAGE_LIMIT_OPENAI,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES,
         STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
         STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
         STALE_FLUSH_MAX_REQUEST_IMAGES,
         STALE_FLUSH_MAX_TEXT_BYTES,
+        provider_image_limit,
         stale_flush_ceilings_for_route,
     )
 
     anthropic_opus = types.SimpleNamespace(provider="anthropic", model_id="claude-opus-5-5")
+    anthropic_sonnet = types.SimpleNamespace(provider="anthropic", model_id="claude-sonnet-5-5")
     gemini_4 = types.SimpleNamespace(provider="google", model_id="gemini-4-neon")
     openai_gpt6 = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
+    openai_device_gpt6 = types.SimpleNamespace(provider="openai-device", model_id="gpt-6.2-sol")
+    openai_api_key_gpt6 = types.SimpleNamespace(provider="openai-api-key", model_id="gpt-6.2-sol")
+    openrouter_model = types.SimpleNamespace(provider="openrouter", model_id="openai/gpt-6.2-sol")
     deepseek_v4 = types.SimpleNamespace(provider="deepseek", model_id="deepseek-flash")
 
-    # Verified >=10x cache discount + >=200k window -> (80, base_text, 90).
-    assert stale_flush_ceilings_for_route(
-        model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=0.04
-    ) == (
+    # Provider image limits: OpenAI >=400k gets 500; Anthropic/unknown <1M stays 100; >=1M gets 600.
+    assert provider_image_limit(872_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(1_050_000, model=openai_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(872_000, model=openai_device_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(872_000, model=openai_api_key_gpt6) == PROVIDER_IMAGE_LIMIT_OPENAI
+    assert provider_image_limit(200_000, model=openai_gpt6) == 100
+    assert provider_image_limit(399_999, model=openai_gpt6) == 100
+    assert provider_image_limit(872_000, model=anthropic_sonnet) == 100
+    assert provider_image_limit(872_000, model=openrouter_model) == 100
+    assert provider_image_limit(872_000) == 100
+    assert provider_image_limit(1_000_000, model=anthropic_sonnet) == 600
+
+    large_expected = (
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_FRAMES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_TEXT_BYTES,
+        STALE_FLUSH_HIGH_DISCOUNT_LARGE_MAX_REQUEST_IMAGES,
+    )
+    assert large_expected == (180, 512_000, 200)
+
+    # Verified >=10x cache discount + >=1M window -> (180, 512_000, 200).
+    assert (
+        stale_flush_ceilings_for_route(
+            model=anthropic_sonnet, context_window=1_000_000, cache_read_to_write_ratio=0.08
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=anthropic_opus, context_window=1_000_000, cache_read_to_write_ratio=0.04
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=deepseek_v4, context_window=1_000_000, cache_read_to_write_ratio=0.02
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=gemini_4, context_window=1_048_576, cache_read_to_write_ratio=0.05
+        )
+        == large_expected
+    )
+
+    # Verified >=10x cache discount + OpenAI >=400k (e.g. gpt-6.2-sol 872k/1.05M)
+    # -> (180, 512_000, 200).
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_gpt6, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_device_gpt6, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_api_key_gpt6, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
+        )
+        == large_expected
+    )
+    # Exact-10x IEEE-754 division drift (e.g. 0.10 + 1e-16 / 0.10000000000000002)
+    # still qualifies, while real >0.10 ratios (0.10 + 1e-8, 0.1001) stay rejected.
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10 + 1e-16
+        )
+        == large_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_gpt6,
+            context_window=1_050_000,
+            cache_read_to_write_ratio=0.10000000000000002,
+        )
+        == large_expected
+    )
+
+    # Anthropic 200k, non-OpenAI <1M (Anthropic/OpenRouter/unknown), and OpenAI <400k
+    # stay strictly at (80, 128_000, 90) — NEVER > 90 images!
+    small_hd_expected = (
         STALE_FLUSH_HIGH_DISCOUNT_MAX_FRAMES,
         STALE_FLUSH_MAX_TEXT_BYTES,
         STALE_FLUSH_HIGH_DISCOUNT_MAX_REQUEST_IMAGES,
     )
-    assert stale_flush_ceilings_for_route(
-        model=anthropic_opus, context_window=200_000, cache_read_to_write_ratio=0.08
-    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
-    assert stale_flush_ceilings_for_route(
-        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10
-    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
-    # Exact-10x IEEE-754 division drift (e.g. 0.10 + 1e-16 / 0.10000000000000002)
-    # still qualifies, while real >0.10 ratios (0.10 + 1e-8, 0.1001) stay rejected.
-    assert stale_flush_ceilings_for_route(
-        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10 + 1e-16
-    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
-    assert stale_flush_ceilings_for_route(
-        model=openai_gpt6, context_window=1_050_000, cache_read_to_write_ratio=0.10000000000000002
-    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
-    assert stale_flush_ceilings_for_route(
-        model=deepseek_v4, context_window=1_000_000, cache_read_to_write_ratio=0.02
-    ) == (80, STALE_FLUSH_MAX_TEXT_BYTES, 90)
-    # Gemini 4 retains its 512 KB text ceiling alongside extended frame limits.
-    assert stale_flush_ceilings_for_route(
-        model=gemini_4, context_window=1_048_576, cache_read_to_write_ratio=0.05
-    ) == (80, GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES, 90)
+    assert small_hd_expected == (80, 128_000, 90)
+    assert (
+        stale_flush_ceilings_for_route(
+            model=anthropic_opus, context_window=200_000, cache_read_to_write_ratio=0.08
+        )
+        == small_hd_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=anthropic_sonnet, context_window=872_000, cache_read_to_write_ratio=0.08
+        )
+        == small_hd_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openrouter_model, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == small_hd_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=None, context_window=872_000, cache_read_to_write_ratio=0.05
+        )
+        == small_hd_expected
+    )
+    assert (
+        stale_flush_ceilings_for_route(
+            model=openai_gpt6, context_window=200_000, cache_read_to_write_ratio=0.05
+        )
+        == small_hd_expected
+    )
 
     # Unpriced, non-positive, non-finite, >0.10 ratio, or <200k window fail closed.
     for bad_ratio in (None, 0.0, -0.05, 0.10 + 1e-8, 0.1001, 0.5, float("nan"), float("inf")):
@@ -1436,8 +1543,10 @@ def test_stale_flush_ceilings_for_route_high_discount_vs_legacy_defaults():
 
 
 def test_stale_flush_due_max_request_images_stays_capped_by_provider_limit():
-    """Caller-supplied ``max_request_images`` can raise the 50 default up to 90
-    but can NEVER bypass ``provider_image_limit(context_window) - margin``."""
+    """Caller-supplied ``max_request_images`` respects provider- and window-aware
+    limits and can NEVER bypass ``provider_image_limit(context_window, model=model) - margin``."""
+    import types
+
     from local_operator.compaction.pruning import (
         PROVIDER_IMAGE_LIMIT_MARGIN,
         provider_image_limit,
@@ -1485,6 +1594,86 @@ def test_stale_flush_due_max_request_images_stays_capped_by_provider_limit():
     assert (
         stale_flush_due(request(90), context_window=1_000_000, max_frames=80, max_request_images=90)
         is True
+    )
+
+    # OpenAI gpt-6.2-sol (872k window) uses OpenAI's 500-image cap (490 safe),
+    # so 150 frames stay un-flushed while 180 stale frames / 200 total images
+    # flush cleanly. Without ``model`` (or on Anthropic 872k), 872k still
+    # clamps safely at 90.
+    openai_model = types.SimpleNamespace(provider="openai", model_id="gpt-6.2-sol")
+    anthropic_model = types.SimpleNamespace(provider="anthropic", model_id="claude-sonnet-5-5")
+    frames_150 = [_frame(f"/shots/o-{i}.png") for i in range(152)]  # 150 stale + 2 retained
+    frames_180 = [_frame(f"/shots/o-{i}.png") for i in range(182)]  # 180 stale + 2 retained
+    assert (
+        stale_flush_due(
+            frames_150,
+            context_window=872_000,
+            max_frames=180,
+            max_request_images=200,
+            model=openai_model,
+        )
+        is False
+    )
+    assert (
+        stale_flush_reason(
+            frames_180,
+            context_window=872_000,
+            max_frames=180,
+            max_request_images=200,
+            model=openai_model,
+        )
+        == "stale_frames"
+    )
+    assert (
+        stale_flush_due(
+            request(199),
+            context_window=872_000,
+            max_frames=180,
+            max_request_images=200,
+            model=openai_model,
+        )
+        is False
+    )
+    assert (
+        stale_flush_reason(
+            request(200),
+            context_window=872_000,
+            max_frames=180,
+            max_request_images=200,
+            model=openai_model,
+        )
+        == "request_images"
+    )
+    # Provider hard limit (500 - 10 = 490) still clamps even if caller asks for 600.
+    assert (
+        stale_flush_reason(
+            request(490),
+            context_window=872_000,
+            max_frames=600,
+            max_request_images=600,
+            model=openai_model,
+        )
+        == "request_images"
+    )
+    # Without OpenAI model provenance, 872k stays safely clamped at 100 - 10 = 90.
+    assert (
+        stale_flush_reason(
+            request(90),
+            context_window=872_000,
+            max_frames=180,
+            max_request_images=200,
+            model=anthropic_model,
+        )
+        == "request_images"
+    )
+    assert (
+        stale_flush_reason(
+            request(90),
+            context_window=872_000,
+            max_frames=180,
+            max_request_images=200,
+        )
+        == "request_images"
     )
 
 

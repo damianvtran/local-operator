@@ -188,6 +188,29 @@ window above, dry-run *is* the command's default, and "enabled" *is* naming
 `--build-output`. The output is English-only operator CLI text, like the rest of
 this command.
 
+## Removal history — `lop disk removals PATH`
+
+Queries an exact path and returns a JSON array, newest receipt first. Use the
+same absolute path shown by Git or cleanup; relative paths are resolved from the
+CLI's working directory. `[]` means there is no recorded observation, not that
+nothing was ever deleted. `removed_at` is UTC; `acting_session`,
+`subagent_label`, `creating_owner`, `dirty` (tracked changes), and `untracked`
+are `null` when unknown or inapplicable. `guard_decision` and `source` identify
+which admission path permitted the observed effect. No command, arguments, Git
+filenames, or guard explanation are stored in the receipt.
+
+`guardrails/removed.sqlite` is append-only and is outside the session store;
+expiring a delegated transcript does not delete its removal receipts. The
+harness records pre-existing directories it could identify before the call and
+saw absent after it settled, even when the call returned a nonzero exit. This
+is not a filesystem watcher: computed paths, external deletions, and every
+intermediate filesystem change are not observable. `git worktree prune` only
+changes Git registration and does not take credit for an already missing
+checkout. A quarantine move alone is not a completed removal. When observed
+executions overlap on the same directory generation and the remover cannot be
+proved, there is one receipt with `source: "overlap"`, `guard_decision:
+"unknown"`, and no acting session or subagent label.
+
 ## Never touched
 
 Transcripts, session records, config, credentials/secrets, arbitrary user files,

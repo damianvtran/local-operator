@@ -34,8 +34,9 @@ as reachable — that block is what refuses the call on an allow.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from local_operator.guardrails.check import (
@@ -62,6 +63,9 @@ from local_operator.guardrails.check import (
     credential_path_masks,
     credential_refusal_text,
     escalate_asked_targets,
+    eval_cwd_refusal,
+    eval_delete_ranking,
+    eval_delete_verdict,
     evidence_write_verdict,
     guard_version,
     lapsed_refusal_reason,
@@ -372,16 +376,37 @@ def preview_tool_call(
 
     forge_token = prov.FORGE_AUTH.set(context.forge_auth)
     try:
-        if tool_name == "bash":
-            command = args.get("command")
-            if isinstance(command, str) and command.strip():
-                verdict = classify_bash(
-                    command,
-                    cwd=context.cwd,
-                    env=context.env,
-                    scratchpad=context.scratchpad,
-                    session_id=context.session_id,
+        raw_command = args.get("command") if tool_name == "bash" else None
+        command = raw_command if isinstance(raw_command, str) else ""
+        if tool_name == "bash" and command.strip():
+            verdict = classify_bash(
+                command,
+                cwd=context.cwd,
+                env=context.env,
+                scratchpad=context.scratchpad,
+                session_id=context.session_id,
+            )
+        elif tool_name == "eval" and isinstance(code := args.get("code"), str):
+            from local_operator.guardrails.removals import python_literals
+
+            paths = python_literals(code)
+            if any(not os.path.isabs(path) for path in paths):
+                # Static preview has no idle worker/epoch witness. It cannot
+                # promise that a relative literal would pass live execution.
+                effect = BUILTIN_HOLD_CLEANUP
+                builtin_text = eval_cwd_refusal().text
+            flagged = (
+                eval_delete_ranking(
+                    [path for path in paths if os.path.isabs(path)], context.session_id
                 )
+                if paths
+                else ()
+            )
+            if flagged and not effect:
+                context = replace(context, eval_delete_paths=flagged)
+                verdict = eval_delete_verdict(flagged)
+        if verdict is not None:
+            if tool_name in ("bash", "eval"):
                 # Same ranking the checkpoint applies (unanswered asks lift LOW).
                 verdict = escalate_asked_targets(verdict, context)
                 before_consent = verdict
@@ -442,7 +467,7 @@ def preview_tool_call(
                             worktree=worktree_flagged(verdict),
                         )
 
-        else:
+        elif tool_name != "bash" and not effect:
             if tool_name in FILE_DESTINATION_TOOLS:
                 # The checkpoint refuses a write/edit of the guard's own evidence
                 # before any rule; report that same branch and text.
@@ -541,6 +566,16 @@ def preview_tool_call(
         blocked = entry
 
     first_review = next((entry for entry in matched if entry.action == "review"), None)
+    if tool_name == "eval" and effect == BUILTIN_JUDGE and verdict is not None:
+        # The concrete eval guard is the first decision the cell meets. Do
+        # not present a top-level allow while that gate still needs review.
+        return PreviewReport(
+            **base,
+            action="review",
+            rule=DANGEROUS_DELETE_RULE,
+            rules=tuple(matched),
+            not_evaluated=tuple(unreachable),
+        )
     if blocked is not None:
         # The checkpoint returns the refusal WITHOUT extending its warnings, so on
         # a call a block refuses no ``warn`` line reaches the agent — not even one
