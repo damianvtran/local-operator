@@ -226,6 +226,7 @@ from local_operator.harness.types import (
     ToolExecutionStartEvent,
     ToolExecutionUpdateEvent,
     ToolResult,
+    TurnEndEvent,
     Usage,
     WakeDeliveredEvent,
 )
@@ -9229,6 +9230,16 @@ class Session:
         previous_choice = self._chosen_effort
         previous = self._model
         self._model = model
+        if (previous.provider, previous.model_id, previous.reasoning_effort) != (
+            model.provider,
+            model.model_id,
+            model.reasoning_effort,
+        ):
+            # Gemini 4+ prompt caches are scoped to (provider, model_id,
+            # reasoning_effort / thinkingLevel). Cancel any active in-turn
+            # keep-alive ping or wait immediately so a mid-tool switch never
+            # dispatches a cold ping against the new route.
+            self._cancel_in_turn_keepalive("model route changed")
         if effort_choice is not EFFORT_CHOICE_UNSET:
             self._chosen_effort = _normalise_effort_choice(effort_choice)
         if previous.supports_images and not model.supports_images:
@@ -17524,8 +17535,7 @@ class Session:
         self.cancel_fork()
         if self._signal is not None:
             self._signal.abort(reason)
-        if self._in_turn_keepalive_signal is not None:
-            self._in_turn_keepalive_signal.abort(reason)
+        self._cancel_in_turn_keepalive(reason)
 
     def request_graceful_cancel(self, reason: str = "cancelled") -> None:
         """Stop after the current tool call finishes, not in the middle of it.
@@ -26255,8 +26265,7 @@ class Session:
                     was_empty = not self._in_turn_active_tools
                     self._in_turn_active_tools.add(event.tool_call_id)
                     if was_empty and (
-                        self._in_turn_keepalive_task is None
-                        or self._in_turn_keepalive_task.done()
+                        self._in_turn_keepalive_task is None or self._in_turn_keepalive_task.done()
                     ):
                         self._maybe_start_in_turn_keepalive()
                 if isinstance(event, ToolExecutionEndEvent):
@@ -26291,6 +26300,11 @@ class Session:
                         self._todo_terminal_parked = True
                     if not event.is_error:
                         self._record_project_sync_tool_end(event.tool_name, tool_args, details)
+                if isinstance(event, TurnEndEvent):
+                    # Defense-in-depth boundary: an unmatched ToolExecutionStartEvent
+                    # must never leave ``_in_turn_active_tools`` populated or a
+                    # keep-alive task alive across model turns.
+                    await self._stop_in_turn_keepalive(clear_tools=True)
                 is_todo_end = isinstance(event, ToolExecutionEndEvent) and event.tool_name == "todo"
                 if is_todo_end:
                     # The tool has already mutated its store when this event is
@@ -33918,9 +33932,7 @@ class Session:
             logger.debug("cache keep-alive: ledger read failed", exc_info=True)
             return None
 
-    async def _cache_keepalive_ping(
-        self, *, signal: AbortSignal | None = None
-    ) -> Usage | None:
+    async def _cache_keepalive_ping(self, *, signal: AbortSignal | None = None) -> Usage | None:
         """ONE read-only request over the current prefix; the usage, or ``None`` on failure.
 
         :meth:`advise_compaction`'s request, for its reasons (append-only on the
@@ -33983,6 +33995,36 @@ class Session:
         raw = os.environ.get(keepalive.IN_TURN_KEEPALIVE_ENV_VAR)
         return raw is not None and raw.strip().lower() in {"0", "false", "no", "off"}
 
+    def _in_turn_keepalive_aborted(self) -> bool:
+        """Whether the active turn is aborting or already aborted."""
+        return bool(self._abort_requested) or (self._signal is not None and self._signal.aborted)
+
+    def _in_turn_keepalive_route(self) -> tuple[str, str, str | None]:
+        """Prefix-cache route tuple ``(provider, model_id, reasoning_effort)``.
+
+        Gemini 4+ caches are scoped to the backend provider (Vertex vs AI
+        Studio), model id, and ``thinkingLevel`` (``reasoning_effort``). A
+        change to any component invalidates the warm prefix, so keep-alive must
+        stop rather than buying a cold write on the new route.
+        """
+        return (self._model.provider, self._model.model_id, self._model.reasoning_effort)
+
+    def _cancel_in_turn_keepalive(self, reason: str) -> None:
+        """Synchronously abort an in-flight ping and cancel the keep-alive task.
+
+        Called from synchronous lifecycle edges (:meth:`abort`,
+        :meth:`set_model`) where awaiting settlement is not possible. Task and
+        signal references remain owned by the loop's ``finally`` (and by
+        :meth:`_stop_in_turn_keepalive`) so async teardown still joins an
+        unwinding ping before the next model request can start.
+        """
+        signal = self._in_turn_keepalive_signal
+        if signal is not None:
+            signal.abort(reason)
+        task = self._in_turn_keepalive_task
+        if task is not None and not task.done():
+            task.cancel()
+
     def _maybe_start_in_turn_keepalive(self) -> None:
         """Start the bounded in-turn prompt-cache keep-alive loop if eligible.
 
@@ -33991,7 +34033,7 @@ class Session:
         context, Saver off, not opted out) and refuses while a fallback route
         is pinned so a ``same_route_retry`` ping never hits the wrong namespace.
         """
-        if self._disposed:
+        if self._disposed or self._in_turn_keepalive_aborted():
             return
         if self._in_turn_keepalive_task is not None and not self._in_turn_keepalive_task.done():
             return
@@ -34026,19 +34068,30 @@ class Session:
         if not decision.ok:
             logger.debug("in-turn cache keep-alive skipped: %s", decision.reason)
             return
-        expected_model_id = self._model.model_id
-        self._in_turn_keepalive_task = self._spawn_background(
-            self._in_turn_keepalive_loop(expected_model_id)
-        )
+        expected_route = self._in_turn_keepalive_route()
+        task = self._spawn_background(self._in_turn_keepalive_loop(expected_route))
+        self._in_turn_keepalive_task = task
+        if task is not None:
+            # Clear the reference from a done callback (not only the coroutine's
+            # ``finally``) so cancelling a still-pending task via ``abort()`` or
+            # ``set_model()`` before its first step never leaves a stale task
+            # handle behind, while still keeping it visible to
+            # ``_stop_in_turn_keepalive`` until cancellation finishes unwinding.
+            def _clear_in_turn_keepalive_task(finished: asyncio.Task[Any]) -> None:
+                if self._in_turn_keepalive_task is finished:
+                    self._in_turn_keepalive_task = None
+
+            task.add_done_callback(_clear_in_turn_keepalive_task)
 
     async def _stop_in_turn_keepalive(self, *, clear_tools: bool = False) -> None:
         """Abort and join any running in-turn prompt-cache keep-alive task.
 
         Awaited on the last ``ToolExecutionEndEvent`` of a batch (BEFORE control
-        returns to ``AgentLoop`` for the next model turn), in ``_run_turn``'s
-        ``finally`` block, and on session disposal. Aborting the ping's
-        ``AbortSignal`` first tears down any in-flight HTTP stream immediately
-        so the next main-turn LLM request can never overlap a keep-alive ping.
+        returns to ``AgentLoop`` for the next model turn), on ``TurnEndEvent``,
+        in ``_run_turn``'s ``finally`` block, and on session disposal. Aborting
+        the ping's ``AbortSignal`` first tears down any in-flight HTTP stream
+        immediately so the next main-turn LLM request can never overlap a
+        keep-alive ping.
         """
         if clear_tools:
             self._in_turn_active_tools.clear()
@@ -34052,7 +34105,7 @@ class Session:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _in_turn_keepalive_loop(self, expected_model_id: str) -> None:
+    async def _in_turn_keepalive_loop(self, expected_route: tuple[str, str, str | None]) -> None:
         """Periodically ping Gemini 4+'s prompt cache while a tool batch runs.
 
         Bounded to ``GEMINI_IN_TURN_KEEPALIVE_MAX_PINGS`` pings spaced by
@@ -34069,8 +34122,9 @@ class Session:
                 await asyncio.sleep(self._in_turn_keepalive_interval_s())
                 if (
                     self._disposed
+                    or self._in_turn_keepalive_aborted()
                     or not self._in_turn_active_tools
-                    or self._model.model_id != expected_model_id
+                    or self._in_turn_keepalive_route() != expected_route
                     or self._active_fallback is not None
                     or self._keepalive_saver_active()
                 ):
@@ -34088,6 +34142,13 @@ class Session:
                     if raw_daily_max is None
                     else int(raw_daily_max)
                 )
+                if daily_max <= 0:
+                    logger.info(
+                        "in-turn cache keep-alive stopped: daily_cap (max=%d)",
+                        daily_max,
+                    )
+                    return
+                daily: int | None = None
                 if self._session_id:
                     daily = await asyncio.to_thread(self._keepalive_daily_count)
                     if daily is None or daily >= daily_max:
@@ -34098,13 +34159,32 @@ class Session:
                             daily_max,
                         )
                         return
-                # Re-check after the thread-pool hop in case the tool batch
-                # ended or the session switched models while SQLite ran.
+                # Re-check all live gates after the thread-pool hop in case the
+                # tool batch ended, the turn aborted, the model route changed,
+                # or Saver / keepalive settings / env opt-out toggled while
+                # SQLite ran.
+                post_settings = self._compaction_settings or compaction_api.CompactionSettings()
+                post_mode = str(
+                    getattr(post_settings, "keepalive_mode", keepalive.DEFAULT_KEEPALIVE_MODE)
+                    or keepalive.DEFAULT_KEEPALIVE_MODE
+                )
+                post_raw_daily_max = getattr(post_settings, "keepalive_daily_max", None)
+                post_daily_max = (
+                    keepalive.DEFAULT_KEEPALIVE_DAILY_MAX
+                    if post_raw_daily_max is None
+                    else int(post_raw_daily_max)
+                )
                 if (
                     self._disposed
+                    or self._in_turn_keepalive_aborted()
                     or not self._in_turn_active_tools
-                    or self._model.model_id != expected_model_id
+                    or self._in_turn_keepalive_route() != expected_route
                     or self._active_fallback is not None
+                    or self._keepalive_saver_active()
+                    or self._in_turn_keepalive_env_disabled()
+                    or post_mode == "off"
+                    or post_daily_max <= 0
+                    or (daily is not None and daily >= post_daily_max)
                 ):
                     return
                 sig = AbortSignal()
