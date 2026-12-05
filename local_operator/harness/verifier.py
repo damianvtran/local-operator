@@ -97,7 +97,9 @@ every check goes through its tools, never the machine you run on.
    instead", a named mismatch) is UNMET, however the claim frames it. When a
    deliverable produces visual output (images, charts, slides, or formatted
    pages and documents), inspect the rendered visual artifact directly rather
-   than relying solely on file sizes or raw markup.
+   than relying solely on file sizes or raw markup. Batch independent read-only
+   checks into 1-2 commands, and stop inspecting as soon as every requirement is
+   evidenced or a decisive unmet requirement is proven.
 3. Change nothing. Read only; never write, move, delete, save or open an
    editor on the artifacts.
 
@@ -277,9 +279,13 @@ class VerifierLimits:
     :data:`VERDICT_REQUEST_RESERVE` -- because two independent constants let
     a child spend its whole request budget on its command budget and have no
     request left to answer (the live t31v episode: 12 requests could not hold
-    10 commands plus a verdict). An explicit ``max_requests`` is allowed (a
-    tighter test bound) but must still hold every command, the refused call
-    and the verdict.
+    10 commands plus a verdict). Host-inspector-only surfaces (where local
+    tools are withdrawn by :func:`verifier_ceiling`) should pass
+    ``local_tool_allowance=0`` so ``max_requests`` does not pad for tools the
+    child does not hold, while local-shell verification keeps
+    :data:`DEFAULT_LOCAL_TOOL_ALLOWANCE`. An explicit ``max_requests`` is
+    allowed (a tighter test bound) but must still hold every command, the
+    refused call and the verdict.
 
     What each does when reached: a spent command budget REFUSES further host
     calls and asks for the verdict (never cancels); the request cap cancels
@@ -589,11 +595,13 @@ def build_verdict_challenge(status: str, findings: str | None) -> str:
         text += (
             "\n\nUnmet requirements to address, each one:\n"
             f"{listed}\n"
-            "Address each one with a fix, or with new evidence that the check is wrong. "
-            "Re-declaring the same finish unchanged is still allowed, but unless a later "
-            "check passes it is recorded with these requirements as unverified-unmet. A "
-            "finish that itself names a mismatch or a caveat leaves that requirement "
-            "unmet: fix it, or give the new evidence that it is met."
+            "Fix only these listed unmet requirements directly without rebuilding "
+            "unrelated work. Address each one with a fix, or with new evidence "
+            "that the check is wrong. Re-declaring the same finish unchanged is "
+            "still allowed, but unless a later check passes it is recorded with "
+            "these requirements as unverified-unmet. A finish that itself names a "
+            "mismatch or a caveat leaves that requirement unmet: fix it, or give "
+            "the new evidence that it is met."
         )
     return text
 

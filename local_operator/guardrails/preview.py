@@ -44,6 +44,7 @@ from local_operator.guardrails.check import (
     BUILTIN_PASS,
     BUILTIN_REFUSE_CREDENTIAL,
     BUILTIN_REFUSE_CRITICAL,
+    BUILTIN_REFUSE_VANISHED,
     DANGEROUS_DELETE_RULE,
     FILE_DESTINATION_TOOLS,
     POLICY_WRITE_RULE,
@@ -52,6 +53,7 @@ from local_operator.guardrails.check import (
     _critical_text,
     _safe_text,
     _targets_text,
+    _vanished_delete_text,
     apply_cleanup_consent,
     build_delete_case,
     builtin_branch,
@@ -88,6 +90,7 @@ _REFUSING = frozenset(
         BUILTIN_REFUSE_CRITICAL,
         BUILTIN_REFUSE_CREDENTIAL,
         BUILTIN_REFUSE_LAPSED,
+        BUILTIN_REFUSE_VANISHED,
         BUILTIN_HOLD_CLEANUP,
     }
 )
@@ -161,7 +164,7 @@ class PreviewReport:
     #: Which built-in layer produced ``builtin_effect``: the delete review or the
     #: guard-policy-write review (``guardrails/policy.py``).
     builtin_rule: str = DANGEROUS_DELETE_RULE
-    #: The built-in layer's own refusal text (CRITICAL / credential), byte for
+    #: The built-in layer's own refusal text, byte for
     #: byte what the checkpoint returns; for a judge branch, its denial shape.
     builtin_text: str = ""
     #: For a judge branch: the per-target facts and the evidence list the
@@ -303,6 +306,7 @@ _EFFECT_WORDS = {
         "refused outright, no model call — an ask names it and no operator answer approves it"
     ),
     BUILTIN_HOLD_CLEANUP: "refused outright, no model call — worktree cleanup not verified",
+    BUILTIN_REFUSE_VANISHED: "refused outright, no model call — no deletion operand remains",
 }
 
 
@@ -389,6 +393,8 @@ def preview_tool_call(
                     builtin_text = credential_refusal_text(command)
                 elif effect == BUILTIN_HOLD_CLEANUP:
                     builtin_text = cleanup_hold_text(verdict)
+                elif effect == BUILTIN_REFUSE_VANISHED:
+                    builtin_text = _vanished_delete_text()
                 elif effect == BUILTIN_JUDGE and not cleanup_consent_fresh(
                     before_consent, verdict, context
                 ):

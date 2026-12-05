@@ -66,7 +66,7 @@ _CLASS_GATED_MARKERS = (
     "- `<guides>`: Read a relevant `guide://<name>`",
     "`<skills>`: before proceeding, read applicable `skill://<name>`",
     "`web_search`/`web_fetch`",
-    "delegate self-contained slices",
+    "Fresh `task` children pay",
     # Wave 5: workspace-, shell- and subagent-specific prose.
     "This harness is Local Operator",
     "Trust code and guides, not memory.",

@@ -57,6 +57,7 @@ def test_packaged_catalog_is_small_and_descriptions_are_prompt_sized() -> None:
         "design",
         "extensions",
         "failover",
+        "first-run",
         "google-vertex",
         "guard",
         "guardrails",

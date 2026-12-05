@@ -1765,6 +1765,9 @@ class Resolution:
     #: The parser met a construct it cannot follow that MAY delete (``eval`` of a
     #: deleting word, an unbalanced quote around one): reasons, for the judge.
     opaque_reasons: list[str] = field(default_factory=list)
+    #: An rm/grm invocation lost all its written operands to shell expansion.
+    #: Keep this apart from actual targets: no argv entry or path remains.
+    vanished_delete_operands: bool = False
     #: Creation candidates from the primary walk. Also checked as protected
     #: writes; only this list is available to the provenance ledger.
     created: list[Creation] = field(default_factory=list)
@@ -3504,6 +3507,7 @@ class _Snapshot:
     cwd_later_unknown: bool = False
     oldpwd_later_unknown: bool = False
     oldpwd_fan: tuple[str, ...] = ()
+    case_argv_selected: bool | None = False
 
 
 #: Characters that make a credential value more than one plain path: shell
@@ -3953,6 +3957,158 @@ def _case_arm_pieces(
     return result, bodies
 
 
+_LITERAL_CASE_WORD = re.compile(
+    r"[A-Za-z0-9_./:+-]+|'[A-Za-z0-9_./:+*? -]*'|\"[A-Za-z0-9_./:+*? -]*\""
+)
+_LITERAL_CASE_HEADER = re.compile(r"(?:^|(?<=[\s(]))case[ \t]+(.+?)[ \t]+in$")
+_CASE_LIST_CONTROL = re.compile(
+    r"^(?:[({]\s*|(?:!|time|-p)\s+)*"
+    r"(?:if|for|while|until|select|then|do|else|elif|fi|done|return|exit|break|continue|exec)"
+    r"(?=$|[\s)}])"
+)
+_UNPARSED_CASE = re.compile(r"(?:^|[(]\s*)case(?=$|\s)")
+_CASE_SERIAL_OPS = frozenset({"", ";", "\n", ";;"})
+_CASE_ARGV_PROOF = "case-argv-proof"  # synthetic operator; never emitted by lex()
+_CASE_ARGV_UNMODELED = frozenset(
+    "source . alias trap enable readonly read mapfile readarray getopts return exit break continue "
+    "exec let".split()
+)
+_CASE_ARGV_STATE_SYNTAX = re.compile(r"\w(?:\[[^]]*\])?=\(|\(\(|\$\[|\$\{[^}]*:?=")
+_CASE_ARGV_SPECIAL_PARAM = re.compile(r"\$\{?[0-9@*#?!-]")
+
+
+def _literal_case_word(raw: str) -> str | None:
+    if not _LITERAL_CASE_WORD.fullmatch(raw):
+        return None
+    return raw[1:-1] if raw.startswith(("'", '"')) else raw
+
+
+@dataclass
+class _LiteralCase:
+    subject: str
+    parent_selected: bool
+    waiting: bool = True
+    matched: bool = False
+    selected: bool = False
+
+
+def _literal_case_pieces(
+    command: str, pieces: list[tuple[str, bool, str]], owned: list[list[str]], *, complete: bool
+) -> tuple[list[tuple[str, bool, str]], list[list[str]], bool]:
+    """Project a provable serial case without filtering any existing ranked evidence.
+
+    The full case walk intentionally visits every arm for path/risk evidence.
+    Its assignments cannot prove what reached argv. Use first-match selection
+    only for literal subjects and exact patterns (or bare `*`); pass each
+    selected command back through the existing expansion and function walker.
+    This is not a general control-flow model: ambiguous case syntax, including
+    fallthrough, leaves this scope without an argv proof, not with guessed
+    bindings. The fallback returns only an independent serial prefix (if it
+    has one) and marks later same-shell bindings unknown. A proof marker at
+    the header lets path observations follow the case's actual call lifetime.
+    """
+    result: list[tuple[str, bool, str]] = []
+    bodies: list[list[str]] = []
+    cases: list[_LiteralCase] = []
+    found = complex_list = False
+    independent = True
+    proven_end = 0
+    # The lexer loses some operator detail in these spellings. Without local
+    # ownership for that ambiguity, don't checkpoint any projected case.
+    lossy_syntax = ";&" in command or "\\\n" in command
+
+    def add(text: str, piped: bool, op: str, heredocs: list[str]) -> None:
+        if text:
+            result.append((text, piped, op))
+            bodies.append(heredocs)
+
+    def unsupported() -> tuple[list[tuple[str, bool, str]], list[list[str]], bool]:
+        end = proven_end if complete else 0
+        return result[:end], bodies[:end], False
+
+    for index, ((text, piped, op), heredocs) in enumerate(zip(pieces, owned)):
+        # Checkpoint only at a serial boundary outside any open case/group.
+        # An unknown suffix cannot erase that prefix, or contribute argv facts
+        # of its own. The full rank walks still see the entire command.
+        if independent and not cases and not complex_list and (not found or not lossy_syntax):
+            proven_end = len(result)
+        complex_list |= op not in _CASE_SERIAL_OPS
+        while text:
+            if cases and _CASE_END_RE.match(text):
+                case = cases.pop()
+                tail = text[len("esac") :].strip()
+                if tail and not re.fullmatch(r"\)+", tail):
+                    return unsupported()
+                independent &= not tail and (bool(cases) or op != ";;")
+                if case.parent_selected:
+                    add(tail, piped, op, heredocs)
+                text = ""
+                break
+            if cases and cases[-1].waiting:
+                arm = _case_pattern(text)
+                if arm is None:
+                    return unsupported()
+                pattern, text = arm
+                case = cases[-1]
+                pattern = pattern.strip()
+                exact = _literal_case_word(pattern)
+                if exact is None and pattern != "*":
+                    return unsupported()
+                reachable = case.parent_selected and not case.matched
+                if (
+                    reachable
+                    and exact is not None
+                    and exact != case.subject
+                    and exact.lower() == case.subject.lower()
+                ):
+                    # A changed nocasematch option could change the winner.
+                    return unsupported()
+                case.selected = reachable and (exact == case.subject or pattern == "*")
+                case.matched |= case.selected
+                case.waiting = False
+                continue
+            end = _case_header_end(text)
+            if end is None:
+                definition = _definition_start(text)
+                head = definition[1][1] if definition else text
+                if _UNPARSED_CASE.search(_blank_quoted(head).replace("\\\n", "")):
+                    return unsupported()
+                # Conditional/loop lists don't prove assignments reaching a
+                # later command. Test commands, not reserved words in patterns.
+                complex_list |= _CASE_LIST_CONTROL.match(head) is not None
+                if independent:
+                    independent = not (definition or _may_nest(text) or (not cases and op == ";;"))
+                break
+            found = True
+            header = _LITERAL_CASE_HEADER.search(text[:end])
+            if header is None or (subject := _literal_case_word(header[1])) is None:
+                return unsupported()
+            prefix = text[: header.start()].strip()
+            independent &= not prefix
+            if prefix not in ("", "{", "("):
+                definition = _function_header(prefix)
+                if definition is None or definition[1] not in ("{", "("):
+                    return unsupported()
+            if index > 0 and pieces[index - 1][2] not in _CASE_SERIAL_OPS:
+                return unsupported()
+            selected = not cases or cases[-1].selected
+            if selected:
+                add(prefix, False, ";", [])
+                add(":", False, _CASE_ARGV_PROOF, [])
+            cases.append(_LiteralCase(subject, selected))
+            text = text[end:].lstrip()
+        if not cases or cases[-1].selected:
+            add(text, piped, ";" if op == ";;" else op, heredocs)
+        if cases and op == ";;":
+            cases[-1].waiting = True
+            cases[-1].selected = False
+    # The shared lexer doesn't distinguish ;&/;;& from ;/;;. Veto their raw
+    # spelling (and continuations that could hide one) rather than guessing.
+    if cases or (found and (not complete or complex_list or lossy_syntax)):
+        return unsupported()
+    return result, bodies, True
+
+
 def _loop_opener(text: str) -> bool:
     words = text.split()
     while words and words[0] in (_COMMAND_LEAD_WORDS | {"{", "("}):
@@ -4122,10 +4278,16 @@ class _Walker:
         *,
         inline_functions: bool = False,
         case_arms: bool = False,
+        case_argv: bool = False,
     ) -> None:
         from local_operator.tools.shell_env import is_credential_shaped
 
         self.case_arms = case_arms
+        self.case_argv = case_argv
+        # False: ordinary scope; True: selected literal case; None: case
+        # bindings not proven. Like env, this is restored across child scopes.
+        self.case_argv_selected: bool | None = False
+        self.case_argv_targets: list[Target] = []
 
         # S1: inherited credentials are unknown paths, never empty expansions.
         # This analysis-only copy must not alter the actual child's grants. An
@@ -4149,6 +4311,9 @@ class _Walker:
             for name, value in private_env.items()
             if is_credential_shaped(name) and value != CREDENTIAL_MARK
         }
+        # The rank walker deliberately over-approximates which local bindings
+        # an external shell sees. The argv proof cannot use that uncertainty.
+        self.case_initial_env = dict(private_env) if case_argv else {}
         #: ``PATH`` as the command inherits it: ``_inline_read_only`` trusts
         #: a bare ``python3`` only while this command has not changed it.
         self.inherited_path = env.get("PATH")
@@ -4254,6 +4419,7 @@ class _Walker:
             st.cwd_later_unknown,
             st.oldpwd_later_unknown,
             st.oldpwd_fan,
+            self.case_argv_selected,
         )
 
     def _restore(self, snap: _Snapshot) -> None:
@@ -4264,6 +4430,7 @@ class _Walker:
         self.state.cwd_later_unknown = snap.cwd_later_unknown
         self.state.oldpwd_later_unknown = snap.oldpwd_later_unknown
         self.state.oldpwd_fan = snap.oldpwd_fan
+        self.case_argv_selected = snap.case_argv_selected
         if not self.fresh_scope:
             # A child shell cannot change parent variables, but CAN replace
             # their filesystem targets. Do not restore stale freshness after
@@ -4281,6 +4448,8 @@ class _Walker:
     # -- entry -------------------------------------------------------------
     def walk(self, command: str, depth: int = 0) -> None:
         if depth > _MAX_PEEL_DEPTH:
+            if self.case_argv:
+                self.case_argv_selected = None
             # Structural ownership is not proof that the owned substitution was
             # analyzed: assignment/body dedup may have removed its shallower
             # fallback. Once the budget is exhausted, ANY unexamined shell text
@@ -4292,7 +4461,7 @@ class _Walker:
         # S2-4: each heredoc body belongs to the segment whose ``<<`` opened it.
         # ``_split`` blanks the bodies but keeps the openers, in order, so the
         # bodies are dealt out to segments by counting the openers in each.
-        lexed = lex(command, keep_empty_case_terminators=self.case_arms)
+        lexed = lex(command, keep_empty_case_terminators=self.case_arms or self.case_argv)
         owned_bodies = [list(bodies) for bodies in lexed.bodies]
         if not lexed.open:
             for index, (text, _piped, _op) in enumerate(lexed.segments):
@@ -4321,14 +4490,17 @@ class _Walker:
                         for body, nested in zip(owned_bodies[index], lexed.nested_bodies[index])
                         if not nested
                     ]
-        if depth == 0:
-            # Bash startup files and imported functions can shadow builtins or
-            # mktemp before the first visible segment. PATH inspection cannot
-            # prove executable identity in such a shell.
-            self.fresh_scope = _fresh_errexit_scope(command) and not any(
+        if depth == 0 or self.case_argv:
+            # Startup files/imported functions can rewrite bindings or shadow
+            # builtins before a selected case starts. No new proof in that scope.
+            startup_code = any(
                 value and (key in ("BASH_ENV", "ENV") or key.startswith("BASH_FUNC_"))
                 for key, value in self.state.env.items()
             )
+            if depth == 0:
+                self.fresh_scope = _fresh_errexit_scope(command) and not startup_code
+            if self.case_argv and startup_code:
+                self.case_argv_selected = None
         pieces, owned_bodies = _fd_redirect_merge(lexed.segments, owned_bodies)
         # R7-1/R8, structural: if the text ends inside a construct the ONE
         # shared scanner tracks (quote, ``$(``, ``${``, backtick, heredoc), its
@@ -4338,9 +4510,19 @@ class _Walker:
             self.result.opaque_reasons.append(
                 "command ends inside an unterminated quote, substitution or heredoc"
             )
-        if self.case_arms:
-            pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
+        if self.case_argv:
+            pieces, owned_bodies, complete = _literal_case_pieces(
+                command, pieces, owned_bodies, complete=not lexed.open
+            )
+        else:
+            complete = True
+            if self.case_arms:
+                pieces, owned_bodies = _case_arm_pieces(pieces, owned_bodies)
         self._walk_pieces(pieces, owned_bodies, depth)
+        if not complete:
+            # A same-shell eval can leave bindings unknown for its caller.
+            # Isolated shells restore the caller's proof state with its env.
+            self.case_argv_selected = None
 
     def _walk_pieces(
         self,
@@ -4390,6 +4572,10 @@ class _Walker:
         # "$cmd" )`` splits into a ``"$cmd" )`` piece) it is a command.
         pattern_position = _case_pattern_positions(pieces)
         for index, (text, _flag, op) in enumerate(pieces):
+            if op == _CASE_ARGV_PROOF:
+                if self.case_argv_selected is not None:
+                    self.case_argv_selected = True
+                continue
             if op == "case-arm":
                 # Patterns may expand substitutions, but their literal words
                 # are never commands (even when they name a defined function).
@@ -4561,6 +4747,10 @@ class _Walker:
             self.functions_exported = True
         targets = self._alias_targets(head)
         if targets:
+            if self.case_argv:
+                # Alias expansion depends on how Bash read the containing list.
+                # The conservative function walk still ranks all candidates.
+                self.case_argv_selected = None
             # ``alias g=f; g`` (with ``expand_aliases``) runs ``f``: pinned,
             # not "any body" (review R4, PR #4188).
             self._call_names(targets, depth)
@@ -4644,6 +4834,8 @@ class _Walker:
         if len(bodies) == 1:
             self._call_function(bodies[0], depth)
             return
+        if self.case_argv:
+            self.case_argv_selected = None
         start = self._save()
         outcomes: list[_Snapshot] = []
         for number, definition in enumerate(bodies):
@@ -4767,6 +4959,12 @@ class _Walker:
         ):
             why = "a shell started after `export -f`"
         if why is not None:
+            if self.case_argv:
+                # Walking every known function isn't invocation proof.
+                # An eval with literal text is handled by its own nested walk.
+                if dynamic or name != "eval":
+                    self.case_argv_selected = None
+                return
             self._reach_functions(why, depth)
 
     def _reach_functions(self, why: str, depth: int) -> None:
@@ -4806,6 +5004,8 @@ class _Walker:
         res = self.result
         skip = {
             "result",
+            "case_argv_targets",  # write-only supplemental rank evidence
+            "case_initial_env",  # constant for a walk
             "functions",
             "call_stack",
             "function_calls",
@@ -4945,6 +5145,20 @@ class _Walker:
             for var in _arith_assigned(body):
                 self._invalidate(var)
         raw_words, redirects = scan(text)
+        if self.case_argv and (
+            _CASE_ARGV_STATE_SYNTAX.search(_blank_quoted(text))
+            or any(
+                p.kind in ("pbare", "pdq")
+                and (
+                    _CASE_ARGV_STATE_SYNTAX.search(p.text) or _CASE_ARGV_SPECIAL_PARAM.match(p.text)
+                )
+                for w in raw_words
+                for p in w.parts
+            )
+        ):
+            # Branch selection does not model assignments through arrays,
+            # positional parameters, or arithmetic.
+            self.case_argv_selected = None
         # Arithmetic and parameter-assignment expansion can mutate bindings even
         # inside otherwise harmless words. We do not model their shell lvalues.
         # Bash's legacy $[...] form has the same assignment side effects as
@@ -5012,6 +5226,15 @@ class _Walker:
         ):
             return
         name = os.path.basename(words[0].text)
+        if self.case_argv and (
+            name in _CASE_ARGV_UNMODELED
+            or (name in _DECLARE_WORDS and any(w.text.startswith("-") for w in words[1:]))
+            or (
+                name == "unset"
+                and any(w.text.startswith("-") and w.text not in ("-v", "--") for w in words[1:])
+            )
+        ):
+            self.case_argv_selected = None
         if name in _DECLARE_WORDS:
             # Declarations can install namerefs, integer attributes and aliases
             # for future assignments; ordinary assignment tracking cannot prove
@@ -5214,6 +5437,8 @@ class _Walker:
                     _masked_credential_text(w, self.state.credential_paths) for w in args
                 )
             if credential or any(w.opaque for w in args):
+                if self.case_argv:
+                    self.case_argv_selected = None
                 # R9-1: an opaque word's text omits its substitution; the
                 # substitution's own text (a heredoc'd script) is what eval runs.
                 haystack = " ".join([inner, *(b for w in args for b in w.substitutions)])
@@ -5241,12 +5466,38 @@ class _Walker:
         if name in DELETE_PROGRAMS:
             flags_with_value = _SHRED_VALUE_FLAGS if name == "shred" else _RM_VALUE_FLAGS
             operands, _flags = _operands(args, flags_with_value)
+            # rm/grm have no flags that consume an argv value. A dropped word
+            # here therefore signals a missing intended operand, not a flag
+            # value. Keep bare rm and optional words beside real operands (also
+            # those supplied by xargs) on the ordinary argv/target path.
+            if (
+                name in ("rm", "grm")
+                and self.case_argv_selected is not None
+                and not (self.case_argv and self.reaching_functions)
+                and not operands
+                and not stdin_fed
+                and any(w.vanished for w in args)
+            ):
+                self.result.vanished_delete_operands = True
             if stdin_fed and not self._add_found_stdin(
                 name, feed, unpeeled, operands, _flags, redirects
             ):
                 self._add_stdin(name)
+            record_case_targets = (
+                self.case_argv_selected is True
+                and name in ("rm", "grm")
+                and not stdin_fed
+                and not self.reaching_functions
+            )
             for w in operands:
+                before = len(self.result.targets)
                 self._add(w, "delete", name)
+                if record_case_targets and w.text:
+                    for target in self.result.targets[before:]:
+                        # Recording can mark a literal spelling opaque (e.g. a
+                        # link created earlier in the command) without clearing raw_path.
+                        if target.raw_path is not None and not (target.opaque or target.unpinned):
+                            self.case_argv_targets.append(target)
             return
         if name == "find":
             self._find(args)
@@ -5632,6 +5883,11 @@ class _Walker:
         the inline-functions pass hides the registered ones while it walks.
         """
         visible = self.functions
+        proof = self.case_argv_selected
+        if self.case_argv and (self.state.env != self.case_initial_env or self.functions_exported):
+            # No export-lifetime model in this projection. A child of a shell
+            # with changed bindings can still contribute ordinary rank evidence.
+            self.case_argv_selected = None
         if visible is not None and not self.functions_exported:
             self.functions = {}
         try:
@@ -5640,6 +5896,7 @@ class _Walker:
             )
         finally:
             self.functions = visible
+            self.case_argv_selected = proof
 
     def _shell_body(
         self,
@@ -9252,6 +9509,25 @@ def resolve_command(
         # evidence) rather than letting a newly seen arm lower the rank.
         arms = _walk_ranked(command, cwd=cwd, env=env, home=home, case_arms=True)
         _union_ranked(result, arms, rank_creations=True)
+        # Only the selected-arm walk may set the argv fact. If it finds a
+        # concrete rm operand the rank walks missed, rank that path too: an
+        # unrelated arm's empty assignment must not hide a protected target.
+        # The old facts remain a subset. No opaque/write guesses, creation
+        # candidates or cleanup authority come from this supplemental walk.
+        argv = _walk_once(
+            command,
+            cwd=cwd,
+            env=env,
+            home=home,
+            model=_CwdModel(),
+            inline_functions=bool(_MAY_DEFINE_FUNCTION_RE.search(command)),
+            case_arms=False,
+            case_argv=True,
+        )
+        result.vanished_delete_operands = argv.resolution.vanished_delete_operands
+        for target in argv.case_argv_targets:
+            if target not in result.targets:
+                result.targets.append(target)
     return result
 
 
@@ -9268,9 +9544,9 @@ def _walk_ranked(
         _union_ranked(result.resolution, base.resolution, rank_creations=case_arms)
     if _MAY_DEFINE_FUNCTION_RE.search(command):
         # Shell functions (see "Shell functions" above): bodies are walked
-        # where they are CALLED in a separate pass whose ranked facts are
-        # UNIONED in, so this pass can only raise what main ranked (PR #4147
-        # Q5: walking bodies inside the main pass dropped CRITICAL to LOW).
+        # where they are CALLED in a separate pass. Union its path and opaque
+        # rank facts so it cannot erase main's evidence (PR #4147 Q5: walking
+        # bodies inside the main pass dropped CRITICAL to LOW).
         called = _walk_once(
             command,
             cwd=cwd,
@@ -9281,6 +9557,11 @@ def _walk_ranked(
             case_arms=case_arms,
         )
         _union_ranked(result.resolution, called.resolution, rank_creations=case_arms)
+        # The legacy walk can see later segments of an uncalled definition as
+        # commands or miss assignments made by a call. Let the function-aware
+        # walk decide this fact for the whole command, including outside bodies.
+        # A real target from another invocation cannot clear a vanished operand.
+        result.resolution.vanished_delete_operands = called.resolution.vanished_delete_operands
     return result.resolution
 
 
@@ -9288,6 +9569,7 @@ def _walk_ranked(
 class _Pass:
     resolution: Resolution
     engaged: bool
+    case_argv_targets: list[Target] = field(default_factory=list)
 
 
 def _walk_once(
@@ -9299,8 +9581,11 @@ def _walk_once(
     model: _CwdModel,
     inline_functions: bool = False,
     case_arms: bool = False,
+    case_argv: bool = False,
 ) -> _Pass:
-    walker = _Walker(env, cwd, home, inline_functions=inline_functions, case_arms=case_arms)
+    walker = _Walker(
+        env, cwd, home, inline_functions=inline_functions, case_arms=case_arms, case_argv=case_argv
+    )
     # Raw text, not parsed words, so a nested ``bash -c``/``zsh -c`` string
     # counts too. Deliberately one-way: ``shopt -u globstar`` is ignored
     # because a wider walk only errs safe (review round 9, NIT-1).
@@ -9315,11 +9600,11 @@ def _walk_once(
         walker.result.opaque_reasons.append(f"resolver error: {type(exc).__name__}")
     finally:
         _CWD_MODEL.reset(token)
-    return _Pass(walker.result, model.engaged)
+    return _Pass(walker.result, model.engaged, walker.case_argv_targets)
 
 
 def _union_ranked(into: Resolution, extra: Resolution, *, rank_creations: bool = False) -> None:
-    """Union rank facts without appending any provenance candidates."""
+    """Union path/opaque rank facts, not provenance or the invocation's argv fact."""
     if rank_creations:
         # Concrete supplementary creations can write protected evidence, but
         # only the primary walk is allowed to nominate ledger candidates.

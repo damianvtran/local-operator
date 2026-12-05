@@ -5165,6 +5165,7 @@ def fit_session_history_reply(
     detail: dict[str, Any],
     *,
     entry_bounder: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+    backed_cuts: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """``detail`` cut to as many of its entries as fit ONE link record (R1-1).
 
@@ -5178,6 +5179,8 @@ def fit_session_history_reply(
     torn-down link.
 
     A page that already fits — every ordinary page — is returned untouched.
+    When a verified mobile page supplies ``backed_cuts``, only those whole
+    group starts may advance the cursor and row bodies cannot be shortened.
     """
     if session_history_reply_bytes(req, detail) <= SESSION_HISTORY_REPLY_BUDGET_BYTES:
         return detail
@@ -5202,6 +5205,23 @@ def fit_session_history_reply(
             "has_more": already_more or kept < len(entries),
             "entries": entries[-kept:],
         }
+
+    if backed_cuts is not None:
+        # Size uses the same envelope as legacy history, but these candidates
+        # may not split a group or turn a retained row into a lossy preview.
+        low, high = 0, len(backed_cuts)
+        while low < high:
+            mid = (low + high) // 2
+            if (
+                session_history_reply_bytes(req, candidate(len(entries) - backed_cuts[mid]))
+                <= SESSION_HISTORY_REPLY_BUDGET_BYTES
+            ):
+                high = mid
+            else:
+                low = mid + 1
+        if low == len(backed_cuts):
+            raise MeshRefusal("page_too_large", "no complete journal group fits one record")
+        return candidate(len(entries) - backed_cuts[low])
 
     if session_history_reply_bytes(req, candidate(1)) > SESSION_HISTORY_REPLY_BUDGET_BYTES:
         # ONE ROW LARGER THAN THE RECORD used to refuse the WHOLE page, so a

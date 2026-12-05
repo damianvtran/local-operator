@@ -619,7 +619,7 @@ def _journal(
 
 
 #: What the built-in dangerous-delete layer does with a ranked call BEFORE any
-#: user rule is consulted. Named constants and one predicate, rather than three
+#: user rule is consulted. Named constants and one predicate, rather than
 #: order-sensitive ``if``s inline, because ``guardrails/preview.py`` has to report
 #: the same branch for a call it never runs: a second copy of this order would let
 #: the preview promise a rule protects a call the checkpoint refuses first. Keep
@@ -629,6 +629,7 @@ BUILTIN_JUDGE = "judge"
 BUILTIN_REFUSE_CRITICAL = "refuse-critical"
 BUILTIN_REFUSE_CREDENTIAL = "refuse-credential"
 BUILTIN_HOLD_CLEANUP = "hold-cleanup"
+BUILTIN_REFUSE_VANISHED = "refuse-vanished-delete-operands"
 
 
 def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
@@ -637,7 +638,8 @@ def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
     Order is the guard's own precedence, not a ranking of severity: CRITICAL
     without an authorised override refuses before the credential check, which
     itself refuses before the judge — so a secret-derived target that also ranks
-    CRITICAL is refused for the reason the checkpoint would give it.
+    CRITICAL is refused for the reason the checkpoint would give it. A vanished
+    operand adds a refusal before review, not a new way to clear any other target.
     """
     if verdict.risk is Risk.LOW:
         return BUILTIN_PASS
@@ -647,7 +649,19 @@ def builtin_branch(verdict: Verdict, *, critical_override: bool) -> str:
         return BUILTIN_REFUSE_CREDENTIAL
     if any(t.cleanup_hold for t in verdict.targets):
         return BUILTIN_HOLD_CLEANUP
+    if verdict.vanished_delete_operands:
+        return BUILTIN_REFUSE_VANISHED
     return BUILTIN_JUDGE
+
+
+def _vanished_delete_text() -> str:
+    """Model-facing, like the other guard refusals; no path or consent to invent."""
+    return (
+        f"{BLOCK_MARKER} {DANGEROUS_DELETE_RULE}: an rm/grm invocation's deletion operands "
+        "expanded away, leaving no path to verify. Nothing was run. If you intended to "
+        "clean up your own scratchpad or worktree, verify and use the literal path; the "
+        "guard will check it afresh."
+    )
 
 
 #: The general cleanup-hold guidance: right for uncommitted, tracked-deletion,
@@ -2594,6 +2608,15 @@ async def _dangerous_delete(
         return GuardOutcome(
             blocked=True,
             text=cleanup_hold_text(verdict),
+            rule=DANGEROUS_DELETE_RULE,
+            risk="high",
+            destructive=True,
+        )
+    if branch == BUILTIN_REFUSE_VANISHED:
+        _journal(DANGEROUS_DELETE_RULE, "high", "block", 0.0, targets, "vanished delete operands")
+        return GuardOutcome(
+            blocked=True,
+            text=_vanished_delete_text(),
             rule=DANGEROUS_DELETE_RULE,
             risk="high",
             destructive=True,

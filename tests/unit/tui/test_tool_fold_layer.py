@@ -14,7 +14,6 @@ painted row disagrees.
 
 from __future__ import annotations
 
-import re
 import time
 
 import pytest
@@ -417,17 +416,17 @@ async def test_the_live_run_bar_names_the_call_in_flight() -> None:
         _user(view, "anchor:u1")
         _tool(view, "t0")
         _tool(view, "t1")
-        _running(view, "t2", age=7.0)
+        # Let the card record its start and read its age from the same clock;
+        # UI settling must not affect the duration printed on the fold bar.
+        now = 100.0
+        view.append_block(ToolCard("t2", "bash", {"command": "ls t2"}, clock=lambda: now))
+        now += 7.3
         view.pin_tail(WorkingBlock("thinking", "thinking", clock=False))
         await _settle(pilot)
 
         (bar,) = _bars(view)
         row = bar._build_row(120).plain
-        assert "◐ bash" in row
-        # The running call's own clock, in the tool row's grammar: sub-10 s
-        # keeps one decimal (`7.3s`), so the assertion holds against the
-        # fraction of a second the settle pumped past 7.0.
-        assert re.search(r"◐ bash ls t2 7\.\ds$", row), row
+        assert row.endswith("◐ bash ls t2 7.3s"), row
 
 
 @pytest.mark.asyncio
