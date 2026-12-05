@@ -5854,7 +5854,11 @@ def _session_cwd_at(
         from local_operator.wakes import store as wake_store
 
         entry = wake_store.read_entry(root, session_id) or {}
-        legacy.append(usable(entry.get("cwd")))
+        wake_cwd = entry.get("cwd")
+        # A chat-only wake may use "." without recording a working directory.
+        # Only this source owns the sentinel; relative cwd records still refuse.
+        if wake_cwd != ".":
+            legacy.append(usable(wake_cwd))
     except Exception:  # noqa: BLE001 — a cwd is never worth a failed move
         logger.debug("mobility: could not read %s's wake index cwd", session_id, exc_info=True)
     try:
@@ -5883,15 +5887,27 @@ def _session_cwd_at(
     # ``carry.contained_cwd`` rule the durable hints do. The value returned keeps its
     # recorded spelling (not the realpath): the prepare sends it home-relative, which
     # a symlinked home spelling must not change.
+    lexical_home = os.path.abspath(home_text)
+    canonical_home: str | None = None
+
+    def under_discovery_home(lexical: str) -> bool:
+        nonlocal canonical_home
+        if lexical == lexical_home or lexical.startswith(lexical_home.rstrip(os.sep) + os.sep):
+            return True
+        # A durable record may already be canonical even when HOME is a symlink.
+        # Resolve only the trusted home here, never the candidate: lexical admission
+        # still precedes the same containment check, and disclosure never probes a path.
+        if canonical_home is None:
+            try:
+                canonical_home = os.path.realpath(home_text)
+            except (OSError, ValueError):
+                canonical_home = lexical_home
+        return lexical == canonical_home or lexical.startswith(
+            canonical_home.rstrip(os.sep) + os.sep
+        )
+
     def discovery_cwd(value: str) -> str:
-        # Reject lexical escapes BEFORE realpath/ownership/existence checks. The
-        # source may have recorded an arbitrary other-host path; disclosure must
-        # not inspect that target just to explain why it cannot travel.
-        if not value:
-            return ""
-        allowed = os.path.abspath(home_text)
-        lexical = os.path.abspath(value)
-        if lexical != allowed and not lexical.startswith(allowed.rstrip(os.sep) + os.sep):
+        if not value or not under_discovery_home(os.path.abspath(value)):
             return ""
         return carry_mod.contained_cwd(value, home=home_text, config_root=root)
 
@@ -5922,9 +5938,7 @@ def _session_cwd_at(
             # Symlink/ownership/protected-path refusals stay the generic safe code.
             if not value.isprintable() or not os.path.isabs(value):
                 continue
-            normalized = os.path.abspath(value.strip())
-            allowed = os.path.abspath(home_text)
-            if normalized != allowed and not normalized.startswith(allowed.rstrip(os.sep) + os.sep):
+            if not under_discovery_home(os.path.abspath(value.strip())):
                 rejected[-1] = "outside_home"
                 break
     # Exhausted validated sources means UNKNOWN, never a rejected legacy value.

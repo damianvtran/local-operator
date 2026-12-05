@@ -161,6 +161,75 @@ def test_a_the_retest_fixture_is_planned_from_cwd_json(
     assert (server_b.root / "sessions" / SESSION / "cwd.json").is_file()
 
 
+def test_symlinked_home_accepts_canonical_durable_cwd(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+    rig: Rig,
+    bhome: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server_a, server_b, _host, _port = pair
+    source = _idle_cli_session(pair, monkeypatch, rig, bhome)
+    tree = _retest_worktree(rig)
+    home_link = rig.base / "home-link"
+    home_link.symlink_to(rig.home, target_is_directory=True)
+    monkeypatch.delattr(server_a, "workset_home")
+    monkeypatch.setenv("HOME", str(home_link))
+    _write_cwd_record(source, str(tree.resolve(strict=True)))
+    _grant_import(server_b, server_a)
+
+    code, out = _cli(
+        server_a, monkeypatch, capsys, "--to", server_b.identity.device_id, "--dry-run", "--json"
+    )
+
+    answer = json.loads(out.out)
+    assert code == 0 and answer["confirmation_required"] is True, answer
+    block = answer["working_set"]
+    assert block["cwd_known"] is True and "cwd_unknown_reason" not in block, block
+    (row,) = block["worktrees"]
+    assert "cwd" in row["sources"], row
+    assert Path(row["path"]).expanduser().resolve(strict=True) == tree.resolve(strict=True)
+
+
+def test_wake_only_chat_dot_is_absent_but_durable_dot_is_rejected(
+    pair: Devices,
+    monkeypatch: pytest.MonkeyPatch,
+    rig: Rig,
+    bhome: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from local_operator.harness.wake import WakeSchedule
+    from local_operator.wakes import store as wake_store
+
+    server_a, server_b, _host, _port = pair
+    source = _idle_cli_session(pair, monkeypatch, rig, bhome)
+    (source / "transcript.jsonl").write_text("", encoding="utf-8")
+    schedule = WakeSchedule(id="check-in", message="check in", next_due_at=2_000_000_000_000)
+    assert wake_store.write_entry(server_a.root, SESSION, cwd=".", schedules=[schedule])
+    _grant_import(server_b, server_a)
+    flags = ("--to", server_b.identity.device_id, "--dry-run", "--json")
+
+    code, out = _cli(server_a, monkeypatch, capsys, *flags)
+
+    answer = json.loads(out.out)
+    assert code == 0 and answer["confirmation_required"] is False, answer
+    block = answer["working_set"]
+    assert block["cwd_known"] is False and block["cwd_unknown_reason"] == "not_recorded", block
+    assert block["carries_files"] is False and not block["worktrees"], block
+
+    # Identical bytes in a real cwd record must still be classified as a refusal.
+    _write_cwd_record(source, ".")
+    code, out = _cli(server_a, monkeypatch, capsys, *flags)
+    answer = json.loads(out.out)
+    assert code == 0 and answer["confirmation_required"] is True, answer
+    block = answer["working_set"]
+    assert block["cwd_known"] is False and block["cwd_unknown_reason"] == "rejected", block
+    assert block["carries_files"] is False
+    assert [(row["state"], row["reason"]) for row in block["worktrees"]] == [
+        ("left_behind", "unsafe_path")
+    ]
+
+
 def test_b_a_checkpoint_only_session_is_unknown_and_requires_confirmation(
     pair: Devices,
     monkeypatch: pytest.MonkeyPatch,
