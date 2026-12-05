@@ -663,6 +663,72 @@ async def test_desktop_prose_edits_chain_only_across_exact_receipts(api, case, c
         await resumed.dispose()
 
 
+@pytest.mark.parametrize("with_proposal", [False, True], ids=["no-proposals", "unrelated-proposal"])
+async def test_desktop_prose_receipts_accept_description_beyond_proposal_limit(api, with_proposal):
+    from local_operator import profile_approval, profile_proposals
+    from local_operator.definition_transaction import agent_image
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    client, root = api
+    agents = AgentRegistry(root)
+    # The registry can already hold prose that the narrower proposal schema cannot represent.
+    description = "x" * 16_001
+    original = "Original long-description briefing."
+    lead = agents.create_agent(
+        AgentEditFields.model_validate(
+            {"name": "long-lead", "tags": ["role", "tools:read"], "description": description}
+        )
+    )
+    agents.set_agent_system_prompt(lead.id, original)
+    team = TeamRegistry(root).create_team(TeamEditFields(name="long-team", manager=lead.name))
+    owner, _ = _session_with_stored_attachment(root, scoped_profiles=True)
+    owner.attach_team(team)
+    await owner.prompt("Start existing team")
+    await owner.dispose()
+
+    if with_proposal:
+        peer = agents.create_agent(
+            AgentEditFields.model_validate({"name": "other-role", "tags": ["role"]})
+        )
+        before = profile_approval.snapshot(root, "agent", peer.id)
+        assert before is not None
+        proposal = profile_proposals.file(
+            root,
+            profile_kind="agent",
+            operation="update",
+            target_id=peer.id,
+            name=peer.name,
+            before=before,
+            after={**before, "instructions": "An unrelated approved briefing."},
+            session_id=owner.session_id,
+        )
+        profile_proposals.apply(root, proposal["id"], actor="desktop")
+
+    # Leave an oversized intermediate image with its own exact Desktop predecessor.
+    path = f"/v1/desktop/profiles/{lead.name}"
+    middle = "Intermediate long-description briefing."
+    first = await client.patch(path, json=mutation(instructions=middle))
+    assert first.status_code == 200, first.text
+    current = "Current short-description briefing."
+    saved = await client.patch(path, json=mutation(description="Shorter.", instructions=current))
+    assert saved.status_code == 200, saved.text
+    preimages = profile_proposals.desktop_prose_preimages(root, agent_image(agents, lead.name))
+    assert list(preimages) == [(middle, description), (original, description)]
+
+    resumed, stream = _session_with_stored_attachment(root, team=team.name, scoped_profiles=True)
+    try:
+        assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+        assert resumed.session_id == owner.session_id
+        await resumed.prompt("Continue existing team")
+        (request,) = stream.requests
+        assert any(
+            "[session-state]" in state and current in state and original not in state
+            for state in (message.model_dump_json() for message in request.messages)
+        )
+    finally:
+        await resumed.dispose()
+
+
 async def test_desktop_receipt_cannot_authorize_a_different_already_resolved_prompt(
     api, monkeypatch
 ):

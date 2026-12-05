@@ -55,7 +55,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from local_operator.definition_transaction import (
     _durable_json,
@@ -539,7 +539,14 @@ class LocalRoleProseReceipts:
                         and isinstance(after, str)
                     ):
                         self._proposals.setdefault(after, []).append((path.stem, row))
-        projected = project_agent_image(image["row"], image["instructions"])
+        if not self._proposals:
+            return
+        try:
+            projected = project_agent_image(image["row"], image["instructions"])
+        except ValidationError:
+            # The proposal schema is narrower than the registry. An ineligible
+            # image has no proposal edge; its exact save edges still count.
+            return
         token = commitment(projected)
         for instructions in _approved_instruction_preimages(
             self.root, projected, token, self._proposals.get(token, ())
