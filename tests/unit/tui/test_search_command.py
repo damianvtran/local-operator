@@ -262,3 +262,29 @@ async def test_needs_setup_notice_does_not_claim_it_applies_now(monkeypatch, tmp
         "use it yet: run `local-operator search setup brave` (BRAVE_API_KEY); applies now"
         not in text
     )
+
+
+@pytest.mark.asyncio
+async def test_keenable_enable_is_not_activation_and_order_discloses(monkeypatch, tmp_path) -> None:
+    """Keenable is explicit-only: /search enable does not add it; /search order
+    shows the data notice before the order is saved (PR #4832 review)."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "config"))
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause()
+        app._run_slash_command("/search enable keenable")
+        await pilot.pause()
+        text = " ".join(_transcript_text(app).split())
+        assert "NOT in the search chain yet" in text
+        assert "keenable enabled" not in text
+        assert "applies now" not in text
+
+        app._run_slash_command("/search order duckduckgo keenable")
+        await pilot.pause()
+        text = " ".join(_transcript_text(app).split())
+        assert "logs it and the returned results" in text
+        assert text.index("logs it and the returned results") < text.index(
+            "search order: duckduckgo, keenable"
+        )

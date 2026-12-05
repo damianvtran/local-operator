@@ -2272,26 +2272,39 @@ async def test_a_free_leg_never_sends_the_stored_key(provider_id, tmp_path, monk
 
 
 def _keenable_text() -> str:
+    """The documented text shape (docs.keenable.ai/mcp-server.md#search-results).
+
+    Published (publish date) and Acquired (indexing date) are deliberately
+    different, one record is acquired-only, and blocks are split by ``---``.
+    """
     return (
         "Title: Effect documentation\n"
         "URL: https://effect.website/\n"
+        "Published: 2026-03-02\n"
         "Acquired: 2026-07-25\n"
         "Snippets:\n"
         "Effect is a TypeScript library\n"
+        "[...]\n"
         "for typed functional programming\n"
+        "\n"
+        "---\n"
+        "\n"
         "Title: A block with no URL\n"
-        "Acquired: N/A\n"
+        "Acquired: 2026-07-01\n"
         "Snippets:\n"
         "orphan body text\n"
+        "\n"
+        "---\n"
+        "\n"
         "Title: Rust book\n"
         "URL: https://doc.rust-lang.org/book/\n"
-        "Acquired: N/A\n"
+        "Acquired: 2026-06-30\n"
         "Snippets:\n"
         "The Rust Programming Language\n"
     )
 
 
-def test_keenable_mcp_parses_acquired_and_snippets_and_drops_blocks_without_a_url() -> None:
+def test_keenable_mcp_maps_published_not_acquired_and_drops_blocks_without_a_url() -> None:
     sources = parse_keenable_mcp_text(_keenable_text(), 10)
 
     assert [source.url for source in sources] == [
@@ -2299,23 +2312,32 @@ def test_keenable_mcp_parses_acquired_and_snippets_and_drops_blocks_without_a_ur
         "https://doc.rust-lang.org/book/",
     ]
     assert sources[0].title == "Effect documentation"
-    assert sources[0].published_date == "2026-07-25"
+    # Publication date, not the (different) indexing date.
+    assert sources[0].published_date == "2026-03-02"
     assert sources[0].snippet == (
-        "Effect is a TypeScript library\nfor typed functional programming"
+        "Effect is a TypeScript library\n[...]\nfor typed functional programming"
     )
     assert sources[1].title == "Rust book"
+    # Acquired-only record: the indexing date must not pose as a publication date.
     assert sources[1].published_date is None
+    assert sources[1].snippet == "The Rust Programming Language"
+    assert all("---" not in (source.snippet or "") for source in sources)
     assert all("orphan" not in (source.snippet or "") for source in sources)
 
 
-def test_exa_parser_misses_keenable_acquired_and_snippets() -> None:
-    """Shared Title:/URL: headers are not enough: Exa looks for Published:/Highlights:."""
+def test_keenable_mcp_skips_leading_warning_lines() -> None:
+    text = "Warning: the query is a URL; the page was fetched.\n\n" + _keenable_text()
+    sources = parse_keenable_mcp_text(text, 1)
+    assert [source.url for source in sources] == ["https://effect.website/"]
+
+
+def test_exa_parser_misses_keenable_snippets() -> None:
+    """Shared Title:/URL: headers are not enough: Exa looks for Highlights:."""
     sources = parse_exa_mcp_text(_keenable_text(), 10)
     assert [source.url for source in sources] == [
         "https://effect.website/",
         "https://doc.rust-lang.org/book/",
     ]
-    assert all(source.published_date is None for source in sources)
     assert all(not source.snippet for source in sources)
 
 
