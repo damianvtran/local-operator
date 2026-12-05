@@ -103,6 +103,12 @@ class FakeSession:
         self.shutdown_called = False
         self._wire_budget_override: int | None = None
         self._images_rejected: bool = False
+        self._subagent_max_requests: int | None = None
+        self.subagent_max_requests_calls: list[int | None] = []
+
+    def set_subagent_max_requests(self, max_requests: int | None) -> None:
+        self.subagent_max_requests_calls.append(max_requests)
+        self._subagent_max_requests = max_requests
 
     def subscribe(self, handler: Callable[[Any], Any]) -> Callable[[], None]:
         self._event_handlers.append(handler)
@@ -2887,7 +2893,9 @@ class TestMatchedEvaluationHooks:
             capture_screen_fn=lambda: _png_bytes(640, 480),
         )
         assert outcome["status"] == "completed"
-        assert len(seen_specs) == 1 and seen_specs[0].subagent_max_requests == 40
+        assert len(seen_specs) == 1
+        assert fake.subagent_max_requests_calls == [40]
+        assert fake._subagent_max_requests == 40
         assert len(fake.verify_calls) == 1
         call = fake.verify_calls[0]
         assert call["limits"].max_commands == 8
@@ -3064,6 +3072,7 @@ class TestMatchedEvaluationHooks:
         )
         # 1 initial turn + 2 bounded repair requests = 3 total provider calls!
         assert len(stream.requests) == 3
+        assert real_session._subagent_max_requests == 40
         # Root spend admission remained active and ran FIRST on all 4 attempts
         # (3 dispatched + 1 declined by scoped budget before dispatch, with root
         # cleanup executed).
@@ -3189,3 +3198,64 @@ class TestMatchedEvaluationHooks:
         assert v0["repair_attempted"] is True
         assert v0["repair_requests"] == 1
         assert v0["repair_budget_hit"] is True
+
+    @pytest.mark.asyncio
+    async def test_guest_worker_configures_subagent_max_requests_on_session_and_skips_when_none(
+        self, tmp_path: Path
+    ) -> None:
+        """``run_guest_worker`` applies ``subagent_max_requests`` via
+        ``session.set_subagent_max_requests`` before the first prompt when
+        non-None, and leaves the session untouched when ``None``."""
+        seen_in_prompt: list[int | None] = []
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            seen_in_prompt.append(sess._subagent_max_requests)
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake_capped = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_capped(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_capped
+
+        cfg_capped = _base_config(
+            tmp_path / "subagent_capped",
+            verifier_rounds=0,
+            subagent_max_requests=12,
+        )
+        out_capped = await run_guest_worker(
+            cfg_capped,
+            session_opener=opener_capped,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert out_capped["status"] == "completed"
+        assert fake_capped.subagent_max_requests_calls == [12]
+        assert fake_capped._subagent_max_requests == 12
+        assert seen_in_prompt == [12]
+
+        seen_in_prompt.clear()
+        fake_unbounded = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_unbounded(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_unbounded
+
+        cfg_unbounded = _base_config(
+            tmp_path / "subagent_unbounded",
+            verifier_rounds=0,
+            subagent_max_requests=None,
+        )
+        out_unbounded = await run_guest_worker(
+            cfg_unbounded,
+            session_opener=opener_unbounded,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert out_unbounded["status"] == "completed"
+        assert fake_unbounded.subagent_max_requests_calls == []
+        assert fake_unbounded._subagent_max_requests is None
+        assert seen_in_prompt == [None]

@@ -1672,7 +1672,6 @@ async def run_guest_worker(
             tools=tool_surface,
             approvals=ApprovalPolicy.auto(),
             mcp_ready_timeout_s=config.mcp_ready_timeout_s,
-            subagent_max_requests=config.subagent_max_requests,
         )
         roots = SessionRoots(
             config_dir=config_dir,
@@ -1692,6 +1691,13 @@ async def run_guest_worker(
 
         session: Any = await context.__aenter__()
         try:
+            # Configure the opt-in per-subtree subagent request cap directly on
+            # the opened Session so SessionSpec's i18n-pinned validation surface
+            # stays untouched and interactive sessions remain unbounded.
+            if config.subagent_max_requests is not None and hasattr(
+                session, "set_subagent_max_requests"
+            ):
+                session.set_subagent_max_requests(config.subagent_max_requests)
 
             def _on_event(event: AgentEvent) -> None:
                 nonlocal final_text, last_agent_end, compaction_after_error

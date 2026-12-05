@@ -9,7 +9,6 @@ from typing import Any
 
 import pytest
 
-from local_operator import sdk
 from local_operator.harness.request_admission import (
     RequestAdmissionRefused,
     ScopedRequestBudget,
@@ -31,7 +30,6 @@ from local_operator.model.configure import SessionStreamFn
 from local_operator.prompts_api import render_template
 from local_operator.session.request_observation import RequestFinalObservation
 from local_operator.session.session import Session
-from local_operator.session.spec import SessionSpec, SessionSpecError
 from local_operator.session.transcript import Transcript
 from local_operator.tools.builtin import _task_tool_description
 
@@ -164,20 +162,40 @@ class ForkableBudgetStream:
         return gen()
 
 
-def test_session_spec_subagent_max_requests_defaults_validation_and_guards() -> None:
-    # Default is None so ordinary interactive / lopdev sessions are untouched.
-    assert SessionSpec().subagent_max_requests is None
-    assert SessionSpec(subagent_max_requests=40).subagent_max_requests == 40
-    assert "subagent_max_requests" not in vars(SessionSpec().to_namespace())
+@pytest.mark.asyncio
+async def test_session_set_subagent_max_requests_defaults_clearing_and_validation(
+    tmp_path: Path,
+) -> None:
+    stream = ForkableBudgetStream(lambda _req: [StreamEndEvent(stop_reason="stop")])
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=[],
+        transcript=Transcript(tmp_path / "sess_subagent_limit"),
+        cwd=str(tmp_path),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        # Default is None so ordinary interactive / lopdev sessions are untouched.
+        assert session._subagent_max_requests is None
 
-    for bad in (True, False, 0, -1, "40", 3.5):
-        with pytest.raises(SessionSpecError, match="subagent_max_requests"):
-            SessionSpec(subagent_max_requests=bad)  # type: ignore[arg-type]
+        session.set_subagent_max_requests(40)
+        assert session._subagent_max_requests == 40
+        session.set_subagent_max_requests(1)
+        assert session._subagent_max_requests == 1
 
-    with pytest.raises(SessionSpecError, match="subagent_max_requests"):
-        sdk._refuse_attach_extras(SessionSpec(resume="abc123def456", subagent_max_requests=10))
-    with pytest.raises(SessionSpecError, match="subagent_max_requests"):
-        sdk._refuse_spawn_extras(SessionSpec(subagent_max_requests=10))
+        # Passing None clears the cap back to unbounded.
+        session.set_subagent_max_requests(None)
+        assert session._subagent_max_requests is None
+
+        # Invalid values raise ValueError and preserve the previously configured cap.
+        session.set_subagent_max_requests(25)
+        for bad in (True, False, 0, -1, "40", 3.5):
+            with pytest.raises(ValueError, match="subagent_max_requests"):
+                session.set_subagent_max_requests(bad)  # type: ignore[arg-type]
+        assert session._subagent_max_requests == 25
+    finally:
+        await session.dispose()
 
 
 def test_delegation_guidance_system_md_and_task_tool_description() -> None:

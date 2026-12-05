@@ -549,12 +549,6 @@ class SessionSpec:
     # None preserves the ordinary SDK/exec path. Only the in-process owner
     # can authorize companion egress; never checkpoint or inherit this policy.
     public_research: PublicResearchPolicy | None = None
-    #: Opt-in per-subtree model-request cap for delegated subagents (``None``
-    #: leaves ordinary interactive/``lopdev`` subagents unbounded). Enforced on
-    #: forked child streams and inherited by descendants without replacing the
-    #: root request admission policy. ``open_session(mode="own")`` only: attach
-    #: and ``spawn_session`` refuse a non-None value.
-    subagent_max_requests: int | None = None
 
     def __post_init__(self) -> None:
         if self.agent_name and self.agent_id:
@@ -634,12 +628,6 @@ class SessionSpec:
             from local_operator.i18n.keys import wire_errors_sdk_spec
 
             raise SessionSpecError(spec_refusal_text(wire_errors_sdk_spec.world_root_empty()))
-        if self.subagent_max_requests is not None and (
-            isinstance(self.subagent_max_requests, bool)
-            or not isinstance(self.subagent_max_requests, int)
-            or self.subagent_max_requests < 1
-        ):
-            raise SessionSpecError("subagent_max_requests must be a positive integer or None")
         timeout = self.mcp_ready_timeout_s
         if timeout is not None and (
             isinstance(timeout, bool)
