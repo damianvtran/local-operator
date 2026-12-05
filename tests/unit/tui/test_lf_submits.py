@@ -45,6 +45,8 @@ from typing import Any
 import pytest
 from textual import events
 
+from local_operator.config import ConfigManager
+from local_operator.paths import CONFIG_DIR_ENV
 from local_operator.tui.app import OperatorApp
 from local_operator.tui.widgets.approval import ApprovalPrompt
 from local_operator.tui.widgets.editor import Editor, EditorSubmitted
@@ -242,6 +244,14 @@ async def test_a_bracketed_paste_with_a_newline_does_not_submit() -> None:
         assert submitted == []
 
 
+@pytest.fixture
+def ask_input_config(tmp_path, monkeypatch) -> None:
+    # This is a keyboard routing fixture, not a first-run approval-default test.
+    root = tmp_path / "ask-input"
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(root))
+    ConfigManager(root).set_config_value("tool_approval_mode", "ask")
+
+
 async def _answered_from_bytes(
     deliver: Callable[[Any, OperatorApp, Editor], Awaitable[None]],
 ) -> dict[str, Any]:
@@ -258,32 +268,36 @@ async def _answered_from_bytes(
     app = OperatorApp(lambda: _factory(session))
     async with app.run_test(size=(100, 30)) as pilot:
         ask = await _booted_gate(pilot, session)
-        pending = asyncio.ensure_future(ask("bash", "run: rm -rf ./build"))
-        for _ in range(100):
-            if app.query(ApprovalPrompt):
-                break
-            await pilot.pause(0.02)
-        await pilot.pause()
-        await _focus_composer(pilot, app)
-        editor = app.query_one(Editor)
-        submitted = _spy_submissions(editor)
-
-        await deliver(pilot, app, editor)
-        for _ in range(4):
-            await pilot.pause()
-
+        pending = asyncio.create_task(ask("bash", "Run the keyboard fixture"))
         try:
-            resolved = await asyncio.wait_for(asyncio.shield(pending), 2)
-        except asyncio.TimeoutError:
-            resolved = None
-        pending.cancel()
-        return {
-            "resolved": resolved,
-            "submitted": submitted,
-            "prompts": list(session.prompts),
-            "card_still_up": bool(app.query(ApprovalPrompt)),
-            "editor_text": editor.text,
-        }
+            for _ in range(100):
+                if app.query(ApprovalPrompt) or pending.done():
+                    break
+                await pilot.pause(0.02)
+            await pilot.pause()
+            await _focus_composer(pilot, app)
+            assert app.query(ApprovalPrompt) and not pending.done(), "no approval awaited input"
+            editor = app.query_one(Editor)
+            submitted = _spy_submissions(editor)
+
+            await deliver(pilot, app, editor)
+            for _ in range(4):
+                await pilot.pause()
+
+            try:
+                resolved = await asyncio.wait_for(asyncio.shield(pending), 2)
+            except asyncio.TimeoutError:
+                resolved = None
+            return {
+                "resolved": resolved,
+                "submitted": submitted,
+                "prompts": list(session.prompts),
+                "card_still_up": bool(app.query(ApprovalPrompt)),
+                "editor_text": editor.text,
+            }
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
 
 async def _held_answer_after_byte(byte: str) -> dict[str, Any]:
@@ -313,7 +327,7 @@ async def _single_write_after(text: str) -> dict[str, Any]:
     return await _answered_from_bytes(deliver)
 
 
-@pytest.mark.usefixtures("unraceable_answer_hold")
+@pytest.mark.usefixtures("ask_input_config", "unraceable_answer_hold")
 @pytest.mark.asyncio
 async def test_an_lf_byte_takes_a_held_answer_key_like_enter() -> None:
     """The byte must be Enter at the ROUTER too, not only in the composer.
@@ -333,7 +347,7 @@ async def test_an_lf_byte_takes_a_held_answer_key_like_enter() -> None:
     assert obs["editor_text"] == "", f"the answer key was left in the buffer: {obs}"
 
 
-@pytest.mark.usefixtures("unraceable_answer_hold")
+@pytest.mark.usefixtures("ask_input_config", "unraceable_answer_hold")
 @pytest.mark.asyncio
 async def test_an_lf_that_ends_one_write_answers_like_cr() -> None:
     """The integration form: `y` and the terminator in the SAME write.
@@ -351,7 +365,7 @@ async def test_an_lf_that_ends_one_write_answers_like_cr() -> None:
     assert obs["card_still_up"] is False, f"the card never resolved: {obs}"
 
 
-@pytest.mark.usefixtures("unraceable_answer_hold")
+@pytest.mark.usefixtures("ask_input_config", "unraceable_answer_hold")
 @pytest.mark.asyncio
 async def test_a_cr_single_write_answers_the_question() -> None:
     """The single-write control, so the LF claim above has a referent."""
@@ -363,7 +377,7 @@ async def test_a_cr_single_write_answers_the_question() -> None:
     assert obs["card_still_up"] is False, f"the card never resolved: {obs}"
 
 
-@pytest.mark.usefixtures("unraceable_answer_hold")
+@pytest.mark.usefixtures("ask_input_config", "unraceable_answer_hold")
 @pytest.mark.asyncio
 async def test_a_cr_byte_takes_a_held_answer_key() -> None:
     """The control, and the LF case's independent source of truth.
