@@ -14,9 +14,14 @@ reproduction references, not disposable local output.
   with observed costs; its configuration differences are listed per harness,
   alongside its caveats. Its manifests, snapshots, licenses, checksums and
   validation outputs are part of the reproducible artifact.
-- [OSWorld adapter](osworld_v2_adapter/README.md): adapter implementation and
-  local validation. The [OSWorld apparatus documentation](../docs/benchmarks/osworld_2/README.md)
-  explains the external environment and what has actually been measured.
+- [OSWorld 2.1 results and replay](osworld_2_1/README.md): same-model 20-task
+  pilot vs. Claude Code and Codex, cache ablation, separate 82-task descriptive
+  baseline, and the pending full-split matched confirmation protocol.
+- [OSWorld adapter](osworld_v2_adapter/README.md): shared runnable package,
+  with a checked-in 2.0 default manifest (`osworld-v2-2026.08.08`) and explicit
+  2.1 release selection. See the
+  [OSWorld apparatus documentation](../docs/benchmarks/osworld_2/README.md)
+  for environment and methods.
 
 ## Runtime performance harnesses
 

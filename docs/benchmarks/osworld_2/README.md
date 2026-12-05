@@ -10,13 +10,49 @@ which this document cross-references rather than duplicates. For the harness's
 own cost and throughput measurements — a different subject — see
 [`docs/BENCHMARKS.md`](../../BENCHMARKS.md).
 
-**Latest OSWorld 2.1 publications (2026-12):**
-- **82-task descriptive baseline (`local-operator` across 3 models):** [`RESULTS_V21_OFFLINE82_2026_12.md`](RESULTS_V21_OFFLINE82_2026_12.md)
-- **Stratified 20-task same-model matched pilot (`local-operator` vs. Claude Code & Codex CLI + PR #4826 ablation, with credential-free replay):** [`v2.1/matched-offline20/README.md`](v2.1/matched-offline20/README.md)
+## Latest OSWorld 2.1 results (December 2026)
+
+The [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md) is the canonical home for the results, sanitized datasets, vector figures and replay. The OSWorld 2.0 apparatus and historical records remain below.
+
+### Same-model matched pilot (20 tasks)
+
+Local Operator completed one more task in each pair, but **accuracy was inconclusive and Local Operator spent more**. This is an exploratory matched pilot with native product tools, not a leaderboard submission or full-split confirmation.
+
+| Model · comparator | Strict completion (Local Operator vs. comparator) | Paired completion difference (95% CI; exact McNemar p) | Total wire spend (Local Operator vs. comparator) | Pooled spend ratio (95% CI) |
+| --- | ---: | ---: | ---: | ---: |
+| Claude Sonnet 5.5 · Claude Code 2.1.337 | 3/20 vs. 2/20 | +5 pp [−15, +25]; p = 1.000 | $31.37 vs. $21.95 | 1.43× [1.09, 1.77] |
+| GPT-6.2 Sol · Codex CLI 0.174.0 | 7/20 vs. 6/20 | +5 pp [−10, +20]; p = 1.000 | $48.77 vs. $16.54 | 2.95× [2.27, 3.82] |
+
+[Full pilot report and credential-free replay](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/README.md) · [82-task confirmation protocol (pending)](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md)
+
+![Same-model accuracy: strict completion and mean partial scores with 95% intervals; cost per solved task annotated on the completion bars.](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/figures/fig1_binary_and_partial_paired.svg)
+
+![Same-model wire spend per paired task with an equal-cost reference line and pooled cost ratios.](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/figures/fig2_paired_cost_scatter.svg)
+
+### Cache ablation (16 deterministic tasks)
+
+After PR #4826, mid-episode prefix-cache wipes fell from **87 to 25** on Sonnet 5.5 and **104 to 37** on Sol. Total wire spend on this subset fell **26.8%** on Sonnet and rose **9.0%** on Sol; both total-spend ratio intervals include 1.
+
+![PR #4826 ablation: mid-episode prefix-cache wipes and spend before and after the change on 16 non-judge tasks.](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/figures/fig5_pr4826_cache_ablation.svg)
+
+<details>
+<summary>Additional pilot figures: partial scores, terminations, cost breakdown and latency</summary>
+
+![Per-task paired partial-score differences annotated with termination reasons.](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/figures/fig3_partial_delta_and_termination.svg)
+
+![Wire spend by billing component, wall time and request volume.](../../../benchmarks/osworld_2_1/v2.1/matched-offline20/figures/fig4_cost_composition_and_latency.svg)
+
+</details>
+
+### Separate descriptive baseline (82 offline tasks)
+
+Each of three Local Operator configurations scored all 82 IDs: Kimi K3.1 Pro **31/82** (37.80%) at **$234.44** in recorded model-cost estimates; DeepSeek V4.1 Flash 1017 **26/82** (31.71%) at **$18.62**; MuseSpark 1.3 **26/82** (31.71%) at **$243.35**. Kimi and DeepSeek each lack one usage receipt. This is not a same-model comparison or a leaderboard submission. See the [descriptive report](../../../benchmarks/osworld_2_1/RESULTS_V21_OFFLINE82_2026_12.md) and [scored rows](../../../benchmarks/osworld_2_1/results_v21_offline82_2026_12.json).
+
+![Recorded model cost and strict binary accuracy for the three descriptive offline-82 Local Operator configurations.](../../../benchmarks/osworld_2_1/figures/osworld21-pareto-cost-accuracy.svg)
 
 **Historical baseline (2026-09-02):** one paid episode had failed on its first
 decision and no score existed at that point. The dated observations under
-[Status and honest limitations](#status-and-honest-limitations) preserve that
+[Status and honest limitations](#8-status-and-honest-limitations) preserve that
 baseline, not the current episode count. See [the matched-model pilot ledger](MODEL_PILOT.md)
 for subsequent attempts, current apparatus validation and reference caveats.
 See the [ten-task developmental pilot](PILOT10_2026_09_05.md) for the frozen
@@ -30,10 +66,6 @@ It preserves the historical v2.0 baseline here and distinguishes the measured
 main16 diagnostic from proposed, not-yet-run main17 work. See the
 [2026-11-20 o37 baseline](BASELINE_V21_O37_2026_11_20.md) for the completed
 77-attempt offline wave, its exact denominator and limits on comparison.
-
-**OSWorld 2.1 offline-82 results (2026-12):** The [baseline report and figures](RESULTS_V21_OFFLINE82_2026_12.md) and [scored rows](results_v21_offline82_2026_12.json) cover all 82 task IDs for each of three Local Operator configurations. Kimi K3.1 Pro scored 31/82 (37.80%) at $234.44 in recorded model-cost estimates; DeepSeek V4.1 Flash 1017 scored 26/82 (31.71%) at $18.62; MuseSpark 1.3 scored 26/82 (31.71%) at $243.35. Kimi and DeepSeek each have one missing usage receipt. These are descriptive results, not a same-model comparison or independently verified leaderboard submission.
-
-See the [matched-model protocol](v2.1/matched-offline82/PROTOCOL.md) for the reproducible 82-task confirmation specification and the completed [stratified 20-task matched pilot](v2.1/matched-offline20/README.md) for paired results against Claude Code `2.1.337` and Codex CLI `0.174.0`.
 
 ## 1. The benchmark
 
@@ -1883,5 +1915,5 @@ scoring, and the selector's `core_source` pin that refuses a pre-composition
 selector before any allocation — is specified in
 [`native-caller-apparatus.md`](native-caller-apparatus.md). The prospective
 20-task cohort (frozen, digest `ee5f560d416961df1259caf5eecb25b456724fea97292ba96cc7a7c9eabc369e`)
-lives in [`offline20-v21-candidate.json`](offline20-v21-candidate.json);
+lives in [`offline20-v21-candidate.json`](../../../benchmarks/osworld_2_1/offline20-v21-candidate.json);
 neither is a readiness claim.
