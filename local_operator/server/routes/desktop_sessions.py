@@ -6262,7 +6262,7 @@ async def _answer_deleted_owner(
 
 async def _answer_delegated_ask(
     request: Request, session_id: str, body: Answer
-) -> CRUDResponse[AnswerReceipt]:
+) -> CRUDResponse[AnswerReceipt] | JSONResponse:
     """Answer, decline or dismiss a SUBAGENT's indexed ask without the pool door.
 
     The same two doors the phone's cold ask route uses (``mobile/daemon.py``),
@@ -6305,10 +6305,9 @@ async def _answer_delegated_ask(
         # The index and retirement gates above and in the wrapper have already
         # run; no pool door is opened (``bridge=None``: nothing here is a peer
         # mirror, and the dispatcher reads the session's own durable cwd).
-        # ``None`` keeps this arm's live path exactly as it was.
-        held = await _hold_queued_answer(request, session_id, None, body)
-        if held is not None:
-            return held
+        # An id this core cannot save is the typed 409 ``ask_answer_live_only``
+        # (no live write); a body without an id never reaches here.
+        return await _hold_queued_answer(request, session_id, None, body)
     # An engage failure (no provider, a runtime that died in the gap) reaches
     # the caller's ``errors(request)`` ladder as the SAME types the pool arm's
     # facade raises (``AttachedSession._ensure_bound``): a vetted sentence rides
@@ -6401,13 +6400,28 @@ def _ask_store_busy() -> HTTPException:
     )
 
 
+def _ask_live_only() -> HTTPException:
+    """409 ``ask_answer_live_only``: an ID-bearing press this core cannot SAVE.
+
+    Raised BEFORE any live write. A request carrying ``submission_id`` asked for
+    the exactly-once door; running the live owner call instead would leave an
+    ambiguous lost response unsafe to resend. The client reads this one typed
+    code as a pre-write negotiation and re-sends WITHOUT the id, once, on the
+    legacy path. Reuses the existing localized ``ask_store_busy`` envelope with
+    the code overridden (no new copy); bodies without an id never get here.
+    """
+    return HTTPException(409, _wd.ask_store_busy().envelope(code="ask_answer_live_only"))
+
+
 async def _hold_queued_answer(
     request: Request, session_id: str, bridge: Any | None, body: Answer
-) -> JSONResponse | None:
+) -> JSONResponse:
     """SAVE a whole first ordinary answer and acknowledge without the owner.
 
-    Returns the receipt, raises the ask's own refusal, or returns ``None`` when
-    this submission must keep the live path — decided from facts on THIS device
+    Returns the receipt or raises: the ask's own refusal, or
+    :func:`_ask_live_only` (409 ``ask_answer_live_only``) when this submission
+    cannot be saved here. Every caller has a ``submission_id``, so it never
+    falls through to a live owner write — decided from facts on THIS device
     (the registry record and the ask's own log), never from the body:
 
     * a PEER's conversation: its log is on another device (never save against
@@ -6424,11 +6438,11 @@ async def _hold_queued_answer(
     from local_operator.asks import admission, delivery
 
     if getattr(bridge, "remote_row", None) is not None:
-        return None
+        raise _ask_live_only()
     root = store_root(request)
     state, _record = await asyncio.to_thread(delivery.owner_state, root, session_id)
     if state == "legacy":
-        return None
+        raise _ask_live_only()
     submission_id = str(body.submission_id)
     try:
         # Off the loop: one log read and two synced writes, on one session.
@@ -6443,7 +6457,7 @@ async def _hold_queued_answer(
     except (admission.SettlementBusy, admission.SettlementStorageError):
         raise _ask_store_busy() from None
     if hold.outcome == "live_only":
-        return None
+        raise _ask_live_only()
     if hold.outcome == "refused":
         if hold.code == admission.CODE_CONFLICT:
             raise HTTPException(
@@ -6630,13 +6644,12 @@ async def answer(session_id: str, body: Answer, request: Request):
                 # SAVED FIRST (docs/design/ask-answer-hold.md): everything above
                 # this line — auth, sealing, the pool's lookup, retirement, the
                 # peer/deleted/delegated routing — has already run, and NOTHING
-                # below it is awaited from the owner before the receipt. ``None``
-                # means "this ask keeps the live path" (a secret, a bridge card,
-                # an owner that cannot take part), which then runs unchanged. An
-                # answer WITH images is not held in this build and never enters.
-                held = await _hold_queued_answer(request, session_id, bridge, body)
-                if held is not None:
-                    return held
+                # below it is awaited from the owner before the receipt. An id this
+                # core cannot save (a secret, a bridge card, a legacy owner, a
+                # peer) is the typed 409 ``ask_answer_live_only`` BEFORE any live
+                # write, never a silent live call. An answer WITH images is not
+                # held in this build and never enters.
+                return await _hold_queued_answer(request, session_id, bridge, body)
             try:
                 # ``images`` is passed ONLY when the body carries some, so a
                 # text-only answer calls the facade exactly as it always did —

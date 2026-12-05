@@ -442,7 +442,19 @@ _ASK_FOLLOWUP_KINDS = frozenset(
 
 
 def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] | None:
-    """Evidence for clearing a live queued claim, not the tolerant inbox view.
+    """The events of :func:`read_complete_log`, without the byte count."""
+    log = read_complete_log(session_directory)
+    return None if log is None else log[0]
+
+
+def read_complete_log(session_directory: Path | str) -> tuple[list[dict[str, Any]], int] | None:
+    """Events AND the byte length of the very bytes they were parsed from.
+
+    The length lets a publisher bind an index signature to what it actually
+    folded (append-only: a log of that size IS those bytes), instead of
+    stamping whatever a later ``stat`` happens to see.
+
+    Evidence for clearing a live queued claim, not the tolerant inbox view.
 
     Validate and consume the same bytes from one open of the append-only file.
     Writers append a whole LF-terminated row in one write; a complete prefix is
@@ -510,7 +522,7 @@ def read_complete_events(session_directory: Path | str) -> list[dict[str, Any]] 
         elif kind in {EVENT_ANSWERED, EVENT_REVISED} and not isinstance(event.get("answers"), dict):
             return None
         events.append(event)
-    return events
+    return events, len(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -2028,6 +2040,7 @@ __all__ = [
     "overlay_dirty_entry",
     "pending_row",
     "read_complete_events",
+    "read_complete_log",
     "read_entry",
     "read_events",
     "read_index",

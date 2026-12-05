@@ -27,6 +27,7 @@ import pytest
 
 from local_operator.asks import admission, delivery, render, store
 from local_operator.asks.queue import AskQueue
+from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.session.attached import AttachedSession
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.types import (
@@ -398,10 +399,16 @@ _PIXEL = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["secret", "bridge-card", "images", "old-owner"])
-async def test_ineligible_submissions_keep_the_live_path_and_hold_nothing(
+async def test_ineligible_submissions_hold_nothing_and_never_reach_a_live_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """A secret, a signed card, pictures, or an owner that cannot take the lock."""
+    """A secret, a signed card, or an owner that cannot take the lock, WITH an id.
+
+    The exactly-once door cannot save these, and a silent live call would leave
+    an ambiguous lost response unsafe to resend: typed 409
+    ``ask_answer_live_only`` BEFORE any live write, so the client can retry once
+    without the id. Pictures never enter the hold and keep the live path.
+    """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     spy = _LiveSpy(monkeypatch)
     async with _Harness(tmp_path) as harness:
@@ -423,13 +430,18 @@ async def test_ineligible_submissions_keep_the_live_path_and_hold_nothing(
                     _publish(tmp_path, owner, sid, stale=False, lock=False)
                 _queue_ask(tmp_path, sid, questions=[question])
                 result = await _post(harness, **extra)
-                if case == "bridge-card":
-                    # Its own signed door answers (unchanged); the hold never does.
-                    assert result.status_code != 202
-                else:
+                if case == "images":
                     assert result.status_code == 200, result.text
                     assert result.json() == LEGACY_RECEIPT
                     assert len(spy.calls) == 1
+                else:
+                    assert result.status_code == 409, result.text
+                    detail = result.json()["detail"]
+                    assert detail["code"] == "ask_answer_live_only"
+                    # The existing localized envelope, code overridden; not a retryable 503.
+                    assert detail["text"] == _wd.ask_store_busy().envelope()["text"]
+                    assert "retryable" not in detail
+                    assert spy.calls == []  # no live owner write of any kind
                 _nothing_held(harness)
                 assert store.read_entry(tmp_path, sid) is None
                 assert barrier.nudged == [] and barrier.engaged == []
@@ -701,5 +713,128 @@ async def test_r7_an_io_error_reading_the_log_is_503_ask_store_busy_not_500(
             assert faulted.status_code == 503, faulted.text
             detail = faulted.json()["detail"]
             assert detail["code"] == "ask_store_busy" and detail["retryable"] is True
+            assert await _log(harness, "answered") == []
+            assert (await _post(harness)).status_code == 202
+
+
+# ---------------------------------------------------------------------------
+# Round 3: the receipt means a WHOLE ROW is on disk, and a read is not vouched for
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4_a_short_append_with_a_successful_remainder_is_never_a_202(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sibling row lands between a short write and the "remainder": no receipt.
+
+    The old append looped, so the remainder succeeded behind the sibling, both
+    fsyncs passed and the press answered 202 over a log with no intact answer.
+    """
+    import fcntl
+    import os
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    async with _Harness(tmp_path) as harness:
+        _queue_ask(tmp_path, harness.session_id)
+        _queue_ask(tmp_path, harness.session_id, ask_id="a-0002")
+        log = store.asks_log_path(store.session_dir(tmp_path, harness.session_id))
+        real_write = os.write
+        inode = log.stat().st_ino
+        appends = [0]
+        sibling = (
+            json.dumps(
+                {"v": 1, "kind": "context", "ask_id": "a-0002", "at": store.now_ms()},
+                separators=(",", ":"),
+            ).encode()
+            + b"\n"
+        )
+
+        def _write(fd: int, data: Any) -> int:
+            if not (os.fstat(fd).st_ino == inode and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND):
+                return real_write(fd, data)
+            appends[0] += 1
+            if appends[0] > 1:
+                return real_write(fd, data)  # the remainder a retry loop would land
+            landed = real_write(fd, bytes(data)[:40])
+            other = os.open(log, os.O_WRONLY | os.O_APPEND)
+            try:
+                real_write(other, sibling)
+            finally:
+                os.close(other)
+            return landed
+
+        async with _held_barrier(harness, release=True):
+            monkeypatch.setattr(os, "write", _write)
+            result = await _post(harness)
+            monkeypatch.setattr(os, "write", real_write)
+        assert result.status_code == 503, result.text
+        assert result.json()["detail"]["code"] == "ask_store_busy"
+        assert appends[0] == 1  # one write: the short result was not completed
+        assert b'"kind":"answered"' not in log.read_bytes().replace(b" ", b"")[-len(sibling) :]
+        assert await _log(harness, "answered") == []
+
+
+@pytest.mark.asyncio
+async def test_r3a_an_enqueue_during_publication_is_in_the_very_next_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    async with _Harness(tmp_path) as harness:
+        _queue_ask(tmp_path, harness.session_id)
+        real_refold = store.refold_rows
+        landed = [False]
+
+        def _refold_then_enqueue(*args: Any, **kwargs: Any) -> Any:
+            rows = real_refold(*args, **kwargs)
+            if not landed[0]:
+                landed[0] = True
+                _queue_ask(tmp_path, harness.session_id, ask_id="a-late")  # outside the lock
+            return rows
+
+        async with _held_barrier(harness, release=True):
+            monkeypatch.setattr(store, "refold_rows", _refold_then_enqueue)
+            result = await _post(harness)
+            monkeypatch.setattr(store, "refold_rows", real_refold)
+            assert result.status_code == 202, result.text
+            # Immediately, before any owner refresh: both asks, the late one open.
+            assert (await _listed(harness))["status"] == "answered"
+            assert (await _listed(harness, "a-late"))["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_r7_a_stat_error_is_503_not_a_409_that_the_ask_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Path.exists`` turns EIO into "absent" on Python 3.14; the route must not."""
+    import os
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    async with _Harness(tmp_path) as harness:
+        async with _held_barrier(harness, release=True):
+            _queue_ask(tmp_path, harness.session_id)
+            real_os = os
+
+            class _FaultingOs:
+                """``admission``'s view of ``os``: only ITS stat of the log faults.
+
+                Replacing ``os.stat`` itself would also break the identity test
+                ``os.stat in os.supports_dir_fd`` that the Guard seal check
+                makes, and the route would answer 409 sealed before admission.
+                """
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(real_os, name)
+
+                def stat(self, path: Any, *args: Any, **kwargs: Any) -> Any:
+                    if Path(path).name == store.ASKS_LOG_NAME:
+                        raise OSError(5, "synthetic EIO on stat asks.jsonl")
+                    return real_os.stat(path, *args, **kwargs)
+
+            monkeypatch.setattr(admission, "os", _FaultingOs())
+            faulted = await _post(harness)
+            monkeypatch.setattr(admission, "os", real_os)
+            assert faulted.status_code == 503, faulted.text
+            assert faulted.json()["detail"]["code"] == "ask_store_busy"
             assert await _log(harness, "answered") == []
             assert (await _post(harness)).status_code == 202

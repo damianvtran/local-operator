@@ -33,6 +33,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -108,21 +109,27 @@ def settlement_lock(session_directory: Path | str) -> Iterator[None]:
     raise SettlementBusy(f"ask settlement lock contended in {session_directory}")
 
 
+def encode_row(event: Mapping[str, Any]) -> bytes:
+    """The exact bytes :func:`append_settled` writes for ``event``."""
+    return json.dumps(dict(event), separators=(",", ":"), sort_keys=True).encode() + b"\n"
+
+
 def append_settled(session_directory: Path | str, event: Mapping[str, Any]) -> bool:
     """Append one terminal row, WHOLE and SYNCED. True only when both held.
 
     ``store.append_event`` returns after a single unchecked ``write`` — fine for
     an owner that still holds the answer in memory, not for a receipt that
-    promises "saved". A short write is completed rather than abandoned (a torn
-    line would glue itself to the next writer's row); if the write still fails
-    part-way, the fragment is neutralised in place
+    promises "saved". The row goes in ONE ``write``, checked in full: a short
+    result is never completed with a second write (another appender could land
+    between the halves), it is reported as False, and the fragment this call
+    PROVABLY owns is neutralised in place
     (:func:`_neutralise_partial_append`, never truncated). Any failure is
     reported as False and the caller treats the write as unconfirmed.
 
     Call with :func:`settlement_lock` held.
     """
     directory = Path(session_directory)
-    payload = json.dumps(dict(event), separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    payload = encode_row(event)
     try:
         directory.mkdir(parents=True, exist_ok=True)
         fd = os.open(store.asks_log_path(directory), store.append_flags(), 0o600)
@@ -138,35 +145,39 @@ def append_settled(session_directory: Path | str, event: Mapping[str, Any]) -> b
         with store._NonBlockingLock(fd):  # noqa: SLF001
             info = os.fstat(fd)
             start = info.st_size
-            written_total = 0
-            # OWNERSHIP PROOF, kept per write: the file is append-only, so after
-            # OUR write returns, ``size == start + written_total`` holds only if
-            # nothing else was appended since the size was read — no foreign row
-            # ahead of the fragment (one that could even share its first bytes)
-            # and none between two of our own writes. Any other size, or a
-            # failed ``fstat``, means ownership of the bytes is not PROVEN and
-            # the fragment is never touched.
-            proven = True
-            try:
-                view = memoryview(payload)
-                while view:
-                    written = os.write(fd, view)
-                    if written <= 0:
-                        raise OSError("ask-log append wrote nothing")
-                    written_total += written
-                    view = view[written:]
-                    if proven:
-                        try:
-                            proven = os.fstat(fd).st_size == start + written_total
-                        except OSError:
-                            proven = False
-                os.fsync(fd)
-            except OSError:
-                if proven and 0 < written_total < len(payload):
+            # ONE WRITE, CHECKED IN FULL. ``O_APPEND`` makes a single ``write``
+            # land at the end atomically, so a full return is a whole row at a
+            # single offset. A SHORT return is not retried: the remainder would
+            # be a SECOND append, and any row another writer appended in
+            # between (``store.append_event`` falls through to an unlocked
+            # append when its flock times out) would sit between our two halves
+            # — both would "succeed" and the log would hold neither row intact.
+            # Short is therefore an UNCONFIRMED storage error, never an ACK, and
+            # the replay of the same ``submission_id`` repairs it.
+            #
+            # (The append-only, ``O_APPEND`` assumption holds on POSIX. On
+            # Windows ``O_APPEND`` has no atomic-seek guarantee across handles;
+            # that is as honest as the rest of this log's writers, and a short
+            # result still never acknowledges.)
+            #
+            # OWNERSHIP PROOF: the file is append-only, so right after OUR write
+            # ``size == start + written`` holds only if nothing else was
+            # appended since the size was read — no foreign row ahead of the
+            # fragment (one that could even share its first bytes). Any other
+            # size, or a failed ``fstat``, means ownership of the bytes is not
+            # PROVEN and the fragment is never touched.
+            written = os.write(fd, payload)
+            if written != len(payload):
+                try:
+                    proven = os.fstat(fd).st_size == start + written
+                except OSError:
+                    proven = False
+                if proven and written > 0:
                     _neutralise_partial_append(
-                        directory, (info.st_dev, info.st_ino), start, payload[:written_total]
+                        directory, (info.st_dev, info.st_ino), start, payload[:written]
                     )
-                raise
+                raise OSError(f"ask-log append was short ({written} of {len(payload)} bytes)")
+            os.fsync(fd)
         return True
     except OSError:
         logger.warning("ask-log settled append failed in %s", directory, exc_info=True)
@@ -613,8 +624,18 @@ def publish_ask_row(
     session_id: str,
     events: Sequence[Mapping[str, Any]],
     now: int,
+    *,
+    folded_size: int | None = None,
 ) -> None:
     """Publish the committed fold into the index. Lock held by the caller.
+
+    ``folded_size`` is the byte length of the log that ``events`` was folded
+    from. The entry is signed only when the log STILL has exactly that size
+    (the log is append-only, so equal size is equal bytes, and the signature is
+    taken from the same ``stat``): a writer outside the settlement lock
+    (enqueue, context) that appended after the read leaves the entry unsigned,
+    which every reader treats as dirty and re-folds. Signing a fresh stat of a
+    log this fold did not see would vouch for rows it never contained.
 
     The cold publisher has no transcript, so it must not call
     ``AskQueue(None)._refresh()``, which would compute every sibling's
@@ -642,12 +663,15 @@ def publish_ask_row(
         by_id = {str(row["ask_id"]): row for row in folded}
         rows = [by_id.pop(str(row.get("ask_id")), dict(row)) for row in prior]
         rows.extend(by_id.values())
+        signature = store.log_signature(directory)
+        if folded_size is None or signature is None or signature[0] != folded_size:
+            signature = None
         store.write_entry(
             config_dir,
             session_id,
             cwd=str((entry or {}).get("cwd") or ""),
             asks=rows,
-            log_signature=store.log_signature(directory),
+            log_signature=signature,
         )
         if store._DIR_CACHE is not None:  # noqa: SLF001
             store._DIR_CACHE.invalidate(store.entry_path(config_dir, session_id))  # noqa: SLF001
@@ -720,11 +744,22 @@ def hold_first_answer(
     """
     root = Path(config_dir)
     directory = store.session_dir(root, session_id)
-    if store.delivery_hint_path(root, session_id) is None or not directory.is_dir():
+    if store.delivery_hint_path(root, session_id) is None:
         return Hold("refused", error=render.refusal_copy(None))
+    # ``Path.is_dir`` / ``Path.exists`` read EVERY stat error as "absent" on
+    # Python 3.14, which would tell the client its ask is gone on a retryable
+    # EIO. Only "not found" is absence; any other error is a storage fault.
+    try:
+        if not stat.S_ISDIR(os.stat(directory).st_mode):
+            return Hold("refused", error=render.refusal_copy(None))
+    except (FileNotFoundError, NotADirectoryError):
+        return Hold("refused", error=render.refusal_copy(None))
+    except OSError as error:
+        raise SettlementStorageError(str(error)) from error
     now = now_ms if now_ms is not None else store.now_ms()
 
     delivered_proof: list[bool] = []
+    folded_bytes: list[int] = []  # [event count, byte length] of the last read
 
     def find() -> tuple[Mapping[str, Any] | None, Sequence[Mapping[str, Any]]]:
         # A read or stat ERROR is the same storage fault as an unreadable log:
@@ -737,13 +772,20 @@ def hold_first_answer(
             raise SettlementStorageError(str(error)) from error
 
     def _find() -> tuple[Mapping[str, Any] | None, Sequence[Mapping[str, Any]]]:
-        if not store.asks_log_path(directory).exists():
+        try:
+            os.stat(store.asks_log_path(directory))
+        except FileNotFoundError:
+            folded_bytes[:] = []
             return None, []
         # STRICT: an unreadable or torn log is a storage fault, never an
         # ``open`` ask to save against and never "no such ask".
-        events = store.read_complete_events(directory)
-        if events is None:
+        log = store.read_complete_log(directory)
+        if log is None:
             raise SettlementStorageError("the ask log is not completely readable")
+        events, read_bytes = log
+        # The byte length of what this fold is built from, so the publication
+        # can sign exactly that (see ``publish``).
+        folded_bytes[:] = [len(events), read_bytes]
         entry = store.read_entry(root, session_id)
         prior = {
             str(row.get("ask_id")): row for row in store._entry_asks(entry or {})
@@ -761,7 +803,16 @@ def hold_first_answer(
         return record, events
 
     def publish(events: Sequence[Mapping[str, Any]]) -> None:
-        publish_ask_row(root, session_id, events, now)
+        # The bytes ``events`` stand for: what was read, plus our own row when
+        # this publication follows our append. Anything else is unidentified.
+        size: int | None = None
+        if len(folded_bytes) == 2:
+            extra = len(events) - folded_bytes[0]
+            if extra == 0:
+                size = folded_bytes[1]
+            elif extra == 1:
+                size = folded_bytes[1] + len(encode_row(events[-1]))
+        publish_ask_row(root, session_id, events, now, folded_size=size)
 
     def before_append() -> None:
         install_hint(root, session_id)

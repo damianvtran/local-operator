@@ -1217,6 +1217,9 @@ def test_r3b_the_hint_outlives_a_failed_owner_index_write_until_it_lands(
     assert _hold(tmp_path, ask_id).outcome == "delivered"
 
 
+_REAL_WRITE = os.write
+
+
 class _ShortWrite:
     """``os.write`` that lands ``first`` bytes of the log's row, then ENOSPC."""
 
@@ -1336,9 +1339,19 @@ def test_r4_a_foreign_row_behind_the_fragment_is_never_lost(
     ask_id = _ask(tmp_path)
     log = store.asks_log_path(store.session_dir(tmp_path, SID))
     row = _foreign_row("a-foreign")
-    monkeypatch.setattr(
-        admission.os, "write", _ShortWriteBeside(log.stat().st_ino, 40, log, row, "after")
-    )
+    monkeypatch.setattr(admission.os, "write", _ShortWrite(log.stat().st_ino, 40))
+    real_repair = admission._neutralise_partial_append
+
+    def _foreign_lands_then_repair(*args: Any, **kwargs: Any) -> None:
+        # After our write was checked and proven ours, before the repair runs.
+        fd = os.open(log, os.O_WRONLY | os.O_APPEND)
+        try:
+            assert _REAL_WRITE(fd, row) == len(row)
+        finally:
+            os.close(fd)
+        real_repair(*args, **kwargs)
+
+    monkeypatch.setattr(admission, "_neutralise_partial_append", _foreign_lands_then_repair)
     with pytest.raises(admission.SettlementStorageError):
         _hold(tmp_path, ask_id)
     monkeypatch.undo()
@@ -1399,6 +1412,60 @@ def test_r4_a_foreign_row_interleaved_with_our_write_is_never_modified(
     assert fragment.startswith(b'{"answers"') and b"  " not in fragment  # not blanked
 
 
+class _RemainderSucceeds:
+    """First append lands ``first`` bytes, a sibling row lands, any later write SUCCEEDS.
+
+    Models the reviewer's repro: a loop that "completes" the row would write the
+    remainder after the sibling and acknowledge two fragments that are not a row.
+    """
+
+    def __init__(self, inode: int, first: int, path: Path, row: bytes) -> None:
+        self.inode, self.first, self.path, self.row = inode, first, path, row
+        self.append_calls = 0
+
+    def __call__(self, fd: int, data: Any) -> int:
+        import fcntl
+
+        ours = os.fstat(fd).st_ino == self.inode and bool(
+            fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND
+        )
+        if not ours:
+            return _REAL_WRITE(fd, data)
+        self.append_calls += 1
+        if self.append_calls > 1:
+            return _REAL_WRITE(fd, data)  # the "successful remainder" a loop would write
+        landed = _REAL_WRITE(fd, bytes(data)[: self.first])
+        other = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            assert _REAL_WRITE(other, self.row) == len(self.row)
+        finally:
+            os.close(other)
+        return landed
+
+
+def test_r4_a_short_write_is_unconfirmed_and_never_completed_by_a_second_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask_id = _ask(tmp_path)
+    other = _ask(tmp_path, text="second?")
+    log = store.asks_log_path(store.session_dir(tmp_path, SID))
+    row = _foreign_row("a-foreign")
+    before = log.read_bytes()
+    spy = _RemainderSucceeds(log.stat().st_ino, 40, log, row)
+    monkeypatch.setattr(admission.os, "write", spy)
+    with pytest.raises(admission.SettlementStorageError):  # NOT a receipt
+        _hold(tmp_path, ask_id)
+    monkeypatch.undo()
+    assert spy.append_calls == 1  # no second write, so no "successful remainder"
+    raw = log.read_bytes()
+    assert raw[: len(before)] == before and raw.endswith(row)
+    assert len(raw) == len(before) + 40 + len(row)  # exactly the fragment and the row
+    assert not any(e.get("kind") == "answered" for e in _events(tmp_path))
+    # Unproven (the sibling landed before our proof): still refused, loudly.
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, other, submission_id=OTHER_SUBMISSION)
+
+
 def test_r4_a_replaced_log_file_is_never_written_through(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1453,10 +1520,37 @@ def test_r7_a_log_read_error_is_a_retryable_storage_fault_not_a_crash(
     def _boom(directory: Any) -> Any:
         raise OSError(5, "synthetic EIO reading asks.jsonl")
 
-    monkeypatch.setattr(store, "read_complete_events", _boom)
+    monkeypatch.setattr(store, "read_complete_log", _boom)
     with pytest.raises(admission.SettlementStorageError):
         _hold(tmp_path, ask_id)
     assert not store.has_delivery_hint(tmp_path, SID)
+
+
+@pytest.mark.parametrize("target", ["asks.jsonl", "session-dir"])
+def test_r7_a_stat_error_is_a_storage_fault_never_a_missing_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """``Path.exists``/``is_dir`` read EVERY stat error as "absent" on Python 3.14.
+
+    Same injected ``os.stat`` EIO on whichever interpreter runs this: only
+    "not found" may mean the ask is gone; EIO must be the retryable fault.
+    """
+    ask_id = _ask(tmp_path)
+    directory = store.session_dir(tmp_path, SID)
+    victim = store.asks_log_path(directory) if target == "asks.jsonl" else directory
+    real_stat = os.stat
+
+    def _stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(path, (str, os.PathLike)) and Path(path) == victim:
+            raise OSError(5, "synthetic EIO on stat")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", _stat)
+    with pytest.raises(admission.SettlementStorageError):
+        _hold(tmp_path, ask_id)
+    monkeypatch.setattr(os, "stat", real_stat)
+    assert _events(tmp_path, store.EVENT_ANSWERED) == []
+    assert _hold(tmp_path, ask_id).outcome == "held"  # recovered: the ask was never "gone"
 
 
 def test_r8_a_delivered_replay_does_not_rearm_delivery(tmp_path: Path) -> None:
@@ -1513,3 +1607,62 @@ def test_r5_no_durable_cwd_is_still_never_guessed(tmp_path: Path) -> None:
 
     asyncio.run(_go())
     assert spy.engaged == [] and store.has_delivery_hint(tmp_path, SID)
+
+
+def test_r3a_a_concurrent_enqueue_is_never_vouched_for_by_the_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An enqueue (it takes no settlement lock) lands between the fold and the write.
+
+    The entry used to be signed with a FRESH stat of the log, so it claimed to
+    include a row it never folded and the overlay trusted it: the new ask was
+    missing from the very next read.
+    """
+    first = _ask(tmp_path, text="first?")
+    real_refold = store.refold_rows
+    late: list[str] = []
+
+    def _refold_then_enqueue(*args: Any, **kwargs: Any) -> Any:
+        rows = real_refold(*args, **kwargs)
+        if not late:
+            late.append(_ask(tmp_path, text="late?"))  # a real AskQueue.enqueue
+        return rows
+
+    monkeypatch.setattr(store, "refold_rows", _refold_then_enqueue)
+    assert _hold(tmp_path, first).outcome == "held"
+    monkeypatch.setattr(store, "refold_rows", real_refold)
+
+    directory = store.session_dir(tmp_path, SID)
+    entry = store.read_entry(tmp_path, SID)
+    assert entry is not None and entry.get("log_signature") != store.log_signature(directory)
+    # The IMMEDIATE read, before any owner refresh: the late ask is there.
+    # (The overlay itself: the display filter would hide a BASE-era ask by the
+    # real clock, which is not what this asserts.)
+    overlaid = store.overlay_dirty_entry(tmp_path, SID, entry)
+    assert overlaid is not None
+    rows = {row["ask_id"]: row for row in overlaid["asks"]}
+    assert late[0] in rows and rows[first]["status"] == store.STATUS_ANSWERED
+
+
+def test_r3a_the_next_publisher_signs_what_it_folded_and_includes_the_late_ask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _ask(tmp_path, text="first?")
+    second = _ask(tmp_path, text="second?")
+    real_refold = store.refold_rows
+    late: list[str] = []
+
+    def _refold_then_enqueue(*args: Any, **kwargs: Any) -> Any:
+        rows = real_refold(*args, **kwargs)
+        if not late:
+            late.append(_ask(tmp_path, text="late?"))
+        return rows
+
+    monkeypatch.setattr(store, "refold_rows", _refold_then_enqueue)
+    assert _hold(tmp_path, first).outcome == "held"
+    monkeypatch.setattr(store, "refold_rows", real_refold)
+    assert _hold(tmp_path, second, submission_id=OTHER_SUBMISSION).outcome == "held"
+    directory = store.session_dir(tmp_path, SID)
+    entry = store.read_entry(tmp_path, SID)
+    assert entry is not None and entry["log_signature"] == store.log_signature(directory)
+    assert {row["ask_id"] for row in entry["asks"]} >= {first, second, late[0]}
