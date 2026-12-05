@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "wire.team_integrations",
-  "history_sha256": "065291f7f114b62ee3b45ef2e32586ccb8397670dab1cdf6192064ae73715712",
+  "history_sha256": "79076100ce9f1740a272ec1231aa5480abcbd7f459fdfd656001f274828a9f1b",
   "entries": [
     {
       "locale": "zh-CN",
@@ -77,6 +77,35 @@
       },
       "status": "passed",
       "note": "Independent audit of new key scope.chat_history: accurate, 只读/不能发布 keeps consent meaning; full-width （；） per guide; 频道/发布 match namespace terms; verb-first like siblings. No findings."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "wire.team_integrations",
+      "source_sha256": "43ea06d95e087d4a4de54f4c80b9b90c1791c69b4933ed12cd9333f6f076d0bf",
+      "target_sha256": "d30e4e3566be72c3c18931a7233f69a36dff7361370ba5238198766e3ca03994",
+      "context_sha256": "d23d1db22bd75ca4d5682073aaebbd9e453b6e31cfb0d1d72ca61d169657506b",
+      "translator": {
+        "agent": null,
+        "model": null,
+        "date": "2026-12-05",
+        "provenance": "Translated in commit 7b45c02e660f908d3e295b7347a488b2710ff380 (feat/integrations-hook-control, 2026-12-05); translator subagent session and model were not named in the commit message or audit brief and are not fabricated here. The independent auditor did not author any catalogue bytes."
+      },
+      "auditor": {
+        "agent": "reviewer (lopdev, acting as independent i18n auditor; fresh context, wrote no catalogue bytes)",
+        "session": "e247040b0eaf",
+        "model": "google-vertex/gemini-4-neon",
+        "fallback": "none observed in this session",
+        "date": "2026-12-05",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "minor": 0,
+        "nit": 0,
+        "independent_from_translator": true
+      },
+      "status": "passed",
+      "keys_audited": 24,
+      "note": "Independent i18n audit of wire.team_integrations at 7b45c02e660f908d3e295b7347a488b2710ff380 (1 new key: wire.team_integrations.ask.enable_hook.question; 23 prior keys verified byte-identical to base 6c6a69162e7f). Semantic fidelity verified: '要开启{source}自动化“{hook_name}”（用于“{app_name}”，{org_name}）吗？' accurately conveys turning on the named automation for the app/org with '用于' clearly distinguishing automation vs app, matches sibling '要…吗？' question frame (no '请' on question heading per zh-CN.md) and corpus '开启' / sibling '自动化', uses Mainland quotes “ ”, full-width （，）？, and no spaces around CJK-adjacent Latin run {source} per zh-CN.md, preserves all 4 ICU placeholders ({source}, {hook_name}, {app_name}, {org_name}) with sample render verified, is NFC-normalized with 0 bidi controls. 0 BLOCKER, 0 MAJOR, 0 MINOR, 0 NIT. No rendered UI frame or native-speaker review claimed."
     }
   ]
 }
