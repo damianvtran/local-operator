@@ -152,3 +152,146 @@ exit 0
     assert "--reinstall --refresh --no-cache" in uv_calls[2]
     check_calls = (state / "check_calls.log").read_text(encoding="utf-8").splitlines()
     assert len(check_calls) == 2
+
+
+def test_install_sh_rescues_broken_cli_version_startup_with_stub_tools(tmp_path: Path) -> None:
+    """When `lop --version` crashes on cached deps, Step 3 rescues once before failing."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+
+    stub_uv = bin_dir / "uv"
+    stub_uv.write_text(
+        f"""#!/bin/sh
+set -eu
+if [ "$1" = "tool" ] && [ "$2" = "dir" ]; then
+    printf '%s\\n' "{bin_dir}"
+    exit 0
+fi
+printf '%s\\n' "$*" >> "{state}/uv_calls.log"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub_uv.chmod(0o755)
+
+    stub_lop = bin_dir / "lop"
+    stub_lop.write_text(
+        f"""#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+    printf 'version\\n' >> "{state}/ver_calls.log"
+    COUNT=$(wc -l < "{state}/ver_calls.log" | tr -d ' ')
+    if [ "$COUNT" -eq 1 ]; then
+        printf 'Traceback (most recent call last):\\n' >&2
+        printf 'ImportError: cannot import name ProxyLoggerProvider\\n' >&2
+        exit 1
+    fi
+    printf '0.117.14\\n'
+    exit 0
+fi
+if [ "${{1:-}}" = "install" ] && [ "${{2:-}}" = "check" ]; then
+    exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub_lop.chmod(0o755)
+
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "NO_COLOR": "1",
+    }
+    result = subprocess.run(
+        ["sh", str(SH)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr + "\n" + result.stdout
+    uv_calls = (state / "uv_calls.log").read_text(encoding="utf-8").splitlines()
+    assert len(uv_calls) == 2, uv_calls
+    assert "--reinstall --refresh --no-cache" not in uv_calls[0]
+    assert "--reinstall --refresh --no-cache" in uv_calls[1]
+    ver_calls = (state / "ver_calls.log").read_text(encoding="utf-8").splitlines()
+    assert len(ver_calls) == 2
+    assert "0.117.14" in result.stdout
+
+
+def test_install_sh_preserves_multiline_install_check_diagnostics_on_persistent_failure(
+    tmp_path: Path,
+) -> None:
+    """Persistent `lop install check` failure prints conflict/HTTP 500 lines, not just the hint."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    stub_uv = bin_dir / "uv"
+    stub_uv.write_text(
+        f"""#!/bin/sh
+set -eu
+if [ "$1" = "tool" ] && [ "$2" = "dir" ]; then
+    printf '%s\\n' "{bin_dir}"
+    exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub_uv.chmod(0o755)
+
+    stub_lop = bin_dir / "lop"
+    stub_lop.write_text(
+        """#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+    printf '0.117.14\\n'
+    exit 0
+fi
+if [ "${1:-}" = "install" ] && [ "${2:-}" = "check" ]; then
+    if [ "${3:-}" = "--help" ]; then
+        exit 0
+    fi
+    printf 'status:          unhealthy\\n'
+    printf 'dependencies:    1 issue(s)\\n'
+    printf '  - local-operator 0.117.14 requires %s\\n' \\
+        'opentelemetry-api>=1.28.0,!=1.46.0, but 1.46.0 is installed'
+    printf 'server /health:  failed (HTTP 500)\\n'
+    printf 'runtime error:   GET /health returned HTTP 500: TypeError: get_logger\\n'
+    printf 'run `lop install repair` to reinstall dependencies cleanly\\n'
+    exit 1
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    stub_lop.chmod(0o755)
+
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "NO_COLOR": "1",
+    }
+    result = subprocess.run(
+        ["sh", str(SH)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "opentelemetry-api>=1.28.0,!=1.46.0" in result.stderr, result.stderr
+    assert "GET /health returned HTTP 500: TypeError: get_logger" in result.stderr, result.stderr
+    assert "Install failed: install health check failed" in result.stderr, result.stderr
+
+
+def test_install_ps1_rescues_version_and_preserves_multiline_check_diagnostics() -> None:
+    """Windows twin matches install.sh: rescue `--version` and preserve multi-line diagnostics."""
+    text = PS1.read_text(encoding="ascii")
+    assert "Write-Diagnostics" in text
+    assert "CLI startup check failed; retrying with fresh dependency resolution" in text
+    assert "Install health check diagnostics:" in text
+    assert "$CheckOut | Select-Object -Last 1" not in text

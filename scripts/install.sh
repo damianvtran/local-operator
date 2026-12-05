@@ -63,6 +63,13 @@ fail() {
     exit 1
 }
 
+# Print up to 20 non-empty diagnostic lines to stderr so persistent startup or
+# health-check failures preserve dependency conflicts and HTTP 500 tracebacks
+# rather than slicing away everything except a trailing hint line.
+print_diagnostics() {
+    printf '%s\n' "$1" | awk '{ sub(/\r$/, "") } NF { n++; if (n <= 20) print "  " $0 }' >&2
+}
+
 # find_python: a 3.12+ (or $PYTHON_VERSION-honouring) interpreter already on
 # this machine, or nothing.
 #
@@ -160,9 +167,19 @@ LOP="$BIN_DIR/lop"
 # because a pipeline's status is its LAST command's and `tail` always succeeds —
 # a `lop` present but crashing on start printed "✓ Local Operator  installed"
 # with an empty version, which is exactly the failure this step exists for
-# (review round 1, R-4).
+# (review round 1, R-4). If `lop --version` crashes on broken cached CLI deps,
+# run one bounded fresh-resolution rescue reinstall before failing.
+RESCUED_STEP3=0
 if ! VERSION_OUT="$("$LOP" --version 2>&1)"; then
-    fail "lop is installed but did not start: $(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
+    printf 'CLI startup check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...\n' >&2
+    "$UV" tool install --upgrade --reinstall --refresh --no-cache --quiet --python "$INSTALL_PYTHON" "$PACKAGE" \
+        || fail "uv rescue reinstall failed for ${PACKAGE}"
+    RESCUED_STEP3=1
+    if ! VERSION_OUT="$("$LOP" --version 2>&1)"; then
+        printf '%sCLI startup diagnostics:%s\n' "$RED" "$RESET" >&2
+        print_diagnostics "$VERSION_OUT"
+        fail "lop is installed but did not start"
+    fi
 fi
 VERSION="$(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
 [ -n "$VERSION" ] || fail "lop started but printed no version"
@@ -172,15 +189,24 @@ VERSION="$(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
 # bounded full-refresh rescue reinstall and re-check before failing.
 if "$LOP" install check --help >/dev/null 2>&1; then
     if ! CHECK_OUT="$("$LOP" install check 2>&1)"; then
-        printf 'Health check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...\n' >&2
-        "$UV" tool install --upgrade --reinstall --refresh --no-cache --quiet --python "$INSTALL_PYTHON" "$PACKAGE" \
-            || fail "uv rescue reinstall failed for ${PACKAGE}"
-        if ! CHECK_OUT="$("$LOP" install check 2>&1)"; then
-            fail "install health check failed: $(printf '%s\n' "$CHECK_OUT" | tail -n 1)"
-        fi
-        if VERSION_OUT="$("$LOP" --version 2>&1)"; then
-            RESCUED_VERSION="$(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
-            [ -n "$RESCUED_VERSION" ] && VERSION="$RESCUED_VERSION"
+        if [ "$RESCUED_STEP3" -eq 0 ]; then
+            printf 'Health check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...\n' >&2
+            "$UV" tool install --upgrade --reinstall --refresh --no-cache --quiet --python "$INSTALL_PYTHON" "$PACKAGE" \
+                || fail "uv rescue reinstall failed for ${PACKAGE}"
+            RESCUED_STEP3=1
+            if ! CHECK_OUT="$("$LOP" install check 2>&1)"; then
+                printf '%sInstall health check diagnostics:%s\n' "$RED" "$RESET" >&2
+                print_diagnostics "$CHECK_OUT"
+                fail "install health check failed"
+            fi
+            if VERSION_OUT="$("$LOP" --version 2>&1)"; then
+                RESCUED_VERSION="$(printf '%s\n' "$VERSION_OUT" | tail -n 1)"
+                [ -n "$RESCUED_VERSION" ] && VERSION="$RESCUED_VERSION"
+            fi
+        else
+            printf '%sInstall health check diagnostics:%s\n' "$RED" "$RESET" >&2
+            print_diagnostics "$CHECK_OUT"
+            fail "install health check failed"
         fi
     fi
 fi

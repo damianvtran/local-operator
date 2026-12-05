@@ -512,6 +512,12 @@ _AMBIENT_VARS = (
     # expects), and the watchdog writes it to the environ it is given, so it is
     # scrubbed rather than ``_HARMLESS``.
     "LOP_SERVE_WATCHDOG_RESTARTS",
+    # FastAPI native OpenTelemetry auto-configuration opt-in
+    # (``server/app.py._default_fastapi_telemetry_kwargs``). An ESCAPE HATCH
+    # that waives the default telemetry-disable guard; an inherited truthy value
+    # would re-enable FastAPI's auto-configuration across tests, so scrub it and
+    # let opt-in cells set it explicitly via ``monkeypatch``.
+    "FASTAPI_OTEL_AUTO_CONFIGURE",
     "LOP_MOBILE_CHILD_CWD",
     "LOP_MOBILE_PASSWORD",
     # The calling cmux workspace/surface. A headless fork e2e test inherited

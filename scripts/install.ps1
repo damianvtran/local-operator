@@ -45,6 +45,13 @@ function Stop-Install([string]$Message) {
     exit 1
 }
 
+function Write-Diagnostics($Output) {
+    $lines = @($Output | ForEach-Object { "$_" } | Where-Object { $_.Trim() -ne '' } | Select-Object -First 20)
+    foreach ($line in $lines) {
+        Write-Host ("  {0}" -f $line) -ForegroundColor Red
+    }
+}
+
 function Find-Uv {
     $onPath = Get-Command uv -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
@@ -88,30 +95,62 @@ Write-Step 3 'Checking it works' '5 s'
 $BinDir = (& $Uv tool dir --bin).Trim()
 $Lop = Join-Path $BinDir 'lop.exe'
 if (-not (Test-Path $Lop)) { Stop-Install "the install finished but $Lop is missing" }
-$Version = (& $Lop --version | Select-Object -Last 1)
-if ($LASTEXITCODE -ne 0) { Stop-Install 'lop is installed but did not start' }
 
+$RescuedStep3 = $false
 $PrevErrorAction = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
+
+$VersionOut = (& $Lop --version 2>&1)
+if ($LASTEXITCODE -ne 0) {
+    Write-Host 'CLI startup check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...' -ForegroundColor Yellow
+    & $Uv tool install --upgrade --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
+    if ($LASTEXITCODE -ne 0) {
+        $ErrorActionPreference = $PrevErrorAction
+        Stop-Install "uv rescue reinstall failed for $Package"
+    }
+    $RescuedStep3 = $true
+    $VersionOut = (& $Lop --version 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        $ErrorActionPreference = $PrevErrorAction
+        Write-Host 'CLI startup diagnostics:' -ForegroundColor Red
+        Write-Diagnostics $VersionOut
+        Stop-Install 'lop is installed but did not start'
+    }
+}
+$Version = ($VersionOut | ForEach-Object { "$_" } | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 1)
+if (-not $Version) {
+    $ErrorActionPreference = $PrevErrorAction
+    Stop-Install 'lop started but printed no version'
+}
+
 & $Lop install check --help *> $null
 $HasInstallCheck = ($LASTEXITCODE -eq 0)
 if ($HasInstallCheck) {
     $CheckOut = (& $Lop install check 2>&1)
     if ($LASTEXITCODE -ne 0) {
-        Write-Host 'Health check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...' -ForegroundColor Yellow
-        & $Uv tool install --upgrade --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
-        if ($LASTEXITCODE -ne 0) {
+        if (-not $RescuedStep3) {
+            Write-Host 'Health check failed; retrying with fresh dependency resolution (--reinstall --refresh --no-cache)...' -ForegroundColor Yellow
+            & $Uv tool install --upgrade --reinstall --refresh --no-cache --quiet --python $PythonVersion $Package
+            if ($LASTEXITCODE -ne 0) {
+                $ErrorActionPreference = $PrevErrorAction
+                Stop-Install "uv rescue reinstall failed for $Package"
+            }
+            $RescuedStep3 = $true
+            $CheckOut = (& $Lop install check 2>&1)
+            if ($LASTEXITCODE -ne 0) {
+                $ErrorActionPreference = $PrevErrorAction
+                Write-Host 'Install health check diagnostics:' -ForegroundColor Red
+                Write-Diagnostics $CheckOut
+                Stop-Install 'install health check failed'
+            }
+            $RescuedVersion = (& $Lop --version 2>&1 | ForEach-Object { "$_" } | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 1)
+            if ($LASTEXITCODE -eq 0 -and $RescuedVersion) { $Version = $RescuedVersion }
+        } else {
             $ErrorActionPreference = $PrevErrorAction
-            Stop-Install "uv rescue reinstall failed for $Package"
+            Write-Host 'Install health check diagnostics:' -ForegroundColor Red
+            Write-Diagnostics $CheckOut
+            Stop-Install 'install health check failed'
         }
-        $CheckOut = (& $Lop install check 2>&1)
-        if ($LASTEXITCODE -ne 0) {
-            $ErrorActionPreference = $PrevErrorAction
-            $LastLine = ($CheckOut | Select-Object -Last 1)
-            Stop-Install "install health check failed: $LastLine"
-        }
-        $RescuedVersion = (& $Lop --version | Select-Object -Last 1)
-        if ($LASTEXITCODE -eq 0 -and $RescuedVersion) { $Version = $RescuedVersion }
     }
 }
 $ErrorActionPreference = $PrevErrorAction

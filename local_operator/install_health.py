@@ -86,7 +86,25 @@ from pathlib import Path
 SENTINEL = "__LOP_INSTALL_HEALTH_JSON__:"
 
 
+def _includes_system_site_packages() -> bool:
+    cfg = Path(sys.prefix) / "pyvenv.cfg"
+    if not cfg.is_file():
+        return False
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip().lower() == "include-system-site-packages":
+            return val.strip().lower() == "true"
+    return False
+
+
 def _target_site_dirs() -> list[str]:
+    include_system = _includes_system_site_packages()
     candidates: list[str] = []
     paths = sysconfig.get_paths()
     for key in ("purelib", "platlib"):
@@ -98,9 +116,30 @@ def _target_site_dirs() -> list[str]:
             candidates.append(entry)
     except Exception:
         pass
+    allowed_prefixes: list[Path] = [Path(sys.prefix).resolve()]
+    if include_system:
+        for base in (getattr(sys, "base_prefix", ""), getattr(sys, "base_exec_prefix", "")):
+            if not base:
+                continue
+            try:
+                base_resolved = Path(base).resolve()
+            except OSError:
+                continue
+            if base_resolved not in allowed_prefixes:
+                allowed_prefixes.append(base_resolved)
+            try:
+                for entry in site.getsitepackages([base]):
+                    candidates.append(entry)
+            except Exception:
+                pass
+        for entry in sys.path:
+            if not entry:
+                continue
+            p = Path(entry)
+            if p.name in ("site-packages", "dist-packages"):
+                candidates.append(entry)
     seen: set[str] = set()
     ordered: list[str] = []
-    prefix_resolved = Path(sys.prefix).resolve()
     for item in candidates:
         p = Path(item)
         if not p.is_dir():
@@ -111,12 +150,11 @@ def _target_site_dirs() -> list[str]:
             resolved = str(p)
         if resolved in seen:
             continue
-        # Stay inside the target venv's own prefix so system-wide packages from
-        # outside an isolated tool env do not produce unrelated noise.
-        try:
-            if not Path(resolved).is_relative_to(prefix_resolved):
-                continue
-        except ValueError:
+        # Stay inside the target venv's own prefix (plus base_prefix when
+        # pyvenv.cfg sets include-system-site-packages = true) so system-wide
+        # packages outside an isolated tool env do not produce unrelated noise.
+        resolved_path = Path(resolved)
+        if not any(resolved_path.is_relative_to(pref) for pref in allowed_prefixes):
             continue
         seen.add(resolved)
         ordered.append(resolved)
@@ -138,32 +176,51 @@ def _check_dependencies(site_dirs: list[str]) -> list[str]:
     env = dict(default_environment())
     env["extra"] = ""
 
-    dists = list(md.distributions(path=site_dirs))
     installed: dict[str, tuple[str, Version]] = {}
     unversioned: set[str] = set()
-
-    for dist in dists:
-        try:
-            meta = dist.metadata
-            name = meta.get("Name") if meta is not None else None
-            raw_ver = dist.version
-        except Exception:
-            continue
-        if not name:
-            continue
-        key = canonicalize_name(name)
-        if not raw_ver:
-            unversioned.add(key)
-            continue
-        try:
-            parsed = Version(raw_ver)
-        except InvalidVersion:
-            unversioned.add(key)
-            continue
-        installed[key] = (name, parsed)
-
     issues: set[str] = set()
-    for dist in dists:
+    active_dists: list[md.Distribution] = []
+    claimed_by_earlier_dir: set[str] = set()
+
+    for site_dir in site_dirs:
+        dir_dists = list(md.distributions(path=[site_dir]))
+        seen_in_dir: dict[str, list[str]] = {}
+        seen_names_in_dir: dict[str, str] = {}
+        for dist in dir_dists:
+            try:
+                meta = dist.metadata
+                name = meta.get("Name") if meta is not None else None
+                raw_ver = dist.version
+            except Exception:
+                continue
+            if not name:
+                continue
+            key = canonicalize_name(name)
+            # Earlier site-packages dirs shadow later ones (e.g. venv over
+            # base_prefix when include-system-site-packages = true), while
+            # duplicates inside the SAME directory indicate metadata corruption.
+            if key in claimed_by_earlier_dir:
+                continue
+            seen_in_dir.setdefault(key, []).append(raw_ver or "(unversioned)")
+            seen_names_in_dir.setdefault(key, name)
+            active_dists.append(dist)
+            if key not in installed and key not in unversioned:
+                if not raw_ver:
+                    unversioned.add(key)
+                else:
+                    try:
+                        parsed = Version(raw_ver)
+                    except InvalidVersion:
+                        unversioned.add(key)
+                    else:
+                        installed[key] = (name, parsed)
+        for key, versions in seen_in_dir.items():
+            if len(versions) > 1:
+                display_name = seen_names_in_dir.get(key, key)
+                issues.add(f"duplicate metadata for {display_name}: {', '.join(sorted(versions))}")
+        claimed_by_earlier_dir.update(seen_in_dir)
+
+    for dist in active_dists:
         try:
             meta = dist.metadata
             owner = (meta.get("Name") if meta is not None else None) or "?"
@@ -382,6 +439,9 @@ def inspect_site_packages_dependencies(
     dists = list(importlib.metadata.distributions(path=[str(site_packages)]))
     installed: dict[str, tuple[str, Version]] = {}
     unversioned: set[str] = set()
+    seen_versions: dict[str, list[str]] = {}
+    seen_names: dict[str, str] = {}
+    issues: set[str] = set()
 
     for dist in dists:
         try:
@@ -393,6 +453,10 @@ def inspect_site_packages_dependencies(
         if not name:
             continue
         key = canonicalize_name(name)
+        seen_versions.setdefault(key, []).append(raw_ver or "(unversioned)")
+        seen_names.setdefault(key, name)
+        if key in installed or key in unversioned:
+            continue
         if not raw_ver:
             unversioned.add(key)
             continue
@@ -403,7 +467,11 @@ def inspect_site_packages_dependencies(
             continue
         installed[key] = (name, parsed)
 
-    issues: set[str] = set()
+    for key, versions in seen_versions.items():
+        if len(versions) > 1:
+            display_name = seen_names.get(key, key)
+            issues.add(f"duplicate metadata for {display_name}: {', '.join(sorted(versions))}")
+
     for dist in dists:
         try:
             meta = dist.metadata
@@ -598,6 +666,15 @@ def verify_install_root(
         finally:
             if process is not None:
                 _reap_process_group(process)
+                # Close pipe streams explicitly after reaping so TimeoutExpired
+                # (where communicate() returns early without closing pipes)
+                # never leaks file descriptors or emits ResourceWarning.
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
     payload = _parse_probe_payload(stdout)
     if payload is None:

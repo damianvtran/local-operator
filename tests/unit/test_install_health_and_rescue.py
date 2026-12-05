@@ -10,10 +10,15 @@ user state.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
+import shutil
+import subprocess
 import sys
 import venv
+import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -252,6 +257,22 @@ class TestDependencyMetadataInspection:
         assert any("missing-pkg>=2.0" in i and "not installed" in i for i in issues)
         assert not any("only-for-extra" in i for i in issues)
 
+    def test_detects_duplicate_dist_info_metadata(self, tmp_path: Path) -> None:
+        site = tmp_path / "site-packages"
+        _write_dist_info(site, "opentelemetry-api", "1.46.0")
+        _write_dist_info(site, "opentelemetry-api", "1.46.1")
+        _write_dist_info(site, "My_Pkg", "1.0.0")
+        _write_dist_info(site, "my-pkg", "2.0.0")
+
+        issues = inspect_site_packages_dependencies(site)
+        assert any(
+            "duplicate metadata for opentelemetry-api" in i and "1.46.0" in i and "1.46.1" in i
+            for i in issues
+        ), issues
+        assert any(
+            "duplicate metadata" in i and "1.0.0" in i and "2.0.0" in i for i in issues
+        ), issues
+
     def test_looks_like_dependency_failure(self) -> None:
         assert looks_like_dependency_failure("error: ResolutionImpossible: unsatisfiable")
         assert looks_like_dependency_failure(
@@ -319,6 +340,93 @@ class TestVerifyInstallRootSubprocess:
         assert not report.ok
         assert report.python is None
         assert "no Python interpreter" in report.runtime_error
+
+    def test_probe_detects_duplicate_dist_info_in_isolated_venv(self, tmp_path: Path) -> None:
+        dup_venv = tmp_path / "dup-venv"
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(dup_venv)
+        site_candidates = list(dup_venv.glob("lib/python*/site-packages"))
+        if not site_candidates:
+            site_candidates = [dup_venv / "Lib" / "site-packages"]
+        site = site_candidates[0]
+        site.mkdir(parents=True, exist_ok=True)
+        import packaging
+
+        packaging_parent = str(Path(packaging.__file__).resolve().parent.parent)
+        (site / "test_packaging.pth").write_text(f"{packaging_parent}\n", encoding="utf-8")
+        _write_dist_info(site, "local-operator", "0.117.14")
+        _write_dist_info(site, "opentelemetry-api", "1.46.0")
+        _write_dist_info(site, "opentelemetry-api", "1.46.1")
+        pkg = site / "local_operator"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+
+        report = verify_install_root(dup_venv, check_server=False, timeout_s=20.0)
+        assert not report.ok
+        assert any(
+            "duplicate metadata for opentelemetry-api" in i and "1.46.0" in i and "1.46.1" in i
+            for i in report.dependency_issues
+        ), report.dependency_issues
+
+    def test_probe_respects_include_system_site_packages_in_pyvenv_cfg(
+        self, tmp_path: Path
+    ) -> None:
+        iso_venv = tmp_path / "iso-venv"
+        sys_venv = tmp_path / "sys-venv"
+        venv.EnvBuilder(symlinks=True, with_pip=False, system_site_packages=False).create(iso_venv)
+        venv.EnvBuilder(symlinks=True, with_pip=False, system_site_packages=True).create(sys_venv)
+
+        # Extract the probe's _includes_system_site_packages / _target_site_dirs
+        # definitions and run them directly inside each real venv interpreter so
+        # sys.prefix, sys.base_prefix, sys.path, and pyvenv.cfg are all real.
+        helper_src = install_health._PROBE_SCRIPT.split("def _check_dependencies", 1)[0]
+        check_code = (
+            helper_src
+            + "\nimport json as _json\n"
+            + "print(_json.dumps({'inc': _includes_system_site_packages(), "
+            + "'dirs': _target_site_dirs(), 'base': str(Path(sys.base_prefix).resolve())}))\n"
+        )
+
+        def run_probe_dirs(venv_root: Path) -> dict[str, Any]:
+            py = install_health._locate_venv_python(venv_root)
+            assert py is not None
+            proc = subprocess.run(
+                [str(py), "-B", "-P", "-c", check_code],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout.strip().splitlines()[-1])
+
+        iso_out = run_probe_dirs(iso_venv)
+        sys_out = run_probe_dirs(sys_venv)
+
+        assert iso_out["inc"] is False
+        assert sys_out["inc"] is True
+        base_prefix = Path(sys_out["base"])
+        # Isolated venv keeps ONLY its own prefix site-packages.
+        assert all(Path(d).is_relative_to(iso_venv.resolve()) for d in iso_out["dirs"]), iso_out[
+            "dirs"
+        ]
+        # System-site-packages venv also retains base_prefix site-packages.
+        assert any(Path(d).is_relative_to(base_prefix) for d in sys_out["dirs"]), sys_out["dirs"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell stub interpreter")
+    def test_probe_timeout_closes_pipes_with_zero_resource_warnings(self, tmp_path: Path) -> None:
+        slow_root = tmp_path / "slow-venv"
+        py = slow_root / "bin" / "python3"
+        py.parent.mkdir(parents=True)
+        py.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        py.chmod(0o755)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            report = verify_install_root(slow_root, timeout_s=0.1)
+            gc.collect()
+
+        assert not report.ok
+        assert "timed out" in report.runtime_error
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert resource_warnings == [], [str(w.message) for w in resource_warnings]
 
 
 class TestGenerationPrePromotionAndRescueRetry:
@@ -439,6 +547,38 @@ class TestGenerationPrePromotionAndRescueRetry:
         assert update_mod.current_generation() == good.resolve()
         assert [p.name for p in update_mod.generations_dir().iterdir()] == [good.name]
 
+    def test_install_into_generation_captures_late_error_past_64kib_and_prints_stderr(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Emit > 64 KiB of leading chatter followed by a dependency conflict at
+        # the tail to prove run_installer reads the tail 64 KiB and
+        # install_into_generation prints captured failure diagnostics to stderr.
+        noisy_fail = [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.stdout.write(('Downloading wheel chunk...\\n') * 3000); "
+                "sys.stderr.write("
+                "'error: ResolutionImpossible: opentelemetry-api 1.46.0 is unsatisfiable\\n'"
+                "); "
+                "sys.exit(1)"
+            ),
+        ]
+        monkeypatch.setattr(update_mod, "_generation_uv_argv", lambda **_kw: list(noisy_fail))
+
+        with pytest.raises(UpdateError) as exc_info:
+            update_mod.install_into_generation(version="0.117.14")
+
+        msg = str(exc_info.value)
+        assert "(dependency conflict)" in msg, msg
+        assert "ResolutionImpossible" in msg, msg
+        err = capsys.readouterr().err
+        assert "opentelemetry-api 1.46.0 is unsatisfiable" in err, err
+
 
 class TestRescueInvocationsAndInPlaceUpgrade:
     def test_rescue_installer_invocation_shapes(self) -> None:
@@ -535,22 +675,123 @@ class TestInstallCheckRepairRollbackCommands:
         gen = _make_generation("20261204T000001Z-good", "0.117.14")
         update_mod.flip_pointer(gen)
         root = update_mod._generation_install_root(gen)
+        monkeypatch.setattr(sys, "prefix", str(root))
 
-        monkeypatch.setattr(install_health, "verify_install_root", lambda _r: _healthy_report(root))
+        seen_roots: list[Path] = []
+        monkeypatch.setattr(
+            install_health,
+            "verify_install_root",
+            lambda r: seen_roots.append(r) or _healthy_report(r),
+        )
         assert update_mod.install_check_command() == 0
+        assert seen_roots == [root.resolve()] or seen_roots == [root]
         out = capsys.readouterr().out
         assert "healthy" in out
         assert "0.117.14" in out
         assert "ok (HTTP 200)" in out
 
-        monkeypatch.setattr(
-            install_health, "verify_install_root", lambda _r: _unhealthy_report(root)
-        )
+        monkeypatch.setattr(install_health, "verify_install_root", lambda r: _unhealthy_report(r))
         assert update_mod.install_check_command() == 1
         out = capsys.readouterr().out
         assert "unhealthy" in out
         assert "opentelemetry-api" in out
         assert "lop install repair" in out and "lop install rollback" in out
+
+    def test_install_check_non_generation_venv_ignores_unrelated_current_pointer(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Plant a separate healthy generation AND pointer on disk.
+        gen = _make_generation("20261204T000001Z-other", "0.117.14")
+        update_mod.flip_pointer(gen)
+
+        for non_gen_root in (
+            isolated_home / "pip-venv",
+            isolated_home / ".local" / "share" / "uv" / "tools" / "local-operator",
+        ):
+            non_gen_root.mkdir(parents=True, exist_ok=True)
+            monkeypatch.setattr(sys, "prefix", str(non_gen_root))
+            checked: list[Path] = []
+            monkeypatch.setattr(
+                install_health,
+                "verify_install_root",
+                lambda r: checked.append(r) or _unhealthy_report(r),
+            )
+            assert update_mod.install_check_command() == 1
+            assert checked == [non_gen_root]
+            out = capsys.readouterr().out
+            assert "lop install repair" in out
+            assert "lop install rollback" not in out
+
+        # Even if ~/.local/share/lop/current is a DANGLING symlink, a
+        # non-generation pip/uv-tool venv still checks its own sys.prefix.
+        pointer = update_mod.pointer_path()
+        pointer.unlink()
+        pointer.symlink_to(update_mod.generations_dir() / "deleted-generation")
+        pip_venv = isolated_home / "pip-venv"
+        monkeypatch.setattr(sys, "prefix", str(pip_venv))
+        target, problem = update_mod._target_install_root_for_check()
+        assert target == pip_venv and problem is None
+
+        # Whereas a process running INSIDE the generation layout DOES report the
+        # dangling current pointer.
+        monkeypatch.setattr(sys, "prefix", str(update_mod._generation_install_root(gen)))
+        target, problem = update_mod._target_install_root_for_check()
+        assert target is None and problem is not None and "dangling" in problem
+        assert update_mod.install_check_command() == 1
+        assert "dangling" in capsys.readouterr().out
+
+        # Explicit LOP_INSTALL_ROOT test seam still wins.
+        override = isolated_home / "explicit-override"
+        monkeypatch.setenv("LOP_INSTALL_ROOT", str(override))
+        assert update_mod._target_install_root_for_check() == (override, None)
+
+    def test_install_repair_non_generation_pip_repairs_sys_prefix_despite_healthy_current(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Unrelated healthy generation exists at ~/.local/share/lop/current.
+        healthy_gen = _make_generation("20261204T000001Z-healthy", "0.117.14")
+        update_mod.flip_pointer(healthy_gen)
+        healthy_gen_root = update_mod._generation_install_root(healthy_gen).resolve()
+
+        pip_venv = isolated_home / "broken-pip-venv"
+        pip_venv.mkdir()
+        monkeypatch.setattr(sys, "prefix", str(pip_venv))
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.PIP)
+
+        checked_roots: list[Path] = []
+        installer_calls: list[list[str]] = []
+        repaired = False
+
+        def fake_verify(root: Path) -> InstallHealthReport:
+            checked_roots.append(root)
+            if root.resolve() == healthy_gen_root:
+                return _healthy_report(root, version="0.117.14")
+            if repaired:
+                return _healthy_report(root, version="0.117.14")
+            return _unhealthy_report(root)
+
+        def fake_installer(argv: list[str], *, executable: str | None = None) -> int:
+            nonlocal repaired
+            installer_calls.append(list(argv))
+            repaired = True
+            return 0
+
+        monkeypatch.setattr(install_health, "verify_install_root", fake_verify)
+        monkeypatch.setattr(update_mod, "_verify_in_place_install", fake_verify)
+        monkeypatch.setattr(update_mod, "_run_installer", fake_installer)
+
+        assert update_mod.install_repair_command(force=False, services=False) == 0
+        assert (
+            installer_calls
+        ), "broken pip venv must not short-circuit on unrelated healthy current"
+        assert all(r == pip_venv for r in checked_roots), checked_roots
+        assert "repaired" in capsys.readouterr().out
 
     def test_install_repair_noop_when_healthy_unless_forced(
         self,
@@ -561,6 +802,7 @@ class TestInstallCheckRepairRollbackCommands:
         gen = _make_generation("20261204T000001Z-good", "0.117.14")
         update_mod.flip_pointer(gen)
         root = update_mod._generation_install_root(gen)
+        monkeypatch.setattr(sys, "prefix", str(root))
 
         monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.UV_TOOL)
         monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
@@ -590,6 +832,7 @@ class TestInstallCheckRepairRollbackCommands:
         broken = _make_generation("20261204T000001Z-bad", "0.117.14")
         rebuilt = _make_generation("20261204T000002Z-fresh", "0.117.15")
         update_mod.flip_pointer(broken)
+        monkeypatch.setattr(sys, "prefix", str(update_mod._generation_install_root(broken)))
 
         monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.UV_TOOL)
         monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
@@ -622,6 +865,7 @@ class TestInstallCheckRepairRollbackCommands:
         healthy_prev = _make_generation("20261204T000001Z-good", "0.117.13")
         broken_cur = _make_generation("20261204T000002Z-bad", "0.117.14")
         update_mod.flip_pointer(broken_cur)
+        monkeypatch.setattr(sys, "prefix", str(update_mod._generation_install_root(broken_cur)))
 
         monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.UV_TOOL)
         monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
@@ -691,6 +935,80 @@ class TestInstallCheckRepairRollbackCommands:
         assert "--upgrade-strategy" in seen[0] and "eager" in seen[0]
         assert "--force-reinstall" in seen[1]
         assert "repaired" in capsys.readouterr().out
+
+    def test_install_repair_in_place_enforces_admission_and_attests_and_withdraws(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        pip_venv = isolated_home / "pip-venv"
+        pip_venv.mkdir()
+        monkeypatch.setattr(sys, "prefix", str(pip_venv))
+        monkeypatch.setattr(update_mod, "install_kind", lambda: InstallKind.PIP)
+
+        # 1. Busy fleet refused by _admit_install() BEFORE attesting or running installer.
+        attested_calls: list[dict[str, Any]] = []
+        withdrawn_calls: list[dict[str, Any]] = []
+        installer_calls: list[list[str]] = []
+
+        monkeypatch.setattr(
+            update_mod,
+            "_admit_install",
+            lambda: (_ for _ in ()).throw(
+                UpdateError("sessions are busy at /tmp/cfg; wait until idle and retry")
+            ),
+        )
+        monkeypatch.setattr(
+            update_mod,
+            "note_doomed_runtimes",
+            lambda root, **kw: attested_calls.append({"root": root, **kw}) or [("rec", root)],
+        )
+        monkeypatch.setattr(
+            update_mod,
+            "withdraw_involuntary_stops",
+            lambda attested, **kw: withdrawn_calls.append({"attested": attested, **kw}),
+        )
+        monkeypatch.setattr(
+            update_mod,
+            "_run_installer",
+            lambda argv, executable=None: installer_calls.append(list(argv)) or 0,
+        )
+
+        assert update_mod.install_repair_command(force=True, services=False) == 1
+        assert "sessions are busy" in capsys.readouterr().err
+        assert attested_calls == []
+        assert withdrawn_calls == []
+        assert installer_calls == []
+
+        # 2. Failed in-place repair withdraws the staged doomed-runtime attestation.
+        monkeypatch.setattr(update_mod, "_admit_install", lambda: None)
+        monkeypatch.setattr(update_mod, "_run_installer", lambda argv, executable=None: 1)
+
+        assert update_mod.install_repair_command(force=True, services=False) == 1
+        capsys.readouterr()
+        assert len(attested_calls) == 1
+        assert attested_calls[0]["root"] == pip_venv
+        assert attested_calls[0]["mechanism"] == update_mod.MECHANISM_IN_PLACE_INSTALL
+        assert attested_calls[0]["actor"] == update_mod.ACTOR_REPAIR
+        assert len(withdrawn_calls) == 1
+        assert withdrawn_calls[0]["attested"] == [("rec", pip_venv)]
+        assert withdrawn_calls[0]["mechanism"] == update_mod.MECHANISM_IN_PLACE_INSTALL
+
+        # 3. Successful in-place repair keeps the staged attestation (no withdrawal).
+        attested_calls.clear()
+        withdrawn_calls.clear()
+        monkeypatch.setattr(update_mod, "_run_installer", lambda argv, executable=None: 0)
+        monkeypatch.setattr(
+            update_mod,
+            "_verify_in_place_install",
+            lambda root: _healthy_report(root, version="0.117.14"),
+        )
+
+        assert update_mod.install_repair_command(force=True, services=False) == 0
+        capsys.readouterr()
+        assert len(attested_calls) == 1
+        assert withdrawn_calls == []
 
     def test_install_rollback_auto_selects_newest_healthy_skipping_unfinished_and_broken(
         self,
@@ -768,6 +1086,73 @@ class TestInstallCheckRepairRollbackCommands:
         monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: False)
         assert update_mod.install_rollback_command(generation=None, services=False) == 1
         assert "generation layout" in capsys.readouterr().err
+
+    def test_install_rollback_probes_candidates_outside_install_lock_and_guards_races(
+        self,
+        isolated_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        prev_good = _make_generation("20261204T000001Z-good", "0.117.12")
+        cur_bad = _make_generation("20261204T000002Z-bad", "0.117.14")
+        update_mod.flip_pointer(cur_bad)
+        monkeypatch.setattr(update_mod, "generation_layout_supported", lambda: True)
+
+        events: list[tuple[str, str]] = []
+        lock_depth = 0
+        real_tx = install_transaction.transaction
+
+        @contextmanager
+        def tracking_tx(root: Path, *, operation: str, timeout: float = 10.0):
+            nonlocal lock_depth
+            lock_depth += 1
+            events.append(("lock_enter", operation))
+            try:
+                with real_tx(root, operation=operation, timeout=timeout):
+                    yield
+            finally:
+                events.append(("lock_exit", operation))
+                lock_depth -= 1
+
+        def tracking_verify(root: Path) -> InstallHealthReport:
+            assert lock_depth == 0, "candidate probing must run outside install.lock"
+            events.append(("verify", root.name))
+            return _healthy_report(root, version="0.117.12")
+
+        monkeypatch.setattr(install_transaction, "transaction", tracking_tx)
+        monkeypatch.setattr(install_health, "verify_install_root", tracking_verify)
+
+        assert update_mod.install_rollback_command(generation=None, services=False) == 0
+        assert events[0][0] == "verify"
+        assert events[1] == ("lock_enter", "rollback generation")
+        assert events[-1] == ("lock_exit", "rollback generation")
+        assert update_mod.current_generation() == prev_good.resolve()
+        capsys.readouterr()
+
+        # Race 1: current moves concurrently while probing candidates.
+        other_gen = _make_generation("20261204T000003Z-concurrent", "0.117.15")
+        update_mod.flip_pointer(cur_bad)
+
+        def racing_flip_verify(root: Path) -> InstallHealthReport:
+            update_mod.flip_pointer(other_gen)
+            return _healthy_report(root, version="0.117.12")
+
+        monkeypatch.setattr(install_health, "verify_install_root", racing_flip_verify)
+        assert update_mod.install_rollback_command(generation=prev_good.name, services=False) == 1
+        assert "changed while probing" in capsys.readouterr().err
+        assert update_mod.current_generation() == other_gen.resolve()
+
+        # Race 2: candidate target disappears concurrently before lock acquisition.
+        vanishing = _make_generation("20261204T000004Z-vanishing", "0.117.16")
+
+        def racing_delete_verify(root: Path) -> InstallHealthReport:
+            shutil.rmtree(vanishing)
+            return _healthy_report(root, version="0.117.16")
+
+        monkeypatch.setattr(install_health, "verify_install_root", racing_delete_verify)
+        assert update_mod.install_rollback_command(generation=vanishing.name, services=False) == 1
+        assert "no longer available" in capsys.readouterr().err
+        assert update_mod.current_generation() == other_gen.resolve()
 
     def test_cli_parser_accepts_check_repair_and_rollback(self) -> None:
         parser = cli.build_cli_parser()
