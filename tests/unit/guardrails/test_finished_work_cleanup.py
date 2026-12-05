@@ -255,7 +255,11 @@ def test_unconditioned_cleanup_hold_keeps_general_guidance() -> None:
     assert "ignored files" not in text
 
 
-@pytest.mark.parametrize("nested", [None, "checkout", "bare"], ids=["clean", "checkout", "bare"])
+@pytest.mark.parametrize(
+    "nested",
+    [None, "checkout", "bare", "mixed-case-pointer"],
+    ids=["clean", "checkout", "bare", "mixed-case-pointer"],
+)
 def test_plain_exact_own_checkout_accepts_shared_link_witness(
     home: Path, repo: Path, nested: str | None
 ) -> None:
@@ -277,7 +281,20 @@ def test_plain_exact_own_checkout_accepts_shared_link_witness(
     (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '8.0'\n")
     foreign = _rank(home, command, sid=DONE)
     assert foreign.risk is Risk.HIGH, foreign.reasons
-    if nested:
+    if nested == "mixed-case-pointer":
+        # Walk past the legacy shallow scan; keep the pointed-to metadata
+        # outside the shared target so only the mixed-case name witnesses it.
+        deep = shared / "package" / "a" / "b" / "c" / "d" / "checkout"
+        _git("init", "-q", "--separate-git-dir", str(home / "metadata"), str(deep), cwd=repo)
+        pointer = deep / ".git"
+        metadata = pointer.read_text()
+        pointer.unlink()
+        (deep / ".GiT").write_text(metadata)
+        if pointer.is_file():
+            # On a case-insensitive volume Git must see the checkout itself,
+            # not the repository containing the shared dependency directory.
+            assert Path(_git("rev-parse", "--show-toplevel", cwd=deep).strip()) == deep.resolve()
+    elif nested:
         flags = ["--bare"] if nested == "bare" else []
         _git("init", "-q", *flags, str(shared / "package" / "nested"), cwd=repo)
     ranked = _rank(home, command)

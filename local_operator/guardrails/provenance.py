@@ -1754,12 +1754,15 @@ _MERGED_WALK_ENTRIES = 300_000
 _BARE_REPO_MARKERS = frozenset({"HEAD", "objects", "refs"})
 
 
-def _no_repository_below(physical: str) -> bool:
+def _no_repository_below(physical: str, *, casefold_metadata: bool = False) -> bool:
     """Full-depth walk: ``False`` on any ``.git``, a bare-repository layout
     (``HEAD`` + ``objects`` + ``refs`` in one directory, the directory itself
     included), an unreadable directory or overflow. Stricter than
     :func:`_holds_git` (depth 4, skips unlistable directories), because
     this shedding reaches other sessions' trees."""
+    bare_markers = _BARE_REPO_MARKERS
+    if casefold_metadata:
+        bare_markers = frozenset(marker.casefold() for marker in bare_markers)
     seen = 0
     stack = [physical]
     while stack:
@@ -1771,11 +1774,14 @@ def _no_repository_below(physical: str) -> bool:
         seen += len(entries)
         if seen > _MERGED_WALK_ENTRIES:
             return False
-        if _BARE_REPO_MARKERS <= {child.name for child in entries}:
+        names = (
+            {child.name.casefold() for child in entries}
+            if casefold_metadata
+            else {child.name for child in entries}
+        )
+        if ".git" in names or bare_markers <= names:
             return False
         for child in entries:
-            if child.name == ".git":
-                return False
             try:
                 if child.is_dir(follow_symlinks=False):
                     stack.append(child.path)
@@ -2903,7 +2909,13 @@ def _shared_dependencies_link(
     # On the exact plain route only, the legacy creation proof can cover a
     # stale lockfile. Git unlinks this known external dependency path without
     # touching its bytes, but an unreadable target or a nested repo still holds.
-    return own is not None and own() and _no_repository_below(os.path.join(root, entry))
+    # Git can open mixed-case metadata on a case-insensitive volume, even
+    # though the directory walk returns the names with their original casing.
+    return (
+        own is not None
+        and own()
+        and _no_repository_below(os.path.join(root, entry), casefold_metadata=True)
+    )
 
 
 def _finder_metadata_file(real: str, entry: str) -> bool:
