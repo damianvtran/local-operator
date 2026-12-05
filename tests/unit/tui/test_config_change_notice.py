@@ -17,7 +17,7 @@ from unittest import mock
 import pytest
 
 from local_operator import settings_io
-from local_operator.config import ConfigManager
+from local_operator.config import CONFIG_FILE_NAME, ConfigManager
 from local_operator.config_watch import _reset_for_tests, process_watcher
 from local_operator.harness.approval import LOOSENING_REFUSED_NOTICE
 from local_operator.session.protocol import RuntimeLocality
@@ -123,10 +123,12 @@ async def test_an_unattributed_loosening_is_named_and_dropped_from_applied(
     land, and the value clause is the refusal rather than "now auto".
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
-    ConfigManager(tmp_path).set_config_value("hosting", "")
+    # Pre-existing config with no approval key, not a newly generated config.
+    (tmp_path / CONFIG_FILE_NAME).write_text("values: {hosting: ''}\n", encoding="utf-8")
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
         await _adopted(app, pilot)
+        assert app._approve_all is False, "a legacy config without the key must boot in Ask"
         _write_elsewhere(tmp_path, "tool_approval_mode", "auto")
         _write_elsewhere(tmp_path, "compaction.enabled", False)
         process_watcher(tmp_path).poll_now()
@@ -187,6 +189,7 @@ async def test_a_lone_approval_mode_change_from_another_pane_is_refused_and_says
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     ConfigManager(tmp_path).set_config_value("hosting", "")
+    _write_elsewhere(tmp_path, "tool_approval_mode", "ask")
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
         await _adopted(app, pilot)
@@ -423,6 +426,7 @@ async def test_the_refused_loosening_notice_names_both_sides(monkeypatch, tmp_pa
     """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     ConfigManager(tmp_path).set_config_value("hosting", "")
+    _write_elsewhere(tmp_path, "tool_approval_mode", "ask")
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(100, 24)) as pilot:
         await _adopted(app, pilot)
