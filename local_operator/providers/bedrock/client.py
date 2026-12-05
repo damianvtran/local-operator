@@ -85,7 +85,8 @@ class _TerminalWrite:
 
     model: str
     phase: str = "start"
-    blocks: set[int] = field(default_factory=set)
+    # Keep closed indices until message_stop; a replayed start is not a new block.
+    block_open: dict[int, bool] = field(default_factory=dict)
     write: int = 0
     model_mismatch: bool = False
 
@@ -146,15 +147,16 @@ class _TerminalWrite:
         if self.phase == "blocks":
             index = event.get("index")
             if type(index) is int and index >= 0:
-                if kind == "content_block_start" and index not in self.blocks:
-                    self.blocks.add(index)
+                if kind == "content_block_start" and index not in self.block_open:
+                    self.block_open[index] = True
                     return
-                if kind == "content_block_delta" and index in self.blocks:
-                    return
-                if kind == "content_block_stop" and index in self.blocks:
-                    self.blocks.remove(index)
-                    return
-            if kind == "message_delta" and not self.blocks:
+                if self.block_open.get(index):
+                    if kind == "content_block_delta":
+                        return
+                    if kind == "content_block_stop":
+                        self.block_open[index] = False
+                        return
+            if kind == "message_delta" and not any(self.block_open.values()):
                 delta = event.get("delta")
                 if (
                     isinstance(delta, dict)
@@ -453,19 +455,22 @@ class BedrockAnthropicClient(AnthropicClient):
         oauth: bool = False,
         account: str = "",
         scope: str | None = None,
+        continuation_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         call = _warm_call.get()
         if call is not None:
             call.proof = None
             call.attempt = None
         if call is not None and request.purpose == "turn" and not request.isolated:
-            # Retain the existing renderer and replay policy for this attempt;
-            # the experiment neither derives nor persists a secret fingerprint.
+            # Use the same replay policy. Track continuation IDs only on the
+            # ordinary render: the tool-only re-render would append them twice.
             call.attempt = _NativeAttempt(
                 request,
                 partial(super()._build_body, oauth=oauth, account=account, scope=scope),
             )
-        return super()._build_body(request, oauth=oauth, account=account, scope=scope)
+        return super()._build_body(
+            request, oauth=oauth, account=account, scope=scope, continuation_ids=continuation_ids
+        )
 
     def _cache_ttl_for(
         self,

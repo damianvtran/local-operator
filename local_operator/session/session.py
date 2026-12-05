@@ -25958,7 +25958,7 @@ class Session:
                     else set()
                 )
 
-                async def witness() -> AsyncIterator[StreamEvent]:
+                async def witness() -> AsyncGenerator[StreamEvent, None]:
                     # Lazy provider generators may start only after another
                     # await. Keep authority validation ahead of dispatch.
                     if frame is not None and not frame.binding_intact():

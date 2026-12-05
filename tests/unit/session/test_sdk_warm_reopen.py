@@ -230,6 +230,7 @@ async def reopen(scratch: Any, owner_id: str, native: NativeWire, *, enabled: bo
         "no-stop",
         "cut-frame",
         "trailing-partial",
+        "duplicate-block",
         "wrong-model",
         "error",
         "1h",
@@ -250,6 +251,9 @@ async def test_ineligible_native_response_never_mints_hint(
         reply = es.stream_bytes(events)[:-2]
     elif case == "trailing-partial":
         reply = es.stream_bytes(events) + es.chunk({"type": "ping"})[:-2]
+    elif case == "duplicate-block":
+        # Replay a completed block before the otherwise valid terminal frames.
+        reply = events[:-2] + events[1:-2] + events[-2:]
     elif case == "error":
         reply = es.stream_bytes(events[:-1]) + es.exception(
             "validationException", "fixture refusal"
@@ -431,6 +435,7 @@ async def test_owner_reopen_publication(scratch: Any, native: NativeWire) -> Non
         value not in original for value in (b"library", KEY_ID.encode(), SIGNING_SECRET.encode())
     )
     assert native.signers[2] == KEY_ID
+    assert receipt.stat().st_mode & 0o777 == 0o600
 
     # A/B must start from the same closed journal, not from A's continuation.
     # Keep the logical path/owner unchanged; move only this fixture's result.
@@ -596,6 +601,23 @@ async def test_invalid_hint_is_all_or_none(
     else:
         assert all(raw_tools(body) == cold for body in native.bytes[-2:])
     assert not native.responses
+
+
+@pytest.mark.asyncio
+async def test_receipt_symlink_is_cold_and_untouched(scratch: Any, native: NativeWire) -> None:
+    owner_id, receipt = await seed(scratch, native)
+    original = receipt.read_bytes()
+    # Even a valid receipt for this exact owner cannot be read through a link.
+    target = scratch.cwd_path / "synthetic-receipt"
+    target.write_bytes(original)
+    receipt.unlink()
+    receipt.symlink_to(target)
+
+    await reopen(scratch, owner_id, native, enabled=True)
+
+    assert all(raw_tools(body) == raw_tools(native.bytes[0]) for body in native.bytes[-2:])
+    assert receipt.is_symlink() and receipt.readlink() == target
+    assert target.read_bytes() == original
 
 
 @pytest.mark.asyncio
