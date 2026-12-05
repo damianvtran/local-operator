@@ -36,6 +36,7 @@ from local_operator.guardrails.check import (
 from local_operator.guardrails.classify import Risk, classify_bash
 from local_operator.guardrails.preview import preview_tool_call
 from local_operator.guardrails.rules import Rule
+from local_operator.session.runtime import registry
 
 SID = "bbbbbbbbbbbb"
 # The real PR-lookup helpers, kept before the ``home`` fixture stubs them.
@@ -61,6 +62,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(prov, "_cwd_inventory_cache", None)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(state))
+    # These synthetic sessions have a complete, empty owner registry.
+    registry.run_dir(state).mkdir(parents=True)
     for key in [k for k in os.environ if k.startswith(("CMUX_", "GIT_"))]:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -570,10 +573,39 @@ def test_unknown_pr_state_goes_to_the_judge(
 ) -> None:
     monkeypatch.setattr(prov, "_github_repo", lambda _: repo_name)
     monkeypatch.setattr(prov, "_gh_prs", lambda r, b: prs)
+    if repo_name is None:
+        # An unrecognized network remote is unknown; no remote at all is
+        # positively local. `remote add` needs no DNS or network access.
+        _git("remote", "add", "origin", "https://forge.example.invalid/team/repo.git", cwd=repo)
     wt = _add(repo, repo / ".worktrees" / "unk", "unk")
     verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
     assert verdict.risk is Risk.HIGH
     assert f"PR state unknown ({detail})" in verdict.targets[0].reason
+
+
+def test_no_remote_clean_worktree_is_proven_local(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(prov, "_github_repo", _REAL_GITHUB_REPO)
+    assert _git("remote", "-v", cwd=repo) == ""
+    wt = _add(repo, repo / ".worktrees" / "local", "local")
+    verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
+    assert verdict.risk is Risk.LOW, verdict.reasons
+
+
+def test_dirty_exact_cleanup_holds_when_ignored_inventory_is_unreadable(
+    home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.guardrails.classify import HOLD_IGNORED_UNREADABLE
+
+    wt = _add(repo, repo / ".worktrees" / "dirty", "dirty")
+    (wt / "wip").write_text("keep")
+    (wt / ".env").write_text("also keep")
+    monkeypatch.setattr(prov, "_strict_cleanup_status", lambda _: None)
+    verdict = _verdict(home, f"git -C {repo} worktree remove {wt}")
+    assert verdict.risk is Risk.HIGH, verdict.reasons
+    assert verdict.targets[0].cleanup_hold
+    assert verdict.targets[0].hold_conditions == (HOLD_IGNORED_UNREADABLE,)
 
 
 def test_running_owner_session_goes_to_the_judge(
@@ -581,8 +613,6 @@ def test_running_owner_session_goes_to_the_judge(
 ) -> None:
     """Owner = ledger creator of the ``worktree add`` or a live session cwd inside."""
     from types import SimpleNamespace
-
-    from local_operator.session.runtime import registry
 
     wt = _add(repo, repo / ".worktrees" / "own", "own")
     real = os.path.realpath(wt)
@@ -745,6 +775,8 @@ def test_gitlab_open_mr_refuses_and_no_mr_stays_low(
     home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, mrs, risk: Risk
 ) -> None:
     monkeypatch.setattr(prov, "_github_repo", _REAL_GITHUB_REPO)  # real remote parsing
+    # An unavailable forge falls back to locally fetched refs, not a real host.
+    monkeypatch.setattr(prov, "_git_net", lambda *_a, **_kw: None)
     seen: list[tuple[str, str]] = []
 
     def lookup(project: str, branch: str):

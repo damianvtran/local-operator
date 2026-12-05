@@ -1231,6 +1231,8 @@ class Target:
     #: checkout unless forced, so the classifier may rank a CLEAN linked
     #: worktree LOW (see ``provenance.clean_linked_worktree``).
     worktree_remove: bool = False
+    #: Effective Git cwd (including ``-C``) for exact registration checks.
+    worktree_cwd: str | None = None
     #: ``--force``/``-f`` on that removal: git deletes uncommitted work, so the
     #: clean-worktree exemption no longer holds and the ordinary ranking applies.
     forced: bool = False
@@ -7106,6 +7108,7 @@ class _Walker:
                     self._add(w, "delete", "git worktree remove")
                     for target in self.result.targets[before:]:
                         target.worktree_remove = True
+                        target.worktree_cwd = base
                         target.forced = forced
                         target.force_count = sum(
                             1 if _is_force_abbrev(f) else f[1:].count("f")

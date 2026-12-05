@@ -38,6 +38,7 @@ from local_operator.harness.message_types import (
     TEAM_BRIDGE_MESSAGE_TYPE,
 )
 from local_operator.harness.types import CustomMessage, Message, TextContent
+from local_operator.session.runtime import registry as runtime_registry
 
 SID = "aaaaaaaaaaaa"
 CHILD = "bbbbbbbbbbbb"
@@ -294,6 +295,9 @@ def _git(*args: str, cwd: Path) -> None:
 
 @pytest.fixture
 def repo(home: Path) -> Path:
+    # Exact plain worktree cleanup needs a readable owner inventory. Other
+    # provenance tests must not inherit proof that their creator has ended.
+    runtime_registry.ensure_run_dir(home / ".local-operator")
     repo = home / "proj"
     repo.mkdir()
     _git("init", "-q", "-b", "main", cwd=repo)

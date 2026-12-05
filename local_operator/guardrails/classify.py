@@ -2725,6 +2725,12 @@ def _rank_target(
         strict = _exact_linked_cleanup(target, path, prot, session_id, foreign)
         if strict is not None:
             return strict
+    plain_activity: WorktreeActivity | None = None
+    if exact_cleanup and target.worktree_remove and not target.forced:
+        plain = _exact_plain_cleanup(target, path, prot, session_id, env)
+        if isinstance(plain, RankedTarget):
+            return plain
+        plain_activity = plain
     if target.worktree_remove and target.pattern is None:
         # ``git worktree remove`` without --force: git refuses tracked or
         # untracked changes itself, but deletes IGNORED files and a detached
@@ -2787,20 +2793,10 @@ def _rank_target(
             # before that fact was on the table, so it cannot cover it. A
             # running owner or an unknown PR state only withholds the LOW, so
             # the judge sees those facts. ``worktree_activity`` explains both.
-            activity = worktree_activity(path, session_id)
+            activity = plain_activity or worktree_activity(path, session_id)
             facts = _with_scan_note(activity.facts(), path)
             if own is None:
-                # Whose tree it is (QA Q1, PR #3964): the foreign-tree path
-                # through ``_reached_worktrees`` already names the ledger's
-                # creator, but a direct ``git worktree remove`` of a tree
-                # outside this family did not, so neither the agent nor the
-                # judge learned who to hand it back to. Display only — the
-                # rank above never reads it.
-                from local_operator.guardrails import provenance
-
-                creators = provenance.recorded_creators(path)
-                if creators:
-                    facts += "; recorded creator: " + ", ".join(creators)
+                facts = _with_recorded_creators(facts, path)
             if activity.pr_state == "open":
                 return RankedTarget(
                     target,
@@ -2910,24 +2906,8 @@ def _rank_target(
                     # Risk.HIGH (judge) without ``cleanup_hold=True`` so the
                     # judge/operator can review them normally; keep
                     # ``cleanup_hold=True`` for unreadable/barred/tracked-del.
-                    n = inventory.unverified_ignored
-                    reason = (
-                        f"{n} ignored {'entry' if n == 1 else 'entries'} the guard "
-                        "cannot prove regenerable"
-                    )
-                    conditions: tuple[str, ...] = (HOLD_IGNORED_UNVERIFIED,)
-                    if inventory.changes:
-                        c = inventory.changes
-                        reason += (
-                            f"; {c} tracked or untracked " f"{'change' if c == 1 else 'changes'}"
-                        )
-                        conditions += (HOLD_CHANGES,)
-                    return RankedTarget(
-                        target,
-                        Risk.HIGH,
-                        f"linked worktree state: {reason}",
-                        cleanup_hold=False,
-                        hold_conditions=conditions,
+                    return _plain_ignored_hold(
+                        target, inventory.unverified_ignored, inventory.changes
                     )
             idle = activity.pr_state == "none" and not activity.owners_running
             # OWN + CLEAN does not need the forge (operator escalation
@@ -3617,8 +3597,10 @@ _LITERAL_FOR = re.compile(r"for[ \t]+([a-z][a-z0-9_]*)[ \t]+in[ \t]+(.+)")
 _LITERAL_LOOP_SEPARATORS = (";", "\n")
 
 
-def _literal_remove_path(segment: str, var: tuple[str, str] | None = None) -> str | None:
-    """The one absolute path a literal ``git [-C <abs>] worktree remove [-f] [--] <abs>``
+def _literal_remove_path(
+    segment: str, var: tuple[str, str] | None = None, *, cwd: str | None = None
+) -> str | None:
+    """The one exact path a literal ``git [-C <abs>] worktree remove [-f] [--] <path>``
     segment names, or ``None`` for any other shape.
 
     ``var`` is a loop variable and its value for one iteration: only that exact
@@ -3655,22 +3637,32 @@ def _literal_remove_path(segment: str, var: tuple[str, str] | None = None) -> st
     if argv[:1] == ["-C"]:
         if len(argv) < 2 or not os.path.isabs(argv[1]):
             return None
+        cwd = argv[1] if cwd is not None else None
         del argv[:2]
     if argv[:2] != ["worktree", "remove"]:
         return None
     del argv[:2]
-    if argv and argv[0] in ("-f", "--force"):
+    forced = bool(argv and argv[0] in ("-f", "--force"))
+    if forced:
         del argv[0]
     if argv[:1] == ["--"]:
         del argv[0]
     # ``git worktree remove`` takes exactly one worktree per invocation.
-    if len(argv) != 1 or not os.path.isabs(argv[0]):
+    if len(argv) != 1:
         return None
     raw = argv[0]
+    if not os.path.isabs(raw):
+        # Only the plain proof admits a repo-relative operand. Preserve the
+        # existing absolute-only meaning of exact forced cleanup.
+        if forced or not cwd or not os.path.isabs(cwd):
+            return None
+        if not raw.startswith(".worktrees/") or raw.count("/") != 1:
+            return None
+        raw = os.path.join(cwd, raw)
     return raw if raw == os.path.normpath(raw) == os.path.realpath(raw) else None
 
 
-def _literal_remove_paths(command: str) -> list[str] | None:
+def _literal_remove_paths(command: str, *, cwd: str | None = None) -> list[str] | None:
     """Every path of a call made ONLY of literal ``git worktree remove`` invocations.
 
     Three shapes: one invocation; a ``&&``/``;``/newline chain of them; one
@@ -3708,7 +3700,7 @@ def _literal_remove_paths(command: str) -> list[str] | None:
         return None
     head = _LITERAL_FOR.fullmatch(segments[0][0])
     if head is None:
-        paths = [_literal_remove_path(seg) for seg, _, _ in segments]
+        paths = [_literal_remove_path(seg, cwd=cwd) for seg, _, _ in segments]
         return None if any(p is None for p in paths) else [p for p in paths if p]
     # A loop is not a chain: its header, optional standalone ``do`` and
     # single body must have shell loop delimiters, not conditional operators.
@@ -3742,11 +3734,13 @@ def _literal_remove_paths(command: str) -> list[str] | None:
         if not value or any(ord(ch) < 32 or ch == "\x7f" for ch in value):
             return None
         values.append(value)
-    paths = [_literal_remove_path(rest[0], (name, v)) for v in values]
+    paths = [_literal_remove_path(rest[0], (name, v), cwd=cwd) for v in values]
     return None if any(p is None for p in paths) else [p for p in paths if p]
 
 
-def _literal_worktree_remove(command: str, targets: Sequence[Target]) -> frozenset[str]:
+def _literal_worktree_remove(
+    command: str, targets: Sequence[Target], cwd: str | None = None
+) -> frozenset[str]:
     """Targets of a literal ``git worktree remove`` call that may take the exact route.
 
     The allowance is for literal invocations, not a shell program. Field case
@@ -3759,7 +3753,7 @@ def _literal_worktree_remove(command: str, targets: Sequence[Target]) -> frozens
     resolver cannot pin (glob, ``$VAR`` from outside, ``..``) returns empty
     for the whole call, and CRITICAL ranking runs before this route anyway.
     """
-    paths = _literal_remove_paths(command)
+    paths = _literal_remove_paths(command, cwd=cwd)
     if not paths or not targets:
         return frozenset()
     for target in targets:
@@ -3779,6 +3773,149 @@ def _literal_worktree_remove(command: str, targets: Sequence[Target]) -> frozens
     if {t.path for t in targets} != set(paths):
         return frozenset()
     return frozenset(paths)
+
+
+def _with_recorded_creators(facts: str, path: str) -> str:
+    from local_operator.guardrails.provenance import recorded_creators
+
+    # Display only: show whom to hand an unfamiliar checkout back to. This
+    # lookup is not the strict owner/registry proof.
+    creators = recorded_creators(path)
+    return facts + "; recorded creator: " + ", ".join(creators) if creators else facts
+
+
+def _plain_ignored_hold(
+    target: Target, ignored: int, changes: int, *, detail: str = ""
+) -> RankedTarget:
+    reason = (
+        f"{ignored} ignored {'entry' if ignored == 1 else 'entries'} the guard "
+        "cannot prove regenerable"
+    )
+    conditions: tuple[str, ...] = (HOLD_IGNORED_UNVERIFIED,)
+    if changes:
+        reason += f"; {changes} tracked or untracked {'change' if changes == 1 else 'changes'}"
+        conditions += (HOLD_CHANGES,)
+    return RankedTarget(
+        target, Risk.HIGH, f"linked worktree state: {reason}{detail}", hold_conditions=conditions
+    )
+
+
+def _exact_plain_cleanup(
+    target: Target, path: str, prot: _Protected, session_id: str, env: Mapping[str, str]
+) -> RankedTarget | WorktreeActivity | None:
+    """Rank exact plain cleanup, or pass its forge observation to legacy ranking."""
+    from local_operator.guardrails import provenance as prov
+
+    container = os.path.dirname(path)
+    root = os.path.dirname(container)
+    if (
+        os.path.basename(container) != ".worktrees"
+        # This shortcut pins an invocation from the primary checkout. A
+        # subdirectory or another linked checkout keeps the legacy policy.
+        or target.worktree_cwd != root
+        or _finished_route_barred(path, prot)
+        # The probes deliberately don't inherit Git routing/config overrides.
+        # Never authorize by their results when the real invocation can use
+        # a different repository, index or config.
+        or any(
+            key.startswith("GIT_")
+            and key
+            not in {
+                "GIT_TERMINAL_PROMPT",
+                "GIT_ASKPASS",
+                "GIT_OPTIONAL_LOCKS",
+                "GIT_PAGER",
+                "GIT_EDITOR",
+            }
+            for key in env
+        )
+    ):
+        return None
+    from functools import cache
+
+    @cache
+    def owned() -> tuple[str, list[str], str] | None:
+        # No ledger row is required. Only the creator's own family, not kin,
+        # can supply the existing ignored-payload / unknown-forge exception.
+        return _owned_by_session(target, path, prot, session_id)
+
+    state, activity = prov.registered_plain_worktree(
+        path, root, session_id, own=lambda: owned() is not None
+    )
+    facts = _with_scan_note(activity.facts(), path) if activity is not None else ""
+    if activity is not None and activity.pr_state == "open":
+        return RankedTarget(
+            target,
+            Risk.CRITICAL,
+            f"branch {activity.branch} has open {activity.pr_ref}; "
+            f"finish or close it first ({facts})",
+        )
+    if state == "open PR/MR could not be ruled out":
+        # A durable ref alone does not establish that a PR is closed. Keep
+        # legacy merge-proof ranking without repeating the same forge lookup.
+        return activity
+    if state == "tracked deletions remain":
+        return RankedTarget(
+            target,
+            Risk.HIGH,
+            "linked worktree state: tracked deletions remain; only preview can verify "
+            "a planned literal --force removal",
+            cleanup_hold=True,
+        )
+    ownership = owned() or _owned_by_session(target, path, prot, session_id, kin=True)
+    if ownership is None and activity is not None:
+        facts = _with_recorded_creators(facts, path)
+    if state == "clean":
+        lineage = f"; {ownership[0]}" if ownership is not None else ""
+        return RankedTarget(target, Risk.LOW, f"a clean linked git worktree ({facts}{lineage})")
+    owner_note = f"{ownership[0]}; " if ownership is not None else ""
+    detail = f"; {facts}" if facts else ""
+    if state == "dirty":
+        # Plain Git refuses tracked/untracked changes, but an ordinary delete
+        # approval must not erase a separate ignored-payload hold. Inventory
+        # only the already-rejected dirty path, never the direct clean LOW.
+        inventory = prov.plain_cleanup_ignored_inventory(path, own_regenerable=owned() is not None)
+        if inventory is None:
+            return RankedTarget(
+                target,
+                Risk.HIGH,
+                "linked worktree state: could not verify ignored files",
+                cleanup_hold=True,
+                hold_conditions=(HOLD_IGNORED_UNREADABLE,),
+            )
+        if not inventory.changes:
+            return RankedTarget(
+                target,
+                Risk.HIGH,
+                "linked worktree state: Git cleanliness changed during verification",
+                cleanup_hold=True,
+            )
+        if inventory.unverified_ignored:
+            return _plain_ignored_hold(
+                target,
+                inventory.unverified_ignored,
+                inventory.changes,
+                detail=(f"; {ownership[0]}" if ownership is not None else "") + detail,
+            )
+    if state == "sensitive ignored payload":
+        # The disk proof stops at the first failing witness, so no full count
+        # is available. Retain the independent ignored-payload hold.
+        return RankedTarget(
+            target,
+            Risk.HIGH,
+            f"{owner_note}linked worktree state: ignored entries include {state}{detail}",
+            hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
+        )
+    review = state.startswith("dirty") or state == "unverified local payload"
+    if state == "busy":
+        state = prov.state_phrase(path, state, session_id)
+    changes = f"; {_changes_phrase(path)}" if state == "dirty" and ownership is not None else ""
+    return RankedTarget(
+        target,
+        Risk.HIGH,
+        f"{owner_note}linked worktree state: {state}{changes}{detail}",
+        cleanup_hold=not review,
+    )
 
 
 def _exact_linked_cleanup(
@@ -4449,7 +4586,7 @@ def classify_bash(
         globstar=resolution.globstar,
         python_removals=resolution.python_removals,
         # ``or``: a test that stubs the helper with ``lambda *_: False`` means none.
-        exact_cleanup=_literal_worktree_remove(command, resolution.targets) or frozenset(),
+        exact_cleanup=_literal_worktree_remove(command, resolution.targets, cwd) or frozenset(),
     )
     if not resolution.vanished_delete_operands:
         return verdict
