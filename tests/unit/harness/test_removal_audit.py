@@ -18,6 +18,7 @@ from local_operator.harness.jobs import AsyncJobManager
 from local_operator.harness.loop import AgentLoop, LoopContext, _PlannedCall
 from local_operator.harness.types import LoopConfig, Message, ToolCall, ToolContext
 from local_operator.model.configure import build_model_spec
+from local_operator.session.runtime import registry
 from local_operator.tools.builtin import build_bash_tool
 from local_operator.tools.eval import build_eval_tool, close_session_kernel
 
@@ -33,6 +34,9 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # A present top-level session directory makes synthetic direct operator
     # rows trusted, just as with an operator-opened transcript.
     (state / "sessions" / ACTOR).mkdir(parents=True)
+    # No live LOP sessions in this isolated audit fixture, rather than an
+    # unavailable owner inventory (which must hold exact cleanup).
+    registry.ensure_run_dir(state)
     root = tmp_path / "repo"
     root.mkdir()
     git(root, "init", "-qb", "main")

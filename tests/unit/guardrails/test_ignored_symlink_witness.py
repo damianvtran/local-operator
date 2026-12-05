@@ -150,8 +150,12 @@ async def test_field_case_env_symlink_and_next_env_rank_low(
         result = await _check(home, command, judge)
         assert result is None or not result.blocked, result and result.text
         assert judge.prompts == []
-    # Classification only: nothing was removed, the link's target is intact.
+    # The checkpoint did not mutate anything. Execute the allowed Git operation
+    # in the fixture and check the target bytes and worktree separately.
     assert wt.is_dir() and os.path.islink(wt / ".env.local")
+    assert (repo / ".env.local").read_text() == "SYNTHETIC=1\n"
+    _git("worktree", "remove", "--", str(wt), cwd=repo)
+    assert not wt.exists()
     assert (repo / ".env.local").read_text() == "SYNTHETIC=1\n"
 
 
@@ -169,6 +173,19 @@ def test_env_symlink_sheds(home: Path, repo: Path, wt: Path) -> None:
     # no ledger row keeps base's hold there (#4503 R1/Q1, stale-link pin).
     assert prov._interrupted_cleanup_state(str(wt), None, own_regenerable=True) == "clean"
     assert prov._interrupted_cleanup_state(str(wt), None) == "dirty"
+
+
+@pytest.mark.parametrize("git_marker", [False, True], ids=["checkout", "git-metadata"])
+def test_ignored_symlink_to_nested_repository_is_not_low(
+    home: Path, repo: Path, wt: Path, git_marker: bool
+) -> None:
+    nested = home / "nested"
+    _git("init", "-q", str(nested), cwd=home)
+    (wt / ".env.local").symlink_to(nested / ".git" if git_marker else nested)
+    for command in _commands(repo, wt):
+        verdict = _rank(home, command)
+        assert verdict.risk is Risk.HIGH, verdict.reasons
+        assert "unverified local payload" in verdict.targets[0].reason
 
 
 def test_next_env_directory_holds(home: Path, repo: Path, wt: Path) -> None:

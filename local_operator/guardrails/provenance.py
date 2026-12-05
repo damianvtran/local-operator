@@ -3365,12 +3365,13 @@ def registered_plain_payload(real: str, *, own: Callable[[], bool]) -> str:
 
 def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callable[[], bool]) -> str:
     tracked_dirs = {os.fspath(p) for name in tracked for p in Path(name).parents}
-    stack = [(real, "", False)]
+    stack: list[tuple[str, str, bool, str | None]] = [(real, "", False, None)]
+    off_list_counts: dict[str, int] = {}
     seen = 0
     try:
         dev = os.lstat(real).st_dev
         while stack:
-            current, relative, sensitive_parent = stack.pop()
+            current, relative, sensitive_parent, off_list_root = stack.pop()
             current_stat = os.lstat(current)
             if current_stat.st_dev != dev or not stat.S_ISDIR(current_stat.st_mode):
                 return "local payload could not be verified"
@@ -3380,6 +3381,11 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     seen += 1
                     if seen > _MERGED_WALK_ENTRIES:
                         return "local payload could not be verified"
+                    if off_list_root is not None:
+                        count = off_list_counts[off_list_root] + 1
+                        if count > _PYCACHE_SCAN_LIMIT:
+                            return "local payload could not be verified"
+                        off_list_counts[off_list_root] = count
                     if not relative and child.name == ".git":
                         continue  # the one .git file pinned by registration
                     name = child.name.casefold()
@@ -3390,21 +3396,22 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                     key = os.path.join(relative, child.name)
                     sensitive = sensitive_parent or _is_sensitive_ignored_name(name)
                     if child.is_symlink() and key not in tracked:
-                        # Do not recurse through arbitrary links. Only admit
-                        # ignored links with a known harmless witness; links
-                        # to other directories may conceal a nested repo.
-                        if own():
-                            continue  # existing own payload rule: only the link is removed
-                        if sensitive:
-                            return "sensitive ignored payload"
                         if _shared_dependencies_link(real, key):
                             continue
-                        target = os.path.realpath(child.path)
-                        target_stat = os.stat(target)
-                        if os.path.basename(target).casefold() == ".git" or stat.S_ISDIR(
-                            target_stat.st_mode
-                        ):
+                        # Unlinking an ignored file link (even .env or a
+                        # dangling link) removes no target bytes. Do not use
+                        # that witness for links into Git metadata or for
+                        # directory targets that may conceal repositories.
+                        link_target = os.path.realpath(child.path)
+                        if os.path.basename(link_target).casefold() == ".git":
                             return "unverified local payload"
+                        try:
+                            target_stat = os.stat(child.path)
+                        except FileNotFoundError:
+                            continue  # dangling; other stat failures remain unknown
+                        if stat.S_ISDIR(target_stat.st_mode):
+                            return "unverified local payload"
+                        continue
                     if child.is_dir(follow_symlinks=False):
                         if (
                             child.name in _OS_METADATA_FILES
@@ -3414,7 +3421,18 @@ def _registered_plain_disk_payload(real: str, tracked: set[str], *, own: Callabl
                             return "unverified local payload"
                         if sensitive and key not in tracked_dirs and not own():
                             return "sensitive ignored payload"
-                        stack.append((child.path, key, sensitive))
+                        # Keep the legacy bounded proof for off-list ignored
+                        # directories. An inner cache name must not give the
+                        # enclosing directory the regenerable-walk budget.
+                        child_root = off_list_root
+                        if (
+                            child_root is None
+                            and key not in tracked_dirs
+                            and child.name not in _REGENERABLE
+                        ):
+                            child_root = key
+                            off_list_counts[key] = 0
+                        stack.append((child.path, key, sensitive, child_root))
                     elif sensitive and key not in tracked and not own():
                         return "sensitive ignored payload"
             if {"head", "objects", "refs"} <= markers:

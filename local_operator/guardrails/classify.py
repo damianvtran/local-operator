@@ -2796,17 +2796,7 @@ def _rank_target(
             activity = plain_activity or worktree_activity(path, session_id)
             facts = _with_scan_note(activity.facts(), path)
             if own is None:
-                # Whose tree it is (QA Q1, PR #3964): the foreign-tree path
-                # through ``_reached_worktrees`` already names the ledger's
-                # creator, but a direct ``git worktree remove`` of a tree
-                # outside this family did not, so neither the agent nor the
-                # judge learned who to hand it back to. Display only — the
-                # rank above never reads it.
-                from local_operator.guardrails import provenance
-
-                creators = provenance.recorded_creators(path)
-                if creators:
-                    facts += "; recorded creator: " + ", ".join(creators)
+                facts = _with_recorded_creators(facts, path)
             if activity.pr_state == "open":
                 return RankedTarget(
                     target,
@@ -2916,24 +2906,8 @@ def _rank_target(
                     # Risk.HIGH (judge) without ``cleanup_hold=True`` so the
                     # judge/operator can review them normally; keep
                     # ``cleanup_hold=True`` for unreadable/barred/tracked-del.
-                    n = inventory.unverified_ignored
-                    reason = (
-                        f"{n} ignored {'entry' if n == 1 else 'entries'} the guard "
-                        "cannot prove regenerable"
-                    )
-                    conditions: tuple[str, ...] = (HOLD_IGNORED_UNVERIFIED,)
-                    if inventory.changes:
-                        c = inventory.changes
-                        reason += (
-                            f"; {c} tracked or untracked " f"{'change' if c == 1 else 'changes'}"
-                        )
-                        conditions += (HOLD_CHANGES,)
-                    return RankedTarget(
-                        target,
-                        Risk.HIGH,
-                        f"linked worktree state: {reason}",
-                        cleanup_hold=False,
-                        hold_conditions=conditions,
+                    return _plain_ignored_hold(
+                        target, inventory.unverified_ignored, inventory.changes
                     )
             idle = activity.pr_state == "none" and not activity.owners_running
             # OWN + CLEAN does not need the forge (operator escalation
@@ -3801,6 +3775,31 @@ def _literal_worktree_remove(
     return frozenset(paths)
 
 
+def _with_recorded_creators(facts: str, path: str) -> str:
+    from local_operator.guardrails.provenance import recorded_creators
+
+    # Display only: show whom to hand an unfamiliar checkout back to. This
+    # lookup is not the strict owner/registry proof.
+    creators = recorded_creators(path)
+    return facts + "; recorded creator: " + ", ".join(creators) if creators else facts
+
+
+def _plain_ignored_hold(
+    target: Target, ignored: int, changes: int, *, detail: str = ""
+) -> RankedTarget:
+    reason = (
+        f"{ignored} ignored {'entry' if ignored == 1 else 'entries'} the guard "
+        "cannot prove regenerable"
+    )
+    conditions: tuple[str, ...] = (HOLD_IGNORED_UNVERIFIED,)
+    if changes:
+        reason += f"; {changes} tracked or untracked {'change' if changes == 1 else 'changes'}"
+        conditions += (HOLD_CHANGES,)
+    return RankedTarget(
+        target, Risk.HIGH, f"linked worktree state: {reason}{detail}", hold_conditions=conditions
+    )
+
+
 def _exact_plain_cleanup(
     target: Target, path: str, prot: _Protected, session_id: str, env: Mapping[str, str]
 ) -> RankedTarget | WorktreeActivity | None:
@@ -3835,12 +3834,14 @@ def _exact_plain_cleanup(
     from functools import cache
 
     @cache
-    def own() -> bool:
-        # No ledger row is required. Consult it only for the existing creator
-        # exception (ignored payload / unread forge), never for durability.
-        return _owned_by_session(target, path, prot, session_id) is not None
+    def owned() -> tuple[str, list[str], str] | None:
+        # No ledger row is required. Only the creator's own family, not kin,
+        # can supply the existing ignored-payload / unknown-forge exception.
+        return _owned_by_session(target, path, prot, session_id)
 
-    state, activity = prov.registered_plain_worktree(path, root, session_id, own=own)
+    state, activity = prov.registered_plain_worktree(
+        path, root, session_id, own=lambda: owned() is not None
+    )
     facts = _with_scan_note(activity.facts(), path) if activity is not None else ""
     if activity is not None and activity.pr_state == "open":
         return RankedTarget(
@@ -3849,8 +3850,6 @@ def _exact_plain_cleanup(
             f"branch {activity.branch} has open {activity.pr_ref}; "
             f"finish or close it first ({facts})",
         )
-    if state == "clean":
-        return RankedTarget(target, Risk.LOW, f"a clean linked git worktree ({facts})")
     if state == "open PR/MR could not be ruled out":
         # A durable ref alone does not establish that a PR is closed. Keep
         # legacy merge-proof ranking without repeating the same forge lookup.
@@ -3863,18 +3862,59 @@ def _exact_plain_cleanup(
             "a planned literal --force removal",
             cleanup_hold=True,
         )
-    review = state.startswith("dirty") or state in (
-        "sensitive ignored payload",
-        "unverified local payload",
-    )
+    ownership = owned() or _owned_by_session(target, path, prot, session_id, kin=True)
+    if ownership is None and activity is not None:
+        facts = _with_recorded_creators(facts, path)
+    if state == "clean":
+        lineage = f"; {ownership[0]}" if ownership is not None else ""
+        return RankedTarget(target, Risk.LOW, f"a clean linked git worktree ({facts}{lineage})")
+    owner_note = f"{ownership[0]}; " if ownership is not None else ""
+    detail = f"; {facts}" if facts else ""
+    if state == "dirty":
+        # Plain Git refuses tracked/untracked changes, but an ordinary delete
+        # approval must not erase a separate ignored-payload hold. Inventory
+        # only the already-rejected dirty path, never the direct clean LOW.
+        inventory = prov.plain_cleanup_ignored_inventory(path, own_regenerable=owned() is not None)
+        if inventory is None:
+            return RankedTarget(
+                target,
+                Risk.HIGH,
+                "linked worktree state: could not verify ignored files",
+                cleanup_hold=True,
+                hold_conditions=(HOLD_IGNORED_UNREADABLE,),
+            )
+        if not inventory.changes:
+            return RankedTarget(
+                target,
+                Risk.HIGH,
+                "linked worktree state: Git cleanliness changed during verification",
+                cleanup_hold=True,
+            )
+        if inventory.unverified_ignored:
+            return _plain_ignored_hold(
+                target,
+                inventory.unverified_ignored,
+                inventory.changes,
+                detail=(f"; {ownership[0]}" if ownership is not None else "") + detail,
+            )
+    if state == "sensitive ignored payload":
+        # The disk proof stops at the first failing witness, so no full count
+        # is available. Retain the independent ignored-payload hold.
+        return RankedTarget(
+            target,
+            Risk.HIGH,
+            f"{owner_note}linked worktree state: ignored entries include {state}{detail}",
+            hold_conditions=(HOLD_IGNORED_UNVERIFIED,),
+        )
+    review = state.startswith("dirty") or state == "unverified local payload"
     if state == "busy":
         state = prov.state_phrase(path, state, session_id)
+    changes = f"; {_changes_phrase(path)}" if state == "dirty" and ownership is not None else ""
     return RankedTarget(
         target,
         Risk.HIGH,
-        f"linked worktree state: {state}" + (f"; {facts}" if facts else ""),
+        f"{owner_note}linked worktree state: {state}{changes}{detail}",
         cleanup_hold=not review,
-        hold_conditions=(HOLD_IGNORED_UNVERIFIED,) if state == "sensitive ignored payload" else (),
     )
 
 

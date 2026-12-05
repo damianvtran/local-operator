@@ -38,6 +38,7 @@ from local_operator.harness.message_types import (
     TEAM_BRIDGE_MESSAGE_TYPE,
 )
 from local_operator.harness.types import CustomMessage, Message, TextContent
+from local_operator.session.runtime import registry as runtime_registry
 
 SID = "aaaaaaaaaaaa"
 CHILD = "bbbbbbbbbbbb"
@@ -52,6 +53,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for sid in (SID, CHILD, OTHER, ASKER):
         (state / "sessions" / sid / "scratchpad").mkdir(parents=True)
     (state / "config.yml").write_text("version: 1\n")
+    # Exact plain cleanup requires a readable owner inventory even when empty.
+    runtime_registry.ensure_run_dir(state)
     # Synthetic trees are never live process cwd; dedicated worktree-removal
     # controls cover live/unknown inventory without depending on fleet latency.
     monkeypatch.setattr(prov, "_live_cwd_inside", lambda _, **_kw: False)
