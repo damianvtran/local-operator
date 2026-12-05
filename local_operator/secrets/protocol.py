@@ -34,11 +34,16 @@ import time
 from pathlib import Path
 from typing import Any
 
+from local_operator.secrets.errors import BrokerUnavailable
+
 #: Wire protocol version. Sent on every request and checked by the broker: the
 #: operator updates the runtime underneath live sessions (``AGENTS.md``), so a
 #: newer client meeting an older broker is routine, not exceptional, and must
 #: produce a clear message instead of a confusing parse error.
 PROTOCOL_VERSION = 1
+
+# EX_NOPERM: no usable rendezvous, not a startup race.
+BROKER_BIND_REFUSED_EXIT_CODE = 77
 
 #: Ceiling on a single frame. Comfortably above any credential — a 4096-bit RSA
 #: key in PEM is ~3 KiB — and small enough that a hostile length prefix cannot
@@ -139,7 +144,12 @@ def _runtime_fallback_dir(secrets_directory: Path) -> Path:
     prevents is silent.
     """
     digest = hashlib.sha256(str(secrets_directory).encode("utf-8")).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f"lop-secrets-{_uid_token()}-{digest}"
+    try:
+        root = Path(tempfile.gettempdir())
+    except FileNotFoundError as exc:
+        # gettempdir probes its candidates and raises ENOENT when none is writable.
+        raise BrokerUnavailable("no usable temporary directory for the broker socket") from exc
+    return root / f"lop-secrets-{_uid_token()}-{digest}"
 
 
 def ensure_runtime_dir(directory: Path) -> Path:
@@ -202,7 +212,7 @@ def socket_path(base: Path | None = None) -> Path:
 
     directory = secrets_dir(base)
     candidate = directory / SOCKET_FILENAME
-    if len(str(candidate)) <= MAX_SOCKET_PATH:
+    if len(os.fsencode(candidate)) <= MAX_SOCKET_PATH:
         return candidate
     return _runtime_fallback_dir(directory) / SOCKET_FILENAME
 

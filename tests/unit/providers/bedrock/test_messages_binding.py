@@ -28,7 +28,9 @@ from local_operator.providers.context import (
     ContextTokenTracker,
     measure_request,
 )
+from local_operator.providers.failover import ProviderError
 from local_operator.providers.image_rejection import forget_rejected_images
+from local_operator.research_evidence import BedrockEvidenceBinding, bedrock_wire_identity
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
 from local_operator.tools.builtin import build_read_tool
@@ -37,7 +39,11 @@ from local_operator.tools.library_tool import build_library_tool
 from . import eventstream as es
 
 MODEL = ModelSpec(provider="bedrock", model_id="ca.anthropic.claude-sonnet-5-5")
+THINKING_MODEL = MODEL.model_copy(
+    update={"reasoning_effort": "medium", "reasoning_efforts": ("medium",)}
+)
 KEY = "bedrock://env-bearer?region=ca-central-1"
+INERT_BEARER = "inert-no-send"
 
 
 def _thinking(tag: str) -> list[dict[str, Any]]:
@@ -63,7 +69,13 @@ def _tool() -> list[dict[str, Any]]:
     ]
 
 
-def _response(*, tool: bool = False, tag: str = "inert", complete: bool = True) -> httpx.Response:
+def _response(
+    *,
+    tool: bool = False,
+    tag: str = "inert",
+    complete: bool = True,
+    input_tokens: int | None = None,
+) -> httpx.Response:
     blocks = [_thinking(tag)]
     if tool:
         blocks.extend(
@@ -79,14 +91,17 @@ def _response(*, tool: bool = False, tag: str = "inert", complete: bool = True) 
             ]
         )
     events = es.anthropic_events(
-        text="portable output", extra_blocks=blocks, stop_reason="tool_use" if tool else "end_turn"
+        text="portable output",
+        extra_blocks=blocks,
+        stop_reason="tool_use" if tool else "end_turn",
+        usage={"input_tokens": input_tokens} if input_tokens is not None else None,
     )
     return httpx.Response(200, content=es.stream_bytes(events if complete else events[:-1]))
 
 
 @pytest.fixture
 def wire(monkeypatch):
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "inert-no-send")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", INERT_BEARER)
     monkeypatch.delenv("LOP_BEDROCK_ENDPOINT_URL", raising=False)
     return []
 
@@ -300,8 +315,10 @@ async def test_library_discovery_publishes_next_turn_and_keeps_tool_result(
         def stream(request: ChatRequest, signal: AbortSignal | None):
             return client.stream(request, KEY)
 
+        # A thinking response must have the same latched discovery head at
+        # mint and replay; a non-thinking fixture would send a moving tail.
         session = Session(
-            model=MODEL,
+            model=THINKING_MODEL,
             stream_fn=stream,
             tools=[build_read_tool(), build_library_tool()],
             transcript=Transcript(tmp_path / "session"),
@@ -318,6 +335,8 @@ async def test_library_discovery_publishes_next_turn_and_keeps_tool_result(
     first, warm, changed = [entry[2] for entry in wire]
     assert "library" not in [tool["name"] for tool in first["tools"]]
     assert first["tools"] == warm["tools"]
+    assert first["thinking"] == {"type": "adaptive"}
+    assert _portable(first)[0] == _portable(warm)[0] == _portable(changed)[0]
     assert len(_native(warm)) == 2
     assert "library" in [tool["name"] for tool in changed["tools"]]
     assert not _native(changed)
@@ -496,6 +515,96 @@ async def test_remint_after_leading_cut_counts_only_actual_native_prefix(wire):
             # that minted D did not send it. Equal tips alone are insufficient.
             await _send(client, _request(without(rows, *omissions)))
             assert actual() == expected
+
+
+@pytest.mark.asyncio
+async def test_latched_inline_ui_head_is_part_of_finalized_prefix(wire):
+    initial = ChatRequest(
+        model=THINKING_MODEL, messages=[Message.user("first")], inline_ui_hint="latched"
+    )
+    async with _client(wire, lambda _: _response(tag="A")) as http:
+        client = bedrock.BedrockAnthropicClient(http_client=http)
+        produced = await _send(client, initial)
+        followup = initial.model_copy(
+            update={
+                "messages": [
+                    *initial.messages,
+                    Message.assistant(
+                        "portable output", provider_payload=produced.provider_payload
+                    ),
+                    Message.user("next"),
+                ]
+            }
+        )
+        for hint, expected in (("latched", ["A"]), ("changed", []), (None, [])):
+            await _send(client, followup.model_copy(update={"inline_ui_hint": hint}))
+            body = wire[-1][2]
+            assert body["messages"][0]["content"][0]["text"] == (hint or "first")
+            assert [block["signature"] for block in _native(body)] == expected
+            assert _portable(body)[-2:] == [
+                ("assistant", [{"type": "text", "text": "portable output"}]),
+                ("user", [{"type": "text", "text": "next"}]),
+            ]
+
+
+@pytest.mark.asyncio
+async def test_synthetic_continuation_revalidates_without_erasing_native_suffix(wire):
+    def answer(count):
+        return _response(tag={1: "A", 2: "B", 3: "C"}.get(count, "reply"))
+
+    def signatures(body):
+        return [block["signature"] for block in _native(body)]
+
+    async with _client(wire, answer) as http:
+        client = bedrock.BedrockAnthropicClient(http_client=http)
+        first, second = Message.user("first"), Message.user("second")
+        event = await _send(client, _request([first]))
+        a = Message.assistant("portable output", provider_payload=event.provider_payload)
+        event = await _send(client, _request([first, a, second]))
+        b = Message.assistant("portable output", provider_payload=event.provider_payload)
+        event = await _send(client, _request([first, a, second, b]))
+        mint = wire[-1][2]
+        assert signatures(mint) == ["A", "B"]
+        synthetic = _portable(mint)[-1]
+        assert synthetic[0] == "user" and synthetic != _portable(mint)[-3]
+        c = Message.assistant("portable output", provider_payload=event.provider_payload)
+        next_user = Message.user("third")
+        for omit, expected in ((None, ["A", "B", "C"]), (a, ["B", "C"]), (b, ["A"])):
+            rows = [first, a, second, b, c, next_user]
+            replay = [
+                row.model_copy(update={"provider_payload": None}) if row is omit else row
+                for row in rows
+            ]
+            await _send(client, _request(replay))
+            body = wire[-1][2]
+            assert signatures(body) == expected
+            assert _portable(body) == _portable(mint) + [
+                ("assistant", [{"type": "text", "text": "portable output"}]),
+                ("user", [{"type": "text", "text": "third"}]),
+            ]
+        await _send(client, _request(rows, system_blocks=["changed"]))
+        changed = wire[-1][2]
+        assert signatures(changed) == []
+        assert _portable(changed) == [row for row in _portable(body) if row != synthetic]
+
+
+@pytest.mark.asyncio
+async def test_evidence_binding_and_prefix_mint_share_the_authorized_post(wire):
+    request = _request([Message.user("first")])
+    exact = bedrock_wire_identity(MODEL.model_id, "ca-central-1", KEY, (INERT_BEARER,))
+    wrong = bedrock_wire_identity(MODEL.model_id, "ca-central-1", KEY, ("different-fixture",))
+    async with _client(wire, lambda n: _response(input_tokens=None if n == 1 else 20)) as http:
+        client = bedrock.BedrockAnthropicClient(http_client=http)
+        request._evidence_binding = BedrockEvidenceBinding(expected=wrong)
+        with pytest.raises(ProviderError):
+            await _send(client, request)
+        assert not wire and request._evidence_binding.selected is None
+        request._evidence_binding = BedrockEvidenceBinding(expected=exact)
+        incomplete = await _send(client, request)
+        produced = await _send(client, request)
+    assert len(wire) == 2 and request._evidence_binding.selected == exact
+    assert incomplete.stop_reason == "incomplete" and incomplete.provider_payload is None
+    assert produced.stop_reason == "stop" and FIELD in produced.provider_payload["native_replay"]
 
 
 @pytest.mark.asyncio

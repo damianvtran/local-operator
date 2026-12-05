@@ -253,3 +253,11 @@ def test_lru_eviction_keeps_the_newest_entries(tmp_path: Path) -> None:
     assert first.key not in bucket  # evicted from MEMORY
     read = cache.read_entry(tmp_path, first)
     assert read is not None, "the evicted entry is still on disk"
+
+
+def test_gitea_pending_ttl_is_explicitly_90s() -> None:
+    pending = {"state": "open", "ci": {"status": "pending"}}
+    assert cache.ttl_seconds(pending, forge="gitea") == cache.TTL_OPEN_PENDING_GITEA_S
+    assert cache.ttl_seconds(pending, forge="gitea") == 90.0
+    assert cache.ttl_seconds(pending, forge="github") == cache.TTL_OPEN_PENDING_GITHUB_S
+    assert cache.ttl_seconds(pending, forge="gitlab") == cache.TTL_OPEN_PENDING_GITLAB_S

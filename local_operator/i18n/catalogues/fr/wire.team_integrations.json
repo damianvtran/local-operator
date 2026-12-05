@@ -7,6 +7,7 @@
   "wire.team_integrations.ask.details.credential_token": "Identifiant : un jeton d’app, enregistré dans le coffre de secrets de cet ordinateur sous {secret_name} (jamais affiché dans la conversation).",
   "wire.team_integrations.ask.details.none": "aucun",
   "wire.team_integrations.ask.details.permissions": "Autorisations : {permissions}",
+  "wire.team_integrations.ask.enable_hook.question": "Activer l’automatisation {source} « {hook_name} » pour « {app_name} » dans {org_name} ?",
   "wire.team_integrations.ask.mint_token.question": "Créer un jeton d’app pour « {app_name} » dans {org_name} ?",
   "wire.team_integrations.ask.publish.question": "Publier l’app d’intégration « {app_name} » dans {org_name} ?",
   "wire.team_integrations.ask.rotate_token.question": "Remplacer le jeton d’app {token_id} de « {app_name} » dans {org_name} ?",
@@ -19,6 +20,7 @@
   "wire.team_integrations.option.cancel.description": "Ne change rien ; ne crée aucun identifiant.",
   "wire.team_integrations.option.cancel_draft.description": "Laisse le brouillon inactif ; ne crée aucun identifiant.",
   "wire.team_integrations.scope.alerts_ingest": "publier des cartes d’alerte pouvant réveiller les répondeurs",
+  "wire.team_integrations.scope.chat_history": "lire les messages récents de ses canaux (lecture seule ; ne peut rien publier)",
   "wire.team_integrations.scope.chat_write": "publier des messages",
   "wire.team_integrations.scope.chat_write_thread": "répondre dans ses propres fils"
 }

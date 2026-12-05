@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     from local_operator.agents import AgentData, AgentRegistry
     from local_operator.clients.radient import RadientClient
     from local_operator.hub_sync.identity import Kind
+    from local_operator.server.desktop_idle_update import Channel as IdleUpdateChannel
 
 from local_operator.helpers import setup_cross_platform_environment
 
@@ -431,7 +432,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
 
     subparsers = parser.add_subparsers(dest="subcommand")
     # Human inspection shares the TUI runner, not the model tool schema.
-    from local_operator.memory_cli import configure_parser as configure_memory_parser
+    # Register from stdlib-only ``memory_arguments`` rather than ``memory_cli``
+    # so building the parser never pulls ``memory``, ``compaction``,
+    # ``harness.types``, ``pydantic``, and ``asyncio`` onto CLI startup.
+    from local_operator.memory_arguments import (
+        configure_parser as configure_memory_parser,
+    )
 
     memory_parser = subparsers.add_parser(
         "memory", help=_me.memory().envelope(locale=help_locale)["text"]
@@ -1174,6 +1180,9 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help=(_sv.listener_fd().envelope(locale=help_locale)["text"]),
     )
 
+    # Private desktop spawn contract; never a user-facing stop option.
+    serve_parser.add_argument("--desktop-idle-update-fd", type=int, help=argparse.SUPPRESS)
+
     # Mobile command: the phone-facing control plane (daemon + supervision).
     # Same lazy-import rule as ``serve`` — the mobile modules pull starlette/
     # uvicorn only when a mobile command actually runs.
@@ -1262,6 +1271,13 @@ def build_cli_parser() -> LocalizedArgumentParser:
     from local_operator.tunnels.arguments import add_parser as add_tunnel_parser
 
     add_tunnel_parser(subparsers, help_locale=help_locale)
+
+    # Opt-in VPN keep-alive & connection-readiness supervisor (`lop vpn`).
+    # Same stdlib-only registration rule: settings_io, YAML, and supervisor
+    # helpers load only when a `vpn` verb is dispatched.
+    from local_operator.vpn.arguments import add_parser as add_vpn_parser
+
+    add_vpn_parser(subparsers, parent_parser=parent_parser)
 
     # Encrypted secret store. Same discipline: argument registration is
     # stdlib-only, so `--version` and `--help` never load the crypto stack that
@@ -2097,6 +2113,16 @@ def build_cli_parser() -> LocalizedArgumentParser:
         choices=("evidence", "source-of-truth", "operator"),
         default="operator",
     )
+    # `lop sessions orphan-sweep`: settle inbox rows and ask-index entries whose
+    # conversation is gone (``asks/orphans.py``) -- the same pass `lop serve`
+    # runs at startup and every 10 minutes, for an operator who wants it now or
+    # wants to SEE what it would settle (`--dry-run`) before a release reaches
+    # the daemon. Output is the report as JSON (machine output, no prose), and
+    # the subparser is hidden like `hold`/`holds` above for the same reason: its
+    # help text would be new copy awaiting a translation wave.
+    orphan_sweep_parser = sessions_subparsers.add_parser("orphan-sweep", parents=[parent_parser])
+    orphan_sweep_parser.add_argument("--dry-run", action="store_true")
+    orphan_sweep_parser.add_argument("--full", action="store_true")
     holds_parser = sessions_subparsers.add_parser("holds", parents=[parent_parser])
     holds_parser.add_argument("--json", action="store_true")
     unhold_parser = sessions_subparsers.add_parser("unhold", parents=[parent_parser])
@@ -2283,15 +2309,12 @@ def build_cli_parser() -> LocalizedArgumentParser:
         "when",
         help=_wh.create_when().envelope(locale=help_locale)["text"],
     )
-    # From ``harness.wake_types``, NOT ``harness.wake``. The help names the SHARED
-    # cap rather than a second number that could drift from it — but the parser is
-    # built on EVERY command, so importing it from the scheduler module pulled
-    # ``harness.wake`` and the pydantic model construction beneath it onto
-    # ``lop --version``, which builds this option group and never uses it.
-    # Measured with a profile of that command: ``harness/wake.py:1(<module>)`` at
-    # **1.214 s cumulative**, the single largest term in ``build_cli_parser``.
-    # The constant is data with no dependencies; it belongs with the DTOs.
-    from local_operator.harness.wake_types import MAX_WAKE_MESSAGE_CHARS
+    # From stdlib-only ``harness.wake_limits``, NOT ``harness.wake_types`` or
+    # ``harness.wake``. Both ``wake_types`` and ``wake`` re-export the same
+    # constant, so the help text names the single shared cap without pulling
+    # ``pydantic`` model construction onto ``build_cli_parser`` on every CLI
+    # invocation.
+    from local_operator.harness.wake_limits import MAX_WAKE_MESSAGE_CHARS
 
     wake_create.add_argument(
         "message",
@@ -2627,6 +2650,46 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help=_in.status().envelope(locale=help_locale)["text"],
         parents=[parent_parser],
     )
+    install_subparsers.add_parser(
+        "check",
+        help=_in.check().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser = install_subparsers.add_parser(
+        "repair",
+        help=_in.repair().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help=_in.force().envelope(locale=help_locale)["text"],
+    )
+    repair_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser = install_subparsers.add_parser(
+        "rollback",
+        help=_in.rollback().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    rollback_parser.add_argument(
+        "generation",
+        nargs="?",
+        default=None,
+        metavar="GENERATION",
+        help=_in.generation().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
 
     # wire.exec is deferred from client bundles: render these plain-string
     # argparse consumers in-process, using the parser build's locale snapshot.
@@ -2901,75 +2964,108 @@ def _propagate_global_flags(
         from local_operator.i18n.cli_help import help_locale as resolve_help_locale
 
         help_locale = resolve_help_locale()
-    for action in parser._actions:
-        if not isinstance(action, argparse._SubParsersAction):
-            continue
-        seen: set[int] = set()
-        for subparser in action.choices.values():
-            if id(subparser) in seen:
+
+    # Resolve the six propagated flag help strings ONCE per top-level
+    # ``_propagate_global_flags`` call rather than re-rendering them for every
+    # one of the ~300 subparsers in the CLI tree. Resolved lazily on the first
+    # subparser (and conditional ``--yolo`` only when a subparser actually sets
+    # ``yolo_needs_grant``) so parsers without subcommands do no extra work and
+    # standalone callers keep fresh locale resolution on every call.
+    yolo_help: str | None = None
+    yolo_conditional_help: str | None = None
+    resume_help: str | None = None
+    hosting_help: str | None = None
+    model_help: str | None = None
+    run_in_help: str | None = None
+
+    def _walk(current: argparse.ArgumentParser) -> None:
+        nonlocal yolo_help, yolo_conditional_help, resume_help
+        nonlocal hosting_help, model_help, run_in_help
+        for action in current._actions:
+            if not isinstance(action, argparse._SubParsersAction):
                 continue
-            seen.add(id(subparser))
-            _add_global_flag(
-                subparser,
-                "--yolo",
-                action="store_true",
-                default=argparse.SUPPRESS,
-                help=(
-                    # A VERB WITH A CONDITIONAL ``--yolo`` SAYS SO instead of
-                    # advertising the unconditional global promise: a peer create
-                    # runs unattended only when the target device grants this one
-                    # ``unattended`` (design §2 OQ4 — the target decides), so the
-                    # global sentence would promise the flag something the product
-                    # makes conditional. The verb marks itself; see ``network.cli``.
-                    _gh.yolo_conditional().envelope(locale=help_locale)["text"]
-                    if getattr(subparser, "yolo_needs_grant", False)
-                    else _gh.yolo().envelope(locale=help_locale)["text"]
-                ),
-            )
-            _add_global_flag(
-                subparser,
-                "--resume",
-                nargs="?",
-                const=RESUME_LATEST,
-                default=argparse.SUPPRESS,
-                metavar="SESSION_ID",
-                dest="resume",
-                help=_gh.propagated_resume().envelope(locale=help_locale)["text"],
-            )
-            # The run-shaping trio, for the same reason and by the same
-            # mechanism. An external supervisor driving `lop exec` composes its
-            # argv programmatically and naturally writes the flags AFTER the
-            # subcommand — `lop exec - --json --model X` — which failed with
-            # "unrecognized arguments" and an exit 2 that reads like a bad
-            # install rather than a word-order rule. They select which model
-            # answers and where it runs, so silently ignoring them would be
-            # worse than the parse error: the run would proceed against the
-            # wrong model, in the wrong directory.
-            _add_global_flag(
-                subparser,
-                "--hosting",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="hosting",
-                help=_gh.propagated_hosting().envelope(locale=help_locale)["text"],
-            )
-            _add_global_flag(
-                subparser,
-                "--model",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="model",
-                help=_gh.propagated_model().envelope(locale=help_locale)["text"],
-            )
-            _add_global_flag(
-                subparser,
-                "--run-in",
-                type=str,
-                default=argparse.SUPPRESS,
-                dest="run_in",
-                help=_gh.propagated_run_in().envelope(locale=help_locale)["text"],
-            )
-            _propagate_global_flags(subparser, help_locale=help_locale)
+            seen: set[int] = set()
+            for subparser in action.choices.values():
+                if id(subparser) in seen:
+                    continue
+                seen.add(id(subparser))
+                if getattr(subparser, "yolo_needs_grant", False):
+                    if yolo_conditional_help is None:
+                        # A VERB WITH A CONDITIONAL ``--yolo`` SAYS SO instead of
+                        # advertising the unconditional global promise: a peer create
+                        # runs unattended only when the target device grants this one
+                        # ``unattended`` (design §2 OQ4 — the target decides), so the
+                        # global sentence would promise the flag something the product
+                        # makes conditional. The verb marks itself; see ``network.cli``.
+                        yolo_conditional_help = _gh.yolo_conditional().envelope(locale=help_locale)[
+                            "text"
+                        ]
+                    selected_yolo_help = yolo_conditional_help
+                else:
+                    if yolo_help is None:
+                        yolo_help = _gh.yolo().envelope(locale=help_locale)["text"]
+                    selected_yolo_help = yolo_help
+                if resume_help is None:
+                    resume_help = _gh.propagated_resume().envelope(locale=help_locale)["text"]
+                if hosting_help is None:
+                    hosting_help = _gh.propagated_hosting().envelope(locale=help_locale)["text"]
+                if model_help is None:
+                    model_help = _gh.propagated_model().envelope(locale=help_locale)["text"]
+                if run_in_help is None:
+                    run_in_help = _gh.propagated_run_in().envelope(locale=help_locale)["text"]
+                _add_global_flag(
+                    subparser,
+                    "--yolo",
+                    action="store_true",
+                    default=argparse.SUPPRESS,
+                    help=selected_yolo_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--resume",
+                    nargs="?",
+                    const=RESUME_LATEST,
+                    default=argparse.SUPPRESS,
+                    metavar="SESSION_ID",
+                    dest="resume",
+                    help=resume_help,
+                )
+                # The run-shaping trio, for the same reason and by the same
+                # mechanism. An external supervisor driving `lop exec` composes its
+                # argv programmatically and naturally writes the flags AFTER the
+                # subcommand — `lop exec - --json --model X` — which failed with
+                # "unrecognized arguments" and an exit 2 that reads like a bad
+                # install rather than a word-order rule. They select which model
+                # answers and where it runs, so silently ignoring them would be
+                # worse than the parse error: the run would proceed against the
+                # wrong model, in the wrong directory.
+                _add_global_flag(
+                    subparser,
+                    "--hosting",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="hosting",
+                    help=hosting_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--model",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="model",
+                    help=model_help,
+                )
+                _add_global_flag(
+                    subparser,
+                    "--run-in",
+                    type=str,
+                    default=argparse.SUPPRESS,
+                    dest="run_in",
+                    help=run_in_help,
+                )
+                _walk(subparser)
+
+    _walk(parser)
 
 
 def _credential_git_helper_command(args: argparse.Namespace) -> int:
@@ -3196,6 +3292,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             # the automatic one — the state `reset_setting` exists to avoid, and the
             # reason the flag is on the rows that carry it (review round 1, M4).
             settings_io.reset_setting(config_manager, setting)
+            if setting.key.startswith("vpn."):
+                from local_operator.vpn.install import sync_vpn_service
+
+                sync_vpn_service(config_manager.config_dir)
             print(_cct(_cc.cleared(key=args.key)))
             return 0
         # An ENUM's displayed LABEL is not always its stored VALUE (D11).
@@ -3282,6 +3382,10 @@ def config_edit_command(args: argparse.Namespace) -> int:
             )
 
             sync_connector_service(config_manager.config_dir)
+        if setting.key.startswith("vpn."):
+            from local_operator.vpn.install import sync_vpn_service
+
+            sync_vpn_service(config_manager.config_dir)
 
         # Report what was STORED, not what was typed. `write_setting` may
         # normalize (a hotkey's `CTRL+G` is stored as `ctrl+g`), and echoing
@@ -7674,15 +7778,15 @@ def sessions_resume_command(args: argparse.Namespace) -> int:
 def _carry_lines(result: dict[str, Any]) -> list[str]:
     """The scheduled-state lines a move reports when it carried any (§ ``MoveCarryBlock``).
 
-    Up to three sentences, each a fact about a different half, and the wake half
+    Each sentence is a distinct fact, and the wake half
     is BOTH-OR (design round 1, D4): the quiet ``running_notice`` confirms a
     carried wake whose supervisor was verified running, so a live schedule is not
     indistinguishable from no schedule; the loud ``notice`` is its complement —
     wakes arrived and the supervisor that would fire them is not running, so the
     line names the command and the device it must run on ('lop wake install' on
     the named device). The monitor line says what does not travel (the state) and
-    what happens instead (its checks start fresh on the destination). Absent keys
-    print nothing: a move that carried nothing new prints exactly as before.
+    what happens instead (its checks start fresh on the destination). The skill
+    receipt separately says whether the destination pinned a source selection.
     """
     carry = result.get("carry")
     if not isinstance(carry, dict):
@@ -7698,6 +7802,13 @@ def _carry_lines(result: dict[str, Any]) -> list[str]:
         text = carry.get(key)
         if isinstance(text, str) and text:
             lines.append(text)
+    from local_operator.skills.manifest import (
+        skill_transfer_receipt,
+        skill_transfer_status,
+    )
+
+    if status := skill_transfer_status(carry.get("skill_selection")):
+        lines.append(skill_transfer_receipt(status)["message"])
     return lines
 
 
@@ -8277,6 +8388,9 @@ def _sessions_move_yes_declined(
       process can unset it — so this is defence in depth, never a security
       boundary; the receiver's own ``workset_import`` grant stays the enforcement
       point.
+    * ``cwd_unknown`` — the session's working folder is not recorded and it mentions
+      git folders (``Manifest.cwd_gap``): whether they hold its work is the user's
+      call, which ``--yes`` cannot make.
     * ``carry_unavailable`` — the preflight says the files cannot travel (no
       ``workset_import`` grant on the destination, an older destination). Leaving
       them behind is a decision the caller states with ``--without-working-set`` or
@@ -8305,6 +8419,28 @@ def _sessions_move_yes_declined(
     if in_agent_shell():
         message = _sessions_move_agent_message("--yes", surfaces)
         return _sessions_move_declined("agent_shell", message, block, surfaces)
+    if block.get("cwd_unknown_reason") == "rejected" or any(
+        isinstance(row, Mapping) and row.get("sources") == ["cwd:rejected"]
+        for row in block.get("worktrees") or []
+    ):
+        # The record exists but is not safe to inspect. Reuse the explicit
+        # files-stay choice, not a claim that it was never recorded or that the
+        # destination could fix this by accepting files on a retry.
+        message = _wsh.needs_confirmation(
+            source=workset_text.source_label(block, "?"),
+            digest=str(block.get("scope_digest") or ""),
+        )
+        return _sessions_move_declined("cwd_rejected", message, block, surfaces)
+    if block.get("cwd_known") is False and block.get("mentioned"):
+        # THE CWD GAP IS ITS OWN REASON (review #4403, U1/R1-m1/Q-2; coordinator ruling
+        # 2). Its plan never carries files, so it used to fall into
+        # ``carry_unavailable`` below — "{device} cannot take the working files … try
+        # again once it can" — which is false when the destination holds the grant,
+        # and a retry that can never work. The truth: nobody knows whether the
+        # mentioned folders are this conversation's work, and ``--yes`` must not decide
+        # that. Same condition as ``workset.Manifest.cwd_gap``.
+        message = _wsh.yes_cwd_unknown(source=workset_text.source_label(block, "?"))
+        return _sessions_move_declined("cwd_unknown", message, block, surfaces)
     if not block.get("carries_files"):
         message = _wsh.yes_carry_unavailable(device=device)
         return _sessions_move_declined("carry_unavailable", message, block, surfaces)
@@ -8644,7 +8780,13 @@ def _sessions_move_workset_words(
     if code in ("working_set_unconfirmed", "working_set_changed"):
         digest = str(block.get("scope_digest") or "")
         keeper = workset_text.source_label(block, "?")
-        lines.append(render_resolved(_wsh.needs_confirmation(source=keeper, digest=digest)))
+        if workset_text.cwd_gap(block):
+            # UX #4403 U4: "has working files … --confirm-working-set" read as "send
+            # them"; in the gap, confirming LEAVES the mentioned folders, so say so.
+            line = _wsh.needs_confirmation_cwd_unknown(source=keeper, digest=digest)
+        else:
+            line = _wsh.needs_confirmation(source=keeper, digest=digest)
+        lines.append(render_resolved(line))
     return lines
 
 
@@ -8905,6 +9047,17 @@ def sessions_command(args: argparse.Namespace) -> int:
 
     if getattr(args, "sessions_command", None) == "holds":
         return sessions_holds_command(args)
+
+    if getattr(args, "sessions_command", None) == "orphan-sweep":
+        from local_operator.asks import orphans
+
+        report = orphans.sweep_with_peers(
+            config_dir(),
+            dry_run=bool(args.dry_run),
+            incremental=not bool(args.full),
+        )
+        print(_json.dumps(report.as_dict(), indent=2))
+        return 0
 
     if getattr(args, "sessions_command", None) == "unhold":
         return sessions_unhold_command(args)
@@ -13004,19 +13157,38 @@ def arm_adopted_boot_deadline(
     return done
 
 
-def serve_command(host: str, port: int, reload: bool, *, listener_fd: int | None = None) -> int:
+def serve_command(
+    host: str,
+    port: int,
+    reload: bool,
+    *,
+    listener_fd: int | None = None,
+    idle_update_control: Any = None,
+) -> int:
     # Install before importing the server or uvicorn: startup diagnostics must
     # not inherit the CLI's synchronous stderr handler. No other CLI changes.
     from local_operator.serve_logging import configure_serve_logging
 
     handler = configure_serve_logging()
     try:
-        return _serve_command(host, port, reload, listener_fd=listener_fd)
+        if idle_update_control is None:
+            return _serve_command(host, port, reload, listener_fd=listener_fd)
+        with idle_update_control.socket:
+            return _serve_command(
+                host, port, reload, listener_fd=listener_fd, idle_update_control=idle_update_control
+            )
     finally:
         handler.close()
 
 
-def _serve_command(host: str, port: int, reload: bool, *, listener_fd: int | None = None) -> int:
+def _serve_command(
+    host: str,
+    port: int,
+    reload: bool,
+    *,
+    listener_fd: int | None = None,
+    idle_update_control: Any = None,
+) -> int:
     """Start the FastAPI server using uvicorn.
 
     The bind address is refused unless it is loopback-only, with no override
@@ -13082,7 +13254,13 @@ def _serve_command(host: str, port: int, reload: bool, *, listener_fd: int | Non
     # for why all THREE names go (the escape hatch included) and why the removal
     # is in place rather than a returned copy.
     from local_operator.agent_shell import drop_agent_shell_marker_from_environ
+    from local_operator.guard.surface import capture_host_can_answer
 
+    # BEFORE the drop, in this order on purpose (Guard RFC, security review S-1): "was this
+    # daemon started by an agent's shell or a console pane" is exactly what the drop erases,
+    # and the desktop Guard routes' person-only gate (``share-again``, ``can_answer``) needs
+    # the answer. Read once here, published as ``app.state.guard_host_can_answer``.
+    capture_host_can_answer()
     drop_agent_shell_marker_from_environ()
 
     try:
@@ -13216,6 +13394,11 @@ def _serve_command(host: str, port: int, reload: bool, *, listener_fd: int | Non
         from local_operator.server import peer_check
 
         peer_check.ensure_resolving()
+        http_protocol = peer_check.gated_protocol_class()
+        if idle_update_control is not None and listener_fd is None:
+            from local_operator.server import desktop_idle_update
+
+            http_protocol = desktop_idle_update.stream_protocol(http_protocol, asgi_app)
         # dictConfig otherwise closes ALL existing handlers (including ours)
         # and reinstalls synchronous stderr handlers before startup can run.
         config = uvicorn.Config(
@@ -13223,7 +13406,7 @@ def _serve_command(host: str, port: int, reload: bool, *, listener_fd: int | Non
             host=host,
             port=resolved_port,
             log_config=None,
-            http=peer_check.gated_protocol_class(),
+            http=http_protocol,
         )
         # Retain the Server object so a ready-successor handoff can pause/resume
         # ACCEPTORS on it without a kill: the listener socket lives in this frame
@@ -13238,6 +13421,10 @@ def _serve_command(host: str, port: int, reload: bool, *, listener_fd: int | Non
         )
         serve_ref["server"] = server
         serve_ref["owner"] = asgi_app.state.listener_owner
+        if idle_update_control is not None and listener_fd is None:
+            from local_operator.server import desktop_idle_update
+
+            desktop_idle_update.bind(asgi_app, idle_update_control, server)
         # ``KeyboardInterrupt`` caught here because this path replaces
         # ``uvicorn.run``, which catches it around the same call. uvicorn's own
         # signal handling turns Ctrl+C into a clean shutdown while it is
@@ -19152,11 +19339,11 @@ def _install_headless_locale(args: argparse.Namespace) -> None:
     French ``--help``.
 
     WHERE IT RUNS. :func:`main` calls this after the config store this process
-    will read is final (``config_dir()`` plus the startup migrations) and
-    before the first dispatch branch, so every command below, the headless
-    REPL and the local ``exec`` run inherit the one move. It is deliberately
-    not per-command: one move per process is the contract ``set_active_locale``
-    documents, and a second call would only pay another config read.
+    will read is final and before dispatch, so every command, the headless
+    REPL and the local ``exec`` run inherit the one move. Most commands run
+    startup migrations first; VPN resolves locale read-only so it can also
+    localize a refusal before permitting any migration. One move per process
+    is the contract ``set_active_locale`` documents.
 
     THE TWO EXCLUSIONS, both of them reasoned in ``i18n.boot``:
 
@@ -19298,6 +19485,86 @@ def _exit_quietly_on_broken_pipe() -> int:
     return 1
 
 
+def _prepare_startup_channels(args: argparse.Namespace) -> IdleUpdateChannel | None:
+    """Preserve the original child's control and scrub the bearer before any shell probe."""
+    idle_update_control = None
+    update_fd = getattr(args, "desktop_idle_update_fd", None)
+    if update_fd is not None:
+        from local_operator.server import desktop, desktop_idle_update
+
+        idle_update_control = desktop_idle_update.adopt(update_fd)
+        # Never keep control on supervised/adopted launches or across the
+        # compatibility bearer re-exec. A valid but disabled descriptor is
+        # closed here, not left inheritable by the old startup path.
+        if idle_update_control is not None and (
+            args.reload
+            or args.listener_fd is not None
+            or args.install_service
+            or os.environ.get(desktop.TOKEN_FD_ENV) != "0"
+            or desktop.TOKEN_ENV in os.environ
+        ):
+            idle_update_control.socket.close()
+            idle_update_control = None
+    # The direct owned launch can choose its own branded binary. Re-exec
+    # here would discard its now close-on-exec channel. Ordinary launches
+    # keep the same branding and compatibility bearer behavior.
+    if idle_update_control is None:
+        _maybe_brand_process(args)
+
+    if args.subcommand == "serve" and not getattr(args, "reload", False):
+        # (``--reload`` is excluded: uvicorn's reloader re-imports the app in a CHILD
+        # whose only inherited channel is the environment, so it keeps today's env
+        # behaviour. It is a developer mode the desktop app never launches.)
+        # FIRST after branding, before the login-shell PATH probe spawns anything:
+        # move the desktop bearer out of the environment so no child -- that probe's
+        # shell, a session runtime, a reload successor -- is ever handed it. Why a
+        # descriptor and not the environment: ``server.desktop.TOKEN_FD_ENV``.
+        from local_operator.server.desktop import adopt_spawn_bearer
+
+        adopt_spawn_bearer()
+        if idle_update_control is not None:
+            from local_operator.server.desktop import has_adopted_spawn_bearer
+
+            if not has_adopted_spawn_bearer():
+                idle_update_control.socket.close()
+                idle_update_control = None
+    return idle_update_control
+
+
+def _dispatch_serve(args: argparse.Namespace, idle_update_control: IdleUpdateChannel | None) -> int:
+    if args.install_service:
+        # Installation returns before warming a runtime: this command's
+        # product is the user unit, not a second foreground API listener.
+        from local_operator import services
+
+        result = services.install_linux_serve_service(args.port)
+        for line in result["lines"]:
+            print(line)
+        return 0 if result["ok"] else 1
+    # The desktop daemon engages a runtime for every conversation the app
+    # opens cold, so it keeps ONE pre-imported standby for its root (see
+    # ``session/runtime/standby.py`` for the cost it removes and the
+    # guards). ``daemon=True`` puts it in the root's singleton slot: the
+    # count of spares per root is capped, and the app's surface must not
+    # lose its spare to whichever TUI happened to start first. Here, at the
+    # CLI dispatch, rather than in ``serve_command`` or the app's lifespan:
+    # those are what the suite drives in-process, and a test must never
+    # leave a warmed interpreter behind.
+    from local_operator.session.runtime import standby
+
+    standby.enable_warming(daemon=True)
+    # Use the provided host, port, and reload options for serving the API.
+    if idle_update_control is not None:
+        return serve_command(
+            args.host,
+            args.port,
+            args.reload,
+            listener_fd=args.listener_fd,
+            idle_update_control=idle_update_control,
+        )
+    return serve_command(args.host, args.port, args.reload, listener_fd=args.listener_fd)
+
+
 def main() -> int:
     # Name this process in the OS process listing. On Linux this is a
     # ~microsecond `prctl` on the current process and nothing else happens; the
@@ -19328,23 +19595,7 @@ def main() -> int:
             print(str(tr("cli.exec_runtime")(_er.temporary_conflicts_resume())), file=sys.stderr)
             return 2
 
-        # macOS: replace this process with a branded image so Activity Monitor
-        # stops showing a wall of `python3.x`. NEVER RETURNS when it brands;
-        # a no-op everywhere else. Placed after the parse so `--version` and
-        # `--help` (which argparse exits from inside `parse_args`) never pay it.
-        _maybe_brand_process(args)
-
-        if args.subcommand == "serve" and not getattr(args, "reload", False):
-            # (``--reload`` is excluded: uvicorn's reloader re-imports the app in a CHILD
-            # whose only inherited channel is the environment, so it keeps today's env
-            # behaviour. It is a developer mode the desktop app never launches.)
-            # FIRST after branding, before the login-shell PATH probe below spawns anything:
-            # move the desktop bearer out of the environment so no child -- that probe's
-            # shell, a session runtime, a reload successor -- is ever handed it. Why a
-            # descriptor and not the environment: ``server.desktop.TOKEN_FD_ENV``.
-            from local_operator.server.desktop import adopt_spawn_bearer
-
-            adopt_spawn_bearer()
+        idle_update_control = _prepare_startup_channels(args)
 
         # Prime the login-shell PATH only on paths that actually spawn
         # subprocess work: the interactive session, exec, serve and mobile all
@@ -19554,22 +19805,31 @@ def main() -> int:
         # own env config and the session factory does the same lazily — a
         # dead local would only invite drift.
         base_dir = config_dir()
-        # THE ONE place config migrations run: the `lop` entry point, for the
-        # config dir this command is about to use. Never from ConfigManager
-        # construction — see ``local_operator.config_migrations``.
-        from local_operator.config_migrations import run_startup_migrations
 
-        # ``surface``/``command`` feed the startup seam's seed-update arm only:
-        # the surface picks its notice channel and the command spelling skips
-        # the arm for `agents sync`, whose own body owns read-only/apply work.
-        # The surface comes from the SAME helper the ``use_tui`` decision below
-        # reads, so a launch the app runs as a TUI can never be tagged "cli"
-        # here (see ``_startup_surface`` for the one accepted drift).
-        run_startup_migrations(
-            base_dir,
-            surface=_startup_surface(args),
-            command=_seed_sync_command(args),
-        )
+        def prepare_config_write() -> None:
+            # THE ONE place config migrations run: the `lop` entry point, for
+            # the config dir this command will use, never ConfigManager construction.
+            from local_operator.config_migrations import run_startup_migrations
+
+            # Share the same surface decision as `use_tui`; the command spelling
+            # lets `agents sync` own its own read-only/apply work.
+            run_startup_migrations(
+                base_dir,
+                surface=_startup_surface(args),
+                command=_seed_sync_command(args),
+            )
+
+        if args.subcommand == "vpn":
+            # Inspection, the foreground supervisor, and rejected commands are
+            # not config writers. Even recording the startup key inventory here
+            # would leave a sidecar behind for a command that never made a change.
+            # Locale activation is read-only (and leaves --json in English).
+            _install_headless_locale(args)
+            from local_operator.vpn.cli import main as vpn_main
+
+            return vpn_main(args, config_dir=base_dir, before_config_write=prepare_config_write)
+
+        prepare_config_write()
         # THE HEADLESS COMMAND'S LANGUAGE, ONCE, BEFORE THE FIRST BRANCH BELOW.
         # Every dispatch branch below renders keyed copy, and until this call
         # nothing had moved the process off the renderer's `en` default — so a
@@ -19843,29 +20103,7 @@ def main() -> int:
                 print(f"\n\033[1;31mError: {str(e)}\033[0m", file=sys.stderr)
                 return 1
         elif args.subcommand == "serve":
-            if args.install_service:
-                # Installation returns before warming a runtime: this command's
-                # product is the user unit, not a second foreground API listener.
-                from local_operator import services
-
-                result = services.install_linux_serve_service(args.port)
-                for line in result["lines"]:
-                    print(line)
-                return 0 if result["ok"] else 1
-            # The desktop daemon engages a runtime for every conversation the app
-            # opens cold, so it keeps ONE pre-imported standby for its root (see
-            # ``session/runtime/standby.py`` for the cost it removes and the
-            # guards). ``daemon=True`` puts it in the root's singleton slot: the
-            # count of spares per root is capped, and the app's surface must not
-            # lose its spare to whichever TUI happened to start first. Here, at the
-            # CLI dispatch, rather than in ``serve_command`` or the app's lifespan:
-            # those are what the suite drives in-process, and a test must never
-            # leave a warmed interpreter behind.
-            from local_operator.session.runtime import standby
-
-            standby.enable_warming(daemon=True)
-            # Use the provided host, port, and reload options for serving the API.
-            return serve_command(args.host, args.port, args.reload, listener_fd=args.listener_fd)
+            return _dispatch_serve(args, idle_update_control)
         elif args.subcommand == "hub":
             if args.hub_command == "status":
                 return hub_status_command(args, base_dir)
@@ -20096,8 +20334,11 @@ def main() -> int:
             # they install nothing from a network, so they never consult PyPI.
             from local_operator.update import (
                 DEFAULT_KEEP_GENERATIONS,
+                install_check_command,
                 install_migrate_command,
                 install_prune_command,
+                install_repair_command,
+                install_rollback_command,
                 install_status_command,
             )
 
@@ -20113,7 +20354,22 @@ def main() -> int:
                 return install_migrate_command()
             if action == "status":
                 return install_status_command()
-            print("usage: lop install {status, prune, migrate}", file=sys.stderr)
+            if action == "check":
+                return install_check_command()
+            if action == "repair":
+                return install_repair_command(
+                    force=bool(getattr(args, "force", False)),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            if action == "rollback":
+                return install_rollback_command(
+                    generation=getattr(args, "generation", None),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            print(
+                "usage: lop install {status, check, repair, rollback, prune, migrate}",
+                file=sys.stderr,
+            )
             return 1
         elif args.subcommand == "exec":
             # The positional refusal lives in one helper because the remote

@@ -1,0 +1,265 @@
+{
+  "schema_version": "osworld21_matched20_run_identity.v1",
+  "study_classification": "exploratory_stratified_matched_pilot_n20_secondary_native_product_plus_pr4826_ablation",
+  "benchmark_release": "osworld-v2.1",
+  "osworld_v2_git_head": "3d778a3c9a34a079316f70df023b166700445792",
+  "upstream_pins": {
+    "framework_base": "325ab352e2ff7410854bf8e3324c391bc60e7526",
+    "gated_task_revision": "0a1aadad95aa79b00b3783e717d865089ab06e26",
+    "gated_assets_revision": "384b3834faba5700a7b589e6cc181490c9808949",
+    "web_fixture_revision": "60c89fe6a8ed934668619d8d26132848239eb8ee",
+    "guest_server_revision": "a3cc3f0c64e463f020d1a44780307e9b46cbcab1",
+    "offline82_manifest_sha256": "a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257"
+  },
+  "cohort_manifest": {
+    "path": "docs/benchmarks/osworld_2/offline20-v21-candidate.json",
+    "sha256": "383e125d0beb14572e7554a0b473e4f2a0f585d3199661c0e4303e25bc847145",
+    "n_tasks": 20,
+    "deterministic_non_judge_tasks": 16,
+    "eval_model_judge_tasks": [
+      "031",
+      "077",
+      "082",
+      "092"
+    ],
+    "selection_seed": "lop-osworld-v2.1-offline82-cohort20-v1",
+    "run_order": [
+      "082",
+      "048",
+      "026",
+      "065",
+      "043",
+      "058",
+      "077",
+      "104",
+      "021",
+      "063",
+      "080",
+      "002",
+      "042",
+      "031",
+      "072",
+      "056",
+      "092",
+      "029",
+      "054",
+      "106"
+    ]
+  },
+  "episodes_archive": {
+    "path": "docs/benchmarks/osworld_2/v2.1/matched-offline20/episodes.jsonl",
+    "sha256": "bbde09fb7aea98816e3ead3f8a354be7a8c18c1a5402287d578c33cbcc8f1a00",
+    "total_paid_rows": 137,
+    "primary_rows_attempt_1": 120,
+    "archived_superseded_rows_attempt_0": 17,
+    "execution_window_utc": {
+      "first_episode_start": "2026-12-05T02:45:01Z",
+      "last_episode_finish": "2026-12-05T07:33:30Z"
+    }
+  },
+  "guest_image": {
+    "ami_id": "ami-01017272139e01feb",
+    "region": "us-east-1",
+    "instance_type": "m5.2xlarge",
+    "resolution": "1920x1080",
+    "os": "Ubuntu (OSWorld 2.1 upstream snapshot)",
+    "isolation": "fresh ephemeral EC2 VM per episode, terminated immediately after env.evaluate()"
+  },
+  "harnesses": {
+    "local_operator_v1": {
+      "arm_ids": [
+        "sonnet55_lop_v1",
+        "sol62_lop_v1"
+      ],
+      "description": "local-operator pre-#4826 baseline (PR #4820 wire meter + PR #4825 prompt-cache/verifier efficiency)",
+      "wheel_sha256": "5eed07be92f58406ea817ac3b835532ecf7ceb832b5bb09349d6c0c1bddb0f05",
+      "included_prs": [
+        "#4820",
+        "#4825"
+      ],
+      "runtime": "local_operator.evaluation.guest_worker (shared SDK Session runtime)"
+    },
+    "local_operator_v2": {
+      "arm_ids": [
+        "sonnet55_lop_v2",
+        "sol62_lop_v2"
+      ],
+      "description": "local-operator post-#4826 primary treatment (v0.118.0 + PR #4825; includes PR #4820, PR #4825, and PR #4826)",
+      "wheel_sha256": "640b8a1bd18678bb8692edeedcb36c811aa71e0cd305b75945a2897dffe26246",
+      "included_prs": [
+        "#4820",
+        "#4825",
+        "#4826"
+      ],
+      "commits": {
+        "pr4820_wire_meter": "6f0416f628",
+        "pr4826_mcp_jpeg_and_flush": "f947abacfd",
+        "release_v0_118_0": "b42cd410f3",
+        "pr4825_cache_and_verifier": "adb3ec277e"
+      },
+      "runtime": "local_operator.evaluation.guest_worker (shared SDK Session runtime)"
+    },
+    "claude_code": {
+      "arm_ids": [
+        "sonnet55_claude_code"
+      ],
+      "version": "2.1.337",
+      "mode": "stock noninteractive CLI (-p --strict-mcp-config --permission-mode bypassPermissions --no-session-persistence)",
+      "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical stdio server binary/venv as local-operator)"
+    },
+    "codex_cli": {
+      "arm_ids": [
+        "sol62_codex_cli"
+      ],
+      "version": "0.174.0",
+      "mode": "stock noninteractive CLI (exec --strict-config --dangerously-bypass-approvals-and-sandbox --ephemeral --skip-git-repo-check)",
+      "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical stdio server binary/venv as local-operator)"
+    }
+  },
+  "model_routes": {
+    "provider_gateway": "OpenRouter (metered per-request billing)",
+    "reasoning_effort": "high",
+    "wire_meter": {
+      "module": "local_operator.evaluation.wire_meter",
+      "pr": "#4820",
+      "commit": "6f0416f628",
+      "binding": "127.0.0.1 ephemeral port per episode phase",
+      "credential_isolation": "real OPENROUTER_API_KEY held only inside wire_meter process; agent subprocesses receive placeholder key"
+    },
+    "pairs": {
+      "claude-sonnet-5-5": {
+        "upstream_model": "anthropic/claude-sonnet-5.5",
+        "wire_protocol": "Anthropic Messages API (/api)",
+        "force_stateless_responses": false,
+        "wire_served_models_verified": [
+          "anthropic/claude-sonnet-5.5"
+        ]
+      },
+      "gpt-6.2-sol": {
+        "upstream_model": "openai/gpt-6.2-sol",
+        "wire_protocol": "OpenAI Responses API (/api/v1)",
+        "force_stateless_responses": true,
+        "wire_served_models_verified": [
+          "openai/gpt-6.2-sol"
+        ]
+      }
+    }
+  },
+  "limits": {
+    "wall_clock_s": 3600,
+    "soft_spend_cap_usd": 6.0,
+    "spend_cap_enforcement": "identical controller-side HTTP 402 refusal in wire_meter proxy across all arms",
+    "tool_surface_mode": "stock",
+    "comparison_tier": "secondary native-product comparison + shared desktop MCP server (local_operator.evaluation.desktop_mcp)",
+    "lop_specific": {
+      "compaction_threshold_tokens": 140000,
+      "verifier_rounds": 2,
+      "verifier_challenge_on_inconclusive": false
+    }
+  },
+  "rate_cards_usd_per_1m_tokens": {
+    "source": "Verified OpenRouter actual metered billing rates across 135/137 rows of episodes.jsonl (exact match to provider_reported_usd within $0.000001, R^2 = 1.00000000; no uneven component rescaling)",
+    "currency": "USD",
+    "claude-sonnet-5-5": {
+      "upstream_model": "anthropic/claude-sonnet-5.5",
+      "fresh_input": 2.0,
+      "cache_read": 0.1,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 2.5,
+      "output": 10.0
+    },
+    "gpt-6.2-sol": {
+      "upstream_model": "openai/gpt-6.2-sol",
+      "fresh_input": 2.0,
+      "cache_read": 0.1,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 2.5,
+      "output": 10.0
+    },
+    "single_row_exceptions": [
+      {
+        "arm_id": "sonnet55_lop_v1",
+        "task_id": "065",
+        "attempt": 1,
+        "residual_usd": 0.010973,
+        "adjusted_component": "cache_read_usd",
+        "cause": "Single rate-card fallback request (rate_card_usd=0.028678) priced via wire_meter.py's $0.20/1M Sonnet cache-read fallback card; exact residual added to cache_read_usd."
+      },
+      {
+        "arm_id": "sol62_lop_v2",
+        "task_id": "065",
+        "attempt": 1,
+        "residual_usd": -0.100946,
+        "adjusted_component": "fresh_input_usd",
+        "cause": "Single failed request (failed_requests=1) carried 50,473 unbilled fresh input tokens; exact residual subtracted from fresh_input_usd (leaving $0.018768 billed fresh input)."
+      }
+    ]
+  },
+  "eval_model_judge": {
+    "provider": "OpenRouter",
+    "models": [
+      "openai/gpt-4o",
+      "openai/gpt-4.1"
+    ],
+    "judge_invoking_tasks": [
+      "031",
+      "077",
+      "082",
+      "092"
+    ],
+    "http_200_verified_primary_rows": true,
+    "http_402_errors_primary_rows": 0,
+    "remediation_disclosure": "Initial DeepSeek EvalModel judge returned HTTP 402 during first execution. All 16 affected episodes (4 tasks x 4 primary arms: sonnet55_lop_v2, sonnet55_claude_code, sol62_lop_v2, sol62_codex_cli) were symmetrically re-executed with OpenRouter openai/gpt-4o and openai/gpt-4.1 on 2026-12-05T06:50Z-07:33Z with verified HTTP 200 judge responses. All 16 superseded paid attempts remain archived at attempt=0 with supersession_reason='eval_model_402_judge_outage' in episodes.jsonl. Controlled PR #4826 ablations restrict to the 16 deterministic non-judge tasks to eliminate judge-repair confounding."
+  },
+  "gitlab_fixture_isolation": {
+    "affected_arm": "sonnet55_lop_v2",
+    "affected_task": "026",
+    "reexecution_window_utc": "2026-12-05T06:50:26Z-2026-12-05T07:01:26Z",
+    "disclosure": "task_026 for sonnet55_lop_v2 was re-executed in isolation after its initial run overlapped the sol62_lop_v2 task_026 GitLab fixture window. The superseded paid attempt is preserved at attempt=0 with supersession_reason='gitlab_concurrent_overlap_remediation' in episodes.jsonl."
+  },
+  "wire_request_reliability_and_retries": {
+    "primary_failed_requests_by_arm": {
+      "sonnet55_lop_v2": "0/1,776 (0.0%; mean 88.8 ok / 88.8 total)",
+      "sonnet55_claude_code": "0/1,257 (0.0%; mean 62.9 ok / 62.9 total)",
+      "sonnet55_lop_v1": "1/2,001 (0.05%; plus 1 $6.00 cap refusal on task_048)",
+      "sol62_lop_v2": "7/3,832 (0.2%; plus 4 $6.00 cap refusals on task_056; mean 191.1 ok / 191.6 total)",
+      "sol62_codex_cli": "322/1,186 (27.2% across 19/20 tasks; 864 ok; mean 43.2 ok / 59.3 total; 36/72 on task_048 before exit_code_1)",
+      "sol62_lop_v1": "7/2,879 (0.2%; plus 3 $6.00 cap refusals)"
+    },
+    "pre_launch_infra_retries": {
+      "affected_task": "026",
+      "count": 4,
+      "affected_primary_arms": [
+        "sonnet55_lop_v1",
+        "sonnet55_claude_code",
+        "sol62_lop_v1",
+        "sol62_codex_cli"
+      ],
+      "cause": "Pre-launch GitLab fixture recovery before scoring (prior_infra_retries=1 on each affected primary row)."
+    }
+  },
+  "protocol_deviations_vs_matched_offline82_protocol": [
+    {
+      "id": "non_interleaved_wave_execution",
+      "description": "Arms executed in sequential waves rather than within-task randomized/interleaved order: lop v1, claude_code, and codex_cli ran 2026-12-05T02:45Z-05:20Z, while lop v2 ran 04:58Z-06:48Z (plus 06:50Z-07:33Z symmetric judge re-runs and task_026 isolation)."
+    },
+    {
+      "id": "symmetric_full_episode_judge_reexecution",
+      "description": "On the 4 EvalModel HTTP 402 judge-invoking tasks (031, 077, 082, 092), full episodes were symmetrically re-executed across all 4 primary arms rather than re-scoring frozen VM states (ephemeral EC2 VMs terminated prior to judge recovery). Comparator arms ran wheel 640b8a1b on these 4 re-executed tasks and wheel 5eed07be on the other 16; local_operator/evaluation/desktop_mcp.py and wire_meter.py were byte-identical across both wheels."
+    },
+    {
+      "id": "openrouter_metered_route",
+      "description": "All arms routed through OpenRouter metered billing rather than direct Amazon Bedrock (Claude) and direct OpenAI Responses API."
+    },
+    {
+      "id": "secondary_native_product_tier",
+      "description": "Executed in secondary native-product tier (tool_surface_mode='stock' plus shared desktop_mcp) rather than primary desktop-only mcp_only parity."
+    }
+  ],
+  "teardown_receipt": {
+    "verified_at_utc": "2026-12-05T07:47Z",
+    "region": "us-east-1",
+    "running_ec2_instances": 0,
+    "notes": "All ephemeral worker EC2 VMs terminated immediately post-evaluation; controller and self-hosted GitLab hosts stopped."
+  }
+}

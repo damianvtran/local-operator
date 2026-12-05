@@ -65,6 +65,7 @@ import unicodedata
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple, cast, get_args, get_origin
@@ -83,6 +84,7 @@ from rich.cells import cell_len
 
 from local_operator import heavy_lease, memory_guard
 from local_operator.agent_shell import AGENT_SHELL_ENV, MAY_DELEGATE_ENV
+from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
 from local_operator.config import CONFIG_FILE_NAME, ConfigManager
 from local_operator.guardrails import interrupted_worktree_add
 from local_operator.guardrails import spawned as guard_spawned
@@ -90,6 +92,12 @@ from local_operator.harness.approval import (
     APPROVAL_UNAVAILABLE_NOTICE,
     ApprovalUnavailableError,
     ask_approval,
+)
+from local_operator.harness.intent import (
+    CURRENT_INPUT_EPOCH,
+    current_wire_intent,
+    current_wire_intent_uncut,
+    sanitize_uncut,
 )
 from local_operator.harness.redaction import report_shape_hits
 from local_operator.harness.secret_sinks import refusal_text as _secret_sink_refusal
@@ -133,14 +141,18 @@ from local_operator.harness.wake import (
 )
 from local_operator.harness.wake_types import WakeOrigin
 from local_operator.i18n.keys import cli_failures as _cli_failures
+from local_operator.i18n.keys import wire_runtime_memory as _rmw
 from local_operator.i18n.keys import wire_sessions as _ws
+from local_operator.i18n.keys import wire_sessions_remote_stop as _wrs
 from local_operator.i18n.text import tr
 from local_operator.imaging import (
     IMAGE_INGEST_MAX_EDGE,
     IMAGE_JPEG_QUALITY,
     IMAGE_MAX_BYTES,
     IMAGE_MAX_PIXELS,
+    PNG_WIRE_COMPRESS_MIN_BYTES,
     bound_image_for_model,
+    maybe_compress_opaque_png_to_jpeg,
 )
 from local_operator.interpreter import python_argv, session_python_argv
 from local_operator.media import ImageInfo, sniff_image_file
@@ -294,6 +306,19 @@ GREP_MATCH_LIMIT = 200
 GLOB_RESULT_LIMIT = 500
 #: Default timeout for bash commands (seconds).
 BASH_DEFAULT_TIMEOUT_SECONDS = 120.0
+#: Foreground auto-background threshold (seconds). A foreground command still
+#: running after this long detaches to a background job instead of stalling the
+#: turn (0 disables). Set to 90 s — just below the 120 s default foreground
+#: timeout so 60 s turns and normal <90 s builds/tests stay synchronous while
+#: long commands detach before hitting the kill cap. Configurable via
+#: ``bash.auto_background_seconds``.
+BASH_AUTO_BACKGROUND_SECONDS = 90.0
+#: Detached timeout floor when an auto-backgrounded command used the default
+#: foreground timeout (120 s), so long audits/cleanups finish without dying at
+#: the short foreground cap. Callers who passed an explicit timeout keep it.
+BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS = 600.0
+#: Config key path for :data:`BASH_AUTO_BACKGROUND_SECONDS`.
+BASH_AUTO_BACKGROUND_PATH: tuple[str, ...] = ("bash", "auto_background_seconds")
 #: Hard cap on the per-command timeout; longer runs are a session bug, not a
 #: tool feature.
 BASH_MAX_TIMEOUT_SECONDS = 3600.0
@@ -413,6 +438,31 @@ READ_LINE_CAP = 2000
 #: spill handle, because spilling a copy of a file that is already on disk
 #: would double the bytes for nothing.
 READ_OUTPUT_LIMIT_CHARS = TOOL_OUTPUT_LIMIT_CHARS
+#: Char budget for a ``read`` WITH an explicit ``range``. An explicit range is
+#: an explicit request: the model already narrowed to the span it wants, so
+#: clipping that span at 8 KiB only buys a paging call (on the long-coding
+#: bench, 5/5 truncated file reads were paged on within 3 calls). Measured over
+#: the fixture repos' non-test sources rendered with line numbers: 21/49 exceed
+#: 8 KiB (p50 5.3k, p90 24.6k, max 188k), so doubling the budget returns most
+#: requested spans whole while still bounding a ``range="1-"``.
+#:
+#: DELIBERATELY 16 KiB, not 32, for two reasons that both bind:
+#:
+#: * It must fit ``harness.replay_bound.READ_REPLAY_BOUND_CHARS`` (16 KiB +
+#:   1 KiB footer room). That bound middle-elides every ``read`` result on
+#:   EVERY request, the current turn included, so a 32 KiB span arrived cut in
+#:   the middle with the clamp footer pointing past the gap (PR #4566 round 1,
+#:   M1/Q1). A unit test pins this budget plus footer under that bound.
+#: * A delivered result is re-sent on every later turn until compaction, and a
+#:   ``range`` rides in the result's details, so reads of different spans of
+#:   one file are never superseded. On a long session a 32 KiB span re-sent
+#:   per turn (~8k tokens) costs far more than the one ~2k-token paging call it
+#:   saves; 16 KiB halves that standing cost and still removes the common page.
+#:
+#: Whole-file reads keep :data:`READ_OUTPUT_LIMIT_CHARS` (and ``.py`` its
+#: structural summary); bash keeps its 8 KiB clamp, whose log-tail rationale is
+#: unchanged.
+READ_RANGE_OUTPUT_LIMIT_CHARS = 16 * 1024
 
 #: Char budget for an internal-URL read (``skill://``, ``guide://``, ``mcp://``)
 #: before it is shaped into a map. DELIBERATELY 16 KiB rather than
@@ -670,19 +720,22 @@ def _launcher_shim_dir(root: Path, launcher: Path) -> Path | None:
     NEVER A DIRECTORY: ``root`` is the session's scratchpad, which lives under
     ``sessions/<id>/`` — the tree the session-deletion guard
     (``tests/unit/session/test_no_session_deletion.py``) protects. The only
-    entries this function unlinks or replaces are the two fixed names
-    ``bin/<launcher-name>`` and ``bin/.<launcher-name>.<pid>.tmp``, and each is
-    ``lstat``-ed first: anything that is a real directory (not a symlink to one)
-    makes the shim give up, so a user's or another tool's directory at either
-    name is left byte-for-byte alone and the call falls back to no injection.
+    entry this function replaces is the fixed name ``bin/<launcher-name>``, and it
+    is ``lstat``-ed first: a real directory there (not a symlink to one) makes
+    the shim give up, so a user's or another tool's directory is left
+    byte-for-byte alone and the call falls back to no injection. The staging
+    entry is a per-write name (:func:`local_operator.atomic_files.unique_temp`):
+    two bash calls of one process building the shim at once each stage their
+    own, ``symlink_to``/``copyfile`` cannot land on anything pre-existing at a
+    name nobody else picks, and the only thing ever removed is this call's own
+    staging entry after a failure.
     """
     bin_dir = root / "bin"
     target = bin_dir / launcher.name
-    staged = bin_dir / f".{launcher.name}.{os.getpid()}.tmp"
     desired = _stable_launcher(launcher)
     try:
         bin_dir.mkdir(parents=True, exist_ok=True)
-        if _is_real_directory(target) or _is_real_directory(staged):
+        if _is_real_directory(target):
             return None
         if target.is_symlink():
             # ``exists()`` follows the link: a pruned generation reads as gone.
@@ -690,14 +743,17 @@ def _launcher_shim_dir(root: Path, launcher: Path) -> Path | None:
                 return bin_dir
         elif target.is_file():
             return bin_dir
-        with contextlib.suppress(FileNotFoundError):
-            staged.unlink()
+        staged = unique_temp(target, hidden=True)
         try:
-            staged.symlink_to(desired)
-        except OSError:
-            shutil.copyfile(launcher, staged)
-            staged.chmod(0o755)
-        os.replace(staged, target)
+            try:
+                staged.symlink_to(desired)
+            except OSError:
+                shutil.copyfile(launcher, staged)
+                staged.chmod(0o755)
+            os.replace(staged, target)
+        except BaseException:
+            discard_temp(staged)
+            raise
         return bin_dir
     except OSError:
         logger.debug("could not build the lop shim directory under %s", root, exc_info=True)
@@ -2702,6 +2758,29 @@ def _search_interception_config() -> tuple[bool, bool, bool]:
     return enabled, block, rg_excludes
 
 
+def _auto_background_seconds() -> float:
+    """Read ``bash.auto_background_seconds`` at CALL time (0 disables).
+
+    Mirrors :func:`_query_budget_config`: unreadable or invalid config degrades
+    to :data:`BASH_AUTO_BACKGROUND_SECONDS` without touching ``config.yml``.
+    """
+    value = BASH_AUTO_BACKGROUND_SECONDS
+    try:
+        from local_operator.tools.shell_env import _config_file_is_unreadable
+
+        if _config_file_is_unreadable(config_dir() / CONFIG_FILE_NAME):
+            return value
+        config = ConfigManager(config_dir())
+        raw = config.get_nested_value(BASH_AUTO_BACKGROUND_PATH, value)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                value = max(0.0, val)
+    except Exception:  # noqa: BLE001 — config trouble must never break bash execution
+        pass
+    return value
+
+
 def _query_budget_config() -> query_budget.Budget:
     """Read the ``bash.query_budget`` keys at CALL time.
 
@@ -2771,9 +2850,7 @@ def _rg_config_path() -> str | None:
         if not path.exists() or path.read_text(encoding="utf-8") != body:
             # Atomic replace: a concurrent `bash` call in another task must never
             # read a half-written config (review n2).
-            tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-            tmp.write_text(body, encoding="utf-8")
-            os.replace(tmp, path)
+            atomic_write_text(path, body)
         return str(path)
     except Exception:  # noqa: BLE001 — a missing nicety must never fail the command
         return None
@@ -4529,6 +4606,109 @@ def _bash_output_summary(stdout: str, stderr: str) -> str:
     return "\n".join(parts)
 
 
+#: BSD sed's complaints when handed GNU's ``sed -i 's/a/b/' FILE``: BSD reads
+#: the script as ``-i``'s backup suffix, then parses FILE as the script, so the
+#: message depends on FILE's first character, read as a sed command. Measured
+#: with real ``sed -i 's/a/b/' <file>`` runs on macOS (PR #4566 round 1, m1):
+#:
+#: * ``invalid command code`` -- ``README.md``, ``Makefile``, ``./x.py``, ``util.js``
+#: * ``extra characters at the end of`` -- ``x.py``, ``lib/a.py``, ``docs/b.md``,
+#:   ``package.json``, absolute paths
+#: * ``unterminated substitute pattern`` -- ``src/main.py``, ``s.py``
+#: * ``command a|c|i expects`` -- ``app.py``, ``config.py``, ``index.ts``
+#: * ``undefined label`` -- ``tests/x.py``, ``bin.sh``
+#: * ``unterminated transform source string`` -- ``yarn.lock``
+#: * ``unused label`` -- ``:x.py``
+#: * ``-I or -i may not be used with stdin`` -- ``requirements.txt``, ``w.py``
+#:   (``r``/``w``/``#`` consume the rest as a filename or comment)
+#:
+#: In the long-coding bench both LOP and Claude Code re-sent the failing GNU
+#: form once before switching (one wasted call per occurrence). Anchored on
+#: BSD's ``sed: `` prefix so GNU sed's wording (``sed: -e expression #1``)
+#: and unrelated stderr never match; the command gate
+#: (:data:`_GNU_SED_INPLACE_CMD_RE`) is what makes a list this wide safe, since
+#: several of these messages also follow an ordinary bad script.
+#: BSD echoes the script it parsed in quotes WITH sed's appended newline, so the
+#: real complaint spans two lines (``sed: 1: "f\n": invalid command code f``);
+#: ``[^"]*`` crosses that newline where ``.*`` would not, which is why a
+#: single-line fixture once passed while real output never matched.
+_BSD_SED_INPLACE_RE = re.compile(
+    r'^sed: (?:\d+: "[^"]*": (?:invalid command code|extra characters at the end of'
+    r"|unterminated substitute pattern|unterminated transform source string"
+    r"|command [aci] expects|undefined label|unused label)"
+    r"|-I or -i may not be used with stdin)",
+    re.MULTILINE,
+)
+#: A ``sed`` invocation whose ``-i`` (alone or ending a flag cluster such as
+#: ``-Ei``) is followed by a separate argument that is not an empty suffix:
+#: GNU's form. ``sed -i '' …`` and an attached suffix (``-i.bak``) are BSD-
+#: correct and never match, and neither does a sed with no ``-i`` at all, so
+#: ``echo a | sed 'foo'`` failing with ``invalid command code`` gets no
+#: in-place advice (round 1, m2). Stops at a shell separator so a later
+#: command's ``-i`` is not attributed to this sed.
+#:
+#: Round 2 (m2, n1), each form measured against real BSD sed on macOS:
+#:
+#: * ``sed`` may follow ``/`` (``/usr/bin/sed``) or a quote opening a nested
+#:   shell's script (``bash -c "sed -i …"``), not just whitespace/separators.
+#: * ``-i''`` / ``-i""`` reach sed as a bare ``-i`` (the shell drops the empty
+#:   quotes), so they fail exactly like ``-i`` and are treated as it.
+#: * Only OPTION tokens (``-…``, plus the argument ``-e``/``-f`` take) may sit
+#:   between ``sed`` and ``-i``: BSD's getopt stops at the first operand, so a
+#:   `` -i `` inside the script text (``sed 's/a -i b' f``) is not a flag and
+#:   gets no in-place advice, while ``sed -e 's/a/b/' -i f`` still does.
+#:   A token is quote-aware (``'…'`` / ``"…"`` count as one span), so a script
+#:   holding spaces is never split into fake option tokens.
+#:
+#: Round 3 (M1): every option token must have exactly ONE parse. The generic
+#: ``-…`` branch used to accept ``-e``/``-f`` too, so ``-e -n`` read either as
+#: one option-plus-argument or as two bare options; on a command with no ``-i``
+#: to find, the engine retried every split of the run -- 2^n. ``sed`` + ``-e -n``
+#: x24 took >20 s and a 10 KB run of `` -e`` >100 s, synchronously inside
+#: ``execute_bash`` on the event loop. The lookahead bars the generic branch
+#: from a letters-only flag ending in ``e``/``f``, so such a flag can only take
+#: its argument, and each token now has one reading: the scan is linear. A side
+#: effect is also the correct BSD reading: in ``sed -e -i f`` the ``-i`` is
+#: ``-e``'s script, not a flag, so it gets no in-place advice.
+_SED_TOKEN = r"""(?:[^\s|;&'"]|'[^']*'|"[^"]*")+"""
+_GNU_SED_INPLACE_CMD_RE = re.compile(
+    r"(?:^|[\s;&|(`\"'/])sed"
+    rf"(?:\s+(?:-[A-Za-z]*[ef]\s+{_SED_TOKEN}|-(?![A-Za-z]*[ef](?:\s|$)){_SED_TOKEN}))*?"
+    r"\s+-[A-Za-z]*i(?:''|\"\")?\s+(?!''|\"\")\S"
+)
+#: One line, not a man page: the fix is a single argument and the model already
+#: knows ``sed``.
+BSD_SED_INPLACE_HINT = "macOS BSD sed: `-i` takes a suffix argument; use `sed -i '' …`."
+#: Commands longer than this get no sed hint (see :func:`_bsd_sed_hint`).
+_SED_HINT_MAX_COMMAND = 4096
+
+
+def _bsd_sed_hint(command: str, stderr: str) -> str | None:
+    """The BSD ``sed -i`` hint for this result, or ``None``.
+
+    Darwin only, because the hint is only true where ``sed`` is BSD's; a Linux
+    host's GNU sed takes ``-i`` with no argument, and the advice would be wrong
+    there. Needs BOTH a GNU-form ``-i`` in ``command`` and a BSD complaint in
+    ``stderr``: either alone is a different mistake. Returned once per result
+    however many matching lines stderr holds.
+    """
+    if sys.platform != "darwin" or not stderr:
+        return None
+    # Belt and braces for M1 (round 3): the regex is linear now, but it still
+    # runs synchronously on the event loop for every failed bash call, so a
+    # future edit that reintroduces an ambiguous branch must not be able to
+    # freeze the TUI on a huge command. The substring precheck skips the regex
+    # for the overwhelmingly common failure with no ``sed`` in it, and the
+    # length cap bounds the worst case; a GNU-form ``sed -i`` one-liner is far
+    # below it, and a command past it just loses a one-line hint. No ``"-i"``
+    # precheck: a flag cluster (``sed -Ei``) holds no ``-i`` substring.
+    if len(command) > _SED_HINT_MAX_COMMAND or "sed" not in command:
+        return None
+    if not _GNU_SED_INPLACE_CMD_RE.search(command):
+        return None
+    return BSD_SED_INPLACE_HINT if _BSD_SED_INPLACE_RE.search(stderr) else None
+
+
 def _stream_budgets(stdout: str, stderr: str, budget: int, failed: bool) -> tuple[int, int]:
     """Split ``budget`` chars between stdout and stderr, stderr first.
 
@@ -5742,16 +5922,17 @@ async def execute_bash(
             return True
         return False
 
-    def _detach_to_job(jobs: Any, headline: str) -> ToolResult:
+    def _detach_to_job(
+        jobs: Any, headline: str, *, detached_timeout: float | None = None
+    ) -> ToolResult:
         """Hand the running process to a background job and return its id.
 
-        Shared by the two ways a command stops being awaited: the caller asked
-        for ``background=True`` up front, and steering interrupted a foreground
-        call. Both want identical ownership semantics — the process keeps
-        running in its own session group, the pipe readers stay alive so a full
-        pipe cannot block it, output keeps flowing to the peek buffer, and the
-        original timeout budget still applies — so they share one
-        implementation rather than two that drift.
+        Shared by the three ways a command stops being awaited: explicit
+        ``background=True``, foreground auto-backgrounding after
+        ``bash.auto_background_seconds``, and steering interruption. All three
+        share identical ownership semantics — the process keeps running in its
+        own session group, pipe readers keep draining, and output flows to the
+        peek buffer.
         """
         partial = _bash_output_summary(
             _redact_tool_text(
@@ -5771,7 +5952,12 @@ async def execute_bash(
         if abort_waiter is not None and not abort_waiter.done():
             abort_waiter.cancel()
         command = params.command
-        remaining_timeout = max(deadline - loop.time(), 0.0)
+        remaining_timeout = (
+            max(detached_timeout - (loop.time() - query_started), 0.0)
+            if detached_timeout is not None
+            else max(deadline - loop.time(), 0.0)
+        )
+        effective_timeout = detached_timeout if detached_timeout is not None else params.timeout
 
         async def _detached(job_id: str, job_signal: Any, report_progress: Any) -> str:
             # Owns the process from here: waits with the ORIGINAL timeout
@@ -5911,7 +6097,7 @@ async def execute_bash(
                 _decode_and_redact_streams, stdout_chunks, stderr_chunks, context
             )
             code = process.returncode if process.returncode is not None else -1
-            head = f"TIMEOUT after {params.timeout}s (process killed)" if timed_out_bg else ""
+            head = f"TIMEOUT after {effective_timeout:g}s (process killed)" if timed_out_bg else ""
             # Pad before memory: both can fire in the same tick, and the pad
             # line names the remedy the operator has to take on disk. Same head
             # position and structured keys as the foreground result.
@@ -6061,6 +6247,8 @@ async def execute_bash(
             "its result auto-delivers when it finishes.",
         )
 
+    auto_bg_s = _auto_background_seconds()
+    started = query_started
     try:
         while True:
             # Pipe EOF can precede exit (a child may close both descriptors and
@@ -6106,6 +6294,31 @@ async def execute_bash(
             # noticed is a quarter-second of the very thing it exists to bound.
             if _query_tick():
                 break
+            jobs = getattr(context, "jobs", None)
+            if (
+                jobs is not None
+                and not getattr(context, "monitor_check", False)
+                and auto_bg_s > 0
+                and params.timeout > auto_bg_s
+                and (loop.time() - started) >= auto_bg_s
+            ):
+                # Long-running foreground command: detach to a background job so
+                # the turn is not blocked and the command finishes cleanly with
+                # automatic completion delivery. Default timeouts get extended
+                # to the detached wall-clock budget (600s from spawn); explicit
+                # caller timeouts keep their exact budget and reported timeout.
+                detached_timeout = (
+                    BASH_DETACHED_DEFAULT_TIMEOUT_SECONDS
+                    if params.timeout == BASH_DEFAULT_TIMEOUT_SECONDS
+                    else None
+                )
+                return _detach_to_job(
+                    jobs,
+                    f"still running after {auto_bg_s:g}s; moved to background. "
+                    "Its result will auto-deliver when it finishes — do not sleep/poll "
+                    "or arm wakes; use jobs(op='peek') only if needed.",
+                    detached_timeout=detached_timeout,
+                )
             if loop.time() >= next_update:
                 _emit_update()
                 next_update = loop.time() + 0.5
@@ -6319,6 +6532,12 @@ async def execute_bash(
         # Under the exit code, not last: the tool card keeps the HEAD of a
         # result, and this line is an instruction the agent must act on.
         parts.insert(1, worktree_notice)
+    sed_hint = _bsd_sed_hint(params.command, stderr)
+    if sed_hint:
+        # Same head slot as worktree_notice, for the same reason: the tool card
+        # keeps the head, and the line is the one action that ends the retry.
+        # Its own line, so stdout/stderr bodies stay byte-for-byte what ran.
+        parts.insert(1, sed_hint)
     if timed_out:
         parts.insert(0, f"TIMEOUT after {params.timeout}s (process killed)")
     if pad_exceeded:
@@ -6678,7 +6897,7 @@ class ReadParams(BaseModel):
         default=None,
         description=(
             "Optional 1-based inclusive line range 'start-end' (e.g. '10-40') "
-            "or 'start-' to read to the end. Applies to files and to "
+            "or 'start[-]' to the end. Applies to files and to "
             "spill:// handles; on a spill search ('?q=') it selects which "
             "MATCHES to return, not which lines. Ignored for other internal URLs."
         ),
@@ -6692,11 +6911,17 @@ class ReadParams(BaseModel):
     )
 
 
-_LINE_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)?$")
+# The dash group is optional so a bare start line (``"76"``) parses: models
+# send it often enough that rejecting it cost a whole retry call each time.
+_LINE_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+)?)?$")
 
 
 def _parse_line_range(spec: str) -> tuple[int, int | None]:
-    """Parse a ``'start-end'`` / ``'start-'`` range spec.
+    """Parse a ``'start-end'`` / ``'start-'`` / bare ``'start'`` range spec.
+
+    A bare start means ``'start-'``: it is a superset of any plausible reading
+    (one line, or "from here"), and the clamp footer already names the
+    continuation if the rest does not fit, so nothing is lost by reading on.
 
     Raises :class:`InvalidToolArgumentsError` (a ``ValueError`` subclass, so
     existing ``except ValueError`` callers are unaffected) because every
@@ -6715,7 +6940,7 @@ def _parse_line_range(spec: str) -> tuple[int, int | None]:
     match = _LINE_RANGE_RE.match(spec.strip())
     if not match:
         raise InvalidToolArgumentsError(
-            f"invalid line range '{spec}' (expected 'start-end' or 'start-')"
+            f"invalid line range '{spec}' (expected 'start-end', 'start-' or 'start')"
         )
     start = int(match.group(1))
     if start < 1:
@@ -6740,7 +6965,7 @@ def _number_lines(lines: list[str], start: int, span: int | None = None) -> str:
     return "\n".join(f"{start + i:>{width}}| {line}" for i, line in enumerate(lines))
 
 
-def _fits_output_budget(body: str) -> bool:
+def _fits_output_budget(body: str, limit: int = READ_OUTPUT_LIMIT_CHARS) -> bool:
     """Whether a rendered ``read`` body escapes the per-result clamp.
 
     One definition of the threshold, because two callers must agree on it to
@@ -6751,12 +6976,20 @@ def _fits_output_budget(body: str) -> bool:
     restatements of ``len(body) <= READ_OUTPUT_LIMIT_CHARS`` would let a
     future edit to one of them stop the scan early on a body that then gets
     clamped, which is precisely the ``None`` leak the footer must never see.
+    The ranged callers therefore all pass the same
+    :data:`READ_RANGE_OUTPUT_LIMIT_CHARS`.
     """
-    return len(body) <= READ_OUTPUT_LIMIT_CHARS
+    return len(body) <= limit
 
 
 def _clamp_file_body(
-    body: str, path: Path, start: int, total: int, *, display: str | None = None
+    body: str,
+    path: Path,
+    start: int,
+    total: int,
+    *,
+    display: str | None = None,
+    limit: int = READ_OUTPUT_LIMIT_CHARS,
 ) -> str:
     """Hold one ``read`` result inside the char budget.
 
@@ -6777,15 +7010,15 @@ def _clamp_file_body(
     gate escalates to an approval prompt, while ``scratchpad://big.md`` is the
     same continuation the caller already made (QA round 1, Q3).
     """
-    if _fits_output_budget(body):
+    if _fits_output_budget(body, limit):
         return body
-    clipped = body[:READ_OUTPUT_LIMIT_CHARS]
+    clipped = body[:limit]
     cut = clipped.rfind("\n")
     if cut > 0:
         clipped = clipped[:cut]
     next_line = start + len(clipped.splitlines())
     return (
-        f"{clipped}\n\n[truncated at {READ_OUTPUT_LIMIT_CHARS} chars; "
+        f"{clipped}\n\n[truncated at {limit} chars; "
         f"{total - next_line + 1} of {total} lines not shown. Continue with "
         f'read(path="{display or path}", range="{next_line}-{next_line + 200}") '
         f"or narrow with grep]"
@@ -7814,6 +8047,40 @@ def _read_file_snapshot(path: Path) -> tuple[int, ImageInfo | None, bytes | None
         return size, info, data
 
 
+def _bound_read_image(data: bytes, info: ImageInfo) -> tuple[bytes, str, str]:
+    """Bound an image for the ``read`` tool and apply guarded wire PNG->JPEG compression.
+
+    Keeps :func:`bound_image_for_model` untouched for generic callers while
+    giving the model-view ``read`` path the same >=64 KiB opaque PNG->JPEG
+    wire compression (at identical dimensions, >=2x reduction, line-art safe)
+    that MCP screenshots receive. Updates the summary caption honestly so the
+    model sees the actual wire MIME, compressed byte count, preserved
+    dimensions, and original on-disk source metadata.
+    """
+    payload, wire_mime, summary = bound_image_for_model(data, info)
+    if wire_mime != "image/png" or len(payload) < PNG_WIRE_COMPRESS_MIN_BYTES:
+        return payload, wire_mime, summary
+    jpeg_bytes = maybe_compress_opaque_png_to_jpeg(payload, max_pixels=READ_IMAGE_MAX_PIXELS)
+    if jpeg_bytes is None:
+        return payload, wire_mime, summary
+    head, sep, tail = summary.partition("; ")
+    parts = head.split(", ")
+    if len(parts) == 3 and parts[0] == "image/png":
+        dims = parts[1]
+        new_head = f"image/jpeg, {dims}, {len(jpeg_bytes)} bytes"
+        if tail.startswith("source "):
+            new_summary = f"{new_head}; {tail}"
+        else:
+            source_dims = f"{info.width}x{info.height}" if info.width and info.height else dims
+            source_clause = f"source {source_dims} {info.mime_type}"
+            new_summary = (
+                f"{new_head}; {source_clause}; {tail}" if sep else f"{new_head}; {source_clause}"
+            )
+    else:
+        new_summary = f"image/jpeg, {len(jpeg_bytes)} bytes; source {info.mime_type}"
+    return jpeg_bytes, "image/jpeg", new_summary
+
+
 def _decode_text_lines(data: bytes) -> tuple[str, list[str]]:
     """Decode file bytes as UTF-8 and split, preserving the source too.
 
@@ -7851,7 +8118,7 @@ _LINE_BREAK_RE = re.compile(f"[{_LINE_BREAK_CHARS}\r]")
 #: exactly the same character (see :func:`_stream_text_window`). This is what
 #: bounds peak memory for an open-ended ``range="30000-"``, where "the
 #: requested lines" is the whole tail of the file.
-_RANGED_KEEP_CHARS = READ_OUTPUT_LIMIT_CHARS
+_RANGED_KEEP_CHARS = READ_RANGE_OUTPUT_LIMIT_CHARS
 
 
 class _RangedRead(NamedTuple):
@@ -8068,7 +8335,7 @@ def _read_ranged_snapshot(path: Path, start: int, end: int | None) -> _RangedRea
         with path.open("rb") as handle:
             binary, lines, window_lines, total_lines = _stream_text_window(handle, start, end)
             body = _number_lines(lines, start, span=window_lines)
-            if total_lines is None and not _fits_output_budget(body):
+            if total_lines is None and not _fits_output_budget(body, READ_RANGE_OUTPUT_LIMIT_CHARS):
                 # The head would be clamped and the footer needs the exact
                 # count, so recover it: the same scanner with retention off,
                 # over the same bytes, never a second divergent splitter.
@@ -10534,7 +10801,7 @@ async def _read_path(
             # keep fewer lines than the window holds, and the width must
             # still be the one the full window renders with.
             body = _number_lines(ranged.lines, start, span=ranged.window_lines)
-            if _fits_output_budget(body):
+            if _fits_output_budget(body, READ_RANGE_OUTPUT_LIMIT_CHARS):
                 # No footer, so the file's exact total was never needed and
                 # the scan was allowed to stop as soon as the window was
                 # complete (see _stream_text_window): this is the common
@@ -10547,7 +10814,14 @@ async def _read_path(
                 # exact total with a count-only pass over the same bytes
                 # whenever the rendered head does not fit this budget.
                 assert total is not None
-                rendered = _clamp_file_body(body, path, start, total, display=display_path)
+                rendered = _clamp_file_body(
+                    body,
+                    path,
+                    start,
+                    total,
+                    display=display_path,
+                    limit=READ_RANGE_OUTPUT_LIMIT_CHARS,
+                )
             return _text(
                 tool_call_id,
                 "read",
@@ -10578,7 +10852,7 @@ async def _read_path(
 
     if info:
         try:
-            payload, wire_mime, summary = await asyncio.to_thread(bound_image_for_model, data, info)
+            payload, wire_mime, summary = await asyncio.to_thread(_bound_read_image, data, info)
         except ValueError as exc:
             # A text error, never an image block. Forwarding undecodable bytes
             # gets a 400 from the provider that no retry clears, because the
@@ -15380,8 +15654,21 @@ def build_grep_tool() -> AgentTool:
 #: dict once a phase's ``items`` list is in hand. A flat ``init`` becomes ONE
 #: implicit phase named ``"Todos"`` (rendered headerless, so an existing
 #: caller sees the identical panel it saw before phases existed).
-TodoItem = dict[str, str]  # {"text", "status"[, "reason"]} — UNCHANGED
+# The marker identifies a producer receipt, not an arbitrary handle in prose.
+TODO_BLOCK_REF = re.compile(r"^\[(wake|monitor|ask):([A-Za-z0-9_-]+)\](?:\s|$)")
+TodoItem = dict[str, str]  # {"text", "status"[, "reason", "block_binding"]}
 TodoPhase = dict[str, Any]  # {"name": str, "items": list[TodoItem]}
+
+
+def todo_block_condition(reason: str) -> str:
+    """The blocker itself; a producer handle is not part of its purpose."""
+    return TODO_BLOCK_REF.sub("", reason.strip(), count=1).strip()
+
+
+def todo_condition_phrase(condition: str) -> str:
+    """Compare whole blockers without case, wrapping or sentence endings."""
+    return " ".join(condition.casefold().split()).rstrip(".!?。！？").rstrip()
+
 
 #: The sentinel name of the implicit phase a flat ``init`` (or a bare ``add``)
 #: writes into. The panel special-cases exactly this single-phase case to stay
@@ -15820,7 +16107,11 @@ def _find_or_create_phase(phases: list[TodoPhase], name: str) -> TodoPhase:
 
 
 def _match_todos(
-    current: list[dict[str, str]], texts: list[str], *, target: str
+    current: list[TodoItem],
+    texts: list[str],
+    *,
+    target: str,
+    select_scoped: Callable[[list[TodoItem]], list[TodoItem]] | None = None,
 ) -> tuple[list[dict[str, str]], list[str]]:
     """Resolve item texts to items: ``(matched, missing_texts)``.
 
@@ -15835,6 +16126,8 @@ def _match_todos(
     missing: list[str] = []
     for text in texts:
         candidates = [item for item in current if item["text"] == text]
+        if select_scoped is not None and len(candidates) > 1:
+            candidates = select_scoped(candidates)
         if not candidates:
             missing.append(text)
             continue
@@ -15872,6 +16165,52 @@ def _todo_miss_error(
     else:
         lines.append("No open items remain.")
     return _error(tool_call_id, "todo", "\n".join(lines))
+
+
+def _todo_linked_projects_hint(context: ToolContext | None) -> str:
+    """Compact linked-project sync hint appended to ``todo op='done'`` receipts.
+
+    Returns ``""`` whenever no project registry is attached or this session has
+    no work-linked in-flight projects so unlinked sessions keep byte-identical
+    receipts and pay zero token overhead.
+    """
+    if context is None:
+        return ""
+    registry = getattr(context, "project_registry", None)
+    if registry is None:
+        return ""
+    # Function-local import keeps tools/builtin.py's module-level import graph
+    # unchanged.
+    from local_operator.projects import (
+        _SESSION_ID_RE,
+        ProjectRegistry,
+        active_projects_for_session,
+    )
+
+    if not isinstance(registry, ProjectRegistry):
+        return ""
+    session_id = str(getattr(context, "session_id", "") or "")
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        return ""
+    try:
+        in_flight = active_projects_for_session(registry, session_id)
+    except Exception:  # noqa: BLE001 — a project store glitch must never break todo
+        return ""
+    if not in_flight:
+        return ""
+    parts: list[str] = []
+    for project in in_flight[:3]:
+        label = identifier_text(context, project.name)
+        if project.milestones:
+            done_m = sum(1 for milestone in project.milestones if milestone.completed_at)
+            parts.append(f"{label} [{project.status}, M {done_m}/{len(project.milestones)}]")
+        else:
+            parts.append(f"{label} [{project.status}]")
+    extra = f" (+{len(in_flight) - 3} more)" if len(in_flight) > 3 else ""
+    return (
+        f"\nLinked project(s): {', '.join(parts)}{extra} — sync milestone/progress "
+        "(with evidence) or set status='done' if agreed scope is complete."
+    )
 
 
 @_guard("todo")
@@ -15993,6 +16332,63 @@ async def execute_todo(
             )
         target = {"done": "done", "block": "blocked", "drop": "dropped"}[params.op]
         verb = {"done": "Marked done", "block": "Blocked", "drop": "Dropped"}[params.op]
+        bind = context.bind_todo_block if context is not None else None
+        scoped = target == "blocked" and TODO_BLOCK_REF.match(reason) is not None
+        bindings: dict[int, str] = {}
+        if scoped and bind is not None:
+            open_by_text: dict[str, list[TodoItem]] = {}
+            for row in current:
+                if row["status"] in ("pending", "blocked"):
+                    open_by_text.setdefault(row["text"], []).append(row)
+            condition = todo_condition_phrase(todo_block_condition(reason))
+            for text, candidates in open_by_text.items():
+                if len(candidates) > 1:
+                    # Prose can name a task and its blocker, not an occurrence.
+                    # Disambiguate against the pre-write conditions, before an
+                    # incarnation check could mask an otherwise ambiguous row.
+                    candidates = [
+                        row
+                        for row in candidates
+                        if todo_condition_phrase(todo_block_condition(row.get("reason", "")))
+                        == condition
+                    ]
+                if len(candidates) != 1:
+                    continue
+                (row,) = candidates
+                binding = bind(text, reason)
+                old = row.get("block_binding", "")
+                if binding and (
+                    not old
+                    or old.split(":", 2)[:2] != binding.split(":", 2)[:2]
+                    or old.rsplit(":", 1)[0] == binding.rsplit(":", 1)[0]
+                ):
+                    bindings[id(row)] = binding
+
+        rejected_scope = False
+
+        def select_scoped(candidates: list[TodoItem]) -> list[TodoItem]:
+            nonlocal rejected_scope
+            matches = [item for item in candidates if id(item) in bindings]
+            # Never fall back to the first duplicate on an ambiguous or stale
+            # selector, even in a call that names other, unique task texts.
+            if not matches:
+                rejected_scope = True
+            return matches
+
+        def resolve_item(item: TodoItem) -> None:
+            item["status"] = target
+            if target == "blocked":
+                binding = bindings.get(id(item))
+                old_binding = item.get("block_binding", "")
+                item["reason"] = reason
+                if binding is not None:
+                    item["block_binding"] = binding
+                elif not reason.startswith(f"[{':'.join(old_binding.split(':', 2)[:2])}]"):
+                    item.pop("block_binding", None)
+            else:
+                # A resolved item keeps neither the condition nor its receipt.
+                item.pop("reason", None)
+                item.pop("block_binding", None)
 
         if not params.items:
             # Phase-target form: resolve EVERY currently-open item in the named
@@ -16015,12 +16411,10 @@ async def execute_todo(
             matched = [
                 item for item in named["items"] if item.get("status") in ("pending", "blocked")
             ]
+            # An explicit phase selects the state change for every open row.
+            # The receipt decides coverage per row, never phase membership.
             for item in matched:
-                item["status"] = target
-                if target == "blocked":
-                    item["reason"] = reason
-                else:
-                    item.pop("reason", None)
+                resolve_item(item)
             if not matched:
                 return _text(
                     tool_call_id,
@@ -16032,19 +16426,23 @@ async def execute_todo(
             if target == "blocked":
                 text += f" — reason: {reason}"
             changed()
-            return _text(tool_call_id, "todo", f"{text} ({_todo_progress(current)} resolved).")
+            receipt = f"{text} ({_todo_progress(current)} resolved)."
+            details: dict[str, Any] | None = None
+            if params.op in ("done", "drop"):
+                details = {"op": params.op, "resolved": [item["text"] for item in matched]}
+            if params.op == "done":
+                receipt += _todo_linked_projects_hint(context)
+            return _text(tool_call_id, "todo", receipt, details=details)
 
         # Text form: search across ALL phases (the flat ``current`` view), so a
         # model echoing a text need not know which phase holds it.
-        matched, missing = _match_todos(current, params.items, target=target)
+        matched, missing = _match_todos(
+            current, params.items, target=target, select_scoped=select_scoped if scoped else None
+        )
+        if rejected_scope:
+            return _todo_miss_error(tool_call_id, params.op, [], missing, current)
         for item in matched:
-            item["status"] = target
-            if target == "blocked":
-                item["reason"] = reason
-            else:
-                # A resolved item keeps no stale blocker: the reason described
-                # a wait that is over, and the panel would still render it.
-                item.pop("reason", None)
+            resolve_item(item)
         if matched:
             changed()
         if missing:
@@ -16052,7 +16450,13 @@ async def execute_todo(
         text = f"{verb} {_todo_receipt_names([item['text'] for item in matched])}"
         if target == "blocked":
             text += f" — reason: {reason}"
-        return _text(tool_call_id, "todo", f"{text} ({_todo_progress(current)} resolved).")
+        receipt = f"{text} ({_todo_progress(current)} resolved)."
+        details = None
+        if matched and params.op in ("done", "drop"):
+            details = {"op": params.op, "resolved": [item["text"] for item in matched]}
+        if matched and params.op == "done":
+            receipt += _todo_linked_projects_hint(context)
+        return _text(tool_call_id, "todo", receipt, details=details)
 
     # op == "view"
     if not current:
@@ -18223,8 +18627,8 @@ class SessionsParams(BaseModel):
     target: str | None = Field(
         default=None,
         description=(
-            "info/resume/stop/peek: an exact name/id wins over a name/id/cwd "
-            "substring (live, then stored); a team role word is refused."
+            "info/resume/stop/peek: exact name/id beats a name/id/cwd "
+            "substring (live, then stored); team role words are refused."
         ),
     )
     pid: int | None = Field(default=None, description="info/stop: exact pid.")
@@ -18235,14 +18639,11 @@ class SessionsParams(BaseModel):
     # Both sit with the ADDRESSES because they modify addressing, not content.
     peer: str | None = Field(
         default=None,
-        description=(
-            "Remote (mesh): the device holding the session — a name or id; on `list`, "
-            "selects only that device's rows."
-        ),
+        description=("Remote (mesh): the session's device (name/id); on `list`, only its rows."),
     )
     scope: Literal["all", "local", "remote"] = Field(
         default="all",
-        description="list: all (default), local, or remote; peer selects only its device.",
+        description="list: all (default), local, or remote.",
     )
     prompt: str | None = Field(
         default=None,
@@ -18279,24 +18680,28 @@ class SessionsParams(BaseModel):
     paused: bool = Field(default=False, description="resume set: interrupted/retired.")
     failed: bool = Field(default=False, description="resume set: error.")
     all: bool = Field(default=False, description="resume set: all stored, non-live.")
-    dry_run: bool = Field(default=False, description="resume set: preview; starts nothing.")
+    dry_run: bool = Field(default=False, description="resume set: preview only.")
     include_stored: bool = Field(
         default=False,
-        description="list: include stored (not running) sessions.",
+        description="list: also stored (idle) ones.",
     )
     limit: int = Field(
         default=20,
         ge=1,
         le=100,
-        description="list: max rows; resume: cap on the set.",
+        description="list: max rows; resume: set cap.",
     )
     query: str | None = Field(
         default=None,
-        description="list: search stored sessions by name/content; peek: locate a step.",
+        description="list: search by name/content; peek: locate a step.",
     )
+    # A remote listing's next page (the owner's ``net_catalog`` cursor). One
+    # short clause: the schema is billed on every request, and the footer of a
+    # remote list that has more names the exact `peer` + `cursor` to pass.
+    cursor: str | None = Field(default=None, description="list: footer's next-page token.")
     # --- peek windows (design §8; PR B) -------------------------------------
     steps: int | None = Field(default=None, description="peek: last N steps (default 12, max 50).")
-    head: int | None = Field(default=None, description="peek: first N steps instead of the tail.")
+    head: int | None = Field(default=None, description="peek: first N steps, not the tail.")
     before_id: str | None = Field(
         default=None, description="peek: steps just before this entry id."
     )
@@ -18304,7 +18709,23 @@ class SessionsParams(BaseModel):
         default=None, description="peek: window centred on this entry id."
     )
     regex: bool = Field(default=False, description="peek: `query` is a regex.")
-    digest: bool = Field(default=False, description="peek: compact fold instead of steps.")
+    digest: bool = Field(default=False, description="peek: compact fold, not steps.")
+    # --- stop escalation (runtime memory-runaway incident, 2026-11-24) -------
+    # The idle-only stop refused a runaway that was "working" (its wake turn
+    # had been open since boot) while it drove the host into swap, and the
+    # refusal named no way forward. `force` is that way forward, kept OFF by
+    # default so the tool's promise (never signals, never cuts work) holds
+    # unless the caller says this is an operator-safety stop.
+    #
+    #
+    # ONE SHORT CLAUSE, ON PURPOSE (agent review round 1 on #4519, R2): the field
+    # ships in every request's start context and its first description put
+    # ``scripts/bench_context_budget.py`` 21 tokens over. The contract lives where
+    # a caller meets it: the stop op's reference (``sessions(op='help')``,
+    # ``_SESSIONS_OP_DOCS["stop"]``) and the refusal itself, which names
+    # ``force=true`` and when it is legitimate. The `peer`/`include_stored`
+    # descriptions were tightened (same meaning) to pay for the rest.
+    force: bool = Field(default=False, description="stop: signals even if busy.")
 
 
 #: The window fields, which only ``peek`` has a meaning for — ONE ordered
@@ -18322,7 +18743,7 @@ _SESSIONS_PEEK_FIELDS = frozenset(_SESSIONS_PEEK_WINDOW_FIELDS) | frozenset({"re
 #: intent, and reporting success for a call the caller did not make is the one
 #: failure this table exists to prevent (design note §3.2).
 _SESSIONS_OP_FIELDS: dict[str, frozenset[str]] = {
-    "list": frozenset({"op", "include_stored", "limit", "query", "peer", "scope"}),
+    "list": frozenset({"op", "include_stored", "limit", "query", "cursor", "peer", "scope"}),
     "info": frozenset({"op", "session", "target", "pid", "peer"}),
     "spawn": frozenset(
         {
@@ -18354,7 +18775,7 @@ _SESSIONS_OP_FIELDS: dict[str, frozenset[str]] = {
             "peer",
         }
     ),
-    "stop": frozenset({"op", "session", "target", "pid", "peer"}),
+    "stop": frozenset({"op", "session", "target", "pid", "peer", "force"}),
     # ``park`` takes the stop's addresses, all OPTIONAL: no address parks the
     # calling session once its turn ends (``_sessions_park``), which is why it
     # is not in ``_SESSIONS_TARGET_OPS`` (that set REQUIRES an address).
@@ -18515,9 +18936,11 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         " only that remote device.",
         example="sessions(op='list', include_stored=True)",
         refusals=(
-            "takes no address and no `prompt`/`name`; `query` reads THIS machine's"
-            " store and is refused beside `peer`/`scope='remote'`; `include_stored`"
-            " widens only the local half and is refused beside `peer`/`scope='remote'`.",
+            "takes no address and no `prompt`/`name`; `query` searches each device's"
+            " own store (remote matches come from that device); a remote device with"
+            " more rows names its next page as `peer` + `cursor`, and `cursor` is"
+            " refused without `peer`; `include_stored` widens only the local half and"
+            " is refused beside `peer`/`scope='remote'`.",
         ),
     ),
     "info": _SessionsOpDoc(
@@ -18564,15 +18987,21 @@ _SESSIONS_OP_DOCS: dict[str, _SessionsOpDoc] = {
         " and never cuts work: a session that is working (a turn, an approval, a"
         " subagent or a job), or one due a wake inside the hold window, is refused"
         " with the reason. Its wakes and monitors go DORMANT until it is reopened —"
-        " to free memory and keep them armed, use `park`. With `peer`, always"
-        " refused — an idle-only remote stop is not on the wire yet.",
+        " to free memory and keep them armed, use `park`. With `peer`, the owner's"
+        " own idle-only stop (same refusals, never a signal) on a peer whose build"
+        " offers it; otherwise refused with nothing sent, and `force` is never sent"
+        " to a peer. A lost answer is reported unconfirmed, never retried. `force=true`:"
+        " operator-safety escalation, only when the operator asked for it to end or"
+        " it is a memory runaway — identity-checked SIGTERM, bounded drain, then"
+        " SIGKILL; cuts work in flight, never for tidying.",
         example="sessions(op='stop', session='a1b2c3d4e5f6')",
         refusals=(
             "needs an address; a stored (not running) session is refused; the"
             " calling session cannot stop itself; a working or wake-due session is"
             " refused; a remote (`peer`) target is always refused; an owner too old"
             " to promise an idle-only stop is refused; an owner that does not answer"
-            " is refused rather than signalled.",
+            " is refused rather than signalled. `force=true` lifts only the working,"
+            " wake-due, too-old and no-answer refusals; unproven identity stays refused.",
         ),
     ),
     "park": _SessionsOpDoc(
@@ -18876,8 +19305,10 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
                 "`peer` applies to the mesh ops (list/info/spawn/resume/stop/peek) — "
                 f"not to op='{op}'.",
             )
-        if field == "scope":
-            return _sessions_stray_field_refusal(op, "`scope` applies to op='list' only.")
+        if field in ("scope", "cursor"):
+            # ``cursor`` is a remote listing's next page; without this branch
+            # it fell through to the spawn default (QA round 1, Q2 on #4592).
+            return _sessions_stray_field_refusal(op, f"`{field}` applies to op='list' only.")
         if op == "list":
             return _sessions_stray_field_refusal(
                 op, f"`{field}` applies to other ops; list takes no `{field}`."
@@ -18894,11 +19325,13 @@ def _sessions_validation_error(params: SessionsParams) -> str | None:
                 "`peer` narrows the REMOTE rows and `scope='local'` shows none of "
                 "them — drop one.",
             )
-        if "query" in given and (peer or params.scope == "remote"):
+        # A REMOTE ``query`` is forwarded: each owner runs the store search on
+        # its own disk (``relay._catalog_page``), so it is no longer refused.
+        # A ``cursor`` is ONE owner's position, so it needs that owner named.
+        if "cursor" in given and not peer:
             return _sessions_stray_field_refusal(
                 op,
-                "`query` searches THIS device's store, so it cannot ride a "
-                "`peer`/remote listing — drop `query`, or list with `scope='local'`.",
+                "`cursor` is one device's next page — pass the `peer` its footer named.",
             )
         if "include_stored" in given and peer:
             return _sessions_stray_field_refusal(
@@ -19067,10 +19500,24 @@ def _describe_sessions_approval(args: dict[str, Any], cwd: str) -> str:
         return _sessions_copy(_ws.approval_park_local(address=address))
     if op == "stop":
         if peer:
-            # The remote form is refused unconditionally on this build, so the
-            # prompt says that instead of asking the operator to approve an act
-            # that will not happen (UX round 1 U3, design round 1 D5).
-            return _sessions_copy(_ws.approval_stop_peer(address=address, peer=peer))
+            if args.get("force") is True:
+                # Force never crosses devices: ``_sessions_stop_peer_idle`` refuses
+                # it before anything is sent, so the prompt says that instead of
+                # promising an idle-only stop that will not be asked for (UX round
+                # 1 U3 / QA QF2). The tier is unchanged (``_sessions_tier``).
+                return _sessions_remote_stop_copy(
+                    _wrs.approval_stop_peer_force(address=address, peer=peer)
+                )
+            # The remote form is the owner's idle-only stop, so the prompt carries
+            # the same idle-only, no-signal promise as the local one, naming the
+            # deciding device.
+            return _sessions_remote_stop_copy(
+                _wrs.approval_stop_peer_idle(address=address, peer=peer)
+            )
+        if args.get("force") is True:
+            # The escalation SIGNALS and can cut a turn, so the prompt must not
+            # carry the idle-only promise the plain stop's prompt makes.
+            return _runtime_memory_copy(_rmw.approval_stop_local_force(address=address))
         # The idle-only precondition is the promise now: a working session is
         # refused, so "ends its current run" over-promised (design round 1 D5,
         # UX round 1 U5).
@@ -19571,6 +20018,15 @@ def _sessions_peer_status(row: Mapping[str, Any]) -> str:
     block = row.get("peer") or {}
     if block.get("reachable") is False:
         return "link down; status unknown"
+    # A BOOTING SESSION IS NOT A STOPPED ONE (PR #4572 QA Q6). The owner lists
+    # it ``stored`` plus a ``boot_state`` claim, and ``PeerRow`` does not carry
+    # that claim, so the ladder below would say "not running"; ``info``/``list``
+    # say "starting · 12s" or "not answering · starting for 45s" instead.
+    from local_operator.resume import english_status_render, session_row_state_words
+
+    booting = row.get("boot_state") and session_row_state_words(row, render=english_status_render)
+    if booting and booting != str(row.get("state") or ""):
+        return booting
     from local_operator.network.projection import PeerRow
     from local_operator.resume import SessionRow
     from local_operator.session.catalog import status_of
@@ -19762,6 +20218,161 @@ def _session_row_brief(
     return "- " + ", ".join(bits)
 
 
+async def _sessions_remote_fetch(
+    tool_call_id: str, params: SessionsParams, peer: str, context: ToolContext | None
+) -> ToolResult | tuple[list[dict[str, Any]], list[str], dict[str, Any], bool | None]:
+    """The remote half of ``list``: ``(rows, notes, peer blocks, relay paging)``.
+
+    A ``cursor`` or ``query`` (and a ``peer``/remote ``limit``) asks each owner
+    for its PAGED read (``relay._catalog_page``), so a store past the owner's
+    ~200-row default cap is reachable and a search runs on the owner's own
+    disk. An unaddressed ``scope='all'`` listing with neither keeps the
+    federated read exactly, so the default call costs what it did.
+    ``relay paging`` is the CLI's ``relay_paging`` (``None`` = not asked).
+    """
+    from local_operator.network.wire import CATALOG_PAGE_MAX_TOKEN
+    from local_operator.resume import peer_reason_words
+
+    query = (params.query or "").strip() or None
+    if query is not None and len(query) > CATALOG_PAGE_MAX_TOKEN:
+        # Checked before the hop: every owner refuses a longer one (QA Q1).
+        return _error(
+            tool_call_id,
+            "sessions",
+            f"`query` must be at most {CATALOG_PAGE_MAX_TOKEN} characters for a remote listing.",
+        )
+    paged = bool(peer or params.scope == "remote" or params.cursor or query)
+    argv = (
+        _mesh_doc_argv(peer, limit=params.limit, cursor=params.cursor, query=query)
+        if paged
+        else _mesh_doc_argv(peer)
+    )
+    early, payload = await _mesh_op(tool_call_id, "sessions", argv, _MESH_LIST_TIMEOUT_S, context)
+    if early is not None:
+        return early
+    notes: list[str] = []
+    refusal = _mesh_refusal_sentence(payload)
+    if refusal and not peer and str(payload.get("code") or "") == "relay_unavailable":
+        # THE DEGRADE: a relay that cannot be asked is a NOTE on what was
+        # readable, never an empty remote half dressed as a result.
+        return [], [f"no remote rows: {refusal}"], {}, None
+    if refusal:
+        return _error(tool_call_id, "sessions", refusal, details={"mesh": payload})
+    rows = [
+        row
+        for row in payload.get("sessions") or []
+        if isinstance(row, dict) and row.get("locality") == "remote"
+    ]
+    raw_peers = payload.get("peers")
+    peers: dict[str, Any] = raw_peers if isinstance(raw_peers, dict) else {}
+    for device_id, block in sorted(peers.items()):
+        if not isinstance(block, dict):
+            continue
+        if isinstance(block.get("refused"), str):
+            # The owner ANSWERED and refused this ask (QA Q1): its sentence,
+            # never "unreachable". A named `peer` gets it as the error itself.
+            if peer:
+                return _error(tool_call_id, "sessions", str(block["refused"]))
+            notes.append(f"{block.get('name') or device_id}: refused ({block['refused']})")
+        elif not block.get("reachable"):
+            notes.append(
+                f"{block.get('name') or device_id}: unreachable "
+                f"({peer_reason_words(str(block.get('reason') or ''))})"
+            )
+    # ``None`` unless the CLI said: this build's CLI always reports it for a
+    # paged ask, so its absence is a document this tool cannot classify.
+    relay_paging = payload.get("relay_paging") if paged else None
+    return rows, notes, peers, (relay_paging if isinstance(relay_paging, bool) else None)
+
+
+def _sessions_peer_row_count(rows: Sequence[Mapping[str, Any]], device_id: str) -> int:
+    return sum(
+        1 for row in rows if str((row.get("peer") or {}).get("device_id") or "") == device_id
+    )
+
+
+def _sessions_remote_beyond(
+    peers: Mapping[str, Any], remote_rows: Sequence[Mapping[str, Any]]
+) -> int:
+    """Rows paged owners hold BEYOND what they sent (their ``total`` minus their page)."""
+    beyond = 0
+    for device_id, block in peers.items():
+        if not isinstance(block, dict) or block.get("paging") != "paged":
+            continue
+        total = block.get("total")
+        if isinstance(total, int) and not isinstance(total, bool):
+            beyond += max(0, total - _sessions_peer_row_count(remote_rows, str(device_id)))
+    return beyond
+
+
+def _sessions_page_notes(
+    peers: Mapping[str, Any],
+    remote_rows: Sequence[Mapping[str, Any]],
+    shown: Sequence[Mapping[str, Any]],
+    relay_paging: bool | None,
+    *,
+    query: str,
+    asked_cursor: str | None,
+) -> list[str]:
+    """The footer lines for a paged remote read: the next page, NAMED, per owner.
+
+    Model-facing (this tool's result text), so English by design. The line
+    names the exact ``peer`` + ``cursor`` to pass, because "there is more" with
+    no way to ask for it is the defect this exists to fix. An owner (or this
+    device's relay) too old to page is said to be so: its capped answer must
+    never read as the whole store, nor as a search of it.
+    """
+    if relay_paging is None:
+        return []
+    if relay_paging is False:
+        return [
+            "(this device's relay predates remote paging/search — restart it to page "
+            "or search other devices; no remote page or search was answered)"
+        ]
+    notes: list[str] = []
+    for device_id, block in sorted(peers.items()):
+        if not isinstance(block, dict) or not block.get("reachable") or block.get("refused"):
+            continue
+        label = str(block.get("name") or device_id)
+        if block.get("paging") == "unsupported":
+            what = "search" if query else "page"
+            outcome = (
+                "no rows from it"
+                if query or asked_cursor
+                else "its default (capped) listing is shown"
+            )
+            notes.append(
+                f"({label}: its build predates remote paging/search, so it could not "
+                f"{what} its listing — {outcome})"
+            )
+            continue
+        cursor = block.get("next_cursor")
+        total = block.get("total")
+        if not isinstance(total, int) or isinstance(total, bool):
+            continue
+        count = _sessions_peer_row_count(shown, str(device_id))
+        sent = _sessions_peer_row_count(remote_rows, str(device_id))
+        # A ``list``-only link gets a names/ids search (relay R1): say so.
+        names_only = " (names only)" if query and block.get("search") == "names" else ""
+        scope_text = f" matching {query!r}{names_only}" if query else ""
+        query_text = f" query={query!r}" if query else ""
+        if count < sent:
+            # THE SHARED ``limit`` CUT THIS OWNER'S PAGE (several devices, or
+            # local rows first): its cursor points past rows never shown, so
+            # following it would skip them. Name the device-addressed read,
+            # which starts that owner's own walk from its first row.
+            notes.append(
+                f"({label}: {count} of {total}{scope_text} shown — more: "
+                f"peer={label!r}{query_text})"
+            )
+        elif isinstance(cursor, str):
+            notes.append(
+                f"({label}: {count} of {total}{scope_text} shown — next page: "
+                f"peer={label!r} cursor={cursor!r}{query_text})"
+            )
+    return notes
+
+
 async def _sessions_list(
     tool_call_id: str, params: SessionsParams, context: ToolContext | None
 ) -> ToolResult:
@@ -19780,14 +20391,13 @@ async def _sessions_list(
     from a listing must never read as "asked, and nothing is held". A peer that
     did not answer is NAMED, whether or not it held rows.
     """
-    if params.query and params.query.strip():
-        # ``query`` is its own LOCAL mode (it searches this device's store) and
-        # the validator refuses it beside `peer`/`scope='remote'`; on `local`/
-        # `all` it keeps today's search semantics exactly.
+    query = (params.query or "").strip()
+    if query and not params.peer and params.scope != "remote":
+        # ``query`` on `local`/`all` keeps the LOCAL store search exactly; on
+        # `all` that op also appends each peer's own search of ITS store.
         return await _sessions_list_query(tool_call_id, params, context)
 
     from local_operator.info.collect import session_rows
-    from local_operator.resume import peer_reason_words
 
     peer = str(params.peer or "").strip()
     # An explicit device is an address, not just a filter on a federated
@@ -19812,35 +20422,13 @@ async def _sessions_list(
 
     remote_rows: list[dict[str, Any]] = []
     notes: list[str] = []
+    remote_peers: dict[str, Any] = {}
+    relay_paging: bool | None = None
     if scope in ("all", "remote"):
-        early, payload = await _mesh_op(
-            tool_call_id,
-            "sessions",
-            _mesh_doc_argv(peer),
-            _MESH_LIST_TIMEOUT_S,
-            context,
-        )
-        if early is not None:
-            return early
-        refusal = _mesh_refusal_sentence(payload)
-        if refusal and not peer and str(payload.get("code") or "") == "relay_unavailable":
-            # THE DEGRADE: a relay that cannot be asked is a NOTE on what was
-            # readable, never an empty remote half dressed as a result.
-            notes.append(f"no remote rows: {refusal}")
-        elif refusal:
-            return _error(tool_call_id, "sessions", refusal, details={"mesh": payload})
-        else:
-            remote_rows = [
-                row
-                for row in payload.get("sessions") or []
-                if isinstance(row, dict) and row.get("locality") == "remote"
-            ]
-            for device_id, block in sorted((payload.get("peers") or {}).items()):
-                if isinstance(block, dict) and not block.get("reachable"):
-                    notes.append(
-                        f"{block.get('name') or device_id}: unreachable "
-                        f"({peer_reason_words(str(block.get('reason') or ''))})"
-                    )
+        fetched = await _sessions_remote_fetch(tool_call_id, params, peer, context)
+        if isinstance(fetched, ToolResult):
+            return fetched
+        remote_rows, notes, remote_peers, relay_paging = fetched
 
     merged: list[dict[str, Any]] = []
     if scope in ("all", "local"):
@@ -19869,13 +20457,32 @@ async def _sessions_list(
             seen.add(session_id)
         deduped.append(row)
     shown = deduped[: params.limit]
+    # A paged owner answered ONE page and its whole count, so the total is the
+    # rows in hand plus what each owner said it holds beyond its page.
+    beyond = _sessions_remote_beyond(remote_peers, remote_rows)
+    page_notes = _sessions_page_notes(
+        remote_peers, remote_rows, shown, relay_paging, query=query, asked_cursor=params.cursor
+    )
     details: dict[str, Any] = {
         "op": "list",
         "count": len(shown),
-        "total": len(deduped),
+        "total": len(deduped) + beyond,
         "scope": scope,
         "rows": shown,
     }
+    # Only a cursor whose page was SHOWN whole is a resume point (see
+    # ``_sessions_page_notes``); a cut page restarts with ``peer`` alone.
+    next_pages = {
+        device_id: block["next_cursor"]
+        for device_id, block in remote_peers.items()
+        if isinstance(block, dict)
+        and isinstance(block.get("next_cursor"), str)
+        and _sessions_peer_row_count(shown, str(device_id))
+        == _sessions_peer_row_count(remote_rows, str(device_id))
+    }
+    if next_pages:
+        details["next_cursors"] = next_pages
+    notes = page_notes + notes
     if notes:
         details["notes"] = notes
     # The sidecar reads happen OFF the loop, the same pattern ``list query=``
@@ -19894,7 +20501,12 @@ async def _sessions_list(
         )
         for row, team in zip(shown, row_teams)
     ]
-    if len(deduped) > len(shown):
+    # A PAGED remote answer names its next page per owner (``page_notes``);
+    # "raise `limit`" would be wrong there — the rest is past the owner's page.
+    # Nor beside the relay-too-old note: no `limit` reaches past it (QA Q3).
+    if len(deduped) > len(shown) and not (
+        (scope == "remote" and relay_paging is True) or relay_paging is False
+    ):
         if scope == "local":
             lines.append(
                 f"({len(deduped)} rows available; {len(shown)} shown — raise `limit` "
@@ -19990,20 +20602,59 @@ async def _sessions_list_query(
             lines.append(
                 f"- [stored] {name}, session {session_id}, last active {age_text} ago{binding}"
             )
+    # ``scope='all'``: each peer runs the SAME store search on its own disk
+    # (``relay._catalog_page``) and answers only rows its listing already
+    # shows — no snippet or digest leaves the owner. A local match wins a
+    # shared id, as on the plain listing; ``scope='local'`` asks nobody.
+    notes: list[str] = []
+    remote_shown: list[dict[str, Any]] = []
+    remote_peers: dict[str, Any] = {}
+    if params.scope == "all":
+        fetched = await _sessions_remote_fetch(tool_call_id, params, "", context)
+        if isinstance(fetched, ToolResult):
+            return fetched
+        remote_rows, fetch_notes, remote_peers, relay_paging = fetched
+        from local_operator.network.types import row_without_stored_claims
+
+        local_ids = {str(row.get("session_id") or "") for row in rows}
+        room = max(0, params.limit - len(rows))
+        remote_shown = [
+            row_without_stored_claims(row)
+            for row in remote_rows
+            if str(row.get("session_id") or "") not in local_ids
+        ][:room]
+        notes = (
+            _sessions_page_notes(
+                remote_peers,
+                remote_rows,
+                remote_shown,
+                relay_paging,
+                query=(params.query or "").strip(),
+                asked_cursor=None,
+            )
+            + fetch_notes
+        )
+        lines.extend(_session_row_brief(row, context) for row in remote_shown)
     details: dict[str, Any] = {
         "op": "list",
         "query": params.query,
-        "count": len(rows),
-        "rows": rows,
+        "count": len(rows) + len(remote_shown),
+        "rows": rows + remote_shown,
     }
+    if notes:
+        details["notes"] = notes
     if not lines:
         text = f"no sessions match {params.query!r} (searched the store: names and recent content)"
+        if notes:
+            text += "\n" + "\n".join(notes)
     else:
         text = "\n".join(lines)
         text += (
             "\n(matched by the store search — names and recent content; it locates "
             "sessions, not positions inside them)"
         )
+        if notes:
+            text += "\n" + "\n".join(notes)
     text, spill = spill_truncate(text, "sessions", context)
     if spill:
         details.update(spill)
@@ -20438,51 +21089,145 @@ async def _sessions_info(
     return _text(tool_call_id, "sessions", text, details=details)
 
 
-async def _sessions_stop_mesh(
+async def _sessions_stop_peer_idle(
     tool_call_id: str, params: SessionsParams, context: ToolContext | None
 ) -> ToolResult:
-    """``stop`` on `peer`: the OWNER's own ladder, rendered verbatim.
+    """``stop`` on `peer`: the OWNER's idle-only stop, or nothing at all.
 
-    This side carries the request; the peer runs its kill-switch ladder with its
-    own pid proofs and rungs, and its ``StopOutcome`` vocabulary comes back as
-    the receipt (design §3C — "a thin call"). NO FORCE is sent (design §8.4,
-    locked): the one outcome whose remedy is a flag — a ladder that declined to
-    signal a turn in flight — names the CLI escalation instead, because that
-    spelling is the human's route and this tool deliberately does not grow a
-    second one.
+    WHY THIS AND NOT THE CLI's ``--stop``. ``--stop`` is the owner's full kill-
+    switch ladder: with no force it can still SIGTERM/SIGKILL a socket-silent
+    target, which is weaker than the promise this tool makes locally (idle-only,
+    no signal). So the remote form drives ``lop network sessions --stop-if-idle``
+    only: the owner's runtime takes its own atomic idle latch
+    (``control.stop_session(graceful_only=True)`` via ``net_session_stop_idle``),
+    and a busy, waking or too-old owner refuses with no signal sent.
+
+    CONSTRAINTS. No force crosses devices (refused here, nothing sent). Old or
+    mixed builds fail closed BEFORE sending: this device's relay must advertise
+    ``wire.SESSION_STOP_IDLE_V1`` and so must the peer's link, else the receipt
+    says nothing was sent. No fallback to ``--stop`` and NO RETRY on any outcome:
+    a lost answer is reported as unconfirmed — the stop may have landed — with
+    the listing to check, because a second request could stop a session that
+    has since become busy. Authority is the caller's existing drive grant on the
+    peer (the owner's ``stop`` capability); a view-only member gets the owner's
+    own refusal sentence. The self-guard is not needed: a remote session is never
+    this process.
     """
+    from types import SimpleNamespace
+
+    from local_operator.session.runtime import control
+
     peer = str(params.peer or "").strip()
     address = str(params.session or params.target or "").strip()
-    early, payload = await _mesh_op(
-        tool_call_id, "sessions", _mesh_stop_argv(peer, address), _MESH_STOP_TIMEOUT_S, context
-    )
-    if early is not None:
-        return early
+    if params.force is True:
+        return _error(tool_call_id, "sessions", _sessions_remote_stop_copy(_wrs.force_refused()))
+    unconfirmed = _sessions_remote_stop_copy(_wrs.unconfirmed(peer=peer))
+    base: dict[str, Any] = {"op": "stop", "session_id": address, "peer": peer}
+    try:
+        code, payload, stderr = await _mesh_cli_json(
+            _mesh_stop_if_idle_argv(peer, address), _MESH_STOP_TIMEOUT_S, context
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        # The request may already be with the owner: never "nothing changed",
+        # never a retry (``_mesh_op``'s timeout sentence would claim the first).
+        return _error(
+            tool_call_id, "sessions", unconfirmed, details={**base, "outcome": "unconfirmed"}
+        )
+    if payload is None:
+        # This build's own CLI printed no document: it may have died after
+        # sending, so the honest answer is the same unconfirmed one.
+        text = "\n".join(line for line in (unconfirmed, stderr) if line)
+        return _error(
+            tool_call_id, "sessions", text, details={**base, "outcome": "unconfirmed", "rc": code}
+        )
     refusal = _mesh_refusal_sentence(payload)
     if refusal:
-        return _error(tool_call_id, "sessions", refusal, details={"mesh": payload})
+        refusal_code = str(payload.get("code") or "")
+        details = {**base, "outcome": "refused", "code": refusal_code, "mesh": payload}
+        # The two refusals after which NOTHING was sent to the owner, so the
+        # receipt may say "nothing was sent" with certainty.
+        if refusal_code == "stop_idle_unsupported":
+            return _error(
+                tool_call_id,
+                "sessions",
+                _sessions_remote_stop_copy(_wrs.unsupported(peer=peer)),
+                details=details,
+            )
+        if refusal_code == "relay_restart_required":
+            return _error(
+                tool_call_id,
+                "sessions",
+                _sessions_remote_stop_copy(_wrs.relay_restart()),
+                details=details,
+            )
+        if refusal_code == "stop_idle_not_served":
+            # SENT, but the owner did not know the op: nothing was stopped, yet the
+            # receipt must not claim nothing was sent (agent review round 1 R2).
+            return _error(
+                tool_call_id,
+                "sessions",
+                _sessions_remote_stop_copy(_wrs.not_served(peer=peer)),
+                details=details,
+            )
+        if refusal_code == "stop_idle_unconfirmed":
+            details["outcome"] = "unconfirmed"
+            return _error(tool_call_id, "sessions", unconfirmed, details=details)
+        # Unauthorised, view-only, unreachable, unknown peer: the refusing party's
+        # own sentence, which is the only one that knows which guard fired.
+        return _error(tool_call_id, "sessions", refusal, details=details)
     outcome = str(payload.get("outcome") or "")
-    sentence = str(payload.get("detail") or "")
-    lines = [sentence or f"the stop of {address} on {peer} reported {outcome or 'no outcome'}"]
-    if outcome == "skipped":
-        # The ladder declined to signal a target whose turn is in flight — its
-        # own text says so; the remedy is the CLI's --force, named here because
-        # this tool deliberately does not spell one (design §8.4).
-        lines.append(
-            "this tool sends no --force: run `lop network sessions --peer "
-            f"{peer} --stop {address} --force` to push past the turn in flight"
-        )
-    details: dict[str, Any] = {
-        "op": "stop",
+    method = str(payload.get("method") or payload.get("rung") or "")
+    name = str(payload.get("name") or payload.get("session_id") or address)
+    details = {
+        **base,
         "session_id": str(payload.get("session_id") or address),
-        "peer": peer,
+        "name": name,
         "outcome": outcome,
-        "mesh": payload,
+        "method": method,
+        "intent": payload.get("intent"),
+        "wakes_dormant": payload.get("wakes_dormant") or 0,
+        "monitors_dormant": payload.get("monitors_dormant") or 0,
     }
-    text = "\n".join(lines)
-    if payload.get("ok") is False:
-        return _error(tool_call_id, "sessions", text, details=details)
-    return _text(tool_call_id, "sessions", text, details=details)
+    reason = str(payload.get("reason") or "")
+    if reason:
+        details["reason"] = reason
+    if outcome == "not_running":
+        return _text(
+            tool_call_id,
+            "sessions",
+            _sessions_remote_stop_copy(_wrs.not_running(name=name, peer=peer)),
+            details=details,
+        )
+    # THE OWNER'S OUTCOME, IN THE LOCAL STOP'S WORDS: the same ``StopOutcome``
+    # fields cross the wire, so the same keyed receipt (busy / wake / old owner)
+    # is chosen; the owner's English line is the fallback. The two whose remedy
+    # is "read the session list" get peer-scoped variants, because a local
+    # listing does not show the owner's state (UX round 1 U2).
+    if method == "pending":
+        receipt = _sessions_remote_stop_copy(
+            _wrs.pending(name=name, peer=peer, seconds=f"{control.DEFAULT_TIMEOUT_S:g}")
+        )
+    elif method == "refused" and reason == control.REASON_UNANSWERED:
+        receipt = _sessions_remote_stop_copy(_wrs.refused_unanswered(name=name, peer=peer))
+    else:
+        receipt = _sessions_receipt(
+            SimpleNamespace(
+                method=method,
+                name=name,
+                reason=reason,
+                line=str(payload.get("detail") or ""),
+            ),
+            control.DEFAULT_TIMEOUT_S,
+        )
+    ended = payload.get("ok") is True
+    lines = [receipt or f"the stop of {address} on {peer} reported {outcome or 'no outcome'}"]
+    if ended and (details["wakes_dormant"] or details["monitors_dormant"]):
+        # The local stop's cost note names ``op='park'``, which is refused with a
+        # peer (UX round 1 U1), so the remote note names only what works: reopen
+        # it on that device (``resume`` with ``peer`` engages it there).
+        lines.append(_sessions_remote_stop_copy(_wrs.dormant_hint(peer=peer, address=address)))
+    render = _text if ended or method == "pending" else _error
+    return render(tool_call_id, "sessions", "\n".join(lines), details=details)
 
 
 #: The sessions tool's own receipts, resolved at render time so a live language
@@ -20491,6 +21236,14 @@ async def _sessions_stop_mesh(
 #: shape of an independently-owned namespace, so adding these receipts could not
 #: move any already-audited locale's bytes (agent review round 1 R2).
 _sessions_copy = tr("wire.sessions")
+#: The idle-only REMOTE stop's receipts and approval prompt: its own namespace so
+#: adding them could not move the audited ``wire.sessions`` bytes (the
+#: ``wire.runtime_memory`` precedent below).
+_sessions_remote_stop_copy = tr("wire.sessions_remote_stop")
+#: The force-stop escalation's copy (runtime memory-runaway incident). Its own
+#: namespace, shared with the guard's settings rows, so adding it could not move
+#: the audited ``wire.sessions`` bytes.
+_runtime_memory_copy = tr("wire.runtime_memory")
 
 
 def _sessions_receipt(outcome: Any, timeout_s: float) -> str:
@@ -20528,16 +21281,26 @@ def _sessions_receipt(outcome: Any, timeout_s: float) -> str:
 async def _sessions_stop(
     tool_call_id: str, params: SessionsParams, context: "ToolContext | None" = None
 ) -> ToolResult:
-    """End an idle owner without inheriting the CLI's signal escalation.
+    """End an idle owner without inheriting the CLI's signal escalation — unless asked.
 
     ``force=False`` alone still permits SIGKILL in the legacy ladder. The
     explicit graceful-only mode also requires an owner-side idle latch, so
     pending work is refused rather than discarded by a cooperative socket stop.
+
+    ``params.force`` is the operator-safety escalation: the CLI's own ladder
+    (``control.stop_session(force=True)``, exactly ``lop stop --force``), which
+    stages the stop marker ``process._route_signal`` requires before it honours
+    a SIGTERM, waits out the receiver's bounded drain and then SIGKILLs the
+    identity-proven pid. WHY THE TOOL GROWS IT: on 2026-11-24 a runaway runtime
+    (2+ GB, wake turn open since boot) answered every idle-only stop with
+    "working right now", and the only signal anyone then sent was a bare SIGTERM
+    with no marker, which the gate rightly refused — so the session that was
+    taking the host into swap could not be stopped by the agent asked to stop it.
     """
     if str(params.peer or "").strip():
-        # The remote transport does not yet carry the idle-only capability.
-        # Refuse rather than forwarding a weaker stop under this tool's promise.
-        return _error(tool_call_id, "sessions", _sessions_copy(_ws.stop_remote_refused()))
+        # Only the negotiated idle-only remote stop, never the CLI's ladder;
+        # see ``_sessions_stop_peer_idle`` for what fails closed and why.
+        return await _sessions_stop_peer_idle(tool_call_id, params, context)
     from local_operator.session.runtime import control
 
     target = await _sessions_target(params, context)
@@ -20562,12 +21325,14 @@ async def _sessions_stop(
         return _error(tool_call_id, "sessions", _sessions_copy(_ws.stop_self_refused()))
 
     waited: list[str] = []
+    force = params.force is True
     outcome = await control.stop_session(
         target.record,
         timeout_s=control.DEFAULT_TIMEOUT_S,
-        force=False,
-        graceful_only=True,
-        _command="sessions tool",
+        force=force,
+        graceful_only=not force,
+        # The marker names its author: the escalation is a distinct request.
+        _command="sessions tool --force" if force else "sessions tool",
         on_wait=waited.append,
     )
     # SAY WHAT THE STOP COST, AND OFFER PARK. The 2026-11-12 field gap: an agent
@@ -20598,7 +21363,23 @@ async def _sessions_stop(
     # the wait lines describe an attempt while ``outcome.line`` describes what
     # happened — the headline has to be the outcome, or the reader sees the
     # interim step and has to expand to learn the result (design round 1 D4).
-    render = _error if outcome.method in ("refused", "busy", "draining") else _text
+    if force:
+        details["force"] = True
+        # The SIGTERM rung's pre-signal announcement (``control._wait_line``,
+        # "waiting up to … before SIGKILL") is for a front end that paints WHILE
+        # it waits. This result is rendered once, after the outcome, so the line
+        # under "stopped"/"killed" read as still pending (UX round 1 on #4519,
+        # U7). Only the forced path reaches that rung; the ladder's other
+        # announcements (a stalled drain's decision line) still explain the stop.
+        waited = [line for line in waited if not line.startswith("waiting up to ")]
+    refused = outcome.method in ("refused", "busy", "draining")
+    if refused and not force:
+        # A REFUSAL IS NEVER A DEAD END (the 2026-11-24 runaway): the line names
+        # the escalation and when it is legitimate, so a caller holding an
+        # operator-safety reason knows the next call, and one without it knows
+        # this refusal is the answer.
+        waited.append(_runtime_memory_copy(_rmw.stop_force_hint()))
+    render = _error if refused else _text
     return render(
         tool_call_id,
         "sessions",
@@ -20784,6 +21565,7 @@ from local_operator.session.peek import (  # noqa: E402,F401 — see the comment
     _PeekDigest,
     _PeekWindow,
     _walk_steps,
+    digest_receipt,
 )
 
 
@@ -20892,18 +21674,17 @@ def _sessions_peek_mesh_journal(
     # S-60 stamp below keys on it, as the tail renderer keys on ``rows``.
     peeked: bool
     if mode == "digest":
-        raw_digest = payload.get("digest")
-        digest: dict[str, Any] = raw_digest if isinstance(raw_digest, dict) else {}
+        digest, text = digest_receipt(payload.get("digest"))
         details.update(
             steps_seen=digest.get("steps_seen"),
             tool_calls=digest.get("tool_calls"),
             has_older=digest.get("has_older"),
+            fold_version=digest["fold_version"],
         )
-        text = str(digest.get("text") or "")
         # Fail closed: only an owner's explicit "zero steps" counts as empty.
         peeked = digest.get("steps_seen") != 0
     else:
-        window = window_from_wire(payload.get("window") or {})
+        window = window_from_wire(payload.get("window") or {}, mode=mode)
         details.update(
             steps_shown=len(window.steps),
             has_older=window.has_older,
@@ -20913,6 +21694,10 @@ def _sessions_peek_mesh_journal(
             details["scanned_bytes"] = window.scanned_bytes
         if window.match_id:
             details["match_id"] = window.match_id
+        if mode == "search":
+            details.update(
+                match_count=window.match_count, match_count_complete=window.match_count_complete
+            )
         # A miss is this harness's own sentence about an empty window; any
         # step the owner returned is transcript content.
         peeked = bool(window.steps)
@@ -21398,9 +22183,29 @@ def _mesh_pilot_timeout_s() -> float:
     return PILOT_ACT_TIMEOUT_S + 60.0
 
 
-def _mesh_doc_argv(peer: str) -> list[str]:
-    """The catalogue read: one device's rows (``--peer``) or every device's."""
-    return ["network", "sessions", "--json"] + (["--peer", peer] if peer else ["--all-peers"])
+def _mesh_doc_argv(
+    peer: str,
+    *,
+    limit: int | None = None,
+    cursor: str | None = None,
+    query: str | None = None,
+) -> list[str]:
+    """The catalogue read: one device's rows (``--peer``) or every device's.
+
+    ``limit``/``cursor``/``query`` make it the owner's PAGED read
+    (``relay._catalog_page``): without them an owner answers its capped default
+    listing (~200 stored rows), so a store past that cap was unreachable. Each
+    rides as ``--flag=value``, one token, so a value starting with ``-`` is not
+    parsed as the next option.
+    """
+    argv = ["network", "sessions", "--json"] + (["--peer", peer] if peer else ["--all-peers"])
+    if limit is not None:
+        argv.append(f"--limit={limit}")
+    if cursor is not None:
+        argv.append(f"--cursor={cursor}")
+    if query is not None:
+        argv.append(f"--query={query}")
+    return argv
 
 
 def _mesh_engage_argv(peer: str, address: str) -> list[str]:
@@ -21409,9 +22214,13 @@ def _mesh_engage_argv(peer: str, address: str) -> list[str]:
     return ["network", "sessions", "--json", "--peer", peer, "--engage", address]
 
 
-def _mesh_stop_argv(peer: str, address: str) -> list[str]:
-    """``--stop``: the owner's own ladder, NO force — v1's rule (design §8.4)."""
-    return ["network", "sessions", "--json", "--peer", peer, "--stop", address]
+def _mesh_stop_if_idle_argv(peer: str, address: str) -> list[str]:
+    """``--stop-if-idle``: the owner's idle-only stop and nothing else.
+
+    Never ``--stop``: that flag is the owner's full ladder, which may signal, and
+    this tool's stop promises no signal (``_sessions_stop_peer_idle``).
+    """
+    return ["network", "sessions", "--json", "--peer", peer, "--stop-if-idle", address]
 
 
 def _mesh_peek_argv(peer: str, address: str, params: SessionsParams) -> list[str]:
@@ -21699,11 +22508,15 @@ def _sessions_open_body(
             # run appeared, and the ledger still says ``starting`` — so the
             # ONLY true sentence is that the reopen was REQUESTED. A receipt
             # that said "reopened" here was the silent no-op this path exists
-            # to make visible (see ``SESSIONS_READY_GRACE_S``).
+            # to make visible (see ``SESSIONS_READY_GRACE_S``). The owner's
+            # acceptance also requires the plain verdict NOT STARTED, and no
+            # model: no run exists yet, so naming one would claim it executed.
+            # The "reopen requested" lead stays first because callers and tests
+            # key on it; the verdict follows it.
             requested = f"reopen requested {named}" if named else "reopen requested"
             text = (
-                f"{requested}{where} — the exec job is still starting, so the session "
-                "is not confirmed live yet; follow it with "
+                f"{requested}{where} — NOT STARTED: the exec job is still starting, so "
+                "no run has begun and the session is not confirmed live yet; follow it with "
                 f"`lop exec --status {details.get('job_id')}` (or `lop sessions`)."
             )
             if details.get("sidebar_visibility") == "hidden":
@@ -21825,6 +22638,10 @@ async def _sessions_spawn_mesh(
     argv, problem = _mesh_create_argv(peer, params)
     if problem:
         return _error(tool_call_id, "sessions", problem)
+    # Pass only the host-owned source directory name to this create command.
+    # _sessions_open_env must still clear the audit id for every child.
+    if context is not None and context.session_dir:
+        argv += ["--source-session", Path(context.session_dir).name]
     early, payload = await _mesh_op(
         tool_call_id, "sessions", argv, _MESH_CREATE_ENGAGE_TIMEOUT_S, context
     )
@@ -21850,6 +22667,13 @@ async def _sessions_spawn_mesh(
     elif str(params.prompt or ""):
         admitted = bool(payload.get("admitted"))
         lines.append("the prompt was admitted there" if admitted else "the prompt was not admitted")
+    from local_operator.skills.manifest import (
+        skill_transfer_receipt,
+        skill_transfer_status,
+    )
+
+    if status := skill_transfer_status(payload.get("skill_selection")):
+        lines.append(skill_transfer_receipt(status)["message"])
     notice = str(payload.get("unattended_notice") or "")
     if notice:
         lines.append(notice)
@@ -23077,18 +23901,32 @@ async def execute_setting(
         # The registry's / the contract's own refusal, verbatim: the sentence
         # the /settings page shows for the same input, never a paraphrase.
         return _error(tool_call_id, "setting", str(exc))
+    service_sync: dict[str, str] | None = None
+    if setting.key.startswith("vpn."):
+        # When an operator approves enabling/disabling vpn.* from chat via the
+        # clickable approval card, reconcile the supervised com.local-operator.vpn
+        # daemon off the event loop (best-effort; never breaks a persisted write)
+        # and surface the sync outcome so "saved" is not mistaken for "running".
+        try:
+            from local_operator.vpn.install import sync_vpn_service
+
+            outcome = await asyncio.to_thread(sync_vpn_service, manager.config_dir)
+            service_sync = {"code": outcome.code, "detail": outcome.detail}
+        except Exception as exc:  # noqa: BLE001 — best-effort daemon sync
+            logger.debug("vpn service sync after setting write failed", exc_info=True)
+            service_sync = {"code": "failed", "detail": str(exc)}
     value = settings_control.read(manager, setting)
+    payload: dict[str, Any] = {
+        "key": setting.key,
+        "value": value,
+        "is_default": settings_control.is_default(manager, setting),
+    }
+    if service_sync is not None:
+        payload["service_sync"] = service_sync
     return _text(
         tool_call_id,
         "setting",
-        json.dumps(
-            {
-                "key": setting.key,
-                "value": value,
-                "is_default": settings_control.is_default(manager, setting),
-            },
-            ensure_ascii=False,
-        ),
+        json.dumps(payload, ensure_ascii=False),
         details={"key": setting.key},
     )
 
@@ -23658,10 +24496,12 @@ class BrowserParams(BaseModel):
     resource_type: str = Field(default="", description="'network_read': CDP resource type filter.")
     timeout_s: float | None = Field(
         default=None,
-        description="'await_access' max seconds to wait for the user's decision "
-        "(default 120, max 240); 'download' max seconds to wait for one to start "
-        "(default 120, max 600); 'record_start' max recording seconds "
-        "(default 120, max 600; the host auto-stops and saves at it).",
+        # One shared "default 120" instead of three: the wording paid for the
+        # `tool.steps` clause in the tool description, so batching costs the
+        # start-of-session budget nothing (`scripts/bench_context_budget.py`).
+        description="Max seconds, default 120: 'await_access' waits for the user's "
+        "decision (max 240); 'download' for one to start (max 600); 'record_start' "
+        "records (max 600; the host auto-stops and saves at it).",
     )
     width: int | None = Field(
         default=None,
@@ -26436,14 +27276,548 @@ def _browser_ownership_text(state: str, has_surface: bool) -> str:
 
 def _browser_identity_params(context: ToolContext | None, tool_call_id: str) -> dict[str, Any]:
     """Trusted wire metadata; model/browser arguments cannot override it."""
-    identity = {
+    identity: dict[str, Any] = {
         "requester": _browser_requester(context, tool_call_id),
         "session_label": _browser_session_label(context),
     }
     resource = getattr(getattr(context, "browser", None), "resource", None)
     if resource is not None and resource.generation:
         identity.update(resource.params())
+    # The session's INPUT EPOCH (harness-minted, so it belongs with the trusted
+    # identity rather than with the model-authored intent below): a token that
+    # changes only when a PERSON-authored message enters the conversation. The
+    # desktop host compares it across commands, and a person's take-over of a
+    # tab lifts by itself when it differs from the value at take-over -- which
+    # is how "I finished signing in, carry on" works without a button press,
+    # typed as a new message or as a steer into the run still going
+    # (docs/design/ui-browser-tab.md §11.10). The WIRE key stays ``turn``.
+    # Absent outside a tool call (the session's own retitle) and for a loop
+    # with no session; a host treats absence as "cannot tell", never as a
+    # change. A host that predates the key reads params by name and ignores
+    # it, like ``session_label`` before it.
+    #
+    # ``turn_started_at`` (unix ms) is WHEN the person's message began that
+    # epoch. A changed ``turn`` alone cannot lift a take-over safely: the host
+    # only knows the last value it happened to see, so a take-over pressed
+    # after the message but before this run's first command would be lifted
+    # by that command. The host lifts only when this is present and later
+    # than the press. Omitted (never ``null``, never 0) for the epoch a
+    # session is constructed with, so a restarted session cannot read as "a
+    # person has spoken". Both come from ONE read of the pair: a rotation
+    # between two reads must not pair a new ``turn`` with an old timestamp.
+    epoch = CURRENT_INPUT_EPOCH.get()
+    if epoch.token:
+        identity["turn"] = epoch.token
+        if epoch.started_at_ms is not None:
+            identity["turn_started_at"] = epoch.started_at_ms
     return identity
+
+
+def _browser_presence_params() -> dict[str, Any]:
+    """The model's own one-line intent for this call, for the host to display.
+
+    Kept OUT of ``_browser_identity_params`` on purpose: everything in that
+    helper is derived by the harness and may be trusted by a host, while this
+    is model-authored text and must be treated as display copy only. A host
+    renders it as inert text over the tab the agent is driving and never
+    branches on it.
+
+    Redacted and sanitised HERE, on first read (``harness.intent.
+    ToolNarration``): the loop publishes the narration for every tool and this
+    is the only reader, so the session's redaction pass is paid by browser
+    calls alone. It is the ``i`` field: never derived from any argument, so
+    ``text`` and a resolved ``secret_ref`` cannot reach it by construction --
+    and a model that copies the typed text INTO its intent is caught where the
+    text is known (``_withhold_echoed_intent``).
+
+    Absent when the model sent none, so the host falls back to a label it
+    derives from the method. Sent to every non-cmux host: both read params by
+    name (the daemon's envelope is ``params: dict``), so an older app and the
+    extension ignore it; cmux is argv-only and never sees this dictionary.
+    """
+    intent = current_wire_intent()
+    return {"intent": intent} if intent else {}
+
+
+#: The visible escapes the intent sanitiser writes for format characters
+#: (``\u200b``, ``\U000e0001``, ``\xad``). See ``_echo_keys``.
+_VISIBLE_ESCAPE_RE = re.compile(r"\\(?:u[0-9a-f]{4}|U[0-9a-f]{8}|x[0-9a-f]{2})")
+
+
+def _echo_key(value: str) -> str:
+    """Fold a string down to what a reader would call "the same text".
+
+    Compatibility-normalised (NFKC: full-width and other presentation forms
+    become their plain letters), case-folded, and stripped of every whitespace,
+    control and format character. Whitespace goes entirely, not to one space:
+    the narration has had its whitespace runs collapsed and the typed text has
+    not, and a value is no less disclosed for being re-spaced.
+    """
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", value).casefold())
+    return "".join(
+        ch for ch in folded if not ch.isspace() and unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+
+
+def _echo_keys(value: str) -> set[str]:
+    """Every folded spelling ``value`` can have on either side of the compare.
+
+    The two sides do not arrive in the same form. The narration went through
+    the intent sanitiser, which strips control sequences and rewrites a
+    format character as a visible escape; the typed text is raw. So each side
+    is folded as it stands, as the sanitiser would print it, and with those
+    escapes taken out again -- otherwise a zero-width character on ONE side
+    (either one) would be enough to make equal text compare unequal.
+    """
+    printed = sanitize_uncut(value)
+    keys = {
+        _echo_key(value),
+        _echo_key(printed),
+        _echo_key(_VISIBLE_ESCAPE_RE.sub("", printed)),
+    }
+    keys.discard("")
+    return keys
+
+
+def _withhold_echoed_intent(wire: dict[str, Any]) -> None:
+    """Drop ``intent`` from a wire frame when it repeats the text being typed.
+
+    ``type`` and ``setvalue`` carry a value into the page: sometimes a search
+    term, sometimes a password (``secret_ref`` resolves into this same field).
+    The page masks a password field; the host's intent label would not, and a
+    recording of the tab would keep it. The harness cannot tell the two kinds
+    of value apart, so it does not try: an intent that contains the outgoing
+    text is withheld whole and the host shows its own "Typing" label instead.
+    Withheld, not masked -- a partly masked sentence still tells a reader
+    where the value sat and how long it was.
+
+    "Contains" is judged on folded text (``_echo_keys``): letter case,
+    spacing, line breaks, full-width forms and invisible characters do not
+    make a repeated value a different one. And it is judged against the WHOLE
+    narration, before its length cut, so a value longer than the cap is still
+    recognised from the part of it that fits.
+
+    This is the net for a value the session does NOT know. One it does know --
+    a stored secret, a registered redaction -- was already masked by the
+    redaction pass before this runs, so that intent is sent, masked, and this
+    check has nothing left to match.
+
+    No minimum length on purpose: a one-character value withholds most
+    intents, and the cost of that is only the generic label.
+    """
+    intent = wire.get("intent")
+    text = wire.get("text")
+    if not isinstance(intent, str) or not isinstance(text, str):
+        return
+    typed = _echo_keys(text)
+    if not typed:
+        return
+    # The frame's own copy as well as the context's: a direct caller may have
+    # built the frame without the loop, and then the frame is all there is.
+    narrated = _echo_keys(intent) | _echo_keys(current_wire_intent_uncut() or "")
+    if any(key in spoken for key in typed for spoken in narrated):
+        del wire["intent"]
+
+
+#: The note lines a host's ADDITIVE result keys render as. See ``_HostNotes``.
+_HOST_NOTE_CONTROL = (
+    "Note: the user currently has control of this tab; reads work, actions are "
+    "refused until they resume."
+)
+_HOST_NOTE_AUTH_PENDING = (
+    "Note: a sign-in / passkey prompt is waiting for the user in this tab; do not "
+    "try to dismiss it."
+)
+
+#: The largest click count a note prints; anything above reads ``9999+``. The
+#: number is a hint about how stale the page may be, not data, and it comes
+#: from another program: unbounded, a host (or a bug in one) could put a
+#: thousand digits into the model's context through this one integer.
+_HOST_NOTE_COUNT_CEILING = 9999
+
+
+def _host_count(value: Any) -> int:
+    """A host-reported count as a usable number: ``0`` unless a positive int.
+
+    ``bool`` is an ``int`` in Python; a host that sent ``true`` for a count has
+    not told us a number, so it is not read as 1. Clamped one past the ceiling
+    so "more than the ceiling" survives summing without the sum growing.
+    """
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        return 0
+    return min(value, _HOST_NOTE_COUNT_CEILING + 1)
+
+
+#: The wire cap on each ``console_errors`` count: a host sends at most this,
+#: and this exact value means "this many or more". Fixed by the wire contract
+#: (both repos), not tuned here; a number above it is a host breaking the
+#: contract, and its whole value is dropped rather than clamped.
+_CONSOLE_ERRORS_CAP = 99
+
+#: The only keys a ``console_errors`` value may carry.
+_CONSOLE_ERRORS_KEYS = frozenset({"errors", "exceptions"})
+
+
+def _console_error_counts(value: Any) -> tuple[int, int]:
+    """``(errors, exceptions)`` from one result's ``console_errors``, or ``(0, 0)``.
+
+    STRICTER THAN ``_host_count`` ON PURPOSE. ``human_activity`` is the host's
+    own bookkeeping of what a person did; these two numbers count things the
+    PAGE did (``console.error``, an uncaught throw), and the page also wrote the
+    text those events carry. The design ruling is that only the counts cross
+    into the model's context unasked -- the text is read with ``action='logs'``,
+    where it is treated as page content. So a value that is anything but the
+    contract's shape is not trusted for its numbers either: a mapping with a
+    key beyond the two, a count that is a bool, a float, a string, negative or
+    above the cap, a list, a string -- each is silence for the WHOLE value,
+    never a clamp or a best-effort read. Nothing in this function can return
+    anything but two small ints, so nothing a host or a page placed in the
+    value can reach the note.
+
+    A missing count reads as 0: an absent key carries nothing, and a host that
+    omits its zero part is still within what the note can say truthfully.
+    """
+    errors, exceptions = _strict_counts(value, ("errors", "exceptions"), _CONSOLE_ERRORS_CAP)
+    return errors, exceptions
+
+
+def _strict_counts(value: Any, keys: tuple[str, ...], cap: int) -> tuple[int, ...]:
+    """The counts named by ``keys`` from a host's counts-only value, or all zeros.
+
+    THE ONE READER for a result key whose numbers count things the PAGE did
+    (``console_errors``, ``opened_tabs``). Both carry the same ruling -- only
+    counts cross into the model's context unasked -- so both are read by the
+    same all-or-nothing rule, and the next such key gets it by calling this
+    rather than by copying it: the value must be a mapping whose every key is
+    one of ``keys``, and each count a plain ``int`` in ``0..cap``. A missing
+    count reads as 0. Anything else is silence for the WHOLE value, never a
+    clamp or a best-effort read.
+
+    ``type(count) is int``, not ``isinstance``: that excludes ``bool`` (a host
+    that sent ``true`` has not told us a number) AND every other ``int``
+    subclass, whose ``__str__`` / ``__format__`` is code this function did not
+    write -- formatted into a note, such a value could say anything (agent
+    review of #4765, nit). JSON never decodes to one; the check is what makes
+    "returns small ints" true for every caller, not just the wire. The keys
+    are held to plain ``str`` for the same reason, and because a mapping key
+    only has to COMPARE equal to a permitted one to pass a membership test.
+    """
+    silence = (0,) * len(keys)
+    if not isinstance(value, Mapping):
+        return silence
+    if any(type(key) is not str or key not in keys for key in value):
+        return silence
+    counts: list[int] = []
+    for key in keys:
+        count = value.get(key, 0)
+        if type(count) is not int or not 0 <= count <= cap:
+            return silence
+        counts.append(count)
+    return tuple(counts)
+
+
+def _capped_count_words(count: int, noun: str, cap: int) -> str:
+    """``count`` of ``noun`` as a note says it: ``1 error``, ``99 or more errors``."""
+    if count >= cap:
+        return f"{cap} or more {noun}s"
+    return f"{count} {noun}{'s' if count != 1 else ''}"
+
+
+def _console_count_words(count: int, noun: str) -> str:
+    """``count`` of ``noun`` at the ``console_errors`` cap."""
+    return _capped_count_words(count, noun, _CONSOLE_ERRORS_CAP)
+
+
+#: The wire cap on each ``opened_tabs`` count; this exact value means "this many
+#: or more". Fixed by the wire contract (both repos). Far lower than the
+#: console cap because the host itself caps how many tabs a page may open: a
+#: number past single digits would be noise, and a page that could drive it
+#: higher would be choosing digits in the model's context.
+_OPENED_TABS_CAP = 9
+
+
+def _opened_tab_counts(value: Any) -> tuple[int, int, int]:
+    """``(opened, held, refused)`` from one result's ``opened_tabs``, or zeros.
+
+    What the page in the driven tab did with ``target=_blank`` / ``window.open``
+    since the host last reported the key, as the desktop host sorts it:
+
+    * ``opened`` -- children the host routed to a TAB and that still exist.
+      They are real agent tabs of the opener's session: ``action='tabs'`` lists
+      them, URL included.
+    * ``held`` -- children the host routed to a WINDOW (anything with an
+      opener: a bare or sized ``window.open``, ``rel=opener``, a form POST to
+      ``_blank``) and that still exist. Hidden popup windows the agent cannot
+      list, read, drive or adopt; they wait for the person.
+    * ``refused`` -- opens the host denied (a cap, a policy, a popup opened
+      from a popup).
+
+    Read as strictly as ``console_errors`` and for the same reason: the PAGE
+    decides how many tabs it opens, and a new tab's URL and title are
+    page-controlled text. Only the three counts cross; the agent reads what a
+    tab is through ``action='tabs'``, which it asked for.
+    """
+    opened, held, refused = _strict_counts(value, ("opened", "held", "refused"), _OPENED_TABS_CAP)
+    return opened, held, refused
+
+
+def _opened_tabs_note(opened: int, held: int, refused: int) -> str:
+    """The ``opened_tabs`` note line, or ``""`` when there is nothing to say.
+
+    One clause per count, in the order ``opened``, ``held``, ``refused`` --
+    most to least actionable -- and a zero count's clause is omitted. The three
+    ask different things of the agent, which is why they are three counts on
+    the wire and not one:
+
+    * A tab that OPENED is somewhere the agent can go, so its clause carries
+      the remedy, and the remedy is the one sequence that works while a session
+      holds a tab: read the URL off ``action='tabs'`` and ``goto`` it. Adopting
+      the new tab is not offered because it is refused (``open tab=`` while
+      driving another: "already driving a browser tab"), and a bare ``open``
+      navigates the held tab anyway.
+    * A HELD window is out of the agent's reach, and saying so is the remedy:
+      without it the agent sees a click that changed nothing and clicks again,
+      which opens another window and runs into the host's cap.
+    * A REFUSAL is only the reason the action did nothing. Neither of the last
+      two says "retry": a retry is what produces the next one.
+
+    "Since your last result", not "your last action": the host counts from
+    when it last reported the key and a page can open a tab off a timer, so the
+    note can land on a ``read`` that opened nothing.
+
+    English by design, like every note here: text for the model, not copy a
+    person reads in their own language.
+    """
+    cap = _OPENED_TABS_CAP
+    clauses: list[str] = []
+    if opened > 0:
+        urls, which = ("its URL", "it") if opened == 1 else ("their URLs", "one")
+        clauses.append(  # i18n: ignore model-facing tool output
+            f"the page opened {_capped_count_words(opened, 'new tab', cap)} — "
+            f"action='tabs' shows {urls}, goto {which} in your tab to continue there"
+        )
+    if held > 0:
+        clauses.append(  # i18n: ignore model-facing tool output
+            f"{_capped_count_words(held, 'popup window', cap)} opened that only the "
+            "user can reach, from the app's sidebar"
+        )
+    if refused > 0:
+        clauses.append(  # i18n: ignore model-facing tool output
+            f"{_capped_count_words(refused, 'popup', cap)} the page tried to open "
+            f"{'was' if refused == 1 else 'were'} refused"
+        )
+    if not clauses:
+        return ""
+    return f"Note: since your last result, {'; '.join(clauses)}."  # i18n: ignore model-facing
+
+
+@dataclass
+class _HostNotes:
+    """What the host observed around one browser command that the agent must know.
+
+    The desktop host shares a tab between a person and the agent and never
+    drops the person's input, so the agent's picture of the page can go stale
+    without any command failing. These keys are how the host says so, and this
+    is the one place they become words (docs/design/ui-browser-tab.md §11.10):
+
+    * ``human_activity`` -- ``{clicks, keys, scrolled, during}``: the person
+      used the tab since the agent's previous command (``during``: while this
+      one ran). Refs and page state from before may be wrong.
+    * ``control: "user"`` -- the person took the tab over; this read succeeded
+      and an action would be refused.
+    * ``auth_pending`` -- a sign-in or passkey prompt is open in the tab. The
+      host has sent this for a while and nothing read it, so the agent used to
+      click on past a prompt only the person can answer.
+    * ``console_errors`` -- ``{errors, exceptions}``: how many errors the page
+      logged and how many uncaught exceptions it threw since the host last
+      reported the key. Without it an agent learns that its click threw only
+      if it thinks to call ``action='logs'``. COUNTS ONLY: the messages are
+      page-controlled text and are never put in a result the agent did not
+      ask for (see ``_console_error_counts``).
+    * ``opened_tabs`` -- ``{opened, held, refused}``: how many children the
+      page in this tab opened as tabs, how many as popup windows the agent
+      cannot reach, and how many opens the host refused, since the host last
+      reported the key. Without it an agent whose click opened a
+      ``target=_blank`` link keeps driving the opener, sees a snapshot in which
+      nothing changed, and clicks again. COUNTS ONLY, as above: the new tab's
+      URL and title are page-controlled (see ``_opened_tab_counts``).
+
+    An ACCUMULATOR, because one tool call can be several wire calls (``open``
+    asks for access and then opens; a reopened handoff opens and then replays
+    a read) and a host is free to attach the keys to any of their results: the
+    facts are OR'd and the clicks summed, then said once.
+
+    Held as COUNTS AND BOOLEANS ONLY. Nothing a page or a person typed is ever
+    stored, so nothing can be echoed: the keystroke count is reduced to "typing"
+    on the way in (a count is a password's length), and ``auth_pending``'s
+    payload is only tested for presence.
+
+    Every key is optional and every malformed shape is silence: these are
+    additive keys from another program on its own release train, an older host
+    sends none of them, and a note is never worth failing the action it rides
+    on.
+    """
+
+    clicks: int = 0
+    typed: bool = False
+    scrolled: bool = False
+    during: bool = False
+    user_control: bool = False
+    auth_pending: bool = False
+    console_errors: int = 0
+    console_exceptions: int = 0
+    tabs_opened: int = 0
+    popups_held: int = 0
+    popups_refused: int = 0
+
+    def absorb(self, result: Any) -> None:
+        """Fold one wire result's keys in. Never raises, whatever it is given."""
+        if not isinstance(result, Mapping):
+            return
+        activity = result.get("human_activity")
+        if isinstance(activity, Mapping):
+            self.clicks = _host_count(self.clicks + _host_count(activity.get("clicks")))
+            self.typed = self.typed or _host_count(activity.get("keys")) > 0
+            self.scrolled = self.scrolled or activity.get("scrolled") is True
+            self.during = self.during or activity.get("during") is True
+        if result.get("control") == "user":
+            self.user_control = True
+        pending = result.get("auth_pending")
+        if pending is True or (isinstance(pending, (list, tuple, Mapping)) and len(pending) > 0):
+            self.auth_pending = True
+        # SUMMED, because the host drains these counters when it reports them:
+        # two wire results of one command that both carry the key are two
+        # disjoint sets of events. Clamped at the cap, which already reads "or
+        # more", so a sum past it (or one that includes a capped part) stays
+        # truthful without growing.
+        errors, exceptions = _console_error_counts(result.get("console_errors"))
+        self.console_errors = min(self.console_errors + errors, _CONSOLE_ERRORS_CAP)
+        self.console_exceptions = min(self.console_exceptions + exceptions, _CONSOLE_ERRORS_CAP)
+        # Summed and clamped for the same reason: drained by reporting, so two
+        # wire results of one command count two disjoint sets of tabs.
+        opened, held, refused = _opened_tab_counts(result.get("opened_tabs"))
+        self.tabs_opened = min(self.tabs_opened + opened, _OPENED_TABS_CAP)
+        self.popups_held = min(self.popups_held + held, _OPENED_TABS_CAP)
+        self.popups_refused = min(self.popups_refused + refused, _OPENED_TABS_CAP)
+
+    def text(self) -> str:
+        """The note lines, each on its own line and in a fixed order, or ``""``.
+
+        Begins with a newline when not empty: a reader that joins a result's
+        text blocks end to end still gets the notes on lines of their own.
+        """
+        notes: list[str] = []
+        parts: list[str] = []
+        if self.clicks > _HOST_NOTE_COUNT_CEILING:
+            parts.append(f"{_HOST_NOTE_COUNT_CEILING}+ clicks")
+        elif self.clicks:
+            parts.append(f"{self.clicks} click{'s' if self.clicks != 1 else ''}")
+        if self.typed:
+            parts.append("typing")
+        if self.scrolled:
+            parts.append("scrolling")
+        if parts or self.during:
+            note = "Note: the user interacted with this tab since your last action"
+            if parts:
+                note += f" ({', '.join(parts)})"
+            if self.during:
+                note += ", including while this action ran"
+            note += ". Earlier refs and page state may be stale — snapshot before relying on them."
+            notes.append(note)
+        if self.user_control:
+            notes.append(_HOST_NOTE_CONTROL)
+        if self.auth_pending:
+            notes.append(_HOST_NOTE_AUTH_PENDING)
+        # FOURTH, after the three that say what the agent may still do in THIS
+        # tab (re-snapshot, stop acting, leave a prompt alone) and before the
+        # console pointer: where the page's response to the action went is the
+        # more direct answer to "why did nothing change here", and it names a
+        # next step rather than an optional read.
+        opened_tabs = _opened_tabs_note(self.tabs_opened, self.popups_held, self.popups_refused)
+        if opened_tabs:
+            notes.append(opened_tabs)
+        # LAST: the ones above change what the agent may do next; this one is a
+        # pointer to a read it can choose to make. Exceptions before errors --
+        # an uncaught throw is the likelier reason the action just taken did
+        # nothing.
+        logged = [
+            _console_count_words(count, noun)
+            for count, noun in (
+                (self.console_exceptions, "uncaught exception"),
+                (self.console_errors, "error"),
+            )
+            if count
+        ]
+        if logged:
+            # English by design, like every note here: this is text for the
+            # model, not copy a person reads in their own language.
+            notes.append(  # i18n: ignore model-facing tool output
+                f"Note: the page logged {' and '.join(logged)} since your last result; "
+                "see action='logs' (level='error')."
+            )
+        return "".join(f"\n{note}" for note in notes)
+
+    def attach(self, rendered: ToolResult) -> ToolResult:
+        """``rendered`` with the notes as its OWN, final text block.
+
+        Never appended to a block the action wrote. ``read`` / ``snapshot`` /
+        ``query`` / ``logs`` return page-controlled text, and every other verb
+        names the page's title: joined to that text, a note is
+        indistinguishable from a sentence the page printed, and a page could
+        print one (agent review round 1, m5). In a block of its own the note
+        is delimited by the result's structure, which a page cannot write.
+        Last, so a result that leads with an image keeps its order.
+
+        An error keeps its notes too: "the field did not take the text" reads
+        very differently next to "the user was typing while this action ran".
+        ``details`` is left alone -- the notes are prose for the model, not
+        structure a caller branches on. A result with nothing to add is
+        returned as it came, so an older host's output is unchanged.
+        """
+        notes = self.text()
+        if not notes:
+            return rendered
+        if not any(isinstance(block, TextContent) for block in rendered.content):
+            notes = notes.lstrip("\n")
+        return rendered.model_copy(update={"content": [*rendered.content, TextContent(text=notes)]})
+
+
+def _host_notes(result: Mapping[str, Any] | None) -> str:
+    """The note lines ONE wire result renders as (see ``_HostNotes``)."""
+    notes = _HostNotes()
+    notes.absorb(result)
+    return notes.text()
+
+
+#: The accumulator of the browser command executing in this context, or
+#: ``None`` outside one. ``_bridge_call`` -- the single place a wire result is
+#: received for the tool -- folds each result in, and ``execute_browser``
+#: attaches what was collected to whatever the verb returned. A ContextVar for
+#: the same reason as the intent: parallel browser calls each run in their own
+#: task, and a nested or replayed command must not write into a neighbour's.
+_CURRENT_HOST_NOTES: ContextVar[_HostNotes | None] = ContextVar(
+    "lop_browser_host_notes", default=None
+)
+
+
+async def _noting_host(command: Awaitable[ToolResult]) -> ToolResult:
+    """Await one browser command and attach what its host calls reported.
+
+    THE ONE FUNNEL for the host's cooperation notes (agent review round 1,
+    m3). Rendering them per verb left every verb with its own flow -- ``open``,
+    ``download``, ``upload``, ``network_*``, ``record_*`` -- silent, while the
+    host drains its counters on whichever command comes next; a note attached
+    to one of those was spent unseen. Collecting where results are RECEIVED and
+    attaching where the tool RETURNS covers every verb that exists and every
+    one added later, with no verb knowing the notes exist.
+    """
+    notes = _HostNotes()
+    token = _CURRENT_HOST_NOTES.set(notes)
+    try:
+        rendered = await command
+    finally:
+        _CURRENT_HOST_NOTES.reset(token)
+    return notes.attach(rendered)
 
 
 #: The non-cmux hosts' surface-handle grammar, as ONE alternation.
@@ -26468,6 +27842,15 @@ def _host_of_surface(surface_id: str) -> str:
     if surface_id.startswith(f"{HOST_BRIDGE_PREFIX}:"):
         return HOST_BRIDGE_PREFIX
     return ""
+
+
+def _named_host_label(host: str) -> str:
+    """:func:`_host_label` that never GUESSES (review F3): an empty or unknown
+    host is "an unknown browser host", not the extension by default, because a
+    handoff that names the wrong profile reads like success on a login wall."""
+    if host in (HOST_UI_PREFIX, HOST_BRIDGE_PREFIX):
+        return _host_label(host)
+    return "an unknown browser host"
 
 
 def _host_label(host: str) -> str:
@@ -26833,15 +28216,20 @@ def _bridge_failure_result(
     UI-only host, where the extension's remedy (reload the extension, restart
     the daemon) names processes the user does not have.
     """
-    from local_operator.browser_bridge.backend import BridgeError, format_error
+    from local_operator.browser_bridge.backend import (
+        BridgeError,
+        format_error,
+        is_extension_attach_refusal,
+    )
 
     if isinstance(exc, BridgeError):
-        problem = _error(
-            tool_call_id, "browser", format_error(exc, action=action, host=_copy_host(host))
-        )
-        # The same typed code `_bridge_call` carries, so callers can branch on
-        # `extension_unresponsive` rather than substring-matching prose.
+        copy_host = _copy_host(host)
+        problem = _error(tool_call_id, "browser", format_error(exc, action=action, host=copy_host))
+        # Match `_bridge_call`: a typed refusal must not enter the reopen floor
+        # even when the failure came from ownership setup instead of dispatch.
         problem.details = {"error_code": exc.code.value}
+        if is_extension_attach_refusal(exc, host=copy_host):
+            problem.details["attach_refused"] = True
         return problem
     return _error(tool_call_id, "browser", str(exc))
 
@@ -26977,6 +28365,7 @@ async def _bridge_call(
         BridgeError,
         BridgeUnreachable,
         format_error,
+        is_extension_attach_refusal,
     )
     from local_operator.browser_bridge.protocol import CAPABILITY_GATED_METHODS
 
@@ -26994,11 +28383,12 @@ async def _bridge_call(
         if problem is not None:
             return None, problem
     try:
-        return await selected.call(action, params), None
+        result = await selected.call(action, params)
     except BridgeError as exc:
         message = format_error(exc, action=action, surface=surface, host=host)
+        attach_refused = is_extension_attach_refusal(exc, host=host)
         kind = _locator_kind(str(params.get("selector") or ""))
-        if kind and exc.code.value == "internal":
+        if kind and exc.code.value == "internal" and not attach_refused:
             # A `role=…` selector that reaches CSS is either a MALFORMED locator
             # on a current host or a well-formed one on a host that predates
             # locators. Saying the second alone sent a caller with a typo to
@@ -27037,7 +28427,7 @@ async def _bridge_call(
                 if available
                 else " (none reported)"
             )
-        if action == "hover":
+        if action == "hover" and not attach_refused:
             # Older host copy suggests hit_test for the inner target, but that
             # tool only sees the iframe itself. Do not leave conflicting advice
             # ahead of the corrective hint.
@@ -27051,6 +28441,18 @@ async def _bridge_call(
         # recovery, handle-drop) instead of substring-matching the human
         # diagnostic, which broke silently on any rewording (finding m4).
         problem.details = {"error_code": exc.code.value}
+        if attach_refused:
+            problem.details["attach_refused"] = True
+        # Do not treat Chrome's error family alone as a retirement receipt. A
+        # legacy worker or a failed cleanup supplies no positive evidence, and
+        # an adoption/new allocation must not clear this session's other pin.
+        if (
+            attach_refused
+            and exc.data.get("surface_retired") is True
+            and surface
+            and params.get("tab") == surface
+        ):
+            problem.details["surface_retired"] = True
         # The host's own REASON travels too. Callers that must decide whether a
         # host still holds state — the recording approval above all — cannot do
         # it from the code alone (`busy` covers `record_active` and
@@ -27070,6 +28472,13 @@ async def _bridge_call(
         return None, problem
     except BridgeUnreachable as exc:
         return None, _error(tool_call_id, "browser", str(exc))
+    # Every successful wire result of the tool passes this line, whichever verb
+    # asked: the host may attach its cooperation keys to any of them (§11.10),
+    # so they are collected here and said once by ``_noting_host``.
+    notes = _CURRENT_HOST_NOTES.get()
+    if notes is not None:
+        notes.absorb(result)
+    return result, None
 
 
 async def _bridge_open(
@@ -27105,6 +28514,7 @@ async def _bridge_open(
     params: dict[str, Any] = {
         "url": raw_url.strip(),
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     resuming = _host_of_surface(state.surface_id) == prefix
     adopting = bool(adopt.strip()) and not resuming
@@ -27132,7 +28542,11 @@ async def _bridge_open(
         result, problem = await _bridge_call(
             tool_call_id,
             "open",
-            {"url": raw_url.strip(), **_browser_identity_params(context, tool_call_id)},
+            {
+                "url": raw_url.strip(),
+                **_browser_identity_params(context, tool_call_id),
+                **_browser_presence_params(),
+            },
             client=client,
         )
     if problem is not None:
@@ -27773,7 +29187,10 @@ async def _node_site_access(
     """
     from local_operator.browser_bridge import site_approval
 
-    identity_params = _browser_identity_params(context, tool_call_id)
+    identity_params = {
+        **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
+    }
 
     async def _withdraw_entry() -> None:
         # Best effort: an entry nobody can decide would otherwise sit in the
@@ -28082,7 +29499,10 @@ async def _bridge_access(
     """
     host = _host_of_client(client)
     url = params.url.strip()
-    identity = _browser_identity_params(context, tool_call_id)
+    identity = {
+        **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
+    }
     # Read WHERE EACH TEXT IS RENDERED, never once here (round 1, MINOR 3). The
     # attachment answer decides whether the model is told the operator can answer,
     # so an await_access that spent 240s waiting must report the state at the END
@@ -29525,6 +30945,7 @@ async def _browser_record(
         # Identity and display label are trusted host metadata, exactly as every
         # other tab-scoped command sends them.
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     if action == "record_start":
         target, refusal = _recording_destination(tool_call_id, params.path, context)
@@ -29740,6 +31161,7 @@ async def _browser_download(
         # write into ~/.ssh, so it is the last thing a page is allowed to reach.
         "dir": str(directory),
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     if params.selector.strip():
         wire["selector"] = params.selector.strip()
@@ -30184,6 +31606,7 @@ async def _browser_upload(
         # never the strings the model typed (design §9.2's step 2).
         "paths": [str(path) for path in resolved],
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     result, problem = await _bridge_call(
         tool_call_id, "upload", wire, surface=state.surface_id, client=client
@@ -30546,6 +31969,9 @@ async def _bridge_action(
         # every owned-tab command lets renames propagate without changing the
         # stable requester used by access receipts and one-shot grants.
         **_browser_identity_params(context, tool_call_id),
+        # Model-authored display copy, deliberately a separate spread from the
+        # trusted identity above (see ``_browser_presence_params``).
+        **_browser_presence_params(),
     }
     if action == "goto":
         wire["url"] = params.url.strip()
@@ -30642,6 +32068,9 @@ async def _bridge_action(
             # 12): the wire value is already honest, and the page-side clamp is
             # what bounds a peer whose own validation is older.
             wire["depth"] = max(1, min(16, int(params.depth)))
+    # After every branch above, because this is the first point at which the
+    # outgoing ``text`` (typed, or resolved from ``secret_ref``) is known.
+    _withhold_echoed_intent(wire)
     result, problem = await _bridge_call(tool_call_id, action, wire, surface=surface, client=client)
     if problem is not None:
         # A nonce-invalid or user-closed tab must be forgotten immediately;
@@ -31048,10 +32477,63 @@ async def close_browser_surface(state: BrowserSurfaceProtocol) -> str:
         if problem is None or (problem.details or {}).get("error_code") == "tab_closed":
             state.surface_id = ""
             return ""
-        return f"{_host_label(host)} could not close the tab; ownership retained for retry"
+        # The host's OWN code and sentence, not a generic "could not close":
+        # the reason decides what unsticks the tab (a password-manager prompt
+        # the user must dismiss is not a wedged host), and the generic form hid
+        # it in every stranding incident of 2026-11-17. `problem` is already
+        # `format_error`'s rendering of the BridgeError, so its text carries
+        # the code; the code is appended only if that rendering ever omits it.
+        code = str((problem.details or {}).get("error_code") or "")
+        reason = " ".join(
+            str(getattr(part, "text", "")).strip() for part in problem.content
+        ).strip()
+        if code and code not in reason:
+            reason = f"{code}: {reason}" if reason else code
+        return (
+            f"{_host_label(host)} could not close the tab ({reason or 'no reason given'}); "
+            "ownership retained for retry"
+        )
     code, out = await _run_cmux(["close-surface", "--surface", surface])
     state.surface_id = ""
     return "" if code == 0 else out or f"cmux exited {code}"
+
+
+async def _close_stranded_quietly(resource: Any) -> list[str] | None:
+    """Retry the resource's stranded tabs; ``None`` when there were none.
+
+    Returns the host's per-tab failure reasons (empty when all closed). Never
+    raises: the caller is a user-facing action whose own outcome must not be
+    replaced by a fault in settling an OLDER tab — that tab stays owed in the
+    record for teardown and ``lop browser cleanup``.
+    """
+    from local_operator.browser_bridge.resources import STRANDED_FIELD
+
+    if not resource.record.get(STRANDED_FIELD):
+        return None
+    try:
+        return await resource.close_stranded()
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        logger.warning("browser: retrying stranded tabs failed", exc_info=True)
+        return [str(exc) or type(exc).__name__]
+
+
+def _with_stranded_note(result: ToolResult, failures: list[str] | None) -> ToolResult:
+    """Tell the model what happened to its stranded tabs, if it had any."""
+    if failures is None:
+        return result
+    if failures:
+        note = (
+            f"{len(failures)} earlier tab(s) this session still owns could not be closed "
+            f"({'; '.join(failures)}); they stay owed and are retried at session end."
+        )
+    else:
+        note = "Also closed earlier tab(s) this session had lost track of."
+    # Appended in place (the same idiom the access-prompt copy uses) so the
+    # result's error flag and details survive; a "No browser surface open."
+    # that now reports real work is no longer elidable.
+    result.content.append(TextContent(text=f" {note}"))
+    result.useless = False
+    return result
 
 
 async def _browser_close(tool_call_id: str, state: BrowserSurfaceProtocol) -> ToolResult:
@@ -31076,6 +32558,15 @@ async def _browser_close(tool_call_id: str, state: BrowserSurfaceProtocol) -> To
     surface = state.surface_id
     problem = await close_browser_surface(state)
     if problem:
+        # A host refusal already ends "ownership retained for retry"
+        # (`close_browser_surface`, whose text session teardown also shows);
+        # repeating the disposition here read as a stutter (QA Q1, PR #4189).
+        if state.surface_id and problem.endswith("ownership retained for retry"):
+            return _error(
+                tool_call_id,
+                "browser",
+                f"Browser surface {surface} could not be closed: {problem}.",
+            )
         disposition = "ownership retained" if state.surface_id else "dropped the handle"
         return _error(
             tool_call_id,
@@ -31087,6 +32578,78 @@ async def _browser_close(tool_call_id: str, state: BrowserSurfaceProtocol) -> To
 
 @_guard("browser")
 async def execute_browser(
+    tool_call_id: str,
+    args: dict[str, Any],
+    signal: AbortSignal | None = None,
+    on_update: Callable[[AgentToolUpdate], None] | None = None,
+    context: ToolContext | None = None,
+) -> ToolResult:
+    """The browser tool. Everything a command does runs inside one note funnel.
+
+    The work is ``_execute_browser_command``; this wrapper exists so that every
+    verb's result -- including a handed-tab close, a reopened handoff and its
+    replayed read -- leaves through ``_noting_host``, with the host's
+    cooperation notes as the final block of whatever was returned.
+    """
+    result = await _noting_host(
+        _execute_browser_command(tool_call_id, args, signal, on_update, context)
+    )
+    # Outermost, after the host notes are attached: this is the one point every
+    # host's (cmux, desktop app, extension) result — text, captions, `details`,
+    # errors, handoff replays — passes before the loop renders, persists or
+    # streams it, so a sign-in callback URL is masked once for all of them.
+    return _redact_browser_callbacks(result, context)
+
+
+def _redact_browser_callbacks(result: ToolResult, context: ToolContext | None) -> ToolResult:
+    """Mask OAuth/OIDC/SAML callback values in a browser result.
+
+    The shared shape table masks credential-NAMED parameters, but a callback
+    page's URL (and its title, which echoes the URL when the page has none)
+    carries ``code``/``state``/``session_state``/``SAMLResponse`` values and
+    fragment-borne tokens it does not recognise. See
+    :mod:`local_operator.callback_url_redaction` for the precision rules.
+
+    Contained BEARER values (an ``access_token``/``id_token``/``SAMLResponse``/
+    … value or a callback ``code``, already past the shared promotion gate in
+    :func:`~local_operator.callback_url_redaction.containable`) of 12+
+    characters are also registered with the session's redaction sink, so a
+    later ``read`` of a page that prints one is masked by the loop too —
+    whether it is still valid is unknown here, so it is contained as if it
+    were. ``state``/``nonce``/``session_state`` are never registered: a
+    session-wide mask also rewrites later tool ARGUMENTS, and those values are
+    routinely return paths, route names and hosts. Registration is best-effort:
+    this result is already masked without it.
+    """
+    from local_operator.callback_url_redaction import (
+        REGISTER_MIN_CHARS,
+        redact_callback_payload,
+    )
+
+    texts = [block.text for block in result.content if isinstance(block, TextContent)]
+    new_texts, new_details, values = redact_callback_payload(texts, result.details)
+    if new_texts is texts and new_details is result.details:
+        return result
+    content = list(result.content)
+    replacements = iter(new_texts)
+    for index, block in enumerate(content):
+        if isinstance(block, TextContent):
+            text = next(replacements)
+            if text != block.text:
+                content[index] = TextContent(text=text)
+    store = getattr(context, "variables", None) if context is not None else None
+    register = getattr(store, "register_redaction", None)
+    if callable(register):
+        for value in values:
+            if len(value) >= REGISTER_MIN_CHARS:
+                try:
+                    register(value)
+                except Exception:  # noqa: BLE001 - containment is best-effort here
+                    logger.warning("browser: callback value registration failed")
+    return result.model_copy(update={"content": content, "details": new_details})
+
+
+async def _execute_browser_command(
     tool_call_id: str,
     args: dict[str, Any],
     signal: AbortSignal | None = None,
@@ -31127,7 +32690,198 @@ async def execute_browser(
     state = getattr(context, "browser", None)
     if state is None:
         return result
+    result = await _reopen_handoff_if_gone(tool_call_id, args, result, signal, on_update, context)
     return _child_browser_fate_note(state, args, result, before)
+
+
+#: The only actions replayed on a reopened page: they read it and change
+#: nothing. An ALLOWLIST, so a new mutating action is safe by default.
+_REOPEN_REPLAY_ACTIONS = frozenset(
+    {"read", "snapshot", "screenshot", "logs", "styles", "hit_test", "ancestors", "query"}
+)
+#: Actions that mean "continue in my tab" — the ones a vanished handoff tab
+#: turns into "no browser surface open". `open`/`goto`/`close` choose a page or
+#: an end themselves; `tabs` and the access/ownership verbs never need a page.
+_REOPEN_EXEMPT_ACTIONS = frozenset(
+    {
+        "open",
+        "goto",
+        "close",
+        "tabs",
+        "request_access",
+        "await_access",
+        "cancel_access",
+        "retain",
+        "release",
+    }
+)
+
+
+async def _reopen_handoff_if_gone(
+    tool_call_id: str,
+    args: dict[str, Any],
+    result: ToolResult,
+    signal: AbortSignal | None,
+    on_update: Callable[[AgentToolUpdate], None] | None,
+    context: ToolContext | None,
+) -> ToolResult:
+    """The reopen floor: put a vanished handoff tab back, then do what was asked.
+
+    Runs AFTER the owned lane released its lock (a reopen is an ordinary `open`
+    through that same lane, so ownership, site approval and the tab cap all
+    apply unchanged) and only when this session has no live tab and its
+    record holds a reference for an ask that is still open or just answered
+    (``BrowserResource.reopenable_handoff``). The tab is a NEW one owned by
+    this session, opened in the background on the host the original used; no
+    other session's tab is ever looked up. The result says it is a reopened
+    handoff, so the agent continues instead of starting over.
+    """
+    action = str(args.get("action", "")).strip().lower()
+    state = getattr(context, "browser", None)
+    resource = getattr(state, "resource", None)
+    if action in _REOPEN_EXEMPT_ACTIONS or resource is None or getattr(state, "surface_id", ""):
+        return result
+    # A refusal is not evidence of closure. Keep the typed error even if no
+    # pin was held; the retirement transaction separately spends any old refs.
+    if (result.details or {}).get("attach_refused") is True:
+        return result
+    try:
+        ref = resource.reopenable_handoff()
+    except Exception:  # noqa: BLE001 - the floor must never break the action it serves
+        logger.warning("handoff reopen check failed", exc_info=True)
+        return result
+    if not ref:
+        return result
+    # Deliberately an ORDINARY `open` of this session's own surface through the
+    # owned lane (review R2-6): site approval and the tab cap apply exactly as
+    # they would to an `open` the agent typed.
+    backend = {"bridge": "extension", "ui": "ui"}.get(str(ref.get("host", "")), "")
+    open_args: dict[str, Any] = {"action": "open", "url": ref["url"]}
+    if backend:
+        open_args["backend"] = backend
+    reopened = await _execute_browser_owned(
+        f"{tool_call_id}:reopen", open_args, signal, on_update, context
+    )
+    # Only what is KNOWN is stated (review R2-3): the tab is gone, not why, and
+    # the reopened page may be a login wall or an approval prompt. The origin
+    # only, because a path or query can hold a token and transcripts travel.
+    origin = url_origin_for_copy(ref["url"])
+    label = f"ask {ref['ask_id']} ({ref.get('ask_status')})"
+    recorded_host = _named_host_label(str(ref.get("host", "")))
+    if reopened.is_error:
+        # ALWAYS an error result, whatever the triggering action returned (a
+        # `recover` answers in plain text): a failed reopen must be impossible
+        # to read as success. The backend hint above names the recorded host,
+        # and a named host that cannot serve refuses instead of falling back,
+        # so nothing opened on the other profile.
+        return _error(
+            tool_call_id,
+            "browser",
+            f"{result.text}\n\nThe tab for {label} is no longer open, and reopening {origin} "
+            f"on {recorded_host} (where it was recorded) failed; nothing was opened on any "
+            f"other browser host: {_origin_only_text(reopened.text)}",
+            # The triggering result's own details survive (review F5).
+            details=dict(result.details or {}),
+        )
+    # Named from the handle the host actually returned, never from the hint, so
+    # the reply cannot claim a host the tab did not open on.
+    opened_on = _named_host_label(
+        _host_of_surface(str((reopened.details or {}).get("surface_id", "")))
+    )
+    note = (
+        f"Reopened handoff: the tab for {label} is no longer open, so its page on {origin} "
+        f"was reopened in a new background tab of this session in {opened_on}. This is the "
+        "earlier handoff, not a fresh start; check what the page shows before acting."
+    )
+    # The internal reopen's OWN reply is rebuilt origin-only (review M3-1 / QA
+    # Q7): the ordinary `open` reply prints the full URL, which on this path is
+    # a recorded page that may carry userinfo, a path token or a one-time code.
+    # Only `surface_id` (the session's own handle, as every open reports) and
+    # the origin are kept; the ordinary `open` path is untouched.
+    opened = _text(
+        tool_call_id,
+        "browser",
+        f"Opened a new background tab on {origin} in {opened_on}.",
+        details={
+            "surface_id": (reopened.details or {}).get("surface_id", ""),
+            "origin": origin,
+            "reopened_handoff": str(ref["ask_id"]),
+        },
+    )
+    if action == "recover":
+        return _append_result_text(opened, note)
+    if action not in _REOPEN_REPLAY_ACTIONS:
+        # NEVER replay a mutating action on a page nobody has looked at (review
+        # R2-2): on a consent or approval prompt a replayed `click` would grant
+        # it. The agent snapshots first, then acts on what it sees.
+        return _append_result_text(
+            opened.model_copy(update={"details": {**(opened.details or {}), "not_run": action}}),
+            f"{note} Your '{action}' was NOT run on it: snapshot the page first, then act.",
+        )
+    retried = await _execute_browser_owned(tool_call_id, args, signal, on_update, context)
+    # The replayed read reports the page's live URL the ordinary way, and right
+    # after a reopen that IS the recorded URL, tokens and all (review M4-1): cut
+    # every URL in its reply and details to its origin, like the reopen reply.
+    # Only this one replayed call; later actions are ordinary page reads.
+    details = _origin_only_value(dict(retried.details or {}))
+    details["reopened_handoff"] = str(ref["ask_id"])
+    details["reopened_origin"] = url_origin_for_copy(str((reopened.details or {}).get("url", "")))
+    content = [
+        TextContent(text=_origin_only_text(block.text)) if isinstance(block, TextContent) else block
+        for block in retried.content
+    ]
+    retried = retried.model_copy(update={"details": details, "content": content})
+    return _append_result_text(retried, note)
+
+
+#: A URL in prose: a scheme, then everything up to whitespace, a double quote
+#: or an angle bracket. Compiled once (review N4-3). The APOSTROPHE is part of
+#: the URL (review F1): browsers leave it unencoded in userinfo, path and
+#: fragment, so ending the match there let everything after it survive.
+_PROSE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"<>]+")
+#: Trailing characters that close the SURROUNDING text, not the URL: kept out of
+#: the rewrite so `(url=…)` or a sentence's full stop stays balanced (N4-2). A
+#: trailing apostrophe is one only when it closes a quote the text opened; see
+#: :func:`_origin_only_text`. Dropping these can only SHORTEN what is kept,
+#: because the origin is rebuilt from what remains.
+_PROSE_URL_TAIL = ".,;:!?)]}"
+
+
+def _origin_only_text(text: str) -> str:
+    """``text`` with every URL in it cut down to its origin (no userinfo, path,
+    query or fragment): a failed reopen's host error may echo the page it tried."""
+
+    def origin(match: re.Match[str]) -> str:
+        url = match.group(0)
+        bare = url.rstrip(_PROSE_URL_TAIL)
+        # A closing quote is kept only when the URL was opened by one, and only
+        # the quote itself: never a tail carrying URL bytes.
+        quoted = match.start() > 0 and text[match.start() - 1] == "'"
+        while quoted and bare.endswith("'"):
+            bare = bare[:-1].rstrip(_PROSE_URL_TAIL)
+        return url_origin_for_copy(bare) + url[len(bare) :]
+
+    return _PROSE_URL.sub(origin, text)
+
+
+def _origin_only_value(value: Any) -> Any:
+    """:func:`_origin_only_text` over every string inside a details payload.
+
+    Tuples are not walked (review F4): no detail builder produces one today."""
+    if isinstance(value, str):
+        return _origin_only_text(value)
+    if isinstance(value, dict):
+        return {k: _origin_only_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_origin_only_value(v) for v in value]
+    return value
+
+
+def url_origin_for_copy(url: str) -> str:
+    """The reopened page as the model reads it: its origin only."""
+    from local_operator.browser_bridge.resources import url_origin
+
+    return url_origin(url) or "its recorded page"
 
 
 async def _browser_handed_close(
@@ -31414,6 +33168,22 @@ async def _execute_browser_owned(
                     _browser_ownership_text(str(result.get("state", "")), bool(state.surface_id)),
                 )
             if action in ("retain", "release"):
+                if action == "release":
+                    # An explicit release outranks every ask handoff on this
+                    # scope: dropping the bindings here is what stops this run's
+                    # disposal from re-adding the hold (QA Q2). Saved at once
+                    # (review M3-2): if the release RPC below fails, nothing
+                    # else would persist the cleared references.
+                    from local_operator.browser_bridge.resources import (
+                        ASK_HANDOFFS_FIELD,
+                        HANDOFF_REFS_FIELD,
+                    )
+
+                    resource.record.pop(ASK_HANDOFFS_FIELD, None)
+                    # ...and spends every reopen reference (review R2-4).
+                    resource.record.pop(HANDOFF_REFS_FIELD, None)
+                    resource.assert_current()
+                    resource._save()
                 reason = str(args.get("text", "")).strip()
                 if action == "retain" and not reason:
                     # Caught HERE because `text` defaults to "", so omitting it
@@ -31512,11 +33282,47 @@ async def _execute_browser_owned(
         if resource.record.get("terminal"):
             return _error(tool_call_id, "browser", "Browser scope ended; resume before browsing.")
         if action == "open" and not state.surface_id:
+            # A fresh tab is about to take a host slot: first retry any older
+            # tab this session lost track of (see resources.STRANDED_FIELD), so
+            # a session cannot climb toward the host's tab cap one stranded tab
+            # at a time. Best-effort — the open must not fail because an OLD tab
+            # would not close; it stays owed for close/teardown/cleanup.
+            await _close_stranded_quietly(resource)
             resource.allocate()
         failed_close = False
+        observed_url: Any = None
+        pin_before_dispatch = state.surface_id
+        retired_pin = ""
         try:
             result = await _execute_browser(tool_call_id, args, signal, on_update, context)
+            if not state.surface_id and (result.details or {}).get("surface_retired") is True:
+                retired_pin = pin_before_dispatch
             failed_close = action == "close" and result.is_error and bool(state.surface_id)
+            if not result.is_error:
+                # The page the tab last showed THIS session: an ask handoff is
+                # bound to that origin (resources.SURFACE_ORIGIN_FIELD), so a tab
+                # the agent has since driven to another site is not held for it.
+                observed_url = (result.details or {}).get("url")
+            if action in ("open", "goto", "close") and not result.is_error:
+                # The agent chose a page (or chose to close): any reopen
+                # reference for a vanished handoff tab is spent.
+                try:
+                    resource.consume_handoff_refs()
+                except (BrowserOwnershipError, OSError, ValueError):
+                    logger.warning("handoff references not cleared", exc_info=True)
+            if action == "close" and not result.is_error:
+                # The owner's explicit close always wins over a pending-ask hold.
+                # Best-effort: the tab is already closed, and a hold that could
+                # not be lifted here is lifted by the next finish (no live tab).
+                try:
+                    await resource.drop_ask_handoffs()
+                except Exception:  # noqa: BLE001 - never cost the close its result
+                    logger.warning("pending-ask hold not lifted on close", exc_info=True)
+            if action == "close":
+                # 'close' also settles tabs this session owns but no longer
+                # holds the live handle for; otherwise the model's explicit close
+                # (and its "No browser surface open.") would leave them behind.
+                result = _with_stranded_note(result, await _close_stranded_quietly(resource))
             if action in ("request_access", "await_access", "cancel_access"):
                 access_state = (result.details or {}).get("state")
                 if action == "cancel_access" and not result.is_error:
@@ -31549,7 +33355,10 @@ async def _execute_browser_owned(
                     state.surface_id,
                     state="cleanup_pending" if failed_close else "allocating" if pending else None,
                     host=_host_of_surface(state.surface_id),
+                    retired_pin=retired_pin,
                 )
+                if observed_url or not state.surface_id:
+                    resource.note_surface_origin(observed_url)
             except (BrowserOwnershipError, OSError, ValueError):
                 logger.warning("browser ownership record not updated", exc_info=True)
             if pending:
@@ -31704,6 +33513,7 @@ async def _browser_network(
     wire: dict[str, Any] = {
         "tab": state.surface_id,
         **_browser_identity_params(context, tool_call_id),
+        **_browser_presence_params(),
     }
     for key in (
         "url",
@@ -31899,6 +33709,35 @@ def _browser_secret_ref(
 
 
 async def _execute_browser(
+    tool_call_id: str,
+    args: dict[str, Any],
+    signal: AbortSignal | None = None,
+    on_update: Callable[[AgentToolUpdate], None] | None = None,
+    context: ToolContext | None = None,
+) -> ToolResult:
+    """Route one command, then reconcile an explicit retirement of this pin."""
+    state = getattr(context, "browser", None)
+    pin = getattr(state, "surface_id", "")
+    result = await _dispatch_browser(tool_call_id, args, signal, on_update, context)
+    if (
+        state is not None
+        and _host_of_surface(pin) == HOST_BRIDGE_PREFIX
+        and state.surface_id == pin
+        and result.is_error
+        and (result.details or {}).get("surface_retired") is True
+    ):
+        # This runs inside the ownership lane, before it persists the pin. A
+        # physical closure has its own handling; never replay an attach refusal.
+        # Only now will an explicit `open` allocate rather than resume this pin.
+        state.surface_id = ""
+        for block in result.content:
+            if isinstance(block, TextContent):
+                block.text += " Use 'open' with a URL to get a new tab."
+                break
+    return result
+
+
+async def _dispatch_browser(
     tool_call_id: str,
     args: dict[str, Any],
     signal: AbortSignal | None = None,
@@ -32552,6 +34391,12 @@ def build_browser_tool(context: ToolContext | None) -> AgentTool | None:
             "interaction needs it; 'tabs' lists every tab (handles redacted) and 'close' "
             "ends only your own tab. A subagent's unretained tab closes when it ends; "
             "'retain' hands it to the parent. "
+            # The one batching clause the wire carries: the CALL SHAPE, because a
+            # model that has it can batch without another read, and nothing else
+            # (when to, what a failure looks like: `tool://browser`, `tool://eval`).
+            # Deliberately not an `actions` parameter here -- see `_call_steps`
+            # in `tools/eval_worker.py` for why the steps run through eval.
+            "A known sequence runs in one `eval` call: tool.steps('browser', [{…}, …]). "
             "An unapproved site fails with origin_not_allowed: call 'request_access', "
             "NOTIFY the operator, then 'await_access' before retrying. "
             "Never install or script a browser engine instead. Playbook: `guide://browser`."
@@ -34361,10 +36206,9 @@ def _task_tool_description(model_choice: bool) -> str:
     # (scripts/bench_context_budget.py) and why this wording is compressed
     # rather than merely complete.
     return (
-        "Launch background subagents — one, or a concurrent batch "
-        "('tasks' + shared 'context') in one call. 'agent' names a "
-        "vetted-guidance role (reviewer, coder, architect, manager, "
-        "designer, scout — see the `agent` tool). "
+        "Launch background subagents ('tasks'+'context' batches) when "
+        "independent work justifies fresh-context cost or team policy requires it. "
+        "Roles: reviewer, coder, architect, manager, designer, scout. "
         f"{effort}"
     )
 
@@ -35086,6 +36930,53 @@ def _launched_line(entry: Mapping[str, Any], context: ToolContext | None) -> str
     return f"- {label} ({agent}) {_model_clause(model, owns, session_model)}: job {job_id}"
 
 
+#: Lead of the continuation line that carries a held-back tier/effort edit's
+#: reason (``AsyncJob.model_selection_note``). It is ALSO an entry of
+#: ``tool_card._HARNESS_ADVISORY_LEADS``, which is what makes the operator's
+#: tool card WRAP the line instead of cropping it to one row: as the tail of
+#: the ``[selection: …]`` line the 215-225-character reason lost everything
+#: past cell 27 (100 columns) or 77 (150 columns), remedy included (design
+#: review D1). Spelled with ``selection`` rather than a bare ``not applied:``
+#: because the card recognises leads by text alone -- a captured row carries no
+#: provenance -- and a bare ``not applied:`` is an opening a program's stdout
+#: could plausibly wear (the R2-2 narrowing rule on that list). Change it here
+#: and in that list together; the card's wrap test fails until both move.
+SELECTION_NOTE_LEAD = "  selection not applied: "
+
+
+def _selection_tag(source: str) -> str:
+    """The `` [selection: <layer>]`` tag on a launch/resume receipt line.
+
+    The tag is where the operator -- and the delegating model -- read which
+    layer chose the child's model. It stays short on purpose: why a live
+    edit was held back is a separate line, :func:`_selection_note_line`.
+    """
+    if not source:
+        return ""
+    # i18n: ignore model-facing tool output, English-only
+    return f" [selection: {source}]"
+
+
+def _selection_note_line(source: str, note: str) -> str:
+    """Why a live tier/effort edit was NOT applied, on its own receipt line.
+
+    ``note`` is ``AsyncJob.model_selection_note`` (provider ceiling, mesh
+    replica). A held-back edit is part of the "which layer chose the model"
+    answer -- a reason only in the log reads here as though the edit took
+    effect -- so it rides the receipt directly under the ``[selection: …]``
+    line. It is its OWN line, led by :data:`SELECTION_NOTE_LEAD`, rather than
+    the tag's tail, because the tool card crops every captured line to one row
+    and only a recognised advisory lead wraps (design review D1). Emitted only
+    with a selection source, exactly as the note used to sit inside the tag.
+    """
+    if not source or not note:
+        return ""
+    # i18n: ignore model-facing tool output, English-only
+    if note.startswith("skipped role suggestion "):
+        return f"\n  {note}"
+    return f"\n{SELECTION_NOTE_LEAD}{note}"
+
+
 def _not_applied_note(entry: Mapping[str, Any]) -> str:
     """Say so when a tier or model this call passed was NOT applied.
 
@@ -35167,6 +37058,15 @@ def _resumed_line(
     model from its previous run, and a different model is a different bill.
     The line says which model applies, and says so again when it changed, so
     the delegating model learns it from the call that caused it.
+
+    TENSE: this line is written as soon as ``resume_async`` returns, BEFORE the
+    child is built (``harness/subagent.py``), so the row's ``model_label`` is the
+    model chosen for the resume, not one that has executed. The clause is
+    therefore future ("will run on X"); a bare "resumed as job N on X" read as a
+    finished run. The model that actually served the run is disclosed later, on
+    the ``wait`` header and job listing, where it is known (owner acceptance,
+    model-provenance lane). Only the PREVIOUS run keeps the past tense, because
+    it really did run.
     """
     line = f"- {label} ({from_id}): resumed as job {new_job_id}"
     model, owns = _row_model(comms, new_job_id) if new_job_id else ("", None)
@@ -35181,15 +37081,17 @@ def _resumed_line(
         # The note names the model's source, so the clause must not name a
         # second one: "on this session's model (X) (its parent's model could not
         # be found; ...)" would state two sources for one model (review R7).
-        line += f" on {model} ({note})"
+        line += f" \u2014 will run on {model} ({note})"  # i18n: ignore model-facing tool output
         return line
     if callable(on_parent) and new_job_id and on_parent(new_job_id):
         # Inherited from an ancestor rather than from this session (D9.4): "on
         # this session's model" would be false, and a bare "on <model>" reads
         # as a pin.
-        line += f" on its parent's model ({model})"
+        # i18n: ignore model-facing tool output
+        line += f" \u2014 will run on its parent's model ({model})"
     else:
-        line += f" {_model_clause(model, owns, session_model)}"
+        # i18n: ignore model-facing tool output
+        line += f" \u2014 will run {_model_clause(model, owns, session_model)}"
     if previous_model and previous_model != model:
         line += f" (its previous run was on {previous_model})"
     return line
@@ -35272,7 +37174,14 @@ async def execute_task(
             from local_operator.mobile.peer_model import prepared_subagent_selections
 
             selectors = [item.model] if item.model is not None and item.model != "inherit" else []
-            async with prepared_subagent_selections(selectors):
+            suggestion = None
+            if item.model is None and item.effort is None and context is not None:
+                choose = context.subagent_suggestion_selector
+                if choose is not None:
+                    suggestion = choose(item.agent)
+            async with prepared_subagent_selections(
+                selectors, suggestions=(suggestion,) if suggestion else ()
+            ):
                 job_id = launcher(item.label, _full_prompt(item), **options)
         except Exception as exc:  # noqa: BLE001 — engine failure surfaces as an error result
             # An unavailable tier is the one launch failure the model is
@@ -35321,6 +37230,11 @@ async def execute_task(
                     if context and context.jobs
                     else ""
                 ),
+                "model_selection_note": (
+                    str(getattr(context.jobs.get(job_id), "model_selection_note", "") or "")
+                    if context and context.jobs
+                    else ""
+                ),
                 # WHAT THIS CALL ASKED FOR, kept beside what the launch
                 # decided: the two can differ now, and only the pair says
                 # whether the caller's pick was applied (see
@@ -35338,12 +37252,14 @@ async def execute_task(
         return _error(tool_call_id, "task", f"could not launch subagent(s): {detail}")
     lines = [
         _launched_line(entry, context)
-        + (
-            f" [selection: {entry['model_selection_source']}]"
-            if entry.get("model_selection_source")
-            else ""
-        )
+        + _selection_tag(str(entry.get("model_selection_source") or ""))
         + _not_applied_note(entry)
+        # After ``_not_applied_note`` so that same-line bracket stays on the
+        # launch line; the held-back reason is its own wrapped line below it.
+        + _selection_note_line(
+            str(entry.get("model_selection_source") or ""),
+            str(entry.get("model_selection_note") or ""),
+        )
         + (f"\n  {entry['brief_notice']}" if entry.get("brief_notice") else "")
         for entry in launched
     ]
@@ -35660,7 +37576,14 @@ async def execute_wait(
         # Handing the result to the model HERE means auto-delivery must not
         # repeat it when the session next goes idle (see Session._on_job_completed
         # and AsyncJob.consumed).
-        cast(Any, jobs).mark_consumed(job.id)
+        consume_for_wait: Callable[[str], Awaitable[None]] | None = getattr(
+            jobs, "consume_for_wait", None
+        )
+        if consume_for_wait is not None:
+            await consume_for_wait(job.id)
+        else:
+            # Older hosts have no cross-owner handoff to settle.
+            cast(Any, jobs).mark_consumed(job.id)
         text, spill_details = _job_summary(job, context)
         if len(job_ids) > 1:
             still = [
@@ -36581,7 +38504,7 @@ class HubParams(BaseModel):
     range: str | None = Field(
         default=None,
         description=(
-            "op='peek': transcript steps to read, as 'start-end' or 'start-' "
+            "op='peek': transcript steps to read, as 'start-end' or 'start[-]' "
             "(1-based, stable across peeks); steps= reads the last N."
         ),
     )
@@ -36740,6 +38663,14 @@ _ACTOR_LABELS: dict[str, str] = {
     # "ended by …", which needs the article (design round 2 N4).
     "parent-teardown": "the session teardown",
     "jobs-tool": "the jobs tool",
+    # The subagent composer's Stop/pause (docs/SUBAGENT_COMPOSER.md §3.3),
+    # stamped by the runtime as ``operator-<surface>`` from the connection's
+    # ADR 0009 origin — "you" everywhere, with the surface where it is known.
+    "operator": "you",
+    "operator-tui": "you (terminal)",
+    "operator-desktop": "you (desktop)",
+    "operator-mobile": "you (phone)",
+    "operator-remote": "you (remote)",
 }
 
 
@@ -37311,6 +39242,7 @@ async def _execute_hub_parent(
                 # surface where a dropped pick reads as honoured, and a resume
                 # is a launch that costs money.
                 source = str(getattr(comms.job(new_job_id), "model_selection_source", "") or "")
+                note = str(getattr(comms.job(new_job_id), "model_selection_note", "") or "")
                 lines.append(
                     _resumed_line(
                         comms,
@@ -37320,10 +39252,11 @@ async def _execute_hub_parent(
                         previous_models.get(from_id, ""),
                         session_model,
                     )
-                    + (f" [selection: {source}]" if source else "")
+                    + _selection_tag(source)
                     + _not_applied_note(
                         {"model_selection_source": source, "model_pick": params.model}
                     )
+                    + _selection_note_line(source, note)
                 )
             else:
                 lines.append(f"- {label} ({from_id}): failed \u2014 {error}")
@@ -37569,6 +39502,19 @@ class AskParams(BaseModel):
             "How long to wait for an answer: seconds (int) or a duration string "
             'like "30m"/"2h". Default 3600 (1 h); min 120 (2 min); max 86400 '
             "(24 h). Out-of-range values are rejected, never clamped."
+        ),
+    )
+
+    # PENDING-ASK BROWSER HANDOFF (session a64fec9430f3, 2026-11-25): a sign-in
+    # tab left open for an ask was closed by the runtime's disposal when an
+    # update retired it mid-wait. This flag is the EXPLICIT key that binds the
+    # ask to this session's live tab and its current origin
+    # (`BrowserResource.bind_ask_handoff`), so only that ask holds that tab,
+    # and only until that ask settles — never "any open ask holds any tab".
+    browser_handoff: bool = Field(
+        default=False,
+        description=(
+            "true if the user must act in your open browser tab; keeps it open until answered."
         ),
     )
 
@@ -37821,7 +39767,8 @@ _ASK_DESCRIPTION_INLINE = (
 #:
 #: 1. the call is not the answer — the receipt says the ask is queued, and the
 #:    answer arrives later as its own turn, so the turn must NOT be spent
-#:    waiting on it;
+#:    waiting on it. The card is the message: the schema must not contradict
+#:    the system prompt by asking the model to repeat it in its closing;
 #: 2. A RECEIPT IS NOT CONSENT (design risk 1) — the whole reason this copy is
 #:    capitals, and the reason every guide that tells an agent to act after
 #:    asking carries the same rule;
@@ -37840,7 +39787,7 @@ _ASK_DESCRIPTION_QUEUED = (
     "Ask everything you need in ONE call. It returns at once with a RECEIPT; the "
     "ANSWER ARRIVES LATER, as its own turn. A RECEIPT IS NOT CONSENT: do not run "
     "anything the ask was meant to authorise until the answer arrives — continue "
-    "other work, or end the turn saying what is queued. `timeout`: 5-10 minutes "
+    "other work, or end the turn without repeating the ask. `timeout`: 5-10 minutes "
     "when someone should answer now. At most 8 asks can be open at once; "
     "duplicates are refused. "
     "Settle one with `ask_withdraw` the moment it stops mattering. "
@@ -37999,6 +39946,29 @@ async def execute_ask(
     if bounds_error is not None:
         return _error(tool_call_id, "ask", bounds_error)
     enqueue: Any = getattr(context, "enqueue_ask", None) if context is not None else None
+    handoff_resource: Any = None
+    if params.browser_handoff:
+        # Refused BEFORE anything is queued: a handoff that cannot be bound
+        # would leave an ask promising a tab nothing keeps open.
+        browser = getattr(context, "browser", None) if context is not None else None
+        handoff_resource = getattr(browser, "resource", None)
+        if params.relay is not None:
+            return _error(
+                tool_call_id, "ask", "browser_handoff applies to your own questions, not a relay."
+            )
+        if not callable(enqueue) or handoff_resource is None:
+            return _error(
+                tool_call_id,
+                "ask",
+                "browser_handoff needs the queued ask and a browser tab this session owns; "
+                "ask without it, or use browser action='retain'.",
+            )
+        if not str(getattr(browser, "surface_id", "") or ""):
+            return _error(
+                tool_call_id,
+                "ask",
+                "browser_handoff needs an open browser tab: 'open' the page first.",
+            )
     if params.relay is not None:
         # A RELAY NEVER ENTERS THE BLOCKING ARM (#2520). A relay is a pointer at
         # a row in another session's LOG; with no queue there is no log to point
@@ -38035,23 +40005,61 @@ async def execute_ask(
         # ``Any`` is deliberate: ``callable()`` narrows an untyped callable to
         # ``Callable[..., object]``, which would make every ``outcome.get`` below
         # a type error on a value whose real shape is a mapping.
-        outcome: Any = enqueue(questions, params.timeout, tool_call_id=tool_call_id)
+        # THE REOPEN FLOOR (resources.HANDOFF_REFS_FIELD): with or without
+        # `browser_handoff`, an ask queued while this session holds a live tab
+        # records which page it showed, so a later turn can reopen it if the tab
+        # is gone. A redacted copy rides the ask's own row; no retention.
+        browser_now = getattr(context, "browser", None) if context is not None else None
+        ref_resource: Any = getattr(browser_now, "resource", None)
+        browser_ref: dict[str, Any] | None = None
+        if ref_resource is not None and str(getattr(browser_now, "surface_id", "") or ""):
+            try:
+                ref_resource.initialize()
+                browser_ref = ref_resource.handoff_reference()
+            except Exception:  # noqa: BLE001 - a reference must never cost the ask
+                logger.warning("ask handoff reference not computed", exc_info=True)
+        outcome: Any = (
+            enqueue(questions, params.timeout, tool_call_id=tool_call_id, browser_ref=browser_ref)
+            if browser_ref
+            else enqueue(questions, params.timeout, tool_call_id=tool_call_id)
+        )
+        # `ref_resource` is re-checked: pyright cannot see that a non-empty
+        # `browser_ref` implies the resource that produced it exists.
+        if outcome.get("ok") and browser_ref and ref_resource is not None:
+            try:
+                ref_resource.record_handoff_ref(str((outcome.get("details") or {}).get("ask_id")))
+            except Exception:  # noqa: BLE001
+                logger.warning("ask handoff reference not recorded", exc_info=True)
         if not outcome.get("ok"):
             return _error(
                 tool_call_id,
                 "ask",
                 str(outcome.get("error") or "this ask could not be queued."),
             )
+        details = dict(outcome.get("details") or {})
+        if handoff_resource is not None:
+            from local_operator.browser_bridge.resources import BrowserOwnershipError
+
+            try:
+                handoff_resource.bind_ask_handoff(
+                    str(details.get("ask_id", "")), details.get("expires_at")
+                )
+            except (BrowserOwnershipError, OSError, ValueError) as exc:
+                # The ask is already queued, so it stands; say the tab is not
+                # held rather than implying it is.
+                return _text(
+                    tool_call_id,
+                    "ask",
+                    f"{outcome.get('text') or ''}\n\nThe browser tab is NOT held for this ask "
+                    f"({exc}); use browser action='retain' if the user needs it.",
+                    details=details,
+                )
+            details["browser_handoff"] = True
         # NO QUESTION REPETITION: the model has just written them, and echoing
         # them back buys nothing but tokens. What the receipt must carry is the
         # part the model cannot know — that the answer arrives LATER, that a
         # receipt is not permission to act, and when the deadline falls.
-        return _text(
-            tool_call_id,
-            "ask",
-            str(outcome.get("text") or ""),
-            details=dict(outcome.get("details") or {}),
-        )
+        return _text(tool_call_id, "ask", str(outcome.get("text") or ""), details=details)
     # A HOST THAT KNOWS IT CANNOT ASK REFUSES IN WORDS (review round 1,
     # MINOR-1 / QA Q1). ``AskUnavailableError`` is raised only by the
     # queued-only ask surface when something awaits it with the engine off;

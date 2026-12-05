@@ -79,6 +79,7 @@ from typing_extensions import TypeVar
 # buy the approval-gate and wake-scheduler contracts on ``ToolContext`` real
 # types instead of ``Any``.
 from local_operator.harness.approval import ApprovalGate
+from local_operator.harness.intent import DelegatedInput, InputEpoch
 
 # ``wake_types``, NOT ``wake``. The scheduler module defines nothing this file
 # needs, so importing it here bought the whole live layer — asyncio timers, the
@@ -732,9 +733,18 @@ _CLONE_GUARD_FIELDS = frozenset(
         # Marker placement for one-shot auxiliary calls (``cache_markers``):
         # where cache_control goes, never which bytes the model reads.
         "cache_markers",
+        # Frozen-system marker policy (``system_blocks_frozen``): controls only
+        # where cache_control lands on system blocks, never prompt bytes.
+        "system_blocks_frozen",
+        # Where the session-agnostic system head ends (marker placement only).
+        "system_stable_head_blocks",
         # Same policy input, same stamper: "this conversation already had a
         # long-streaming turn" picks the marker TTL and nothing else.
         "cache_after_long_call",
+        # Same stamper, same policy-only effect: "this main thread is an
+        # exec/SDK run" and "its turn requests were once far apart".
+        "cache_automation",
+        "cache_after_long_gap",
     }
 )
 #: Model fields that same decoration may set: the per-turn effort fit.
@@ -1198,6 +1208,18 @@ class Message(BaseModel):
     # Stable id for transcript entries and cache memoization.
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
 
+    # Admitted input intent only; replay must not reauthorize a future run.
+    _inline_ui_viewer_capable: bool = PrivateAttr(default=False)
+    # Set by the harness on a row a delegating AGENT wrote (a parent's hub steer,
+    # a child's launch prompt): not a person's message, plus the sender's own
+    # person stamp (``intent.DelegatedInput``). In memory only, for the same
+    # reason as the line above: a replayed or model-written row must never be
+    # able to say when a person spoke.
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
+    # Journal-envelope presentation provenance; never serialized as a Message field.
+    _inline_ui_source_version: int | None = PrivateAttr(default=None)
+    _inline_ui_overlay: dict[str, Any] | None = PrivateAttr(default=None)
+
     # Set only on the ephemeral raw copies returned by ChatRequest.wire_messages.
     # Explicit provider encoders may read the content; generic serialization may
     # not silently turn this raw-bearing row into apparently safe public JSON.
@@ -1544,6 +1566,9 @@ class CustomMessage(BaseModel):
     # transient frames (PendingTurn body frames) are skipped when placing the
     # tail prompt-cache breakpoint.
     _ephemeral: bool = PrivateAttr(default=False)
+    # A hub note / ask a parent agent wrote: the sender's person stamp, in
+    # memory only (see ``Message._delegated_input``).
+    _delegated_input: DelegatedInput | None = PrivateAttr(default=None)
 
 
 class StaleAside:
@@ -2374,10 +2399,10 @@ class QueuedHubPull:
 
 @dataclass(frozen=True)
 class DurableWriteIntent:
-    """One TOOL-proposed write that would change the user's ACCOUNT store.
+    """One TOOL-proposed account write or operator-only local routing edit.
 
     The host's consent seam (:attr:`ToolContext.authorize_durable_write`) is
-    handed this value so it can show the user WHAT would become account-wide
+    handed this value so it can show the user WHAT the tool will change
     before answering. It is deliberately a description and carries no authority:
     a model cannot construct one on the wire, and the origin string the seam
     returns is audit only.
@@ -2421,10 +2446,9 @@ class DurableWriteIntent:
         "hub_pull",
     ]
     name: str
-    #: Always ``global`` today: a conversation-scoped write never asks. Kept
-    #: explicit so a future scope cannot be read as "no consent needed" by
-    #: omission.
-    scope: Literal["global"] = "global"
+    #: Usually global. Conversation-local routing choices also need the
+    #: operator: a session scope does not make provider selection harmless.
+    scope: Literal["global", "session"] = "global"
     #: The fields this call would change, in the tool's vocabulary, and a short
     #: human diff summary of them. DESCRIPTION ONLY, like the rest of this type:
     #: the seam renders them on the approval card so the person approves the
@@ -2440,6 +2464,10 @@ class DurableWriteIntent:
     #: binds session/anchor/expiry when filing the signed operation request.
     proposal: dict[str, Any] | None = None
     tool_call_id: str = ""
+    #: Provider selection is the operator's, not an autonomous profile edit.
+    operator_only: bool = False
+    #: Validated selector/depth changes, separate from the clip-able prose diff.
+    routing_summary: tuple[str, ...] = ()
     #: ``hub_pull`` only: the HOST-COMPUTED plan (tenant, kinds, new items,
     #: linked items with an available update and their revisions, links to
     #: re-subscribe). Built by the tool from the catalogue and the sync check,
@@ -2589,6 +2617,26 @@ class ToolContext(BaseModel):
     #: guardrail creation ledger writes a child's creations under these ids
     #: too, so a parent may clean up after its subagents.
     ancestor_session_ids: tuple[str, ...] = ()
+    # A default or Pydantic-coerced empty tuple is not a root assertion. Only
+    # the host stamps its independently verified session ID; this marker is
+    # neither constructor data nor serialized tool input.
+    _bridge_roster_root_id: str | None = PrivateAttr(default=None)
+
+    def bind_bridge_roster_root(self, session_id: str, raw_ancestry: object) -> None:
+        """Bind the host's verified root ID to this context's uncoerced lineage."""
+        if type(raw_ancestry) is tuple and not raw_ancestry and session_id == self.session_id:
+            self._bridge_roster_root_id = session_id
+
+    def has_bridge_roster_root(self) -> bool:
+        ancestry = getattr(self, "ancestor_session_ids", None)
+        return bool(
+            self._bridge_roster_root_id
+            and self._bridge_roster_root_id == getattr(self, "session_id", None)
+            and "ancestor_session_ids" in self.model_fields_set
+            and type(ancestry) is tuple
+            and not ancestry
+        )
+
     #: The session's Team Bridge taint latch (``harness/bridge_egress.py``
     #: ``BridgeTaintLatch``), owned by the session and injected per turn. The
     #: loop's tier seam and the web tools' provider filter read it; ``None`` on
@@ -2717,6 +2765,12 @@ class ToolContext(BaseModel):
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Host-held operator-turn witness (``harness/owner_turn.py``): called with
+    #: the exact command the operator must have typed, it answers
+    #: whether THIS run's own operator turn asked for it, and which entry did.
+    #: For tool ops that act AS the human owner. ``None`` (SDK hosts, children
+    #: built without a session) is a refusal, never a permission.
+    owner_turn_witness: Callable[[str], Any] | None = Field(default=None, exclude=True, repr=False)
     # Session-named variables behind the list_variables / read_variable tools.
     # Values are never baked into the prompt; the model lists names and reads
     # single values on demand. ``None`` degrades those tools to the process
@@ -2745,6 +2799,9 @@ class ToolContext(BaseModel):
     # Monitor scheduling — the wake field's twin. ``None`` means the host has
     # no monitor scheduler; the monitor tool is then not advertised at all.
     monitor_scheduler: MonitorSchedulerProtocol | None = None
+    #: Host-only resolver for an exact ``todo block`` receipt. Resolved at the
+    #: write, so a persisted block cannot inherit a later reuse of the handle.
+    bind_todo_block: Callable[[str, str], str | None] | None = Field(default=None, exclude=True)
     #: The session's effective action class, resolved FRESH by the host each
     #: time this context is built (``local_operator.action_class``). The
     #: ``patience`` tool's createIf reads it (reactive sessions are never
@@ -2784,6 +2841,9 @@ class ToolContext(BaseModel):
     # (createIf) rather than advertised and always failing — the same
     # convention ``wake_scheduler`` uses.
     subagent_launcher: "SubagentLauncher | None" = None
+    # A scoped preflight for delegated model defaults before tool registration.
+    # Reduced hosts with a sync-only launcher keep their existing behavior.
+    subagent_suggestion_selector: Callable[[str], str | None] | None = None
     # Whether THIS session's live tool inventory holds ``task`` — i.e. whether
     # its role may delegate at all. DERIVED, never configured: the session sets
     # it in ``Session._build_tool_context`` from ``self._tools``, and the
@@ -2847,8 +2907,21 @@ class ToolContext(BaseModel):
     #: teardown or the scheduler's own deadline, never a steering redirect,
     #: so a tool that would otherwise convert the cancel into a background
     #: job must stop the call instead. Read by bash's cancel handler; set
-    #: by ``Session._run_monitor_check``.
+    #: by ``Session._run_monitor_check`` and the parked probe's context. A
+    #: tick's result text is also compared and parsed by the scheduler, never
+    #: read raw by a model, so the MCP manager appends no advisory line of its
+    #: own to it (see ``result_parsed_by_harness``).
     monitor_check: bool = False
+    #: True on a call whose RESULT TEXT harness code parses itself instead of
+    #: handing it to a model: a built-in delegating to a session-owned MCP
+    #: tool (``web_search``'s Tavily delegate runs ``json.loads`` on it). The
+    #: producer must then return the tool's text byte-for-byte: an advisory
+    #: line the harness appends for a model's benefit (the MCP manager's
+    #: dropped-argument note) has no reader there, and one trailing line turns
+    #: a valid JSON body into a parse failure. Set on a per-call copy of the
+    #: context by the delegating caller, never on a session's own context --
+    #: a model's direct call must keep its notes.
+    result_parsed_by_harness: bool = False
     # The video lane's durable-record writer (``Session.journal_video_job``):
     # appends one ``video_job_v1`` transcript row. Declared rather than probed
     # for, per this class's contract; ``None`` on a host that cannot journal
@@ -3374,17 +3447,16 @@ class ProviderTurnStartEvent(AgentEvent[Literal["provider_turn_start"]]):
     limit could still reject — silently losing the work while the supervisor
     believed it was accepted.
 
-    ``response_id`` is the provider's native turn identity, or ``None`` when
-    the provider exposes none (Google). A consumer that requires no-replay
-    proof must treat ``None`` as indeterminate and fail closed rather than
-    substituting an id of its own. It is always emitted, even with a null id:
-    a MISSING boundary cannot be distinguished from "the request never went
-    out", so a consumer would wait forever instead of failing closed.
+    ``response_id`` is the provider's native turn identity, or ``None`` for
+    a wire with no stable ID (Google) or a withheld ID. A consumer that
+    requires no-replay proof must treat missing proof as indeterminate rather
+    than inventing an ID. A native stream that omits its opener supplies no
+    boundary; absence alone is not proof the request never went out.
 
     **One turn may emit SEVERAL of these, and the LATEST supersedes.** A
     credential rotation or a provider fallback retries the request, and each
-    attempt that reaches a provider announces its own boundary with its own
-    id. This is not a duplicate to be deduplicated: the earlier attempt failed
+    reported boundary names its own attempt. This is not a duplicate to be
+    deduplicated: the earlier attempt failed
     before rendering anything, so its id names a turn that produced no output,
     while the last one names the turn actually being served. A consumer
     committing no-replay proof must therefore key on the most recent id rather
@@ -4212,6 +4284,17 @@ class LoopConfig(BaseModel):
         Field(default=None, exclude=True)
     )
 
+    # Whether the system blocks resolved by ``get_system_blocks`` are frozen
+    # for the current prefix epoch (trailing blocks stay byte-stable and live
+    # state changes travel as append-only messages). Checked after
+    # ``get_system_blocks`` runs so turn 1 reports ``True`` as soon as the
+    # epoch freezes; ``None`` defaults to ``False`` for standalone callers.
+    get_system_blocks_frozen: Callable[[], bool] | None = Field(default=None, exclude=True)
+    # How many leading system blocks are session-agnostic (see
+    # ``ChatRequest.system_stable_head_blocks``); read per call next to
+    # ``get_system_blocks_frozen``. ``None`` means 0: no head marker.
+    get_system_stable_head_blocks: Callable[[], int] | None = Field(default=None, exclude=True)
+
     # The tools array to send NOW, re-read immediately before every provider
     # call. Supplying this does NOT re-read ``LoopContext.tools`` per call — it
     # supersedes it, and the host is what decides how often the array may move.
@@ -4234,6 +4317,16 @@ class LoopConfig(BaseModel):
     # Required: render transcript messages (incl. custom entries) into the
     # LLM-visible list sent to the provider.
     convert_to_llm: Callable[[list[AgentMessage]], list[Message]] = Field(exclude=True)
+    # Model-facing widget discovery is an input capability, not a new user
+    # message. The host reads its current grant at each real request boundary.
+    # It receives the spec THIS request is built for (like ``get_system_blocks``),
+    # because where the hint goes depends on the model: on an Anthropic thinking
+    # wire it is a fixed head row bound into every signed thinking block's
+    # prefix, elsewhere it follows the live surface. A host re-reading its own
+    # current model could disagree with the request after a mid-call ``/model``.
+    get_inline_ui_hint: Callable[["ModelSpec"], str | None] | None = Field(
+        default=None, exclude=True
+    )
 
     # Required in practice: stream one assistant response. Providers implement
     # this; the loop only knows the signature.
@@ -4263,6 +4356,19 @@ class LoopConfig(BaseModel):
     #: ``None`` means no argument scrubbing, and the loop then falls back to
     #: ``redact_tool_result`` for backwards compatibility.
     redact_tool_arguments: Callable[[str], str] | None = Field(default=None, exclude=True)
+
+    #: Reads the host's INPUT EPOCH: an opaque token the session replaces each
+    #: time a PERSON-authored message enters the conversation, and at no other
+    #: time (see ``harness.intent.CURRENT_INPUT_EPOCH``). ``None`` for a host
+    #: with nobody to have spoken. A CALLABLE, not a value: the token can change
+    #: between two tool calls of one loop run (a steer folded in at a tool
+    #: boundary), and a value captured when the run started would hide exactly
+    #: that. It returns the token AND the time a person began it as one
+    #: ``InputEpoch``, so the pair is taken in a single read and a rotation can
+    #: never pair a new token with the previous start time. The loop only
+    #: republishes what it returns around ``tool.execute``; nothing in the loop
+    #: branches on it.
+    input_epoch: Callable[[], InputEpoch] | None = Field(default=None, exclude=True)
 
     #: Report one tool call's outcome to the host, as
     #: ``(tool_name, origin, fault, duration_ms)``. A CALLBACK rather than a
@@ -4508,6 +4614,10 @@ class LoopConfig(BaseModel):
     max_follow_up_continuations: int = 64
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
+    # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
+    # reserving the final request for a concise handoff). Returning a string
+    # refuses the call with that cue instead of executing the tool.
+    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------
@@ -4541,6 +4651,9 @@ class ModelSpec(BaseModel):
 
     provider: str  # registry id: openai, anthropic, kimi, xai, ollama, ...
     model_id: str
+    # A login-sensitive default can only be finalized once the request selects
+    # its credential. Never infer this from the ID: users can name either ID.
+    auth_route_default: bool = Field(default=False, exclude=True)
     context_window: int = 128_000
     # A conservative unknown route is still freshly resolved; absence of
     # positive provider limits must not let a legacy checkpoint override it.
@@ -4702,6 +4815,9 @@ class ModelSpec(BaseModel):
     # request would silently drop.
     reasoning_efforts: tuple[str, ...] = ()
     reasoning_effort: str | None = None
+    # A role-local default is not a portable session preference: another
+    # model in the retry chain must not pick up the suggestion's depth.
+    reasoning_effort_model_only: bool = Field(default=False, exclude=True)
     # The level this model runs at when nothing is chosen — what ``/effort auto``
     # RESTORES, as distinct from ``reasoning_effort`` above, which is what is
     # selected right now. Carried on the spec rather than re-derived by the
@@ -4995,6 +5111,11 @@ class ChatRequest(BaseModel):
     system_blocks: list[str] = Field(default_factory=list)
     messages: list[Message] = Field(default_factory=list)
     tools: list[AgentTool] = Field(default_factory=list)
+    # Not a conversation row: history/Saver, cache breakpoints and last-user
+    # accounting must never treat it as one. Compatible wire builders append
+    # it only after encoding the durable prefix. As a declared field it is
+    # still covered by the armed one-turn retry/copy integrity check.
+    inline_ui_hint: str | None = Field(default=None, exclude=True, repr=False)
     # The generation bound for THIS call. Left ``None`` it is filled from
     # :func:`turn_output_budget` by the validator at the end of this class, so a
     # request built anywhere in the harness is bounded without the caller having
@@ -5151,6 +5272,28 @@ class ChatRequest(BaseModel):
     cache_markers: Literal["auto", "system", "none"] = Field(
         default="auto", exclude=True, repr=False
     )
+    #: Whether every entry in ``system_blocks`` is frozen for the epoch.
+    #:
+    #: ``Session._prepare_system_blocks`` freezes all system blocks for the
+    #: epoch (including ``env``, ``<skills/>``, and any ``OutputContract``) and
+    #: ships later state changes as append-only messages, whereas standalone
+    #: callers pass dynamic trailing blocks. Making the guarantee explicit lets
+    #: ``AnthropicClient._system_blocks`` place one trailing breakpoint on
+    #: ``system[-1]`` instead of guessing from block count. Transport metadata,
+    #: never wire content.
+    system_blocks_frozen: bool = Field(default=False, exclude=True, repr=False)
+    #: How many LEADING ``system_blocks`` carry no date or cwd (persona + tool
+    #: inventory; ``prompts_api.STABLE_HEAD_BLOCK_COUNT``), i.e. where the first
+    #: volatile block (env: date, cwd) begins. ``0`` means unknown, and the wire
+    #: places no head marker. Only meaningful with ``system_blocks_frozen``:
+    #: ``AnthropicClient`` then adds a second system breakpoint after the head
+    #: so a new session or subagent on another day reads tools+persona from
+    #: cache instead of rewriting it. The head is shared only between sessions
+    #: with the same tools AND the same repo guidance, custom instructions,
+    #: language line and identity name (all folded into block 0); subagents'
+    #: pruned tool set (no ``wake``/``monitor``) means they share a head with
+    #: each other, not with the parent. Transport metadata, never wire content.
+    system_stable_head_blocks: int = Field(default=0, exclude=True, repr=False)
     #: This conversation has already had a turn that ran at least
     #: ``anthropic_cache_ttl.SUBAGENT_LONG_CALL_1H_THRESHOLD_S`` from request
     #: start to stream end. Stamped by ``SessionStreamFn`` from its own
@@ -5159,6 +5302,20 @@ class ChatRequest(BaseModel):
     #: would otherwise find the 5m prefix expired. Transport policy, never
     #: wire content.
     cache_after_long_call: bool = Field(default=False, exclude=True, repr=False)
+    #: This conversation is a non-interactive automation run (``lop exec``, an
+    #: SDK session), marked on its ``SessionStreamFn`` by the entry point. Read
+    #: only by the cache-TTL policy, which keeps such a main thread at 5m until
+    #: a long gap: in the measured solo runs its next call followed within
+    #: seconds and the run ended at the turn's end. The entry points leave it
+    #: unset for workstream runs and for any session with a team, passed in or
+    #: restored on resume. Transport policy, never wire content.
+    cache_automation: bool = Field(default=False, exclude=True, repr=False)
+    #: Two of this conversation's turn requests were already at least
+    #: ``anthropic_cache_ttl.AUTOMATION_LONG_GAP_1H_THRESHOLD_S`` apart, start
+    #: to start (a long stream, a long tool, a subagent wait). Returns an
+    #: automation main thread to the ordinary main-thread TTL. Transport
+    #: policy, never wire content.
+    cache_after_long_gap: bool = Field(default=False, exclude=True, repr=False)
     #: This call's output has NOT been shown to anyone yet, so a failed attempt
     #: may be discarded and retried whole.
     #:
@@ -5426,6 +5583,9 @@ class ChatRequest(BaseModel):
     # Shared only by the main turn's request clones; never serialized to a
     # transcript, telemetry row, helper call or independent conversation.
     _codex_turn_state: Any = PrivateAttr(default=None)
+    # Shallow request clones must carry the same wire proof and receipt ID.
+    _evidence_binding: Any = PrivateAttr(default=None)
+    _auxiliary_request_id: str | None = PrivateAttr(default=None)
 
     _one_turn_secrets: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
 
@@ -5549,10 +5709,11 @@ class ChatRequest(BaseModel):
 class StreamStartEvent(BaseModel):
     """The provider began responding to THIS request, on the wire.
 
-    Emitted by a wire client the moment the provider reveals its own identity
-    for the turn — the first chunk of an OpenAI-compatible stream, the
-    ``response.created`` event on the Responses API, Anthropic's
-    ``message_start``. It exists to give supervisors a boundary that means
+    Emitted at the wire client's acceptance boundary: the first chunk of an
+    OpenAI-compatible stream, ``response.created`` on Responses, or Anthropic's
+    ``message_start``. On the native streams a missing or nameless opener is
+    not grounds to synthesize acceptance from output. This gives supervisors
+    a boundary that means
     "the request crossed the wire and the provider started generating", which
     is NOT what ``MessageStartEvent`` means: the loop emits that one from a
     bare placeholder message before the ``ChatRequest`` is even constructed
@@ -5560,14 +5721,16 @@ class StreamStartEvent(BaseModel):
     prompt un-retryable that DNS, auth, or a rate limit could still reject.
 
     ``response_id`` is the provider's native turn identity, and is the token an
-    external runtime commits as no-replay proof. It is ``None`` when the
-    provider exposes no stable per-response id on its streaming surface
-    (Google), and a consumer must then treat acceptance as indeterminate
-    rather than inventing one.
+    external runtime commits as no-replay proof. It is ``None`` when a stable
+    per-response id isn't available at that boundary, and a consumer must then
+    treat acceptance as indeterminate for replay rather than inventing one.
     """
 
     type: Literal["start"] = "start"
     response_id: str | None = None
+    # A native id belongs to the adapter's route, not the loop's display
+    # model (ordinary API-key fallback need not emit StreamModelEvent).
+    _native_selector: tuple[str, str] | None = PrivateAttr(default=None)
     #: Anthropic cache diagnostics for THIS request, when it was opted in (see
     #: ``ChatRequest.cache_diagnostics``). ``None`` = not diagnosed (another
     #: provider, the conversation's first request, or the feature latched off).
@@ -5728,8 +5891,20 @@ class StreamModelEvent(BaseModel):
     model: ModelSpec
 
 
+class StreamAttemptReceipt(BaseModel, frozen=True):
+    """Provider-to-loop metadata; never an AgentEvent or evidence of acceptance.
+
+    None explicitly clears a previous route's opt-in before this attempt's
+    output. Only the encoder of the posted body can supply version 1.
+    """
+
+    type: Literal["attempt_receipt"] = "attempt_receipt"
+    inline_ui_source_version: Literal[1] | None = Field(exclude=True)
+
+
 StreamEvent = (
     StreamStartEvent
+    | StreamAttemptReceipt
     | StreamTextDelta
     # Beside the text delta it is the sibling of: one channel carries the
     # answer, the other carries the work behind it, and a consumer that

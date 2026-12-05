@@ -46,6 +46,7 @@ async def test_real_app_create_edit_roundtrip(tmp_path, monkeypatch):
         page = await open_form(app, pilot, "/agent edit writer")
         assert page.controls["tools"].value == "read, bash"
         assert page.controls["name"].disabled
+        assert session.agent_registry.definition_revision_fields(row.id)["suggested_model"] == ""
         page.controls["label"].value = "Clear writer"
         page.controls["instructions"].text = "Write briefly."
         await pilot.press("ctrl+s")
@@ -84,9 +85,11 @@ async def test_validation_duplicate_noop_and_revision(tmp_path, monkeypatch):
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert "no changes" in str(page._receipt.render())
+        # A hidden routing edit still changes the signed base; projecting the
+        # draft must not project away the concurrency check.
         write_profile(
             session.agent_registry,
-            AgentParams(op="update", name="writer", label="Elsewhere"),
+            AgentParams(op="update", name="writer", suggested_model="test/other-route"),
             creating=False,
             scope="global",
         )

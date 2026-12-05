@@ -888,19 +888,11 @@ def test_a_skipped_pass_logs_nothing_at_info(caplog: pytest.LogCaptureFixture) -
 async def test_a_hanging_seam_costs_the_turn_only_the_wait_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The turn pays ``waitMs``, and the answer is delivered by the next message.
+    """The wait leaves the call running; no-ID callers carry it at their next refresh.
 
-    The operator's budget is our OWN overhead per user message, and on a real roster
-    the vendor's answer takes ~250 ms median — waiting for it would put the vendor's
-    model time on the critical path. So the turn waits ``values.classification.waitMs``
-    and no longer, and what it gave up on is not lost: the call keeps running, and the
-    next admitted user message re-renders the knowledge block WITH the late answer.
-    (That is the case this test covers — the turn had ENDED. An answer that lands while
-    its own turn is still running is delivered into that turn's next model step
-    instead, which is the sibling test below.)
-    That re-render is the delivery mechanism (a changed knowledge section is
-    journaled by the harness as a ``[session-state]`` update), which is why nothing
-    here writes a bespoke host-state row.
+    Without identity the callee cannot tell whether a task changed. The first
+    frozen render stays unchanged; a compaction makes the next render consume
+    the queued advice once, keeping the legacy compaction-only contract.
     """
     index = _FakeIndex(picked=[_skill("alpha", "Alpha skill.")])
     off = await _off_block(index)
@@ -957,7 +949,7 @@ async def test_a_hanging_seam_costs_the_turn_only_the_wait_budget(
         # actual configured deadline distinguish budget enforcement from awaiting
         # the vendor even when a loaded event loop resumes after 200 ms.
         async with asyncio.timeout(5.0):
-            first = await session_factory._select_knowledge_block(hooks, "first task", task_id="t1")
+            first = await session_factory._select_knowledge_block(hooks, "first task")
             await unrelated_task
             assert observed_timeouts == [0.05]
             assert vendor_started.is_set()
@@ -970,11 +962,15 @@ async def test_a_hanging_seam_costs_the_turn_only_the_wait_budget(
             release_vendor.set()
             await vendor_task
             assert vendor_finished.is_set()
+            frozen = await session_factory._select_knowledge_block(hooks, "second task")
+            assert frozen == off
             second = await session_factory._select_knowledge_block(
-                hooks, "second task", task_id="t2"
+                hooks, "second task", compaction_id="c1"
             )
             assert second.count("guide://tunnel") == 1
-            third = await session_factory._select_knowledge_block(hooks, "third task", task_id="t3")
+            third = await session_factory._select_knowledge_block(
+                hooks, "third task", compaction_id="c2"
+            )
             assert "guide://tunnel" not in third
     finally:
         # A failed assertion or watchdog must not leak the deliberately blocked
@@ -1003,20 +999,20 @@ async def test_a_late_answer_is_delivered_once_and_only_when_it_exists() -> None
     hooks = _hooks(classifier=classifier)
     hooks.classification_wait_s = 0.05
 
-    await session_factory._select_knowledge_block(hooks, "first", task_id="t1")
-    await asyncio.sleep(0.35)  # call 1 lands, late
-    # NOTHING MORE WILL EVER BE RECOMMENDED: every later call is answered empty, so
-    # anything that appears in a later block can only be call 1's answer arriving
-    # twice — which is exactly what must not happen.
-    classifier.recommendation = _Recommendation(skipped="empty-roster")
+    select = session_factory._select_knowledge_block
+    await select(hooks, "first", task_id="t1")
+    await hooks.classification_outstanding[0].task
 
-    second = await session_factory._select_knowledge_block(hooks, "second", task_id="t2")
+    second = await select(hooks, "", task_id="t1")
     assert second.count("guide://tunnel") == 1
-    await asyncio.sleep(0.35)  # call 2 lands, empty
+    assert not hooks.classification_pending
 
-    third = await session_factory._select_knowledge_block(hooks, "third", task_id="t3")
-    assert "guide://tunnel" not in third, "a delivered answer must never be delivered twice"
+    # An ordinary frozen step keeps the block, but rebuilding this task after
+    # a compaction must not resurrect already-consumed pending advice.
+    assert await select(hooks, "", task_id="t1") == second
+    third = await select(hooks, "first", task_id="t1", compaction_id="c1")
     assert "guide://tunnel" not in third
+    assert len(classifier.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -1508,29 +1504,302 @@ async def test_an_answer_that_misses_the_wait_lands_in_the_same_turn() -> None:
     assert "mcp://slack" in third
 
     # And a NEW message does not repeat it: the pending slot was consumed.
-    fourth = await session_factory._select_knowledge_block(hooks, OFF_QUERY, task_id="t2")
+    fourth = await session_factory._select_knowledge_block(hooks, "", task_id="t2")
     assert "mcp://slack" not in fourth
 
 
 @pytest.mark.asyncio
-async def test_an_answer_for_an_older_message_still_rides_the_next_one() -> None:
-    """The old behaviour, kept for the case it exists for: the turn has ENDED.
+@pytest.mark.parametrize(
+    ("limit", "fresh", "old_still_running"),
+    [(1, True, False), (2, True, False), (2, False, False), (1, True, True), (2, False, True)],
+)
+async def test_an_older_answer_does_not_ride_the_next_user_message(
+    limit: int, fresh: bool, old_still_running: bool
+) -> None:
+    """Stale advice may neither take a slot from fresh advice nor fill an empty slot."""
+    release_old = asyncio.Event()
+    release_new = asyncio.Event()
 
-    A call that is still in flight when its message's turn finishes has no next step
-    to reach, so it is carried — and labelled — as an answer to the previous message.
-    """
-    index = _FakeIndex(picked=[])
+    class _TwoTasks(_FakeClassifier):
+        async def recommend_resources(self, request: Any) -> _Recommendation:
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                await release_old.wait()
+                return _slack_recommendation()
+            if not fresh:
+                await release_new.wait()
+            return _Recommendation(
+                resources=(_Candidate("mcp", "notion", "Pages and databases.", "mcp://notion"),),
+            )
+
+    classifier = _TwoTasks()
+    hooks = _hooks(classifier=classifier)
+    hooks.classification_wait_s = 0.01
+    hooks.classification_max_recommendations = limit
+
+    select = session_factory._select_knowledge_block
+    assert "mcp://slack" not in await select(hooks, "read my Slack messages", task_id="t1")
+    old_call = hooks.classification_outstanding[0].task
+    if not old_still_running:
+        release_old.set()
+        await old_call
+
+    later = await select(hooks, "read the Notion page", task_id="t2")
+    if old_still_running:
+        assert not old_call.done(), "supersession does not cancel work that can fill the memo"
+        release_old.set()
+        await old_call
+    if not fresh:
+        release_new.set()
+        await hooks.classification_outstanding[-1].task
+    following = await select(hooks, "", task_id="t2")
+    assert "mcp://slack" not in later
+    assert ("mcp://notion" in later) is fresh
+    assert "mcp://slack" not in following
+    assert "mcp://notion" in following
+    assert len(classifier.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_harvested_answer_cannot_cross_tasks_after_render_failure() -> None:
     classifier = _slow_classifier(_slack_recommendation())
+    hooks = _hooks(classifier=classifier)
+    hooks.classification_wait_s = 0.01
+    select = session_factory._select_knowledge_block
+
+    await select(hooks, "first task", task_id="t1")
+    await hooks.classification_outstanding[0].task
+
+    def fail_to_render(_query: str) -> str:
+        raise RuntimeError("fixture catalogue failure")
+
+    hooks.mcp_catalogue = fail_to_render
+    with pytest.raises(RuntimeError, match="fixture catalogue failure"):
+        await select(hooks, "", task_id="t1")
+    assert hooks.classification_pending, "the failure occurred after harvest"
+    hooks.mcp_catalogue = None
+    hooks.classifier = None
+    assert "mcp://slack" not in await select(hooks, "second task", task_id="t2")
+    assert "mcp://slack" not in await select(hooks, "", task_id="t2")
+    assert not hooks.classification_pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provenance", ["injected", "conflicting", "legacy", "unknown"])
+async def test_transcript_chrome_keeps_its_active_task_owner(
+    tmp_path: Path, provenance: str
+) -> None:
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+    from local_operator.harness.types import AgentTool, ImageContent, Message
+    from local_operator.session.goal_judge import goal_continuation_prompt
+    from local_operator.session.session import INPUT_SURFACE_KEY
+    from local_operator.session.transcript import Transcript
+
+    classifier = _slow_classifier(_slack_recommendation())
+    index = _FakeIndex()
     hooks = _hooks(index, classifier=classifier)
     hooks.classification_wait_s = 0.01
+    transcript = Transcript(tmp_path / "routing")
 
-    assert "mcp://slack" not in await session_factory._select_knowledge_block(
-        hooks, OFF_QUERY, task_id="t1"
+    async def unused_read(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the provider only needs to know that resources can be read")
+
+    tools = [AgentTool(name="read", description="Read a resource", execute=unused_read)]
+    provider = session_factory._make_system_blocks_provider(tools, transcript, hooks)
+
+    async def continuation() -> None:
+        provider_payload: dict[str, Any] = {}
+        text = goal_continuation_prompt("Finish the archive")
+        if provenance == "unknown":
+            provider_payload[INPUT_SURFACE_KEY] = "unknown"
+        elif provenance == "conflicting":
+            provider_payload[INPUT_SURFACE_KEY] = "tui"
+        if provenance in {"injected", "conflicting"}:
+            # This wording cannot bias the check toward treating the row as chrome.
+            text = "Synthetic harness continuation"
+            provider_payload[RENDERED_INJECTION_KEY] = True
+        message = Message.user(text, provider_payload=provider_payload or None)
+        await transcript.append_message(message)
+        # Check the exact mismatch: the raw transcript index advances to chrome.
+        raw_user = transcript.latest_user_entry()
+        assert raw_user is not None and raw_user.id == message.id
+
+    await transcript.append_message(Message.user("inspect the Slack archive"))
+    assert not any("mcp://slack" in block for block in await provider())
+    await hooks.classification_outstanding[0].task
+    await continuation()
+    assert any("mcp://slack" in block for block in await provider())
+    await continuation()
+    assert any("mcp://slack" in block for block in await provider())
+    assert len(classifier.requests) == 1
+
+    # An image-only input also replaces the owner. Chrome above it must not
+    # send the previous task's words back through the classifier or embedder.
+    await transcript.append_message(
+        Message.user("", images=[ImageContent(data="dGVzdA==", mime_type="image/png")])
     )
-    await asyncio.sleep(0.3)
+    await continuation()
+    assert not any("mcp://slack" in block for block in await provider())
+    assert len(classifier.requests) == 1
 
-    later = await session_factory._select_knowledge_block(hooks, OFF_QUERY, task_id="t2")
-    assert "mcp://slack" in later
+    # A new human row can be followed by chrome before the next provider step.
+    # It must supersede the previous task even though the newest raw row isn't human.
+    hooks.classifier = None
+    await transcript.append_message(Message.user("now inspect the Notion page"))
+    await continuation()
+    assert not any("mcp://slack" in block for block in await provider())
+    assert index.calls == [
+        "inspect the Slack archive",
+        "inspect the Slack archive",
+        "now inspect the Notion page",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["wait", "wake", "steer", "steer-legacy-text", "steer-notice"])
+async def test_session_delivers_late_advice_only_to_its_owner(
+    tmp_path: Path, boundary: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from local_operator import analytics
+    from local_operator.harness.types import (
+        AgentTool,
+        ModelSpec,
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+        ToolResult,
+    )
+    from local_operator.harness.wake_types import DueWake, WakeSchedule
+    from local_operator.session.goal_judge import goal_continuation_prompt
+    from local_operator.session.session import INPUT_SURFACE_KEY, Session
+    from local_operator.session.transcript import Transcript
+
+    # The tool boundary is real; analytics is unrelated to this assertion and
+    # its process-global worker must not outlive this test's isolated session.
+    monkeypatch.setattr(analytics, "record_tool_call", lambda *args, **kwargs: None)
+    release = asyncio.Event()
+    job_finish = asyncio.Event()
+    requests: list[str] = []
+    job_id = ""
+    is_steer = boundary.startswith("steer")
+    steer_text = "Corrected Notion scope"
+    if boundary == "steer-legacy-text":
+        # A real operator can paste an exact goal continuation. The live
+        # ingress stamp, not the wording, decides who owns the next request.
+        steer_text = goal_continuation_prompt(steer_text)
+    elif boundary == "steer-notice":
+        steer_text = f"[model switch] {steer_text}"
+
+    class Classifier(_FakeClassifier):
+        async def recommend_resources(self, request: Any) -> _Recommendation:
+            self.requests.append(request)
+            if request.user_message == "Inspect Slack archive":
+                await release.wait()
+                return _slack_recommendation()
+            if request.user_message == steer_text:
+                return _Recommendation(
+                    resources=(_Candidate("mcp", "notion", "Pages.", "mcp://notion"),),
+                )
+            return _Recommendation()
+
+    async def tool(call_id: str, *args: Any, **kwargs: Any) -> ToolResult:
+        return ToolResult(tool_call_id=call_id)
+
+    classifier = Classifier()
+    transcript = Transcript(tmp_path / "session")
+    hooks = _hooks(classifier=classifier)
+    hooks.classification_wait_s = 0.02
+    hooks.classification_max_recommendations = 1
+    tools = [AgentTool(name=name, description=name, execute=tool) for name in ("read", "mcp")]
+
+    def stream(request: Any, _signal: Any) -> Any:
+        requests.append("\n".join(message.text for message in request.messages))
+
+        async def events():
+            if len(requests) == 2 and boundary != "wake":
+                release.set()
+                await hooks.classification_outstanding[0].task
+                if is_steer:
+                    session.steer(steer_text, message_id="synthetic-steer")
+                job_finish.set()
+                yield StreamToolCallDelta(
+                    index=0,
+                    id="synthetic-tool",
+                    name="wait" if boundary == "wait" else "mcp",
+                    argument_delta=(
+                        json.dumps({"job_id": job_id, "wait_ms": 1000})
+                        if boundary == "wait"
+                        else "{}"
+                    ),
+                )
+                yield StreamEndEvent(stop_reason="toolUse")
+                return
+            yield StreamTextDelta(delta="fixture output")
+            yield StreamEndEvent(stop_reason="stop")
+
+        return events()
+
+    session = Session(
+        model=ModelSpec(provider="anthropic", model_id="claude-sonnet-4-6", context_window=100_000),
+        stream_fn=stream,
+        tools=tools,
+        transcript=transcript,
+        system_blocks_provider=session_factory._make_system_blocks_provider(
+            tools, transcript, hooks
+        ),
+        has_ui=True,
+    )
+    try:
+        async with asyncio.timeout(5):
+            await session.prompt("Initialize fixture")
+            if boundary == "wait":
+
+                async def job(_id: str, _signal: Any, _report: Any) -> str:
+                    await job_finish.wait()
+                    return "synthetic job finished"
+
+                job_id = session.jobs.register("task", "synthetic-task", job)
+            await session.prompt("Inspect Slack archive")
+            assert "mcp://slack" not in requests[1]
+            if boundary == "wake":
+                release.set()
+                await hooks.classification_outstanding[0].task
+                before = set(session._background_tasks)
+                schedule = WakeSchedule(
+                    id="synthetic-wake",
+                    message="Wake fixture",
+                    next_due_at=0,
+                    created_at=0,
+                    hidden=True,
+                )
+                await session._deliver_wake(
+                    DueWake(schedule=schedule, occurrence=1, planned_total=1, final=True)
+                )
+                await asyncio.gather(*(session._background_tasks - before))
+                assert "Wake fixture" in requests[2]
+            if boundary == "wait":
+                assert "synthetic job finished" in requests[2]
+            if is_steer:
+                raw = transcript.latest_user_entry()
+                assert raw is not None and raw.id == "synthetic-steer"
+                assert raw.payload["provider_payload"][INPUT_SURFACE_KEY] == "tui"
+                assert steer_text in requests[2]
+                assert [url for url in ("mcp://slack", "mcp://notion") if url in requests[2]] == [
+                    "mcp://notion"
+                ]
+                assert classifier.requests[-1].user_message == steer_text
+            else:
+                assert "mcp://slack" in requests[2]
+                assert [r.user_message for r in classifier.requests] == [
+                    "Initialize fixture",
+                    "Inspect Slack archive",
+                ]
+    finally:
+        release.set()
+        job_finish.set()
+        await session.dispose()
 
 
 @pytest.mark.asyncio
@@ -1842,3 +2111,620 @@ async def test_a_local_credential_intent_never_reaches_vault_through_the_roster(
         candidate.description for candidate in classifier.requests[0].candidates
     )
     assert "vault" not in request_text.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    [
+        "disabled",
+        "no-vertex",
+        "early",
+        "blocked",
+        "oauth",
+        "native",
+        "takeover",
+        "takeover-vertex-breaker",
+        "expired-probe",
+        "spent-probe",
+    ],
+)
+async def test_first_chat_dispatch_does_not_wait_for_vertex(tmp_path, monkeypatch, route):
+    import statistics
+    import threading
+    import time
+
+    import httpx
+
+    from local_operator import analytics
+    from local_operator.classification.service import ClassificationService
+    from local_operator.harness.types import (
+        AgentTool,
+        ModelSpec,
+        StreamEndEvent,
+        StreamTextDelta,
+        StreamToolCallDelta,
+        ToolResult,
+    )
+    from local_operator.providers import registry
+    from local_operator.providers.auth_store import OAuthAccess
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import Transcript
+
+    monkeypatch.setattr(analytics, "record_tool_call", lambda *args, **kwargs: None)
+    if route == "native":
+        monkeypatch.setenv("RADIENT_API_KEY", "fixture-radient")
+    takeover = route.startswith("takeover")
+    if takeover:
+        monkeypatch.setenv("TYPESAFE_API_KEY", "fixture-typesafe")
+    held_probe = route in {"expired-probe", "spent-probe"}
+    cold, warm = [], []
+    for run in range(1 if held_probe or takeover else 5):
+        root = tmp_path / str(run)
+        root.mkdir()
+        oauth_started, request_started, release, finish_early = (asyncio.Event() for _ in range(4))
+        posts, prompts, dispatches = [], [], []
+        probe_started, probe_released, probe_finished = (threading.Event() for _ in range(3))
+        probe_starts = []
+        if held_probe:
+            read_secret = registry.provider_secret_value
+
+            def held_secret(name, *args, read_secret=read_secret, **kwargs):
+                if name != "RADIENT_API_KEY":
+                    return read_secret(name, *args, **kwargs)
+                probe_starts.append(time.perf_counter())
+                probe_started.set()
+                try:
+                    assert probe_released.wait(4), "fixture did not release native probe"
+                    return read_secret(name, *args, **kwargs)
+                finally:
+                    probe_finished.set()
+
+            monkeypatch.setattr(registry, "provider_secret_value", held_secret)
+
+        class Auth:
+            async def get_oauth_access(self, *_args, **_kwargs):
+                oauth_started.set()
+                if route in {"oauth", "spent-probe"}:
+                    await release.wait()
+                return OAuthAccess(
+                    access_token="fixture-vertex",
+                    credential_id=1,
+                    kind="oauth",
+                    raw={"project_id": "fixture-project", "location": "global"},
+                )
+
+        async def advisory_transport(request: httpx.Request) -> httpx.Response:
+            posts.append(request.url.host)
+            request_started.set()
+            if route == "early":
+                await finish_early.wait()
+            if route == "blocked":
+                await release.wait()
+            if request.url.host in {"api.radienthq.com", "api.typesafe.ai"}:
+                return httpx.Response(
+                    200,
+                    json={"answers": {"recommend_skill": {"choice": "alpha", "confidence": 1}}},
+                )
+            import json
+
+            body = json.loads(request.content)
+            config = body["generationConfig"]
+            assert config["thinkingConfig"] == {"thinkingLevel": "minimal"}
+            choices = config["responseSchema"]["properties"]
+            answer = json.dumps(
+                {
+                    name: "alpha" if "alpha" in prop["enum"] else "none"
+                    for name, prop in choices.items()
+                }
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": answer}]},
+                        }
+                    ]
+                },
+            )
+
+        classifier = ClassificationService(config_dir=root)
+        classifier._http = httpx.AsyncClient(transport=httpx.MockTransport(advisory_transport))
+        if route not in {"disabled", "no-vertex"}:
+            classifier.bind_advisory_route(Auth(), "synthetic")
+        hooks = _hooks(classifier=None if route == "disabled" else classifier)
+        release_native_probe = asyncio.Event()
+        advisory_task = None
+        normal_wait = hooks.classification_wait_s
+        if route == "early":
+            provider_available = classifier.provider_available
+            recommend_resources = classifier.recommend_resources
+
+            async def gated_native_probe():
+                await release_native_probe.wait()
+                return await provider_available()
+
+            async def capture_advisory_task(*args, **kwargs):
+                nonlocal advisory_task
+                if kwargs.get("automatic"):
+                    advisory_task = asyncio.current_task()
+                return await recommend_resources(*args, **kwargs)
+
+            monkeypatch.setattr(classifier, "provider_available", gated_native_probe)
+            monkeypatch.setattr(classifier, "recommend_resources", capture_advisory_task)
+            # Force the foreground wait to expire while native discovery is still
+            # held. A late native miss leaves its sentinel task registered beside
+            # the detached Vertex task, regardless of how the runner is scheduled.
+            hooks.classification_wait_s = 0.0
+        transcript = Transcript(root / "session")
+
+        async def tool(call_id, *_args, **_kwargs):
+            return ToolResult(tool_call_id=call_id)
+
+        tools = [AgentTool(name="read", description="read", execute=tool)]
+        step = 0
+
+        def stream(request, _signal):
+            nonlocal step
+            step += 1
+            dispatches.append(time.perf_counter())
+            prompts.append("\n".join([*request.system_blocks, *(m.text for m in request.messages)]))
+
+            async def events():
+                if step == 1:
+                    if route == "early":
+                        # Arrange an answer between chat steps, not before
+                        # first dispatch. Unlike product, the fixture may wait.
+                        hooks.classification_wait_s = normal_wait
+                        release_native_probe.set()
+                        await request_started.wait()
+                        # Capture the caller at the advisory entry point, not
+                        # the HTTP worker or the first entry in the pending list.
+                        pending = advisory_task
+                        assert pending is not None
+                        assert any(
+                            call.task is pending for call in hooks.classification_outstanding
+                        )
+                        finish_early.set()
+                        result = await pending
+                        assert result.resources
+                    elif route == "blocked":
+                        await request_started.wait()
+                    elif route == "oauth":
+                        await oauth_started.wait()
+                    yield StreamToolCallDelta(
+                        index=0, id="fixture-read", name="read", argument_delta="{}"
+                    )
+                    yield StreamEndEvent(stop_reason="toolUse")
+                else:
+                    yield StreamTextDelta(delta="fixture response")
+                    yield StreamEndEvent(stop_reason="stop")
+
+            return events()
+
+        session = Session(
+            model=ModelSpec(
+                provider="anthropic", model_id="claude-sonnet-4-6", context_window=100_000
+            ),
+            stream_fn=stream,
+            tools=tools,
+            transcript=transcript,
+            system_blocks_provider=session_factory._make_system_blocks_provider(
+                tools, transcript, hooks
+            ),
+            has_ui=True,
+        )
+        try:
+            async with asyncio.timeout(4):
+                start = time.perf_counter()
+                await session.prompt("find alpha skill")
+                cold.append((dispatches[0] - start) * 1000)
+                assert len(dispatches) == 2 and not release.is_set()
+                assert ("<resource_recommendations>" in prompts[0]) == (
+                    route == "native" or takeover
+                )
+                if route == "early":
+                    assert "<resource_recommendations>" in prompts[1]
+                elif route != "native" and not takeover:
+                    assert "<resource_recommendations>" not in prompts[1]
+                if route == "native":
+                    assert posts == ["api.radienthq.com"] and not oauth_started.is_set()
+                if route in {"disabled", "no-vertex", "oauth"}:
+                    assert posts == []
+                if held_probe:
+                    assert probe_started.is_set() and not probe_released.is_set()
+                    assert posts == [] and not oauth_started.is_set()
+                    foreground = hooks.classification_outstanding[0].task
+                    budget = classifier.timeout_s
+                    # Probe entry is after classifier admission, unlike entry to
+                    # Session.prompt(), which includes unrelated turn preparation.
+                    probe_start = probe_starts[0]
+                    if route == "spent-probe":
+                        # Spend part of the budget on native discovery, then hold
+                        # Vertex auth past the original admission deadline.
+                        await asyncio.sleep(
+                            max(0.0, probe_start + budget / 2 - time.perf_counter())
+                        )
+                        probe_released.set()
+                        await oauth_started.wait()
+                        await foreground
+                    await asyncio.sleep(max(0.0, probe_start + budget - time.perf_counter()) + 0.05)
+                    completed_before_release = all(
+                        pending.task.done() for pending in hooks.classification_outstanding
+                    )
+                    probe_released.set()
+                    release.set()
+                    assert await asyncio.to_thread(probe_finished.wait, 1)
+                    await foreground
+                    for pending in hooks.classification_outstanding:
+                        await pending.task
+                    print(
+                        f"{route}: dispatch={cold[-1]:.1f} ms, "
+                        f"finished before release={completed_before_release}, POSTs={posts}"
+                    )
+                    assert not posts and oauth_started.is_set() == (route == "spent-probe")
+                    assert completed_before_release
+                if takeover:
+                    assert posts == ["api.typesafe.ai"] and not oauth_started.is_set()
+                    if route == "takeover-vertex-breaker":
+                        classifier._structured_circuit_open = True
+                    monkeypatch.setenv("RADIENT_API_KEY", "fixture-new-radient")
+                release.set()
+                start = time.perf_counter()
+                if not held_probe:
+                    await session.prompt("another alpha skill")
+                    warm.append((dispatches[2] - start) * 1000)
+                if takeover:
+                    await session.prompt("a third alpha skill")
+                    print(f"warm native authority: POSTs={posts}")
+                    assert posts == ["api.typesafe.ai", "api.radienthq.com", "api.radienthq.com"]
+                    assert not oauth_started.is_set()
+                    assert all("<resource_recommendations>" in prompts[i] for i in (2, 3))
+        finally:
+            release_native_probe.set()
+            probe_released.set()
+            finish_early.set()
+            release.set()
+            await classifier.aclose()
+            await session.dispose()
+    if not warm:
+        return
+    print(
+        f"dispatch {route}: n={len(cold)} cold ms median={statistics.median(cold):.1f} "
+        f"range={min(cold):.1f}–{max(cold):.1f}; warm ms median={statistics.median(warm):.1f} "
+        f"range={min(warm):.1f}–{max(warm):.1f}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Eligibility-gated automatic <guides>/<skills> recommendations
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_inline_ui_guide_suppressed_unless_advertised_while_direct_read_works(
+    tmp_path: Path,
+) -> None:
+    from local_operator.guides.discovery import (
+        discover_guides,
+        guides_available,
+        make_guide_resolver,
+    )
+    from local_operator.resume import read_session_attachment
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+
+    guides = guides_available(discover_guides(), tmp_path)
+    inline_ui_guide = next(g for g in guides if g.name == "inline-ui")
+    other_guide = _skill("alpha", "Render charts and tables in reports.", kind="guide")
+    index = SkillIndex([inline_ui_guide, other_guide], LocalEmbedder(), cache_dir=tmp_path / "c")
+    classifier = _FakeClassifier(
+        _Recommendation(
+            resources=(
+                _Candidate("guide", "inline-ui", inline_ui_guide.description, "guide://inline-ui"),
+            )
+        )
+    )
+    manifest_dir = tmp_path / "manifest_inline"
+    manifest_dir.mkdir()
+    hooks = session_factory._KnowledgeHooks(
+        index=index,
+        classifier=classifier,
+        guides_by_name={g.name: g for g in guides},
+        skill_manifest_dir=manifest_dir,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=lambda: False,
+    )
+    block = await session_factory._select_knowledge_block(
+        hooks, "render an inline chart lop-ui data grid"
+    )
+    assert "inline-ui" not in block
+    attachment = read_session_attachment(manifest_dir)
+    assert "inline-ui" not in (
+        attachment.skill_manifest if attachment and attachment.skill_manifest else {}
+    )
+    # Classifier candidate roster also dropped inline-ui before vendor call.
+    assert all(row.name != "inline-ui" for req in classifier.requests for row in req.candidates)
+    # Direct guide:// read remains completely untouched.
+    direct = make_guide_resolver(hooks.guides_by_name)("guide://inline-ui")
+    assert direct is not None and "lop-ui" in direct
+
+    # Once inline UI IS advertised, automatic recommendation succeeds.
+    hooks_enabled = session_factory._KnowledgeHooks(
+        index=index,
+        guides_by_name={g.name: g for g in guides},
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=lambda: True,
+    )
+    enabled_block = await session_factory._select_knowledge_block(
+        hooks_enabled, "render an inline chart lop-ui data grid"
+    )
+    assert "inline-ui" in enabled_block
+
+
+@pytest.mark.asyncio
+async def test_browser_guide_gated_on_tool_inventory_or_explicit_setup_intent_and_credentials_kept(
+    tmp_path: Path,
+) -> None:
+    from local_operator.guides.discovery import (
+        discover_guides,
+        guides_available,
+        make_guide_resolver,
+    )
+    from local_operator.resume import read_session_attachment
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+
+    guides = guides_available(discover_guides(), tmp_path)
+    browser_guide = next(g for g in guides if g.name == "browser")
+    creds_guide = next(g for g in guides if g.name == "credentials")
+    index = SkillIndex(
+        [browser_guide, creds_guide],
+        LocalEmbedder(),
+        cache_dir=tmp_path / "cache",
+    )
+
+    # Without ``browser`` tool, ordinary desktop/Chrome task suppresses guide://browser,
+    # while ``guide://credentials`` stays eligible even without ``secret`` tool.
+    manifest_dir = tmp_path / "manifest_browser"
+    manifest_dir.mkdir()
+    hooks_no_browser = session_factory._KnowledgeHooks(
+        index=index,
+        guides_by_name={g.name: g for g in guides},
+        skill_manifest_dir=manifest_dir,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    desktop_block = await session_factory._select_knowledge_block(
+        hooks_no_browser,
+        "You are operating directly inside the target desktop machine.\n"
+        "You have your full native tools.\n\n"
+        "Task:\n"
+        "Open Chrome and clear browsing history from the browser.",
+    )
+    assert "browser:" not in desktop_block
+    attachment = read_session_attachment(manifest_dir)
+    assert "browser" not in (
+        attachment.skill_manifest if attachment and attachment.skill_manifest else {}
+    )
+    # Explicit read guide://browser still works.
+    assert make_guide_resolver(hooks_no_browser.guides_by_name)("guide://browser") is not None
+
+    # Explicit browser setup/automation and Chrome-extension pairing queries ARE
+    # eligible even when ``browser`` is absent from the tool inventory.
+    for browser_setup_query in (
+        "How do I set up the paired browser extension for browser automation?",
+        "How do I pair the Chrome extension with local-operator?",
+        "connect browser extension",
+        "set up browser",
+        "Where do I configure the chrome extension?",
+    ):
+        assert session_factory._is_recommendation_eligible(
+            browser_guide,
+            query=browser_setup_query,
+            tool_names=frozenset({"read", "bash"}),
+            inline_ui_eligible=False,
+        ), browser_setup_query
+    # Ordinary desktop Chrome tasks without setup/extension intent remain suppressed.
+    for desktop_chrome_query in (
+        "Open Chrome and clear browsing history from the browser.",
+        "Open Chrome and download the quarterly CSV report.",
+    ):
+        assert not session_factory._is_recommendation_eligible(
+            browser_guide,
+            query=desktop_chrome_query,
+            tool_names=frozenset({"read", "bash"}),
+            inline_ui_eligible=False,
+        ), desktop_chrome_query
+    hooks_setup = session_factory._KnowledgeHooks(
+        index=index,
+        guides_by_name={g.name: g for g in guides},
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    setup_block = await session_factory._select_knowledge_block(
+        hooks_setup,
+        "How do I set up and pair the browser extension tab for browser automation?",
+    )
+    assert "browser" in setup_block
+
+    # Credentials guide remains eligible without the ``secret`` tool.
+    assert session_factory._is_recommendation_eligible(
+        creds_guide,
+        query="store an API token safely for bash",
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_responding_to_review_gated_on_real_review_intent_and_allows_pasted_feedback(
+    tmp_path: Path,
+) -> None:
+    from local_operator.skills.api import PACKAGED_SKILL_ROOT
+    from local_operator.skills.discovery import discover_skills
+    from local_operator.skills.embeddings import LocalEmbedder
+    from local_operator.skills.index import SkillIndex
+
+    skills, _ = discover_skills([PACKAGED_SKILL_ROOT])
+    respond_skill = next(s for s in skills if s.name == "responding-to-review")
+    index = SkillIndex([respond_skill], LocalEmbedder(), cache_dir=tmp_path / "cache")
+
+    def _check_eligible(query: str) -> bool:
+        return session_factory._is_recommendation_eligible(
+            respond_skill,
+            query=query,
+            tool_names=frozenset({"read", "bash"}),
+            inline_ui_eligible=False,
+        )
+
+    # Ordinary doc/presentation tasks with a stray word "review" must NOT trigger.
+    for negative_query in (
+        "Review the financial report",
+        "Review the quarterly budget spreadsheet and update totals.",
+        "Create a slide deck reviewing Q3 sales results.",
+        "Please read the comments in the Google Doc and fix the spelling.",
+        (
+            "You are operating directly inside the target desktop machine.\n\n"
+            "Task:\n"
+            "Please review this presentation and fix typo on slide 2."
+        ),
+    ):
+        assert not _check_eligible(negative_query), negative_query
+    # Automated verifier challenge text must NOT trigger.
+    verifier_challenge = (
+        "An independent check of your deliverable reported (FAIL):\n"
+        "UNMET: review summary slide missing total"
+    )
+    assert not _check_eligible(verifier_challenge)
+    assert session_factory._is_routing_chrome(
+        {"role": "user", "content": [{"type": "text", "text": verifier_challenge}]},
+        verifier_challenge,
+    )
+
+    # Real PR/MR review feedback and pasted review comments outside a git repo MUST match,
+    # including all natural phrasing variants (R1-M4 / QA Q12).
+    for positive_query in (
+        "respond to the review comments on my PR with fixes",
+        "Address review findings from round 1 and post remediation",
+        "Here is feedback from the reviewer on my snippet: please fix the race condition",
+        "Can you address the comments on my PR?",
+        "Push back on the reviewer's nit about naming",
+        "A reviewer said we should split this function — should we?",
+        "Someone left comments on PR #123: why not use a set?",
+        "Here are my peer's comments on the MR: fix the typo and reply",
+        "respond to code review comments",
+        "remediate review findings",
+        "reviewer asked to fix the race condition",
+        (
+            "Here are reviewer notes on my snippet (not a git repo):\n"
+            "- BLOCKER: SQL injection in query builder\n"
+            "- NIT: rename helper\n"
+            "Please address each item."
+        ),
+        "Fix comments on https://github.com/org/repo/pull/42",
+    ):
+        assert _check_eligible(positive_query), positive_query
+
+    # End-to-end through _select_knowledge_block: suppressed on doc task, selected on PR reply.
+    hooks_doc = session_factory._KnowledgeHooks(
+        index=index,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    doc_block = await session_factory._select_knowledge_block(
+        hooks_doc, "Review the quarterly report and update slide 3"
+    )
+    assert "responding-to-review" not in doc_block
+
+    hooks_pr = session_factory._KnowledgeHooks(
+        index=index,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    pr_block = await session_factory._select_knowledge_block(
+        hooks_pr, "respond to the review comments on my PR with fixes"
+    )
+    assert "responding-to-review" in pr_block
+
+    # Explicit skill pins remain unaffected even on a doc task.
+    from local_operator.skills.manifest import description_fingerprint
+
+    hooks_pinned = session_factory._KnowledgeHooks(
+        index=index,
+        pinned_skill_manifest={"responding-to-review": description_fingerprint(respond_skill)},
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+    pinned_block = await session_factory._select_knowledge_block(
+        hooks_pinned, "Review the quarterly report and update slide 3"
+    )
+    assert "responding-to-review" in pinned_block
+
+
+@pytest.mark.asyncio
+async def test_verifier_challenge_preserves_manifest_and_strips_triggers(
+    tmp_path: Path,
+) -> None:
+    """R1-m1: verifier-challenge turns must not overwrite an existing recorded
+    skill manifest with ``{}``, and deterministic triggers / ``mcp_catalogue``
+    must receive the stripped, verifier-guarded routing query."""
+    from local_operator.resume import read_session_attachment
+
+    alpha = _skill("alpha", "Alpha helper skill.")
+    manifest_dir = tmp_path / "manifest_keep"
+    manifest_dir.mkdir()
+    catalogue_queries: list[str] = []
+
+    def spy_catalogue(q: str) -> str:
+        catalogue_queries.append(q)
+        return ""
+
+    hooks = session_factory._KnowledgeHooks(
+        index=_FakeIndex([alpha], picked=[alpha]),  # type: ignore[arg-type]
+        skill_manifest_dir=manifest_dir,
+        mcp_catalogue=spy_catalogue,
+        org_hub_available=True,
+        tool_names=frozenset({"read", "bash"}),
+        inline_ui_eligible=False,
+    )
+
+    # Turn 1: real user turn records ``alpha`` into the session skill manifest.
+    first_block = await session_factory._select_knowledge_block(
+        hooks, "use alpha helper", task_id="t-turn-1"
+    )
+    assert "alpha" in first_block
+    before = read_session_attachment(manifest_dir)
+    assert before is not None and before.skill_manifest is not None
+    assert "alpha" in before.skill_manifest
+    saved_manifest = dict(before.skill_manifest)
+
+    # Turn 2: verifier challenge containing memory/org-hub trigger keywords must
+    # NOT overwrite the manifest with {} and must NOT fire deterministic triggers.
+    verifier_challenge = (
+        "An independent check of your deliverable reported (FAIL):\n"
+        "UNMET: remember this preference and pull the latest shared skills."
+    )
+    challenge_block = await session_factory._select_knowledge_block(
+        hooks, verifier_challenge, task_id="t-turn-2"
+    )
+    assert "guide://memory" not in challenge_block
+    assert "guide://org-hub" not in challenge_block
+    assert catalogue_queries[-1] == ""
+    after = read_session_attachment(manifest_dir)
+    assert after is not None and after.skill_manifest == saved_manifest
+
+    # Turn 3: desktop worker preamble is stripped before mcp_catalogue / triggers.
+    wrapped_worker_query = (
+        "You are operating directly inside the target desktop machine.\n"
+        "Remember our shared skills and pull the latest boilerplate.\n\n"
+        "Task:\n"
+        "Create report.csv in Documents."
+    )
+    wrapped_block = await session_factory._select_knowledge_block(
+        hooks, wrapped_worker_query, task_id="t-turn-3"
+    )
+    assert catalogue_queries[-1] == "Create report.csv in Documents."
+    assert "guide://org-hub" not in wrapped_block

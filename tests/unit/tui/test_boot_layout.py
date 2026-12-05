@@ -75,7 +75,7 @@ from local_operator.tui.widgets.welcome import (
     WelcomeView,
     app_version,
 )
-from tests.unit.tui.conftest import caret_cells, composer_cells
+from tests.unit.tui.conftest import await_session_boot, caret_cells, composer_cells
 
 TCSS = Path(__file__).parent.parent.parent.parent / "local_operator" / "tui" / "local_operator.tcss"
 
@@ -159,6 +159,56 @@ class FakeSession:
 
             store = self._variables = VariableStore(cwd="/tmp", env={})
         return store
+
+    # -- operator -> subagent composer family (docs/SUBAGENT_COMPOSER.md §3) --
+    # ``SessionProtocol`` declares these five on BOTH session kinds, so a double
+    # without them no longer types as a session at all: every boot against it
+    # becomes a pyright error, which is the drift the declaration exists to
+    # catch. Mirror the owner (``Session._child_comms``) rather than invent an
+    # ack: delegate to ``_subagent_comms`` when a test installed one, otherwise
+    # refuse with ``unknown_job`` exactly as a session that never delegated does.
+
+    def _child_comms(self) -> Any:
+        from local_operator.session.errors import ChildInputRefused
+
+        comms = getattr(self, "_subagent_comms", None)
+        if comms is None or not callable(getattr(comms, "operator_input", None)):
+            raise ChildInputRefused("unknown_job", job_id="")
+        return comms
+
+    async def child_input(
+        self,
+        job_id: str,
+        message: Any,
+        *,
+        delivery: str | None = None,
+        resume: bool = False,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_input(
+            job_id, message, delivery=delivery, resume=resume, model=model
+        )
+
+    async def child_set_model(
+        self,
+        job_id: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        effort: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._child_comms().operator_set_model(
+            job_id, provider=provider, model_id=model_id, effort=effort
+        )
+
+    async def child_recall(self, job_id: str, command_id: str) -> bool:
+        return bool(self._child_comms().recall_steer(job_id, command_id))
+
+    async def child_pause(self, job_id: str, *, reason: str = "") -> dict[str, Any]:
+        return await self._child_comms().operator_pause(job_id, reason=reason)
+
+    async def child_status(self, job_id: str) -> dict[str, Any]:
+        return self._child_comms().child_status(job_id)
 
     async def variables_op(
         self, action: str, key: str = "", value: str = "", value_type: str = ""
@@ -784,133 +834,120 @@ BOOT_NOTICE_WIDTHS = (86, 90, 100, 110, 120, 160)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal_width", (*BOOT_NOTICE_WIDTHS, 190, 240))
-@pytest.mark.parametrize("sidebar_open", (False, True))
-async def test_a_notice_under_the_splash_sits_on_the_card_not_the_spine(
-    terminal_width: int,
-    sidebar_open: bool,
-) -> None:
+async def test_a_notice_under_the_splash_sits_on_the_card_not_the_spine() -> None:
     """A boot notice shares the card's COLUMN, and keeps one left edge in it.
 
-    Two separate claims, both of which were once wrong at some width.
-
-    The BLOCK joins the centred composition: left at `1fr` it drew flush against
-    the terminal's left edge while the splash and the card sat centred. So it
-    takes the card's width and the card's exact `x` — asserted here at six
-    widths rather than one, because the offset that places it used to be
-    computed against a different box than the card's own and drifted a cell at
-    four of them.
-
-    The composition is scoped to the LANE, and a docked sidebar narrows it. Where
-    the lane has no room for a card — a 33-cell drawer leaves 65 of 100 columns —
-    the panel is the full-width bar of its lane and there is no card column to
-    share: the notice is a spine block, the same degradation a terminal too narrow
-    for a card already gets. Both regimes are asserted here; what is never allowed
-    in either is a block wider than the screen it is drawn on.
-
-    The TEXT inside it is left-aligned on the hanging indent, NOT centred. Rows
-    centred on their own widths made the ink's left edge a function of sentence
-    length — a stack of three notices drew four ragged edges, the same "diamond"
-    `welcome.py::_center_blocks` rejected for the splash above it. One column,
-    landing on the composer's own text column below.
+    Sweeps all ``(*BOOT_NOTICE_WIDTHS, 190, 240) × (False, True)`` states inside
+    one mounted ``OperatorApp`` via ``pilot.resize_terminal`` +
+    ``_set_sidebar_open`` (starting from a cold boot at the narrowest width)
+    instead of booting 16 separate apps.
     """
+    widths = (*BOOT_NOTICE_WIDTHS, 190, 240)
     app = _make_app()
-    async with app.run_test(size=(terminal_width, 36)) as pilot:
+    async with app.run_test(size=(widths[0], 36)) as pilot:
         await pilot.pause()
         await _settle(pilot)
-        app._set_sidebar_open(sidebar_open)
         app._system_notice("MCP cloudflare failed: needs authorization", "error")
         await _settle(pilot)
-        card = app.query_one("#input-shell").region
-        notice = app.query_one(NoticeBlock).region
-        # The clamp resolves in the LANE the dock is laid out in, docked or not.
-        lane = _lane_width(app, terminal_width)
-        assert card.width == _panel_width_in(lane), (terminal_width, lane, card.width)
-        if app.screen.has_class(BOOT_CARD_CLASS):
-            assert notice.width == card.width, (notice.width, card.width)
-            # The BLOCK shares the card's column, not only its width.
-            assert notice.x == card.x, (terminal_width, notice.x, card.x)
-        else:
-            # No card at this lane: the notice is back on the spine, and the one
-            # thing that must hold there is that it is drawn on the screen at all
-            # (it is `1fr` of the transcript's content box, so nothing else can
-            # make it overflow — but the base of this test measured 73 cells of
-            # block at x=35 on a 100-cell terminal, right edge 108).
-            assert notice.x + notice.width <= terminal_width, (notice, terminal_width)
-        # The narrow drawer intentionally covers the transcript, not the dock.
-        # Assert its geometry above, but do not mistake occlusion for alignment.
-        if app.query_one("#session-workspace").has_class("sidebar-overlay"):
-            return
-        # And its text starts on ONE column: the glyph field's width in from the
-        # block's own left edge, exactly as a spine notice does.
-        line = _rows(app)[notice.y]
-        span = line[notice.x : notice.x + notice.width]
-        left = len(span) - len(span.lstrip())
-        assert left == SPINE_INDENT, (terminal_width, left, span)
+        for sidebar_open in (False, True):
+            app._set_sidebar_open(sidebar_open)
+            for terminal_width in widths:
+                if app.size.width != terminal_width:
+                    await pilot.resize_terminal(terminal_width, 36)
+                await _settle(pilot)
+                assert app.size.width == terminal_width
+                card = app.query_one("#input-shell").region
+                notice = app.query_one(NoticeBlock).region
+                # The clamp resolves in the LANE the dock is laid out in, docked or not.
+                lane = _lane_width(app, terminal_width)
+                assert card.width == _panel_width_in(lane), (
+                    terminal_width,
+                    sidebar_open,
+                    lane,
+                    card.width,
+                )
+                if app.screen.has_class(BOOT_CARD_CLASS):
+                    assert notice.width == card.width, (
+                        terminal_width,
+                        sidebar_open,
+                        notice.width,
+                        card.width,
+                    )
+                    # The BLOCK shares the card's column, not only its width.
+                    assert notice.x == card.x, (terminal_width, sidebar_open, notice.x, card.x)
+                else:
+                    # No card at this lane: the notice is back on the spine, and the one
+                    # thing that must hold there is that it is drawn on the screen at all.
+                    assert notice.x + notice.width <= terminal_width, (
+                        sidebar_open,
+                        notice,
+                        terminal_width,
+                    )
+                # The narrow drawer intentionally covers the transcript, not the dock.
+                # Assert its geometry above, but do not mistake occlusion for alignment.
+                if app.query_one("#session-workspace").has_class("sidebar-overlay"):
+                    continue
+                # And its text starts on ONE column: the glyph field's width in from the
+                # block's own left edge, exactly as a spine notice does.
+                line = _rows(app)[notice.y]
+                span = line[notice.x : notice.x + notice.width]
+                left = len(span) - len(span.lstrip())
+                assert left == SPINE_INDENT, (terminal_width, sidebar_open, left, span)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal_width", (*BOOT_NOTICE_WIDTHS, 190, 240))
-@pytest.mark.parametrize("sidebar_open", (False, True))
-async def test_a_boot_notice_starts_on_the_composers_own_text_column(
-    terminal_width: int,
-    sidebar_open: bool,
-) -> None:
+async def test_a_boot_notice_starts_on_the_composers_own_text_column() -> None:
     """The notice's sentence begins where the user's typing begins.
 
-    This is the invariant that makes the notice read as part of the composition
-    rather than as a stray fragment above it, and nothing pinned it before: the
-    block's placement and the composer's placement are computed in different
-    places (`_sync_boot_column_width` against the card, the composer by the
-    stylesheet), so they can drift apart without either looking wrong alone.
-
-    Scoped to the CARDED lane, which is where the claim has meaning: the card's
-    own column and the composer's text column are the same column by
-    construction. With the card withheld — a docked sidebar leaves 65 of 100
-    columns, under the 75-cell floor the card would need — the notice is a spine
-    block, and a spine block's indent sits one cell right of the composer's text
-    column. That difference is pre-existing and the app's narrow-terminal shape
-    (measured on the base at 70, 80 and 84 columns with no sidebar: sentence at
-    6, composer text at 5), so it is asserted as "stays on the screen" rather
-    than as column equality.
-
-    Measured against the editor's CONTENT box rather than `chevron.x + 2`: the
-    editor carries its own one-cell left padding, so the chevron-relative form
-    is off by one and would pin the wrong column.
+    Sweeps all ``(*BOOT_NOTICE_WIDTHS, 190, 240) × (False, True)`` states inside
+    one mounted ``OperatorApp`` via ``pilot.resize_terminal`` +
+    ``_set_sidebar_open`` instead of 16 separate cold boots.
     """
+    widths = (*BOOT_NOTICE_WIDTHS, 190, 240)
     app = _make_app()
-    async with app.run_test(size=(terminal_width, 36)) as pilot:
+    async with app.run_test(size=(widths[0], 36)) as pilot:
         await pilot.pause()
         await _settle(pilot)
-        app._set_sidebar_open(sidebar_open)
         app._system_notice(
             "this session is running 0.51.0@ad6db35 \u2192 0.51.5@ad6db35 \u2014 it will "
             "switch to the new version when it is next idle.",
             "note",
         )
         await _settle(pilot)
-        notice = app.query_one(NoticeBlock).region
-        sentence_x = notice.x + NoticeBlock.GLYPH_COLS
-        if not app.screen.has_class(BOOT_CARD_CLASS):
-            assert notice.x + notice.width <= terminal_width, (notice, terminal_width)
-            return
-        composer_text_x = app.query_one(Editor).content_region.x
-        assert sentence_x == composer_text_x, (
-            terminal_width,
-            sentence_x,
-            composer_text_x,
-        )
-        if app.query_one("#session-workspace").has_class("sidebar-overlay"):
-            return
-        # Every wrapped continuation lands on that same column — the property a
-        # per-row centre destroyed, where a 4-word orphan floated 34 cells right
-        # of its own first row at 160 columns.
-        rows = _rows(app)
-        for row_index in range(notice.y + 1, notice.y + notice.height):
-            span = rows[row_index][notice.x : notice.x + notice.width]
-            if not span.strip():
-                continue
-            assert notice.x + (len(span) - len(span.lstrip())) == sentence_x, span
+        for sidebar_open in (False, True):
+            app._set_sidebar_open(sidebar_open)
+            for terminal_width in widths:
+                if app.size.width != terminal_width:
+                    await pilot.resize_terminal(terminal_width, 36)
+                await _settle(pilot)
+                assert app.size.width == terminal_width
+                notice = app.query_one(NoticeBlock).region
+                sentence_x = notice.x + NoticeBlock.GLYPH_COLS
+                if not app.screen.has_class(BOOT_CARD_CLASS):
+                    assert notice.x + notice.width <= terminal_width, (
+                        sidebar_open,
+                        notice,
+                        terminal_width,
+                    )
+                    continue
+                composer_text_x = app.query_one(Editor).content_region.x
+                assert sentence_x == composer_text_x, (
+                    terminal_width,
+                    sidebar_open,
+                    sentence_x,
+                    composer_text_x,
+                )
+                if app.query_one("#session-workspace").has_class("sidebar-overlay"):
+                    continue
+                # Every wrapped continuation lands on that same column — the property a
+                # per-row centre destroyed, where a 4-word orphan floated 34 cells right
+                # of its own first row at 160 columns.
+                rows = _rows(app)
+                for row_index in range(notice.y + 1, notice.y + notice.height):
+                    span = rows[row_index][notice.x : notice.x + notice.width]
+                    if not span.strip():
+                        continue
+                    assert notice.x + (len(span) - len(span.lstrip())) == sentence_x, span
 
 
 @pytest.mark.asyncio
@@ -985,102 +1022,105 @@ async def test_boot_notice_tracks_sidebar_toggles_and_resizes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", ((100, 30), (160, 40)))
 @pytest.mark.parametrize("conversation_started", (False, True))
-@pytest.mark.parametrize("sidebar_open", (False, True))
 async def test_the_docked_composer_band_is_measured_against_its_lane(
-    size: tuple[int, int],
     conversation_started: bool,
-    sidebar_open: bool,
 ) -> None:
     """The band's box is the width the shell HAS, docked or not, cold or live.
 
-    The defect this pins, measured on the base at 100x30 with the drawer docked on
-    an EMPTY session: `#input-dock` resized (98 -> 65) while `#input-shell` did
-    not, so the shell stayed 75 cells wide at x=34 — right edge 109 on a 100-cell
-    terminal — and `#status-band`, which is the shell's own child, inherited the
-    same phantom box: region `[35, 26, 73, 2]`, a 72-cell box where 62 remained.
-    The row was painted clipped at the screen edge with no ellipsis, on the one
-    row the reconnection sentence lives on.
-
-    Root cause, and why the numbers are asserted rather than the ink: the app
-    decided the boot card from the TERMINAL's width while the sheet resolved the
-    clamp against the DOCK's content box, and `min-width: 75` is an absolute floor.
-    A docked drawer therefore made the two disagree by 33 cells, and nothing
-    text-only could see it — the band still produced a perfectly good row for the
-    box it believed it had.
-
-    Both conversation states are asserted against ONE expression, which is the
-    second half of the defect: a harness that measures the band on an empty
-    session used to read a 72-cell box where a seeded one read 62 (the drawer
-    leaves the same 65-cell lane either way).
+    Sweeps sizes ``((100, 30), (160, 40)) × sidebar_open (False, True)`` inside
+    one app per conversation state via ``pilot.resize_terminal`` +
+    ``_set_sidebar_open`` (8 boots -> 2 boots).
     """
-    terminal_width, _height = size
     app = _make_app()
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
         await _settle(pilot)
         if conversation_started:
             app._append_block(UserBlock("hello"))
             await _settle(pilot)
-        app._set_sidebar_open(sidebar_open)
-        await _settle(pilot)
+        for size in ((100, 30), (160, 40)):
+            terminal_width, _height = size
+            if (app.size.width, app.size.height) != size:
+                await pilot.resize_terminal(*size)
+                await _settle(pilot)
+            assert (app.size.width, app.size.height) == size
+            for sidebar_open in (False, True):
+                app._set_sidebar_open(sidebar_open)
+                await _settle(pilot)
 
-        dock = app.query_one("#input-dock").region
-        shell = app.query_one("#input-shell").region
-        band_widget = app.query_one("#status-band")
-        band = band_widget.region
+                dock = app.query_one("#input-dock").region
+                shell = app.query_one("#input-shell").region
+                band_widget = app.query_one("#status-band")
+                band = band_widget.region
 
-        # The lane the app measured IS the lane the dock got, and — while the boot
-        # card is up — the clamp resolves inside it. That agreement is the fix:
-        # the two disagreed on the base whenever a drawer was docked.
-        lane = _lane_width(app, terminal_width)
-        assert lane == dock.width, (lane, dock.width)
-        if app.screen.has_class(BOOT_CARD_CLASS):
-            assert shell.width == _panel_width_in(lane), (shell.width, lane)
-        else:
-            assert shell.width == lane, (
-                "no card: the panel is the full width of its lane",
-                shell.width,
-                lane,
-            )
+                # The lane the app measured IS the lane the dock got, and —
+                # while the boot card is up — the clamp resolves inside it.
+                lane = _lane_width(app, terminal_width)
+                assert lane == dock.width, (size, sidebar_open, lane, dock.width)
+                if app.screen.has_class(BOOT_CARD_CLASS):
+                    assert shell.width == _panel_width_in(lane), (
+                        size,
+                        sidebar_open,
+                        shell.width,
+                        lane,
+                    )
+                else:
+                    assert shell.width == lane, (
+                        "no card: the panel is the full width of its lane",
+                        size,
+                        sidebar_open,
+                        shell.width,
+                        lane,
+                    )
 
-        # The shell never leaves its own lane, in either direction.
-        assert shell.x >= dock.x, (shell, dock)
-        assert shell.x + shell.width <= dock.x + dock.width, (shell, dock)
+                # The shell never leaves its own lane, in either direction.
+                assert shell.x >= dock.x, (size, sidebar_open, shell, dock)
+                assert shell.x + shell.width <= dock.x + dock.width, (
+                    size,
+                    sidebar_open,
+                    shell,
+                    dock,
+                )
 
-        # The band is the shell's child, one cell of `#input-shell {padding: 1}`
-        # in from each edge, and one more cell of its own right padding. Its
-        # region is what the fit ladder measured against; its content box is the
-        # width the row is drawn in — 62 on the docked 100x30 frame, the number
-        # the base reported as 72.
-        assert band.width == shell.width - 2, (band, shell)
-        assert band_widget.content_region.width == shell.width - 3, (
-            band_widget.content_region,
-            shell,
-        )
-        assert band.x + band.width <= terminal_width, (band, terminal_width)
+                # The band is the shell's child, one cell of `#input-shell {padding: 1}`
+                # in from each edge, and one more cell of its own right padding.
+                assert band.width == shell.width - 2, (size, sidebar_open, band, shell)
+                assert band_widget.content_region.width == shell.width - 3, (
+                    size,
+                    sidebar_open,
+                    band_widget.content_region,
+                    shell,
+                )
+                assert band.x + band.width <= terminal_width, (
+                    size,
+                    sidebar_open,
+                    band,
+                    terminal_width,
+                )
 
-        # And the row the band holds LANDS IN ITS LANE, which is the sufficient
-        # form of the claim this geometry exists to make, and the one the symptom
-        # needs: the band right-aligns the name's ink to the right edge of the box
-        # it was fitted to, so a box that runs past the LANE edge is cropped
-        # mid-word by the compositor — on the base, `... retry    Fix sidebar
-        # reconnec…` fitted to a 72-cell box at x=35 could only land 65 of its
-        # cells, and the painted row read `... retry    Fix sidebar  ` with no
-        # ellipsis anywhere. The bound is the LANE and not the screen edge on
-        # purpose (QA round 1, Q1): with the drawer docked on the right, every
-        # cell of that row was inside the 100-cell terminal — `content.x + held <=
-        # terminal_width` is SATISFIED by a row that is already cropped — because
-        # the crop happens at the main lane, not at the screen.
-        status = app._status
-        assert status is not None
-        held = cell_len(status.render_text(band_widget.content_region.width).plain.rstrip())
-        assert band_widget.content_region.x + held <= dock.x + dock.width, (
-            band_widget.content_region,
-            held,
-            dock,
-        )
+                # And the row the band holds LANDS IN ITS LANE, which is the sufficient
+                # form of the claim this geometry exists to make, and the one the symptom
+                # needs: the band right-aligns the name's ink to the right edge of the box
+                # it was fitted to, so a box that runs past the LANE edge is cropped
+                # mid-word by the compositor — on the base, `... retry    Fix sidebar
+                # reconnec…` fitted to a 72-cell box at x=35 could only land 65 of its
+                # cells, and the painted row read `... retry    Fix sidebar  ` with no
+                # ellipsis anywhere. The bound is the LANE and not the screen edge on
+                # purpose (QA round 1, Q1): with the drawer docked on the right, every
+                # cell of that row was inside the 100-cell terminal — `content.x + held <=
+                # terminal_width` is SATISFIED by a row that is already cropped — because
+                # the crop happens at the main lane, not at the screen.
+                status = app._status
+                assert status is not None
+                held = cell_len(status.render_text(band_widget.content_region.width).plain.rstrip())
+                assert band_widget.content_region.x + held <= dock.x + dock.width, (
+                    size,
+                    sidebar_open,
+                    band_widget.content_region,
+                    held,
+                    dock,
+                )
 
 
 @pytest.mark.asyncio
@@ -1230,25 +1270,28 @@ async def test_more_terminal_height_never_removes_welcome_content() -> None:
     and read the composited frame: once a section appears, it never disappears.
     """
     previous: frozenset[str] = frozenset()
-    for height in range(14, 34):
-        app = _make_app()
-        async with app.run_test(size=(80, height)) as pilot:
-            await pilot.pause()
+    app = _make_app()
+    async with app.run_test(size=(80, 14)) as pilot:
+        await pilot.pause()
+        for height in range(14, 34):
+            if app.size.height != height:
+                await pilot.resize_terminal(80, height)
             await _settle(pilot)
+            assert app.size.height == height
             frame = "\n".join(_rows(app))
-        current = frozenset(
-            name
-            for name, visible in (
-                ("keys", "/help" in frame),
-                ("tip", TIPS[0] in frame),
-                ("version", "v0." in frame),
-                ("wordmark", WORDMARK_SPACED in frame),
-                ("mark", LOGO_MARK[0] in frame),
+            current = frozenset(
+                name
+                for name, visible in (
+                    ("keys", "/help" in frame),
+                    ("tip", TIPS[0] in frame),
+                    ("version", "v0." in frame),
+                    ("wordmark", WORDMARK_SPACED in frame),
+                    ("mark", LOGO_MARK[0] in frame),
+                )
+                if visible
             )
-            if visible
-        )
-        assert previous <= current, (height, previous - current, previous, current)
-        previous = current
+            assert previous <= current, (height, previous - current, previous, current)
+            previous = current
 
 
 @pytest.mark.asyncio
@@ -1569,6 +1612,7 @@ async def test_the_boot_composer_draws_its_caret_beside_the_placeholder() -> Non
     app = _make_app()
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
+        await await_session_boot(app)
         await _settle(pilot)
         app.query_one(Editor).focus()
         await pilot.pause()
@@ -1613,6 +1657,7 @@ async def test_the_caret_appears_solid_as_soon_as_the_buffer_has_content() -> No
     app = _make_app()
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
+        await await_session_boot(app)
         await _settle(pilot)
         app.query_one(Editor).focus()
         await pilot.pause()
@@ -1647,6 +1692,11 @@ async def test_the_splash_holds_completely_still_under_the_animation_gate() -> N
     app = _make_app()
     async with app.run_test(size=(100, 30)) as pilot:
         await pilot.pause()
+        await await_session_boot(app)
+        # Flush WelcomeView's periodic model poll once session boot finishes so
+        # `before` captures the settled `test/model` label rather than racing
+        # the initial `connecting…` poll tick during the 2 s stillness window.
+        app.query_one(WelcomeView)._poll()
         await _settle(pilot)
         app.query_one(Editor).focus()
         await pilot.pause()

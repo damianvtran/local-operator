@@ -130,13 +130,32 @@ def test_gitlab_is_confirmed_by_the_shape_alone():
 
 def test_detect_and_link_forges_say_why():
     for url in (
-        "https://codeberg.org/o/r/pulls/1",
         "https://bitbucket.org/o/r/pull-requests/1",
         "https://dev.azure.com/o/p/_git/r/pullrequest/1",
         "https://g.example.com/c/p/+/1",
     ):
         ref = parse_url(url, EMPTY_CONTEXT)
         assert ref is not None and ref.full is False and ref.reason
+
+
+def test_gitea_confirmed_hosts_are_full_and_unconfirmed_hosts_stay_link_only():
+    for url in (
+        "https://gitea.com/o/r/pulls/1",
+        "https://codeberg.org/forgejo/forgejo/pulls/42",
+    ):
+        ref = parse_url(url, EMPTY_CONTEXT)
+        assert ref is not None and ref.forge == "gitea" and ref.full is True
+
+    from_tea = parse_url("https://git.example.com/acme/api/pulls/12", GHE)
+    via_remote = HostContext(remotes=(Remote("origin", "git.corp.io", "acme/api"),))
+    from_remote = parse_url("https://git.corp.io/acme/api/pulls/12", via_remote)
+    assert from_tea is not None and from_tea.full is True
+    assert from_remote is not None and from_remote.full is True
+
+    unconfirmed = parse_url("https://random.example.net/o/r/pulls/5", EMPTY_CONTEXT)
+    assert unconfirmed is not None and unconfirmed.forge == "gitea" and unconfirmed.full is False
+    assert "tea CLI is logged into" in (unconfirmed.reason or "")
+    assert "gh CLI" not in (unconfirmed.reason or "")
 
 
 def test_qualified_refs_split_by_notation():
@@ -226,8 +245,15 @@ def test_host_context_reads_this_machines_logins(tmp_path):
         "hosts:\n    gitlab.com:\n        token: secret-do-not-read\n        api_protocol: https\n",
         encoding="utf-8",
     )
+    (tmp_path / ".config" / "tea").mkdir(parents=True)
+    (tmp_path / ".config" / "tea" / "config.yml").write_text(
+        "logins:\n  - name: corp\n    url: https://git.corp.example\n"
+        "    token: secret-do-not-read\n",
+        encoding="utf-8",
+    )
     context = load_host_context(None, home=tmp_path)
     assert context.github_hosts == frozenset({"github.com"})
     assert context.gitlab_hosts == frozenset({"gitlab.com"})
+    assert context.gitea_hosts == frozenset({"git.corp.example"})
     # The token VALUES are never materialised: only names are read.
     assert "secret-do-not-read" not in repr(context)

@@ -254,6 +254,7 @@ _KEY_SAVE = "enter"  # i18n: ignore key name
 _KEY_CANCEL = "esc"  # i18n: ignore key name
 _KEY_BROWSE = "↑↓"  # i18n: ignore key glyphs
 _KEY_COMPLETE = "tab"  # i18n: ignore key name
+_VPN_DISCOVER = "lop vpn discover"  # i18n: ignore CLI command
 
 
 def _paint(text: str, *, source_locale: str | None = None) -> str:
@@ -636,7 +637,18 @@ def _paint_team_facts_lines(
 #: trades the band's blank top row for a second line of help and may GROW the
 #: band to :data:`_DETAIL_WRAP_MAX_ROWS` rows (taken from the list), so a
 #: sentence needing more than that still falls to the marked cut.
-_WRAPPED_HELP_KEYS: frozenset[str] = frozenset({"update.keep_generations"})
+#: ``session.runtime_memory.*`` (UX round 1 on #4519, U4): the limit's
+#: guarantee is its LAST clause ("a value below 1024, or 0, is ignored and the
+#: default applies" — what keeps a units typo from becoming a fleet kill), and
+#: the switch's is too ("the TUI window you are working in is never ended");
+#: the one-row band cut both at 100 and 150 columns.
+_WRAPPED_HELP_KEYS: frozenset[str] = frozenset(
+    {
+        "update.keep_generations",
+        "session.runtime_memory.enabled",
+        "session.runtime_memory.limit_mb",
+    }
+)
 
 #: Most rows the detail band may grow to for a :data:`_WRAPPED_HELP_KEYS` row.
 #: QA round 2, Q1 (PR #4135): two rows were not enough — the fr keep help (196
@@ -1651,6 +1663,23 @@ class SettingsView(Vertical):
         self._model_catalogue = list(model_catalogue)
         self._repaint()
 
+    def set_teams(self, teams: Sequence[tuple[str, str, str]]) -> None:
+        """Replace ONLY the team rows and repaint.
+
+        Why a narrow setter rather than calling :meth:`load` again: team rows
+        are handed over already resolved to display strings (member count,
+        alias label, "no description" fallback), so a live language switch
+        must re-hand them or the Teams pane keeps the old language (PR #4508
+        R1/Q1). ``load`` would also replace agents, provider state and both
+        catalogues, which means re-resolving the credential store and model
+        catalogue on every language change for rows that do not need it —
+        agent facts are rendered at paint time, so they already follow the
+        locale. Cursor, pane and expansion state are untouched; ``_repaint``
+        clamps the selection exactly as it does for any other rebuild.
+        """
+        self._teams = list(teams)
+        self._repaint()
+
     # -- rows ---------------------------------------------------------------
     def _rows_key(self) -> tuple[Any, ...] | None:
         """Everything :meth:`_build_rows` reads, as one comparable value.
@@ -1797,12 +1826,13 @@ class SettingsView(Vertical):
                     # synthesised rather than registered (see `_choices_for`).
                     for choice in _choices_for(setting):
                         rows.append(_Row(kind="choice", setting=setting, choice=choice))
-                        if setting.key == "language" and getattr(choice, "description", ""):
-                            # The Urdu capability note is longer than the
-                            # narrowest list, and single-line fitting turned
-                            # it into "Terminal: best ef…" — dropping the
-                            # caveat. Unselectable rows keep one line per
-                            # index while showing the whole sentence.
+                        if _description_needs_its_own_rows(setting, choice):
+                            # The language row's Urdu capability note and the
+                            # auto mode's exemption are longer than their slot,
+                            # and single-line fitting turned the first into
+                            # "Terminal: best ef…" — dropping the caveat.
+                            # Unselectable rows keep one line per index while
+                            # showing the whole sentence.
                             rows.extend(_note_rows(choice.description, self._list_width()))
         return rows
 
@@ -2878,7 +2908,11 @@ class SettingsView(Vertical):
         normalized = (
             keymap_mod.normalize_desktop_key(key, action_id=capture.setting_key)
             if scope == "desktop"
-            else keymap_mod.normalize_key(key)
+            else (
+                keymap_mod.normalize_composer_key(key)
+                if scope == "composer"
+                else keymap_mod.normalize_key(key)
+            )
         )
         self._capture = capture._replace(key=normalized, refused="")
         self._repaint()
@@ -4502,11 +4536,14 @@ class SettingsView(Vertical):
                 # see the difference between "I chose this" and "this is what
                 # it came with" before touching anything.
                 line.append(_t(_x.settings_view_default_marker()), style=dim)
-            if row.choice.description and row.setting.key != "language":
+            if row.choice.description and not _description_needs_its_own_rows(
+                row.setting, row.choice
+            ):
                 line.append(f"  {_paint(row.choice.description, source_locale='en')}", style=faint)
-            # The language row's note is painted by `_note_rows` above it,
-            # wrapped whole; repeating it here is the truncated copy the
-            # expansion exists to stop showing.
+            # A description painted by `_note_rows` above it is shown whole,
+            # wrapped; repeating it here is the truncated copy the expansion
+            # exists to stop showing (the language row's rule, now shared with
+            # the auto mode's exemption).
             return line
 
         if row.kind == "chain" and row.chain is not None:
@@ -4623,13 +4660,19 @@ class SettingsView(Vertical):
                 else:
                     line.append(_t(_x.settings_view_press_key()), style=accent)
                 return line
-            # `display_key`, not `format_key_display`: a desktop value maps its
-            # platform tokens for display in its OWN scope (primary reads
-            # cmd/ctrl), where the app vocabulary would show it verbatim.
-            line.append(
-                keymap_mod.display_key(str(value), scope=setting.hotkey_scope or "app"),
-                style=value_style,
-            )
+            # An unbound hotkey (the composer-scope send rows ship unbound)
+            # has an empty value: paint the page's "nothing to show" glyph
+            # in dim ink rather than a blank cell, which reads as an unset
+            # row the user has broken or never opened (D4). The empty string
+            # is the omission encoding of unbound, so it is the only case
+            # that paints this.
+            if not str(value):
+                line.append("—", style=dim)
+            else:
+                line.append(
+                    keymap_mod.display_key(str(value), scope=setting.hotkey_scope or "app"),
+                    style=value_style,
+                )
             if selected:
                 # The same cursor-row-only affordance glyph the bool/enum rows
                 # carry, answering "what does `enter` do here?" before the
@@ -5162,6 +5205,9 @@ class SettingsView(Vertical):
             lead: str
             lead_style: Style
             reason: str
+            # Bound on every path so the style line below reads a definite
+            # value; only the pending arm ever sets it True.
+            enhanced_hint = False
             if capture.refused:
                 # A refusal is a report that the press did not land, so it
                 # takes the danger ink: the one thing here that must not read
@@ -5186,6 +5232,19 @@ class SettingsView(Vertical):
                 # something stopped working. So it is named, and the user
                 # presses enter having read it.
                 reason = self._capture_conflict()
+                # A kitty-only chord needs its terminal limit stated where
+                # it is bound, not only in row help the user may never open
+                # (UX round 1, U1): without it a legacy terminal silently
+                # receives plain Enter for the very press that was bound.
+                # Painted as a hint (dim), not a refusal: it warns and
+                # stores, so the error ink would read as a rejection the
+                # capture never made.
+                if keymap_mod.scope_of(capture.setting_key) == "composer" and (
+                    keymap_mod.composer_chord_needs_enhanced_keys(capture.key)
+                ):
+                    need = _t_chrome(_svc.capture_needs_enhanced_keys())
+                    reason = f"{need} — {reason}" if reason else need
+                    enhanced_hint = not self._capture_conflict()
                 contract_text = _t_chrome(
                     _svc.capture_contract_confirm(save_key=_KEY_SAVE, cancel_key=_KEY_CANCEL)
                 )
@@ -5194,18 +5253,22 @@ class SettingsView(Vertical):
                 # column's `press a key…`; carrying both phrasings made a user
                 # check whether the difference was meaningful (design round 1,
                 # D7). The value column keeps the prompt, this line explains
-                # the way out.
-                lead, lead_style, reason = (
-                    _t_chrome(_svc.capture_listening()),
-                    dim + Style(bold=True),
-                    "",
-                )
+                # the way out. On a composer-scope row the lead teaches the
+                # chord grammar instead: a send chord that only works in
+                # kitty terminals must say so where the user binds it, and a
+                # legacy terminal would otherwise receive plain Enter for
+                # the very press the user believed was bound (UX round 1, U1).
+                if keymap_mod.scope_of(capture.setting_key) == "composer":
+                    lead = _t_chrome(_svc.capture_chord_grammar())
+                else:
+                    lead = _t_chrome(_svc.capture_listening())
+                lead_style, reason = dim + Style(bold=True), ""
                 contract_text = _t_chrome(_svc.capture_contract_cancel(cancel_key=_KEY_CANCEL))
 
             width = self._detail_width()
             contract_part = (contract_text, dim, False)
             lead_part = (lead, lead_style, False)
-            reason_style = error if reason else dim
+            reason_style = error if reason and not enhanced_hint else dim
             capture_rungs: list[list[tuple[str, Style, bool]]] = []
             if reason:
                 capture_rungs.append([lead_part, (reason, reason_style, False), contract_part])
@@ -5332,7 +5395,13 @@ class SettingsView(Vertical):
             # unconfirmed `r` — help is already on the collapsed row, and at
             # 80×24 / 100×30 the long form never survived next to it (review
             # round 1, U2 / U3).
-            clause = self._detail_clause(row)
+            vpn_row = row.setting.key in ("vpn.enabled", "vpn.profiles")
+            vpn_gate = (
+                self._gate_clause(row.setting)
+                if vpn_row and self._expanded != row.setting.key
+                else ""
+            )
+            clause = vpn_gate or self._detail_clause(row)
             key_suffix = f"   {row.setting.key}"
             key_style = Style(color=theme_mod.semantic_color("dim"))
             # A STATE clause (`default: N`, `would remove N…`, `inert: …`,
@@ -5442,6 +5511,7 @@ class SettingsView(Vertical):
             #: ``_WRAPPED_HELP_KEYS``, see ``_help_wraps``): render the
             #: explanation across the band's two rows when one cannot hold it.
             wraps_help = _help_wraps(row.setting, bridge_row=bridge_row)
+            vpn_hint = row.setting.key == "vpn.profiles" or bool(vpn_gate)
             base_rungs: list[list[tuple[str, Style, bool]] | None] = []
             if row.setting.hotkey_scope == "desktop":
                 # SENTENCE FIRST on desktop rows. Same shed mechanics, same
@@ -5487,6 +5557,21 @@ class SettingsView(Vertical):
                     None,
                     [help_alone_part],
                 ]
+            elif vpn_hint:
+                # Keep discovery ahead of the existing help, even when an edited
+                # profile row also needs to show what reset would restore. The
+                # command and the inactive-state facts outrank the generic help.
+                hint = technical_display(_VPN_DISCOVER).plain
+                priority = [(hint, key_style, False)]
+                if clause:
+                    priority.append(clause_part)
+                base_rungs = [[*priority, help_part, key_part], [*priority, help_part]]
+                room = width - cell_len(self._join_detail(priority).plain + " · ")
+                if not vpn_gate and room > 0:
+                    base_rungs.append(
+                        [*priority, (_fit_detail_line(help_text, room), help_style, False)]
+                    )
+                base_rungs.append(priority)
             elif clause:
                 base_rungs = [
                     [help_part, clause_part, key_part],
@@ -5573,6 +5658,15 @@ class SettingsView(Vertical):
                 rendered = self._join_detail(rung)
                 if cell_len(rendered.plain) <= width:
                     text.append_text(rendered)
+                    break
+                if rung is rungs[-1] and vpn_hint and clause:
+                    # The longer translations cannot fit command + state in
+                    # one row at 80 cols. Use the existing two-row band, not
+                    # an ellipsis that would hide the effective state.
+                    text.append(_fit_detail_line(rung[0][0], width), style=rung[0][1])
+                    text.append("\n")
+                    text.append(_fit_detail_line(clause, width), style=clause_style)
+                    wrap_rows = 2
                     break
                 if rung is rungs[-1]:
                     # THE LAST RUNG IS CUT, NOT EMITTED WHOLE (design round 1,
@@ -5792,7 +5886,9 @@ class SettingsView(Vertical):
     def _gate_clause(self, setting: Setting) -> str:
         """The state clause for a master switch and for its children.
 
-        The page's one state-dependent sentence about the cleanup policy,
+        VPN uses the supervisor's in-memory profile parsing so an armed switch
+        with only separators/whitespace is still visibly inactive. The cleanup
+        policy's state-dependent sentence comes
         from the SAME dry-run path the CLI uses, so the number here and the
         number ``lop sessions cleanup --dry-run`` prints cannot disagree
         (UX round 1, U1; design D6):
@@ -5811,6 +5907,19 @@ class SettingsView(Vertical):
                 master = settings_io.BY_KEY.get(setting.gated_by)
                 label = master.label if master else str(setting.gated_by)
                 return _t_chrome(_svc.clause_inert(master=label))
+            return ""
+        if setting.key in ("vpn.enabled", "vpn.profiles"):
+            from local_operator.vpn.settings import VpnSettings
+
+            vpn = VpnSettings.from_values(self._manager.get_config().values)
+            if vpn.enabled and not vpn.profile_list():
+                # Paint the registry's live copy, keeping its two localized
+                # facts without replacing the persisted switch or owning its keys.
+                profiles = _paint(settings_io.BY_KEY["vpn.profiles"].label)
+                enabled = settings_io.BY_KEY["vpn.enabled"]
+                off = next(choice for choice in enabled.choices if choice.value is False)
+                inactive = _paint(off.description)
+                return f"{profiles}: 0 · {inactive}"
             return ""
         if setting.key != "session.cleanup.enabled":
             return ""
@@ -7169,6 +7278,24 @@ def _note_rows(text: str, width: int) -> list["_Row"]:
     without ellipsising the caveat away.
     """
     return [_Row(kind="note", text=line) for line in wrap_cells(text, max(1, width - _NOTE_INDENT))]
+
+
+def _description_needs_its_own_rows(
+    setting: settings_io.Setting, choice: settings_io.Choice
+) -> bool:
+    """Whether a choice's description is painted as note rows rather than inline.
+
+    A description that does not fit its row is ellipsised, which is exactly how
+    the language row dropped "Terminal: best ef…" — the caveat, painted as the
+    cut. Both callers here need the whole sentence: the tool-approval mode's
+    auto gloss is 73 cells against a 55-cell slot at 80 columns, and the part
+    that would be cut is the EXEMPTION (which gates still ask a person).
+    """
+    if not getattr(choice, "description", ""):
+        return False
+    if setting.key == "language":
+        return True
+    return setting.key == "tool_approval_mode" and choice.value == "auto"
 
 
 _BOOL_CHOICES: tuple[settings_io.Choice, ...] = _bool_choices()

@@ -1349,15 +1349,26 @@ def _declared_custom_types() -> dict[str, str]:
     the folded set provably could not do for itself.
     """
     import ast
+    import unicodedata
 
     import local_operator
 
     root = Path(local_operator.__file__).parent
     found: dict[str, str] = {}
+    suffixes = ("_MESSAGE_TYPE", "_CUSTOM_TYPE")
     for path in sorted(root.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        # Sound prefilter: matching a top-level `*_MESSAGE_TYPE` / `*_CUSTOM_TYPE`
+        # assignment target requires one of those identifier suffixes in raw/NFKC source.
+        if not any(tok in source for tok in suffixes):
+            if source.isascii():
+                continue
+            normalized = unicodedata.normalize("NFKC", source)
+            if not any(tok in normalized for tok in suffixes):
+                continue
+        tree = ast.parse(source)
         for node in tree.body:
             if not isinstance(node, ast.Assign):
                 continue
@@ -2638,7 +2649,15 @@ async def test_a_resume_catchup_attributes_its_fold_only_when_every_row_agrees(
             {"message": f"check {root}/src and report", "in": "2s"},
             origin="tool" if origin is None else origin,
         )
-    overdue = int(time.time() * 1000) - 60_000
+    # PAST ``COLD_BOOT_DELIVERY_MS`` (190 s), not 60 s (merge-gate fix 2, #4552).
+    # A load whose rows are all at most that overdue is labelled a cold-boot
+    # delivery ("(alarm) Scheduled wake(s) delivered at this start"), on every
+    # load by design (``harness/wake.py``, round 1 R1). This test is about the
+    # RESUME catch-up and keys its woken turn on "(alarm) The session resumed",
+    # so its rows must be genuinely missed while the session was down: at 60 s
+    # the fold was still delivered, under the other header, and the marker
+    # never matched.
+    overdue = int(time.time() * 1000) - 600_000
     legacy = [index for index, origin in enumerate(authors) if origin is None]
 
     def make_overdue(rows: list[dict[str, Any]]) -> None:

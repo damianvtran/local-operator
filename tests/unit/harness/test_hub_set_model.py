@@ -44,11 +44,16 @@ class ModelChild(FakeChild):
         spec = self.fallback or self.model
         return f"{spec.provider}/{spec.model_id}"
 
-    def set_model(self, spec: ModelSpec, *, explicit: bool = False, effort_choice: Any = None):
+    def set_model(
+        self, model: ModelSpec, *, explicit: bool = False, effort_choice: Any = None
+    ) -> None:
         # Mirrors ``Session.set_model(explicit=True)``: an explicit choice
-        # withdraws an active fallback, same pair or not.
-        self.switches.append((spec, explicit, effort_choice))
-        self.model = spec
+        # withdraws an active fallback, same pair or not. The parameter is
+        # named ``model`` like ``SessionProtocol.set_model`` and the base
+        # ``FakeChild.set_model`` it now overrides — a different name is an
+        # incompatible override to pyright, not just a style nit.
+        self.switches.append((model, explicit, effort_choice))
+        self.model = model
         if explicit:
             self.fallback = None
 
@@ -160,10 +165,11 @@ async def test_the_top_session_naming_a_pinned_child_directly_overrides(tmp_path
     assert out[0].error is None and a.model == FABLE
 
 
+@pytest.mark.parametrize("source", ["team", "role_suggestion"])
 @pytest.mark.asyncio
-async def test_a_manager_cannot_override_a_role_pin_even_naming_it(tmp_path):
+async def test_a_manager_cannot_override_a_role_pin_even_naming_it(tmp_path, source):
     comms, _root, _manager, a, _b = incident_tree(tmp_path)
-    comms._records["wa"].model_selection_source = "team"
+    comms._records["wa"].model_selection_source = source
     a.model = OPUS
     out = await comms.set_model(["wa"], model="inherit", effort=None, scope="mgr")
     assert a.model == OPUS and "only the top session" in (out[0].error or "")
@@ -389,6 +395,47 @@ async def test_a_child_cancelled_while_its_manager_is_paused_stays_cancelled(tmp
     comms.attach("manager-2", ModelChild(FABLE), tmp_path / "mgr")  # type: ignore[arg-type]
     await asyncio.sleep(0)
     assert sorted(kwargs["label"] for kwargs in launched[1:]) == ["worker-b"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_wins_while_automatic_resume_validates(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    loop = asyncio.get_running_loop()
+    validating, release = asyncio.Event(), threading.Event()
+    spawned: list[asyncio.Task[None]] = []
+
+    def validate(provider: str, model_id: str) -> ModelSpec:
+        if (provider, model_id) == ("anthropic", "opus-5-5"):
+            loop.call_soon_threadsafe(validating.set)
+            assert release.wait(timeout=5), "the test did not release provider validation"
+        return ModelSpec(provider=provider, model_id=model_id)
+
+    comms, root, _manager, _a, _b = incident_tree(tmp_path)
+    monkeypatch.setattr(
+        root,
+        "_spawn_background",
+        lambda coro: spawned.append(asyncio.create_task(coro)),
+        raising=False,
+    )
+    monkeypatch.setattr("local_operator.mobile.peer_model.validate_peer_selection", validate)
+    comms._records["wa"].model_selector = "anthropic/opus-5-5"
+    assert (await comms.pause("mgr")).outcome == "paused"
+    _settle_paused(comms, ("wa", "wb", "mgr"))
+    launched = _capture_launches(monkeypatch)
+    assert comms.resume("mgr", "carry on")[1] is None
+    root.jobs.add("manager-2")
+    comms.record_launch("manager-2", "manager", agent_role="manager")
+    comms.attach("manager-2", ModelChild(FABLE), tmp_path / "mgr")  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(validating.wait(), timeout=5)
+        assert (await comms.cancel("wa")).outcome == "cancelled"
+    finally:
+        release.set()
+        await asyncio.gather(*spawned)
+    assert [kwargs["label"] for kwargs in launched] == ["manager", "worker-b"]
+    assert comms._records["wa"].outcome == "cancelled"
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,10 @@ which this document cross-references rather than duplicates. For the harness's
 own cost and throughput measurements — a different subject — see
 [`docs/BENCHMARKS.md`](../../BENCHMARKS.md).
 
+**Latest OSWorld 2.1 publications (2026-12):**
+- **82-task descriptive baseline (`local-operator` across 3 models):** [`RESULTS_V21_OFFLINE82_2026_12.md`](RESULTS_V21_OFFLINE82_2026_12.md)
+- **Stratified 20-task same-model matched pilot (`local-operator` vs. Claude Code & Codex CLI + PR #4826 ablation, with credential-free replay):** [`v2.1/matched-offline20/README.md`](v2.1/matched-offline20/README.md)
+
 **Historical baseline (2026-09-02):** one paid episode had failed on its first
 decision and no score existed at that point. The dated observations under
 [Status and honest limitations](#status-and-honest-limitations) preserve that
@@ -26,6 +30,10 @@ It preserves the historical v2.0 baseline here and distinguishes the measured
 main16 diagnostic from proposed, not-yet-run main17 work. See the
 [2026-11-20 o37 baseline](BASELINE_V21_O37_2026_11_20.md) for the completed
 77-attempt offline wave, its exact denominator and limits on comparison.
+
+**OSWorld 2.1 offline-82 results (2026-12):** The [baseline report and figures](RESULTS_V21_OFFLINE82_2026_12.md) and [scored rows](results_v21_offline82_2026_12.json) cover all 82 task IDs for each of three Local Operator configurations. Kimi K3.1 Pro scored 31/82 (37.80%) at $234.44 in recorded model-cost estimates; DeepSeek V4.1 Flash 1017 scored 26/82 (31.71%) at $18.62; MuseSpark 1.3 scored 26/82 (31.71%) at $243.35. Kimi and DeepSeek each have one missing usage receipt. These are descriptive results, not a same-model comparison or independently verified leaderboard submission.
+
+See the [matched-model protocol](v2.1/matched-offline82/PROTOCOL.md) for the reproducible 82-task confirmation specification and the completed [stratified 20-task matched pilot](v2.1/matched-offline20/README.md) for paired results against Claude Code `2.1.337` and Codex CLI `0.174.0`.
 
 ## 1. The benchmark
 
@@ -1332,6 +1340,16 @@ episode surfaces.
 Session-arm flags: `--session-route <provider>/<model>` (default: the episode
 route) and `--session-wall-s` (bounds the session's turn; past it the driver
 calls `abort()`, so the episode ends through the normal stop path).
+`--max-steps` bounds admitted and attempted decision groups, not total guest
+operations or provider requests. `--max-wall-s` still supplies the basis for
+the compute lease and frontend wait, not the session-turn timer.
+
+Session accepts `--max-usd`, `--max-usd-at`, and `--max-cycle-usd` without
+applying a provider spend or per-cycle cap; the price-basis calculation is for
+reference only. Observed request usage and charges are still recorded. The
+`session_budget` preflight line on stderr and matching event in `events.jsonl`
+name the active limits and the requested USD figures; a `null` limit means
+it is not enforced. Do not rely on the Session arm for a spend cutoff.
 
 ### Parameters
 
@@ -1346,15 +1364,16 @@ Flags on `scripts/run_episode.py`, with their defaults:
 | `--max-steps` | 25 | bounds the step loop; `EpisodeConfig.max_steps` itself defaults to 50. Stating it also takes the cost-rate ratio out of the picture for that episode: the step budget is the authority about how long the run lasts, so cycle prices are not judged as a rate (see `--max-cycle-usd`) |
 | `--max-usd` | 0.50 | hard provider spend cap; reaching it is a scored truncation (`budget-cap`), and it is the only COST authority a step-budgeted episode has. The figure is stated against a MODEL's prices — see `--max-usd-at` to scale it to the run's route |
 | `--max-usd-at` | none | the route whose prices the `--max-usd` figure is stated at (`<provider>/<model>`); the enforced cap is scaled to the run route's own prices by their ratio, never downward (the stated figure stays the floor), so a step budget sized on a cheap route is not cut short on an expensive one. Prices come from the provider's live public listing; an unpriceable basis refuses at preflight. The derivation is sealed into the manifest metadata (`usd_cap_configured_micros`, `usd_cap_effective_micros`, `usd_cap_price_factor_micros`, `usd_cap_at`), so a reader can tell which bound applied. Default: use the figure as stated |
-| `--max-wall-s` | 18000 | runaway guard only; the 500-step budget binds first. The TTL lease is derived from it (`_ensure_lease_outlasts_wall`), see BUDGETS_AND_LATENCY.md |
+| `--max-wall-s` | 18000 | Reply runaway guard; also the basis for the TTL lease and default managed frontend wait. Not the Session turn timer (see `--session-wall-s`) |
 | `--max-cycle-usd` | none | ADDS an absolute per-cycle cap, the operator's own number: it truncates (`cost-spike`) whatever the step budget says, and a series crossing it is worth reading. Unlike the prorated per-cycle ceiling this used to be paired with, it does not mistake context growth for waste |
 | `--keep-recent-frames` | 3 | frame retention |
 | `--benchmark-release` | `osworld-v2-2026.08.08` | |
 | `--run-root` | required | must be durable; `/tmp` and `$TMPDIR` are refused |
 | `--config-dir` | harness default | credential store location |
 
-Derived reservations: `guest_actions = max_steps * 8`,
-`model_cycles = max_steps * 2`.
+The spend and per-cycle caps in this table apply to Reply only. Reply also
+caps `guest_actions` at `max_steps * 8` and `model_cycles` at `max_steps * 2`;
+Session does not enforce those caps.
 
 `keep_recent_frames = 3` is a behavioural constant, not a benchmark tuning
 knob — it is what an interactive screen-driving session sets, on the reasoning

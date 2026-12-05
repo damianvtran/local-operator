@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="737" viewBox="0 0 960 737" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">OSWorld 2.1: Binary Accuracy and Mean Partial Score Comparison</title>
+<desc id="desc">Grouped horizontal bar chart comparing local-operator's three complete 82/82 v2.1 offline arms against key official OSWorld 2.1 and v2026.08.08 leaderboard entries with explicit split badges.</desc>
+<rect x="0.5" y="0.5" width="959" height="736" fill="#ffffff" stroke="#d0d7de" stroke-width="1" rx="12"/>
+<text x="32.00" y="36.00" dy="0.35em" text-anchor="start" font-size="23" font-weight="bold" fill="#0f172a">OSWorld 2.1: Binary Accuracy &amp; Mean Partial Score</text>
+<text x="32.00" y="64.00" dy="0.35em" text-anchor="start" font-size="13.5" font-weight="normal" fill="#475569">local-operator 82/82 strict offline arms and published references (not matched) (snapshot 2026-12-01)</text>
+<line x1="32.00" y1="84.00" x2="928.00" y2="84.00" stroke="#e2e8f0" stroke-width="1"/>
+<rect x="32.00" y="95.00" width="14.00" height="10.00" rx="2" fill="#0f766e"/>
+<text x="51.00" y="100.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="bold" fill="#0f172a">local-operator Binary</text>
+<rect x="180.00" y="95.00" width="14.00" height="10.00" rx="2" fill="#14b8a6"/>
+<text x="199.00" y="100.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">local-operator Partial</text>
+<rect x="330.00" y="95.00" width="14.00" height="10.00" rx="2" fill="#475569"/>
+<text x="349.00" y="100.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">Official/External Binary</text>
+<rect x="488.00" y="95.00" width="14.00" height="10.00" rx="2" fill="#94a3b8"/>
+<text x="507.00" y="100.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="normal" fill="#475569">Official/External Partial</text>
+<rect x="670.00" y="91.00" width="76.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="708.00" y="100.00" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="752.00" y="91.00" width="64.00" height="18.00" rx="9.0" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+<text x="784.00" y="100.00" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#1d4ed8">v2.1 full</text>
+<rect x="822.00" y="91.00" width="106.00" height="18.00" rx="9.0" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+<text x="875.00" y="100.00" dy="0.35em" text-anchor="middle" font-size="8.8" font-weight="bold" fill="#b45309">v2026.08.08 (off/full)</text>
+<text x="34.00" y="123.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="bold" fill="#64748b">System / Model (local cost estimates only)</text>
+<text x="350.00" y="123.00" dy="0.35em" text-anchor="middle" font-size="11" font-weight="bold" fill="#64748b">Split</text>
+<text x="422.00" y="123.00" dy="0.35em" text-anchor="start" font-size="11" font-weight="bold" fill="#64748b">Score (% of 100%)</text>
+<line x1="422.00" y1="132.00" x2="422.00" y2="649.50" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="512.80" y1="132.00" x2="512.80" y2="649.50" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="603.60" y1="132.00" x2="603.60" y2="649.50" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="694.40" y1="132.00" x2="694.40" y2="649.50" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="785.20" y1="132.00" x2="785.20" y2="649.50" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="876.00" y1="132.00" x2="876.00" y2="649.50" stroke="#e2e8f0" stroke-width="1"/>
+<text x="34.00" y="155.75" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">Claude Opus 5 (max)</text>
+<rect x="294.00" y="146.75" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="155.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="143.50" width="220.87" height="11.00" rx="2.5" fill="#475569"/>
+<text x="648.87" y="149.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">48.65%</text>
+<rect x="422.00" y="157.00" width="359.57" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="787.57" y="161.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">79.20%</text>
+<rect x="24.00" y="177.50" width="912.00" height="35.50" rx="4" fill="#f8fafc"/>
+<text x="34.00" y="195.25" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">NVIDIA NOCA w/ Opus 5.5</text>
+<rect x="294.00" y="186.25" width="112.00" height="18.00" rx="9.0" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+<text x="350.00" y="195.25" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#1d4ed8">v2.1 full</text>
+<rect x="422.00" y="183.00" width="201.76" height="11.00" rx="2.5" fill="#475569"/>
+<text x="629.76" y="188.50" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">44.44%</text>
+<rect x="422.00" y="196.50" width="376.82" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="804.82" y="201.30" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">83.00%</text>
+<text x="34.00" y="234.75" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">Darwinx w/ Opus 4.8*</text>
+<rect x="294.00" y="225.75" width="112.00" height="18.00" rx="9.0" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+<text x="350.00" y="234.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#1d4ed8">v2.1 full</text>
+<rect x="422.00" y="222.50" width="201.76" height="11.00" rx="2.5" fill="#475569"/>
+<text x="629.76" y="228.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">44.44%</text>
+<rect x="422.00" y="236.00" width="344.90" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="772.90" y="240.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">75.97%</text>
+<rect x="24.00" y="256.50" width="912.00" height="35.50" rx="4" fill="#f8fafc"/>
+<text x="34.00" y="268.00" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">Sai w/ Claude Opus 5</text>
+<rect x="294.00" y="265.25" width="112.00" height="18.00" rx="9.0" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+<text x="350.00" y="274.25" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#1d4ed8">v2.1 full</text>
+<rect x="422.00" y="262.00" width="189.18" height="11.00" rx="2.5" fill="#475569"/>
+<text x="617.18" y="267.50" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">41.67%</text>
+<rect x="422.00" y="275.50" width="360.39" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="788.39" y="280.30" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">79.38%</text>
+<text x="34.00" y="313.75" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">Claude Opus 5 (high)</text>
+<rect x="294.00" y="304.75" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="313.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="301.50" width="180.42" height="11.00" rx="2.5" fill="#475569"/>
+<text x="608.42" y="307.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">39.74%</text>
+<rect x="422.00" y="315.00" width="320.30" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="748.30" y="319.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">70.55%</text>
+<rect x="24.00" y="335.50" width="912.00" height="35.50" rx="4" fill="#f8fafc"/>
+<text x="34.00" y="353.25" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">MuseSpark 1.3 (max)</text>
+<rect x="294.00" y="344.25" width="112.00" height="18.00" rx="9.0" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+<text x="350.00" y="353.25" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#1d4ed8">v2.1 full</text>
+<rect x="422.00" y="341.00" width="178.19" height="11.00" rx="2.5" fill="#475569"/>
+<text x="606.19" y="346.50" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">39.25%</text>
+<rect x="422.00" y="354.50" width="315.80" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="743.80" y="359.30" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">69.56%</text>
+<rect x="24.00" y="375.00" width="912.00" height="35.50" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="34.00" y="386.50" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="bold" fill="#0f172a">local-operator · Kimi K3.1 Pro</text>
+<text x="34.00" y="400.50" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="bold" fill="#0f766e">$2.86/task</text>
+<rect x="294.00" y="383.75" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="392.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="380.50" width="171.61" height="11.00" rx="2.5" fill="#0f766e"/>
+<text x="599.61" y="386.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#0f172a">37.80%</text>
+<rect x="422.00" y="394.00" width="309.58" height="9.50" rx="2.5" fill="#14b8a6"/>
+<text x="737.58" y="398.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="bold" fill="#0f766e">68.19%</text>
+<rect x="24.00" y="414.50" width="912.00" height="35.50" rx="4" fill="#f8fafc"/>
+<text x="34.00" y="432.25" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">Claude Opus 5 (medium)</text>
+<rect x="294.00" y="423.25" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="432.25" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="420.00" width="168.80" height="11.00" rx="2.5" fill="#475569"/>
+<text x="596.80" y="425.50" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">37.18%</text>
+<rect x="422.00" y="433.50" width="300.77" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="728.77" y="438.30" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">66.25%</text>
+<rect x="24.00" y="454.00" width="912.00" height="35.50" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="34.00" y="465.50" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="bold" fill="#0f172a">local-operator · DeepSeek-V4.1-Flash-1017</text>
+<text x="34.00" y="479.50" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="bold" fill="#0f766e">$0.23/task</text>
+<rect x="294.00" y="462.75" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="471.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="459.50" width="143.96" height="11.00" rx="2.5" fill="#0f766e"/>
+<text x="571.96" y="465.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#0f172a">31.71%</text>
+<rect x="422.00" y="473.00" width="291.42" height="9.50" rx="2.5" fill="#14b8a6"/>
+<text x="719.42" y="477.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="bold" fill="#0f766e">64.19%</text>
+<rect x="24.00" y="493.50" width="912.00" height="35.50" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="34.00" y="505.00" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="bold" fill="#0f172a">local-operator · MuseSpark 1.3 ($6 cap)†</text>
+<text x="34.00" y="519.00" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="bold" fill="#0f766e">$2.97/task</text>
+<rect x="294.00" y="502.25" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="511.25" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="499.00" width="143.96" height="11.00" rx="2.5" fill="#0f766e"/>
+<text x="571.96" y="504.50" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#0f172a">31.71%</text>
+<rect x="422.00" y="512.50" width="281.03" height="9.50" rx="2.5" fill="#14b8a6"/>
+<text x="709.03" y="517.30" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="bold" fill="#0f766e">61.90%</text>
+<text x="34.00" y="544.50" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">GPT-5.6 Sol (max)</text>
+<rect x="294.00" y="541.75" width="112.00" height="18.00" rx="9.0" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+<text x="350.00" y="550.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#b45309">v2026.08.08 offline</text>
+<rect x="422.00" y="538.50" width="127.57" height="11.00" rx="2.5" fill="#475569"/>
+<text x="555.57" y="544.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">28.10%</text>
+<rect x="422.00" y="552.00" width="291.15" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="719.15" y="556.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">64.13%</text>
+<rect x="24.00" y="572.50" width="912.00" height="35.50" rx="4" fill="#f8fafc"/>
+<text x="34.00" y="590.25" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">MiniMax M3.1 Flash</text>
+<rect x="294.00" y="581.25" width="112.00" height="18.00" rx="9.0" fill="#fffbeb" stroke="#fde68a" stroke-width="1"/>
+<text x="350.00" y="590.25" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#b45309">v2026.08.08 full</text>
+<rect x="422.00" y="578.00" width="121.90" height="11.00" rx="2.5" fill="#475569"/>
+<text x="549.90" y="583.50" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">26.85%</text>
+<rect x="422.00" y="591.50" width="281.53" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="709.53" y="596.30" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">62.01%</text>
+<text x="34.00" y="629.75" dy="0.35em" text-anchor="start" font-size="11.6" font-weight="normal" fill="#475569">Claude Opus 5 (low)</text>
+<rect x="294.00" y="620.75" width="112.00" height="18.00" rx="9.0" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="350.00" y="629.75" dy="0.35em" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#0f766e">v2.1 offline</text>
+<rect x="422.00" y="617.50" width="100.24" height="11.00" rx="2.5" fill="#475569"/>
+<text x="528.24" y="623.00" dy="0.35em" text-anchor="start" font-size="10.8" font-weight="bold" fill="#475569">22.08%</text>
+<rect x="422.00" y="631.00" width="273.94" height="9.50" rx="2.5" fill="#94a3b8"/>
+<text x="701.94" y="635.80" dy="0.35em" text-anchor="start" font-size="10.2" font-weight="normal" fill="#64748b">60.34%</text>
+<text x="422.00" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">0%</text>
+<text x="512.80" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">20%</text>
+<text x="603.60" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">40%</text>
+<text x="694.40" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">60%</text>
+<text x="785.20" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">80%</text>
+<text x="876.00" y="664.50" dy="0.35em" text-anchor="middle" font-size="11" font-weight="normal" fill="#64748b">100%</text>
+<line x1="32.00" y1="682.50" x2="928.00" y2="682.50" stroke="#e2e8f0" stroke-width="1"/>
+<text x="32.00" y="698.50" dy="0.35em" text-anchor="start" font-size="10.0" font-weight="normal" fill="#64748b">local-operator rows use strict 82/82 denominators (zero excluded, exact == 1.0). *Darwinx uses &gt;= 0.99; MiniMax M3.1 Flash uses &gt;= 0.999999 (XLANG metadata).</text>
+<text x="32.00" y="714.50" dy="0.35em" text-anchor="start" font-size="10.5" font-weight="normal" fill="#64748b">†MuseSpark 1.3 ($6 cap) hit 11 spend caps mid-flight; completed-only diagnostic: 38.46% binary (25/65), 71.00% partial.</text>
+</svg>

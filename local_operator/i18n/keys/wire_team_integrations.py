@@ -47,6 +47,13 @@ def ask_details_permissions(*, permissions: str) -> Msg:
     return Msg("wire.team_integrations.ask.details.permissions", {"permissions": permissions})
 
 
+def ask_enable_hook_question(*, source: str, hook_name: str, app_name: str, org_name: str) -> Msg:
+    return Msg(
+        "wire.team_integrations.ask.enable_hook.question",
+        {"source": source, "hook_name": hook_name, "app_name": app_name, "org_name": org_name},
+    )
+
+
 def ask_mint_token_question(*, app_name: str, org_name: str) -> Msg:
     return Msg(
         "wire.team_integrations.ask.mint_token.question",
@@ -105,6 +112,10 @@ def option_cancel_draft_description() -> Msg:
 
 def scope_alerts_ingest() -> Msg:
     return Msg("wire.team_integrations.scope.alerts_ingest", {})
+
+
+def scope_chat_history() -> Msg:
+    return Msg("wire.team_integrations.scope.chat_history", {})
 
 
 def scope_chat_write() -> Msg:

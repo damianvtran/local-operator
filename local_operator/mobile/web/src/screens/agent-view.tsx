@@ -249,10 +249,12 @@ function ConversationTail({
 	detail,
 	sessionId,
 	projection,
+	yieldWorkingLine = false,
 }: {
 	detail: SubagentDetail;
 	sessionId: string;
 	projection: SessionProjection;
+	yieldWorkingLine?: boolean;
 }) {
 	const children = projection.subagents.filter((row) => row.parent_job_id === detail.job_id);
 	return (
@@ -261,6 +263,7 @@ function ConversationTail({
 				<WorkingLine
 					activity={detail.activity || detail.progress || "Waiting for the first response…"}
 					startedS={detail.elapsed_s}
+					yieldActivity={yieldWorkingLine}
 				/>
 			) : (
 				<Outcome detail={detail} />
@@ -866,23 +869,36 @@ export function AgentConversation({
 					Reconnecting. Showing saved agent activity.
 				</div>
 			) : null}
+			{/* Bottom-anchored like the parent's transcript (review round 1, m4 on
+			    PR #4584): this is the same chat-shaped `Transcript`, and a short
+			    child conversation that grows or pages older history should keep its
+			    newest row where the reader is looking. Kept deliberately, not
+			    opted out; the PR body lists it for design to judge. */}
 			<Transcript
 				pid={sessionId}
 				jobId={jobId}
 				entries={entries}
 				streaming={detail.status === "running"}
+				/* detail.elapsed_s is the child's lifetime, not the age of even its
+				   first tool group. Let the bar use its own stamps/observed time. */
+				activeBlocked={!connected}
 				revealEpoch={detail.transcript.length > 0 ? revealEpoch : undefined}
 				journalArrivals={arrivals}
 				peerCycles={projection?.peer_cycles === 1}
-				tailContent={
+				renderTailContent={(activeToolGroup) => (
 					<>
 						{/* The notice belongs to the rows it explains, so it sits after them
 						   and above the result/activity tail (D1); the launch row stays as
 						   context rather than being suppressed to make room for it. */}
 						{hasRows ? fetchState : null}
-						<ConversationTail detail={detail} sessionId={sessionId} projection={projection} />
+						<ConversationTail
+							detail={detail}
+							sessionId={sessionId}
+							projection={projection}
+							yieldWorkingLine={activeToolGroup}
+						/>
 					</>
-				}
+				)}
 				emptyContent={hasRows ? null : fetchState}
 			/>
 			{detail.status === "running" ? (

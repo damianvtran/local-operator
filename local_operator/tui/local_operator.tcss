@@ -195,6 +195,11 @@ Screen {
  * (D27) so the right-aligned columns measure stable width. */
 TranscriptView {
     height: 1fr;
+    /* Two layers: the scrolling rows, and the jump-to-latest chip docked over
+     * them. A LAYER (not a sibling in flow) is what keeps the chip out of the
+     * scroll extent — measured with it shown and hidden, `max_scroll_y` and
+     * `virtual_size` are identical. */
+    layers: default chip;
     /* Right padding is 0 (D21): the permanently reserved scrollbar column
      * below already supplies the right-hand cell, so `1` there made every
      * background-filled tool card one cell wider on the left than the right —
@@ -263,6 +268,53 @@ TranscriptView {
  * set as an INLINE style in `TranscriptView.on_mount`, which bypasses that
  * cache; see the comment there. The drawn colour ramp above is the real,
  * everywhere-visible affordance regardless. */
+
+/* The `↓ Jump to latest` chip (operator spec, all conversation surfaces).
+ * Child of the transcript, docked to the BOTTOM of its content region, one
+ * row tall, content-sized. `width: auto` is load-bearing: a full-width row
+ * would steal the click target on the last line of conversation text, and
+ * the probe behind this feature measured exactly that. The view sets the
+ * horizontal offset per resize (right edge, one cell in) because `dock`
+ * alone pins the left edge.
+ *
+ * Ink and plate are deliberate, and neither is the accent. The accent means
+ * "this is what the turn is on" and its five-site list is exhaustive (this
+ * file's header); a chip that appears mid-stream beside the status band's
+ * running spinner would be a sixth green saying a different thing (design
+ * round 1, D1). It was also unreadable on the brand light ramp: `accent` on
+ * `raised` measured 3.96:1, under the repo's own 4.0 state-hue floor (D2).
+ * `fg` on `overlay` measures 11.30:1 dark / 10.92:1 light.
+ *
+ * `overlay`, not `raised`: over a full-width last row, `raised` is one
+ * elevation step from the ground and the text it hides is 10x louder than
+ * the plate, so the label read as truncated text rather than an overlay.
+ * `overlay` is the rung that separates from `bg` over ink, and one cell of
+ * padding either side keeps the label from abutting covered content (D3). */
+TranscriptView > JumpToLatestChip {
+    layer: chip;
+    dock: bottom;
+    width: auto;
+    height: 1;
+    padding: 0 1;
+    /* Nothing here declares the property at all — not even a zero value.
+     * The sheet has exactly ONE vertical-spacing declaration (.gap-above) and
+     * `test_minimalism` pins that count, because a second one is how adaptive
+     * spacing decays back into a blank row everywhere; a widget that declares
+     * none already has zero. */
+    background: $lo-overlay;
+    color: $lo-fg;
+    /* A click target answers the pointer before the click, like ToolCard.
+     * Textual walks this rule on mouse events and emits OSC 22; terminals
+     * that do not speak it ignore it silently. */
+    pointer: pointer;
+}
+
+TranscriptView > JumpToLatestChip:hover {
+    /* The plate already sits on the top elevation rung, so the hover answer
+     * is an ink lift rather than a second background step (design round 1,
+     * NIT2 — the chip was the only clickable surface with no hover state). */
+    text-style: bold;
+}
 
 /* Blocks: zero outer margin, zero padding — no declarations here by design
  * (the minimalism defense asserts their absence; anything uniform here would
@@ -1987,53 +2039,42 @@ Screen.subagent-compact #status-band {
     background: $lo-overlay;
 }
 
-/* The dock in subagent mode: PRESENT and RECEDED, never removed.
+/* The dock in subagent mode: the TODO panel recedes; the composer does not.
  *
- * `text-opacity` and not `color`, because every one of these paints rich
- * `Text` with its ink already chosen — a `color` declaration would be
- * overridden by the styles the widget builds, and the greying would silently
- * do nothing. Opacity blends whatever was painted toward the ground, which is
- * exactly "this belongs to the session you are not currently reading".
+ * `text-opacity` and not `color`, because the panel paints rich `Text` with
+ * its ink already chosen — a `color` declaration would be overridden by the
+ * styles the widget builds, and the greying would silently do nothing.
+ * Opacity blends whatever was painted toward the ground, which is exactly
+ * "this belongs to the session you are not currently reading": the todo list
+ * is the PARENT's.
  *
- * 45%: enough that the composer reads as unavailable at a glance, not so much
- * that the status band stops being legible — it is still the parent's live
- * state, and a subagent page is precisely where someone watches for the
- * parent finishing.
+ * The composer and its chevron used to be in this list. They are not any
+ * more: the composer ADDRESSES the child while its page is open
+ * (docs/SUBAGENT_COMPOSER.md §4) — Enter steers it, `/model` switches it,
+ * ctrl+c pauses it — so the dock is live and its spine marker is live. What
+ * says "this is the child's, not the parent's" is the placeholder (`Message
+ * <label>…`), the footer's state note and the `⇢` on the band's model/effort
+ * cells, not a greyed chevron over a composer that works.
  *
- * `#subagent-panel` is deliberately NOT in this list. It is the one thing in
- * the dock that still does something in this mode (a row retargets the page),
- * and the mode's whole visual argument is that what recedes is what is inert. */
-Screen.subagent #prompt-chevron,
+ * `#subagent-panel` is deliberately NOT in this list either. It is the roster
+ * (a row retargets the page), and the mode's whole visual argument is that what
+ * recedes is what is inert. */
 Screen.subagent #todo-panel {
     text-opacity: 45%;
 }
 
-/* The status band is NOT greyed, and the composer is not greyed either.
+/* The status band is NOT greyed either.
  *
- * The band carries the parent's live state, including the streaming spinner —
- * accent site 3 of the five. At 45% that green blends to roughly 2.6:1 and the
- * shimmer loses half its amplitude, so the mode would put out the one mark
- * answering the question a reader on this page is most likely waiting on
- * ("has the parent finished?"). The rule the mode paints by is that what
- * recedes is what is INERT; the band is not inert, it is just not yours.
+ * The band carries the child's overlay (model, effort, context, spend) and the
+ * parent's streaming spinner — accent site 3 of the five. At 45% that green
+ * blends to roughly 2.6:1 and the shimmer loses half its amplitude, so the
+ * mode would put out the one mark answering the question a reader on this
+ * page is most likely waiting on ("has the parent finished?"). The rule the
+ * mode paints by is that what recedes is what is INERT; the band is not inert.
  *
- * The composer keeps its ink because in this mode its placeholder is a
- * SENTENCE about the mode (`Read-only — press esc to reply`), not an
- * invitation, and a statement nobody can read is not a statement. Its
- * chevron carries the greying instead: a dead spine marker over a live one is
- * the whole signal, at no cost to legibility. */
-
-/* The chevron stays DIM in this mode, stated rather than inferred from where
- * focus happens to be. A composer that refuses every key is not one you are
- * typing into, whatever the focus chain says — that is a property of the MODE,
- * so the mode says it. Higher specificity by one TYPE than the focus rule
- * above, so it wins outright whatever the dock's class says. (It also used to
- * be the only thing holding: the focus treatment was driven by
- * `#input-dock:focus-within`, which never turned back off — see that rule for
- * the mechanism.) */
-Screen.subagent #input-dock #prompt-chevron {
-    color: $lo-dim;
-}
+ * (The chevron-dimming rule this block used to end with is gone with the
+ * read-only composer it described: the org chart's twin at `Screen.org-chart`
+ * is the one that still holds, because that page's composer is still inert.) */
 
 
 /* ── full-page org-chart view ──────────────────────────────────────────── *
@@ -3797,4 +3838,153 @@ AskPickerScreen .ask-picker {
     width: 100%;
     height: 1;
     padding-top: 0;
+}
+
+/* ── /guard: Radient Guard (RFC v0.9 slice L2b) ─────────────────────────── *
+ *
+ * The `/move --to` confirmation's card family: content-sized over the dimmed
+ * transcript, one decision at a time. The body is the only part that gives up
+ * rows: `GuardScreen._fit` sets its `max-height` from the measured budget on
+ * mount, resize and every recompose (design round 1, D1: the old fixed
+ * `max-height: 30` painted every button off an 80x24 screen), and it scrolls
+ * beyond that, so the title and the buttons are always on screen. Opened only
+ * by `/guard`, never by a prompt's arrival, so it can never sit inside a
+ * running turn. */
+GuardScreen, GuardWorkScreen {
+    align: center middle;
+    background: $lo-sunken;
+}
+
+GuardScreen .guard-card, GuardWorkScreen .guard-card {
+    width: 86;
+    max-width: 95%;
+    height: auto;
+    max-height: 90%;
+    background: $lo-overlay;
+    padding: 1 2;
+    layout: vertical;
+}
+
+.guard-work-team {
+    width: 100%;
+    background: $lo-raised;
+    color: $lo-fg;
+    border: tall $lo-edge;
+    content-align: left middle;
+}
+
+.guard-work-team:focus {
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+    border: tall $lo-fg;
+}
+
+#guard-buttons.guard-buttons-narrow {
+    layout: vertical;
+    align-horizontal: left;
+}
+
+#guard-buttons.guard-buttons-narrow Button {
+    margin-left: 0;
+    width: 100%;
+}
+
+#guard-title {
+    text-style: bold;
+    color: $lo-fg;
+}
+
+#guard-body {
+    width: 100%;
+    height: auto;
+    color: $lo-fg;
+    background: $lo-overlay;
+    scrollbar-size-vertical: 1;
+    /* The lop palette, not stock Textual blue (design round 2, D7). At 80x24
+     * this thumb is the main cue that the "Never sent" lines sit below the
+     * fold, so it must clear WCAG 1.4.11's 3:1 against its track. It is
+     * deliberately LOUDER than the transcript's `edge` thumb (1.55:1 there,
+     * fine for a gutter that is always present): measured dark `dim` on `bg`
+     * 4.55:1, paper `dim` on `paper` 3.77:1. Hover/grab step up neutrally,
+     * no accent (the transcript's D1 rule). */
+    scrollbar-background: $lo-bg;
+    scrollbar-color: $lo-dim;
+    scrollbar-color-hover: $lo-muted;
+    scrollbar-color-active: $lo-fg;
+}
+
+.guard-line {
+    width: 1fr;
+    height: auto;
+    color: $lo-fg;
+}
+
+/* A scope bullet: the mark in its own 2-cell column, so a wrapped line keeps
+ * its hanging indent instead of falling back under the bullet. */
+.guard-bullet {
+    width: 100%;
+    height: auto;
+}
+
+.guard-bullet-mark {
+    width: 2;
+    height: 1;
+    color: $lo-muted;
+}
+
+#guard-buttons {
+    width: 100%;
+    height: auto;
+    min-height: 3;
+    align-horizontal: right;
+}
+
+/* EQUAL WEIGHT (design round 1, D2/D3). Every answer has the same body from
+ * the lop palette (no stock `primary` fill on "Share"), and focus -- placed on
+ * the non-sharing choice -- is the only emphasis: a lighter body, a bright
+ * edge and bold. Measured WCAG ratios on the dark theme: label $lo-fg on
+ * $lo-raised 12.56:1, on the focused $lo-edge-hi 7.89:1. */
+#guard-buttons Button {
+    margin-left: 2;
+    min-width: 16;
+    background: $lo-raised;
+    color: $lo-fg;
+    border: tall $lo-edge;
+}
+
+#guard-buttons Button:focus {
+    background: $lo-edge-hi;
+    background-tint: $lo-fg 0%;
+    color: $lo-fg;
+    text-style: bold;
+    border: tall $lo-fg;
+}
+
+/* "Stop sharing": the one coloured action, and it only goes the safe way.
+ * $lo-danger on $lo-tint-danger 6.34:1 (the stock `error` variant was 4.47:1). */
+#guard-buttons Button.guard-danger,
+#guard-buttons Button.guard-danger:focus {
+    background: $lo-tint-danger;
+    color: $lo-danger;
+}
+
+#guard-buttons Button.guard-danger:focus {
+    border: tall $lo-danger;
+}
+
+/* The non-Team CTA (nothing leaves the computer from that card, so it may
+ * carry the accent): $lo-bg on $lo-accent 8.73:1. A FIXED width (D4), so
+ * "Checking…", "See Radient Team" and "Start 30-day free trial" share one slot
+ * and Close never moves when eligibility arrives. */
+#guard-buttons Button.guard-cta {
+    width: 28;
+    background: $lo-accent;
+    color: $lo-bg;
+}
+
+#guard-buttons Button.guard-cta:disabled {
+    background: $lo-raised;
+    color: $lo-muted;
 }

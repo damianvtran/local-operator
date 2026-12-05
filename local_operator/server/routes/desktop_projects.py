@@ -68,13 +68,16 @@ read from files, exactly as the tool's view is.
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import ValidationError
 
 from local_operator.i18n.keys import wire_errors_desktop as _wd
+from local_operator.notifications.items import (
+    invalidate_shared_project_registry,
+    shared_project_registry,
+)
 from local_operator.projects import (
     MilestoneEdit,
     PageCounts,
@@ -126,18 +129,27 @@ from local_operator.server.request_update import request_updates
 # two routes cannot drift apart on what a session id is.
 from local_operator.server.routes.desktop_catalogues import SessionID
 from local_operator.server.routes.desktop_sessions import errors, reply
+from local_operator.server.utils.executors import run_interactive
 
 router = APIRouter(tags=["Desktop projects"], dependencies=[Depends(require_desktop)])
 
 
 def _registry(request: Request) -> ProjectRegistry:
-    """A fresh adapter over ``<config_dir>/projects`` for one request.
+    """Reuse the process-wide warmed ``SharedProjectRegistry`` for ``config_dir``.
 
-    Fresh metadata per operation (the ``desktop_profiles`` convention): another
-    process's write is visible without waiting for any polling cache. This is an
-    adapter over the same directory the tool writes, not a second registry.
+    Stat-validates ``projects/`` (including per-file stat signatures for
+    in-place edits) before returning the underlying ``ProjectRegistry``, so
+    unchanged rows hit its stat-keyed ``_row_cache`` with zero fresh
+    ``ProjectRegistry`` constructions and zero redundant JSON parses, while
+    external CLI/TUI writes are visible immediately and absent directories
+    create nothing.
     """
-    return ProjectRegistry(request.app.state.config_manager.config_dir)
+    return shared_project_registry(request.app.state.config_manager.config_dir).registry_for_read()
+
+
+def _invalidate_shared(request: Request) -> None:
+    """Mark the shared project registry dirty after a mutation route writes disk."""
+    invalidate_shared_project_registry(request.app.state.config_manager.config_dir)
 
 
 def _window(registry: ProjectRegistry) -> float:
@@ -292,7 +304,7 @@ async def projects(request: Request) -> CRUDResponse[Any]:
             ]
             return ProjectList(projects=rows, **_page_fields(registry))
 
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 @router.get("/v1/desktop/sessions/{session_id}/projects", response_model=CRUDResponse)
@@ -343,7 +355,7 @@ async def session_projects(session_id: SessionID, request: Request) -> CRUDRespo
                 session_id=session_id, projects=rows, **_page_fields(registry, counts)
             )
 
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 # NOTE THE DECLARATION ORDER — load-bearing. The two static siblings are
@@ -423,7 +435,7 @@ async def search(
                 projects=hits, query=q, count=len(hits), **_page_fields(registry, counts)
             )
 
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 @router.get("/v1/desktop/projects/timeline", response_model=CRUDResponse)
@@ -446,7 +458,7 @@ async def timeline(request: Request) -> CRUDResponse[Any]:
                 **_page_fields(registry),
             )
 
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 @router.post("/v1/desktop/projects", response_model=CRUDResponse)
@@ -473,11 +485,12 @@ async def create(body: ProjectCreate, request: Request) -> CRUDResponse[Any]:
                 ProjectRegistryLockTimeout,
             ) as exc:
                 raise _refusal(exc, body.name) from exc
+            _invalidate_shared(request)
             # A route-created project starts unlinked by design (§4.1's body
             # carries no sessions), so the live count is 0 without a scan.
             return project_summary(created, live_sessions=0, window=_window(registry))
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.get("/v1/desktop/projects/{key}", response_model=CRUDResponse)
@@ -495,7 +508,7 @@ async def detail(key: str, request: Request) -> CRUDResponse[Any]:
                 links=[linked_session_view(row) for row in view["sessions"]],
             )
 
-        return reply(await asyncio.to_thread(read))
+        return reply(await run_interactive(request.app, read))
 
 
 @router.patch("/v1/desktop/projects/{key}", response_model=CRUDResponse)
@@ -532,6 +545,7 @@ async def patch(key: str, body: ProjectPatch, request: Request) -> CRUDResponse[
                 ProjectRegistryLockTimeout,
             ) as exc:
                 raise _refusal(exc, key) from exc
+            _invalidate_shared(request)
             updated = outcome.project
             live = _live_counts(registry, [updated])
             # The store persists nothing about a forced close, so this answer
@@ -546,7 +560,7 @@ async def patch(key: str, body: ProjectPatch, request: Request) -> CRUDResponse[
                 ),
             )
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.delete("/v1/desktop/projects/{key}", response_model=CRUDResponse)
@@ -575,9 +589,10 @@ async def remove(key: str, body: ProjectDelete, request: Request) -> CRUDRespons
                 # refusal matrix holds on every mutating route (QA round 1,
                 # Q1: delete/link/unlink were the three that missed it).
                 raise _refusal(exc, key) from exc
+            _invalidate_shared(request)
             return ProjectDeleted()
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.post("/v1/desktop/projects/{key}/links", response_model=CRUDResponse)
@@ -601,12 +616,13 @@ async def link(key: str, body: LinkMutation, request: Request) -> CRUDResponse[A
                 # delete route states: it subclasses RuntimeError, so an
                 # uncaught guard reaches ``errors()``'s 503 arm.
                 raise _refusal(exc, key) from exc
+            _invalidate_shared(request)
             live = _live_counts(registry, [project])
             return project_summary(
                 project, live_sessions=live.get(project.id, 0), window=_window(registry)
             )
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.delete("/v1/desktop/projects/{key}/links/{session_id}", response_model=CRUDResponse)
@@ -627,12 +643,13 @@ async def unlink(key: str, session_id: str, request: Request) -> CRUDResponse[An
                 ProjectRegistryLockTimeout,
             ) as exc:
                 raise _refusal(exc, key) from exc
+            _invalidate_shared(request)
             live = _live_counts(registry, [project])
             return project_summary(
                 project, live_sessions=live.get(project.id, 0), window=_window(registry)
             )
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.post("/v1/desktop/projects/{key}/milestones", response_model=CRUDResponse)
@@ -657,9 +674,10 @@ async def milestone(key: str, body: MilestoneMutation, request: Request) -> CRUD
                 ProjectRegistryLockTimeout,
             ) as exc:
                 raise _refusal(exc, key) from exc
+            _invalidate_shared(request)
             return project_view(project, window=_window(registry))
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.delete("/v1/desktop/projects/{key}/milestones/{name}", response_model=CRUDResponse)
@@ -683,9 +701,10 @@ async def milestone_remove(key: str, name: str, request: Request) -> CRUDRespons
                 ProjectRegistryLockTimeout,
             ) as exc:
                 raise _refusal(exc, key) from exc
+            _invalidate_shared(request)
             return project_view(project, window=_window(registry))
 
-        return reply(await asyncio.to_thread(mutate))
+        return reply(await run_interactive(request.app, mutate))
 
 
 @router.post("/v1/desktop/projects/{key}/request-update", response_model=CRUDResponse)
@@ -707,14 +726,15 @@ async def request_update(key: str, request: Request) -> CRUDResponse[Any]:
     character.
     """
     async with errors(request):
-        registry = _registry(request)
 
-        def resolve() -> Project:
+        def resolve() -> tuple[ProjectRegistry, Project]:
+            registry = _registry(request)
             found = _find(registry, key)
             if found is None:
                 raise _not_found(registry, key)
-            return found
+            return registry, found
 
-        project = await asyncio.to_thread(resolve)
+        registry, project = await run_interactive(request.app, resolve)
         message, result = await request_updates(registry, project)
+        _invalidate_shared(request)
         return CRUDResponse(status=200, message=message, result=result)

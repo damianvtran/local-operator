@@ -7,11 +7,11 @@ add-a-forge story is "one file + fixtures":
 * the module is imported in :data:`_FULL_ADAPTERS` (a full adapter) or left
   unimported (detect-and-link: the row still exists, no state is fetched).
 
-GitHub and GitLab are the two full adapters this slice ships. Gitea/Forgejo
-(PR3), Bitbucket, Azure DevOps and Gerrit are detect-and-link in ``refs.py`` —
-:func:`adapter_for` returns ``None`` for them, and every caller already treats
-``None`` as "keep the row link-only", so adding a third adapter later changes
-no call site.
+GitHub, GitLab, and Gitea/Forgejo/Codeberg are the three full adapters this
+slice ships. Bitbucket, Azure DevOps and Gerrit are detect-and-link in
+``refs.py`` — :func:`adapter_for` returns ``None`` for them, and every caller
+already treats ``None`` as "keep the row link-only", so adding another adapter
+later changes no call site.
 """
 
 from __future__ import annotations
@@ -35,11 +35,13 @@ _FULL_ADAPTERS: dict[str, Forge] = {}
 
 
 def _register() -> None:
+    from local_operator.code_requests.adapters.gitea import ADAPTER as _gitea
     from local_operator.code_requests.adapters.github import ADAPTER as _github
     from local_operator.code_requests.adapters.gitlab import ADAPTER as _gitlab
 
     _FULL_ADAPTERS[_github.kind] = _github
     _FULL_ADAPTERS[_gitlab.kind] = _gitlab
+    _FULL_ADAPTERS[_gitea.kind] = _gitea
 
 
 _register()

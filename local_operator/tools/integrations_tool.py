@@ -22,13 +22,14 @@ DEFERRED (``tools/deferral.py``): provisioning is rare, so the schema stays off
 the wire until ``read tool://integrations`` or a first call.
 
 THE TWO-STEP SHAPE every widening op follows (publish_app, mint_token,
-rotate_token, create_hook, add_to_channel): the first call obtains a server
-commitment (the draft's, or ``prepare: true``) and files ONE host-authored ask
-that freezes it; the model ends the turn. When the person's answer arrives as
-its own turn, the model repeats the call; the seam grants only on that
-person's affirmative answer in this run, and the tool sends the FROZEN
-commitment and payload — never ones the model re-supplies. ``revoke`` narrows
-reach (the server ungates it) and runs at once behind the write-tier approval.
+rotate_token, create_hook, enable_hook, add_to_channel): the first call obtains
+a server commitment (the draft's, or ``prepare: true``) and files ONE
+host-authored ask that freezes it; the model ends the turn. When the person's
+answer arrives as its own turn, the model repeats the call; the seam grants
+only on that person's affirmative answer in this run, and the tool sends the
+FROZEN commitment and payload — never ones the model re-supplies. ``disable_hook``
+and ``revoke`` narrow reach (the server ungates them) and run at once behind
+the write-tier approval.
 
 OUTPUT is metadata only. Tool results are persisted and replayed to the
 provider; no path here puts a raw ``rdi_at_``/``rdi_hk_`` value in one.
@@ -49,9 +50,9 @@ logger = logging.getLogger(__name__)
 
 TOOL_NAME = "integrations"
 
-READ_OPS = frozenset({"status", "list"})
+READ_OPS = frozenset({"status", "list", "get_app"})
 GATED_OPS = frozenset(
-    {"publish_app", "mint_token", "rotate_token", "create_hook", "add_to_channel"}
+    {"publish_app", "mint_token", "rotate_token", "create_hook", "enable_hook", "add_to_channel"}
 )
 
 #: Server commitment ``action`` per op (agent-server integration_service.go
@@ -62,16 +63,18 @@ SERVER_ACTION = {
     "mint_token": "mint_token",
     "rotate_token": "rotate_token",
     "create_hook": "create_hook",
+    "enable_hook": "patch_hook",
     "add_to_channel": "install",
 }
 
 _DESCRIPTION = (
     "Provision Radient Team Integrations for the user's organization (owner/admin; Team plan or "
-    "trial). Read guide://team-bridge-integrations first. Ops: status, list, draft_app, "
-    "publish_app, add_to_channel, create_hook, mint_token, rotate_token, revoke. draft_app and "
-    "each credential/channel op file ONE approval ask and return state=queued: end the turn; "
-    "when the user's answer arrives, repeat the SAME call (or pass ask_id). Credentials are "
-    "sealed into the local secret store as secret_name and never shown; results are metadata."
+    "trial). Read guide://team-bridge-integrations first. Ops: status, list, get_app, draft_app, "
+    "publish_app, add_to_channel, create_hook, enable_hook, disable_hook, mint_token, "
+    "rotate_token, revoke. draft_app and each credential/channel/enable_hook op file ONE "
+    "approval ask and return state=queued: end the turn; when the user's answer arrives, repeat "
+    "the SAME call (or pass ask_id). Credentials are sealed into the local secret store as "
+    "secret_name and never shown; results are metadata."
 )
 
 
@@ -83,10 +86,13 @@ class IntegrationsParams(BaseModel):
     op: Literal[
         "status",
         "list",
+        "get_app",
         "draft_app",
         "publish_app",
         "add_to_channel",
         "create_hook",
+        "enable_hook",
+        "disable_hook",
         "mint_token",
         "rotate_token",
         "revoke",
@@ -100,7 +106,12 @@ class IntegrationsParams(BaseModel):
     )
     description: str | None = Field(default=None, description="draft_app: short description.")
     scopes: list[str] | None = Field(
-        default=None, description="alerts:ingest | chat:write | chat:write.thread."
+        default=None,
+        description=(
+            "alerts:ingest | chat:write | chat:write.thread | chat:history (read-only: the "
+            "last 50 messages of a channel the app is in; never implies chat:write). "
+            "Default chat:write."
+        ),
     )
     channel_ids: list[str] | None = Field(
         default=None,
@@ -120,7 +131,9 @@ class IntegrationsParams(BaseModel):
         default=None, description="Token expiry (default 90, max 365)."
     )
     token_id: str | None = Field(default=None, description="itk_… (rotate_token, revoke).")
-    hook_id: str | None = Field(default=None, description="ihk_… (revoke).")
+    hook_id: str | None = Field(
+        default=None, description="ihk_… (enable_hook, disable_hook, revoke)."
+    )
     grace_seconds: int | None = Field(
         default=None, description="rotate_token overlap: 0, 3600 or 86400."
     )
@@ -135,7 +148,8 @@ def _approval_tier(args: dict[str, Any]) -> Literal["read", "write", "exec"]:
 def _describe_approval(args: dict[str, Any], cwd: str) -> str:
     del cwd  # the target is remote
     op = args.get("op")
-    subject = args.get("app_id") or args.get("name") or ""
+    parts = [str(p) for p in (args.get("app_id"), args.get("hook_id") or args.get("token_id")) if p]
+    subject = " ".join(parts) if parts else str(args.get("name") or "")
     return f"integrations {op} {subject}".strip()
 
 
@@ -229,14 +243,62 @@ def _app_name(detail: dict[str, Any]) -> str:
     return str(app.get("name") or "")
 
 
+#: Sensitive key names stripped recursively from read/patch responses before
+#: any allowlist or passthrough runs, hardening nested dicts/lists (such as
+#: hook ``routes``/``filters``) without dropping metadata keys like
+#: ``secret_name`` or ``token_count``.
+_SENSITIVE_KEYS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "secret_hash",
+        "token_hash",
+        "signing_secret",
+        "webhook_secret",
+        "raw_secret",
+        "bearer",
+        "access_token",
+        "client_secret",
+    }
+)
+
+
 def _strip_secrets(value: Any) -> Any:
-    """Belt and braces for read results: drop any ``secret`` key before the model sees it."""
+    """Belt and braces for read results: drop sensitive keys before the model sees them."""
 
     if isinstance(value, dict):
-        return {k: _strip_secrets(v) for k, v in value.items() if k != "secret"}
+        return {
+            k: _strip_secrets(v) for k, v in value.items() if str(k).lower() not in _SENSITIVE_KEYS
+        }
     if isinstance(value, list):
         return [_strip_secrets(v) for v in value]
     return value
+
+
+def _extract_hook(response: dict[str, Any]) -> dict[str, Any] | None:
+    """Accept either ``{"hook": {...}}`` or a flat hook dict returned by PATCH."""
+
+    hook = response.get("hook")
+    if isinstance(hook, dict):
+        return hook
+    if isinstance(response.get("id"), str) and response["id"].startswith("ihk_"):
+        return response
+    return None
+
+
+def _hook_summary(hook: dict[str, Any]) -> dict[str, Any]:
+    """Allowlisted hook metadata returned to the model (never secrets or hashes)."""
+
+    out: dict[str, Any] = {
+        "id": hook.get("id"),
+        "vendor": hook.get("vendor"),
+        "status": hook.get("status"),
+    }
+    if hook.get("name"):
+        out["name"] = hook.get("name")
+    if hook.get("revision") is not None:
+        out["revision"] = hook.get("revision")
+    return out
 
 
 async def _op_status(client: Any, params: IntegrationsParams) -> dict[str, Any]:
@@ -336,6 +398,9 @@ class _Run:
                 "destinations": [{"match_labels": {}, "target_conversation_id": i} for i in ids],
             }
             return target, payload, self.need_secret_name(), "hook_secret", False
+        if p.op == "enable_hook":
+            target["hook_id"] = check_id("hook", p.hook_id)
+            return target, {"status": "on"}, "", "", False
         # add_to_channel
         ids = [check_id("conversation", c) for c in p.channel_ids or []]
         if len(ids) != 1:
@@ -353,6 +418,79 @@ class _Run:
         return name
 
     # -- the ops --
+
+    async def get_app(self) -> ToolResult:
+        from local_operator.team_bridge.integrations import check_id
+
+        app_id = check_id("app", self.p.app_id)
+        detail = _strip_secrets(await self.client.get_app(self.tenant, app_id))
+        app_raw = detail.get("app") or detail.get("summary") or {}
+        if not isinstance(app_raw, dict):
+            app_raw = {}
+        app_out = {
+            "id": app_raw.get("id"),
+            "name": app_raw.get("name"),
+            "status": app_raw.get("status"),
+            "scopes": app_raw.get("scopes"),
+            "revision": app_raw.get("revision"),
+            "description": app_raw.get("description"),
+        }
+        installations = [
+            {
+                "id": row.get("id"),
+                "conversation_id": row.get("conversation_id"),
+                "wake_min_severity": row.get("wake_min_severity"),
+                "allow_deterministic_runbooks": row.get("allow_deterministic_runbooks"),
+            }
+            for row in detail.get("installations") or []
+            if isinstance(row, dict)
+        ]
+        hooks = []
+        for h in detail.get("hooks") or []:
+            if not isinstance(h, dict):
+                continue
+            hid = h.get("id")
+            hooks.append(
+                {
+                    "id": hid,
+                    "name": h.get("name"),
+                    "vendor": h.get("vendor"),
+                    "status": h.get("status"),
+                    "auth_mode": h.get("auth_mode"),
+                    "revision": h.get("revision"),
+                    "routes": h.get("routes"),
+                    "canary_conversation_id": h.get("canary_conversation_id"),
+                    "unmatched_action": h.get("unmatched_action"),
+                    "filters": h.get("filters"),
+                    "ingest_path": f"/v1/integrations/hooks/{hid}" if hid else None,
+                }
+            )
+        tokens = [
+            {
+                "id": t.get("id"),
+                "label": t.get("label"),
+                "prefix_hint": t.get("prefix_hint"),
+                "scopes": t.get("scopes"),
+                "state": t.get("state"),
+                "expires_at": t.get("expires_at"),
+                "last_used_at": t.get("last_used_at"),
+            }
+            for t in detail.get("tokens") or []
+            if isinstance(t, dict)
+        ]
+        out: dict[str, Any] = {
+            "ok": True,
+            "op": "get_app",
+            "tenant_id": self.tenant,
+            "app": app_out,
+            "installations": installations,
+            "hooks": hooks,
+            "tokens": tokens,
+        }
+        visibility = detail.get("visibility")
+        if visibility:
+            out["visibility"] = visibility
+        return _result(self.tool_call_id, out)
 
     async def draft_app(self) -> ToolResult:
         from local_operator.team_bridge.integrations import (
@@ -627,13 +765,48 @@ class _Run:
             preflight_secret_name(secret_name, rotate=rotate)
         detail = await self.client.get_app(self.tenant, target["app_id"])
         app_name = _app_name(detail) or target["app_id"]
+        app = detail.get("app") or {}
+        hook_row: dict[str, Any] | None = None
+        if p.op == "enable_hook":
+            hook_row = next(
+                (
+                    row
+                    for row in detail.get("hooks") or []
+                    if isinstance(row, dict) and row.get("id") == target["hook_id"]
+                ),
+                None,
+            )
+            if hook_row is not None and hook_row.get("status") == "on":
+                already_out: dict[str, Any] = {
+                    "ok": True,
+                    "op": "enable_hook",
+                    "state": "done",
+                    "already_on": True,
+                    "hook": _hook_summary(hook_row),
+                    "message": "This automation is already on.",
+                }
+                if hook_row.get("id"):
+                    already_out["ingest_path"] = f"/v1/integrations/hooks/{hook_row['id']}"
+                return _result(self.tool_call_id, already_out)
+        # Defer missing-hook refusal until after prepare: true. GET /apps/:id
+        # authorizes any org member (visibility="member", hooks=[]) and skips
+        # the Team plan eligibility check, so calling prepare: true first lets
+        # agent-server return the authoritative 403 insufficient_role,
+        # 403 team_plan_required, or 404 not_found (matching rotate_token).
         prepared = await self.client.gated(self.tenant, p.op, target, {**payload, "prepare": True})
+        if p.op == "enable_hook" and hook_row is None:
+            # Fail closed: never file an enable_hook consent card without the
+            # automation's routes, vendor, and name from GET /apps/:app_id.
+            raise IntegrationRefusal(
+                "refused",
+                "Radient did not return the automation details required to review this action.",
+            )
         commitment = prepared.get("commitment") or {}
         subject = {
             "rotate_token": target.get("token_id", ""),
             "create_hook": payload.get("vendor", ""),
         }.get(p.op, "")
-        app = detail.get("app") or {}
+        hook_name = ""
         channel_ids: list[str] = []
         if p.op in ("mint_token", "rotate_token"):
             # A token can address every installed channel, not a model's
@@ -642,13 +815,28 @@ class _Run:
             channel_ids = [str(row["conversation_id"]) for row in detail.get("installations") or []]
         elif p.op == "create_hook":
             channel_ids = [str(row["target_conversation_id"]) for row in payload["destinations"]]
+        elif p.op == "enable_hook" and hook_row is not None:
+            # Enabling activates delivery to every configured route plus any
+            # canary channel; collect and deduplicate all of them in order.
+            seen_channels: set[str] = set()
+            for route in hook_row.get("routes") or []:
+                if isinstance(route, dict):
+                    cid = str(route.get("target_conversation_id") or "").strip()
+                    if cid and cid not in seen_channels:
+                        seen_channels.add(cid)
+                        channel_ids.append(cid)
+            canary = str(hook_row.get("canary_conversation_id") or "").strip()
+            if canary and canary not in seen_channels:
+                seen_channels.add(canary)
+                channel_ids.append(canary)
+            subject = str(hook_row.get("vendor") or "")
+            hook_name = str(hook_row.get("name") or target["hook_id"])
         elif p.op == "add_to_channel":
             channel_ids = [payload["conversation_id"]]
         channels = await self.channel_names(channel_ids)
         if p.op == "add_to_channel":
             subject = channels[0]
         if p.op == "publish_app":
-            app = detail.get("app") or {}
             channel_ids = list(app.get("proposed_channel_ids") or [])
             channels = await self.channel_names(channel_ids)
             spec = app.get("initial_credential") or {}
@@ -664,7 +852,7 @@ class _Run:
                     )
                 secret_name = preflight_secret_name(prior)
         scopes = list(payload.get("scopes") or [])
-        if p.op == "publish_app":
+        if p.op in ("publish_app", "enable_hook"):
             scopes = list(app.get("scopes") or [])
         elif p.op == "rotate_token":
             # Rotation inherits the existing token's immutable grant; request
@@ -687,7 +875,19 @@ class _Run:
             credential=credential,
             secret_name=secret_name,
             detail=subject,
+            hook_name=hook_name,
         )
+        snapshot: dict[str, Any] = {
+            "revision": app.get("revision"),
+            "channel_ids": channel_ids,
+            "scopes": scopes,
+        }
+        if p.op == "enable_hook" and hook_row is not None:
+            snapshot["hook_id"] = target["hook_id"]
+            snapshot["hook_revision"] = hook_row.get("revision")
+        extra: dict[str, Any] = {"app_id": target["app_id"]}
+        if "hook_id" in target:
+            extra["hook_id"] = target["hook_id"]
         return self.file_ask(
             p.op,
             key,
@@ -698,12 +898,8 @@ class _Run:
             secret_name=secret_name,
             credential=credential,
             rotate=rotate,
-            snapshot={
-                "revision": app.get("revision"),
-                "channel_ids": channel_ids,
-                "scopes": scopes,
-            },
-            extra={"app_id": target["app_id"]},
+            snapshot=snapshot,
+            extra=extra,
         )
 
     def prior_secret_name(self, key: str) -> str:
@@ -744,15 +940,13 @@ class _Run:
                 "state": r.get("state"),
                 "grace_expires_at": r.get("grace_expires_at"),
             }
-        hook = response.get("hook")
+        hook = _extract_hook(response)
         if hook:
-            out["hook"] = {
-                "id": hook.get("id"),
-                "vendor": hook.get("vendor"),
-                "status": hook.get("status"),
-            }
+            out["hook"] = _hook_summary(hook)
         if response.get("ingest_path"):
             out["ingest_path"] = response["ingest_path"]
+        elif hook and hook.get("id"):
+            out["ingest_path"] = f"/v1/integrations/hooks/{hook['id']}"
         if sealed is not None:
             out["credential"] = sealed.as_dict()
             out["message"] = (
@@ -761,7 +955,33 @@ class _Run:
                 "never shown here. Verify with `lop secret describe "
                 f"{sealed.secret_name}`. Deploy it per guide://team-bridge-integrations."
             )
+        if op in ("publish_app", "create_hook") and hook and hook.get("status") == "off":
+            off_note = (
+                "The automation starts off so you can wire the webhook URL and secret in the "
+                "source first; turn it on with `integrations op=enable_hook` when ready."
+            )
+            out["message"] = f"{out['message']} {off_note}" if out.get("message") else off_note
+        elif op == "enable_hook":
+            out["message"] = "Automation turned on on Radient."
         return out
+
+    async def disable_hook(self) -> ToolResult:
+        from local_operator.team_bridge.integrations import check_id
+
+        app_id = check_id("app", self.p.app_id)
+        hook_id = check_id("hook", self.p.hook_id)
+        response = _strip_secrets(await self.client.disable_hook(self.tenant, app_id, hook_id))
+        hook = _extract_hook(response)
+        return _result(
+            self.tool_call_id,
+            {
+                "ok": True,
+                "op": "disable_hook",
+                "state": "done",
+                "hook": _hook_summary(hook) if hook else {"id": hook_id, "status": "off"},
+                "message": "Automation turned off on Radient.",
+            },
+        )
 
     async def revoke(self) -> ToolResult:
         from local_operator.team_bridge.integrations import IntegrationRefusal, check_id
@@ -815,8 +1035,12 @@ async def execute_integrations(
                 tool_call_id,
                 {"ok": True, "op": "list", "tenant_id": run.tenant, **_strip_secrets(apps)},
             )
+        if params.op == "get_app":
+            return await run.get_app()
         if params.op == "draft_app":
             return await run.draft_app()
+        if params.op == "disable_hook":
+            return await run.disable_hook()
         if params.op == "revoke":
             return await run.revoke()
         return await run.gated()

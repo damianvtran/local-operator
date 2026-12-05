@@ -2144,3 +2144,100 @@ def test_the_duplicate_warning_walks_the_page_and_says_so(
     visible = [r.getMessage() for r in caplog.records if "rows named" in r.getMessage()]
     assert len(visible) == 1
     assert "LOADED page" in visible[0] and "beyond the page is not reported" in visible[0]
+
+
+def test_active_projects_for_session_and_fingerprint_tracks_subsecond_writes(
+    store: ProjectRegistry,
+) -> None:
+    """Work-linked in-flight projects only, and 6-tuple fingerprint moves on every mutation."""
+    from local_operator.projects import (
+        MilestoneEdit,
+        active_projects_fingerprint,
+        active_projects_for_session,
+    )
+
+    live = store.create_project(
+        ProjectEdit(name="alpha", milestones=[ProjectMilestone(name="m1")]),
+        sessions=[SESSION_A],
+    )
+    store.create_project(ProjectEdit(name="filed-only"), coordination_sessions=[SESSION_A])
+    store.create_project(ProjectEdit(name="settled", status="done"), sessions=[SESSION_A])
+    store.create_project(ProjectEdit(name="paused-row", status="paused"), sessions=[SESSION_A])
+
+    active = active_projects_for_session(store, SESSION_A)
+    assert [project.name for project in active] == ["alpha"]
+    fp0 = active_projects_fingerprint(active)
+
+    # Milestone completion moves the fingerprint immediately (even within same second).
+    store.set_milestone(live.id, MilestoneEdit(name="m1", completed=True))
+    fp1 = active_projects_fingerprint(active_projects_for_session(store, SESSION_A))
+    assert fp1 != fp0
+
+    # Progress append moves it again.
+    store.update_project(live.id, ProjectEdit(progress="2026-11-30: m1 done"), reporter=SESSION_A)
+    fp2 = active_projects_fingerprint(active_projects_for_session(store, SESSION_A))
+    assert fp2 != fp1
+
+    # Status change out of live statuses empties the active list.
+    store.update_project(live.id, ProjectEdit(status="done"), reporter=SESSION_A)
+    assert active_projects_for_session(store, SESSION_A) == []
+
+
+def test_set_milestone_with_progress_is_atomic_and_rolls_back_on_bad_attach(
+    store: ProjectRegistry, tmp_path: Path
+) -> None:
+    """Milestone + progress + attach land in one lock and roll back cleanly on failure."""
+    from local_operator.projects import MilestoneEdit
+
+    project = store.create_project(
+        ProjectEdit(
+            name="alpha",
+            milestones=[ProjectMilestone(name="m1"), ProjectMilestone(name="m2")],
+        ),
+        sessions=[SESSION_A],
+    )
+    shot = tmp_path / "result.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    outcome = store.set_milestone_with_progress(
+        project.id,
+        MilestoneEdit(name="m1", completed=True),
+        progress="2026-11-30: m1 verified with screenshot",
+        reporter=SESSION_A,
+        attachments=[shot],
+    )
+    assert outcome.action == "updated"
+    assert outcome.progress_changed is True
+    assert outcome.progress_refreshed is False
+    assert outcome.project.milestones[0].completed_at is not None
+    assert outcome.project.progress == "2026-11-30: m1 verified with screenshot"
+    assert len(outcome.project.updates) == 1
+    assert len(outcome.project.updates[0].attachments) == 1
+    assert Path(outcome.project.updates[0].attachments[0].path).is_file()
+
+    # Atomic rollback: bad attachment path fails BEFORE row save -> m2 stays incomplete.
+    with pytest.raises(ValueError, match="no file at"):
+        store.set_milestone_with_progress(
+            project.id,
+            MilestoneEdit(name="m2", completed=True),
+            progress="2026-11-30: m2 attempted",
+            reporter=SESSION_A,
+            attachments=[tmp_path / "missing.png"],
+        )
+    reloaded = ProjectRegistry(store.config_dir).get_project(project.id)
+    assert reloaded is not None
+    assert reloaded.milestones[1].completed_at is None
+    assert reloaded.progress == "2026-11-30: m1 verified with screenshot"
+
+    # Atomic rollback: attach without progress fails BEFORE row save -> m2 stays incomplete.
+    with pytest.raises(ValueError, match="NEW progress line"):
+        store.set_milestone_with_progress(
+            project.id,
+            MilestoneEdit(name="m2", completed=True),
+            progress=None,
+            reporter=SESSION_A,
+            attachments=[shot],
+        )
+    reloaded2 = ProjectRegistry(store.config_dir).get_project(project.id)
+    assert reloaded2 is not None
+    assert reloaded2.milestones[1].completed_at is None

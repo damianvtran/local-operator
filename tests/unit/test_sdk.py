@@ -223,6 +223,49 @@ async def test_open_session_attaches_a_named_team(scratch: SessionRoots) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team", "workstream", "marked"),
+    [
+        (None, False, True),
+        ("lopdev", False, False),
+        (None, True, False),
+    ],
+)
+async def test_open_session_marks_only_solo_sessions_as_cache_automation(
+    scratch: SessionRoots, team: str | None, workstream: bool, marked: bool
+) -> None:
+    """The 5m-until-a-long-gap cache TTL is for solo runs only. A team's
+    manager idles while its subagents work, so a team-led session keeps the
+    ordinary main-thread policy (agent review round 1, MAJOR-1), as does a
+    ``workstream`` spec."""
+    _seed_lopdev(scratch)
+    spec = _mock_spec(team=team, workstream=workstream)
+    async with sdk.open_session(spec, roots=scratch) as session:
+        assert cast(Any, session)._stream_fn._automation is marked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team", "marked"), [("lopdev", False), (None, True)])
+async def test_a_resumed_session_is_marked_only_when_it_restores_no_team(
+    scratch: SessionRoots, team: str | None, marked: bool
+) -> None:
+    """``SessionSpec(resume=…)`` names no team, yet the constructor's
+    attachment restore re-attaches the stored one, so the gate must read the
+    live session (agent review round 2, MAJOR-1: resumed team jobs netted
+    -3.89M base-equivalent when marked). A resumed solo session stays marked."""
+    _seed_lopdev(scratch)
+    async with sdk.open_session(_mock_spec(team=team), roots=scratch) as first:
+        first = cast(Any, first)
+        # One mock turn: the transcript (what ``resume`` looks up) is lazy.
+        await first.prompt("seed")
+        session_id = first.session_id
+    async with sdk.open_session(_mock_spec(resume=session_id), roots=scratch) as resumed:
+        resumed = cast(Any, resumed)
+        assert (resumed.active_team is not None) is (team is not None)
+        assert resumed._stream_fn._automation is marked
+
+
+@pytest.mark.asyncio
 async def test_open_session_refuses_a_team_this_root_does_not_hold(scratch: SessionRoots) -> None:
     """A missing team is refused by name — the other silent-drop half of Q-MAJOR-3."""
     with pytest.raises(SessionSpecError, match="No team named"):
@@ -253,6 +296,41 @@ async def test_tool_surface_matches_create_tools_for_the_same_allow_list(
         }
         assert set(session.tool_inventory) == expected == set(allow)
         assert session.unresolved_declared_tools() == (), "every declared name must resolve"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_only", [False, True])
+async def test_mcp_only_declaration_never_builds_excluded_builtins(
+    scratch: SessionRoots, monkeypatch: pytest.MonkeyPatch, policy_only: bool
+) -> None:
+    from local_operator.tools.registry import TOOL_BUILDERS
+
+    built: list[str] = []
+    # Record rather than raising: capability merges deliberately catch builder
+    # failures. Both the initial and late capability passes must stay empty.
+    for name in TOOL_BUILDERS:
+        monkeypatch.setitem(TOOL_BUILDERS, name, lambda ctx, name=name: built.append(name))
+    tools = ("mcp__fixture_search",)
+    spec = _mock_spec(
+        tools=None if policy_only else tools, approvals=ApprovalPolicy.declared(tools)
+    )
+    async with sdk.open_session(spec, roots=scratch) as session:
+        cast(Any, session)._merge_capability_tools()
+    assert built == []
+
+
+@pytest.mark.asyncio
+async def test_late_named_capability_arrives_on_cold_open_and_resume(scratch: SessionRoots) -> None:
+    spec = _mock_spec(tools=("read", "ask"))
+    for resumed in (False, True):
+        async with sdk.open_session(spec, roots=scratch) as session:
+            live = cast(Any, session)
+            assert set(live.tool_inventory) == {"read"}
+            live.set_ask_handler(_never_gate)  # Presence gates construction; never called.
+            assert set(live.tool_inventory) == {"read", "ask"}
+            if not resumed:
+                await live.prompt("seed")  # The mock provider creates a resumable transcript.
+                spec = spec.with_resume(live.session_id)
 
 
 @pytest.mark.asyncio
@@ -1125,12 +1203,18 @@ def test_public_surface_is_pinned() -> None:
     assert sdk.__all__ == [
         "AgentEvent",
         "ApprovalPolicy",
+        "AuxiliaryUsageReceipt",
+        "PublicResearchPolicy",
+        "auxiliary_usage",
+        "raw_public_evidence",
         "EngageOutcome",
         "Errand",
         "EventHandler",
         "MarkdownSchema",
         "PeerMessageErrand",
         "PromptErrand",
+        "RequestAdmission",
+        "RequestAdmissionRefused",
         "SessionEventStream",
         "SessionIsolationError",
         "SessionOpenRefused",
@@ -1157,9 +1241,15 @@ def test_public_surface_is_pinned() -> None:
     with pytest.raises(AttributeError):
         sdk.no_such_export  # noqa: B018
 
+    from local_operator.harness.request_admission import (
+        RequestAdmission,
+        RequestAdmissionRefused,
+    )
     from local_operator.session.runtime.launch import PromptErrand as Direct
 
     assert sdk.PromptErrand is Direct
+    assert sdk.RequestAdmission is RequestAdmission
+    assert sdk.RequestAdmissionRefused is RequestAdmissionRefused
 
     def params(func: Any) -> list[tuple[str, str]]:
         return [(p.name, p.kind.name) for p in inspect.signature(func).parameters.values()]
@@ -1217,7 +1307,7 @@ async def test_open_session_applies_the_output_contract_through_the_session_meth
         assert contract.format == "json"
         assert contract.max_attempts == 2
         blocks = await concrete._prepare_system_blocks(commit_state=False)
-        assert any(block.startswith("Output contract:") for block in blocks)
+        assert contract.system_block() in blocks
         assert any('"required"' in block for block in blocks)
 
 

@@ -1,0 +1,3261 @@
+"""Unit tests for ``local_operator.evaluation.guest_worker``."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import gzip
+import io
+import json
+import os
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Sequence
+
+import pytest
+import yaml
+from PIL import Image
+from pydantic import ValidationError
+
+from local_operator.atomic_files import unique_temp
+from local_operator.evaluation.desktop_mcp import SERVER_NAME as DESKTOP_SERVER_NAME
+from local_operator.evaluation.guest_worker import (
+    GUEST_WORKER_NATIVE_TOOLS,
+    MAX_ARTIFACT_ERROR_MESSAGE_CHARS,
+    MAX_RECOVERABLE_ERROR_RETRIES,
+    GuestWorkerConfig,
+    UsdSpendAdmission,
+    _is_context_recoverable_error,
+    _is_permanent_error,
+    _is_transient_upstream_error,
+    _seed_config_dir,
+    _write_events_gzip,
+    _write_outcome_json,
+    build_kickoff_prompt,
+    build_local_verifier_inspector,
+    build_parser,
+    declare_desktop_mcp_server,
+    guest_worker_tool_surface,
+    load_config,
+    main,
+    run_guest_worker,
+)
+from local_operator.harness.request_admission import RequestAdmissionRefused
+from local_operator.harness.types import (
+    AgentEndEvent,
+    CompactionEndEvent,
+    ImageContent,
+    Message,
+    MessageEndEvent,
+    TextContent,
+    ToolContext,
+    Usage,
+)
+from local_operator.harness.verifier import (
+    NOT_DISPATCHED_DETAIL,
+    VerifierLimits,
+    VerifierVerdict,
+    counted_host_tools,
+)
+from local_operator.harness.verifier_evidence import (
+    VerifierEvidence,
+    VerifierEvidenceItem,
+    assess_completion,
+)
+from local_operator.session.request_observation import RequestFinalObservation
+from local_operator.session.spec import ApprovalPolicy, SessionRoots, SessionSpec
+from local_operator.tools.registry import TOOL_BUILDERS
+from local_operator.tools.shell_env import (
+    MODE_ALLOWLIST,
+    child_environment,
+    load_policy,
+    reset_policy_cache,
+)
+
+
+def _png_bytes(
+    width: int = 1280, height: int = 720, color: tuple[int, int, int] = (15, 25, 35)
+) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class FakeSession:
+    """In-memory stand-in for ``Session`` covering events, requests, admission, and verifier."""
+
+    def __init__(
+        self,
+        *,
+        on_prompt: Callable[["FakeSession", str, Sequence[ImageContent] | None], Any],
+        on_verify: Callable[..., Any] | None = None,
+    ) -> None:
+        self._on_prompt = on_prompt
+        self._on_verify = on_verify
+        self._event_handlers: list[Callable[[Any], Any]] = []
+        self._request_handlers: list[Callable[[RequestFinalObservation], Any]] = []
+        self._admission: Callable[[str], Any] | None = None
+        self._scoped_budgets: list[Any] = []
+        self.prompts: list[tuple[str, Sequence[ImageContent] | None]] = []
+        self.verify_calls: list[dict[str, Any]] = []
+        self.aborted_reason: str | None = None
+        self.shutdown_called = False
+        self._wire_budget_override: int | None = None
+        self._images_rejected: bool = False
+        self._subagent_max_requests: int | None = None
+        self.subagent_max_requests_calls: list[int | None] = []
+
+    def set_subagent_max_requests(self, max_requests: int | None) -> None:
+        self.subagent_max_requests_calls.append(max_requests)
+        self._subagent_max_requests = max_requests
+
+    def subscribe(self, handler: Callable[[Any], Any]) -> Callable[[], None]:
+        self._event_handlers.append(handler)
+        return lambda: (
+            self._event_handlers.remove(handler) if handler in self._event_handlers else None
+        )
+
+    def subscribe_requests(
+        self, handler: Callable[[RequestFinalObservation], Any]
+    ) -> Callable[[], None]:
+        self._request_handlers.append(handler)
+        return lambda: (
+            self._request_handlers.remove(handler) if handler in self._request_handlers else None
+        )
+
+    def install_request_admission(self, policy: Callable[[str], Any]) -> Callable[[], None]:
+        self._admission = policy
+
+        def _uninstall() -> None:
+            self._admission = None
+
+        return _uninstall
+
+    def install_scoped_request_budget(self, budget: Any) -> Callable[[], None]:
+        self._scoped_budgets.append(budget)
+
+        def _uninstall() -> None:
+            idx = next((i for i, item in enumerate(self._scoped_budgets) if item is budget), None)
+            if idx is not None:
+                self._scoped_budgets.pop(idx)
+
+        return _uninstall
+
+    def emit_event(self, event: Any) -> None:
+        for handler in list(self._event_handlers):
+            handler(event)
+
+    def emit_request(self, obs: RequestFinalObservation) -> None:
+        cleanup = None
+        if self._admission is not None:
+            cleanup = self._admission(obs.request_id)
+        for handler in list(self._request_handlers):
+            handler(obs)
+        if cleanup is not None:
+            cleanup()
+
+    async def prompt(self, text: str, images: Sequence[ImageContent] | None = None) -> None:
+        self.prompts.append((text, images))
+        result = self._on_prompt(self, text, images)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def verify_completion(
+        self,
+        *,
+        request: str,
+        claim: str,
+        observation: str | None = None,
+        typed_evidence: VerifierEvidence | None = None,
+        host_tools: Sequence[Any] = (),
+        limits: VerifierLimits | None = None,
+        **kwargs: Any,
+    ) -> VerifierVerdict:
+        self.verify_calls.append(
+            {
+                "request": request,
+                "claim": claim,
+                "observation": observation,
+                "typed_evidence": typed_evidence,
+                "host_tools": list(host_tools),
+                "limits": limits,
+                **kwargs,
+            }
+        )
+        assert self._on_verify is not None
+        result = self._on_verify(
+            request=request,
+            claim=claim,
+            observation=observation,
+            typed_evidence=typed_evidence,
+            host_tools=host_tools,
+            limits=limits,
+        )
+        if asyncio.iscoroutine(result):
+            return await result
+        return result
+
+    def abort(self, reason: str = "") -> None:
+        self.aborted_reason = reason
+
+    async def shutdown_owned_work(self, reason: str, *, timeout_s: float = 10.0) -> Any:
+        del reason, timeout_s
+        self.shutdown_called = True
+        return None
+
+
+def _base_config(tmp_path: Path, **overrides: Any) -> GuestWorkerConfig:
+    data: dict[str, Any] = {
+        "instruction": "Create a summary file in ~/Documents/report.txt",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-6",
+        "reasoning_effort": "high",
+        "cwd": str(tmp_path),
+        "output_dir": str(tmp_path / "out"),
+        "config_dir": str(tmp_path / "cfg"),
+        "wall_s": 600.0,
+        "verifier_rounds": 2,
+        "verifier_max_commands": 15,
+        "verifier_wall_s": 120.0,
+    }
+    data.update(overrides)
+    return GuestWorkerConfig.model_validate(data)
+
+
+class TestConfigAndSurface:
+    def test_config_validation_and_json_loading(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "worker.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out"),
+                    "config_dir": str(tmp_path / "cfg"),
+                    "api_key_env": "OPENAI_API_KEY",
+                    "max_usd": 2.5,
+                    "verifier_rounds": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = load_config(cfg_file)
+        assert loaded.provider == "openai"
+        assert loaded.model == "gpt-5.4"
+        assert loaded.max_usd == 2.5
+        assert loaded.verifier_wall_s == 300.0
+        assert loaded.verifier_max_commands == 8
+        assert loaded.verifier_challenge_on_inconclusive is False
+        assert loaded.verifier_reasoning_effort == "medium"
+        assert loaded.verifier_repair_max_requests == 24
+        assert loaded.subagent_max_requests == 40
+        assert loaded.compaction_threshold_tokens is None
+        assert MAX_RECOVERABLE_ERROR_RETRIES == 4
+
+        cfg_inc = tmp_path / "worker-with-inconclusive.json"
+        cfg_inc.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out2"),
+                    "config_dir": str(tmp_path / "cfg2"),
+                    "verifier_challenge_on_inconclusive": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_inc = load_config(cfg_inc)
+        assert loaded_inc.verifier_rounds == 1
+        assert loaded_inc.verifier_challenge_on_inconclusive is True
+
+        with_threshold = _base_config(tmp_path, compaction_threshold_tokens=150_000)
+        assert with_threshold.compaction_threshold_tokens == 150_000
+
+        for bad_threshold in (0, -1, -50_000, True, False, 12.5):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, compaction_threshold_tokens=bad_threshold)
+
+        with pytest.raises(ValidationError):
+            GuestWorkerConfig.model_validate(
+                {
+                    "instruction": "x",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": "/tmp/o",
+                    "config_dir": "/tmp/c",
+                    "unknown_field": 1,
+                }
+            )
+
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, api_key_env="123-BAD-ENV")
+
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, verifier_rounds=3)
+
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, max_usd=0.0)
+
+    def test_native_tool_names_exist_in_registry_and_exclude_host_tools(self) -> None:
+        for tool_name in GUEST_WORKER_NATIVE_TOOLS:
+            assert tool_name in TOOL_BUILDERS, f"{tool_name!r} missing from TOOL_BUILDERS"
+
+        surface_no_ask = set(guest_worker_tool_surface(ask_enabled=False))
+        surface_with_ask = set(guest_worker_tool_surface(ask_enabled=True))
+        assert "mcp__desktop_actions" in surface_no_ask
+        assert "mcp__desktop_inspect_region" in surface_no_ask
+        assert "mcp__desktop_ui_tree" in surface_no_ask
+        assert "mcp__desktop_start_service" in surface_no_ask
+        assert "mcp__desktop_ask_user" not in surface_no_ask
+        assert "mcp__desktop_ask_user" in surface_with_ask
+
+        excluded = {
+            "web_search",
+            "web_fetch",
+            "browser",
+            "bridge",
+            "network",
+            "sessions",
+            "send",
+            "wake",
+            "monitor",
+            "notify",
+            "ask",
+            "ask_withdraw",
+        }
+        assert not (surface_with_ask & excluded)
+
+    def test_mcp_json_declaration_preserves_existing_servers_and_gates_ask_dir(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "mcp.json").write_text(
+            json.dumps({"mcpServers": {"other": {"type": "stdio", "command": "true"}}}),
+            encoding="utf-8",
+        )
+
+        cfg = _base_config(
+            tmp_path,
+            config_dir=str(cfg_dir),
+            screenshot_url="http://127.0.0.1:5000/screenshot",
+            a11y_url="http://127.0.0.1:5000/accessibility",
+            ask_dir=str(tmp_path / "ask"),
+            service_prefix="guest-svc",
+            settle_s=0.25,
+        )
+        decl = declare_desktop_mcp_server(cfg)
+        doc = json.loads(decl.config_path.read_text(encoding="utf-8"))
+        assert "other" in doc["mcpServers"]
+        entry = doc["mcpServers"][DESKTOP_SERVER_NAME]
+        assert entry["preloadTools"] is True
+        assert entry["ownTurnOnly"] is False
+        assert "ask_user" in entry["enabledTools"]
+        assert "--screenshot-url" in entry["args"]
+        assert "--a11y-url" in entry["args"]
+        assert "--ask-dir" in entry["args"]
+        assert "mcp__desktop_ask_user" in decl.session_tool_names
+
+        # Without ask_dir: ask_user omitted.
+        cfg_no_ask = _base_config(tmp_path, config_dir=str(cfg_dir), ask_dir=None)
+        decl_no_ask = declare_desktop_mcp_server(cfg_no_ask)
+        entry_no_ask = json.loads(decl_no_ask.config_path.read_text(encoding="utf-8"))[
+            "mcpServers"
+        ][DESKTOP_SERVER_NAME]
+        assert "ask_user" not in entry_no_ask["enabledTools"]
+        assert "--ask-dir" not in entry_no_ask["args"]
+
+    def test_kickoff_prompt_is_benchmark_agnostic(self, tmp_path: Path) -> None:
+        cfg = _base_config(
+            tmp_path,
+            instruction="Sort rows in data.csv",
+            current_date="2026-12-02",
+            ask_dir=str(tmp_path / "ask"),
+        )
+        prompt = build_kickoff_prompt(cfg)
+        assert "osworld" not in prompt.lower()
+        assert "mcp__desktop_actions" in prompt
+        assert "mcp__desktop_inspect_region" in prompt
+        assert "mcp__desktop_ui_tree" in prompt
+        assert "mcp__desktop_start_service" in prompt
+        assert "mcp__desktop_ask_user" in prompt
+        assert "Current date: 2026-12-02" in prompt
+        assert "Sort rows in data.csv" in prompt
+
+
+class TestGuestWorkerExecution:
+    @pytest.mark.asyncio
+    async def test_pass_on_round_1_telemetry_artifacts_and_secret_scrubbing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        secret_value = "sk-test-super-secret-canary-9876543210"
+        monkeypatch.setenv("CUSTOM_INFERENCE_KEY", secret_value)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        # Pre-seed a fake verifier transcript containing the secret canary to verify scrubbing.
+        v_dir = tmp_path / "verifier_src"
+        v_dir.mkdir()
+        (v_dir / "transcript.jsonl").write_text(
+            json.dumps({"text": f"saw key {secret_value}"}) + "\n", encoding="utf-8"
+        )
+
+        captured_specs: list[tuple[SessionSpec, SessionRoots]] = []
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            # Verify the provider standard env var was bridged during the session!
+            assert os.environ.get("ANTHROPIC_API_KEY") == secret_value
+            assert images is not None and len(images) == 1
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text=f"Done! Debug token={secret_value}")],
+                stop_reason="stop",
+            )
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-1",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(
+                        input_tokens=1000,
+                        output_tokens=200,
+                        cache_read_tokens=500,
+                        cache_write_tokens=100,
+                        reasoning_tokens=50,
+                        usd_cost=0.0125,
+                    ),
+                    usage_reported=True,
+                )
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        def on_verify(
+            *,
+            request: str,
+            claim: str,
+            observation: str | None,
+            typed_evidence: VerifierEvidence | None,
+            host_tools: Sequence[Any] = (),
+            limits: VerifierLimits | None,
+        ) -> VerifierVerdict:
+            assert request == "Create a summary file in ~/Documents/report.txt"
+            assert typed_evidence is not None
+            assert typed_evidence.required_modalities == frozenset()
+            assert len(typed_evidence.images) == 1
+            assert [tool.name for tool in host_tools] == ["inspect_target"]
+            assert limits is not None and limits.max_commands == 15
+            return VerifierVerdict(
+                status="PASS",
+                findings=f"Verified file and screen ({secret_value})",
+                ended_by="verdict",
+                job_id="ver-job-1",
+                requests=1,
+                commands=2,
+                wall_s=3.2,
+                transcript_dir=str(v_dir),
+            )
+
+        fake = FakeSession(on_prompt=on_prompt, on_verify=on_verify)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            assert mode == "own"
+            captured_specs.append((spec, roots))
+            # Drop a sensitive file in config_dir to verify finally removes it.
+            (roots.config_path / "credentials.env").write_text("SECRET=1\n", encoding="utf-8")
+            yield fake
+
+        cfg = _base_config(
+            tmp_path,
+            api_key_env="CUSTOM_INFERENCE_KEY",
+            extra_system_note="Keep files tidy.",
+            max_usd=1.0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(1920, 1080),
+        )
+
+        # Bridged env var restored & sensitive file removed in finally!
+        assert "ANTHROPIC_API_KEY" not in os.environ
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert (Path(cfg.config_dir) / "system_prompt.md").read_text(encoding="utf-8").strip() == (
+            "Keep files tidy."
+        )
+
+        spec, roots = captured_specs[0]
+        assert spec.hosting == "anthropic"
+        assert spec.model == "claude-sonnet-4-6"
+        assert spec.birth_effort == "high"
+        assert spec.approvals == ApprovalPolicy.auto()
+        assert spec.tools == guest_worker_tool_surface(ask_enabled=False)
+        assert roots.cwd_path == tmp_path.resolve()
+        assert roots.allow_ambient is True
+
+        assert fake.shutdown_called is True
+        assert len(fake.prompts) == 1
+        assert len(fake.verify_calls) == 1
+
+        assert outcome["status"] == "completed"
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 1000
+        assert outcome["output_tokens"] == 200
+        assert outcome["cache_read_tokens"] == 500
+        assert outcome["cache_write_tokens"] == 100
+        assert outcome["reasoning_tokens"] == 50
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.0125)
+        assert outcome["verifier_verdicts"][0]["status"] == "PASS"
+        assert outcome["final_screen"] == "final_screen.png"
+        assert (Path(cfg.output_dir) / "final_screen.png").is_file()
+
+        # Secret canary must NEVER appear in outcome, events.jsonl.gz, or verifier transcript.
+        outcome_raw = (Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8")
+        assert secret_value not in outcome_raw
+        assert secret_value not in json.dumps(outcome)
+
+        with gzip.open(Path(cfg.output_dir) / "events.jsonl.gz", "rt", encoding="utf-8") as fh:
+            events_raw = fh.read()
+        assert events_raw.strip()
+        assert secret_value not in events_raw
+
+        copied_transcript = Path(cfg.output_dir) / "verifier" / "ver-job-1.jsonl"
+        assert copied_transcript.is_file()
+        assert secret_value not in copied_transcript.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_fail_then_challenge_then_pass_on_round_2(self, tmp_path: Path) -> None:
+        verify_round = {"n": 0}
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            reply = "First attempt done." if len(sess.prompts) == 1 else "Fixed missing footer."
+            msg = Message(role="assistant", content=[TextContent(text=reply)], stop_reason="stop")
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id=f"req-{len(sess.prompts)}",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    usage=Usage(input_tokens=500, output_tokens=100, usd_cost=0.005),
+                    usage_reported=True,
+                )
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        def on_verify(**kwargs: Any) -> VerifierVerdict:
+            del kwargs
+            verify_round["n"] += 1
+            if verify_round["n"] == 1:
+                return VerifierVerdict(
+                    status="FAIL",
+                    findings="UNMET: Footer line is missing from report.txt",
+                    ended_by="verdict",
+                    job_id="v1",
+                )
+            return VerifierVerdict(
+                status="PASS",
+                findings="Footer line verified present.",
+                ended_by="verdict",
+                job_id="v2",
+            )
+
+        fake = FakeSession(on_prompt=on_prompt, on_verify=on_verify)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, verifier_rounds=2)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(1280, 720),
+        )
+
+        assert outcome["status"] == "completed"
+        assert len(fake.prompts) == 2
+        # Second prompt must carry the structured verdict challenge naming the UNMET item.
+        assert "Footer line is missing" in fake.prompts[1][0]
+        assert "Unmet requirements to address" in fake.prompts[1][0]
+        assert len(fake.verify_calls) == 2
+        assert [v["status"] for v in outcome["verifier_verdicts"]] == ["FAIL", "PASS"]
+        assert outcome["final_text"] == "Fixed missing footer."
+        assert outcome["requests"] == 2
+
+    @pytest.mark.asyncio
+    async def test_verifier_inconclusive_challenge_toggle(self, tmp_path: Path) -> None:
+        async def on_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del images
+            reply = "Retried after challenge." if len(sess.prompts) > 1 else "Initial completion."
+            msg = Message(role="assistant", content=[TextContent(text=reply)], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        # Case 1: Explicit verifier_challenge_on_inconclusive=True challenges on INCONCLUSIVE.
+        inc_round = {"n": 0}
+
+        def on_verify_inc_then_pass(**kwargs: Any) -> VerifierVerdict:
+            del kwargs
+            inc_round["n"] += 1
+            if inc_round["n"] == 1:
+                return VerifierVerdict(
+                    status="INCONCLUSIVE",
+                    findings="UNVERIFIED: External service is stopped.",
+                    ended_by="verdict",
+                    job_id="v-inc-1",
+                )
+            return VerifierVerdict(
+                status="PASS",
+                findings="All reachable checks verified.",
+                ended_by="verdict",
+                job_id="v-inc-2",
+            )
+
+        fake_inc_true = FakeSession(on_prompt=on_prompt, on_verify=on_verify_inc_then_pass)
+
+        @asynccontextmanager
+        async def opener_inc_true(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_inc_true
+
+        cfg_inc_true = _base_config(
+            tmp_path / "explicit_true",
+            verifier_rounds=2,
+            verifier_challenge_on_inconclusive=True,
+        )
+        assert cfg_inc_true.verifier_challenge_on_inconclusive is True
+        outcome_inc_true = await run_guest_worker(
+            cfg_inc_true,
+            session_opener=opener_inc_true,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_inc_true["status"] == "completed"
+        assert len(fake_inc_true.prompts) == 2
+        assert len(fake_inc_true.verify_calls) == 2
+        assert [v["status"] for v in outcome_inc_true["verifier_verdicts"]] == [
+            "INCONCLUSIVE",
+            "PASS",
+        ]
+
+        # Case 2: Default (verifier_challenge_on_inconclusive=False) stops cleanly on
+        # INCONCLUSIVE without issuing a challenge prompt or a redundant second round.
+        fake_no_inc = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="INCONCLUSIVE",
+                findings="UNVERIFIED: External service is stopped.",
+                ended_by="verdict",
+                job_id="v-no-inc-1",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener_no_inc(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_inc
+
+        cfg_no_inc = _base_config(
+            tmp_path / "default_false",
+            verifier_rounds=2,
+        )
+        assert cfg_no_inc.verifier_challenge_on_inconclusive is False
+        outcome_no_inc = await run_guest_worker(
+            cfg_no_inc,
+            session_opener=opener_no_inc,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_no_inc["status"] == "completed"
+        assert len(fake_no_inc.prompts) == 1
+        assert len(fake_no_inc.verify_calls) == 1
+        assert [v["status"] for v in outcome_no_inc["verifier_verdicts"]] == ["INCONCLUSIVE"]
+        assert outcome_no_inc["final_text"] == "Initial completion."
+
+        # Case 3: verifier_challenge_on_inconclusive=False STILL challenges on FAIL.
+        fail_round = {"n": 0}
+
+        def on_verify_fail_then_pass(**kwargs: Any) -> VerifierVerdict:
+            del kwargs
+            fail_round["n"] += 1
+            if fail_round["n"] == 1:
+                return VerifierVerdict(
+                    status="FAIL",
+                    findings="UNMET: Output file missing required header.",
+                    ended_by="verdict",
+                    job_id="v-fail-1",
+                )
+            return VerifierVerdict(
+                status="PASS",
+                findings="Required header verified present.",
+                ended_by="verdict",
+                job_id="v-fail-2",
+            )
+
+        fake_fail = FakeSession(on_prompt=on_prompt, on_verify=on_verify_fail_then_pass)
+
+        @asynccontextmanager
+        async def opener_fail(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_fail
+
+        cfg_fail = _base_config(
+            tmp_path / "disabled_fail",
+            verifier_rounds=2,
+            verifier_challenge_on_inconclusive=False,
+        )
+        outcome_fail = await run_guest_worker(
+            cfg_fail,
+            session_opener=opener_fail,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_fail["status"] == "completed"
+        assert len(fake_fail.prompts) == 2
+        assert len(fake_fail.verify_calls) == 2
+        assert [v["status"] for v in outcome_fail["verifier_verdicts"]] == ["FAIL", "PASS"]
+
+    def test_cli_verifier_challenge_on_inconclusive_flag_and_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        parser = build_parser()
+        assert parser.parse_args(["--config", "c.json"]).verifier_challenge_on_inconclusive is None
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--no-verifier-challenge-on-inconclusive"]
+            ).verifier_challenge_on_inconclusive
+            is False
+        )
+        assert (
+            parser.parse_args(
+                ["--config", "c.json", "--verifier-challenge-on-inconclusive"]
+            ).verifier_challenge_on_inconclusive
+            is True
+        )
+
+        seen_configs: list[GuestWorkerConfig] = []
+
+        async def fake_run(config: GuestWorkerConfig) -> dict[str, Any]:
+            seen_configs.append(config)
+            return {"status": "completed"}
+
+        monkeypatch.setattr(gw_mod, "_run_with_sigterm", fake_run)
+
+        cfg_default_path = tmp_path / "cfg_default.json"
+        cfg_default_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out_default"),
+                    "config_dir": str(tmp_path / "cfg_default"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_true_path = tmp_path / "cfg_true.json"
+        cfg_true_path.write_text(
+            json.dumps(
+                {
+                    "instruction": "Do the task",
+                    "provider": "openai",
+                    "model": "gpt-5.4",
+                    "output_dir": str(tmp_path / "out_true"),
+                    "config_dir": str(tmp_path / "cfg_true"),
+                    "verifier_challenge_on_inconclusive": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Default JSON (omitted -> False), CLI omitted -> False
+        assert main(["--config", str(cfg_default_path)]) == 0
+        # Default JSON (False), CLI --verifier-challenge-on-inconclusive -> overrides to True
+        assert (
+            main(["--config", str(cfg_default_path), "--verifier-challenge-on-inconclusive"]) == 0
+        )
+        # JSON explicit true, CLI omitted -> preserves True
+        assert main(["--config", str(cfg_true_path)]) == 0
+        # JSON explicit true, CLI --no-verifier-challenge-on-inconclusive -> overrides to False
+        assert (
+            main(["--config", str(cfg_true_path), "--no-verifier-challenge-on-inconclusive"]) == 0
+        )
+
+        assert [c.verifier_challenge_on_inconclusive for c in seen_configs] == [
+            False,
+            True,
+            True,
+            False,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_wall_bound_aborts_turn_and_skips_verifier(self, tmp_path: Path) -> None:
+        async def on_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            for _ in range(100):
+                if sess.aborted_reason is not None:
+                    msg = Message(
+                        role="assistant",
+                        content=[TextContent(text="partial")],
+                        stop_reason="aborted",
+                    )
+                    sess.emit_event(AgentEndEvent(messages=[msg]))
+                    return
+                await asyncio.sleep(0.01)
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier must not run after wall timeout"),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, wall_s=0.08, verifier_rounds=2)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert fake.aborted_reason == "guest worker wall budget"
+        assert outcome["status"] == "wall_timeout"
+        assert outcome["terminal_reason"] == "wall-timeout"
+        assert outcome["verifier_verdicts"] == []
+
+    @pytest.mark.asyncio
+    async def test_usd_spend_cap_refuses_further_requests(self, tmp_path: Path) -> None:
+        admission = UsdSpendAdmission(0.01, model_label="anthropic/claude-sonnet-4-6")
+        assert admission.allowance.resource == "provider_usd_micros"
+        assert admission.cap_micros == 10_000
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            # First request spends $0.015 > cap $0.01.
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="r1",
+                    usage=Usage(input_tokens=100, output_tokens=50, usd_cost=0.015),
+                    usage_reported=True,
+                )
+            )
+            # Second request must be refused by RequestAdmission!
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="r2",
+                    usage=Usage(input_tokens=100, output_tokens=50, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, max_usd=0.01, verifier_rounds=2)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert outcome["status"] == "budget_cap"
+        assert outcome["terminal_reason"] == "budget-cap"
+        assert outcome["requests"] == 1
+        assert outcome["verifier_verdicts"] == []
+
+        # Direct unit check of UsdSpendAdmission refusal exception.
+        finish = admission.admit("direct-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="direct-1",
+                usage=Usage(input_tokens=10, output_tokens=10, usd_cost=0.01),
+                usage_reported=True,
+            )
+        )
+        finish()
+        with pytest.raises(RequestAdmissionRefused, match="budget-cap"):
+            admission.admit("direct-2")
+
+    def test_mcp_declaration_forwards_desktop_env_and_never_api_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B1: declare_desktop_mcp_server forwards desktop/runtime env vars only.
+        monkeypatch.setenv("DISPLAY", ":99")
+        monkeypatch.setenv("XAUTHORITY", "/home/user/.Xauthority")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        monkeypatch.setenv("LANG", "en_US.UTF-8")
+        monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+        monkeypatch.setenv("PYTHONPATH", "/opt/lop-checkout")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-never-forward")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-never-forward")
+        monkeypatch.setenv("CUSTOM_INFERENCE_KEY", "sk-custom-never-forward")
+
+        cfg = _base_config(tmp_path, api_key_env="CUSTOM_INFERENCE_KEY")
+        decl = declare_desktop_mcp_server(cfg, config_dir=Path(cfg.config_dir))
+        parsed = json.loads(decl.config_path.read_text(encoding="utf-8"))
+        env = parsed["mcpServers"][DESKTOP_SERVER_NAME]["env"]
+
+        assert env == {
+            "DISPLAY": ":99",
+            "XAUTHORITY": "/home/user/.Xauthority",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "WAYLAND_DISPLAY": "wayland-0",
+            "XDG_SESSION_TYPE": "x11",
+            "LANG": "en_US.UTF-8",
+            "LC_ALL": "en_US.UTF-8",
+            "PYTHONPATH": "/opt/lop-checkout",
+        }
+        for forbidden in ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "CUSTOM_INFERENCE_KEY"):
+            assert forbidden not in env
+
+    def test_seeded_config_enforces_shell_environment_allowlist_and_excludes_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M1: seeded config.yml puts bash/eval in allowlist mode, keeping desktop
+        # vars while stripping all provider API keys and config.api_key_env.
+        monkeypatch.setenv("DISPLAY", ":99")
+        monkeypatch.setenv("XAUTHORITY", "/home/user/.Xauthority")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-leak-guard")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-leak-guard")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-leak-guard")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-leak-guard")
+        monkeypatch.setenv("CUSTOM_PROVIDER_KEY", "sk-custom-leak-guard")
+
+        cfg = _base_config(tmp_path, api_key_env="CUSTOM_PROVIDER_KEY")
+        cfg_dir = Path(cfg.config_dir)
+        _seed_config_dir(cfg, cfg_dir)
+
+        raw_cfg = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
+        shell_cfg = raw_cfg["values"]["shell_environment"]
+        assert shell_cfg["mode"] == MODE_ALLOWLIST
+        assert "DISPLAY" in shell_cfg["inherit"]
+        assert "XAUTHORITY" in shell_cfg["inherit"]
+        assert "CUSTOM_PROVIDER_KEY" in shell_cfg["exclude"]
+        assert "ANTHROPIC_API_KEY" in shell_cfg["exclude"]
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_dir))
+        reset_policy_cache()
+        try:
+            policy = load_policy()
+            child = child_environment(policy, parent=dict(os.environ))
+        finally:
+            reset_policy_cache()
+
+        assert child.get("DISPLAY") == ":99"
+        assert child.get("XAUTHORITY") == "/home/user/.Xauthority"
+        for secret_key in (
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "CUSTOM_PROVIDER_KEY",
+        ):
+            assert secret_key not in child
+
+    @pytest.mark.asyncio
+    async def test_verifier_local_inspector_enforces_budget_and_passes_text_and_visual(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B3: inspect_target works with counted_host_tools + VerifierEvidence so
+        # text-only, visual-only, and mixed visual+text requirements all return PASS,
+        # command budget is enforced, writes are refused without charging budget,
+        # and provider credentials never leak into inspect commands.
+        (tmp_path / "report.txt").write_text("Total sum: 42\n", encoding="utf-8")
+        chart_path = tmp_path / "chart.png"
+        chart_path.write_bytes(_png_bytes(640, 480, color=(40, 120, 200)))
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-inspector-secret")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-inspector-secret")
+
+        screen_img = ImageContent(
+            data=__import__("base64").b64encode(_png_bytes(640, 480)).decode("ascii"),
+            mime_type="image/png",
+        )
+        typed_evidence = VerifierEvidence(
+            items=(VerifierEvidenceItem("frame:final_screen", screen_img),),
+            required_modalities=frozenset(),
+        )
+        inspector = build_local_verifier_inspector(
+            cwd=tmp_path,
+            excluded_env_names=frozenset({"ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"}),
+            secrets=("sk-ant-inspector-secret", "sk-ds-inspector-secret"),
+        )
+        exhausted = {"hit": False}
+        wrapped, count_fn = counted_host_tools(
+            [inspector],
+            limit=2,
+            on_call=lambda _c: None,
+            on_exhausted=lambda: exhausted.__setitem__("hit", True),
+            on_result=typed_evidence.record_result,
+        )
+        tool = wrapped[0]
+        ctx = ToolContext(cwd=str(tmp_path))
+
+        # 1) Write attempt refused without charging the command budget.
+        write_res = await tool.execute(
+            "c0", {"command": "echo hacked > report.txt"}, None, None, ctx
+        )
+        assert write_res.is_error is True
+        assert write_res.details and write_res.details.get(NOT_DISPATCHED_DETAIL) is True
+        assert count_fn() == 0
+
+        # 2) Read-only shell command stamps inspection-1 (text) and hides API keys.
+        read_res = await tool.execute(
+            "c1",
+            {"command": "cat report.txt; printf 'KEY=%s' \"${ANTHROPIC_API_KEY:-CLEAN}\""},
+            None,
+            None,
+            ctx,
+        )
+        assert read_res.is_error is False
+        assert count_fn() == 1
+        assert "inspection-1" in typed_evidence.registry
+        assert typed_evidence.registry["inspection-1"].modality == "text"
+        joined = "\n".join(getattr(b, "text", "") for b in read_res.content)
+        assert "Total sum: 42" in joined
+        assert "KEY=CLEAN" in joined
+        assert "sk-ant-inspector-secret" not in joined
+
+        # 3) Local image inspection stamps inspection-2 (image) via bound_screen_frame.
+        img_res = await tool.execute("c2", {"image_path": "chart.png"}, None, None, ctx)
+        assert img_res.is_error is False
+        assert count_fn() == 2
+        assert "inspection-2" in typed_evidence.registry
+        assert typed_evidence.registry["inspection-2"].modality == "image"
+
+        # 4) Third call hits max_commands=2 cap and is refused cleanly.
+        cap_res = await tool.execute("c3", {"command": "ls"}, None, None, ctx)
+        assert cap_res.is_error is True
+        assert exhausted["hit"] is True
+
+        # 5) Text-only assessment PASSes cleanly.
+        text_only_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "report.txt records total 42",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["inspection-1"],
+                        "findings": "Observed 'Total sum: 42' in report.txt.",
+                    }
+                ]
+            }
+        )
+        status_text, findings_text = assess_completion(text_only_json, typed_evidence)
+        assert status_text == "PASS", findings_text
+
+        # 6) Mixed visual + text assessment PASSes cleanly.
+        mixed_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "Desktop displays app window",
+                        "status": "MET",
+                        "modality": "image",
+                        "evidence_ids": ["frame:final_screen", "inspection-2"],
+                        "findings": "Verified screen and generated chart.",
+                    },
+                    {
+                        "requirement": "report.txt records total 42",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["inspection-1"],
+                        "findings": "Observed 'Total sum: 42' in report.txt.",
+                    },
+                ]
+            }
+        )
+        status_mixed, findings_mixed = assess_completion(mixed_json, typed_evidence)
+        assert status_mixed == "PASS", findings_mixed
+
+        # 7) Mismatched modality (text claim citing only image ID) still fails closed!
+        mismatch_json = json.dumps(
+            {
+                "requirements": [
+                    {
+                        "requirement": "report.txt records total 42",
+                        "status": "MET",
+                        "modality": "text",
+                        "evidence_ids": ["frame:final_screen"],
+                        "findings": "Claimed from screenshot only.",
+                    }
+                ]
+            }
+        )
+        status_bad, findings_bad = assess_completion(mismatch_json, typed_evidence)
+        assert status_bad == "INCONCLUSIVE"
+        assert "cites no text evidence" in findings_bad
+
+    @pytest.mark.asyncio
+    async def test_cancellation_records_cancelled_status_and_cleans_up_even_on_io_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M3 + m4: cancellation writes status="cancelled" (never "completed"),
+        # explicit api_key_env overrides pre-existing ANTHROPIC_API_KEY and restores it,
+        # and cleanup runs even if artifact persistence raises OSError.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-preexisting-ambient")
+        monkeypatch.setenv("OVERRIDE_KEY", "sk-override-secret-value")
+
+        started = asyncio.Event()
+        seen_env_during_prompt: dict[str, str | None] = {}
+
+        async def on_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del sess, text, images
+            seen_env_during_prompt["ANTHROPIC_API_KEY"] = os.environ.get("ANTHROPIC_API_KEY")
+            started.set()
+            await asyncio.sleep(30.0)
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path,
+            api_key_env="OVERRIDE_KEY",
+            allow_ambient=False,
+            verifier_rounds=0,
+        )
+        cfg_dir = Path(cfg.config_dir)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "credentials.env").write_text("SECRET=1\n", encoding="utf-8")
+
+        task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        )
+        await started.wait()
+        assert seen_env_during_prompt["ANTHROPIC_API_KEY"] == "sk-override-secret-value"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Outcome persisted as cancelled, never completed!
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+        # Sensitive file removed and pre-existing ANTHROPIC_API_KEY restored!
+        assert not (cfg_dir / "credentials.env").exists()
+        assert os.environ.get("ANTHROPIC_API_KEY") == "sk-preexisting-ambient"
+
+        # Cleanup still runs even when _write_outcome_json raises OSError!
+        (cfg_dir / "auth.json").write_text('{"token":"x"}\n', encoding="utf-8")
+
+        def ok_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="done")], stop_reason="stop")
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake2 = FakeSession(on_prompt=ok_prompt)
+
+        @asynccontextmanager
+        async def opener2(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake2
+
+        with pytest.raises(OSError, match="disk full"):
+            monkeypatch.setattr(
+                "local_operator.evaluation.guest_worker._write_outcome_json",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+            )
+            await run_guest_worker(
+                cfg,
+                session_opener=opener2,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        assert not (cfg_dir / "auth.json").exists()
+        assert os.environ.get("ANTHROPIC_API_KEY") == "sk-preexisting-ambient"
+
+    @pytest.mark.asyncio
+    async def test_archive_aware_verifier_transcript_copy_and_config_validators(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # B4: compressed verifier transcript (transcript.jsonl.gz) is read via
+        # compression.iter_lines and scrubbed into output_dir/verifier/<job_id>.jsonl.
+        secret_value = "sk-ant-archive-canary-987654"
+        monkeypatch.setenv("ARCHIVE_SECRET_KEY", secret_value)
+
+        verifier_dir = tmp_path / "ver-compressed-session"
+        verifier_dir.mkdir()
+        with gzip.open(verifier_dir / "transcript.jsonl.gz", "wt", encoding="utf-8") as gz:
+            gz.write(json.dumps({"role": "assistant", "text": f"saw {secret_value}"}) + "\n")
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done")], stop_reason="stop")
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS",
+                findings="ok",
+                ended_by="verdict",
+                job_id="ver-gz-1",
+                transcript_dir=str(verifier_dir),
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, api_key_env="ARCHIVE_SECRET_KEY", verifier_rounds=1)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        copied = Path(cfg.output_dir) / "verifier" / "ver-gz-1.jsonl"
+        assert copied.is_file()
+        content = copied.read_text(encoding="utf-8")
+        assert "saw " in content
+        assert secret_value not in content
+        assert outcome["verifier_transcripts"] == {"ver-gz-1": "verifier/ver-gz-1.jsonl"}
+
+        # m2 + m3: service_prefix and endpoint URL scheme validation on config.
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, service_prefix="--bad-prefix")
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, screenshot_url="file:///etc/passwd")
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, a11y_url="ftp://127.0.0.1/a11y")
+
+    @pytest.mark.asyncio
+    async def test_sigterm_handler_cancels_guest_worker_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # M3: _run_with_sigterm translates POSIX SIGTERM into task cancellation
+        # so finally writes status="cancelled" and runs cleanup.
+        import signal
+
+        from local_operator.evaluation.guest_worker import _run_with_sigterm
+
+        started = asyncio.Event()
+
+        async def blocking_worker(cfg: GuestWorkerConfig) -> dict[str, Any]:
+            del cfg
+            started.set()
+            await asyncio.sleep(30.0)
+            return {"status": "completed"}
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.run_guest_worker", blocking_worker
+        )
+        cfg = _base_config(tmp_path, verifier_rounds=0)
+
+        task = asyncio.create_task(_run_with_sigterm(cfg))
+        await started.wait()
+        os.kill(os.getpid(), signal.SIGTERM)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    def test_usd_spend_admission_ignores_aborted_and_zero_token_requests(self) -> None:
+        admission = UsdSpendAdmission(1.0, model_label="unknown-provider/unknown-model-xyz")
+
+        # 1) Unsettled finish() (cancelled verifier subagent / aborted stream) must NOT poison cost.
+        finish_aborted = admission.admit("aborted-1")
+        finish_aborted()
+        assert "aborted-1" not in admission.pending
+        assert admission.stop is None
+
+        # 2) Settled with usage=None must NOT poison cost.
+        finish_none = admission.admit("none-usage-1")
+        admission.settle(RequestFinalObservation(request_id="none-usage-1", usage=None))
+        finish_none()
+        assert "none-usage-1" not in admission.pending
+
+        # 3) Settled with zero-token usage on an unpriced model must NOT poison cost.
+        finish_zero = admission.admit("zero-tokens-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="zero-tokens-1",
+                usage=Usage(
+                    input_tokens=0,
+                    output_tokens=0,
+                    cache_read_tokens=0,
+                    cache_write_tokens=0,
+                ),
+            )
+        )
+        finish_zero()
+        assert "zero-tokens-1" not in admission.pending
+
+        # Subsequent request is still admitted cleanly.
+        finish_billed = admission.admit("billed-known-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="billed-known-1",
+                usage=Usage(input_tokens=100, output_tokens=50, usd_cost=0.25),
+                usage_reported=True,
+            )
+        )
+        finish_billed()
+
+        # 4) Positive-token settled response with unknown price STILL refuses as cost-unreported.
+        finish_unpriced = admission.admit("unpriced-positive-1")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="unpriced-positive-1",
+                requested_provider="unknown-provider",
+                requested_model_id="unknown-model-xyz",
+                usage=Usage(input_tokens=500, output_tokens=100),
+                usage_reported=True,
+            )
+        )
+        finish_unpriced()
+        with pytest.raises(RequestAdmissionRefused, match="cost-unreported"):
+            admission.admit("after-unpriced")
+        assert admission.stop is not None
+        assert admission.stop.reason == "cost-unreported"
+
+    def test_seeded_config_exclude_only_lists_defined_credential_vars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from local_operator.tools.shell_env import provider_credential_names
+
+        for cred in provider_credential_names():
+            monkeypatch.delenv(cred, raising=False)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-defined-only")
+        monkeypatch.delenv("UNSET_CUSTOM_API_KEY", raising=False)
+
+        cfg = _base_config(
+            tmp_path,
+            provider="openrouter",
+            model="anthropic/claude-sonnet-4-6",
+            api_key_env="UNSET_CUSTOM_API_KEY",
+        )
+        cfg_dir = Path(cfg.config_dir)
+        _seed_config_dir(cfg, cfg_dir)
+
+        raw_cfg = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
+        shell_cfg = raw_cfg["values"]["shell_environment"]
+        assert shell_cfg["mode"] == MODE_ALLOWLIST
+        assert "OPENROUTER_API_KEY" in shell_cfg["exclude"]
+        assert "UNSET_CUSTOM_API_KEY" not in shell_cfg["exclude"]
+        # Every listed exclude variable must currently exist in os.environ.
+        assert all(name in os.environ for name in shell_cfg["exclude"])
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg_dir))
+        reset_policy_cache()
+        try:
+            with caplog.at_level("WARNING", logger="local_operator.tools.shell_env"):
+                policy = load_policy()
+                child = child_environment(policy)
+        finally:
+            reset_policy_cache()
+
+        assert "OPENROUTER_API_KEY" not in child
+        assert not [
+            rec for rec in caplog.records if "shell_environment.exclude names" in rec.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_recoverable_context_and_wire_budget_error_retries_and_completes(
+        self, tmp_path: Path
+    ) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            attempt = len(sess.prompts)
+            if attempt == 1:
+                assert images is not None and len(images) == 1
+                # Simulate Session._recover_if_request_too_large tightening wire budget.
+                sess._wire_budget_override = 12_000_000
+                sess.emit_event(
+                    AgentEndEvent(
+                        messages=[],
+                        error=(
+                            "invalid request (HTTP 404): No endpoints found. Every candidate "
+                            "endpoint was removed during routing: Filter by Image Support "
+                            "removed 1 endpoint; Filter by Context Length removed all"
+                        ),
+                    )
+                )
+                return
+            assert images is None
+            assert "automatically trimmed" in text
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Recovered and finished!")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS", findings="ok", ended_by="verdict", job_id="v1"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, verifier_rounds=1, recoverable_retry_backoff_s=0.0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["final_text"] == "Recovered and finished!"
+        assert len(fake.prompts) == 2
+        assert len(fake.verify_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_recoverable_error_retries_capped_and_non_recoverable_does_not_retry(
+        self, tmp_path: Path
+    ) -> None:
+        # 1) Repeated recoverable compactions are strictly capped at MAX_RECOVERABLE_ERROR_RETRIES.
+        def always_compacting_error(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_event(AgentEndEvent(messages=[], error="invalid request (HTTP 413): too big"))
+            sess.emit_event(CompactionEndEvent(reason="context-window", success=True))
+
+        fake_capped = FakeSession(
+            on_prompt=always_compacting_error,
+            on_verify=lambda **_: pytest.fail("verifier must not run on failed episode"),
+        )
+
+        @asynccontextmanager
+        async def opener_capped(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_capped
+
+        cfg_capped = _base_config(
+            tmp_path / "capped", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+        )
+        outcome_capped = await run_guest_worker(
+            cfg_capped,
+            session_opener=opener_capped,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_capped["status"] == "failed"
+        assert len(fake_capped.prompts) == 1 + MAX_RECOVERABLE_ERROR_RETRIES
+
+        # 2) Non-recoverable error (no compaction/wire/image/transient) does NOT retry.
+        def non_recoverable(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_event(
+                AgentEndEvent(messages=[], error="authentication failed (HTTP 401): bad key")
+            )
+            sess.emit_event(CompactionEndEvent(reason="context-window", success=False))
+
+        fake_no_retry = FakeSession(
+            on_prompt=non_recoverable,
+            on_verify=lambda **_: pytest.fail("verifier must not run on non-recoverable failure"),
+        )
+
+        @asynccontextmanager
+        async def opener_no_retry(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_retry
+
+        cfg_no_retry = _base_config(
+            tmp_path / "noretry", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+        )
+        outcome_no_retry = await run_guest_worker(
+            cfg_no_retry,
+            session_opener=opener_no_retry,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome_no_retry["status"] == "failed"
+        assert len(fake_no_retry.prompts) == 1
+
+    @pytest.mark.asyncio
+    async def test_transient_429_retries_after_backoff_and_completes(self, tmp_path: Path) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_event(
+                    AgentEndEvent(
+                        messages=[],
+                        error=(
+                            "rate limit or quota exceeded (HTTP 429): "
+                            "temporarily rate-limited upstream"
+                        ),
+                    )
+                )
+                return
+            assert "transient upstream error" in text
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Completed after 429 retry")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS", findings="verified", ended_by="verdict", job_id="v-429"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path, verifier_rounds=1, recoverable_retry_backoff_s=0.0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["final_text"] == "Completed after 429 retry"
+        assert len(fake.prompts) == 2
+        assert len(fake.verify_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_permanent_errors_never_retry_even_after_compaction(self, tmp_path: Path) -> None:
+        """MAJOR-1: Permanent errors (401/402/403/invalid-key/billing/refusal) must
+        NEVER retry even when compaction succeeds during or after the failing turn."""
+        from local_operator.providers.failover import ProviderError
+
+        permanent_errors = [
+            str(ProviderError(401, "Invalid API key")),
+            str(ProviderError(402, "Insufficient credits")),
+            str(ProviderError(403, "Key limit exceeded / quota exceeded")),
+            str(ProviderError(400, "Input text data may contain inappropriate content")),
+        ]
+        for idx, err_text in enumerate(permanent_errors):
+
+            def on_prompt(
+                sess: FakeSession,
+                text: str,
+                images: Sequence[ImageContent] | None,
+                *,
+                _err: str = err_text,
+            ) -> None:
+                del text, images
+                # Mid-turn compaction + post-error compaction + wire change still must not retry.
+                sess.emit_event(CompactionEndEvent(reason="mid-turn", success=True))
+                sess._wire_budget_override = 10_000_000
+                sess.emit_event(AgentEndEvent(messages=[], error=_err))
+                sess.emit_event(CompactionEndEvent(reason="context-window", success=True))
+
+            fake = FakeSession(
+                on_prompt=on_prompt,
+                on_verify=lambda **_: pytest.fail("verifier must not run on permanent error"),
+            )
+
+            @asynccontextmanager
+            async def opener(
+                spec: SessionSpec,
+                *,
+                roots: SessionRoots,
+                mode: str = "own",
+                _fake: FakeSession = fake,
+            ):
+                del spec, roots, mode
+                yield _fake
+
+            cfg = _base_config(
+                tmp_path / f"perm-{idx}", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+            )
+            outcome = await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+            assert outcome["status"] == "failed", err_text
+            assert len(fake.prompts) == 1, f"permanent error retried: {err_text}"
+
+    @pytest.mark.asyncio
+    async def test_mid_turn_compaction_before_context_error_does_not_retry_without_post_recovery(
+        self, tmp_path: Path
+    ) -> None:
+        """MAJOR-1: A mid-turn compaction BEFORE a failing AgentEndEvent does not
+        count as post-error recovery when nothing shrank after the error."""
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_event(CompactionEndEvent(reason="mid-turn", success=True))
+            sess.emit_event(
+                AgentEndEvent(
+                    messages=[],
+                    error="invalid request (HTTP 400): maximum context length is 128000",
+                )
+            )
+            sess.emit_event(CompactionEndEvent(reason="context-window", success=False))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier must not run on unrecovered overflow"),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(tmp_path / "midturn", verifier_rounds=1, recoverable_retry_backoff_s=0.0)
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "failed"
+        assert len(fake.prompts) == 1
+
+    def test_transient_and_permanent_error_classifiers_reject_permanent_4xx(self) -> None:
+        """MAJOR-2: Rendered permanent HTTP 400/401/402/403/404 errors (including
+        ProviderError(403, quota) rendered as 'rate limit or quota exceeded (HTTP 403)')
+        must NEVER match _is_transient_upstream_error."""
+        from local_operator.providers.failover import ProviderError
+
+        non_transient = [
+            str(ProviderError(403, "Key limit exceeded / quota exceeded")),
+            str(ProviderError(403, "Quota exceeded for project", retry_after_ms=5000)),
+            str(ProviderError(401, "Invalid API key for rate_limit tier")),
+            str(ProviderError(402, "Insufficient credits")),
+            str(ProviderError(400, "Insufficient quota on account")),
+            str(ProviderError(400, "Unknown parameter: rate_limit")),
+            str(ProviderError(404, "No endpoints found for rate_limit model")),
+            str(ProviderError(429, "Insufficient quota — check your plan and billing details")),
+            "No progress: bash returned the same errors for 6 unchanged tool batches.",
+        ]
+        for err_text in non_transient:
+            assert not _is_transient_upstream_error(err_text), err_text
+            assert not _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+        assert _is_permanent_error(str(ProviderError(403, "Key limit exceeded / quota exceeded")))
+        assert _is_permanent_error(str(ProviderError(401, "Invalid API key")))
+        assert _is_permanent_error(str(ProviderError(402, "Insufficient credits")))
+        assert not _is_context_recoverable_error(str(ProviderError(401, "Invalid API key")))
+        assert not _is_context_recoverable_error(
+            str(ProviderError(403, "Key limit exceeded / quota exceeded"))
+        )
+        assert _is_context_recoverable_error(
+            str(ProviderError(400, "maximum context length is 128000"))
+        )
+        assert _is_context_recoverable_error(str(ProviderError(413, "too big")))
+        assert _is_context_recoverable_error(str(ProviderError(400, "Could not process image")))
+
+        transient = [
+            str(ProviderError(429, "temporarily rate-limited upstream")),
+            str(ProviderError(429, "Too many requests", retry_after_ms=3000)),
+            str(ProviderError(500, "Internal server error")),
+            str(ProviderError(502, "Bad gateway")),
+            str(ProviderError(503, "Service unavailable")),
+            str(ProviderError(504, "Gateway timeout")),
+            str(ProviderError(529, "Overloaded")),
+            str(ProviderError(None, "ReadTimeout", kind="timeout")),
+            str(ProviderError(None, "RemoteProtocolError: peer closed", kind="transient")),
+        ]
+        for err_text in transient:
+            assert _is_transient_upstream_error(err_text), err_text
+            assert _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+    @pytest.mark.asyncio
+    async def test_exhausted_spend_admission_skips_retry_backoff_and_continuation(
+        self, tmp_path: Path
+    ) -> None:
+        """MINOR-1: When spend is already exhausted at the end of a failing turn,
+        _prompt_with_recovery must bail immediately with zero backoff sleep and
+        zero continuation prompt."""
+        import time
+
+        admission = UsdSpendAdmission(0.50, model_label="anthropic/claude-sonnet-4-6")
+        assert not admission.is_exhausted()
+        finish = admission.admit("r-cap")
+        admission.settle(
+            RequestFinalObservation(
+                request_id="r-cap",
+                usage=Usage(input_tokens=100, output_tokens=50, usd_cost=0.50),
+                usage_reported=True,
+            )
+        )
+        finish()
+        assert admission.is_exhausted()
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="r1",
+                    usage=Usage(input_tokens=100, output_tokens=50, usd_cost=1.00),
+                    usage_reported=True,
+                )
+            )
+            sess.emit_event(
+                AgentEndEvent(
+                    messages=[],
+                    error="rate limit or quota exceeded (HTTP 429): temporarily rate-limited",
+                )
+            )
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier must not run when budget is exhausted"),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "exhausted",
+            max_usd=0.50,
+            verifier_rounds=1,
+            recoverable_retry_backoff_s=15.0,
+        )
+        started = time.monotonic()
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"slept retry backoff despite exhausted budget: {elapsed:.2f}s"
+        assert len(fake.prompts) == 1
+        assert outcome["status"] == "budget_cap"
+        assert outcome["terminal_reason"] == "budget-cap"
+
+    def test_seed_config_dir_writes_and_merges_compaction_threshold_tokens(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.config import ConfigManager
+        from local_operator.session_factory import coerce_compaction_settings
+
+        # 1) Default None omits compaction section on fresh config.yml.
+        cfg_default = _base_config(tmp_path / "default")
+        cfg_default_dir = Path(cfg_default.config_dir)
+        _seed_config_dir(cfg_default, cfg_default_dir)
+        raw_default = yaml.safe_load((cfg_default_dir / "config.yml").read_text(encoding="utf-8"))
+        assert "compaction" not in raw_default["values"]
+
+        # 2) Positive compaction_threshold_tokens writes values.compaction.threshold_tokens
+        #    on fresh config.yml and is read back by ConfigManager + coerce_compaction_settings.
+        cfg_fresh = _base_config(tmp_path / "fresh", compaction_threshold_tokens=120_000)
+        cfg_fresh_dir = Path(cfg_fresh.config_dir)
+        _seed_config_dir(cfg_fresh, cfg_fresh_dir)
+        raw_fresh = yaml.safe_load((cfg_fresh_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_fresh["values"]["compaction"] == {"threshold_tokens": 120_000}
+
+        cm = ConfigManager(cfg_fresh_dir)
+        compaction_settings = coerce_compaction_settings(cm.get_config_value("compaction", None))
+        assert compaction_settings is not None
+        assert compaction_settings.threshold_tokens == 120_000
+
+        # 3) Updating an existing config.yml merges into values.compaction without
+        #    clobbering sibling compaction keys or unrelated values.
+        cfg_existing = _base_config(tmp_path / "existing", compaction_threshold_tokens=180_000)
+        cfg_existing_dir = Path(cfg_existing.config_dir)
+        cfg_existing_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_existing_dir / "config.yml").write_text(
+            yaml.safe_dump(
+                {
+                    "values": {
+                        "hosting": "anthropic",
+                        "model_name": "claude-sonnet-4-6",
+                        "shell_environment": {"mode": MODE_ALLOWLIST, "inherit": ["PATH"]},
+                        "compaction": {
+                            "strategy": "text",
+                            "keep_recent_tokens": 12_000,
+                            "threshold_tokens": 400_000,
+                        },
+                    }
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        _seed_config_dir(cfg_existing, cfg_existing_dir)
+        raw_existing = yaml.safe_load((cfg_existing_dir / "config.yml").read_text(encoding="utf-8"))
+        assert raw_existing["values"]["compaction"] == {
+            "strategy": "text",
+            "keep_recent_tokens": 12_000,
+            "threshold_tokens": 180_000,
+        }
+        assert raw_existing["values"]["shell_environment"] == {
+            "mode": MODE_ALLOWLIST,
+            "inherit": ["PATH"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_mis_tagged_http_400_upload_timeout_is_transient_and_retries(
+        self, tmp_path: Path
+    ) -> None:
+        from local_operator.providers.failover import ProviderError
+
+        transient_400s = [
+            "provider timeout (HTTP 400): Timed out receiving request body",
+            "provider timeout (HTTP 400, retry in 5s): Timed out receiving request body",
+            "provider timeout (HTTP 400): upstream read timed out",
+            "invalid request (HTTP 400): Timed out receiving request body",
+            str(ProviderError(400, "Timed out receiving request body")),
+        ]
+        for err_text in transient_400s:
+            assert _is_transient_upstream_error(err_text), err_text
+            assert _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+        rejected = [
+            "invalid request (HTTP 400): malformed JSON in request body",
+            "invalid request (HTTP 400): Unknown parameter 'temperature_foo'",
+            "invalid request (HTTP 400): schema validation failed",
+            "invalid request (HTTP 400): maximum context length is 128000",
+            "invalid request (HTTP 400): prompt contained 'provider timeout (HTTP 400)'",
+            "provider timeout (HTTP 400): Invalid API key",
+            "provider timeout (HTTP 400): Insufficient credits",
+            "authentication failed (HTTP 401): Timed out receiving request body",
+            "provider timeout (HTTP 403): Timed out receiving request body",
+            "invalid request (HTTP 404): Timed out receiving request body",
+            "aborted: Timed out receiving request body",
+        ]
+        for err_text in rejected:
+            assert not _is_transient_upstream_error(err_text), err_text
+            assert not _is_transient_upstream_error(
+                AgentEndEvent(messages=[], error=err_text)
+            ), err_text
+
+        # End-to-end retry via run_guest_worker confirms continuation and completion.
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_event(
+                    AgentEndEvent(
+                        messages=[],
+                        error="provider timeout (HTTP 400): Timed out receiving request body",
+                    )
+                )
+                return
+            assert "transient upstream error" in text
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="Recovered after HTTP 400 upload timeout")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS", findings="ok", ended_by="verdict", job_id="v-400-timeout"
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "timeout400", verifier_rounds=1, recoverable_retry_backoff_s=0.0
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert outcome["final_text"] == "Recovered after HTTP 400 upload timeout"
+        assert len(fake.prompts) == 2
+
+
+@pytest.fixture
+def archive_io_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., tuple[GuestWorkerConfig, Any, str]]:
+    """Build isolated guest-worker runs with billed usage and a secret canary."""
+    secret_canary = "canary-archive-secret-value-987654"
+    monkeypatch.setenv("ARCHIVE_IO_TEST_KEY", secret_canary)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    case_counter = 0
+
+    def _build(
+        *,
+        on_prompt: Callable[[FakeSession, str, Sequence[ImageContent] | None], Any] | None = None,
+        with_usage: bool = True,
+    ) -> tuple[GuestWorkerConfig, Any, str]:
+        nonlocal case_counter
+        case_counter += 1
+        case_dir = tmp_path / f"archive_io_case_{case_counter}"
+        cfg = _base_config(
+            case_dir,
+            api_key_env="ARCHIVE_IO_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=0,
+        )
+        cfg_dir = Path(cfg.config_dir)
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "credentials.env").write_text("SECRET=1\n", encoding="utf-8")
+
+        def _default_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            if with_usage:
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id=f"req-archive-{case_counter}",
+                        requested_provider="anthropic",
+                        requested_model_id="claude-sonnet-4-6",
+                        served_provider="anthropic",
+                        served_model_id="claude-sonnet-4-6",
+                        usage=Usage(
+                            input_tokens=1200,
+                            output_tokens=300,
+                            cache_read_tokens=400,
+                            cache_write_tokens=80,
+                            reasoning_tokens=40,
+                            usd_cost=0.025,
+                        ),
+                        usage_reported=True,
+                    )
+                )
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text=f"Task complete (canary={secret_canary})")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt or _default_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        return cfg, opener, secret_canary
+
+    return _build
+
+
+class TestGuestWorkerArchiveDurability:
+    @pytest.mark.asyncio
+    async def test_auxiliary_archive_io_error_preserves_outcome_usage_scrubbing_and_cleans_own_temp(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Control run: normal archive succeeds and leaves artifact_errors empty.
+        control_cfg, control_opener, secret_canary = archive_io_harness()
+        control_outcome = await run_guest_worker(
+            control_cfg,
+            session_opener=control_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        control_out_dir = Path(control_cfg.output_dir)
+        assert (control_out_dir / "outcome.json").is_file()
+        assert (control_out_dir / "events.jsonl.gz").is_file()
+        assert control_outcome["status"] == "completed"
+        assert control_outcome["terminal_reason"] == "completed"
+        assert control_outcome["events_file"] == "events.jsonl.gz"
+        assert control_outcome["artifact_errors"] == {}
+        assert control_outcome["requests"] == 1
+        assert control_outcome["estimated_usd_cost"] == pytest.approx(0.025)
+        assert secret_canary not in (control_out_dir / "outcome.json").read_text(encoding="utf-8")
+
+        # Fault run: real staging file is created via O_EXCL and fails mid-write with ENOSPC.
+        fail_cfg, fail_opener, secret_canary = archive_io_harness()
+        fail_out_dir = Path(fail_cfg.output_dir)
+        fail_out_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_tmp = fail_out_dir / ".unrelated-keep.tmp"
+        unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
+
+        real_unique_temp = unique_temp
+        real_text_wrapper = io.TextIOWrapper
+        seen_staging_paths: list[Path] = []
+
+        def _tracking_unique_temp(target: Any, *args: Any, **kwargs: Any) -> Path:
+            path = real_unique_temp(target, *args, **kwargs)
+            if Path(target).name == "events.jsonl.gz":
+                seen_staging_paths.append(path)
+            return path
+
+        class _FailingTextWrapper:
+            def __init__(self, inner: io.TextIOWrapper) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _FailingTextWrapper:
+                self._inner.__enter__()
+                return self
+
+            def write(self, data: str) -> int:
+                # Write a prefix so the staging file exists with bytes on disk before failing.
+                self._inner.write(data[:8])
+                self._inner.flush()
+                assert seen_staging_paths and seen_staging_paths[-1].is_file()
+                raise OSError(
+                    errno.ENOSPC,
+                    f"No space left on device while archiving token={secret_canary}",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.unique_temp", _tracking_unique_temp
+        )
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.io.TextIOWrapper",
+            lambda *args, **kwargs: _FailingTextWrapper(real_text_wrapper(*args, **kwargs)),
+        )
+
+        outcome = await run_guest_worker(
+            fail_cfg,
+            session_opener=fail_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # Primary receipt persisted and authoritative for session outcome + spend.
+        outcome_path = fail_out_dir / "outcome.json"
+        assert outcome_path.is_file()
+        raw_outcome = outcome_path.read_text(encoding="utf-8")
+        persisted = json.loads(raw_outcome)
+        assert persisted == outcome
+
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "completed"
+        assert outcome["error"] is None
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 1200
+        assert outcome["output_tokens"] == 300
+        assert outcome["cache_read_tokens"] == 400
+        assert outcome["cache_write_tokens"] == 80
+        assert outcome["reasoning_tokens"] == 40
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.025)
+        assert outcome["recorded_usd_cost"] == pytest.approx(0.025)
+
+        # Failed auxiliary archive never points to a missing file and records diagnostics.
+        assert outcome["events_file"] is None
+        assert not (fail_out_dir / "events.jsonl.gz").exists()
+        events_err = outcome["artifact_errors"]["events_file"]
+        assert events_err["error_type"] == "OSError"
+        assert events_err["errno"] == errno.ENOSPC
+        assert events_err["errno_name"] == "ENOSPC"
+        assert "No space left on device" in events_err["message"]
+
+        # Secret canary scrubbed from both persisted outcome.json and returned artifact_errors.
+        assert secret_canary not in raw_outcome
+        assert secret_canary not in json.dumps(outcome)
+
+        # Only this call's own failed staging temp was removed; unrelated temp stays untouched.
+        assert len(seen_staging_paths) == 1
+        assert not seen_staging_paths[0].exists()
+        assert list(fail_out_dir.glob(".events.jsonl.gz.*.tmp")) == []
+        assert unrelated_tmp.is_file()
+        assert unrelated_tmp.read_text(encoding="utf-8") == "keep-me\n"
+
+        # Sensitive files cleaned up and provider env restored.
+        assert not (Path(fail_cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    @pytest.mark.asyncio
+    async def test_auxiliary_archive_io_error_preserves_session_failure_classification_and_usage(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        secret_holder: list[str] = []
+
+        def failing_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-fail-then-archive-err",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(
+                        input_tokens=600,
+                        output_tokens=150,
+                        cache_read_tokens=0,
+                        cache_write_tokens=0,
+                        reasoning_tokens=10,
+                        usd_cost=0.011,
+                    ),
+                    usage_reported=True,
+                )
+            )
+            raise RuntimeError(f"session boom key={secret_holder[0]}")
+
+        cfg, opener, secret_canary = archive_io_harness(on_prompt=failing_prompt)
+        secret_holder.append(secret_canary)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                PermissionError(errno.EACCES, f"Permission denied secret={secret_canary}")
+            ),
+        )
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        out_dir = Path(cfg.output_dir)
+        raw_outcome = (out_dir / "outcome.json").read_text(encoding="utf-8")
+        persisted = json.loads(raw_outcome)
+        assert persisted == outcome
+
+        # Session failure classification and billed spend remain authoritative.
+        assert outcome["status"] == "failed"
+        assert outcome["terminal_reason"] == "RuntimeError"
+        assert outcome["error"] is not None
+        assert "RuntimeError: session boom" in outcome["error"]
+        assert outcome["requests"] == 1
+        assert outcome["input_tokens"] == 600
+        assert outcome["output_tokens"] == 150
+        assert outcome["reasoning_tokens"] == 10
+        assert outcome["estimated_usd_cost"] == pytest.approx(0.011)
+
+        # Archive failure recorded distinctly and scrubbed.
+        assert outcome["events_file"] is None
+        assert not (out_dir / "events.jsonl.gz").exists()
+        events_err = outcome["artifact_errors"]["events_file"]
+        assert events_err["error_type"] == "PermissionError"
+        assert events_err["errno"] == errno.EACCES
+        assert events_err["errno_name"] == "EACCES"
+        assert secret_canary not in raw_outcome
+        assert secret_canary not in json.dumps(outcome)
+
+    @pytest.mark.asyncio
+    async def test_primary_receipt_io_error_is_not_swallowed_and_cleans_own_temp(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg, opener, _ = archive_io_harness()
+        out_dir = Path(cfg.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_tmp = out_dir / ".unrelated-keep.tmp"
+        unrelated_tmp.write_text("keep-me\n", encoding="utf-8")
+
+        real_replace = os.replace
+        failed_outcome_temps: list[Path] = []
+
+        def _fail_outcome_replace(src: Any, dst: Any) -> None:
+            if Path(dst).name == "outcome.json":
+                failed_outcome_temps.append(Path(src))
+                raise OSError(errno.EIO, "primary receipt I/O failure")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.replace", _fail_outcome_replace
+        )
+
+        with pytest.raises(OSError, match="primary receipt I/O failure"):
+            await run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+
+        assert not (out_dir / "outcome.json").exists()
+        assert len(failed_outcome_temps) == 1
+        assert not failed_outcome_temps[0].exists()
+        assert list(out_dir.glob(".outcome.json.*.tmp")) == []
+        assert unrelated_tmp.is_file()
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    @pytest.mark.asyncio
+    async def test_cancellation_not_masked_by_auxiliary_archive_io_error_or_archive_cancel(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Control 1: episode cancelled in-flight + auxiliary archive OSError ->
+        # CancelledError still propagates unmasked AND cancelled outcome.json persists.
+        started = asyncio.Event()
+
+        async def blocking_prompt(
+            sess: FakeSession, text: str, images: Sequence[ImageContent] | None
+        ) -> None:
+            del text, images
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-cancelled-with-archive-err",
+                    requested_provider="anthropic",
+                    requested_model_id="claude-sonnet-4-6",
+                    served_provider="anthropic",
+                    served_model_id="claude-sonnet-4-6",
+                    usage=Usage(input_tokens=500, output_tokens=50, usd_cost=0.004),
+                    usage_reported=True,
+                )
+            )
+            started.set()
+            await asyncio.sleep(30.0)
+
+        cfg, opener, _ = archive_io_harness(on_prompt=blocking_prompt)
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EIO, "archive disk error")),
+        )
+
+        task = asyncio.create_task(
+            run_guest_worker(
+                cfg,
+                session_opener=opener,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        persisted = json.loads((Path(cfg.output_dir) / "outcome.json").read_text(encoding="utf-8"))
+        assert persisted["status"] == "cancelled"
+        assert persisted["terminal_reason"] == "CancelledError"
+        assert persisted["requests"] == 1
+        assert persisted["input_tokens"] == 500
+        assert persisted["estimated_usd_cost"] == pytest.approx(0.004)
+        assert persisted["events_file"] is None
+        assert persisted["artifact_errors"]["events_file"]["errno_name"] == "EIO"
+        assert not (Path(cfg.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+        # Control 2: CancelledError raised during _write_events_gzip is never swallowed.
+        cfg2, opener2, _ = archive_io_harness()
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                asyncio.CancelledError("cancelled during archive")
+            ),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await run_guest_worker(
+                cfg2,
+                session_opener=opener2,
+                capture_screen_fn=lambda: _png_bytes(640, 480),
+            )
+        assert not (Path(cfg2.config_dir) / "credentials.env").exists()
+        assert "ANTHROPIC_API_KEY" not in os.environ
+
+    def test_write_temp_ownership_preserves_preexisting_on_preopen_errors_and_cleans_midwrite(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out_dir = tmp_path / "ownership"
+        out_dir.mkdir()
+        preexisting = out_dir / ".preexisting-staging.tmp"
+        preexisting.write_text("do-not-delete\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.unique_temp",
+            lambda *_a, **_kw: preexisting,
+        )
+
+        # 1) FileExistsError collision never unlinks preexisting file in either writer.
+        with pytest.raises(FileExistsError):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        with pytest.raises(FileExistsError):
+            _write_outcome_json(out_dir, {"status": "completed"}, [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        # 2) Pre-open CancelledError in _write_events_gzip never unlinks preexisting file.
+        def _raise_cancelled(*_a: Any, **_kw: Any) -> int:
+            raise asyncio.CancelledError("cancelled before open")
+
+        monkeypatch.setattr("local_operator.evaluation.guest_worker.os.open", _raise_cancelled)
+        with pytest.raises(asyncio.CancelledError):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        # 3) Pre-open PermissionError in _write_outcome_json never unlinks preexisting file.
+        def _raise_perm(*_a: Any, **_kw: Any) -> int:
+            raise PermissionError(errno.EACCES, "cannot open")
+
+        monkeypatch.setattr("local_operator.evaluation.guest_worker.os.open", _raise_perm)
+        with pytest.raises(PermissionError):
+            _write_outcome_json(out_dir, {"status": "completed"}, [])
+        assert preexisting.is_file()
+        assert preexisting.read_text(encoding="utf-8") == "do-not-delete\n"
+
+        # 4) Post-open gzip-header ENOSPC in _write_events_gzip cleans up this call's own temp.
+        monkeypatch.undo()
+        real_fdopen = os.fdopen
+
+        class _HeaderEnospcRawFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _HeaderEnospcRawFile:
+                self._inner.__enter__()
+                return self
+
+            def write(self, data: bytes) -> int:
+                del data
+                raise OSError(errno.ENOSPC, "No space left on device during gzip header")
+
+            def flush(self) -> None:
+                self._inner.flush()
+
+            def close(self) -> None:
+                self._inner.close()
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.fdopen",
+            lambda fd, *args, **kwargs: _HeaderEnospcRawFile(real_fdopen(fd, *args, **kwargs)),
+        )
+        with pytest.raises(OSError, match="during gzip header"):
+            _write_events_gzip(out_dir, [{"ts": 1.0, "event": {"type": "test"}}], [])
+        assert not (out_dir / "events.jsonl.gz").exists()
+        assert list(out_dir.glob(".events.jsonl.gz.*.tmp")) == []
+        assert preexisting.is_file()
+
+        # 5) Post-open mid-write ENOSPC in _write_outcome_json cleans up this call's own temp.
+        class _OutcomeEnospcFile:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _OutcomeEnospcFile:
+                self._inner.__enter__()
+                return self
+
+            def write(self, data: str) -> int:
+                del data
+                raise OSError(errno.ENOSPC, "No space left on device during outcome write")
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker.os.fdopen",
+            lambda fd, *args, **kwargs: _OutcomeEnospcFile(real_fdopen(fd, *args, **kwargs)),
+        )
+        with pytest.raises(OSError, match="during outcome write"):
+            _write_outcome_json(out_dir, {"status": "completed"}, [])
+        assert not (out_dir / "outcome.json").exists()
+        assert list(out_dir.glob(".outcome.json.*.tmp")) == []
+        assert preexisting.is_file()
+
+    @pytest.mark.asyncio
+    async def test_artifact_error_record_bounds_oversized_secret_and_handles_lone_surrogates(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # 1) 200 KB ValueError with a secret straddling the 512-char truncation boundary
+        #    must be scrubbed BEFORE truncation and bounded to <= MAX_ARTIFACT_ERROR_MESSAGE_CHARS.
+        cfg1, opener1, secret_canary = archive_io_harness()
+        shape_secret = "-".join(("sk", "ant", "api03", "boundarysecret99887766554433221100aabbcc"))
+        # "ValueError: " is 12 chars; placing secret_canary at offset 478 makes it straddle 497/512.
+        oversized_msg = ("a" * 478) + secret_canary + " " + shape_secret + " " + ("b" * 200_000)
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError(oversized_msg)),
+        )
+        outcome1 = await run_guest_worker(
+            cfg1,
+            session_opener=opener1,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        raw_outcome1 = (Path(cfg1.output_dir) / "outcome.json").read_text(encoding="utf-8")
+        assert len(raw_outcome1) < 8192
+        err_msg1 = outcome1["artifact_errors"]["events_file"]["message"]
+        assert len(err_msg1) <= MAX_ARTIFACT_ERROR_MESSAGE_CHARS
+        assert err_msg1.endswith("... [truncated]")
+        # Neither the full secrets nor sliced prefixes near the boundary survive.
+        assert secret_canary not in raw_outcome1
+        assert secret_canary[:12] not in raw_outcome1
+        assert shape_secret not in raw_outcome1
+        assert "boundarysecret" not in raw_outcome1
+
+        # 2) OSError carrying a lone surrogate (\udcff, e.g. Linux surrogateescape) must
+        #    persist outcome.json cleanly as valid UTF-8 instead of raising UnicodeEncodeError.
+        cfg2, opener2, _ = archive_io_harness()
+        monkeypatch.setattr(
+            "local_operator.evaluation.guest_worker._write_events_gzip",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                OSError(errno.EIO, "corrupt\udcffpath\udc80error")
+            ),
+        )
+        outcome2 = await run_guest_worker(
+            cfg2,
+            session_opener=opener2,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        raw_bytes2 = (Path(cfg2.output_dir) / "outcome.json").read_bytes()
+        decoded2 = raw_bytes2.decode("utf-8")
+        persisted2 = json.loads(decoded2)
+        assert persisted2 == outcome2
+        assert outcome2["events_file"] is None
+        err2 = outcome2["artifact_errors"]["events_file"]
+        assert err2["error_type"] == "OSError"
+        assert err2["errno"] == errno.EIO
+        assert err2["errno_name"] == "EIO"
+        assert "\\udcff" in err2["message"]
+
+    @pytest.mark.asyncio
+    async def test_final_screen_midwrite_enospc_leaves_no_partial_file_and_persists_outcome(
+        self,
+        archive_io_harness: Callable[..., tuple[GuestWorkerConfig, Any, str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg, opener, secret_canary = archive_io_harness()
+        out_dir = Path(cfg.output_dir)
+
+        real_open = os.open
+        real_fdopen = os.fdopen
+        screen_fds: set[int] = set()
+
+        def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            if (
+                not kwargs.get("dir_fd")
+                and isinstance(path, (str, os.PathLike))
+                and Path(path).name.startswith(".final_screen.png.")
+            ):
+                screen_fds.add(fd)
+            return fd
+
+        class _PartialEnospcBytesHandle:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _PartialEnospcBytesHandle:
+                self._inner.__enter__()
+                return self
+
+            def fileno(self) -> int:
+                return int(self._inner.fileno())
+
+            def write(self, data: bytes) -> int:
+                self._inner.write(data[:16])
+                self._inner.flush()
+                raise OSError(
+                    errno.ENOSPC,
+                    f"No space left on device writing final_screen token={secret_canary}",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def _failing_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+            handle = real_fdopen(fd, *args, **kwargs)
+            if fd in screen_fds:
+                screen_fds.discard(fd)
+                return _PartialEnospcBytesHandle(handle)
+            return handle
+
+        monkeypatch.setattr("local_operator.atomic_files.os.open", _tracking_open)
+        monkeypatch.setattr("local_operator.atomic_files.os.fdopen", _failing_fdopen)
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        # No partial/corrupt final_screen.png or staging temp left on disk.
+        assert not (out_dir / "final_screen.png").exists()
+        assert list(out_dir.glob(".final_screen.png.*.tmp")) == []
+        # Outcome receipt still persists cleanly with final_screen=None and scrubbed diagnostic.
+        raw_outcome = (out_dir / "outcome.json").read_text(encoding="utf-8")
+        assert json.loads(raw_outcome) == outcome
+        assert outcome["status"] == "completed"
+        assert outcome["final_screen"] is None
+        assert outcome["events_file"] == "events.jsonl.gz"
+        screen_err = outcome["artifact_errors"]["final_screen"]
+        assert screen_err["error_type"] == "OSError"
+        assert screen_err["errno"] == errno.ENOSPC
+        assert screen_err["errno_name"] == "ENOSPC"
+        assert secret_canary not in raw_outcome
+
+    @pytest.mark.asyncio
+    async def test_verifier_transcript_copy_is_atomic_and_records_artifact_errors(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        secret_canary = "canary-verifier-secret-11223344"
+        monkeypatch.setenv("VERIFIER_ERR_TEST_KEY", secret_canary)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        # Case 1: mid-write ENOSPC while copying verifier transcript leaves no partial file
+        # and records a scrubbed, surrogate-safe, bounded error under artifact_errors.
+        ver_dir_ok_src = tmp_path / "ver-src-enospc"
+        ver_dir_ok_src.mkdir()
+        (ver_dir_ok_src / "transcript.jsonl").write_text(
+            json.dumps({"role": "assistant", "text": f"saw {secret_canary}"}) + "\n",
+            encoding="utf-8",
+        )
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done")], stop_reason="stop")
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake1 = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS",
+                findings="ok",
+                ended_by="verdict",
+                job_id="vjob-enospc",
+                transcript_dir=str(ver_dir_ok_src),
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener1(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake1
+
+        real_open = os.open
+        real_fdopen = os.fdopen
+        verifier_fds: set[int] = set()
+
+        def _tracking_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            if (
+                not kwargs.get("dir_fd")
+                and isinstance(path, (str, os.PathLike))
+                and Path(path).name.startswith(".vjob-enospc.jsonl.")
+            ):
+                verifier_fds.add(fd)
+            return fd
+
+        class _PartialVerifierEnospcHandle:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> _PartialVerifierEnospcHandle:
+                self._inner.__enter__()
+                return self
+
+            def fileno(self) -> int:
+                return int(self._inner.fileno())
+
+            def write(self, data: bytes) -> int:
+                self._inner.write(data[:12])
+                self._inner.flush()
+                raise OSError(
+                    errno.ENOSPC,
+                    f"verifier disk full token={secret_canary}\udcff",
+                )
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def _failing_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+            handle = real_fdopen(fd, *args, **kwargs)
+            if fd in verifier_fds:
+                verifier_fds.discard(fd)
+                return _PartialVerifierEnospcHandle(handle)
+            return handle
+
+        monkeypatch.setattr("local_operator.atomic_files.os.open", _tracking_open)
+        monkeypatch.setattr("local_operator.atomic_files.os.fdopen", _failing_fdopen)
+
+        cfg1 = _base_config(
+            tmp_path / "ver_enospc_case",
+            api_key_env="VERIFIER_ERR_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=1,
+        )
+        outcome1 = await run_guest_worker(
+            cfg1,
+            session_opener=opener1,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        out_dir1 = Path(cfg1.output_dir)
+        assert not (out_dir1 / "verifier" / "vjob-enospc.jsonl").exists()
+        assert list((out_dir1 / "verifier").glob(".vjob-enospc.jsonl.*.tmp")) == []
+        assert outcome1["verifier_transcripts"] == {}
+        ver_err1 = outcome1["artifact_errors"]["verifier:vjob-enospc"]
+        assert ver_err1["error_type"] == "OSError"
+        assert ver_err1["errno"] == errno.ENOSPC
+        assert ver_err1["errno_name"] == "ENOSPC"
+        assert "\\udcff" in ver_err1["message"]
+        assert len(ver_err1["message"]) <= MAX_ARTIFACT_ERROR_MESSAGE_CHARS
+        raw1 = (out_dir1 / "outcome.json").read_text(encoding="utf-8")
+        assert json.loads(raw1) == outcome1
+        assert secret_canary not in raw1
+
+        # Case 2: corrupted compressed verifier transcript raises ArchiveError, which is
+        # recorded under artifact_errors["verifier:<job_id>"] without losing outcome.json.
+        monkeypatch.undo()
+        monkeypatch.setenv("VERIFIER_ERR_TEST_KEY", secret_canary)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+        ver_dir_corrupt = tmp_path / "ver-src-corrupt"
+        ver_dir_corrupt.mkdir()
+        (ver_dir_corrupt / "transcript.jsonl.gz").write_bytes(b"not-valid-gzip-bytes")
+
+        fake2 = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="PASS",
+                findings="ok",
+                ended_by="verdict",
+                job_id="vjob-corrupt",
+                transcript_dir=str(ver_dir_corrupt),
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener2(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake2
+
+        cfg2 = _base_config(
+            tmp_path / "ver_corrupt_case",
+            api_key_env="VERIFIER_ERR_TEST_KEY",
+            allow_ambient=False,
+            verifier_rounds=1,
+        )
+        outcome2 = await run_guest_worker(
+            cfg2,
+            session_opener=opener2,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        out_dir2 = Path(cfg2.output_dir)
+        assert not (out_dir2 / "verifier" / "vjob-corrupt.jsonl").exists()
+        assert outcome2["verifier_transcripts"] == {}
+        ver_err2 = outcome2["artifact_errors"]["verifier:vjob-corrupt"]
+        assert ver_err2["error_type"] == "ArchiveCorrupt"
+        assert ver_err2["errno"] is None
+        assert ver_err2["errno_name"] is None
+        assert (out_dir2 / "outcome.json").is_file()
+
+
+class TestMatchedEvaluationHooks:
+    def test_mcp_only_surface_and_raw_instruction_only(self, tmp_path: Path) -> None:
+        mcp_only_no_ask = guest_worker_tool_surface(ask_enabled=False, mode="mcp_only")
+        assert len(mcp_only_no_ask) > 0
+        assert all(name.startswith("mcp__desktop_") for name in mcp_only_no_ask)
+        assert not (set(mcp_only_no_ask) & set(GUEST_WORKER_NATIVE_TOOLS))
+
+        mcp_only_with_ask = guest_worker_tool_surface(ask_enabled=True, mode="mcp_only")
+        assert "mcp__desktop_ask_user" in mcp_only_with_ask
+        assert not (set(mcp_only_with_ask) & set(GUEST_WORKER_NATIVE_TOOLS))
+
+        raw_cfg = _base_config(
+            tmp_path,
+            instruction="EXACT UPSTREAM TASK BYTES",
+            tool_surface_mode="mcp_only",
+            raw_instruction_only=True,
+        )
+        assert build_kickoff_prompt(raw_cfg) == "EXACT UPSTREAM TASK BYTES"
+
+        stock_cfg = _base_config(tmp_path, instruction="EXACT UPSTREAM TASK BYTES")
+        assert stock_cfg.tool_surface_mode == "stock"
+        assert stock_cfg.raw_instruction_only is False
+        assert stock_cfg.base_url is None
+        assert stock_cfg.openai_api is None
+        assert build_kickoff_prompt(stock_cfg) != "EXACT UPSTREAM TASK BYTES"
+
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://:8080",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:0",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080?q=1",
+            "http://127.0.0.1:8080#frag",
+            "http://[::1",
+        ):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, base_url=bad_url)
+        with pytest.raises(ValidationError):
+            _base_config(tmp_path, tool_surface_mode="invalid")
+
+    @pytest.mark.asyncio
+    async def test_base_url_bridging_openai_responses_seeding_and_env_restore(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://previous.example/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai-key-1234567890")
+        captured: dict[str, Any] = {}
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            captured["prompt_text"] = text
+            captured["env_during_session"] = os.environ.get("OPENAI_BASE_URL")
+            msg = Message(
+                role="assistant",
+                content=[TextContent(text="ok")],
+                stop_reason="stop",
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del mode
+            captured["spec"] = spec
+            captured["roots"] = roots
+            yield fake
+
+        cfg = _base_config(
+            tmp_path,
+            provider="openai",
+            model="gpt-6.2-sol",
+            instruction="Run exact prompt",
+            tool_surface_mode="mcp_only",
+            raw_instruction_only=True,
+            base_url="http://127.0.0.1:41234/v1/",
+            verifier_rounds=0,
+            allow_ambient=False,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert captured["prompt_text"] == "Run exact prompt"
+        assert captured["env_during_session"] == "http://127.0.0.1:41234/v1"
+        assert all(t.startswith("mcp__desktop_") for t in captured["spec"].tools)
+        assert not (set(captured["spec"].tools) & set(GUEST_WORKER_NATIVE_TOOLS))
+
+        # Previous OPENAI_BASE_URL is restored in finally.
+        assert os.environ.get("OPENAI_BASE_URL") == "https://previous.example/v1"
+
+        # Seeded config.yml sets providers.openai.api = responses and excludes OPENAI_BASE_URL
+        # from untrusted child shells.
+        seeded = yaml.safe_load((Path(cfg.config_dir) / "config.yml").read_text(encoding="utf-8"))
+        assert seeded["values"]["providers"]["openai"]["api"] == "responses"
+        assert "OPENAI_BASE_URL" in seeded["values"]["shell_environment"]["exclude"]
+
+    @pytest.mark.asyncio
+    async def test_anthropic_base_url_bridging_and_restore_on_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+        seen_url: list[str | None] = []
+
+        @asynccontextmanager
+        async def failing_opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            seen_url.append(os.environ.get("ANTHROPIC_BASE_URL"))
+            raise RuntimeError("boom during open")
+            yield  # pragma: no cover
+
+        cfg = _base_config(
+            tmp_path,
+            provider="anthropic",
+            model="claude-sonnet-5-5",
+            base_url="http://127.0.0.1:45555/",
+            verifier_rounds=0,
+            allow_ambient=False,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=failing_opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "failed"
+        assert seen_url == ["http://127.0.0.1:45555"]
+        assert "ANTHROPIC_BASE_URL" not in os.environ
+
+    def test_seed_config_dir_explicit_openai_api_mode_and_existing_config(
+        self, tmp_path: Path
+    ) -> None:
+        cfg_dir = tmp_path / "cfg_existing"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "config.yml").write_text(
+            yaml.safe_dump({"values": {"hosting": "openai", "providers": {"openai": {"x": 1}}}}),
+            encoding="utf-8",
+        )
+        cfg = _base_config(
+            tmp_path,
+            config_dir=str(cfg_dir),
+            provider="openai",
+            model="gpt-6.2-sol",
+            openai_api="responses",
+        )
+        _seed_config_dir(cfg, cfg_dir)
+        doc = yaml.safe_load((cfg_dir / "config.yml").read_text(encoding="utf-8"))
+        assert doc["values"]["providers"]["openai"] == {"x": 1, "api": "responses"}
+
+    @pytest.mark.asyncio
+    async def test_verifier_rounds_1_allows_single_bounded_repair_without_reinspection(
+        self, tmp_path: Path
+    ) -> None:
+        """Default verifier_rounds=1 runs ONE inspection, permits ONE bounded repair
+        pass on concrete UNMET FAIL findings, does NOT run a second verifier
+        inspection, and records Round-1 FAIL honestly with repair_attempted=True."""
+        seen_specs: list[SessionSpec] = []
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            reply = "Repaired missing footer." if len(sess.prompts) == 2 else "Initial answer."
+            msg = Message(role="assistant", content=[TextContent(text=reply)], stop_reason="stop")
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id=f"req-{len(sess.prompts)}",
+                    usage=Usage(input_tokens=100, output_tokens=20, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Footer line missing from report.txt",
+                ended_by="verdict",
+                job_id="v-r1",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del roots, mode
+            seen_specs.append(spec)
+            yield fake
+
+        # Omit verifier_* overrides to exercise true GuestWorkerConfig defaults!
+        cfg = GuestWorkerConfig.model_validate(
+            {
+                "instruction": "Create report.txt with required footer",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "reasoning_effort": "high",
+                "cwd": str(tmp_path),
+                "output_dir": str(tmp_path / "out"),
+                "config_dir": str(tmp_path / "cfg"),
+                "wall_s": 600.0,
+            }
+        )
+        assert cfg.verifier_rounds == 1
+        assert cfg.verifier_max_commands == 8
+        assert cfg.verifier_challenge_on_inconclusive is False
+        assert cfg.verifier_reasoning_effort == "medium"
+        assert cfg.verifier_repair_max_requests == 24
+        assert cfg.subagent_max_requests == 40
+
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert outcome["status"] == "completed"
+        assert len(seen_specs) == 1
+        assert fake.subagent_max_requests_calls == [40]
+        assert fake._subagent_max_requests == 40
+        assert len(fake.verify_calls) == 1
+        call = fake.verify_calls[0]
+        assert call["limits"].max_commands == 8
+        assert call["limits"].local_tool_allowance == 0
+        assert call["limits"].max_requests == 10
+        assert call["reasoning_effort"] == "medium"
+        # ONE repair pass ran, NO second verifier inspection, Round-1 FAIL retained honestly.
+        assert len(fake.prompts) == 2
+        assert "Footer line missing" in fake.prompts[1][0]
+        assert len(outcome["verifier_verdicts"]) == 1
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["status"] == "FAIL"
+        assert "UNMET: Footer line missing" in v0["findings"]
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 1
+        assert v0["repair_budget_hit"] is False
+        assert outcome["final_text"] == "Repaired missing footer."
+
+    @pytest.mark.asyncio
+    async def test_verifier_rounds_0_and_fail_without_unmet_lines_skip_repair(
+        self, tmp_path: Path
+    ) -> None:
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        # Case 1: verifier_rounds=0 -> neither inspection nor repair.
+        fake0 = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: pytest.fail("verifier_rounds=0 must not inspect"),
+        )
+
+        @asynccontextmanager
+        async def opener0(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake0
+
+        cfg0 = _base_config(tmp_path / "r0", verifier_rounds=0)
+        out0 = await run_guest_worker(
+            cfg0, session_opener=opener0, capture_screen_fn=lambda: _png_bytes(640, 480)
+        )
+        assert out0["status"] == "completed"
+        assert len(fake0.prompts) == 1
+        assert len(fake0.verify_calls) == 0
+
+        # Case 2: FAIL verdict lacking concrete UNMET lines does NOT trigger repair.
+        fake_no_unmet = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="Looks incomplete without concrete unmet items.",
+                ended_by="verdict",
+                job_id="v-no-unmet",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener_nu(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_no_unmet
+
+        cfg_nu = _base_config(tmp_path / "nu", verifier_rounds=1)
+        out_nu = await run_guest_worker(
+            cfg_nu, session_opener=opener_nu, capture_screen_fn=lambda: _png_bytes(640, 480)
+        )
+        assert out_nu["status"] == "completed"
+        assert len(fake_no_unmet.prompts) == 1
+        assert len(fake_no_unmet.verify_calls) == 1
+        assert "repair_attempted" not in out_nu["verifier_verdicts"][0]
+
+    @pytest.mark.asyncio
+    async def test_verifier_repair_max_requests_bounds_repair_including_descendants(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real Session + forkable stream during run_guest_worker: repair budget
+        enforces verifier_repair_max_requests across parent + forked descendant
+        without installing a second root admission policy, stops cleanly without
+        entering error recovery or launching a 2nd verifier round."""
+        from local_operator.harness.types import (
+            AgentTool,
+            ChatRequest,
+            ModelSpec,
+            StreamEndEvent,
+            StreamTextDelta,
+            StreamToolCallDelta,
+            ToolResult,
+        )
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import Transcript
+        from tests.unit.session.test_scoped_request_budgets import ForkableBudgetStream
+
+        monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / "live_cfg"))
+
+        async def noop_read(tool_call_id, args, signal=None, on_update=None, context=None):
+            del args, signal, on_update, context
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                tool_name="read",
+                content=[TextContent(text="content")],
+            )
+
+        read_tool = AgentTool(name="read", description="read", execute=noop_read)
+        call_num = {"n": 0}
+
+        def respond(request: ChatRequest) -> list[Any]:
+            call_num["n"] += 1
+            if call_num["n"] == 1:
+                return [
+                    StreamTextDelta(delta="Initial work complete."),
+                    StreamEndEvent(stop_reason="stop"),
+                ]
+            # During repair: keep asking for tools so the hard repair budget fires!
+            return [
+                StreamTextDelta(delta=f"Repair step {call_num['n']}."),
+                StreamToolCallDelta(
+                    index=0,
+                    id=f"rep-{call_num['n']}",
+                    name="read",
+                    argument_delta=json.dumps({"path": str(tmp_path / "f.txt")}),
+                ),
+                StreamEndEvent(stop_reason="toolUse"),
+            ]
+
+        stream = ForkableBudgetStream(respond)
+        model = ModelSpec(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            context_window=200_000,
+            reasoning_efforts=("low", "medium", "high"),
+            reasoning_effort="high",
+        )
+        real_session = Session(
+            model=model,
+            stream_fn=stream,
+            tools=[read_tool],
+            transcript=Transcript(tmp_path / "real_sess"),
+            cwd=str(tmp_path),
+            system_blocks_provider=lambda: ["stable", "env"],
+        )
+        verify_calls: list[dict[str, Any]] = []
+
+        async def fake_verify(**kwargs: Any) -> VerifierVerdict:
+            verify_calls.append(kwargs)
+            return VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Header missing.",
+                ended_by="verdict",
+                job_id="v-real-1",
+            )
+
+        monkeypatch.setattr(real_session, "verify_completion", fake_verify)
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            try:
+                yield real_session
+            finally:
+                await real_session.dispose()
+
+        # verifier_rounds=2 + max_usd=5.0 (root admission active!) + repair cap=2.
+        cfg = _base_config(
+            tmp_path / "bounded_repair",
+            max_usd=5.0,
+            verifier_rounds=2,
+            verifier_repair_max_requests=2,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        # 1 initial turn + 2 bounded repair requests = 3 total provider calls!
+        assert len(stream.requests) == 3
+        assert real_session._subagent_max_requests == 40
+        # Root spend admission remained active and ran FIRST on all 4 attempts
+        # (3 dispatched + 1 declined by scoped budget before dispatch, with root
+        # cleanup executed).
+        assert len(stream.root_admission_calls) == 4
+        # Repair hit budget -> stopped cleanly without triggering Round 2 inspection!
+        assert len(verify_calls) == 1
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "repair-request-budget"
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["status"] == "FAIL"
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 2
+        assert v0["repair_budget_hit"] is True
+        # Scoped budget cleaned up after repair exited.
+        assert stream._scoped_request_budgets == []
+
+    def test_new_budget_and_effort_config_validators(self, tmp_path: Path) -> None:
+        for bad in (0, -1, True, False):
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, verifier_repair_max_requests=bad)
+            with pytest.raises(ValidationError):
+                _base_config(tmp_path, subagent_max_requests=bad)
+        cfg_blank = _base_config(tmp_path, verifier_reasoning_effort="   ")
+        assert cfg_blank.verifier_reasoning_effort is None
+        cfg_none = _base_config(
+            tmp_path, verifier_repair_max_requests=None, subagent_max_requests=None
+        )
+        assert cfg_none.verifier_repair_max_requests is None
+        assert cfg_none.subagent_max_requests is None
+
+    @pytest.mark.asyncio
+    async def test_repair_budget_zero_remaining_skips_backoff_and_continuation_on_transient_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R1-m2: when the final allowed repair request fails with a transient
+        upstream error (``remaining == 0``, ``exhausted == False``),
+        ``_prompt_with_recovery`` must NOT sleep backoff or append a futile
+        continuation prompt."""
+        import local_operator.evaluation.guest_worker as gw_mod
+
+        sleep_calls: list[float] = []
+        orig_sleep = gw_mod.asyncio.sleep
+
+        async def tracked_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+            sleep_calls.append(delay)
+            return await orig_sleep(0.0, *args, **kwargs)
+
+        monkeypatch.setattr(gw_mod.asyncio, "sleep", tracked_sleep)
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del images
+            if len(sess.prompts) == 1:
+                sess.emit_request(
+                    RequestFinalObservation(
+                        request_id="req-init",
+                        usage=Usage(input_tokens=100, output_tokens=20, usd_cost=0.01),
+                        usage_reported=True,
+                    )
+                )
+                msg = Message(
+                    role="assistant",
+                    content=[TextContent(text="Initial done.")],
+                    stop_reason="stop",
+                )
+                sess.emit_event(MessageEndEvent(message=msg))
+                sess.emit_event(AgentEndEvent(messages=[msg]))
+                return
+            # Repair turn: admit against active repair_budget (uses the single
+            # allowed request so remaining == 0 while exhausted is still False),
+            # then fail with a transient 503 upstream error.
+            assert "Footer missing" in text
+            for budget in list(sess._scoped_budgets):
+                finish, _rollback = budget.admit("req-repair-1")
+                finish()
+            sess.emit_request(
+                RequestFinalObservation(
+                    request_id="req-repair-1",
+                    usage=Usage(input_tokens=100, output_tokens=0, usd_cost=0.01),
+                    usage_reported=True,
+                )
+            )
+            err_msg = Message(
+                role="assistant",
+                content=[],
+                stop_reason="error",
+            )
+            sess.emit_event(MessageEndEvent(message=err_msg))
+            sess.emit_event(AgentEndEvent(messages=[err_msg], error="HTTP 503 Service Unavailable"))
+
+        fake = FakeSession(
+            on_prompt=on_prompt,
+            on_verify=lambda **_: VerifierVerdict(
+                status="FAIL",
+                findings="UNMET: Footer missing.",
+                ended_by="verdict",
+                job_id="v-transient",
+            ),
+        )
+
+        @asynccontextmanager
+        async def opener(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake
+
+        cfg = _base_config(
+            tmp_path / "transient_budget_zero",
+            verifier_rounds=1,
+            verifier_repair_max_requests=1,
+            recoverable_retry_backoff_s=30.0,
+        )
+        outcome = await run_guest_worker(
+            cfg,
+            session_opener=opener,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+
+        assert sleep_calls == [], f"unexpected transient backoff sleep: {sleep_calls}"
+        # Only kickoff + repair challenge (no futile continuation prompt appended).
+        assert len(fake.prompts) == 2
+        assert outcome["status"] == "completed"
+        assert outcome["terminal_reason"] == "repair-request-budget"
+        v0 = outcome["verifier_verdicts"][0]
+        assert v0["repair_attempted"] is True
+        assert v0["repair_requests"] == 1
+        assert v0["repair_budget_hit"] is True
+
+    @pytest.mark.asyncio
+    async def test_guest_worker_configures_subagent_max_requests_on_session_and_skips_when_none(
+        self, tmp_path: Path
+    ) -> None:
+        """``run_guest_worker`` applies ``subagent_max_requests`` via
+        ``session.set_subagent_max_requests`` before the first prompt when
+        non-None, and leaves the session untouched when ``None``."""
+        seen_in_prompt: list[int | None] = []
+
+        def on_prompt(sess: FakeSession, text: str, images: Sequence[ImageContent] | None) -> None:
+            del text, images
+            seen_in_prompt.append(sess._subagent_max_requests)
+            msg = Message(role="assistant", content=[TextContent(text="Done.")], stop_reason="stop")
+            sess.emit_event(MessageEndEvent(message=msg))
+            sess.emit_event(AgentEndEvent(messages=[msg]))
+
+        fake_capped = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_capped(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_capped
+
+        cfg_capped = _base_config(
+            tmp_path / "subagent_capped",
+            verifier_rounds=0,
+            subagent_max_requests=12,
+        )
+        out_capped = await run_guest_worker(
+            cfg_capped,
+            session_opener=opener_capped,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert out_capped["status"] == "completed"
+        assert fake_capped.subagent_max_requests_calls == [12]
+        assert fake_capped._subagent_max_requests == 12
+        assert seen_in_prompt == [12]
+
+        seen_in_prompt.clear()
+        fake_unbounded = FakeSession(on_prompt=on_prompt)
+
+        @asynccontextmanager
+        async def opener_unbounded(spec: SessionSpec, *, roots: SessionRoots, mode: str = "own"):
+            del spec, roots, mode
+            yield fake_unbounded
+
+        cfg_unbounded = _base_config(
+            tmp_path / "subagent_unbounded",
+            verifier_rounds=0,
+            subagent_max_requests=None,
+        )
+        out_unbounded = await run_guest_worker(
+            cfg_unbounded,
+            session_opener=opener_unbounded,
+            capture_screen_fn=lambda: _png_bytes(640, 480),
+        )
+        assert out_unbounded["status"] == "completed"
+        assert fake_unbounded.subagent_max_requests_calls == []
+        assert fake_unbounded._subagent_max_requests is None
+        assert seen_in_prompt == [None]

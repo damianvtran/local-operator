@@ -54,7 +54,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -63,6 +62,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 from urllib.parse import quote
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.code_requests.adapters.base import FetchOutcome
 from local_operator.code_requests.refs import Ref
 
@@ -84,10 +84,16 @@ COMMENT_BODY_MAX = 4 * 1024
 ENTRY_SERIALIZED_MAX = 256 * 1024
 
 #: TTLs (seconds), design §D.3. GitHub's own Cache-Control is max-age=60 and
-#: is where the 60 comes from; GitLab's 90 s is the design's answer to its
-#: 304s costing quota.
+#: is where the 60 comes from; GitLab's and Gitea/Forgejo's 90 s answer their
+#: non-free conditional checks and community-hosted limits.
 TTL_OPEN_PENDING_GITHUB_S = 60.0
 TTL_OPEN_PENDING_GITLAB_S = 90.0
+TTL_OPEN_PENDING_GITEA_S = 90.0
+_TTL_OPEN_PENDING_BY_FORGE: dict[str, float] = {
+    "github": TTL_OPEN_PENDING_GITHUB_S,
+    "gitlab": TTL_OPEN_PENDING_GITLAB_S,
+    "gitea": TTL_OPEN_PENDING_GITEA_S,
+}
 TTL_OPEN_SETTLED_S = 5 * 60.0
 TTL_SETTLED_S = 24 * 3600.0
 
@@ -175,13 +181,10 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
-    """Atomic write (pid-suffixed temp + replace). False when it could not land."""
+    """Atomic write (per-write temp + replace). False when it could not land."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, separators=(",", ":"))
-        os.replace(tmp, path)
+        atomic_write_text(path, json.dumps(payload, separators=(",", ":")), hidden=True)
         return True
     except OSError:
         logger.debug("could not write code-request cache entry %s", path, exc_info=True)
@@ -322,7 +325,7 @@ def ttl_seconds(entry: Mapping[str, Any] | None, *, forge: str) -> float | None:
     ci = entry.get("ci")
     ci_status = str(ci.get("status") or "") if isinstance(ci, Mapping) else ""
     if ci_status == "pending":
-        return TTL_OPEN_PENDING_GITLAB_S if forge == "gitlab" else TTL_OPEN_PENDING_GITHUB_S
+        return _TTL_OPEN_PENDING_BY_FORGE.get(forge, TTL_OPEN_PENDING_GITHUB_S)
     return TTL_OPEN_SETTLED_S
 
 

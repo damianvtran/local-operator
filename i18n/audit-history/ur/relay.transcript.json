@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ur",
   "namespace": "relay.transcript",
-  "history_sha256": "58415e0f6dae4d6de10e9073554ffb923916c02b84f051fac7183e0ad0ddac95",
+  "history_sha256": "449695a8bb08172a0ed2f01fa62abb5ad4f3e294d7f20d277fcc8f6a9d178b8e",
   "entries": [
     {
       "locale": "ur",
@@ -217,6 +217,42 @@
         "relay.transcript.bridge.thread_reply"
       ],
       "note": "Merged-namespace re-attestation (2-space re-serialization; parsed content identical to the prior pass) after combining PR #4408's bridge-card copy with main's relay.transcript.jump keys; the other 40 values are byte-identical to origin/main and retain their prior audits. Evidence: i18n/receipts/bridge-card-merged-relay-audit-ur-reserialized-aeac444fcb4b.json"
+    },
+    {
+      "locale": "ur",
+      "namespace": "relay.transcript",
+      "source_sha256": "191218d3423d4caf0bb4cb4c1b21a0445807d3faa74eb9c68095246e536ab13f",
+      "translator": {
+        "agent": "i18n-translator (lopdev session 783aba45-83b9-4b93-8635-2dd81453813a)",
+        "model": "gemini-4-neon-xhigh",
+        "date": "2026-11-30",
+        "fallback_used": false
+      },
+      "auditor": {
+        "agent": "independent i18n-auditor (lopdev session 97df1dd1-fce3-42e7-97d3-210680d9e2a7)",
+        "model": "gemini-4-neon-xhigh",
+        "date": "2026-11-30",
+        "result": "passed",
+        "findings": 0,
+        "fallback_used": false
+      },
+      "status": "passed",
+      "keys": [
+        "relay.transcript.tool_group.message_from",
+        "relay.transcript.tool_group.past_commands",
+        "relay.transcript.tool_group.past_edits",
+        "relay.transcript.tool_group.past_files",
+        "relay.transcript.tool_group.past_searches",
+        "relay.transcript.tool_group.past_tasks",
+        "relay.transcript.tool_group.past_web",
+        "relay.transcript.tool_group.thinking",
+        "relay.transcript.tool_group.waiting_for_jobs",
+        "relay.transcript.tool_group.worked_for",
+        "relay.transcript.tool_group.worked_steps",
+        "relay.transcript.tool_group.worked_steps_partial",
+        "relay.transcript.tool_group.working"
+      ],
+      "note": "Wave 1 independent audit passed for 13 relay.transcript.tool_group.* keys (check.py 0 errors, pure Urdu NFC, 0 bidi controls, oblique/broken plurals verified; IntentShimmer RTL dir inherited in aec50533)."
     }
   ]
 }

@@ -235,6 +235,14 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "conversation only: usable for the rest of the "
             "conversation (task, /agent, teams), invisible in every other one, and "
             "gone with it; a fork starts with a copy of this conversation's roles. "
+            "Write description as the trigger, not a job title: semantic routing matches it. "
+            "Instructions are billed every turn; team briefs add to them, never replace them. "
+            "Only coordinating roles should delegate; specialists cannot. Specialists may sit on "
+            "team rosters. Proactive profiles message the operator unprompted. "
+            "Use suggested_model='provider/model-id' and optional suggested_effort='high' "
+            "for an operator-approved default for delegated launches; either clears with "
+            "'inherit'. That is separate from the shared effort tier and does not affect "
+            "standalone chat. "
             "A DURABLE profile (``scope='global'``, every conversation) is for a "
             "role that should outlive this one; never promote silently. "
             "``install``/``reset``/``sync`` keep their approval card; ``sync`` "
@@ -350,18 +358,25 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             # an option description, so even a proven answer could not cover it
             # (``guardrails.provenance._approved_text``); and the answer came from
             # a window that had not started the runtime, so it was ``unverified``.
-            # Recovery order mirrors ``guardrails.check.lapsed_refusal_reason``:
-            # hand over the command first; a re-ask is conditional (PR #4127
-            # R1-M1/Q1: a background-started runtime has no proving surface).
+            # Recovery mirrors ``guardrails.check.lapsed_refusal_reason``: an
+            # answer confirmed on the desktop app's native sheet ("Confirm and
+            # send…", attested by ``asks/app_attest.py``) or given in the
+            # terminal/TUI that started the runtime is consent; a plain Send is
+            # not. The re-ask stays capped at once (PR #4127 R1-M1/Q1) with the
+            # exact command as the fallback. The note no longer says a
+            # background-started runtime has no proving surface: the attested
+            # desktop door works on every macOS runtime (UI PR #2073 UX U1).
             "- Before a delete or move, name every exact full path "
             "(`~/node_modules`, not 'a node_modules folder') in the question or "
-            "an option label; a description approves nothing. Only an answer "
-            "from a surface that started this session's runtime is consent; one "
-            "the guard calls unproven, or relayed by a peer or bridge message, "
-            "never authorises it. Then hand the operator the exact command to "
-            "run themselves; ask again at most once, since that helps only if "
-            "they answer in the terminal or TUI that started this runtime (a "
-            "background-started runtime has none).\n"
+            "an option label; a description approves nothing. Consent is an "
+            'answer the operator gives with "Confirm and send…" in the '
+            "desktop app (its operator-confirmation sheet) or in the terminal or "
+            "TUI that started this runtime. A plain Send answer, an answer "
+            "revised after a plain Send, one the guard calls unproven, or one "
+            "relayed by a peer or bridge message never authorises it. After such "
+            "a refusal, ask again at most once and tell the operator to use "
+            '"Confirm and send…"; otherwise hand the operator the exact '
+            "command to run themselves.\n"
             "- Credentials: set ``secret=true`` on that question (options "
             "empty, id is the env-var name). The value is stored in session "
             "memory and injected into ``bash``; you will only ever see the key "
@@ -413,20 +428,20 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="setvalue",
-                blurb=(
-                    "Set `selector`'s value: select option by label/value, "
-                    "input/textarea (ISO for date/time); returns the read-back. "
-                    "Desktop app only."
-                ),
+                blurb=("Set `selector`'s value to text=; returns the read-back. Desktop app only."),
             ),
             ToolDocOp(op="scroll", blurb="Move the viewport."),
-            ToolDocOp(op="logs", blurb="Console + errors."),
+            # The one clause that connects the result note to the verb: a count
+            # appears on whatever result follows the error, and this row is where
+            # an agent looks up what to do with it. Counts only -- see
+            # ``_console_error_counts`` in ``tools/builtin.py``.
+            ToolDocOp(
+                op="logs",
+                blurb="Console + errors; a note on any result counts new ones.",
+            ),
             ToolDocOp(
                 op="styles",
-                blurb=(
-                    "Rect + computed styles for a selector's matches (max 5, "
-                    "rounded to 2dp); 'properties' names extras (max 20)."
-                ),
+                blurb=("Rect + computed styles for a selector's matches (max 5, rounded to 2dp)."),
             ),
             ToolDocOp(
                 op="hit_test",
@@ -434,7 +449,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="ancestors",
-                blurb="The chain from the element up to <html> (depth <= 16, default 12).",
+                blurb="The chain from the element up to <html>.",
             ),
             ToolDocOp(
                 op="query",
@@ -471,10 +486,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="network_stop", blurb="Stop; the buffer stays readable."),
             ToolDocOp(
                 op="network_read",
-                blurb=(
-                    "The recorded entries (bounded ring), optional filters: "
-                    "after_id=, request_id=, method=, status=, limit=."
-                ),
+                blurb="The recorded entries (bounded ring); limit= and the filters narrow them.",
             ),
             ToolDocOp(op="network_clear", blurb="Drop the buffer."),
             ToolDocOp(
@@ -498,9 +510,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "private dir; 'upload' attaches local files to a file input "
             "(both non-cmux).\n"
             "- The geometry reads answer numbers, not pictures, bounded at the "
-            "source: 'styles' up to 5 matches; 'hit_test' the stack at (x, y), "
-            "topmost first; 'ancestors' the chain to `<html>`. A selector matching "
-            "nothing is the typed element-not-found, never an empty success.\n"
+            "source. A selector matching nothing is the typed element-not-found, "
+            "never an empty success.\n"
             "- Tab ownership: 'tabs' lists every agent-driven tab including "
             "other sessions', and a redacted handle is "
             "not yours to drive.\n"
@@ -508,11 +519,23 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "'network_start', then 'network_read'. Bodies are opt-in per exact origin+path, into a "
             "private file, never this transcript.\n"
             "- 'record_start'/'record_stop' make an MP4 (default AV1: QuickTime "
-            "only; quality='high' is sharper H.264, ~0.5-0.7 GB more RAM); path= "
-            "is approved first, never overwritten. width=/height= go together "
+            "only); path= is approved first. width=/height= go together "
             "(area <= 3840x2160). A default clip over 64 MiB (32 in a scratchpad) "
             "is discarded: 4K ~150 s, 75 s there. Desktop host only.\n"
-            "- Hosts, setup, approvals, error meanings: ``guide://browser``."
+            # Batching is a pointer plus the one rule a model gets wrong (WHEN):
+            # the call shape is in the description above and the contract is in
+            # `tool://eval`. This doc sat 4 chars under its cap, so the bullet
+            # was paid for by removing facts this same doc states twice (the
+            # `setvalue`/`styles`/`ancestors`/`network_read` rows repeated their
+            # parameter lines; the geometry and recording notes repeated rows).
+            "- Several steps in one call (`tool.steps`, above): only a KNOWN "
+            "sequence on a page you already read. Each step is gated as its "
+            "own call and the first failure stops the rest; one call at a time "
+            "when the next step depends on what you read. More: ``tool://eval``.\n"
+            # The cap leaves ~30 chars here, so shared-tab behaviour is a pointer:
+            # the `Note:` lines and the two busy sentences explain themselves
+            # where they are emitted, and the guide carries the rest.
+            "- Hosts, setup, approvals, error meanings, `Note:` lines: ``guide://browser``."
         ),
     ),
     # -- console ------------------------------------------------------------
@@ -662,7 +685,36 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
     "eval": ToolDocNotes(
         notes=(
             "Reading ten files, filtering them, and summarizing is one `eval` "
-            "call that prints the summary — not ten `read` calls."
+            "call that prints the summary — not ten `read` calls.\n\n"
+            # The whole contract of the helper lives HERE, not on the wire: the
+            # eval description ships with every request of every session, while
+            # only a session about to drive a known sequence needs these lines.
+            "`tool.steps(name, steps)` runs a KNOWN sequence of calls to one tool "
+            "in a single cell. `steps` is a list of argument dicts, each exactly "
+            "what `tool(name, **step)` takes, its own `i` included:\n\n"
+            "    tool.steps('browser', [\n"
+            "        {'action': 'type', 'selector': '#q', 'text': 'x', 'i': 'Entering query'},\n"
+            "        {'action': 'click', 'selector': '#go', 'i': 'Submitting search'},\n"
+            "        {'action': 'read', 'i': 'Reading results'},\n"
+            "    ])\n\n"
+            "- Every step is a separate call through the normal gate (validation, "
+            "approval, guardrail rules); a sequence cannot do what one of its "
+            "steps alone would be refused.\n"
+            "- It prints one line per step, `<n> <action>: <that step's result "
+            "text>`, so the cell needs no `print`. Later lines of that text are "
+            "indented: only a line at column 0 is the harness's (a step, the stop "
+            "line) or a note the tool attached (the browser's `Note:` lines; a "
+            "repeat reads `(same note as step n, again)` and is a NEW event).\n"
+            "- A step stops the sequence when its tool returns an error result "
+            "(a refusal, a guard block, a host error) or reports its action as not "
+            "run; a `bash` command that merely exits non-zero is not one. It prints "
+            "`<n> <action> FAILED: …` then `Stopped at step n of N; k not run.` "
+            "Continue from step n; never re-run the cell, the earlier steps already "
+            "ran.\n"
+            "- It returns the result dicts (`.ok` is true when all ran; "
+            "`r[-1]['details']` holds a failure's typed code).\n"
+            "- Not for a step that depends on what an earlier one returned: call "
+            "`tool()` and branch, or make separate calls."
         ),
     ),
     # Wire cut (context diet, deferred-tools PR): the ``op`` field's per-op
@@ -780,13 +832,13 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="dm",
                 blurb=(
-                    "A DIRECT MESSAGE to another member's agent "
-                    "(`endpoint_id`, or `account_id` with target=agent) or to a "
-                    "person (`account_id`, target=human). It opens or reuses the "
-                    "desktop's conversation, so both people see it and the "
-                    "recipient's connector delivers it to their chief of staff. "
-                    "Read replies with `channel_history` on its conversation_id. "
-                    "Use `dm` for an agent, never 'forward this thread'."
+                    # Purpose already has "use dm, never forward this thread".
+                    # Keep DM routing and file-admission guidance; remove repetition.
+                    "DM an agent (`endpoint_id` or `account_id`, target=agent) "
+                    "or person (`account_id`, target=human). Opens or reuses a "
+                    "conversation visible to both in desktop; the recipient's "
+                    "connector delivers it to their chief of staff. "
+                    "Read replies with `channel_history` on its conversation_id."
                 ),
             ),
             ToolDocOp(
@@ -811,14 +863,27 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
                 ),
             ),
             ToolDocOp(
+                op="channel_members",
+                gated=True,
+                blurb=(
+                    "Designated chief of staff only. Read active members and pending invitations "
+                    "in open, non-built-in groups/channels you belong to. Use the latest "
+                    "`channels` page's `id` as `channel_id`; look up names in `directory`."
+                ),
+            ),
+            ToolDocOp(
                 op="channel_create",
                 blurb=(
-                    "Open a group or channel as this agent; the creator agent "
-                    "member is added, the human owner only if you name them. "
-                    "Members found with `directory` can be added here, so a team's "
-                    "agents are one call. A taken name answers `channel_exists` + "
-                    "its id."
+                    "Open a group or channel as this agent. Creator joins; "
+                    "owner joins only if named. Find members via `directory`. "
+                    "A taken name returns `channel_exists` and its id."
                 ),
+            ),
+            ToolDocOp(
+                op="channel_rename",
+                # Kept to one line: this doc sits at its 8 KiB soft cap. The
+                # full rule (who may ask, the audit file) is guide://team-bridge.
+                blurb="Rename a room AS your owner; operator-typed asks only.",
             ),
             ToolDocOp(
                 op="channel_post",
@@ -836,18 +901,17 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="channel_history",
                 blurb=(
-                    "A bounded page of one conversation (id or name). Bodies appear "
-                    "only for messages this agent admitted; the rest is metadata "
-                    "with `body: null` (no local body cache). A null body is NOT "
-                    "an empty message - do not infer its content. `body_state` "
-                    "says why: `delay: transient` = delayed admission on YOUR "
-                    "machine (receiver asleep, offline, or catching up) - retry "
-                    "later, never a hold on content, no time promised. A null body "
-                    "WITHOUT `delay` stays unknown: maybe not yet received, "
-                    "refused, or not for this machine. `receiver_last_active_s` = "
-                    "seconds since your receiver last did anything, so a large "
-                    "value on a quiet channel can just mean quiet. Neither field "
-                    "says anything about content or a claim."
+                    "A bounded page of one conversation (id or name). Bodies only for "
+                    "messages this agent admitted; the rest is metadata with `body: "
+                    "null` (no local body cache) - NOT an empty message; never infer "
+                    "its content. `body_state` says why: `delay: transient` = delayed "
+                    "admission on YOUR machine (asleep, offline, catching up) - retry "
+                    "later; no hold on content, no time promised. A null body WITHOUT "
+                    "`delay` is unknown: not yet received, refused, or not for this "
+                    "machine. `receiver_last_active_s` = seconds since your receiver "
+                    "last acted. Neither speaks to content or a claim. Roots only: a "
+                    "seq gap is usually a thread reply - read replies (`reply_count` "
+                    "> 0) with `channel_thread`; reply on the ROOT id."
                 ),
             ),
             ToolDocOp(
@@ -1023,7 +1087,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "update replaces the WHOLE list and is refused unless "
             "``replace_milestones=true``. Use op='milestone' for one, "
             "add-or-update by name; ``milestone_completed`` true sets "
-            "``completed_at`` to today, false clears it.\n"
+            "``completed_at`` to today, false clears it. ``op='milestone'`` "
+            "also accepts ``progress`` and ``attach`` atomically so a milestone "
+            "close and its dated key results + evidence land in one call.\n"
             "- ``attach``: local file paths (screenshots/evidence) stored on "
             "the history entry the NEW progress line appends; <= 10 files, "
             "<= 5 MB each."
@@ -1105,9 +1171,9 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "Google, xAI and OpenRouter; the ChatGPT-plan rung skips "
             "explicitly — an edit never silently becomes a fresh image. On "
             "Radient an edit with no `model` resolves the hub's edit "
-            "default: GPT Image 2.5 sunburst edit (best single-edit "
-            "quality; it drifts across successive edits — NB2.1/flux-class "
-            "models suit multi-round revision). `model` picks a "
+            "default: GPT Image 2.6 sunburst edit (frontier single-edit "
+            "quality; it drifts across successive edits — Nano Banana Pro / "
+            "FLUX-class pins suit multi-round revision). `model` picks a "
             "provider model id — omit it and the provider's default runs; "
             "Radient model ids are read from its live list at call time.\n"
             "\n"

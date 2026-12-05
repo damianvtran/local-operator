@@ -73,6 +73,7 @@ from types import MappingProxyType
 from typing import Any
 
 from local_operator.i18n.keys import tui_welcome
+from local_operator.i18n.keys import wire_settings_keymap as _wk
 from local_operator.i18n.text import register_refresh, tr
 
 # ---------------------------------------------------------------------------
@@ -87,6 +88,14 @@ from local_operator.i18n.text import register_refresh, tr
 # unchanged, and `welcome._resolve_tip` substitutes the CURRENT persisted key
 # at render — the same per-render contract the field has always had.
 _t = tr("tui.welcome")
+
+#: Hotkey row copy for the composer-scoped send chords. The ``KeyAction``
+#: literals stay empty so the i18n ratchet does not count them; THIS
+#: resolver fills them from ``wire.settings.keymap`` — the same catalogue
+#: ``settings_io._KEYMAP_COPY`` paints the settings rows from — so
+#: ``group_conflict`` and the settings page keep naming the other row in
+#: whatever locale the process is in.
+_keymap_t = tr("wire.settings.keymap")
 
 #: Prefix every remappable action's config key and binding id carries. The
 #: settings page, ``_on_config_change`` and the resolver all key on it, so
@@ -133,17 +142,22 @@ class KeyAction:
     #: under 32 cells excluding ``{key}`` — ``welcome.TIP_MIN_WIDTH`` budgets
     #: a worst-case key against it and an over-long template would push the
     #: threshold up and drop the tip row on narrow terminals. "" means "no
-    #: tip" and ``welcome.KEYED_TIPS`` skips the row.
+    #: tip" and ``welcome.KEYED_TIPS`` skips the row; the transcript-scroll
+    #: pair uses a plain static tip instead (two worst-case chords would
+    #: triple the template budget).
     tip: str
     #: Which surface OWNS the key: ``"app"`` for a Textual binding declared in
     #: ``OperatorApp.BINDINGS``, ``"desktop"`` for a global shortcut owned by
-    #: the desktop app. A desktop action declares no ``action_*`` method, no
-    #: ``Binding`` and no splash tip — the key's MEANING lives entirely in the
-    #: consumer (toggle for ``quick_send``, press-and-hold for
-    #: ``push_to_talk``), and this registry is semantics-agnostic by design;
-    #: it owns only the stored value's grammar (see the desktop-grammar block
-    #: below), because ``lop config edit`` and the desktop's settings page must
-    #: refuse the same values the capture UI does.
+    #: the desktop app, ``"composer"`` for a send chord the TUI composer reads
+    #: from the resolved keymap (no ``Binding``, no splash tip). A desktop or
+    #: composer action declares no ``action_*`` method, no ``Binding`` and no
+    #: splash tip — the key's MEANING lives entirely in the consumer (toggle
+    #: for ``quick_send``, press-and-hold for ``push_to_talk``, delivery mode
+    #: for ``send_*``), and this registry is semantics-agnostic by design; it
+    #: owns only the stored value's grammar (see the desktop-grammar and
+    #: composer-grammar blocks below), because ``lop config edit`` and the
+    #: desktop's settings page must refuse the same values the capture UI
+    #: does.
     scope: str = "app"
     #: Whether this row may be CLEARED to :data:`UNBOUND` (``"none"``).
     #: Opt-in only, and only the desktop dictation rows set it: reset deletes
@@ -200,6 +214,56 @@ KEY_ACTIONS: tuple[KeyAction, ...] = (
         default="ctrl+s",
         help="Opens the picker of recent conversations, the same as /resume.",
         tip=_t(tui_welcome.tip_key_resume()),
+    ),
+    # Transcript scrolling from the COMPOSER, so a reader can re-read history
+    # while a turn streams without losing the caret or the draft. Two pairs:
+    # a ROW step and a HALF PAGE. `alt+<letter>` is printable, so TextArea
+    # would insert the letter before any app binding ran — `widgets/editor.py`
+    # claims these from the ACTIVE binding map rather than hardcoding a chord,
+    # which is what keeps a remap working with no second list to drift.
+    # `ctrl+]`/`ctrl+\` are the fallbacks for terminals whose Option key
+    # composes (macOS "Use Option as Meta" off) instead of sending `esc j`.
+    # They carry non-printable characters, so they reach the app binding on
+    # their own — but they go through the same claim, for the same reason.
+    KeyAction(
+        id="keymap.transcript_up",
+        action="keymap_transcript_up",
+        # i18n: ignore catalogued row; this literal is registry-only
+        label="Scroll transcript up",
+        default="alt+k,ctrl+right_square_bracket",
+        # i18n: ignore catalogued row; this literal is registry-only
+        help="Scrolls the conversation up two rows; the caret stays in the composer.",
+        tip="",
+    ),
+    KeyAction(
+        id="keymap.transcript_down",
+        action="keymap_transcript_down",
+        # i18n: ignore catalogued row; this literal is registry-only
+        label="Scroll transcript down",
+        default="alt+j,ctrl+backslash",
+        # i18n: ignore catalogued row; this literal is registry-only
+        help="Scrolls the conversation down two rows; the caret stays in the composer.",
+        tip="",
+    ),
+    KeyAction(
+        id="keymap.transcript_half_up",
+        action="keymap_transcript_half_up",
+        # i18n: ignore catalogued row; this literal is registry-only
+        label="Half-page transcript up",
+        default="alt+u",
+        # i18n: ignore catalogued row; this literal is registry-only
+        help="Scrolls the conversation up half a screen; the caret stays in the composer.",
+        tip="",
+    ),
+    KeyAction(
+        id="keymap.transcript_half_down",
+        action="keymap_transcript_half_down",
+        # i18n: ignore catalogued row; this literal is registry-only
+        label="Half-page transcript down",
+        default="alt+d",
+        # i18n: ignore catalogued row; this literal is registry-only
+        help="Scrolls the conversation down half a screen; the caret stays in the composer.",
+        tip="",
     ),
     # The first DESKTOP-scoped action. Not a Textual binding: no `action_*`
     # method, no `Binding`, and `tip=""` so the splash cannot advertise a key
@@ -410,22 +474,89 @@ KEY_ACTIONS: tuple[KeyAction, ...] = (
         help="Clears the transcript view; the stored history stays.",
         tip="",
     ),
+    # COMPOSER-scoped send chords (D4-D9, architect contract): the TUI
+    # composer reads these from the resolved keymap and rewrites the chord
+    # to Enter with a delivery mode attached. `action=""`, no `Binding`,
+    # `tip=""` and `default=""` (UNBOUND on every surface in v1, D8): a
+    # shipped default would change today's Ctrl+Enter, and on legacy
+    # terminals the chord bytes arrive as plain Enter. The grammar is the
+    # composer grammar below (<mods>+enter, alt+<letter>); the help teaches
+    # the terminal limit because a chord that only works in kitty terminals
+    # must say so where the row is set. `label`/`help` stay EMPTY literals:
+    # the ratchet counts only prose literals, and the catalogue copy is
+    # resolved into these fields at the end of this tuple (import + locale
+    # move) so `group_conflict` keeps its row name without a literal here.
+    KeyAction(
+        id="keymap.send_steer",
+        action="",
+        label="",
+        default="",
+        help="",
+        tip="",
+        scope="composer",
+    ),
+    KeyAction(
+        id="keymap.send_queue",
+        action="",
+        label="",
+        default="",
+        help="",
+        tip="",
+        scope="composer",
+    ),
+    KeyAction(
+        id="keymap.send_both",
+        action="",
+        label="",
+        default="",
+        help="",
+        tip="",
+        scope="composer",
+    ),
 )
+
+#: The send rows' catalogue copy, resolved once at import and on every
+#: locale move (``_reload_copy``). Defined after the tuple it rewrites so
+#: the literals above can stay empty for the ratchet.
+_SEND_COPY = {
+    "keymap.send_steer": (_wk.send_steer_label, _wk.send_steer_help),
+    "keymap.send_queue": (_wk.send_queue_label, _wk.send_queue_help),
+    "keymap.send_both": (_wk.send_both_label, _wk.send_both_help),
+}
+
+
+def _apply_send_copy(actions: tuple[KeyAction, ...]) -> tuple[KeyAction, ...]:
+    return tuple(
+        (
+            dataclasses.replace(
+                action,
+                label=_keymap_t(_SEND_COPY[action.id][0]()),
+                help=_keymap_t(_SEND_COPY[action.id][1]()),
+            )
+            if action.id in _SEND_COPY
+            else action
+        )
+        for action in actions
+    )
+
+
+KEY_ACTIONS = _apply_send_copy(KEY_ACTIONS)
 
 #: ``id -> KeyAction`` for the lookups the page, the app and the tips all do.
 BY_ID: dict[str, KeyAction] = {action.id: action for action in KEY_ACTIONS}
 
 
 def _reload_copy() -> None:
-    """Re-resolve the catalogued ``tip`` templates after a locale move (C).
+    """Re-resolve the catalogued copy after a locale move (C).
 
-    Only ``tip`` is catalogued copy here: ``help``/``label`` stay literals
-    until the bindings/settings slice owns them, and every other field is a
-    key, id or scope — machine values that never translate. ``welcome``'s
-    keyed pool reads these actions when ITS refresh runs, one registration
-    later (import order), so the splash picks the new templates up in the
-    same move. The assignments mirror the definitions above; the live-locale
-    slice test pins both tips against the fixture catalogue.
+    ``tip`` is catalogued ``tui.welcome`` copy; the send rows' ``label`` /
+    ``help`` are catalogued ``wire.settings.keymap`` copy, resolved through
+    ``_apply_send_copy`` so a locale move re-paints the refusal sentence's
+    row name as well as the settings row. ``welcome``'s keyed pool reads
+    these actions when ITS refresh runs, one registration later (import
+    order), so the splash picks the new templates up in the same move. The
+    assignments mirror the definitions above; the live-locale slice test
+    pins both tips against the fixture catalogue.
     """
     global KEY_ACTIONS, BY_ID
     tips = {
@@ -436,6 +567,7 @@ def _reload_copy() -> None:
         dataclasses.replace(action, tip=tips[action.id]) if action.id in tips else action
         for action in KEY_ACTIONS
     )
+    KEY_ACTIONS = _apply_send_copy(KEY_ACTIONS)
     BY_ID = {action.id: action for action in KEY_ACTIONS}
 
 
@@ -455,6 +587,16 @@ def scope_of(action_id: str | None) -> str:
     every caller had before this axis existed.
     """
     return SCOPE_BY_ID.get(action_id or "", "app")
+
+
+#: id -> delivery mode, for the composer-scope send chords. The id tail IS
+#: the mode (`keymap.send_<mode>`), so the editor needs no second table: the
+#: row that fired names what Enter meant.
+SEND_MODES: dict[str, str] = {
+    "keymap.send_steer": "steer",
+    "keymap.send_queue": "queue",
+    "keymap.send_both": "both",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +731,12 @@ FIXED_APP_KEYS: Mapping[str, str] = MappingProxyType(
         "ctrl+r": "Copy the aside",
         "ctrl+home": "Transcript top",
         "ctrl+end": "Transcript end",
+        # The mnemonic alternates on the SAME fixed bindings
+        # (`ctrl+home,alt+g` / `ctrl+end,alt+shift+g` in BINDINGS). Textual
+        # splits a binding on comma, so a remap onto either spelling would
+        # fight the same fixed action even though neither is a registry row.
+        "alt+g": "Transcript top",
+        "alt+shift+g": "Transcript end",
         # The darwin-only alternate for `toggle_sidebar`; the registry stores one
         # value per action, so a remap onto it would fight a fixed binding.
         "super+b": "Sessions",
@@ -694,11 +842,107 @@ def alternates(text: str) -> frozenset[str]:
     return frozenset(part for part in normalize_key(text).split(",") if part)
 
 
-def _is_valid_single_key(key: str, vocabulary: frozenset[str]) -> bool:
+def normalize_composer_key(text: str) -> str:
+    """Textual's spelling of a composer-scope value, in Textual's own order.
+
+    ``_normalize_key_list`` preserves the typed order (``ctrl+alt+b`` stays
+    ``ctrl+alt+b``), but the parser never emits that order: it sorts the
+    modifier tokens alphabetically (``alt+ctrl+b``, ``ctrl+shift+enter``,
+    ``alt+shift+enter`` — measured against textual 8.2.8's ``XTermParser``).
+    A value stored in the typed order would therefore never match the
+    event's key and never fire, so this is the ONE spelling the composer
+    rows store, compare and push into the editor — the same write-boundary
+    rule :func:`normalize_key` states for app rows, applied to this scope's
+    grammar. Modifiers are also de-duplicated before sorting (``ctrl+ctrl+
+    enter`` reads as ``ctrl+enter`` when compared), which is safe here
+    because the validator refuses a repeated modifier outright rather than
+    storing the collapsed form.
+
+    Comma-separated alternates are preserved per element, matching
+    :func:`normalize_key`.
+    """
+    normalized = normalize_key(text)
+    parts = []
+    for part in normalized.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        tokens = [token for token in part.split("+") if token]
+        if len(tokens) < 2:
+            parts.append(part)
+            continue
+        key_token = tokens[-1]
+        modifiers = sorted(set(tokens[:-1]))
+        parts.append("+".join([*modifiers, key_token]))
+    return ",".join(parts)
+
+
+def _canonical_composer_variants(text: str) -> frozenset[str]:
+    """The individual chords ``text`` binds, in :func:`normalize_composer_key` form."""
+    return frozenset(part for part in normalize_composer_key(text).split(",") if part)
+
+
+def composer_chord_needs_enhanced_keys(value: Any) -> bool:
+    """Whether ``value`` only arrives under the kitty keyboard protocol.
+
+    True for every modified Enter and for ``ctrl+alt+<letter>``: on a
+    legacy terminal the first collapses to plain Enter and the second to
+    the same bytes as Enter/Tab/Backspace/LF (for ``m|i|h|j``) or never
+    arrives at all. ``alt+<letter>`` is False — it arrives as ``alt+q`` in
+    both protocols (measured).
+    """
+    if not isinstance(value, str):
+        return False
+    for part in _canonical_composer_variants(value):
+        tokens = [token for token in part.split("+") if token]
+        if len(tokens) < 2:
+            continue
+        key_token, modifiers = tokens[-1], frozenset(tokens[:-1])
+        if key_token == "enter" or modifiers == frozenset({"ctrl", "alt"}):
+            return True
+    return False
+
+
+#: Modifier names Textual puts on a key before the base key name.
+_KEY_MODIFIERS = frozenset({"alt", "ctrl", "shift", "super"})
+
+#: The ONLY action ids whose grammar accepts ``<modifier>+<printable>``.
+#:
+#: The transcript scroll rows need it: their default chords are ``alt+<letter>``,
+#: which Textual delivers but its ``Keys`` vocabulary does not enumerate, and
+#: ``widgets/editor.py`` claims exactly those ids (its ``keymap_transcript_``
+#: prefix, the same spelling) from the live binding map so the letter is not
+#: inserted into the draft. Every OTHER app row must keep the old refusal:
+#: accepting ``alt+z`` for, say, ``keymap.quick_send`` would save cleanly and
+#: then type ``z``, because no editor claim covers it — a dead binding the
+#: user only discovers when the key never fires (review round 1, F2).
+_PRINTABLE_CHORD_ID_PREFIX = "keymap.transcript_"
+
+
+def _is_valid_single_key(
+    key: str, vocabulary: frozenset[str], *, allow_printable_chord: bool = False
+) -> bool:
     """Whether ``key`` names something a terminal can actually send."""
     if not key:
         return False
     if vocabulary and key in vocabulary:
+        return True
+    # MODIFIER + PRINTABLE CHARACTER. Textual's ``Keys`` vocabulary enumerates
+    # named keys and ctrl aliases but no alt/super + character chord — measured
+    # on 8.2.8: ``alt+j`` normalizes to ``alt+j`` and the kitty protocol
+    # delivers it, yet it is not a ``Keys`` member, so the vocabulary branch
+    # alone refused the transcript-scroll defaults and every user remap onto a
+    # chord the runtime honours. Accept exactly the shape Textual itself
+    # normalizes: known modifiers in front of one printable character — and
+    # only for the actions whose editor claim makes that chord real.
+    *modifiers, base = key.split("+")
+    if (
+        allow_printable_chord
+        and modifiers
+        and all(modifier in _KEY_MODIFIERS for modifier in modifiers)
+        and len(base) == 1
+        and base.isprintable()
+    ):
         return True
     # A single printable character is a legal key and is NOT a `Keys` member,
     # so the vocabulary check alone would reject `a` and `?`. Textual maps
@@ -711,6 +955,127 @@ def _is_valid_single_key(key: str, vocabulary: frozenset[str]) -> bool:
         # (`mod+mod+name`, non-empty parts) rather than rejecting everything.
         return all(part for part in key.split("+"))
     return False
+
+
+# ---------------------------------------------------------------------------
+# Composer-scoped values: the send-chord grammar
+# ---------------------------------------------------------------------------
+#
+# A composer value is a Textual key name the Editor's `_on_key` rewrites to
+# Enter with a delivery mode attached (D9). Measured against textual 8.2.8
+# (probe tables, owner A slice): `ctrl+enter`, `alt+enter`, `super+enter`,
+# `ctrl+shift+enter`, `alt+shift+enter` arrive as those names ONLY under the
+# kitty keyboard protocol (ESC [ 13 ; <mods> u); `alt+<letter>` arrives as
+# `alt+q` in BOTH legacy (ESC q) and kitty (ESC [ 113 ; 3 u). The grammar
+# accepts exactly the two families a terminal can deliver, and refuses
+# everything that would silently collapse into Enter or type text (D7).
+
+#: Modifier sets the composer grammar allows in front of `enter`, in
+#: canonical (Textual-reported) spelling. Only kitty terminals deliver
+#: these; the row help says so.
+_COMPOSER_ENTER_MODIFIERS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"ctrl"}),
+        frozenset({"alt"}),
+        frozenset({"super"}),
+        frozenset({"ctrl", "shift"}),
+        frozenset({"alt", "shift"}),
+    }
+)
+
+#: Modifier sets allowed in front of a single letter: alt alone (every
+#: terminal) and ctrl+alt (kitty; legacy macOS terminals also emit ESC).
+_COMPOSER_LETTER_MODIFIERS: frozenset[frozenset[str]] = frozenset(
+    {frozenset({"alt"}), frozenset({"ctrl", "alt"})}
+)
+
+_COMPOSER_MODIFIER_TOKENS = frozenset({"ctrl", "alt", "super", "shift"})
+
+_COMPOSER_REFUSALS: dict[str, str] = {
+    # A legacy terminal sends this press as plain Enter (Ctrl+Enter), so the
+    # refusal names what the terminal actually did rather than the chord the
+    # operator meant to press — pointing them at ctrl+enter repeats the press.
+    "enter": "your terminal sends that as plain enter — try alt+<letter>",
+    "shift+enter": "shift+enter makes a newline — pick ctrl, alt or super with enter",
+    "ctrl+j": "your terminal sends that as plain enter — try alt+<letter>",
+    "ctrl+m": "ctrl+m is the same byte as enter — it cannot be bound",
+    # ctrl+alt+letter: on a legacy terminal these are the same bytes as
+    # enter/tab/backspace/LF, so binding one silently binds the other
+    # (the RESERVED_KEYS legend, applied to the chord). Canonical form
+    # (alt before ctrl), which is what the validator compares.
+    "alt+ctrl+m": "alt+ctrl+m is the same byte as enter — it cannot be bound",
+    "alt+ctrl+i": "alt+ctrl+i is the same byte as tab — it cannot be bound",
+    "alt+ctrl+h": "alt+ctrl+h is the same byte as backspace — it cannot be bound",
+    "alt+ctrl+j": "alt+ctrl+j is the same byte as a newline — it cannot be bound",
+}
+
+
+def _validate_composer_key(value: Any) -> str | None:
+    """The composer grammar: a modified Enter the terminal can deliver, or
+    ``alt+<letter>`` / ``ctrl+alt+<letter>`` that works everywhere.
+
+    Refusals name the reason (D7): a plain character types, a bare shift
+    does nothing bindable, and the reserved/composer sets keep their jobs.
+    """
+    if not isinstance(value, str):
+        return "expected a key, like ctrl+enter or alt+s"
+    normalized = normalize_key(value)
+    if not normalized:
+        return "expected a key, like ctrl+enter or alt+s"
+    # A repeated modifier collapses in normalize_composer_key, so the
+    # duplicate is judged on the RAW spelling: ctrl+ctrl+enter is a typo,
+    # not a chord — silently storing ctrl+enter would claim a binding the
+    # operator never asked for.
+    for raw_part in normalized.split(","):
+        raw_tokens = [token for token in raw_part.split("+") if token]
+        if len(raw_tokens) >= 3 and len(raw_tokens[:-1]) != len(set(raw_tokens[:-1])):
+            return "the same modifier twice — pick one, like ctrl+enter"
+    normalized = normalize_composer_key(value)
+    for part in normalized.split(","):
+        if part in _COMPOSER_REFUSALS:
+            return _COMPOSER_REFUSALS[part]
+        reserved = RESERVED_KEYS.get(part)
+        if reserved is not None:
+            return reserved
+        if part in COMPOSER_KEYS:
+            return f"the composer uses {part} — pick another chord"
+        tokens = [token for token in part.split("+") if token]
+        if len(tokens) == 1 and tokens[0] not in _COMPOSER_MODIFIER_TOKENS:
+            if len(tokens[0]) == 1 and tokens[0].isprintable():
+                return "a plain character types into the composer — add alt"
+            return "a send chord needs ctrl, alt or super — like ctrl+enter or alt+s"
+        if not tokens:
+            return "expected a key, like ctrl+enter or alt+s"
+        key_token, modifiers = tokens[-1], frozenset(tokens[:-1])
+        if not modifiers <= _COMPOSER_MODIFIER_TOKENS:
+            return "not a key this terminal can send — try ctrl+enter or alt+s"
+        if key_token == "enter":
+            if modifiers not in _COMPOSER_ENTER_MODIFIERS:
+                # ctrl+alt+enter / super+shift+enter LOOK like the send chords
+                # but are not among them — say what is wrong and name the
+                # three that are, rather than the generic modifier sentence
+                # this arm uses for the other invalid sets.
+                if modifiers in (
+                    frozenset({"ctrl", "alt"}),
+                    frozenset({"super", "shift"}),
+                ):
+                    # 59 cells: the echoed chord is dropped so the
+                    # sentence fits the 74-cell detail at 80 columns with
+                    # the three chord names still named in full.
+                    return "not a send chord — use ctrl+enter, alt+enter or super+enter"
+                return (
+                    "a send chord needs ctrl, alt or super with enter "
+                    "(ctrl+shift/alt+shift also work) — like ctrl+enter"
+                )
+        elif len(key_token) == 1 and key_token.isalpha():
+            if modifiers not in _COMPOSER_LETTER_MODIFIERS:
+                return (
+                    "a letter chord needs alt or ctrl+alt — like alt+s "
+                    "(ctrl+letters are already used)"
+                )
+        else:
+            return "a send chord is a modified enter or alt+letter — like ctrl+enter or alt+s"
+    return None
 
 
 def validate_key(value: Any, *, scope: str = "app", action_id: str | None = None) -> str | None:
@@ -726,12 +1091,15 @@ def validate_key(value: Any, *, scope: str = "app", action_id: str | None = None
     ``scope`` selects the VALUE GRAMMAR. An app-scope value is a Textual key
     (the rules below); a desktop-scope value is a global shortcut, validated by
     the grammar registered for ``action_id`` (default: the accelerator one —
-    see ``_DESKTOP_GRAMMARS``). An unknown scope falls back to the app rules,
-    which is the pre-existing behaviour every caller had before this axis
-    existed.
+    see ``_DESKTOP_GRAMMARS``); a composer-scope value is a send chord, judged
+    by :func:`_validate_composer_key`. An unknown scope falls back to the app
+    rules, which is the pre-existing behaviour every caller had before this
+    axis existed.
     """
     if scope == "desktop":
         return validate_desktop_key(value, action_id=action_id)
+    if scope == "composer":
+        return _validate_composer_key(value)
     if not isinstance(value, str):
         return "expected a key, like ctrl+n or f5"
     normalized = normalize_key(value)
@@ -748,7 +1116,11 @@ def validate_key(value: Any, *, scope: str = "app", action_id: str | None = None
             # settings row, so it is refused with the reason rather than
             # accepted as a technically-valid key.
             return "a plain character types into the composer — add ctrl, alt or super"
-        if not _is_valid_single_key(part, vocabulary):
+        if not _is_valid_single_key(
+            part,
+            vocabulary,
+            allow_printable_chord=(action_id or "").startswith(_PRINTABLE_CHORD_ID_PREFIX),
+        ):
             return "not a key this terminal can send — try ctrl+n, f5, or press a key to capture"
     return None
 
@@ -1090,6 +1462,11 @@ def _canonical_variants(action_id: str | None, text: str) -> frozenset[str]:
             return frozenset()
         normalized = normalize_desktop_key(text, action_id=action_id)
         return frozenset({normalized}) if normalized else frozenset()
+    if scope_of(action_id) == "composer":
+        # Composer chords compare in :func:`normalize_composer_key` form, so
+        # ``ctrl+alt+b`` and ``alt+ctrl+b`` are one chord (measured: the
+        # parser only ever emits the second).
+        return _canonical_composer_variants(text)
     return alternates(text)
 
 
@@ -1267,7 +1644,11 @@ def resolved_keymap(values: Mapping[str, Any]) -> tuple[dict[str, str], list[str
         key = (
             normalize_desktop_key(str(raw), action_id=action.id)
             if action.scope == "desktop"
-            else normalize_key(str(raw))
+            else (
+                normalize_composer_key(str(raw))
+                if action.scope == "composer"
+                else normalize_key(str(raw))
+            )
         )
         if key and key != action.default:
             resolved[action.id] = key
@@ -1283,6 +1664,15 @@ def effective_key(action: KeyAction, values: Mapping[str, Any]) -> str:
     """
     resolved, _ = resolved_keymap(values)
     return resolved.get(action.id, action.default)
+
+
+#: Textual key names that are not keycaps a user can find on a keyboard,
+#: mapped to the spelling `/help` and the docs use for the same chord.
+_DISPLAY_KEY_ALIASES = {
+    "left_square_bracket": "[",
+    "right_square_bracket": "]",
+    "backslash": "\\",
+}
 
 
 def painted_key(action_id: str, keymap: Mapping[str, str] | None = None) -> str:
@@ -1353,13 +1743,29 @@ def format_key_display(key: str) -> str:
     """``key`` in Textual's own footer vocabulary (``escape`` -> ``esc``).
 
     Routed through ``textual.keys.format_key`` so the settings page, the tips
-    and Textual's own surfaces cannot spell the same key two ways.
+    and Textual's own surfaces cannot spell the same key two ways. Two of its
+    names are not keycaps a user can find on a keyboard —
+    ``ctrl+right_square_bracket`` and ``ctrl+backslash`` — so those are
+    spelled the way `/help` and the docs spell the same chords (``ctrl+]``,
+    ``ctrl+\\``). This is the ONE app-scope display path (`/settings` →
+    Hotkeys, capture echoes and every tip go through it), which is why the
+    alias belongs here and not on one page (design round 1, D5).
     """
     try:
         from textual.keys import format_key
     except Exception:  # noqa: BLE001 — no Textual: the raw spelling is honest
         return key
-    return ",".join(format_key(part) for part in key.split(",") if part)
+    shown: list[str] = []
+    for part in key.split(","):
+        if not part:
+            continue
+        formatted = format_key(part)
+        for name, glyph in _DISPLAY_KEY_ALIASES.items():
+            if formatted == name or formatted.endswith("+" + name):
+                formatted = formatted[: -len(name)] + glyph
+                break
+        shown.append(formatted)
+    return ",".join(shown)
 
 
 def display_key(value: str, *, scope: str = "app", platform: str | None = None) -> str:
@@ -1414,6 +1820,7 @@ __all__ = [
     "UNBOUND",
     "KEY_ACTIONS",
     "SCOPE_BY_ID",
+    "SEND_MODES",
     "KeyAction",
     "RESERVED_KEYS",
     "capturable_in_terminal",
@@ -1421,6 +1828,8 @@ __all__ = [
     "display_key",
     "effective_key",
     "format_key_display",
+    "normalize_composer_key",
+    "composer_chord_needs_enhanced_keys",
     "painted_key",
     "substitute_keys",
     "normalize_desktop_key",

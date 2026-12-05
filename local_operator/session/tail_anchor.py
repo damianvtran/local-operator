@@ -4,8 +4,9 @@ The optional selection ledger shares this module's inode, complete-row boundary,
 digest, atomic publication and suffix-needle validation. It stores only the input
 to the existing selection fold, never a provider verdict. A writer can publish a
 selection-only record (checkpoint_absent=False); that is NOT permission to shorten
-replay. Version 2 absence-only records remain readable, and prewarm still owns
-building an absence proof. Missing evidence always falls back to the exact scan.
+replay. Older records are still readable, but each kind of evidence is trusted
+only if its version proved it. Prewarm still owns building an absence proof;
+missing evidence always falls back to the exact scan.
 
 A sidecar originally recorded that a journal carries NO frontend checkpoint row.
 
@@ -66,6 +67,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.session.transcript import (
     ABSENCE_SCAN_MAX_BYTES,
     TRANSCRIPT_FILENAME,
@@ -78,10 +80,10 @@ logger = logging.getLogger(__name__)
 #: Sidecar name, beside the journal it describes.
 ANCHOR_FILENAME = "tail-anchor.v1.json"
 
-#: Sidecar schema version. A file from another version is ignored.
+#: Sidecar schema version. Older evidence is trusted per proof, not per file.
 #:
 #: Version 3 adds selection evidence and an explicit checkpoint-absence flag.
-#: Version 2 remains readable as an absence-only proof; v1 is still refused.
+#: Version 2 is the original absence-only format; v1 is still refused.
 #: 2 since review round 2 (M1). Version 1 also carried a recorded offset for
 #: journals that DO hold the checkpoint row; this reader ignores fields it does not
 #: know, so such a record — which says "a row exists at N" — would be read as the
@@ -96,13 +98,17 @@ ANCHOR_FILENAME = "tail-anchor.v1.json"
 #: ``": "`` (import, sync, a hand edit — any writer but ``to_json``) was published
 #: as checkpoint-absent, and an unchanged-size record is trusted without a scan.
 #: Their ``checkpoint_absent`` claim is therefore read as ``False`` (see
-#: :func:`read_anchor`): the selection evidence they carry stays usable, the
-#: absence claim does not, and prewarm's selector sees the record as not current
-#: and rebuilds it with the pair-aware scan.
-ANCHOR_VERSION = 4
+#: :func:`read_anchor`): prewarm sees the record as not current and rebuilds it
+#: with the pair-aware scan.
+#:
+#: 5 retains automatic auth-route provenance in the selection projection (#4597
+#: Q4). Older projections cannot distinguish a dropped marker from a legacy pin;
+#: fall back to the journal for selection, independently of checkpoint absence.
+ANCHOR_VERSION = 5
 
 #: Versions whose ``checkpoint_absent`` was proven with today's spelling set.
-_ABSENCE_TRUSTED_VERSIONS = frozenset({ANCHOR_VERSION})
+_ABSENCE_TRUSTED_VERSIONS = frozenset({4, 5})
+_SELECTION_TRUSTED_VERSIONS = frozenset({5})
 
 #: The custom type this sidecar answers for. One type, deliberately: it is the one
 #: the cold open requires and cannot bound without.
@@ -156,6 +162,10 @@ class TailAnchor:
     # claimed to validate such edits. Missing stamps mean untrusted selection.
     selection_mtime_ns: int | None = None
     selection_ctime_ns: int | None = None
+    # Only positions, never copies of redacted/replacement bodies. None means
+    # no proof (including old anchors); () proves the exact source prune-free.
+    prune_spans: tuple[tuple[int, int], ...] | None = None
+    prune_device: int | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -168,6 +178,8 @@ class TailAnchor:
             "checkpoint_absent": self.checkpoint_absent,
             "selection_mtime_ns": self.selection_mtime_ns,
             "selection_ctime_ns": self.selection_ctime_ns,
+            "prune_spans": self.prune_spans,
+            "prune_device": self.prune_device,
         }
 
 
@@ -182,7 +194,7 @@ def read_anchor(directory: str | Path) -> TailAnchor | None:
             raw = json.load(handle)
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict) or raw.get("version") not in (2, 3, ANCHOR_VERSION):
+    if not isinstance(raw, dict) or raw.get("version") not in (2, 3, 4, ANCHOR_VERSION):
         return None
     if raw.get("custom_type") != ANCHOR_CUSTOM_TYPE:
         return None
@@ -206,8 +218,28 @@ def read_anchor(directory: str | Path) -> TailAnchor | None:
         not isinstance(payloads, list) or not all(isinstance(item, dict) for item in payloads)
     ):
         return None
+    if raw["version"] not in _SELECTION_TRUSTED_VERSIONS:
+        payloads = None
     mtime = raw.get("selection_mtime_ns")
     ctime = raw.get("selection_ctime_ns")
+    spans = raw.get("prune_spans")
+    device = raw.get("prune_device")
+    prunes: tuple[tuple[int, int], ...] | None = None
+    if isinstance(spans, list) and type(device) is int:
+        end = 0
+        parsed = []
+        for span in spans:
+            if (
+                not isinstance(span, list)
+                or len(span) != 2
+                or any(type(offset) is not int for offset in span)
+                or not end <= span[0] < span[1] <= size
+            ):
+                break
+            parsed.append((span[0], span[1]))
+            end = span[1]
+        else:
+            prunes = tuple(parsed)
     return TailAnchor(
         inode,
         size,
@@ -216,6 +248,8 @@ def read_anchor(directory: str | Path) -> TailAnchor | None:
         absent,
         mtime if type(mtime) is int else None,
         ctime if type(ctime) is int else None,
+        prunes,
+        device if type(device) is int else None,
     )
 
 
@@ -226,20 +260,12 @@ def write_anchor(directory: str | Path, anchor: TailAnchor) -> bool:
     costs one open the cost it removes — never an answer.
     """
     target = anchor_path(directory)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(anchor.as_dict(), handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
+        atomic_write_text(target, json.dumps(anchor.as_dict()), fsync=True, hidden=True)
         return True
     except OSError:
+        # The writer has already removed its own temp.
         logger.debug("tail anchor not written for %s", directory, exc_info=True)
-        try:
-            temporary.unlink()
-        except OSError:
-            pass
         return False
 
 
@@ -591,6 +617,32 @@ def _selection_generation_matches(anchor: TailAnchor | None, source: os.stat_res
     )
 
 
+def _prune_generation_matches(anchor: TailAnchor, source: os.stat_result) -> bool:
+    return (
+        anchor.prune_spans is not None
+        and anchor.prune_device == source.st_dev
+        and anchor.size == source.st_size
+        and _selection_generation_matches(anchor, source)
+    )
+
+
+def read_prune_spans(directory: Path, source: os.stat_result) -> tuple[tuple[int, int], ...] | None:
+    """Complete prune offsets for this exact writer-witnessed generation, or no proof."""
+    anchor = read_anchor(directory)
+    if anchor is not None and _prune_generation_matches(anchor, source):
+        return anchor.prune_spans
+    return None
+
+
+def source_stamp(source: os.stat_result) -> tuple[int, int, int, int, int]:
+    return source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns, source.st_ctime_ns
+
+
+def might_be_prune(raw: bytes) -> bool:
+    # Older noncanonical JSON can use escape sequences in the type value.
+    return b'"prune"' in raw or b"\\u" in raw
+
+
 def preserve_selection_evidence(directory: str | Path, anchor: TailAnchor) -> TailAnchor:
     """Keep compatible source evidence when prewarm publishes an absence proof.
 
@@ -615,6 +667,8 @@ def preserve_selection_evidence(directory: str | Path, anchor: TailAnchor) -> Ta
         selection_payloads=saved.selection_payloads,
         selection_mtime_ns=saved.selection_mtime_ns,
         selection_ctime_ns=saved.selection_ctime_ns,
+        prune_spans=saved.prune_spans,
+        prune_device=saved.prune_device,
     )
 
 
@@ -624,6 +678,7 @@ def update_selection_after_commit(
     previous_source: os.stat_result | None = None,
     appended_end: int | None = None,
     tail_row: bytes | None = None,
+    committed_source: os.stat_result | None = None,
 ) -> None:
     """Persist expendable selection evidence only after the journal's fsync.
 
@@ -640,7 +695,9 @@ def update_selection_after_commit(
     L3b is deliberately deferred. Failure must never reject a durable append.
     """
     try:
-        _update_selection_after_commit(Path(directory), previous_source, appended_end, tail_row)
+        _update_selection_after_commit(
+            Path(directory), previous_source, appended_end, tail_row, committed_source
+        )
     except Exception:  # noqa: BLE001 — derived data cannot reject durable work
         logger.debug("selection ledger not written for %s", directory, exc_info=True)
 
@@ -650,8 +707,12 @@ def _update_selection_after_commit(
     previous_source: os.stat_result | None,
     appended_end: int | None,
     tail_row: bytes | None,
+    committed_source: os.stat_result | None,
 ) -> None:
-    from local_operator.session.transcript import _iter_complete_lines_forward
+    from local_operator.session.transcript import (
+        ENTRY_PRUNE,
+        _iter_complete_lines_forward,
+    )
 
     path = directory / TRANSCRIPT_FILENAME
     # Writer-only: consume ALL new rows rather than claiming their needles absent.
@@ -663,20 +724,23 @@ def _update_selection_after_commit(
     # stamps instead would either force a whole-journal read every turn or bless an
     # in-place edit; the stamps therefore never validate the prefix on their own.
     tail_payload = tail_row or b""
-    incremental = (
+    with_prefix = (
         saved is not None
-        and saved.selection_payloads is not None
         and previous_source is not None
         and appended_end is not None
-        and tail_row
+        and bool(tail_row)
         and appended_end >= previous_source.st_size
-        and _selection_generation_matches(saved, previous_source)
+        and _prune_generation_matches(saved, previous_source)
     )
     with path.open("rb") as handle:
         stat = os.fstat(handle.fileno())
         # ONE scope for both branches: ``complete`` is the boundary the record will
         # name, and the reader's validator pins it with the tail digest.
-        if incremental:
+        if (
+            with_prefix
+            and committed_source is not None
+            and source_stamp(committed_source) == source_stamp(stat)
+        ):
             assert saved is not None and previous_source is not None and appended_end is not None
             start = previous_source.st_size
             complete = appended_end
@@ -687,10 +751,12 @@ def _update_selection_after_commit(
             # the proof, never the answer.
             absent = bool(saved.checkpoint_absent)
             digest = hashlib.sha256(tail_payload).hexdigest()[:16]
+            prune_spans = list(saved.prune_spans or ())
         else:
             start = 0
             complete = _complete_row_end(path, stat.st_size)
             payloads = []
+            prune_spans = []
             row_bytes = _last_complete_row(path, complete)
             if not row_bytes:
                 return
@@ -699,14 +765,20 @@ def _update_selection_after_commit(
             # re-derived by the existing validator rather than assumed.
             proof = validate_anchor(directory, saved)
             absent = proof is not None and proof.checkpoint_absent
+        pos = start
         for raw in _iter_complete_lines_forward(handle, start, end_of_file=complete):
-            if b'"custom_type"' not in raw:
+            row_start, pos = pos, pos + len(raw) + 1
+            if b'"custom_type"' not in raw and not might_be_prune(raw):
                 continue
             try:
-                row = json.loads(raw)
-            except (ValueError, UnicodeError):
+                row = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
                 continue
-            if not isinstance(row, dict) or row.get("type") != "custom":
+            if not isinstance(row, dict):
+                continue
+            if row.get("type") == ENTRY_PRUNE:
+                prune_spans.append((row_start, pos))
+            if row.get("type") != "custom":
                 continue
             payload = row.get("payload")
             if not isinstance(payload, dict):
@@ -718,7 +790,14 @@ def _update_selection_after_commit(
             if kind == "selected_model":
                 reduced = {
                     key: details[key]
-                    for key in ("version", "selector", "effort", "boot", "fast")
+                    for key in (
+                        "version",
+                        "selector",
+                        "effort",
+                        "boot",
+                        "fast",
+                        "auth_route_default",
+                    )
                     if key in details
                 }
             elif kind == ANCHOR_CUSTOM_TYPE:
@@ -739,6 +818,13 @@ def _update_selection_after_commit(
             else:
                 continue
             payloads.append({"custom_type": kind, "details": reduced})
+        prune_proven = (
+            committed_source is not None
+            and pos == complete == stat.st_size
+            and source_stamp(committed_source)
+            == source_stamp(stat)
+            == source_stamp(os.fstat(handle.fileno()))
+        )
     write_anchor(
         directory,
         TailAnchor(
@@ -749,5 +835,7 @@ def _update_selection_after_commit(
             absent,
             stat.st_mtime_ns,
             stat.st_ctime_ns,
+            tuple(prune_spans) if prune_proven else None,
+            stat.st_dev if prune_proven else None,
         ),
     )

@@ -54,7 +54,7 @@ def _scratch_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _seed_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The page writes on reset/commit; never against the developer's config.
     config = tmp_path / "config"
-    config.mkdir()
+    config.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
     # A malformed cascade is only reachable from OUTSIDE the app (a hand edit
     # or a pre-#440-fix install), so it is written to the file directly, the
@@ -564,25 +564,33 @@ _PLAIN_SURFACES = {"err_retired": "error.retired", "err_not_text": "error.not_te
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("locale", ["fr", "es", "zh-CN", "ru", "vi", "hi", "ur"])
 async def test_shipped_catalogue_paints_every_surface(
-    shipped_tree, locale: str, monkeypatch: pytest.MonkeyPatch
+    shipped_tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert locale in resolve.shipped_locales()
-    shipped = json.loads((EN_ROOT / locale / f"{NS}.json").read_text(encoding="utf-8"))
+    """Every shipped locale paints every settings-view chrome surface without crashing.
+
+    Shares one mounted ``OperatorApp`` across all 7 non-English locales (with a
+    freshly seeded config directory per locale) to avoid 7 separate Textual app
+    boots while exercising every locale's full paint path.
+    """
+    shipped_locales = resolve.shipped_locales()
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(180, 40)) as pilot:
         await pilot.pause()
-        text.set_active_locale(locale)
-        got = await _surfaces(pilot, app, monkeypatch)
-    for surface, key in _PLAIN_SURFACES.items():
-        assert shipped[f"{NS}.{key}"] in got[surface], (surface, got[surface])
-    left = {
-        k: v
-        for k, v in got.items()
-        if k in ("foot_rest", "notice_discarded", *_PLAIN_SURFACES) and v == ENGLISH[k]
-    }
-    assert not left, left
+        for locale in ("fr", "es", "zh-CN", "ru", "vi", "hi", "ur"):
+            assert locale in shipped_locales
+            shipped = json.loads((EN_ROOT / locale / f"{NS}.json").read_text(encoding="utf-8"))
+            _seed_config(tmp_path, monkeypatch)
+            text.set_active_locale(locale)
+            got = await _surfaces(pilot, app, monkeypatch)
+            for surface, key in _PLAIN_SURFACES.items():
+                assert shipped[f"{NS}.{key}"] in got[surface], (locale, surface, got[surface])
+            left = {
+                k: v
+                for k, v in got.items()
+                if k in ("foot_rest", "notice_discarded", *_PLAIN_SURFACES) and v == ENGLISH[k]
+            }
+            assert not left, (locale, left)
 
 
 # -- PR #4405 round-1 remediation ------------------------------------------
@@ -720,61 +728,72 @@ def _assert_one_row(view: SettingsView, plain: str, whole: str, what: str) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("locale", _SHIPPED_PLUS_EN)
 async def test_detail_band_never_hides_a_wrapped_line_at_60_columns(
-    shipped_tree, locale: str, monkeypatch: pytest.MonkeyPatch
+    shipped_tree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """D1/Q2: at 60x20 the one-row band cuts with `…`, never wraps out of sight.
 
     Negative control: on the round-1 head the fr/ru discarded notice and the
     ru delete ask exceed the 58-cell row with no `…`, and the ask keeps a
     trailing `·` once the frame clips it.
+
+    Shares one 60x20 ``OperatorApp`` across all 8 locales (re-seeding config
+    and repainting per locale) to avoid 8 separate Textual app boots while
+    preserving every locale's width/isolate/ellipsis assertion.
     """
     app = OperatorApp(lambda: _factory(FakeSession()))
     async with app.run_test(size=(60, 20)) as pilot:
         await pilot.pause()
-        text.set_active_locale(locale)
         app._open_settings_view()
         view = app.query_one(SettingsView)
         await pilot.pause()
-        # The budget never exceeds the widget's real content width (geometry,
-        # not belief): a line within it cannot wrap to a hidden second row.
-        assert view._detail_width() <= view._detail.content_region.width, (
-            view._detail_width(),
-            view._detail.content_region.width,
-        )
-        # Discarded notice, through the real settle path.
-        view._editing, view._buffer, view._edit_seed, view._discard_announced = (
-            "retry.baseDelayMs",
-            "9",
-            "1",
-            False,
-        )
-        view._settle_row()
-        view._paint_detail()
-        _assert_one_row(view, view._detail_text.plain, view._notice, "discarded")
-        # Reset refused on a healthy cascade, through the real `r` action.
-        view._notice = view._error = ""
-        settings_io.write_chains(view._manager, {"default": ["openai/gpt-4o"]}, base={})
-        view._repaint()
-        _select(view, _first_of(Kind.CASCADE).key)
-        view.action_reset()
-        view._paint_detail()
-        _assert_one_row(view, view._detail_text.plain, view._notice, "reset_refused")
-        # The delete ask, short name and a long one.
-        view._notice = ""
-        for chain in ("default", "openrouter-budget-fallback-chain"):
-            settings_io.write_chains(view._manager, {chain: ["openai/gpt-4o"]}, base={})
-            view._confirm_delete = chain
-            view._paint_detail()
-            plain = view._detail_text.plain
-            assert cell_len(plain) <= view._detail_width(), (chain, plain)
-            _assert_balanced(plain, chain)
-            assert not plain.rstrip(_STRIP_TAIL).endswith("·"), (chain, plain)
-            # The confirming key is never shed.
-            contract = view._confirm_parts()[1]
-            assert plain.endswith(contract) and "d" in contract, (plain, contract)
+        for locale in _SHIPPED_PLUS_EN:
+            _seed_config(tmp_path, monkeypatch)
+            text.set_active_locale(locale)
+            view._notice = view._error = ""
             view._confirm_delete = None
+            view._editing = None
+            view._repaint()
+            await pilot.pause()
+            # The budget never exceeds the widget's real content width (geometry,
+            # not belief): a line within it cannot wrap to a hidden second row.
+            assert view._detail_width() <= view._detail.content_region.width, (
+                locale,
+                view._detail_width(),
+                view._detail.content_region.width,
+            )
+            # Discarded notice, through the real settle path.
+            view._editing, view._buffer, view._edit_seed, view._discard_announced = (
+                "retry.baseDelayMs",
+                "9",
+                "1",
+                False,
+            )
+            view._settle_row()
+            view._paint_detail()
+            _assert_one_row(view, view._detail_text.plain, view._notice, f"{locale}:discarded")
+            # Reset refused on a healthy cascade, through the real `r` action.
+            view._notice = view._error = ""
+            settings_io.write_chains(view._manager, {"default": ["openai/gpt-4o"]}, base={})
+            view._repaint()
+            _select(view, _first_of(Kind.CASCADE).key)
+            view.action_reset()
+            view._paint_detail()
+            _assert_one_row(view, view._detail_text.plain, view._notice, f"{locale}:reset_refused")
+            # The delete ask, short name and a long one.
+            view._notice = ""
+            for chain in ("default", "openrouter-budget-fallback-chain"):
+                settings_io.write_chains(view._manager, {chain: ["openai/gpt-4o"]}, base={})
+                view._confirm_delete = chain
+                view._paint_detail()
+                plain = view._detail_text.plain
+                assert cell_len(plain) <= view._detail_width(), (locale, chain, plain)
+                _assert_balanced(plain, f"{locale}:{chain}")
+                assert not plain.rstrip(_STRIP_TAIL).endswith("·"), (locale, chain, plain)
+                # The confirming key is never shed.
+                contract = view._confirm_parts()[1]
+                assert plain.endswith(contract) and "d" in contract, (locale, plain, contract)
+                view._confirm_delete = None
 
 
 @pytest.mark.asyncio

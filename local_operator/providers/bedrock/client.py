@@ -41,7 +41,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from local_operator.harness.types import ChatRequest, Message
+from local_operator.harness.types import ChatRequest, Message, ModelSpec
 from local_operator.model.registry import bedrock_anthropic_id
 from local_operator.providers.bedrock import auth as bauth
 from local_operator.providers.bedrock import connection as bconn
@@ -55,6 +55,7 @@ from local_operator.providers.clients import (
     STREAM_READ_TIMEOUT_S,
     USAGE_FILL_EVENT,
     AnthropicClient,
+    _claude_rejects_assistant_prefill,
     _encode_json_body,
     _NativeCommit,
 )
@@ -262,6 +263,23 @@ class BedrockAnthropicClient(AnthropicClient):
         async for event in super().stream(request, api_key, oauth_access):
             yield event
 
+    def _rejects_assistant_prefill(self, model: ModelSpec) -> bool:
+        if (
+            model.provider != "bedrock"
+            or self._region is None
+            or bconn.runtime_base(self._region)
+            != f"https://bedrock-runtime.{self._region}.amazonaws.com"
+        ):
+            return False
+        # Some application profiles only expose Claude's family through the
+        # discovered foundation IDs. An opaque ARN alone proves nothing.
+        identities = (model.bedrock_metadata or {}).get("foundation_ids") or [model.model_id]
+        return all(
+            isinstance(identity, str)
+            and _claude_rejects_assistant_prefill(bedrock_anthropic_id(identity) or "")
+            for identity in identities
+        )
+
     def _cache_ttl_for(
         self,
         request: Any,
@@ -296,6 +314,19 @@ class BedrockAnthropicClient(AnthropicClient):
         # URL auth material (e.g. from a relay override) into the digest.
         return str(
             httpx.URL(url).copy_with(username=None, password=None, query=None, fragment=None)
+        )
+
+    def _witnessed_native_replay(self, message: Message, model: ModelSpec) -> bool:
+        if self._region is None or not self._prefix_bound(model.model_id):
+            return False
+        # A portable continuation anchor is only safe if every native block
+        # in this already provenance-checked row has its own v2 suffix proof.
+        replay = (message.provider_payload or {})["native_replay"]
+        witnesses = read_witnesses(replay)
+        return bool(witnesses) and all(
+            (proof := witnesses.get(str(index))) is not None and proof.native is not None
+            for index, block in enumerate(replay["items"])
+            if block["type"] in THINKING
         )
 
     def _select_native_replay(
@@ -361,6 +392,7 @@ class BedrockAnthropicClient(AnthropicClient):
         headers: dict[str, str],
         api_key: str | None,
         *,
+        evidence_binding: Any = None,
         proof_scope: str | None = None,
     ) -> tuple[str, bytes, dict[str, str], _NativeCommit | None]:
         assert self._region is not None  # only regional instances send
@@ -384,6 +416,28 @@ class BedrockAnthropicClient(AnthropicClient):
             commit = prefix.bind_assistant
         if resolved is None:
             resolved = await self._resolve(api_key)
+        if evidence_binding is not None:
+            from local_operator.research_evidence import bedrock_wire_identity
+
+            creds = resolved.credentials
+            identity = bedrock_wire_identity(
+                model_id,
+                self._region,
+                api_key or "",
+                (
+                    (resolved.bearer,)
+                    if creds is None
+                    else (creds.access_key, creds.secret_key, creds.token)
+                ),
+            )
+            aws_runtime = f"https://bedrock-runtime.{self._region}.amazonaws.com/"
+            if evidence_binding.expected is not None and (
+                identity != evidence_binding.expected or not url.startswith(aws_runtime)
+            ):
+                # Before opening the HTTP stream: even a working alternative
+                # credential or endpoint is not authorized for this evidence.
+                raise berrors.no_credentials_error()
+            evidence_binding.selected = identity if url.startswith(aws_runtime) else None
         # Exactly the headers botocore's own client sends for
         # ``invoke_model_with_response_stream(contentType=..., accept=...)``:
         # ``accept`` is the MODEL body's MIME type and travels as

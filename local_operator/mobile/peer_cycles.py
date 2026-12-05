@@ -7,6 +7,7 @@ Default folds receive no records and keep their old wire shape.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any, Callable
 
@@ -180,6 +181,7 @@ def project_peer_cycles(
     *,
     session_id: str | None = None,
     records: Any = None,
+    validated_records: Iterable[dict[str, Any]] = (),
     history: Any = (),
     transcript: Any = None,
     child_row: Callable[[dict[str, Any]], TranscriptEntry] | None = None,
@@ -232,6 +234,10 @@ def project_peer_cycles(
             record = validate_record(candidate, history[-4096:], session_id)
         if record is not None:
             graphs.append((record["member_ids"], record["quiet_call_id"], record["child_rows"]))
+    # Internal only: the verified journal reader has already checked these
+    # records against the same resolved source and the existing raw budget.
+    for record in validated_records:
+        graphs.append((record["member_ids"], record["quiet_call_id"], record["child_rows"]))
     claimed: set[str] = set()
     for source_ids, quiet_call_id, child_rows in graphs:
         if claimed.intersection(source_ids):

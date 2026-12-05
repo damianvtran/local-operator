@@ -8,7 +8,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
@@ -23,6 +23,7 @@ from local_operator.server.models.schemas import (
     SystemPromptResponse,
     SystemPromptUpdate,
 )
+from local_operator.server.utils.executors import run_interactive
 
 router = APIRouter(tags=["Configuration"])
 logger = logging.getLogger("local_operator.server.routes.config")
@@ -79,13 +80,14 @@ def system_prompt_file() -> Path:
     },
 )
 async def get_config(
+    request: Request,
     config_manager: ConfigManager = Depends(get_config_manager),
 ):
     """
     Retrieve the current configuration settings.
     """
     try:
-        config = config_manager.get_config()
+        config = await run_interactive(request.app, config_manager.get_config)
         config_dict = {
             "version": config.version,
             "metadata": config.metadata,
@@ -163,6 +165,7 @@ async def get_config(
 )
 async def update_config(
     config_update: ConfigUpdate,
+    request: Request,
     config_manager: ConfigManager = Depends(get_config_manager),
 ) -> JSONResponse:
     """
@@ -175,11 +178,12 @@ async def update_config(
         if not updates:
             raise HTTPException(status_code=400, detail=_we.no_update_fields().envelope())
 
-        # Update the configuration
-        config_manager.update_config(updates)
+        def _apply():
+            config_manager.update_config(updates)
+            return config_manager.get_config()
 
-        # Get the updated configuration
-        config = config_manager.get_config()
+        # Update and re-read configuration off the event loop
+        config = await run_interactive(request.app, _apply)
         config_dict = {
             "version": config.version,
             "metadata": config.metadata,
@@ -236,17 +240,25 @@ async def update_config(
         },
     },
 )
-async def get_system_prompt() -> CRUDResponse[SystemPromptResponse] | Response:
+async def get_system_prompt(request: Request) -> CRUDResponse[SystemPromptResponse] | Response:
     """
     Retrieve the current system prompt content.
     """
     try:
-        if not system_prompt_file().exists():
+
+        def _read() -> tuple[str, str] | None:
+            path = system_prompt_file()
+            if not path.exists():
+                return None
+            content = path.read_text(encoding="utf-8")
+            last_modified = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+            return content, last_modified
+
+        loaded = await run_interactive(request.app, _read)
+        if loaded is None:
             return Response(status_code=204)
 
-        content = system_prompt_file().read_text(encoding="utf-8")
-        last_modified = datetime.fromtimestamp(system_prompt_file().stat().st_mtime).isoformat()
-
+        content, last_modified = loaded
         return CRUDResponse(
             status=200,
             message="System prompt retrieved successfully",
@@ -300,19 +312,24 @@ async def get_system_prompt() -> CRUDResponse[SystemPromptResponse] | Response:
         },
     },
 )
-async def update_system_prompt(system_prompt_update: SystemPromptUpdate) -> JSONResponse:
+async def update_system_prompt(
+    system_prompt_update: SystemPromptUpdate, request: Request
+) -> JSONResponse:
     """
     Update the system prompt content.
     """
     try:
-        # Create directory if it doesn't exist
-        system_prompt_file().parent.mkdir(parents=True, exist_ok=True)
 
-        # Write the updated content to the file
-        system_prompt_file().write_text(system_prompt_update.content, encoding="utf-8")
+        def _write() -> str:
+            path = system_prompt_file()
+            # Create directory if it doesn't exist
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Write the updated content to the file
+            path.write_text(system_prompt_update.content, encoding="utf-8")
+            # Get the updated timestamp
+            return datetime.fromtimestamp(path.stat().st_mtime).isoformat()
 
-        # Get the updated timestamp
-        last_modified = datetime.fromtimestamp(system_prompt_file().stat().st_mtime).isoformat()
+        last_modified = await run_interactive(request.app, _write)
 
         response = CRUDResponse(
             status=200,

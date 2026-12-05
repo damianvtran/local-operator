@@ -16,6 +16,7 @@ transcript-directory decision, so the rule has one definition.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from local_operator.atomic_files import atomic_write_text
 from local_operator.procstate import is_zombie, pid_liveness, process_sample
 
 # The transcript resolver, also stdlib-only at ITS module scope, and needed by
@@ -48,6 +50,7 @@ from local_operator.session.archived import archived_ids
 from local_operator.session.errors import SessionStoreUnavailable
 from local_operator.session.runtime.types import reported_subagent_count
 from local_operator.session_lease import LEASE_NAME, _read_claim
+from local_operator.stat_cache import StatFileCache
 
 logger = logging.getLogger(__name__)
 
@@ -886,12 +889,10 @@ def write_session_title(
             previous = None
         session_dir.mkdir(parents=True, exist_ok=True)
         sidecar = session_dir / TITLE_SIDECAR_NAME
-        # The temp carries the writer's PID so two sessions writing at once do
-        # not ``replace`` a document the other is still filling — the same
-        # torn-write hazard ``search_index._save`` documents.
-        tmp = sidecar.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        tmp.replace(sidecar)
+        # A per-write temp (pid + thread + random) so two writers -- sessions or
+        # threads -- at once do not ``replace`` a document the other is still
+        # filling: the torn-write hazard ``search_index._save`` documents.
+        atomic_write_text(sidecar, json.dumps(payload))
         if previous is not None:
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):
@@ -923,21 +924,22 @@ class SessionAttachment(NamedTuple):
     #: The standing ``/goal`` text; "" when unset. Stored here rather than left
     #: to the transcript because it shares the volatile tail's fate exactly.
     goal: str
+    skill_manifest: dict[str, str] | None = None
+    skill_manifest_pinned: bool = False
 
 
-def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
-    """Parse ``attachment.json``, or ``None`` when absent or unusable.
+_ATTACHMENT_CACHE: StatFileCache[SessionAttachment] = StatFileCache(maxsize=8192)
 
-    Tolerant on exactly the same terms as :func:`_read_title_sidecar`, and the
-    ``errors="replace"`` is load-bearing for the same reason: a process killed
-    mid-write can cut the file inside a multi-byte character, and a strict
-    decode raises ``UnicodeDecodeError`` — a ``ValueError``, which would sail
-    past an ``except OSError`` and take down not a picker row this time but the
-    whole RESUME. A session must always reopen; losing an attachment is a
-    notice, losing the conversation is not survivable.
-    """
+
+def _copy_session_attachment(att: SessionAttachment) -> SessionAttachment:
+    if att.skill_manifest is None:
+        return att
+    return att._replace(skill_manifest=dict(att.skill_manifest))
+
+
+def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
     try:
-        raw = (session_dir / ATTACHMENT_SIDECAR_NAME).read_text(encoding="utf-8", errors="replace")
+        raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     try:
@@ -951,27 +953,90 @@ def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
         value = payload.get(key)
         return value.strip() if isinstance(value, str) else ""
 
-    return SessionAttachment(team=_text("team"), agent=_text("agent"), goal=_text("goal"))
+    from local_operator.skills.manifest import parse_skill_manifest
+
+    manifest = parse_skill_manifest(payload.get("skill_manifest"))
+    return SessionAttachment(
+        team=_text("team"),
+        agent=_text("agent"),
+        goal=_text("goal"),
+        skill_manifest=manifest,
+        skill_manifest_pinned=manifest is not None and payload.get("skill_manifest_pinned") is True,
+    )
 
 
-def write_session_attachment(session_dir: Path, *, team: str, agent: str, goal: str) -> None:
+def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
+    """Parse ``attachment.json``, or ``None`` when absent or unusable.
+
+    Tolerant on exactly the same terms as :func:`_read_title_sidecar`, and the
+    ``errors="replace"`` is load-bearing for the same reason: a process killed
+    mid-write can cut the file inside a multi-byte character, and a strict
+    decode raises ``UnicodeDecodeError`` — a ``ValueError``, which would sail
+    past an ``except OSError`` and take down not a picker row this time but the
+    whole RESUME. A session must always reopen; losing an attachment is a
+    notice, losing the conversation is not survivable.
+    """
+    return _ATTACHMENT_CACHE.get_or_load(
+        session_dir / ATTACHMENT_SIDECAR_NAME,
+        _load_session_attachment_file,
+        copy_fn=_copy_session_attachment,
+    )
+
+
+class SessionAttachmentUnreadable(ValueError):
+    """Attachment evidence exists but does not establish either slot's state."""
+
+
+def read_session_attachment_evidence(session_dir: Path) -> SessionAttachment | None:
+    """Strict authority read: missing, explicitly empty, and invalid are distinct.
+
+    Presentation callers can still use the tolerant reader. A transfer or
+    restore must not interpret a partial document, bad encoding or I/O error
+    as a deliberate detach.
+    """
+    try:
+        raw = (session_dir / ATTACHMENT_SIDECAR_NAME).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as error:
+        raise SessionAttachmentUnreadable from error
+    try:
+        payload = json.loads(raw)
+    except ValueError as error:
+        raise SessionAttachmentUnreadable from error
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("team"), str)
+        or any(not isinstance(payload.get(key, ""), str) for key in ("agent", "goal"))
+    ):
+        raise SessionAttachmentUnreadable
+    return SessionAttachment(*(payload.get(key, "").strip() for key in ("team", "agent", "goal")))
+
+
+def write_session_attachment(
+    session_dir: Path,
+    *,
+    team: str,
+    agent: str,
+    goal: str,
+    skill_manifest: dict[str, str] | None = None,
+    skill_manifest_pinned: bool = False,
+    strict: bool = False,
+) -> None:
     """Journal the session's attached identity so a resume can rebuild it.
 
-    Called on CHANGE (attach, detach, goal set/clear), never per turn: the
-    attachment moves a handful of times in a session's life, and a per-turn
-    write would be pure I/O for a value that did not move.
+    Called on attachment or goal changes and when a routed turn changes the
+    skill snapshot. The snapshot recorder deduplicates unchanged selections.
 
-    Best-effort by contract, exactly like :func:`write_session_title` and
-    :func:`mark_session_origin`. An attachment that cannot be journalled
-    (read-only volume, full disk) must never fail the turn that changed it: the
-    cost is one resume that opens unattached, which is the behaviour every
-    session had before this file existed.
+    Local journaling is best effort: an unavailable disk must not fail the
+    turn that changed the attachment. A move uses ``strict`` instead: a failed
+    pin write must be visible to the adopter before it publishes the session.
 
-    The write is ATOMIC (pid-named temp + ``replace``) because two processes
+    The write is ATOMIC (unique temp + ``replace``) because two processes
     can hold the same session directory — a live owner and a ``/resume`` that
     is about to be refused both touch it — and a reader hitting a half-written
     document would parse as "no attachment" and silently drop the persona. The
-    PID in the temp name keeps two concurrent writers from ``replace``-ing a
+    unique temp name keeps concurrent writers from ``replace``-ing a
     document the other is still filling, the same hazard ``write_session_title``
     and ``search_index._save`` document.
 
@@ -991,28 +1056,69 @@ def write_session_attachment(session_dir: Path, *, team: str, agent: str, goal: 
     # resume and told the user it had been renamed or deleted (R2). Normalising
     # is right for a title (the sidecar this shape was copied from) and wrong
     # for a key: what is stored has to be what the resolver will compare.
-    payload = {
+    # Persona/goal edits also rewrite this file. Keep the transfer data when
+    # those callers supply no manifest; an explicit {} is a real selection.
+    if skill_manifest is None:
+        stored = read_session_attachment(session_dir)
+        if stored is not None:
+            skill_manifest = stored.skill_manifest
+            skill_manifest_pinned = stored.skill_manifest_pinned
+    payload: dict[str, Any] = {
         "team": (team or "").strip(),
         "agent": (agent or "").strip(),
         "goal": (goal or "").strip(),
     }
+    if skill_manifest is not None:
+        payload["skill_manifest"] = skill_manifest
+        if skill_manifest_pinned:
+            payload["skill_manifest_pinned"] = True
+    sidecar = session_dir / ATTACHMENT_SIDECAR_NAME
     try:
         try:
             previous = session_dir.stat().st_mtime
         except OSError:
             previous = None
         session_dir.mkdir(parents=True, exist_ok=True)
-        sidecar = session_dir / ATTACHMENT_SIDECAR_NAME
-        tmp = sidecar.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        tmp.replace(sidecar)
-        if previous is not None:
-            os.utime(session_dir, (previous, previous))
+        # The shared atomic writer (unique sibling temp, discarded on failure)
+        # is the one write path for local and transfer writes. ``fsync`` only
+        # for a strict transfer pin: the adopter must not publish a sidecar the disk
+        # has not durably kept. A crash-left ``*.tmp`` at the session root is
+        # excluded from the transfer digest (``network.sync.TRANSIENT_SUFFIX``),
+        # so the unique temp name cannot poison a recovery re-verification.
+        atomic_write_text(sidecar, json.dumps(payload), fsync=strict)
     except (OSError, TypeError, ValueError):
+        if strict:
+            # A failed pre-publish pin must leave the verified sidecar intact;
+            # ``atomic_write_text`` already removed its own temp before raising,
+            # so no temporary member is left in the staged session.
+            raise
         return
+    if previous is not None:
+        with contextlib.suppress(OSError):
+            os.utime(session_dir, (previous, previous))
 
 
-def bind_session_attachment(session_dir: Path, *, agent: str, team: str) -> bool:
+def record_session_skill_manifest(
+    session_dir: Path, manifest: dict[str, str], *, pinned: bool = False, strict: bool = False
+) -> None:
+    """Update only skill metadata; local snapshots are not local routing pins."""
+    stored = read_session_attachment(session_dir) or SessionAttachment("", "", "")
+    if stored.skill_manifest == manifest and stored.skill_manifest_pinned == pinned:
+        return
+    write_session_attachment(
+        session_dir,
+        team=stored.team,
+        agent=stored.agent,
+        goal=stored.goal,
+        skill_manifest=manifest,
+        skill_manifest_pinned=pinned,
+        strict=strict,
+    )
+
+
+def bind_session_attachment(
+    session_dir: Path, *, agent: str, team: str, root: Path | None = None
+) -> bool:
     """Bind a NEW session to a profile or team before anything runs in it.
 
     ``write_session_attachment`` is best-effort by contract (an attach mid-session
@@ -1029,6 +1135,22 @@ def bind_session_attachment(session_dir: Path, *, agent: str, team: str) -> bool
     unconditionally, which is what binds the manager role, the briefs and the
     roster on the first turn rather than after it.
     """
+    if team:
+        from local_operator.network.move_team import (
+            TeamIdentityRefused,
+            authorize_named_team,
+        )
+        from local_operator.paths import config_dir
+
+        try:
+            session_dir.mkdir(parents=True, exist_ok=True)
+            # This is an explicit CREATE, not a file-copy or restore. Publish
+            # its authorization first so a warm runtime can safely adopt it.
+            team = authorize_named_team(
+                root if root is not None else config_dir(), session_dir, team
+            )
+        except (OSError, TeamIdentityRefused):
+            return False
     write_session_attachment(session_dir, agent=agent, team=team, goal="")
     stored = read_session_attachment(session_dir)
     return stored is not None and stored.agent == agent and stored.team == team
@@ -1090,13 +1212,21 @@ def write_goal_record(session_dir: Path, payload: dict[str, Any]) -> None:
             previous = None
         session_dir.mkdir(parents=True, exist_ok=True)
         sidecar = session_dir / GOAL_SIDECAR_NAME
-        tmp = sidecar.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        tmp.replace(sidecar)
+        atomic_write_text(sidecar, json.dumps(payload))
         if previous is not None:
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):
         return
+    # Best-effort mirror into ``<config_dir>/wakes/goals/<sid>.json`` so the
+    # wake supervisor scans O(active goals) instead of every session directory.
+    # Runs after ``session_dir`` mtime is restored and never fails the goal write.
+    if session_dir.parent.name == "sessions":
+        try:
+            from local_operator.wakes.goals import sync_goal_index_entry
+
+            sync_goal_index_entry(session_dir.parent.parent, session_dir.name, payload)
+        except Exception:  # noqa: BLE001 — derived index is strictly best-effort
+            pass
 
 
 def backfill_session_origins(
@@ -1321,9 +1451,7 @@ def _write_origin_scan_sentinel(session_dir: Path) -> None:
         except OSError:
             previous = None
         sentinel = session_dir / ORIGIN_SCAN_SENTINEL_NAME
-        tmp = sentinel.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"scanned": True}), encoding="utf-8")
-        tmp.replace(sentinel)
+        atomic_write_text(sentinel, json.dumps({"scanned": True}))
         if previous is not None:
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):
@@ -1337,7 +1465,7 @@ def _write_title_scan_sentinel(session_dir: Path) -> None:
     the same trade: the sentinel is a boot-cost optimisation, and a session on
     a read-only volume must still RUN. The cost of a failed write is one
     redundant full scan on the next boot — the pre-fix behaviour — never a
-    lost turn. Mtime is preserved and the write is atomic (pid-named temp +
+    lost turn. Mtime is preserved and the write is atomic (per-write temp +
     ``replace``) for the reasons the title sidecar's writer documents at
     length: journalling a scan is bookkeeping ABOUT a session, never activity
     IN it, and a concurrent reader must never see a torn file.
@@ -1348,9 +1476,7 @@ def _write_title_scan_sentinel(session_dir: Path) -> None:
         except OSError:
             previous = None
         sentinel = session_dir / TITLE_SCAN_SENTINEL_NAME
-        tmp = sentinel.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"scanned": True}), encoding="utf-8")
-        tmp.replace(sentinel)
+        atomic_write_text(sentinel, json.dumps({"scanned": True}))
         if previous is not None:
             os.utime(session_dir, (previous, previous))
     except (OSError, TypeError, ValueError):
@@ -1758,6 +1884,40 @@ def origin_cache_path(config_dir: Path) -> Path:
     return config_dir / "cache" / ORIGIN_CACHE_NAME
 
 
+_ORIGIN_CACHE: StatFileCache[tuple[dict[str, Any], float | None]] = StatFileCache(maxsize=8)
+
+
+def _copy_origin_cache(
+    pair: tuple[dict[str, Any], float | None],
+) -> tuple[dict[str, Any], float | None]:
+    # Shallow copy of the top-level mapping protects cached state from callers
+    # adding/deleting keys without paying O(entries) deep-copy overhead on
+    # multi-MB origin caches (callers replace entry dicts rather than mutating
+    # them in place).
+    return (dict(pair[0]), pair[1])
+
+
+def _load_origin_cache_file(path: Path) -> tuple[dict[str, Any], float | None] | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(loaded, dict) or loaded.get("version") != ORIGIN_CACHE_VERSION:
+        return None
+    entries = loaded.get("entries")
+    stamp = loaded.get("revalidated_at")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        stamp = None
+    return (
+        entries if isinstance(entries, dict) else {},
+        float(stamp) if stamp is not None else None,
+    )
+
+
 def _load_origin_cache(path: Path) -> tuple[dict[str, Any], float | None]:
     """The cached verdicts AND their revalidation stamp; empties when unusable.
 
@@ -1771,24 +1931,12 @@ def _load_origin_cache(path: Path) -> tuple[dict[str, Any], float | None]:
     existed, or a stamp of the wrong type. ``None`` is the conservative answer
     every caller treats as "revalidate": see :func:`_revalidation_is_due`.
     """
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}, None
-    try:
-        loaded = json.loads(raw)
-    except ValueError:
-        return {}, None
-    if not isinstance(loaded, dict) or loaded.get("version") != ORIGIN_CACHE_VERSION:
-        return {}, None
-    entries = loaded.get("entries")
-    stamp = loaded.get("revalidated_at")
-    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
-        stamp = None
-    return (
-        entries if isinstance(entries, dict) else {},
-        float(stamp) if stamp is not None else None,
+    cached = _ORIGIN_CACHE.get_or_load(
+        path,
+        _load_origin_cache_file,
+        copy_fn=_copy_origin_cache,
     )
+    return cached if cached is not None else ({}, None)
 
 
 def _revalidation_is_due(stamp: float | None, *, now: float | None = None) -> bool:
@@ -1864,12 +2012,10 @@ def _save_origin_cache(
             # brought into being by the entries-changed write above or by a
             # long-lived polling path.
             return
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
         document: dict[str, Any] = {"version": ORIGIN_CACHE_VERSION, "entries": entries}
         if revalidated_at is not None:
             document["revalidated_at"] = revalidated_at
-        tmp.write_text(json.dumps(document), encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_text(path, json.dumps(document))
     except OSError:
         return
 
@@ -2115,7 +2261,7 @@ def _temporary_mark_present(path: str) -> bool:
     return is_marked_path(path)
 
 
-def _scan_sessions(
+def _scan_sessions_with_unlisted(
     config_dir: Path,
     limit: int | None = None,
     *,
@@ -2123,8 +2269,15 @@ def _scan_sessions(
     strict: bool = False,
     include_archived: bool = False,
     include_temporary: bool = False,
-) -> tuple[list[tuple[str, float, str, bool, bool]], set[str]]:
-    """The one store scan: ``(rows, hidden_names)``.
+) -> tuple[list[tuple[str, float, str, bool, bool]], set[str], list[str]]:
+    """The one store scan: ``(rows, hidden_names, unlisted_names)``.
+
+    ``unlisted_names`` holds every non-hidden directory whose activity check
+    returned ``None`` (for example, desktop-created drafts that carry
+    ``desktop.json`` before their first transcript line). Collecting them during
+    the single ``os.scandir(sessions)`` pass eliminates the second full-store
+    ``os.scandir`` that ``session.catalog._ranked_candidates`` previously paid
+    to probe for ``desktop.json``.
 
     ``revalidate=True`` forces this scan to re-read every marker instead of
     serving the armed fast path — the caller declaring that a stale verdict is
@@ -2258,6 +2411,9 @@ def _scan_sessions(
     # the docstring: ``load_catalog`` uses it to skip a second per-directory
     # stat.
     hidden_names: set[str] = set()
+    # Non-hidden, non-excluded entries with no transcript activity yet — the
+    # exact set that may hold a transcript-less ``desktop.json`` draft.
+    unlisted_names: list[str] = []
     try:
         scan = os.scandir(config_dir / "sessions")
     except FileNotFoundError:
@@ -2266,7 +2422,7 @@ def _scan_sessions(
         # config dir that does not exist all land here, and every one of them
         # must keep answering "no conversations" rather than an error. It stays
         # an empty answer under `strict` too, for that reason.
-        return [], set()
+        return [], set(), []
     except OSError as error:
         # ANY OTHER `OSError` IS A BROKEN READ, NOT AN EMPTY STORE -- `EMFILE`
         # under descriptor exhaustion, `EACCES`, `EIO`, and `ENOTDIR` (a
@@ -2284,7 +2440,7 @@ def _scan_sessions(
         logger.warning("session store could not be read", exc_info=True)
         if strict:
             raise SessionStoreUnavailable(_store_error_detail(error)) from error
-        return [], set()
+        return [], set(), []
     cache_path = origin_cache_path(config_dir)
     cached, revalidated_at = _load_origin_cache(cache_path)
     if cold_start:
@@ -2498,6 +2654,7 @@ def _scan_sessions(
                 continue
             activity = session_activity_path(entry.path)
             if activity is None:
+                unlisted_names.append(entry.name)
                 continue
             rows.append((entry.name, activity, origin, is_archived, is_temporary))
     merged = {
@@ -2538,7 +2695,28 @@ def _scan_sessions(
     # ``hidden_names`` is NEVER truncated by ``limit``: it describes the store,
     # not the page, and ``load_catalog`` consults it for directories that by
     # definition fell outside the listing.
-    return (rows if limit is None else rows[:limit]), hidden_names
+    return (rows if limit is None else rows[:limit]), hidden_names, unlisted_names
+
+
+def _scan_sessions(
+    config_dir: Path,
+    limit: int | None = None,
+    *,
+    revalidate: bool = False,
+    strict: bool = False,
+    include_archived: bool = False,
+    include_temporary: bool = False,
+) -> tuple[list[tuple[str, float, str, bool, bool]], set[str]]:
+    """The one store scan: ``(rows, hidden_names)``."""
+    rows, hidden_names, _unlisted = _scan_sessions_with_unlisted(
+        config_dir,
+        limit,
+        revalidate=revalidate,
+        strict=strict,
+        include_archived=include_archived,
+        include_temporary=include_temporary,
+    )
+    return rows, hidden_names
 
 
 def format_age(seconds: float) -> str:
@@ -3706,6 +3884,73 @@ def session_state_words(state: str) -> str:
     return SESSION_STATE_WORDS.get(token, token)
 
 
+def session_row_state_words(
+    row: Mapping[str, Any], *, render: Callable[[Any], str] | None = None
+) -> str:
+    """One federated ROW's state in words: :func:`session_state_words`, plus a boot.
+
+    WHY A ROW AND NOT A TOKEN (PR #4572 QA Q6). A session whose owner accepted an
+    engage and is constructing its runtime is still ``state: "stored"`` on the
+    wire — deliberately, so an older reader keeps treating it as cold (see
+    ``network.relay.RelayServer._boot_row_state``) — and carries the additive
+    ``boot_state``/``boot_age_s`` claim beside it. Read from the token alone, that
+    row said "not running", the same as a session stopped on purpose, so a sender
+    told "still starting … message NOT queued" could not tell a boot from a stop.
+
+    ``starting`` reads "starting · 12s"; past the shared cold-boot budget the
+    owner says ``not_responding``, read "not answering · starting for 45s" — the
+    wedged state's own "not answering" word (``wire.session_status.wedged``),
+    because the lease holder is alive and that is all that was observed.
+
+    The boot claim is honoured ONLY on a ``stored`` row: a live row's registry
+    state is the better fact, and a stale claim beside it must not override it.
+    An unreadable age (absent, a bool, non-finite, negative) is no claim and the
+    row reads as it always did. ``render`` defaults to the process's active
+    locale (the CLI); a model-facing caller passes an English renderer.
+    """
+    import math
+
+    from local_operator.network.types import (
+        ROW_STATE_NOT_RESPONDING,
+        ROW_STATE_STARTING,
+    )
+
+    state = str(row.get("state") or "").strip()
+    boot = str(row.get("boot_state") or "").strip()
+    age = row.get("boot_age_s")
+    if (
+        state != "stored"
+        or boot not in (ROW_STATE_STARTING, ROW_STATE_NOT_RESPONDING)
+        or isinstance(age, bool)
+        or not isinstance(age, (int, float))
+        or not math.isfinite(age)
+        or age < 0
+    ):
+        return session_state_words(state)
+    from local_operator.i18n.duration_message import format_duration
+    from local_operator.i18n.keys import wire_session_status as status_keys
+
+    if render is None:
+        from local_operator.i18n.text import tr
+
+        render = tr("wire.session_status")
+    duration = format_duration(float(age), render)
+    if boot == ROW_STATE_STARTING:
+        return render(status_keys.booting(duration=duration))
+    return render(status_keys.booting_not_answering(duration=duration))
+
+
+def english_status_render(message: Any) -> str:
+    """``message`` rendered in English, for MODEL-FACING session state words.
+
+    Tool results are model-facing and pinned to ``en`` (docs/I18N.md, step 1);
+    the CLI renders in the user's locale instead.
+    """
+    from local_operator.i18n.messages import render
+
+    return render(message.code, dict(message.params), locale="en")
+
+
 #: What a SESSION with no stored name is called, on every surface that has to
 #: name one — the same export and for the same measured reason as
 #: :data:`UNNAMED_DEVICE` one paragraph up.
@@ -4198,6 +4443,9 @@ def _text_from_fragment(fragment: str) -> str:
         return ""
 
 
+_PREVIEW_CACHE: StatFileCache[str] = StatFileCache(maxsize=4096)
+
+
 def session_preview(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) -> str:
     """The session's most recent ASSISTANT reply, condensed for a list row.
 
@@ -4233,13 +4481,70 @@ def session_preview(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) ->
     (:func:`_from_listing_sidecar`). An archive from a build that predates the
     sidecar falls back to the tail window once, which is what this function
     always cost.
+
+    Stat-cached via :data:`_PREVIEW_CACHE` keyed on the resolved physical file
+    (plain ``transcript.jsonl``, ``preview.json`` sidecar, or compressed
+    archive) plus ``max_chars`` so unchanged sidebar rows pay one ``stat`` and
+    zero 64 KB reads or JSON parses.
     """
-    sidecar = compression.read_listing_preview(session_dir)
-    if sidecar is not None:
-        stored = _from_listing_sidecar(sidecar, "preview", max_chars)
-        if stored is not None:
-            return stored
-    return _preview_from_entries(_tail_entries(session_dir), max_chars)
+    directory = Path(session_dir)
+    # 1. Plain transcript (authoritative whenever present — matches
+    # ``compression.read_listing_preview``, which ignores sidecars beside plain
+    # transcripts).
+    plain = compression.plain_path(directory)
+    try:
+        plain_stat = os.stat(plain)
+    except OSError:
+        plain_stat = None
+    if plain_stat is not None:
+        cached = _PREVIEW_CACHE.get_or_load(
+            plain,
+            lambda _path: _preview_from_entries(_tail_entries(directory), max_chars),
+            extra_key=max_chars,
+            stat_result=plain_stat,
+        )
+        return cached if cached is not None else ""
+
+    # 2. Compressed archive: prefer the listing sidecar when present and its cap
+    # covers ``max_chars``; otherwise key on the archive's own stat.
+    archive = compression.archive_path(directory)
+    if archive is None:
+        _PREVIEW_CACHE.invalidate(plain)
+        return ""
+
+    sidecar_path = directory / compression.PREVIEW_SIDECAR_NAME
+    try:
+        sidecar_stat = os.stat(sidecar_path)
+    except OSError:
+        sidecar_stat = None
+    if sidecar_stat is not None:
+
+        def _load_sidecar(_path: Path) -> str | None:
+            sidecar = compression.read_listing_preview(directory)
+            if sidecar is None:
+                return None
+            return _from_listing_sidecar(sidecar, "preview", max_chars)
+
+        from_sidecar = _PREVIEW_CACHE.get_or_load(
+            sidecar_path,
+            _load_sidecar,
+            extra_key=max_chars,
+            stat_result=sidecar_stat,
+        )
+        if from_sidecar is not None:
+            return from_sidecar
+
+    try:
+        archive_stat = os.stat(archive)
+    except OSError:
+        return ""
+    cached_archive = _PREVIEW_CACHE.get_or_load(
+        archive,
+        lambda _path: _preview_from_entries(_tail_entries(directory), max_chars),
+        extra_key=max_chars,
+        stat_result=archive_stat,
+    )
+    return cached_archive if cached_archive is not None else ""
 
 
 def session_failure_summary(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) -> str:

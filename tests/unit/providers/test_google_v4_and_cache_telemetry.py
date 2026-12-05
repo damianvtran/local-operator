@@ -174,22 +174,22 @@ async def test_multi_turn_prefix_diagnosis(provider: str) -> None:
         tool = AgentTool(name="probe", description="probe", execute=MagicMock())
         request = request.model_copy(update={"tools": [tool]})
         await check("tools_changed", 30_000)
-        request = request.model_copy(update={"tool_choice": "none"})
+        request = request.model_copy(update={"tool_choice": "required"})
         await check("tool_config_changed", 30_000)
         request = request.model_copy(update={"messages": [Message.user("mutated")]})
         await check("messages_changed", 30_000)
         await check("evicted_or_rerouted", 30_000)
         cached = 20_000
         await check("partial_eviction", 10_000)
-        # PR #4340 QA Q-O1: a healthy Vertex append reads back up to exactly
-        # 2049 tokens short of the previous prompt (one block tail). That is a
-        # non-break label with honest missed tokens; one token more is not.
+        # PR #4340 QA Q-O1 + Gemini 4 caching.md: a healthy Gemini 4+ append
+        # recomputes up to 2,050 trailing tokens at full rate (non-break label
+        # with honest missed tokens); one token more is partial_eviction.
         cached = 29_287  # 713 short, the smallest live shortfall
         await check("unchanged_block_tail", 713)
-        cached = 27_951  # exactly 2049 short, the recurring live shape
-        await check("unchanged_block_tail", 2049)
-        cached = 27_950
-        await check("partial_eviction", 2050)
+        cached = 27_950  # exactly 2050 short, Gemini 4 documented trailing window
+        await check("unchanged_block_tail", 2050)
+        cached = 27_949
+        await check("partial_eviction", 2051)
         cached = 30_001  # Vertex's warm read is prev_prompt + 1
         await check("unchanged", 0)
         prompt = 1000
@@ -353,6 +353,8 @@ async def test_real_configure_records_sqlite_silently(
     "kind,missed,read,logged",
     [
         ("system_changed", 30_000, 0, True),
+        ("thinking_config_changed", 30_000, 0, True),
+        ("response_format_changed", 30_000, 0, True),
         ("evicted_or_rerouted", 30_000, 0, True),
         ("tools_changed", 19_999, 0, False),
         ("tools_changed", 30_000, 25_000, False),
@@ -523,5 +525,92 @@ def test_snapshot_keeps_raw_digests() -> None:
     snapshot = clients._google_prefix_snapshot(
         {"systemInstruction": {"parts": [{"text": "s"}]}, "contents": [{"role": "user"}]}
     )
-    assert all(len(d) == 32 and isinstance(d, bytes) for d in snapshot[:3])
+    assert all(len(d) == 32 and isinstance(d, bytes) for d in snapshot[:5])
     assert [len(d) for d in snapshot.contents_hashes] == [32]
+
+
+def test_prefix_snapshot_strips_continuation_and_inline_ui_suffixes_in_order() -> None:
+    """Stripping inline_ui first and _HARNESS_CONTINUATION second leaves durable contents."""
+    durable = [
+        {"role": "user", "parts": [{"text": "first"}]},
+        {"role": "model", "parts": [{"text": "reply"}]},
+    ]
+    cont = {"role": "user", "parts": [{"text": clients._HARNESS_CONTINUATION}]}
+    hint = {"role": "user", "parts": [{"text": "inline-ui-discovery"}]}
+
+    base = clients._google_prefix_snapshot({"contents": durable})
+    with_cont = clients._google_prefix_snapshot(
+        {"contents": [*durable, cont]},
+        has_continuation_suffix=True,
+    )
+    with_both = clients._google_prefix_snapshot(
+        {"contents": [*durable, cont, hint]},
+        has_inline_ui_suffix=True,
+        has_continuation_suffix=True,
+    )
+    assert with_cont == base
+    assert with_both == base
+
+
+@pytest.mark.parametrize("provider", ["google", "google-vertex"])
+@pytest.mark.parametrize("inline_hint", [None, "inline-ui-discovery"])
+@pytest.mark.asyncio
+async def test_harness_continuation_does_not_report_false_messages_changed(
+    provider: str, inline_hint: str | None
+) -> None:
+    """Appending a user turn after a model-ended turn must not falsely flag messages_changed."""
+    cached = 0
+    bodies: list[dict[str, Any]] = []
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(http_request.content))
+        return httpx.Response(200, content=_sse(prompt=30_000, cached=cached))
+
+    durable_turn1 = [Message.user("first"), Message.assistant("reply")]
+    durable_turn2 = [*durable_turn1, Message.user("follow-up")]
+    mutated_turn3 = [Message.user("mutated"), Message.assistant("reply"), Message.user("follow-up")]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        req1 = _request(provider, messages=durable_turn1, inline_ui_hint=inline_hint)
+        end1 = await _end(http, req1)
+        assert end1.cache_miss_type == "baseline"
+        # Wire body still sends _HARNESS_CONTINUATION (and inline_ui_hint if set)
+        # and _build_body keeps returning a plain dict matching the wire body.
+        built1 = GoogleClient(http_client=http)._build_body(req1)
+        assert isinstance(built1, dict)
+        assert bodies[-1] == built1
+        cont_idx = -2 if inline_hint is not None else -1
+        assert bodies[-1]["contents"][cont_idx] == {
+            "role": "user",
+            "parts": [{"text": clients._HARNESS_CONTINUATION}],
+        }
+
+        # Turn 2 ends in a genuine user message (no synthetic continuation):
+        # cache hit must report unchanged, NOT messages_changed.
+        cached = 30_000
+        req2 = _request(provider, messages=durable_turn2, inline_ui_hint=inline_hint)
+        end2 = await _end(http, req2)
+        assert (end2.cache_miss_type, end2.cache_missed_tokens) == ("unchanged", 0)
+
+        # Repeat transition from a model-ended turn when cache is evicted: must
+        # classify as evicted_or_rerouted, NOT messages_changed.
+        req2b = _request(
+            provider,
+            messages=[*durable_turn2, Message.assistant("reply-2")],
+            inline_ui_hint=inline_hint,
+        )
+        end2b = await _end(http, req2b)
+        assert end2b.cache_miss_type == "unchanged"
+        cached = 0
+        req2c = _request(
+            provider,
+            messages=[*durable_turn2, Message.assistant("reply-2"), Message.user("next")],
+            inline_ui_hint=inline_hint,
+        )
+        end2c = await _end(http, req2c)
+        assert end2c.cache_miss_type == "evicted_or_rerouted"
+
+        # Mutating an earlier durable message still accurately reports messages_changed.
+        req3 = _request(provider, messages=mutated_turn3, inline_ui_hint=inline_hint)
+        end3 = await _end(http, req3)
+        assert end3.cache_miss_type == "messages_changed"

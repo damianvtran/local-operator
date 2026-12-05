@@ -73,6 +73,7 @@ from local_operator.harness.peer_cycles import PeerCycleCertificate
 from local_operator.i18n.format import format_number
 from local_operator.i18n.keys import (
     tui_bridge_card,
+    tui_subagent_composer,
     tui_transcript,
     tui_transcript_fold,
 )
@@ -2105,6 +2106,18 @@ class NoticeBlock(TranscriptBlock):
     #: (never append beside it) once a live outcome confirms the same failure.
     mcp_failure_history: bool = False
 
+    #: The busy-send delivery mode this row was appended for (``steer``,
+    #: ``queue`` or ``both``), or ``None`` for every other notice.
+    #:
+    #: It lives ON the block for the reason ``mcp_failure_fit`` does: the row
+    #: outlives the event that created it and is restated later from a
+    #: different code path (``_refresh_busy_receipts``), so the mode has to
+    #: travel with the widget — through the presentation swap included — rather
+    #: than sit in a side table an unmounted-but-live row would be pruned from.
+    #: A steer waiting beside a queue/both row is what makes that row restate
+    #: to the joined wording, and the mode is how the refresh tells them apart.
+    busy_mode: str | None = None
+
     #: Five tiers. ``info`` is `dim` — the quietest ink in the app, a step below a
     #: settled tool summary — which is right for a receipt nobody needs to read
     #: and wrong for one that answers a question the user is actively asking
@@ -2182,9 +2195,9 @@ class NoticeBlock(TranscriptBlock):
     def restate(self, text: str, kind: NoticeKind) -> None:
         """Replace what this notice SAYS, after it was already finalized.
 
-        The one notice that outlives its own truth is a PENDING one. "queued —
-        sends when this step finishes" is a promise about the future, and when
-        the future arrives the row goes on promising it: a user who queued a
+        The one notice that outlives its own truth is a PENDING one. A waiting
+        receipt is a promise about the future, and when the future arrives the
+        row goes on promising it: a user who queued a
         message during a turn was left reading `queued` for the rest of the
         session, with the agent's eventual reply as the only evidence it had
         ever been delivered. Reported from the field as exactly that.
@@ -2670,7 +2683,6 @@ class WakeBlock(ExpandableActionBlock):
         """The single summary row — the ONE-LINE guarantee lives here."""
         from local_operator.tui.glyphs import display_name, tool_icon
         from local_operator.tui.widgets.tool_card import (
-            _SUMMARY_FLOOR,
             COLLAPSE_HINT,
             EXPAND_HINT,
             row_body_width,
@@ -2709,21 +2721,29 @@ class WakeBlock(ExpandableActionBlock):
         name = name + " " * max(0, name_col - cell_len(name))
         prefix_cells = 2 + name_col + 1
 
-        slot = ""
+        # THE FIT IS TAKEN FROM THE UNHOVERED BUDGET (design round 1, D-1). The
+        # hover affordance used to be subtracted BEFORE the fit, so pointing at a
+        # receipt re-cut its name: the `⟨expand⟩` hint costs nine cells, and a
+        # name that had been trimmed to the full line was trimmed to a different
+        # line the moment the pointer arrived. The summary is now fitted to the
+        # whole remaining width, and the hint rides in the PADDING that fit left
+        # over — so hover and focus change only the hint, never the words.
         remaining = max(0, width - prefix_cells)
-        if self._hovered or self._focused:
-            offer = COLLAPSE_HINT if self._expanded else EXPAND_HINT
-            if remaining - (cell_len(offer) + 1) >= _SUMMARY_FLOOR:
-                slot = offer
-        slot_cells = cell_len(slot) + 1 if slot else 0
-        budget = max(0, remaining - slot_cells)
         # `_summary` is raw source plus provenance. Fit first, then project the
         # final line so truncation cannot orphan a bidi delimiter. No provenance
         # (`None`) means this identity is not catalogue copy: external tool and
         # model prose passes through untouched even under an Urdu preference.
-        summary = truncate_cells(identity, budget)
+        summary = self._fit_summary(identity, remaining)
         if self._summary_source_locale is not None:
             summary = localized_display(summary, source_locale=self._summary_source_locale).plain
+        slot = ""
+        if self._hovered or self._focused:
+            offer = COLLAPSE_HINT if self._expanded else EXPAND_HINT
+            # The hint needs its own cell and one cell of gap before it, and it
+            # may only take cells the summary did not use — never the
+            # `_SUMMARY_FLOOR` the row reserves for the words themselves.
+            if remaining - cell_len(summary) >= cell_len(offer) + 1 + 1:
+                slot = offer
 
         summary_style = Style(color=theme_mod.semantic_color(self._summary_ink()))
         row = Text(no_wrap=True, overflow="ellipsis")
@@ -2734,13 +2754,34 @@ class WakeBlock(ExpandableActionBlock):
         # a neutral glyph.
         row.append(icon + " ", style=summary_style if self._summary_ink() != "dim" else dim)
         row.append(name + " ", style=muted)
-        row.append(summary, style=summary_style)
+        self._append_summary(row, summary, summary_style)
         if slot:
             used = cell_len(row.plain)
             pad = max(1, width - used - cell_len(slot))
             row.append(" " * pad, style=dim)
             row.append(slot, style=dim)
         return row
+
+    def _fit_summary(self, identity: str, budget: int) -> str:
+        """The summary as it fits ``budget`` cells — the row's LAST cut.
+
+        A row whose summary is ONE sentence fits by losing its end, which is
+        what this does. A row whose summary is COMPOSED — an ask receipt is an
+        id, a name and a state — overrides this instead, so the part that can
+        give way shrinks and the part that carries the fact does not.
+        """
+        from local_operator.tui.widgets.tool_card import truncate_cells
+
+        return truncate_cells(identity, budget)
+
+    def _append_summary(self, row: Text, summary: str, style: Style) -> None:
+        """Append the fitted summary to ``row`` in ``style``.
+
+        The emission seam for a row whose summary is not one ink: an ask receipt
+        paints its ID in ``muted`` (design round 1, D-3) while the state phrase
+        keeps the severity ink. Everything else paints the whole string.
+        """
+        row.append(summary, style=style)
 
     def _build_content(self, width: int) -> Text:
         """The card: the one-row summary, plus the delivered prompt expanded."""
@@ -4352,6 +4393,13 @@ class HubMessageBlock(PeerMessageBlock):
         return True
 
     def _sender_name(self) -> tuple[str, bool]:
+        if self.hub_details.get("actor") == "operator":
+            # The OPERATOR's own words to a child (docs/SUBAGENT_COMPOSER.md
+            # §3.2). The row's `label`/`job_id` name the CHILD it was sent to,
+            # which is the wrong answer to "who said this"; a bare label here
+            # would read as the child's or the parent's words, since the
+            # child's launch prompt is itself a user-role row.
+            return str(tr("tui.subagent_composer")(tui_subagent_composer.actor_you())), False
         label = _sanitize_sender_field(self.hub_details.get("label"))
         job = _sanitize_sender_field(self.hub_details.get("job_id"))
         if label or job:
@@ -7489,12 +7537,49 @@ class AskResponseBlock(WakeBlock):
         kind: str,
         fold_width: int = 0,
     ) -> None:
-        #: ``"response"`` or ``"timeout"``. A string rather than a bool because
-        #: both branches read it and a third (a late answer is a response) would
-        #: otherwise arrive as a second boolean.
+        #: ``"response"``, ``"timeout"`` or ``"withdrawn"``. A string rather
+        #: than a bool because all three branches read it: an answer and a late
+        #: answer are responses, a deadline is its own receipt, and an ask the
+        #: AGENT took back is a third fact (nobody answered and nothing is owed).
         self._kind = kind
         self._details: dict[str, Any] = dict(details or {})
         super().__init__(str(self._details.get("text") or ""), fold_width=fold_width)
+
+    def _notice_fn(self) -> Callable[[Mapping[str, Any] | None], Any]:
+        """The shared ``(text, ink)`` author for this row's KIND.
+
+        One lookup rather than a ternary per caller: the summary, the fit and
+        the ink all resolve the same receipt, and three copies of the kind->
+        function mapping is how one of them ends up on the wrong words.
+        """
+        from local_operator.harness.rows import (
+            ask_response_notice,
+            ask_timeout_notice,
+            ask_withdrawn_notice,
+        )
+
+        return {
+            "timeout": ask_timeout_notice,
+            "withdrawn": ask_withdrawn_notice,
+        }.get(self._kind, ask_response_notice)
+
+    def _parts_fn(self) -> Callable[[Mapping[str, Any] | None], Any]:
+        """The shared ``(ask_id, name, state, ink)`` author for this KIND.
+
+        The parts form is what lets :meth:`_fit_summary` shrink the NAME and keep
+        the state whole; it is resolved beside :meth:`_notice_fn` so the two can
+        never name different receipts for one row.
+        """
+        from local_operator.harness.rows import (
+            ask_response_parts,
+            ask_timeout_parts,
+            ask_withdrawn_parts,
+        )
+
+        return {
+            "timeout": ask_timeout_parts,
+            "withdrawn": ask_withdrawn_parts,
+        }.get(self._kind, ask_response_parts)
 
     def _summary(self) -> tuple[str, str]:  # type: ignore[override]
         """``(identity, body)`` — the shared one-liner, and the envelope.
@@ -7504,13 +7589,42 @@ class AskResponseBlock(WakeBlock):
         a timeout carries no answers, and an older runtime's row may carry no
         ``questions`` at all, so the card would otherwise expand to nothing.
         """
-        from local_operator.harness.rows import ask_response_notice, ask_timeout_notice
-
-        if self._kind == "timeout":
-            identity, _ = ask_timeout_notice(self._details)
-        else:
-            identity, _ = ask_response_notice(self._details)
+        identity, _ = self._notice_fn()(self._details)
         return identity, str(self._details.get("text") or "")
+
+    def _fit_summary(self, identity: str, budget: int) -> str:
+        """Fit the receipt by shrinking the NAME; the STATE is not cut for it.
+
+        The whole-sentence fit (``WakeBlock._fit_summary``) trims the tail, and
+        on this row the tail IS the state — so at 80 columns a reader saw
+        ``Answered, d…`` and a timeout lost "the agent goes ahead without your
+        answer" entirely (review round 1, M1). The state is the audit content of
+        the row; the name is a handle that the id beside it already disambiguates.
+
+        So the parts are composed here instead: id, then the name fitted to the
+        room left at the END of the row, then the state whole. When the room is
+        too small for the name to be words at all (:data:`ASK_NAME_MIN_CELLS`),
+        the name is dropped rather than stubbed — that fallback is ``id —
+        state``, and at a budget too small even for that the tail IS cut, by
+        ``truncate_cells`` at the row's own width. That is the row running out
+        of cells, not the fit preferring the name over the state: no width that
+        can carry ``id — state`` loses any of it. ``identity`` is not read — the
+        parts carry the same words, and reading them is what lets the shrinking
+        land on one field.
+        """
+        from local_operator.harness.rows import ASK_NAME_MIN_CELLS, fit_name_cells
+        from local_operator.tui.widgets.tool_card import truncate_cells
+
+        ask_id, name, state, _ = self._parts_fn()(self._details)
+        id_only = f"{ask_id} — {state}"
+        if not name:
+            return truncate_cells(id_only, budget)
+        lead = f'{ask_id} · "'
+        tail = f'" — {state}'
+        room = budget - cell_len(lead) - cell_len(tail)
+        if room < ASK_NAME_MIN_CELLS:
+            return truncate_cells(id_only, budget)
+        return f"{lead}{fit_name_cells(name, room)}{tail}"
 
     def _summary_ink(self) -> str:
         """The receipt's ink is the SEVERITY the shared row computed, not the kind.
@@ -7530,11 +7644,35 @@ class AskResponseBlock(WakeBlock):
         one here rather than passed through, because ``_build_row`` hands this
         name to ``theme_mod.semantic_color``, which raises on a non-token.
         """
-        from local_operator.harness.rows import ask_response_notice, ask_timeout_notice
-
-        notice = ask_timeout_notice if self._kind == "timeout" else ask_response_notice
-        _, severity = notice(self._details)
+        _, severity = self._notice_fn()(self._details)
         return "warning" if severity == "warning" else super()._summary_ink()
+
+    def _append_summary(self, row: Text, summary: str, style: Style) -> None:
+        """The ID leads the body and it is painted `muted` (design round 1, D-3).
+
+        The receipt painted its whole line in the row's SEVERITY ink, which for
+        an info receipt is `dim` — 4.18:1 dark and 3.46:1 light. That is honest
+        for the state phrase (it is the same sentence as the ledger it reports),
+        but the id is a HANDLE: a reader who wants to match it against an agent's
+        prose or paste it into a report has to read it off this line, and `muted`
+        measures 7.93:1 dark / 6.58:1 light. One field, one ink — the state keeps
+        the ink its severity chose.
+
+        ``find`` rather than ``startswith``: on the RTL ramps `localized_display`
+        may prefix the line with an isolate, and the id still has to be found
+        behind it. A summary that does not carry the id at all (an older row
+        with no parts) paints whole, in the row's ink — the pre-fix behaviour.
+        """
+        ask_id, _name, _state, _ink = self._parts_fn()(self._details)
+        at = summary.find(ask_id) if ask_id else -1
+        if at < 0:
+            row.append(summary, style=style)
+            return
+        muted = Style(color=theme_mod.semantic_color("muted"))
+        if at:
+            row.append(summary[:at], style=style)
+        row.append(ask_id, style=muted)
+        row.append(summary[at + len(ask_id) :], style=style)
 
     def _build_content(self, width: int) -> Text:  # type: ignore[override]
         """The summary row, plus the Q&A when the row is opened."""
@@ -8258,6 +8396,109 @@ def needs_gap_above(
     return previous.spans_multiple_rows() or block.spans_multiple_rows()
 
 
+#: The arrow that leads every jump-chip label. Deliberately OUTSIDE the
+#: catalogue strings: a neutral leading glyph in an RTL paragraph resolves to
+#: the right edge, and the chip is a left-to-right affordance anchored to a
+#: fixed corner (docs/I18N.md, "A status glyph is prefixed OUTSIDE the
+#: projection"). The words around it are the translated part.
+JUMP_CHIP_GLYPH = "↓"
+
+#: Horizontal plate padding either side of the label (`padding: 0 1` in the
+#: sheet) — one cell so the label never abuts the text the plate covers. The
+#: offset arithmetic and the label rungs BOTH derive from this number, so the
+#: painted plate and the maths the view uses cannot drift.
+JUMP_CHIP_PAD_CELLS = 1
+
+#: Cells kept clear on the right, inside the content region, so the plate
+#: never touches the permanently reserved scrollbar column (D21).
+JUMP_CHIP_RIGHT_MARGIN = 1
+
+
+class JumpToLatestChip(Static):
+    """``↓ Jump to latest`` — the affordance for output that arrived unseen.
+
+    Mounted as a CHILD of the transcript, not of the screen, so it can dock to
+    the bottom of the conversation's own content region and disappear with the
+    view. A layer plus `dock: bottom` keeps it out of the scroll extent (the
+    probe behind this feature measured `max_scroll_y` and `virtual_size`
+    identical with the chip shown and hidden), and `width: auto` keeps it from
+    stealing clicks on the last row of content.
+
+    Its visibility is owned by ``TranscriptView._sync_jump_chip``: the chip
+    never decides on its own that there is unseen output, because only the
+    view knows whether the reader left the tail before the extent grew.
+
+    The click is the same request as ``ctrl+end``: take the tail and re-arm
+    following. `MouseDown` is stopped too, so the container's focus/selection
+    walk never starts on a chip press.
+    """
+
+    can_focus = False
+
+    def __init__(self) -> None:
+        super().__init__("", markup=False)
+        # Hidden from construction, and never re-hidden on mount: the view owns
+        # this bit (`_sync_jump_chip`) and mounts the chip on the first growth
+        # that has something to offer. An `on_mount` hide here ran AFTER the
+        # view's mount and erased the display it had just set (measured: the
+        # chip mounted, then read back False).
+        self.display = False
+        self._label = ""
+
+    def label_for_width(self, width: int) -> str:
+        """The widest label whose PLATE fits ``width`` cells, glyph included.
+
+        The rungs are derived from the labels' own cell widths, not from fixed
+        content-width constants: the full label is 16 cells in `en` but 22 in
+        `es`/`fr`, and the old 24/12 constants showed the full label only from
+        24 cells even where it fitted at 17 (design round 1, D4). ``width`` is
+        the transcript's content region; the plate spends two padding cells
+        and the right margin on top of the label.
+        """
+        available = width - (2 * JUMP_CHIP_PAD_CELLS) - JUMP_CHIP_RIGHT_MARGIN
+        full = f"{JUMP_CHIP_GLYPH} {_t(tui_transcript.jump_to_latest())}"
+        if cell_len(full) <= available:
+            return full
+        short = f"{JUMP_CHIP_GLYPH} {_t(tui_transcript.jump_to_latest_short())}"
+        if cell_len(short) <= available:
+            return short
+        return JUMP_CHIP_GLYPH
+
+    def apply_label(self, width: int) -> str:
+        """Set the fitting label and return it (the width the view offsets by).
+
+        Update only on change: this runs from every extent update while the
+        chip is up, and repainting an identical one-cell row every frame is
+        the kind of noise that turns a quiet affordance into a flicker.
+        """
+        label = self.label_for_width(width)
+        if label != self._label:
+            self._label = label
+            self.update(label)
+        # The accessible name, and the only words left when the label has
+        # shed to the glyph: a keyboard reader never sees a hover, but a
+        # pointer reader on a narrow frame gets the sentence here.
+        full = f"{JUMP_CHIP_GLYPH} {_t(tui_transcript.jump_to_latest())}"
+        if self.tooltip != full:
+            self.tooltip = full
+        return label
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        event.prevent_default()
+        parent = self.parent
+        if isinstance(parent, TranscriptView):
+            parent.action_scroll_end()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        # A chip press is a scroll request, never a place-caret gesture: stop
+        # the event before the container's own click-to-focus handling sees
+        # it. The separate `Click` message still arrives, which is what fires
+        # the scroll; this only keeps the press from starting a selection.
+        event.stop()
+        event.prevent_default()
+
+
 class TranscriptView(ScrollableContainer):
     """The scrolling column every block appends into.
 
@@ -8285,6 +8526,12 @@ class TranscriptView(ScrollableContainer):
     """
 
     DEFAULT_CSS = ""
+
+    #: Whether this view owns the jump-to-latest chip. The main conversation
+    #: does; the subagent page's body sets it False because that page already
+    #: carries its own `end` key and scroll hints, and its body is a second
+    #: live transcript whose growth is not "the conversation moved on".
+    SHOWS_JUMP_CHIP = True
 
     #: FOCUSABLE, AND THAT IS LOAD-BEARING — do not "clean this up".
     #:
@@ -8556,6 +8803,18 @@ class TranscriptView(ScrollableContainer):
         from local_operator.tui.tool_fold import ToolFoldLayer
 
         self._tool_fold = ToolFoldLayer(self)
+        #: The "new output arrived below" affordance, or None on a view that
+        #: does not own one. Mounted in :meth:`on_mount`; its visibility is
+        #: derived from `_unseen_below` and the tail state, never set directly
+        #: by events.
+        self._jump_chip = JumpToLatestChip() if self.SHOWS_JUMP_CHIP else None
+        #: True once the reader has left the tail and the extent has GROWN
+        #: underneath them since. Cleared by every route back to the tail;
+        #: the chip's visibility is exactly `this and not following`.
+        self._unseen_below = False
+        #: Last horizontal offset written to the chip, so a resize that does
+        #: not move it does not rewrite styles every frame (-1 = never).
+        self._jump_chip_offset = -1
 
     def on_mount(self) -> None:
         """Give the system vertical scrollbar an open-hand hover cursor.
@@ -10029,7 +10288,16 @@ class TranscriptView(ScrollableContainer):
         if extras != self._empty_state_extras:
             self._empty_state_extras = extras
             self._empty_state = next(
-                (child for child in self.children if not isinstance(child, TranscriptBlock)),
+                (
+                    child
+                    for child in self.children
+                    if not isinstance(child, TranscriptBlock)
+                    # The jump chip is chrome, not the splash. Without this it
+                    # becomes the "empty state" the moment the welcome view is
+                    # gone, and the adaptive gap starts reserving a splash row
+                    # above the first block of a cleared conversation.
+                    and not isinstance(child, JumpToLatestChip)
+                ),
                 None,
             )
         return self._empty_state
@@ -10334,8 +10602,11 @@ class TranscriptView(ScrollableContainer):
         self._insert_anchor = None
         # A cleared transcript IS at its own end, so the anchor re-arms: the
         # next turn streams into a reader who is, by construction, at the
-        # bottom of an empty column.
+        # bottom of an empty column. Nothing is below an empty column, so the
+        # jump chip retires with the rows it was offering.
         self._tail_anchor.acquire()
+        self._unseen_below = False
+        self._sync_jump_chip()
         # IMMEDIATE and inside the programmatic guard. A bare
         # `scroll_home(animate=False)` is DEFERRED to after the next refresh, so
         # it lands outside any guard, and `watch_scroll_y` read it as the READER
@@ -10513,9 +10784,111 @@ class TranscriptView(ScrollableContainer):
         aside closing and handing the conversation back. They used to post a
         one-shot ``call_after_refresh(scroll_end)``, which pinned the frame it
         ran in and then drifted off the end of everything that arrived after.
+
+        Re-acquiring also retires the jump chip: the reader is being taken to
+        the newest row, so nothing below them can be "unseen".
         """
+        self._unseen_below = False
+        self._sync_jump_chip()
         self._tail_anchor.acquire()
-        self.call_after_refresh(self._scroll_to_tail)
+        # The deferred scroll carries the release revision it was asked under,
+        # like ``_land_on_tail``: a reader who scrolls away between this call
+        # and the refresh has made a newer choice, and landing the tail then
+        # would also hand the anchor back (the deferred resync reads "near the
+        # bottom" and re-acquires it), undoing their release for good.
+        self.call_after_refresh(
+            self._scroll_to_tail_unless_released, self._tail_anchor.release_revision
+        )
+
+    def _scroll_to_tail_unless_released(self, release_revision: int) -> None:
+        if release_revision != self._tail_anchor.release_revision:
+            return
+        self._scroll_to_tail()
+
+    def scroll_rows(self, delta: int) -> None:
+        """Move the viewport ``delta`` rows as an explicit READER gesture.
+
+        One upward step from the very end must MOVE. ``TAIL_TOLERANCE_ROWS``
+        exists so a reader who stops a row or two short of the end still counts
+        as at the bottom (no chip, growth still follows), which means a 2-row
+        step up from the tail lands inside the tolerance, the deferred resync
+        re-acquires the anchor, and the next layout pass pulls the frame home —
+        measured: the offset never left ``max_scroll_y``. So an upward gesture
+        that would land within the tolerance is carried one row clear of it,
+        the smallest landing that keeps the press visibly a scroll. Anywhere
+        farther up the target is used unchanged.
+        """
+        self.note_user_scroll(upward=delta < 0)
+        target = int(self.scroll_y) + delta
+        if delta < 0 and self.scroll_y > self.max_scroll_y - TAIL_TOLERANCE_ROWS:
+            target = min(target, max(0, self.max_scroll_y - TAIL_TOLERANCE_ROWS - 1))
+        self.scroll_to(y=max(0, min(target, self.max_scroll_y)), animate=False)
+
+    def _mount_jump_chip(self) -> None:
+        """Mount the chip on first use, already wearing the state it must show.
+
+        NOT at transcript mount: a child mounted from `on_mount` re-runs this
+        container's layout on the frame the sidebar switch gate captures its
+        evidence map from, and the gate then refuses that stale map until its
+        15 s timer (measured on #4440 — an inert hidden `Static` in this hook
+        reproduces it, and the same chip with no child at all does not). The
+        chip exists to answer output the reader has not seen; until there is
+        such output there is nothing to mount.
+
+        `mount` lands the child a pump turn later, so `is_mounted` is still
+        False when it returns and `_sync_jump_chip` would defer again. The
+        visibility and placement are therefore written here, before the tree
+        grows the child.
+        """
+        chip = self._jump_chip
+        if chip is None or chip.is_mounted or not self.is_mounted:
+            return
+        chip.display = bool(self._unseen_below and not self._tail_anchor.following)
+        self._jump_chip_offset = -1
+        if chip.display:
+            self._jump_chip_layout(chip)
+        self.mount(chip)
+
+    def _sync_jump_chip(self) -> None:
+        """Bring the chip's visibility, label and offset in line with the state.
+
+        THE one writer. `follow_tail`, `watch_scroll_y`'s re-decide, `clear_blocks`
+        and the extent watch all call it, so the three facts — whether it shows,
+        which label fits, and where it docks — cannot be updated by one route
+        and missed by another.
+
+        The offset is arithmetic on the label we just painted (`cell_len`)
+        rather than the chip's laid-out width: this runs inside `_size_updated`,
+        and reading a child's geometry there would answer about the PREVIOUS
+        frame — the class of stale measurement this transcript's own comments
+        warn about. `width: auto` on a borderless one-row Static is exactly its
+        label plus the declared padding, so the arithmetic is the same answer.
+        """
+        chip = self._jump_chip
+        if chip is None:
+            return
+        visible = self._unseen_below and not self._tail_anchor.following
+        if not chip.is_mounted:
+            # Mounted on FIRST USE, never at transcript mount — see
+            # `_mount_jump_chip` for the measured gate failure that motivated it.
+            if visible:
+                self.call_after_refresh(self._mount_jump_chip)
+            return
+        if chip.display != visible:
+            chip.display = visible
+        if not visible:
+            return
+        self._jump_chip_layout(chip)
+
+    def _jump_chip_layout(self, chip: JumpToLatestChip) -> None:
+        """Apply the fitting label and right margin; the one placement write."""
+        width = self.scrollable_content_region.width
+        label = chip.apply_label(width)
+        plate = cell_len(label) + 2 * JUMP_CHIP_PAD_CELLS
+        offset = max(0, width - plate - JUMP_CHIP_RIGHT_MARGIN)
+        if offset != self._jump_chip_offset:
+            self._jump_chip_offset = offset
+            chip.styles.offset = (offset, 0)
 
     def note_user_scroll(self, *, continuous: bool = False, upward: bool = True) -> None:
         """A person moved the viewport: release, then re-decide where they land.
@@ -10586,6 +10959,13 @@ class TranscriptView(ScrollableContainer):
                 # and never comes through this observation path.
                 self._insert_anchor = (block, gap - (new_value - old_value))
             self._tail_anchor.resync(at_end=self.is_near_bottom())
+            # Coming to rest at the end — by wheel, key, scrollbar drag or a
+            # caller's explicit follow — retires the chip, whatever brought
+            # them there. When the reader stops short, the chip stays up for
+            # output they have still not seen.
+            if self._tail_anchor.following:
+                self._unseen_below = False
+            self._sync_jump_chip()
             # The page-back trigger rides the same watch, scheduled for after
             # the refresh rather than answered here. `note_user_scroll` fires
             # at gesture START, before an animated scroll has moved anything,
@@ -10727,6 +11107,10 @@ class TranscriptView(ScrollableContainer):
         output, the aside reserving rows at the bottom, the composer taking a
         line as the user types, the terminal being resized.
         """
+        # Read BEFORE super: Widget._size_updated assigns the new extent in the
+        # call, so this is the previous frame's height by the time the anchor
+        # work below runs.
+        previous_extent = self.virtual_size.height
         changed = super()._size_updated(size, virtual_size, container_size, layout)
         if changed:
             # Before the anchor work below: a row re-fitted for a lane change can
@@ -10747,7 +11131,34 @@ class TranscriptView(ScrollableContainer):
             # not following — a reader at the tail wants the tail, and the
             # branch above already gave it to them.
             self._reanchor_insert()
+        if changed:
+            self._note_extent_growth(previous_extent)
         return changed
+
+    def _note_extent_growth(self, previous_extent: int) -> None:
+        """Flag output that arrived below a reader who is not at the tail.
+
+        THE chip's trigger. Growth of the scroll EXTENT while the tail anchor
+        is released covers every way new rows appear — an appended message, a
+        streaming message re-rendering in place, a tool card unfolding — without
+        listening to each one. `_insert_anchor` excludes the one growth that is
+        NOT new output below: a page of older history being mounted ABOVE the
+        reader.
+
+        A resize that reflows content taller while the reader is scrolled up
+        also lands here. That is accepted: the reader is not at the end and
+        there is content below, so the chip is still a truthful offer — and it
+        never moves them.
+        """
+        if self._jump_chip is None:
+            return
+        if (
+            self._insert_anchor is None
+            and not self._tail_anchor.following
+            and self.virtual_size.height > previous_extent
+        ):
+            self._unseen_below = True
+        self._sync_jump_chip()
 
     def _reanchor_insert(self) -> None:
         """Re-pin the reader to the block they were on, if an insert is settling.

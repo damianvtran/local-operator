@@ -72,32 +72,20 @@ export function WorkingLine({
 	activity,
 	startedS,
 	stopPid,
+	yieldActivity = false,
 }: {
 	activity: string;
 	startedS: number | null;
 	/** The session whose turn the line offers to stop. Absent (a subagent's own
 	    line) draws no control: the abort op addresses a session's turn. */
 	stopPid?: string;
+	/** True when an active tool-group bar in the transcript already owns the live
+	    intent shimmer and elapsed clock; suppresses the duplicate spinner/label/clock
+	    while keeping Stop reachable for a typing user on mobile. */
+	yieldActivity?: boolean;
 }) {
 	const [frame, setFrame] = useState(0);
 	const [elapsed, setElapsed] = useState(startedS ?? 0);
-	/* The wire says whether an instant EXISTS, and that is the whole gate: `null`
-	 * is a phase the server has no honest instant for (a label joined mid-flight
-	 * whose producer stated none) and renders no digits, while `0.0` is a KNOWN
-	 * zero — the phase edge the server watched begin — and renders `0s` from the
-	 * first frame and counts up, exactly as the TUI's working block does
-	 * (`transcript.py` `_clock = self._clock_text() if self._clock_known else ""`,
-	 * with the zero being the phase's own start).
-	 *
-	 * The previous head gated on `startedS > 0` instead, which conflated the two:
-	 * every phase edge publishes 0.0, so the band went blank for the whole life of
-	 * any phase the phone watched begin — including a single running tool call,
-	 * the "is this stuck?" reading the clock exists for (review round 2, MAJOR 1).
-	 * Withholding is now exactly "the server said it has no instant".
-	 *
-	 * Either way the SLOT stays reserved by the width class below, so withholding
-	 * cannot reflow the label beside it — the same cells the TUI keeps reserved
-	 * when its own clock is withheld. */
 	const hasClock = startedS !== null;
 
 	/* Re-seed the clock when the server sends a new phase or a fresh age. */
@@ -106,6 +94,7 @@ export function WorkingLine({
 	}, [activity, startedS]);
 
 	useEffect(() => {
+		if (yieldActivity) return;
 		const spin = window.setInterval(() => setFrame((f) => f + 1), 80);
 		const tick = window.setInterval(
 			() => setElapsed((s) => Math.round((s + 1) * 10) / 10),
@@ -115,12 +104,32 @@ export function WorkingLine({
 			window.clearInterval(spin);
 			window.clearInterval(tick);
 		};
-	}, []);
+	}, [yieldActivity]);
 
 	/* The abort's failure, said in the label's place (role="alert") until the next
 	 * tap or the turn ends: the line is a fixed 44 px, so the message replaces the
 	 * activity text rather than adding a row. */
 	const [stopError, setStopError] = useState("");
+	if (yieldActivity) {
+		if (!stopPid) return null;
+		return (
+			<div
+				data-working-yielded="true"
+				className="flex min-h-11 items-center justify-end gap-2 px-3 text-body-sm"
+			>
+				{stopError ? (
+					<span
+						role="alert"
+						dir={contentDir(stopError)}
+						className="min-w-0 flex-1 truncate text-danger"
+					>
+						{stopError}
+					</span>
+				) : null}
+				<WorkingStop pid={stopPid} onFailed={setStopError} />
+			</div>
+		);
+	}
 	/* With a Stop the line is drawn even before a label exists: "a turn is alive"
 	 * is the condition that must always have its Stop in reach. */
 	if (!activity && !stopPid) return null;

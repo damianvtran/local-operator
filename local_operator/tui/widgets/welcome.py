@@ -606,6 +606,19 @@ def _tips() -> tuple[str, ...]:
         _t(tui_welcome.tip_fork()),
         _t(tui_welcome.tip_fork_placement()),
         _t(tui_welcome.tip_cmux()),
+        # The transcript-scroll pair. It gets the pool's eighteenth slot, and
+        # the ceiling moved 17 -> 18 for the same reason the keyed tips moved
+        # it 12 -> 15: a chord has no picker and no other discovery route on
+        # the frame a first-run user reads, while every slash command here has
+        # one. It is NOT a third classification-style exception — the dilution
+        # rule still governs slash tips.
+        #
+        # A STATIC sentence rather than a keyed template: it names two chords,
+        # and two 25-cell worst-case substitutions would triple the template
+        # budget behind ``TIP_MIN_WIDTH`` and drop every tip on terminals under
+        # ~90 cells. The remap-staleness cost is accepted and documented on the
+        # tip's catalogue row; `/help` and the `?` legend carry the live name.
+        _t(tui_welcome.tip_transcript_scroll()),
         # The classification layer's two facts: how to stop it and how to give one
         # of its legs a credential. Appended at the END of the literal group rather
         # than interleaved, so the pinned opening tip stays `TIPS[0]` and the
@@ -633,12 +646,13 @@ def _tips() -> tuple[str, ...]:
         # today. These two are 57 and 53 cells of content — 59 and 55 painted, so
         # the threshold moves not at all (measured, and pinned by that test).
         #
-        # BOTH BUDGETS ARE NOW SPENT, and the next contributor should know it before
-        # adding another entry. The 59-cell floor means the row is painted from a
-        # 63-COLUMN terminal (the view is the grid minus 4 columns: 59 at 63, 56 at
-        # 60, and at 60 no tip row is drawn at all), and `len(TIPS)` sits exactly at
-        # the ceiling `test_welcome.py` asserts. An entry that needs either budget
-        # takes a slot from the pool rather than adding one.
+        # The 59-cell floor means the row is painted from a 63-COLUMN terminal
+        # (the view is the grid minus 4 columns: 59 at 63, 56 at 60, and at 60 no
+        # tip row is drawn at all). The width budget is SPENT — a longer entry
+        # takes the row away from terminals that have it today — while the pool
+        # ceiling moved 17 -> 18 once for the transcript-scroll pair above.
+        # Everything else still takes a slot from the pool rather than adding
+        # one.
         _t(tui_welcome.tip_classification_off()),
         _t(tui_welcome.tip_classification_login()),
         # THE MESH'S OWN ENTRY, and it TOOK A SLOT rather than adding one: both
@@ -1799,6 +1813,7 @@ class WelcomeView(Static):
         self._info_source = info_source
         self._info = WelcomeInfo()
         self._timer: Any | None = None
+        self._deferred_poll = False
         self._pulse_timer: Any | None = None
         self._pulse_origin = 0.0
         # The mark's tint for the CURRENT frame, or None for its resting `dim`.
@@ -1979,7 +1994,33 @@ class WelcomeView(Static):
         """
         self._poll()
 
+    def _is_active_screen(self) -> bool:
+        """True only when mounted on the top-of-stack active screen.
+
+        Uses ``Screen.is_active`` inside a guard so calling ticks on a detached
+        or empty-screen-stack widget returns ``False`` instead of raising
+        ``ScreenStackError`` / ``NoActiveAppError``.
+        """
+        if not self.is_mounted:
+            return False
+        try:
+            return bool(self.screen.is_active)
+        except Exception:
+            return False
+
+    def flush_deferred_info(self) -> None:
+        """Apply any splash info update deferred while covered by a modal."""
+        if self._deferred_poll and self._is_active_screen():
+            self._poll()
+
     def _poll(self) -> None:
+        # Defer splash info/layout updates while covered by a modal screen:
+        # ``refresh(layout=True)`` and ``BlockResized`` on a background screen
+        # forward full-screen repaints onto the active modal.
+        if self.is_mounted and not self._is_active_screen():
+            self._deferred_poll = True
+            return
+        self._deferred_poll = False
         info = self._info_source()
         if info != self._info:
             self._info = info
@@ -2097,6 +2138,12 @@ class WelcomeView(Static):
         unconditionally would send the terminal byte-identical output four times
         out of five.
         """
+        # Never repaint an obscured splash while a modal/overlay screen is on
+        # top: dirtying a background screen makes Textual forward a full-screen
+        # refresh onto the active modal (`Screen._compositor_refresh`), burning
+        # CPU and repainting the modal at 12.5 FPS for an invisible glow.
+        if not self._is_active_screen():
+            return
         color = mark_pulse_color(mark_pulse_phase(time.monotonic() - self._pulse_origin))
         if color == self._mark_color:
             return
@@ -2189,6 +2236,9 @@ class WelcomeView(Static):
         is the one place in the app where a row appearing or vanishing moves the
         whole splash.
         """
+        # Never rotate or repaint while covered by a modal/overlay screen.
+        if not self._is_active_screen():
+            return
         # The pinned first tip hands off to the drawn resume point once; every
         # tick after that is a plain step round the ring.
         resume, self._tip_resume = self._tip_resume, None

@@ -29,8 +29,14 @@ description: Contribute localized product copy, add message keys or locales, che
    `i18n-auditor`; record actual agent/model identities (including fallback),
    source hash, native glossary/style choices and per-carried-namespace results.
    Require placeholder/CLDR/RTL/pseudo and rendered evidence; high-visibility
-   copy needs a second independent audit. Mechanical green is not native/design
-   sign-off. Do not translate/audit your own contribution or erase a failed row.
+   copy needs a second independent audit. Routine PR deltas (≤ ~30 new/changed
+   keys) batch that work: one translator pass across all changed locales, then
+   one independent consolidated auditor pass across them; per-locale splits are
+   for bulk migrations (> ~50 keys) or a new language. Batching changes the
+   shape of the work, not what is required: the second audit, per-(locale,
+   namespace) receipts and the coverage/evidence gates all stay in full.
+   Mechanical green is not native/design sign-off. Do not translate/audit your
+   own contribution or erase a failed row.
    Append the audit receipt to `i18n/audit-history/<locale>/<namespace>.json`
    using `scripts/i18n/ledger.py append --receipt <scratch-json>
    --expected-history-sha <digest> --dry-run/--apply` (obtain the digest with

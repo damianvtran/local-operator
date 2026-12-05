@@ -7,8 +7,9 @@ command that upgrades whatever they actually have, without being pointed at
 ``lop-update`` — that script archives local git ``main`` into the uv-tool
 env, which is the opposite audience.
 
-"Latest" is always ``https://pypi.org/pypi/local-operator/json`` →
-``info.version``, compared to ``importlib.metadata.version("local-operator")``
+"Latest" is the newest readiness-checked release observed by the existing
+project JSON / simple-file / conditional exact-release discovery graph (see
+:func:`_fetch_pypi_read`), compared to the installed distribution version
 — but only once that release is DOWNLOADABLE (see
 :func:`_ready_pypi_version`): PyPI names the version before its files finish
 uploading, and advertising that window sends the installer after artifacts
@@ -28,7 +29,9 @@ has to dismiss. The probe is news, not a prerequisite, so it must not compete
 with the credentials-fallback line.
 
 ``/update`` and ``lop update`` bypass the TTL (they need a live answer) but
-still rewrite the cache so the next splash is free.
+still rewrite the cache so the next splash is free. Discovery preserves the
+background cache fallback on outage; the explicit CLI rejects that fallback
+before claiming freshness or entering an installer/service stage.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from functools import wraps
 from importlib.metadata import (
@@ -72,6 +75,7 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from local_operator import install_transaction, launchd
+from local_operator.atomic_files import atomic_symlink, atomic_write_bytes
 from local_operator.helpers import retention_label
 
 # Re-exported, not defined here: the CLI parser needs this one int to render
@@ -719,6 +723,8 @@ _DAEMON_PLIST_LABELS = (
     # it stopped being macOS-optional; it is listed here so the upgrade finds it
     # without importing an install module it may not have loaded.
     "com.local-operator.bridge-connector",
+    # Opt-in VPN keep-alive supervisor; cheap not-installed no-op when disabled.
+    "com.local-operator.vpn",
 )
 
 #: Whether this host's supervised daemons are launchd AGENTS, i.e. whether the
@@ -849,6 +855,41 @@ class StageReport:
 
 
 @dataclass(frozen=True)
+class DiscoveryView:
+    """Bounded request observation: no arbitrary URLs, bodies or exceptions.
+
+    Skipped views expose the existing early-return graph without adding probes.
+    """
+
+    view: Literal["project-json", "simple-json", "release-json"]
+    outcome: Literal["ok", "http-error", "transport-error", "parse-error", "mismatch", "skipped"]
+    status: int | None = None
+    elapsed_ms: int = 0
+    named_version: str | None = None
+
+
+@dataclass(frozen=True)
+class DiscoveryProvenance:
+    """Observation only; background cache and installation policy stay intact."""
+
+    route: Literal["pypi-discovery"] = "pypi-discovery"
+    source: Literal["unknown", "live", "cache-ttl", "cache-fallback", "unavailable"] = "unknown"
+    forced: bool = False
+    live_attempted: bool = False
+    cache_age_seconds: int | None = None
+    selected_version: str | None = None
+    selected_view: Literal["project-json", "project-releases", "release-json"] | None = None
+    named_version: str | None = None
+    wheel_policy: Literal["macos-universal2", "host-compatible"] | None = None
+    readiness: Literal["unknown", "ready", "pending", "unavailable", "cached-ready"] = "unknown"
+    wheel_filename: str | None = None
+    fallback: Literal[
+        "none", "project-unavailable", "simple-unavailable", "release-unavailable"
+    ] = "none"
+    views: tuple[DiscoveryView, ...] = ()
+
+
+@dataclass(frozen=True)
 class VersionCheck:
     installed: str
     latest: str | None
@@ -860,6 +901,7 @@ class VersionCheck:
     #: between them (UX round 1, M1), so the distinction travels here while
     #: the advertisement rule above keeps treating both as "do not offer".
     pending_version: str | None = None
+    provenance: DiscoveryProvenance = DiscoveryProvenance()
 
 
 @dataclass(frozen=True)
@@ -1245,6 +1287,7 @@ class _PypiRead:
     version: str | None
     answered: bool = False
     named_version: str | None = None
+    provenance: DiscoveryProvenance = DiscoveryProvenance()
 
 
 def _final_release(value: Any) -> Any | None:
@@ -1333,27 +1376,167 @@ def _get_json(url: str, client: Any | None, headers: dict[str, str] | None = Non
     return response.json()
 
 
+def _receipt_version(value: str | None) -> str | None:
+    """Untrusted metadata may select a release, but must never inject diagnostics."""
+    if value is None or not re.fullmatch(r"[0-9A-Za-z.!+_-]{1,80}", value):
+        return None
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        Version(value)
+    except InvalidVersion:
+        return None
+    return value
+
+
+class _DiscoveryResponse:
+    """Observe existing JSON parsing without copying any response content."""
+
+    def __init__(self, response: Any, views: list[DiscoveryView]) -> None:
+        self.response = response
+        self.views = views
+
+    @property
+    def status_code(self) -> int:
+        return self.response.status_code
+
+    def raise_for_status(self) -> Any:
+        return self.response.raise_for_status()
+
+    def json(self) -> Any:
+        try:
+            payload = self.response.json()
+        except Exception:
+            self.views[-1] = replace(self.views[-1], outcome="parse-error")
+            raise
+        self.views[-1] = replace(
+            self.views[-1], named_version=_receipt_version(_named_pypi_version(payload))
+        )
+        return payload
+
+
+class _DiscoveryClient:
+    """A scoped observer, not another transport/retry layer.
+
+    Both existing JSON readers use this adapter for this one discovery call.
+    No raw URL, exception, header or response body enters its receipts.
+    """
+
+    def __init__(self, client: Any | None) -> None:
+        self.client = client
+        self.views: list[DiscoveryView] = []
+
+    def get(self, url: str, **kwargs: Any) -> _DiscoveryResponse:
+        import httpx
+
+        view: Literal["project-json", "simple-json", "release-json"] = (
+            "project-json"
+            if url == PYPI_JSON_URL
+            else "simple-json" if url == PYPI_SIMPLE_URL else "release-json"
+        )
+        start = time.monotonic()
+        try:
+            response = (httpx.get if self.client is None else self.client.get)(url, **kwargs)
+        except Exception:
+            self.views.append(
+                DiscoveryView(
+                    view, "transport-error", elapsed_ms=int((time.monotonic() - start) * 1000)
+                )
+            )
+            raise
+        status = response.status_code
+        self.views.append(
+            DiscoveryView(
+                view,
+                "ok" if 200 <= status < 300 else "http-error",
+                status,
+                int((time.monotonic() - start) * 1000),
+            )
+        )
+        return _DiscoveryResponse(response, self.views)
+
+
+def _discovery_provenance(
+    observer: _DiscoveryClient,
+    *,
+    payload: Any = None,
+    ready: str | None = None,
+    named: str | None = None,
+    answered: bool = False,
+    fallback: Literal[
+        "none", "project-unavailable", "simple-unavailable", "release-unavailable"
+    ] = "none",
+) -> DiscoveryProvenance:
+    views = list(observer.views)
+    for view in ("project-json", "simple-json", "release-json"):
+        if not any(item.view == view for item in views):
+            views.append(DiscoveryView(view, "skipped"))
+    filename = None
+    if ready is not None and isinstance(payload, dict):
+        files = payload.get("urls")
+        releases = payload.get("releases")
+        if not _downloadable_wheel(files, ready) and isinstance(releases, dict):
+            files = releases.get(ready)
+        if isinstance(files, list):
+            for entry in files:
+                if _installer_wheel(entry, ready):
+                    candidate = entry.get("filename")
+                    # The Mac acceptance predicate intentionally predates strict
+                    # filename parsing. Diagnostics must still exclude controls
+                    # and cap untrusted display bytes without changing that gate.
+                    if isinstance(candidate, str) and re.fullmatch(
+                        r"[A-Za-z0-9_.+-]{1,255}", candidate
+                    ):
+                        from packaging.utils import (
+                            InvalidWheelFilename,
+                            parse_wheel_filename,
+                        )
+
+                        try:
+                            name, wheel_version, _, _ = parse_wheel_filename(candidate)
+                        except InvalidWheelFilename:
+                            continue
+                        if str(name) == "local-operator" and str(wheel_version) == ready:
+                            filename = candidate
+                            break
+    return DiscoveryProvenance(
+        source="live" if answered else "unavailable",
+        live_attempted=True,
+        selected_view=(
+            (
+                "release-json"
+                if views[-1].view == "release-json" and views[-1].outcome == "ok"
+                else (
+                    "project-releases"
+                    if isinstance(payload, dict) and named != _named_pypi_version(payload)
+                    else "project-json"
+                )
+            )
+            if answered
+            else None
+        ),
+        selected_version=_receipt_version(ready),
+        named_version=_receipt_version(named),
+        wheel_policy="macos-universal2" if _HOST_IS_MACOS else "host-compatible",
+        readiness="ready" if ready is not None else "pending" if answered else "unavailable",
+        wheel_filename=filename,
+        fallback=fallback,
+        views=tuple(views),
+    )
+
+
 def _fetch_pypi_read(*, client: Any | None = None) -> _PypiRead:
     """One live read: ready version, or an answered-but-not-ready refusal.
 
-    THE PROJECT DOCUMENT ALONE LAGS A RELEASE (2026-11-17, fix/update-live-index).
-    ``/pypi/local-operator/json`` is served by PyPI's Fastly edge with
-    ``cache-control: max-age=900``; right after a publish an edge can keep the
-    previous object for minutes. Reproduced twice that day on two hosts:
-    ~1 min after 0.106.6 went live ``lop update`` said 0.106.5 was latest, and
-    ~4 min after 0.106.7 ``lop update --check`` said 0.106.6, while the same URL
-    fetched elsewhere already named the new release. Measured the same day, a
-    client CANNOT bust that object: ``Cache-Control: no-cache`` and
-    ``max-age=0`` request headers and a random query string all still came back
-    ``x-cache: ...HIT`` with the same ETag. So the answer is a cross-check of
-    independently cached sources, taking the newest that is proven ready:
+    Preserve the existing request graph and source priority: the project
+    document's ``info.version`` can be raised to a newer final, non-yanked
+    ``releases`` key. The JSON simple index then contributes a newer candidate
+    only after its exact-version document confirms it. A failed project read
+    still returns before probing simple; receipts explicitly show that skip.
 
-    1. the project document — ``info.version``, raised to its newest final,
-       non-yanked ``releases`` key when those two disagree;
-    2. the JSON simple index (:data:`PYPI_SIMPLE_URL`, a separate edge object,
-       and the page uv resolves against); a newer final version there is
-       confirmed through ITS per-version document, an object no client has
-       asked the edge for yet, so it cannot be a stale copy of the release.
+    Different views can disagree around publication. The observations below
+    identify those views and their outcomes; they do not prove global freshness,
+    a particular CDN/cache cause, or what an earlier installed build observed.
 
     The simple-index probe is best effort: unreachable, malformed, or naming a
     version whose own document is not served (or names something else) leaves
@@ -1361,13 +1544,19 @@ def _fetch_pypi_read(*, client: Any | None = None) -> _PypiRead:
     unchanged: a newer version with no installer wheel yet is the same
     "still publishing" refusal (``answered`` with ``named_version``).
     """
+    observer = _DiscoveryClient(client)
     try:
-        payload = _get_json(PYPI_JSON_URL, client)
+        payload = _get_json(PYPI_JSON_URL, observer)
     except Exception:
-        return _PypiRead(version=None)
+        return _PypiRead(
+            version=None, provenance=_discovery_provenance(observer, fallback="project-unavailable")
+        )
     named = _named_pypi_version(payload)
     if named is None:
-        return _PypiRead(version=None)
+        observer.views[-1] = replace(observer.views[-1], outcome="parse-error")
+        return _PypiRead(
+            version=None, provenance=_discovery_provenance(observer, fallback="project-unavailable")
+        )
     ready = _ready_pypi_version(payload)
     listed = _newest_listed_release(payload)
     named_final = _final_release(named)
@@ -1377,27 +1566,47 @@ def _fetch_pypi_read(*, client: Any | None = None) -> _PypiRead:
         if _downloadable_wheel(files, listed):
             named, ready = listed, listed
 
+    fallback: Literal[
+        "none", "project-unavailable", "simple-unavailable", "release-unavailable"
+    ] = "none"
     try:
-        simple = _newest_simple_release(
-            _get_json(PYPI_SIMPLE_URL, client, headers={"Accept": _SIMPLE_JSON_ACCEPT})
+        simple_payload = _get_json(
+            PYPI_SIMPLE_URL, observer, headers={"Accept": _SIMPLE_JSON_ACCEPT}
         )
+        simple = _newest_simple_release(simple_payload)
+        observer.views[-1] = replace(observer.views[-1], named_version=_receipt_version(simple))
+        if not isinstance(simple_payload, dict) or not isinstance(
+            simple_payload.get("files"), list
+        ):
+            observer.views[-1] = replace(observer.views[-1], outcome="parse-error")
+            fallback = "simple-unavailable"
     except Exception:
         simple = None
+        fallback = "simple-unavailable"
     baseline = _final_release(named)
     if simple is not None and (baseline is None or _final_release(simple) > baseline):
-        document, _why = _pypi_release_document(simple, client=client)
+        document, _why = _pypi_release_document(simple, client=observer)
         if document is not None:
-            logger.info(
-                "PyPI project JSON names %s but the simple index and %s's own document "
-                "name %s; using the newer (CDN lag right after publish)",
-                named,
-                simple,
-                simple,
-            )
+            selected = _ready_pypi_version(document)
             return _PypiRead(
-                version=_ready_pypi_version(document), answered=True, named_version=simple
+                version=selected,
+                answered=True,
+                named_version=simple,
+                provenance=_discovery_provenance(
+                    observer, payload=document, ready=selected, named=simple, answered=True
+                ),
             )
-    return _PypiRead(version=ready, answered=True, named_version=named)
+        fallback = "release-unavailable"
+        if observer.views[-1].outcome == "ok":
+            observer.views[-1] = replace(observer.views[-1], outcome="mismatch")
+    return _PypiRead(
+        version=ready,
+        answered=True,
+        named_version=named,
+        provenance=_discovery_provenance(
+            observer, payload=payload, ready=ready, named=named, answered=True, fallback=fallback
+        ),
+    )
 
 
 def _fetch_pypi_version(*, client: Any | None = None) -> str | None:
@@ -1440,10 +1649,24 @@ def check_latest(
 
     latest: str | None
     pending: str | None = None
+    # Cache age is context, never a freshness guarantee. Infinite ages include
+    # missing/corrupt/future-dated stores and are represented as unknown.
+    import math
+
+    provenance = DiscoveryProvenance(
+        forced=force,
+        cache_age_seconds=int(age) if math.isfinite(age) else None,
+        source="cache-ttl",
+        selected_version=_receipt_version(cached),
+        readiness="cached-ready",
+    )
     if cached is not None and age < TTL_S and not force:
         latest = cached
     else:
         read = _fetch_pypi_read(client=client)
+        provenance = replace(
+            read.provenance, forced=force, cache_age_seconds=provenance.cache_age_seconds
+        )
         if read.version is not None:
             latest = read.version
             _write_cache(path, {"version": read.version, "ready": True})
@@ -1462,12 +1685,19 @@ def check_latest(
                 pass
         else:
             latest = cached
+            provenance = replace(
+                provenance,
+                source="cache-fallback" if cached is not None else "unavailable",
+                selected_version=_receipt_version(cached),
+                readiness="cached-ready" if cached is not None else "unavailable",
+            )
 
     return VersionCheck(
         installed=installed,
         latest=latest,
         behind=is_behind(installed, latest),
         pending_version=pending,
+        provenance=provenance,
     )
 
 
@@ -3139,7 +3369,10 @@ def _fresh_publication(target: str, mode: str) -> PublicationEvidence | None:
 
 
 _ARTIFACT_MAX_BYTES = 128 * 1024 * 1024
-_ARTIFACT_DOWNLOAD_S = 30.0
+# A 19.2 MiB macOS wheel took ~65s from PyPI on the affected connection.
+# Leave room for slow, progressing transfers within the desktop's 15-minute
+# install budget; the separate 5s read timeout still cuts off stalled reads.
+_ARTIFACT_DOWNLOAD_S = 240.0
 
 
 def _candidate_artifact(generation: Path, built: PublicationEvidence) -> Path:
@@ -3671,24 +3904,20 @@ def flip_pointer(generation: Path) -> None:
         raise UpdateError(f"refusing to point current at a missing generation: {generation}")
     pointer = pointer_path()
     pointer.parent.mkdir(parents=True, exist_ok=True)
-    staged = pointer.with_name(f"{pointer.name}.tmp-{os.getpid()}")
-    try:
-        staged.unlink(missing_ok=True)
-        # ``target_is_directory=True`` is a NO-OP on POSIX (the parameter is
-        # accepted and ignored there) and decides the link's TYPE on Windows,
-        # where a symlink is created as a file link by default and a file link
-        # to a directory is not a directory: every read through it fails. The
-        # target is a generation root, so the flag is not optional there. It
-        # does not make the call privilege-free — see
-        # :func:`generation_layout_supported` — which is why the flip below is
-        # only reached on a platform where the link can be made at all.
-        os.symlink(generation, staged, target_is_directory=True)
-        os.rename(staged, pointer)
-    finally:
-        try:
-            staged.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover — already renamed, or unreadable
-            pass
+    # ``target_is_directory=True`` is a NO-OP on POSIX (the parameter is
+    # accepted and ignored there) and decides the link's TYPE on Windows,
+    # where a symlink is created as a file link by default and a file link
+    # to a directory is not a directory: every read through it fails. The
+    # target is a generation root, so the flag is not optional there. It
+    # does not make the call privilege-free — see
+    # :func:`generation_layout_supported` — which is why the flip below is
+    # only reached on a platform where the link can be made at all.
+    #
+    # The staging link is ``current.tmp-<pid>.<thread>.<hex>``: per write, so two
+    # threads flipping at once never share it, and still the ``current.tmp-*``
+    # shape :func:`_sweep_staging_links` reclaims after a kill -9. The writer
+    # removes it itself on any failure.
+    atomic_symlink(pointer, generation, target_is_directory=True, marker="tmp")
 
 
 def _write_executable(path: Path, text: str) -> bool:
@@ -4173,10 +4402,7 @@ def _atomic_symlink(link: Path, target: Path) -> bool:
         link.parent.mkdir(parents=True, exist_ok=True)
         if link.is_symlink() and os.readlink(link) == str(target):
             return True
-        staged = link.with_name(f"{link.name}.tmp-{os.getpid()}")
-        staged.unlink(missing_ok=True)
-        os.symlink(target, staged)
-        os.rename(staged, link)
+        atomic_symlink(link, target, marker="tmp")
         return True
     except OSError:
         logger.debug("could not point %s at %s", link, target, exc_info=True)
@@ -4313,20 +4539,14 @@ def _rebind_scripts(install_root: Path, source_root: Path) -> tuple[list[Path], 
         patched = _repoint_paths(patched, source_root, install_root)
         if patched == data:
             continue
-        staged = entry.with_name(f"{entry.name}.rebind-{os.getpid()}")
         try:
             mode = entry.stat().st_mode
-            staged.write_bytes(patched)
-            os.chmod(staged, mode & 0o7777)
-            os.rename(staged, entry)
+            atomic_write_bytes(entry, patched, mode=mode & 0o7777, marker="rebind")
         except OSError:
-            # The temp goes with the failure: ``bin/`` is meant to be a closed
-            # set, and a ``.rebind-<pid>`` left inside a generation is litter in
-            # the one directory a future reader globs (review round 2, R2-5).
-            try:
-                staged.unlink(missing_ok=True)
-            except OSError:  # pragma: no cover — nothing further to do about it
-                pass
+            # The temp goes with the failure (the writer removes it): ``bin/`` is
+            # meant to be a closed set, and a ``.rebind-<token>`` left inside a
+            # generation is litter in the one directory a future reader globs
+            # (review round 2, R2-5).
             logger.warning("could not rebind %s to %s", entry, install_root, exc_info=True)
             failed.append(entry)
             continue
@@ -4429,9 +4649,104 @@ def _console_script_names(install_root: Path) -> tuple[str, ...]:
         return ()
 
 
-def _run_installer_env(argv: list[str], env: dict[str, str]) -> int:
+def _run_installer_env(
+    argv: list[str],
+    env: dict[str, str],
+    *,
+    on_output: Callable[[str], None] | None = None,
+) -> int:
     """Run one installer argv with ``env``, returning its exit status."""
-    return install_transaction.run_installer(argv, env=env)
+    return install_transaction.run_installer(argv, env=env, on_output=on_output)
+
+
+def _format_health_failure(report: Any) -> str:
+    """Render concise diagnostic details from an ``InstallHealthReport``."""
+    parts: list[str] = []
+    dep_issues = tuple(getattr(report, "dependency_issues", ()) or ())
+    if dep_issues:
+        shown = "; ".join(dep_issues[:5])
+        extra = f" (+{len(dep_issues) - 5} more)" if len(dep_issues) > 5 else ""
+        parts.append(f"dependencies: {shown}{extra}")
+    runtime_error = str(getattr(report, "runtime_error", "") or "").strip()
+    if runtime_error:
+        parts.append(runtime_error)
+    if parts:
+        return "; ".join(parts)
+    summary_fn = getattr(report, "summary", None)
+    return str(summary_fn()) if callable(summary_fn) else "install health check failed"
+
+
+def _verify_candidate_runtime(generation: Path) -> None:
+    """Verify a candidate generation's dependencies and runtime health before promotion.
+
+    Executes inside the candidate venv's own interpreter (PEP 508 markers,
+    ``local_operator`` import, and in-process ASGI ``GET /health``) so broken
+    transitive resolutions such as ``opentelemetry-api 1.46.0`` + FastAPI are
+    blocked before ``current`` ever moves.
+    """
+    from local_operator import install_health
+
+    report = install_health.verify_install_root(_generation_install_root(generation))
+    if report.ok:
+        return
+    details = _format_health_failure(report)
+    raise UpdateError(
+        f"candidate runtime verification failed ({details}); "
+        "nothing was promoted — run `lop install repair` or `lop install rollback`"
+    )
+
+
+def _verify_in_place_install(root: Path) -> Any:
+    """Verify an in-place install root after mutation; isolated for tests."""
+    from local_operator import install_health
+
+    return install_health.verify_install_root(root)
+
+
+def _reset_candidate_install_tree(generation: Path) -> None:
+    """Wipe a candidate's built venv and shims while keeping attempt & wheel intact."""
+    _remove_tree(generation / "tools")
+    _remove_tree(generation / _interpreter_dir())
+
+
+def _generation_uv_argv(
+    *,
+    source: str | Path | None,
+    version: str,
+    artifact: Path | None,
+    rescue: bool = False,
+) -> list[str]:
+    """Assemble the uv tool install argv for a generation attempt."""
+    if rescue:
+        argv, _ = rescue_installer_invocation(
+            InstallKind.UV_TOOL,
+            version=version if source is None and artifact is None else "",
+        )
+    else:
+        argv = installer_argv(
+            InstallKind.UV_TOOL,
+            version=version if source is None else "",
+        )
+    if artifact is not None:
+        return [*argv[:-1], "--from", str(artifact), DISTRIBUTION_NAME]
+    if source is not None:
+        return [*argv[:-1], "--from", str(source), argv[-1]]
+    return argv
+
+
+def _installer_failure_detail(code: int, output: str) -> str:
+    """Format an installer exit failure with any captured dependency diagnostic."""
+    from local_operator import install_health
+
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    tail = " | ".join(lines[-3:])[:300] if lines else ""
+    dep_tag = (
+        " (dependency conflict)" if install_health.looks_like_dependency_failure(output) else ""
+    )
+    base = f"installer exited {code}{dep_tag}"
+    if tail:
+        base = f"{base}: {tail}"
+    return f"{base}; run `lop install repair` or `lop install rollback`"
 
 
 def install_into_generation(
@@ -4445,6 +4760,7 @@ def install_into_generation(
     note: str = "",
     target_mode: Literal["latest", "exact", "source"] = "exact",
     team_signing_prompt: bool = False,
+    fresh: bool = False,
 ) -> Path:
     """Install ONE build into its own generation and point ``current`` at it.
 
@@ -4511,9 +4827,10 @@ def install_into_generation(
     # the gate (or by anything that replaces it) is still reported as publish.
     _reach("publish")
     built = _fresh_publication(version, mode)
-    reused = _reuse_exact_current(built)
-    if reused is not None:
-        return reused
+    if not fresh:
+        reused = _reuse_exact_current(built)
+        if reused is not None:
+            return reused
     # Everything from here to the installer's exit is preparation: reserve the
     # tree, persist the recovery operation, assemble the argv. A failure here
     # is an environment failure, not a failed install — nothing ran yet.
@@ -4536,19 +4853,71 @@ def install_into_generation(
     except install_transaction.InstallTransactionError as exc:
         _discard_candidate(generation, nonce)
         raise UpdateError(f"could not persist update recovery: {exc}") from exc
-    # The pin and --refresh-package are PyPI-index defences, so they ride the
-    # PyPI shape only: a source install resolves the tree it was handed.
-    argv = installer_argv(InstallKind.UV_TOOL, version=version if source is None else "")
-    if source is not None:
-        # ``--from <dir> local-operator`` is the invocation that gets uv to
-        # resolve the project under ``dir`` and read its name from the tree.
-        argv = [*argv[:-1], "--from", str(source), argv[-1]]
+    artifact: Path | None = None
+    env = _generation_env(generation)
+    # When ``fresh=True`` (e.g. ``lop install repair``), go straight to the
+    # no-cache full-refresh flags; otherwise try the standard cached invocation
+    # first and allow ONE bounded rescue retry on exit failure or failed
+    # runtime/dependency verification.
+    attempt_modes = (True,) if fresh else (False, True)
+    code = 0
+    last_output = ""
     try:
         if built is not None:
             artifact = _download_candidate_artifact(generation, built)
-            argv = [*argv[:-1], "--from", str(artifact), DISTRIBUTION_NAME]
         _reach("install")
-        code = (runner or _run_installer_env)(argv, _generation_env(generation))
+        for idx, is_rescue in enumerate(attempt_modes):
+            if idx > 0:
+                _reset_candidate_install_tree(generation)
+                logger.warning(
+                    "candidate install attempt %d failed; retrying once with "
+                    "--reinstall --refresh --no-cache",
+                    idx,
+                )
+            attempt_argv = _generation_uv_argv(
+                source=source,
+                version=version,
+                artifact=artifact,
+                rescue=is_rescue,
+            )
+            captured_chunks: list[str] = []
+            if runner is not None:
+                code = runner(attempt_argv, env)
+            else:
+                code = _run_installer_env(attempt_argv, env, on_output=captured_chunks.append)
+            last_output = "".join(captured_chunks)
+            if code != 0:
+                # Preserve visibility of captured installer diagnostics on failure
+                # instead of silently discarding them behind the bounded summary.
+                if last_output.strip():
+                    print(
+                        last_output,
+                        file=sys.stderr,
+                        end="" if last_output.endswith("\n") else "\n",
+                    )
+                if idx + 1 < len(attempt_modes):
+                    continue
+                raise UpdateError(_installer_failure_detail(code, last_output))
+            if version:
+                found = _distribution_at(_generation_install_root(generation))
+                found_version = (
+                    found.version if found is not None else "no local-operator distribution"
+                )
+                if found_version != version:
+                    if idx + 1 < len(attempt_modes):
+                        continue
+                    raise UpdateError(
+                        f"refusing to make it current: the built tree carries "
+                        f"{found_version}, not the {version} this update resolved — "
+                        "nothing was made current"
+                    )
+            try:
+                _verify_candidate_runtime(generation)
+            except UpdateError:
+                if idx + 1 < len(attempt_modes):
+                    continue
+                raise
+            break
     except OSError as exc:
         # A missing ``uv``, an unwritable generations dir: the caller gets one
         # refusal sentence, not a traceback out of a spawn it did not make.
@@ -4773,7 +5142,7 @@ def clone_into_generation(
 def _sweep_staging_links(moment: float) -> list[Path]:
     """Remove ``current.tmp-*`` leaves an interrupted flip left in the stable root.
 
-    ``flip_pointer`` unlinks its own staging name in a ``finally``, which covers
+    ``flip_pointer``'s writer unlinks its own staging name on failure, which covers
     every failure INSIDE that call but not a ``kill -9`` between ``os.symlink``
     and ``os.rename``. Nothing else reclaims one: ``prune_generations`` walks
     ``generations/``, and the stable root is the one directory whose contents are
@@ -5510,6 +5879,7 @@ def _boot_records_under(config_root: Path) -> _NamespaceRead:
 #: ``control._stop_marker_payload`` records this process's argv0 beside it, so the
 #: artifact still answers "which process" as well as "what did it do".
 ACTOR_PRUNE = "lop install prune"
+ACTOR_REPAIR = "lop install repair"
 ACTOR_UPGRADE = "lop update"
 
 #: The mechanism tokens those markers carry.
@@ -7247,6 +7617,433 @@ def install_status_command() -> int:
     return 0
 
 
+def _running_in_generation_layout() -> bool:
+    """Return True when this interpreter's ``sys.prefix`` lives inside the generation layout."""
+    prefix = Path(sys.prefix)
+    if generation_containing(prefix) is not None:
+        return True
+    try:
+        resolved = prefix.resolve()
+    except OSError:
+        resolved = prefix
+    if generation_containing(resolved) is not None:
+        return True
+    pointer = pointer_path()
+    return prefix == pointer or pointer in prefix.parents
+
+
+def _target_install_root_for_check() -> tuple[Path | None, str | None]:
+    """Return ``(install_root, problem)`` for ``lop install check`` / ``repair``.
+
+    Only resolves the generation ``current`` pointer when this process itself
+    runs from the generation layout (or when the ``LOP_INSTALL_ROOT`` test
+    override is explicitly set). Non-generation installs (``pip``, ``pipx``,
+    unmigrated ``uv tool`` venvs, editable ``.venv``) always check their own
+    ``sys.prefix`` so an unrelated ``~/.local/share/lop/current`` cannot mask
+    or hijack their health check or repair.
+    """
+    override = os.environ.get("LOP_INSTALL_ROOT", "")
+    if override:
+        return Path(override), None
+    if not _running_in_generation_layout():
+        return Path(sys.prefix), None
+    root = current_install_root()
+    if root is not None:
+        return root, None
+    pointer = pointer_path()
+    has_generations = generations_dir().is_dir() and any(generations_dir().iterdir())
+    if pointer.is_symlink():
+        return None, f"current pointer {pointer} is dangling"
+    if has_generations:
+        return None, f"current pointer {pointer} is missing"
+    return Path(sys.prefix), None
+
+
+def _server_health_line(report: Any) -> str:
+    """Extract a concise ``server /health:`` value from an ``InstallHealthReport``."""
+    for item in getattr(report, "checks", ()) or ():
+        text = str(item)
+        if text.startswith("server /health:"):
+            return text.split(":", 1)[1].strip()
+    runtime_error = str(getattr(report, "runtime_error", "") or "").strip()
+    if runtime_error:
+        return f"failed ({runtime_error})"
+    return "skipped"
+
+
+def _print_health_report(report: Any) -> None:
+    """Render an ``InstallHealthReport`` in the ``lop install`` field layout."""
+    print(_field("status:", "healthy" if report.ok else "unhealthy"))
+    print(_field("install root:", str(report.install_root)))
+    print(_field("version:", report.version or "(unknown)"))
+    dep_issues = tuple(report.dependency_issues)
+    if dep_issues:
+        print(_field("dependencies:", f"{len(dep_issues)} issue(s)"))
+        for issue in dep_issues:
+            print(f"  - {issue}")
+    else:
+        print(_field("dependencies:", "ok"))
+    print(_field("server /health:", _server_health_line(report)))
+    if report.runtime_error:
+        print(_field("runtime error:", report.runtime_error))
+
+
+def install_check_command() -> int:
+    """``lop install check``: verify dependency consistency and server ``/health``."""
+    from local_operator import install_health
+
+    target_root, pointer_problem = _target_install_root_for_check()
+    if target_root is None:
+        print(_field("status:", "unhealthy"))
+        print(_field("pointer:", pointer_problem or "unresolved"))
+        print("run `lop install rollback` or `lop install repair` to restore a working runtime")
+        return 1
+    report = install_health.verify_install_root(target_root)
+    _print_health_report(report)
+    if report.ok:
+        return 0
+    if (
+        _running_in_generation_layout() or os.environ.get("LOP_INSTALL_ROOT")
+    ) and generations_dir().is_dir():
+        print("run `lop install repair` or `lop install rollback` to restore a working runtime")
+    else:
+        print("run `lop install repair` to reinstall dependencies cleanly")
+    return 1
+
+
+def _validate_rollback_target_name(name: str) -> Path:
+    """Validate an explicit generation name; refuse traversal or unfinished attempts."""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or (os.altsep and os.altsep in name)
+        or Path(name).name != name
+    ):
+        raise UpdateError(
+            f"invalid generation name {name!r}: must be a directory name directly under "
+            f"{generations_dir()}"
+        )
+    gen_dir = generations_dir().resolve()
+    candidate = generations_dir() / name
+    if candidate.is_symlink():
+        raise UpdateError(f"refusing symlink generation {name!r}")
+    if not candidate.is_dir():
+        raise UpdateError(f"generation {name!r} does not exist under {generations_dir()}")
+    if candidate.resolve().parent != gen_dir:
+        raise UpdateError(f"generation {name!r} escapes {generations_dir()}")
+    if (candidate / install_transaction.ATTEMPT_NAME).exists():
+        raise UpdateError(
+            f"generation {name!r} is an unfinished install attempt and cannot be rolled back to"
+        )
+    return candidate
+
+
+def _select_healthy_rollback_generation(explicit: str | None = None) -> tuple[Path, Any]:
+    """Find a verified-healthy rollback target generation, or raise ``UpdateError``."""
+    from local_operator import install_health
+
+    current = current_generation()
+    current_resolved = current.resolve() if current is not None else None
+    if explicit is not None:
+        candidate = _validate_rollback_target_name(explicit)
+        if current_resolved is not None and candidate.resolve() == current_resolved:
+            raise UpdateError(f"generation {candidate.name} is already current")
+        install_root = _generation_install_root(candidate)
+        report = install_health.verify_install_root(install_root)
+        if not report.ok:
+            raise UpdateError(
+                f"refusing rollback to unhealthy generation {candidate.name}: "
+                f"{_format_health_failure(report)}"
+            )
+        return candidate, report
+
+    if not generations_dir().is_dir():
+        raise UpdateError("no install generations on this machine")
+    candidates = sorted(
+        (
+            entry
+            for entry in generations_dir().iterdir()
+            if entry.is_dir() and not entry.is_symlink()
+        ),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    skipped_unfinished = 0
+    skipped_unhealthy = 0
+    for candidate in candidates:
+        if current_resolved is not None and candidate.resolve() == current_resolved:
+            continue
+        if (candidate / install_transaction.ATTEMPT_NAME).exists():
+            skipped_unfinished += 1
+            continue
+        install_root = _generation_install_root(candidate)
+        if not install_root.is_dir():
+            skipped_unhealthy += 1
+            continue
+        report = install_health.verify_install_root(install_root)
+        if report.ok:
+            return candidate, report
+        skipped_unhealthy += 1
+
+    reasons: list[str] = []
+    if skipped_unhealthy:
+        reasons.append(f"{skipped_unhealthy} unhealthy")
+    if skipped_unfinished:
+        reasons.append(f"{skipped_unfinished} unfinished")
+    suffix = f" (skipped {', '.join(reasons)})" if reasons else ""
+    raise UpdateError(f"no healthy previous generation found to roll back to{suffix}")
+
+
+def _rollback_to_healthy_generation(
+    *,
+    explicit: str | None = None,
+    operation: str = "rollback generation",
+) -> tuple[Path | None, str, Path, Any]:
+    """Atomically switch ``current`` to a verified-healthy generation under lock.
+
+    Probes candidate generations OUTSIDE ``install.lock`` so slow subprocess
+    health checks (up to 30 s per candidate) cannot starve other install
+    transactions, then acquires the lock and re-verifies structural validity
+    and baseline ``current`` before flipping. Never deletes any generation.
+    Returns ``(old_generation, old_version, target_generation,
+    target_health_report)``.
+    """
+    baseline_current = current_generation()
+    baseline_resolved = baseline_current.resolve() if baseline_current is not None else None
+    target, report = _select_healthy_rollback_generation(explicit=explicit)
+
+    with install_transaction.transaction(stable_root(), operation=operation):
+        old = current_generation()
+        old_resolved = old.resolve() if old is not None else None
+        if old_resolved != baseline_resolved:
+            raise UpdateError(
+                "current generation changed while probing rollback candidates; "
+                "retry `lop install rollback`"
+            )
+        gen_dir = generations_dir().resolve()
+        if target.is_symlink() or not target.is_dir():
+            raise UpdateError(
+                f"rollback target {target.name} is no longer available; "
+                "retry `lop install rollback`"
+            )
+        if target.resolve().parent != gen_dir:
+            raise UpdateError(f"generation {target.name!r} escapes {generations_dir()}")
+        if (target / install_transaction.ATTEMPT_NAME).exists():
+            raise UpdateError(
+                f"rollback target {target.name} is an unfinished install attempt; "
+                "retry `lop install rollback`"
+            )
+        if not _generation_install_root(target).is_dir():
+            raise UpdateError(
+                f"rollback target {target.name} install tree disappeared concurrently; "
+                "retry `lop install rollback`"
+            )
+        if old_resolved is not None and target.resolve() == old_resolved:
+            raise UpdateError(f"generation {target.name} is already current")
+
+        old_version = generation_version(old)
+        try:
+            flip_pointer(target)
+        except OSError as exc:
+            raise UpdateError(f"could not point current at {target.name}: {exc}") from exc
+        _written, not_written = write_stable_launchers(target)
+        if not_written:
+            logger.warning(
+                "could not write %s; that launcher still names the previous layout",
+                ", ".join(str(path) for path in not_written),
+            )
+        ensure_daemon_image(target)
+        return old, old_version, target, report
+
+
+def install_rollback_command(*, generation: str | None = None, services: bool = True) -> int:
+    """``lop install rollback [GENERATION]``: switch ``current`` to a healthy generation."""
+    if not generation_layout_supported():
+        print(generation_layout_refusal(), file=sys.stderr)
+        return 1
+    if not generations_dir().is_dir():
+        print(
+            "no install generations on this machine — rollback requires the generation layout",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        old, old_version, target, report = _rollback_to_healthy_generation(
+            explicit=generation,
+            operation="rollback generation",
+        )
+    except (UpdateError, install_transaction.InstallTransactionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    restored_version = report.version or generation_version(target) or "unknown"
+    previous_label = f"{old.name} ({old_version or 'unknown'})" if old is not None else "(none)"
+    print(_field("status:", "rolled back"))
+    print(_field("previous:", previous_label))
+    print(_field("restored:", f"{target.name} ({restored_version})"))
+    print(_field("pointer:", f"{pointer_path()} -> {target}"))
+    if services:
+        _run_services_tail(services=True)
+    return 0
+
+
+def _repair_target_version() -> str:
+    """Choose the PyPI version to rebuild cleanly for ``lop install repair``."""
+    current = (
+        (generation_version(current_generation()) or installed_version())
+        if _running_in_generation_layout()
+        else installed_version()
+    )
+    try:
+        latest = _fetch_pypi_version()
+    except Exception:  # noqa: BLE001 — offline/flaky PyPI falls back cleanly
+        latest = None
+    if latest and current:
+        return latest if is_behind(current, latest) else current
+    return latest or current
+
+
+def install_repair_command(*, force: bool = False, services: bool = True) -> int:
+    """``lop install repair``: rebuild a broken install or roll back to a healthy one."""
+    from local_operator import install_health
+
+    detected = install_kind()
+    if detected is InstallKind.EDITABLE:
+        print(
+            "this interpreter is an editable repo checkout (.venv), not an installed "
+            "distribution; rebuild it with:\n"
+            '  uv pip install -e ".[all,dev]" --python .venv/bin/python',
+            file=sys.stderr,
+        )
+        return 1
+    if detected is InstallKind.UNKNOWN:
+        print(unknown_refusal(), file=sys.stderr)
+        return 1
+
+    target_root, _pointer_problem = _target_install_root_for_check()
+    if not force and target_root is not None:
+        report = install_health.verify_install_root(target_root)
+        if report.ok:
+            _print_health_report(report)
+            print("install is already healthy (pass --force to rebuild anyway)")
+            return 0
+
+    if detected is InstallKind.UV_TOOL and generation_layout_supported():
+        target_version = _repair_target_version()
+        try:
+            promoted = install_into_generation(
+                None,
+                version=target_version,
+                target_mode="exact" if target_version else "latest",
+                fresh=True,
+            )
+        except UpdateError as rebuild_exc:
+            print(f"fresh generation rebuild failed: {rebuild_exc}", file=sys.stderr)
+            try:
+                old, old_version, restored, report = _rollback_to_healthy_generation(
+                    explicit=None,
+                    operation="repair fallback rollback",
+                )
+            except UpdateError as rollback_exc:
+                print(
+                    f"automatic rollback also unavailable: {rollback_exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            restored_version = report.version or generation_version(restored) or "unknown"
+            previous_label = (
+                f"{old.name} ({old_version or 'unknown'})" if old is not None else "(none)"
+            )
+            print(_field("status:", "rolled back (fresh rebuild failed)"))
+            print(_field("previous:", previous_label))
+            print(_field("restored:", f"{restored.name} ({restored_version})"))
+            print(_field("pointer:", f"{pointer_path()} -> {restored}"))
+            if services:
+                _run_services_tail(services=True)
+            return 0
+
+        repaired_version = generation_version(promoted) or target_version or "unknown"
+        print(_field("status:", "repaired"))
+        print(_field("generation:", f"{promoted.name} ({repaired_version})"))
+        print(_field("pointer:", f"{pointer_path()} -> {promoted}"))
+        if services:
+            _run_services_tail(services=True)
+        return 0
+
+    # In-place repair for pip, pipx, and non-generation uv-tool installs.
+    # Mirror perform_upgrade's in-place safety contract: retain the install
+    # transaction across the entire mutation, refuse busy fleets via
+    # _admit_install(), stage doomed-runtime attestations before rewriting
+    # site-packages, and withdraw them if repair fails.
+    root = Path(sys.prefix)
+    try:
+        with install_transaction.transaction(stable_root(), operation="in-place repair"):
+            _admit_install()
+            attested = note_doomed_runtimes(
+                root,
+                mechanism=MECHANISM_IN_PLACE_INSTALL,
+                actor=ACTOR_REPAIR,
+            )
+            try:
+                report = _repair_in_place_tree(detected, root, target="")
+            except BaseException:
+                withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
+                raise
+    except (UpdateError, install_transaction.InstallTransactionError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(_field("status:", "repaired"))
+    print(_field("install root:", str(root)))
+    print(_field("version:", report.version or installed_version() or "(unknown)"))
+    if services:
+        _run_services_tail(services=True)
+    return 0
+
+
+def _repair_in_place_tree(
+    detected: InstallKind,
+    root: Path,
+    *,
+    target: str,
+    executable: str | None = None,
+) -> Any:
+    """Run eager no-cache rescue repair (plus pip ``--force-reinstall`` fallback) and verify."""
+    rescue_argv, rescue_image = rescue_installer_invocation(
+        detected,
+        executable=executable,
+        version=target if detected is InstallKind.UV_TOOL else "",
+    )
+    code = _run_installer(rescue_argv, executable=rescue_image)
+    report = _verify_in_place_install(root) if code == 0 else None
+    if code == 0 and report is not None and report.ok:
+        return report
+
+    if detected is InstallKind.PIP:
+        logger.warning(
+            "pip eager repair did not produce a healthy install; retrying once with "
+            "--force-reinstall --no-cache-dir"
+        )
+        force_argv, force_image = rescue_installer_invocation(
+            InstallKind.PIP,
+            executable=executable,
+            version="",
+            force_reinstall=True,
+        )
+        code = _run_installer(force_argv, executable=force_image)
+        report = _verify_in_place_install(root) if code == 0 else None
+        if code == 0 and report is not None and report.ok:
+            return report
+
+    if code != 0:
+        raise UpdateError(f"installer exited {code}; run `lop install repair` to retry")
+    assert report is not None
+    raise UpdateError(
+        f"install health verification failed after repair ({_format_health_failure(report)})"
+    )
+
+
 def installer_invocation(
     kind: InstallKind,
     *,
@@ -7320,6 +8117,57 @@ def installer_invocation(
         argv0, image = procname.spawn_identity(procname.LABEL_INSTALL)
         return [argv0, "-m", "pip", "install", "-U", "local-operator"], executable or image
     raise UpdateError(f"no installer for {kind.value}")
+
+
+def rescue_installer_invocation(
+    kind: InstallKind,
+    *,
+    executable: str | None = None,
+    version: str = "",
+    force_reinstall: bool = False,
+) -> tuple[list[str], str | None]:
+    """``(argv, executable)`` for a full-refresh rescue/repair pass.
+
+    Deliberately separate from :func:`installer_invocation` so normal cached
+    upgrades stay fast and existing argv contract tests remain untouched, while
+    failing or unhealthy installs can force fresh transitive dependency
+    resolution (bypassing ``pip``'s ``only-if-needed`` upgrade strategy and
+    ``uv``'s stale resolver cache).
+    """
+    if kind is InstallKind.UV_TOOL:
+        spec = f"{DISTRIBUTION_NAME}=={version}" if version else DISTRIBUTION_NAME
+        return [
+            "uv",
+            "tool",
+            "install",
+            "--force",
+            "--reinstall",
+            "--refresh",
+            "--no-cache",
+            spec,
+        ], None
+    if kind is InstallKind.PIPX:
+        return ["pipx", "reinstall", DISTRIBUTION_NAME], None
+    if kind is InstallKind.PIP:
+        from local_operator import procname
+
+        argv0, image = procname.spawn_identity(procname.LABEL_INSTALL)
+        spec = f"{DISTRIBUTION_NAME}=={version}" if version else DISTRIBUTION_NAME
+        argv = [
+            argv0,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--upgrade-strategy",
+            "eager",
+            "--no-cache-dir",
+        ]
+        if force_reinstall:
+            argv.append("--force-reinstall")
+        argv.append(spec)
+        return argv, executable or image
+    raise UpdateError(f"no rescue installer for {kind.value}")
 
 
 def installer_argv(
@@ -7828,12 +8676,47 @@ def perform_upgrade(
             # install can still have rewritten part of the tree — is stated in
             # ``withdraw_involuntary_stops``.
             try:
+                root = Path(prefix) if prefix is not None else Path(sys.prefix)
                 code = _run_installer(argv, executable=image)
+                health_report = _verify_in_place_install(root) if code == 0 else None
+                if code != 0 or (health_report is not None and not health_report.ok):
+                    logger.warning(
+                        "in-place upgrade failed or produced an unhealthy install; "
+                        "retrying once with rescue invocation"
+                    )
+                    rescue_argv, rescue_image = rescue_installer_invocation(
+                        detected,
+                        executable=executable,
+                        version=target if detected is InstallKind.UV_TOOL else "",
+                    )
+                    code = _run_installer(rescue_argv, executable=rescue_image)
+                    health_report = _verify_in_place_install(root) if code == 0 else None
+                    if detected is InstallKind.PIP and (
+                        code != 0 or (health_report is not None and not health_report.ok)
+                    ):
+                        logger.warning(
+                            "pip eager rescue did not resolve dependency issues; retrying "
+                            "once with --force-reinstall --no-cache-dir"
+                        )
+                        force_argv, force_image = rescue_installer_invocation(
+                            InstallKind.PIP,
+                            executable=executable,
+                            version="",
+                            force_reinstall=True,
+                        )
+                        code = _run_installer(force_argv, executable=force_image)
+                        health_report = _verify_in_place_install(root) if code == 0 else None
             except BaseException:
                 withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
                 raise
-            if code != 0:
+            if code != 0 or (health_report is not None and not health_report.ok):
                 withdraw_involuntary_stops(attested, mechanism=MECHANISM_IN_PLACE_INSTALL)
+                if code == 0 and health_report is not None and not health_report.ok:
+                    raise UpdateError(
+                        "upgrade finished but install health verification failed "
+                        f"({_format_health_failure(health_report)}); "
+                        "run `lop install repair` to recover"
+                    )
     if code != 0:
         raise UpdateError(f"installer exited {code}")
 
@@ -9333,6 +10216,7 @@ def _refresh_steps() -> tuple[tuple[str, str, Callable[[], launchd.PlistRefresh]
     from local_operator.network import relay as relay_install
     from local_operator.team_bridge.connector import install as connector_install
     from local_operator.tunnels import install as tunnel_install
+    from local_operator.vpn import install as vpn_install
     from local_operator.wakes import install as wakes_install
 
     return (
@@ -9349,6 +10233,11 @@ def _refresh_steps() -> tuple[tuple[str, str, Callable[[], launchd.PlistRefresh]
             "bridge connector",
             "lop team-bridge receiver install",
             connector_install.refresh_plist_if_stale,
+        ),
+        (
+            "vpn supervisor",
+            "lop vpn install",
+            vpn_install.refresh_plist_if_stale,
         ),
         _SECRET_BROKER_STEP,
     )
@@ -9413,6 +10302,12 @@ _LINUX_RESTART_UNITS: tuple[tuple[str, str, str, bool], ...] = (
         "local-operator-bridge-connector.service",
         "lop team-bridge receiver install",
         True,
+    ),
+    (
+        "vpn supervisor",
+        "local-operator-vpn.service",
+        "lop vpn install",
+        False,
     ),
 )
 
@@ -11017,6 +11912,85 @@ def _rolling_receipt(promoted: Path | None, stage: StageReport) -> dict[str, Any
     }
 
 
+def _incomplete_daemons(report: StageReport) -> list[dict[str, str]]:
+    """Every daemon the stage left short of the new build, with its remedy.
+
+    WHY THIS EXISTS (2026-11-25, updater daemon freshness): the closing report
+    could read as a clean success while ``_reconcile_with_processes`` had just
+    proven a supervised daemon still ran a superseded generation. That row is
+    ``pending``, and ``pending`` rows are deliberately left out of
+    ``daemons[]`` — so the frozen line carried no trace of it, ``ok`` was
+    ``true``, and no sentence named what to run.
+
+    THE REMEDY IS THE CENSUS'S, NEVER A SECOND TABLE: a row's own ``reason``
+    when it has one (the reconciliation folds ``services._DAEMON_MODULES``'s
+    sentence in there, a deferral keeps its own); else, for a ``failed`` row
+    ONLY, the census sentence for that display name (``services.daemon_remedy``);
+    else ``""`` — which the human half renders as "see ``lop services status``"
+    (or, for ``unsupervised``, omits: its warning already named the fix).
+    Adding a command list here would let this output disagree with ``lop
+    services status``.
+
+    WHY ONLY ``failed`` (merge gate run 45523620065): the census sentence is
+    the fix for a supervised daemon that did not move. An ``unsupervised``
+    row's refresher already printed its own warning naming the right command
+    (``lop mobile serve``); the census's ``lop mobile restart`` is launchd-only
+    and wrong there, and ``test_update_command_unsupervised_warns`` pins that
+    it never appears. A reasonless ``pending`` row (reconciliation always gives
+    one a reason) is likewise not proven to need that command, so it gets the
+    generic pointer rather than a guess.
+
+    Disclosure only: nothing here restarts, signals or re-reads a daemon.
+    """
+    from local_operator.services import daemon_remedy
+
+    rows: list[dict[str, str]] = []
+    for status in report.daemons:
+        if status.status in ("refreshed", "already"):
+            continue
+        rows.append(
+            {
+                "name": status.name,
+                "status": status.status,
+                "remedy": status.reason
+                or (daemon_remedy(status.name) if status.status == "failed" else ""),
+            }
+        )
+    return rows
+
+
+def _print_incomplete_daemons(rows: Sequence[dict[str, str]]) -> None:
+    """The human half of an incomplete daemon stage: a heading plus one row each.
+
+    On STDERR, not stdout: the frozen report must stay stdout's last line and
+    the existing one-line stdout contracts must not grow a line; stderr is
+    where every other "the install is in, but…" warning of this command goes.
+    Printed nowhere on a fully refreshed run, so that output is byte-identical
+    to the pre-change one.
+    """
+    from local_operator.i18n.keys import cli_update_daemons as _k
+    from local_operator.i18n.text import tr
+
+    # MACHINE TRUTH KEPT, HUMAN REPEAT DROPPED (owner, PR #4562): a reasonless
+    # ``unsupervised`` row stays in ``daemons_incomplete`` with ``remedy: ""`` so
+    # ``daemons_complete`` never claims completeness over it — but its refresher
+    # already printed a warning naming the fix (``lop mobile serve``). A per-daemon
+    # line here would be a THIRD instruction (the generic ``lop services status``
+    # pointer), and the census's ``lop mobile restart`` is launchd-only and wrong.
+    # So the human channel prints no row for it. Other empty-remedy rows (a
+    # reasonless ``failed``/``pending``) had no earlier warning, so they keep the
+    # generic pointer. The heading prints only above a row, so an unsupervised-
+    # only stage shows the warning and nothing extra.
+    printed = [row for row in rows if row["remedy"] or row.get("status") != "unsupervised"]
+    if not printed:
+        return
+    _t = tr("cli.update_daemons")
+    print(_t(_k.incomplete_heading()), file=sys.stderr)
+    for row in printed:
+        remedy = row["remedy"] or _t(_k.remedy_fallback())
+        print(_t(_k.incomplete_row(name=row["name"], remedy=remedy)), file=sys.stderr)
+
+
 def _emit_update_report(
     *,
     install_version: str,
@@ -11069,6 +12043,17 @@ def _emit_update_report(
             "daemons": daemons,
         }
     }
+    incomplete = _incomplete_daemons(report)
+    if incomplete:
+        # ADDITIVE, AND ONLY WHEN TRUE (frozen ``update.report.v1``): ``ok`` keeps
+        # meaning "the install succeeded" — it did — so it is NOT flipped; these
+        # two keys are how a consumer tells "installed, daemons incomplete" from
+        # "clean". Absent on a complete run, so a healthy line stays
+        # byte-identical; a reader must treat absence as complete. Do not move
+        # ``ok`` or the status words to carry this: that is a schema bump.
+        payload["update_report"]["daemons_complete"] = False
+        payload["update_report"]["daemons_incomplete"] = incomplete
+        _print_incomplete_daemons(incomplete)
     if _is_generation_install() or promoted_generation is not None:
         # Keep the legacy FOUR-status vocabulary. New callers require the rolling
         # contract; empty legacy rows cannot prove central-services completion.
@@ -11446,6 +12431,55 @@ def _snapshot_command(
     )
 
 
+def _print_discovery(result: VersionCheck) -> None:
+    """Print before any terminal report so its existing last-line contract holds.
+
+    The receipt is a technical, closed-schema diagnostic, not evidence that uv
+    was invoked or that any registry edge is globally current. Debug always
+    includes it, even when all observed versions agree.
+    """
+    from local_operator.i18n.keys import cli_update_discovery as copy
+    from local_operator.i18n.text import tr
+
+    provenance = result.provenance
+    if os.environ.get("LOCAL_OPERATOR_DEBUG") == "true":
+        print("update-discovery " + json.dumps(asdict(provenance), sort_keys=True))
+    if not result.behind or result.latest is None or provenance.source == "cache-fallback":
+        print(
+            tr("cli.update_discovery")(
+                copy.check_summary(
+                    source=(
+                        f"{provenance.source}/{provenance.selected_view or '-'}"
+                        f";fallback={provenance.fallback}"
+                    ),
+                    version=provenance.selected_version or provenance.named_version or "-",
+                    readiness=provenance.readiness,
+                    age=(
+                        f"{provenance.cache_age_seconds}s"
+                        if provenance.cache_age_seconds is not None
+                        else "-"
+                    ),
+                )
+            )
+        )
+
+
+def _no_upgrade_sentence(result: VersionCheck) -> str:
+    from local_operator.i18n.keys import cli_update_discovery as copy
+    from local_operator.i18n.text import tr
+
+    installed = parse_version(result.installed)
+    latest = parse_version(result.latest) if result.latest is not None else None
+    if installed is not None and latest is not None and installed > latest:
+        return tr("cli.update_discovery")(
+            copy.check_ahead(
+                installed=result.installed,
+                latest=result.latest or "-",
+            )
+        )
+    return f"local-operator {result.installed} is the latest"
+
+
 def _update_command_body(
     *,
     check: bool = False,
@@ -11543,6 +12577,23 @@ def _update_command_body(
     _reach("check")
     result = check_latest(force=True)
     _note_versions(install_version=result.installed, target=result.latest or "")
+    _print_discovery(result)
+    if result.provenance.source == "cache-fallback":
+        # The background caller still gets its useful offline cache. An explicit
+        # forced check, however, must not turn that stale observation into a
+        # claim of current publication, an offer, or an installation attempt.
+        from local_operator.i18n.keys import cli_update_discovery as copy
+        from local_operator.i18n.text import tr
+
+        return _fail(
+            "check",
+            "network",
+            tr("cli.update_discovery")(
+                copy.check_cached_unverified(
+                    version=result.provenance.selected_version or "-",
+                )
+            ),
+        )
     if result.latest is None:
         if result.pending_version is not None:
             # PyPI answered; the release exists and is still publishing.
@@ -11566,7 +12617,7 @@ def _update_command_body(
         # NOT a report exit: ``--check`` answers a question and installs
         # nothing, so the update report (which says an update ran) stays out.
         # Exit 2 for "behind" is the documented answer, not a failure.
-        print(f"local-operator {result.installed} is the latest")
+        print(_no_upgrade_sentence(result))
         return 0
 
     if not result.behind:
@@ -11582,7 +12633,7 @@ def _update_command_body(
         # The stage is idempotent and says so out loud: a service already on the
         # current build is reported as such and not touched, so the cost of
         # running it on every `lop update` is a health probe per daemon.
-        print(f"local-operator {result.installed} is the latest")
+        print(_no_upgrade_sentence(result))
         _reach("services")
         stage = _run_services_tail(services=services)
         _reach("report")

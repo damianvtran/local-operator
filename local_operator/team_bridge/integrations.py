@@ -14,7 +14,7 @@ WHY EVERY WIDENING MUTATION NEEDS A HUMAN-ANSWERED ASK. A prompt-injected local
 session (threat TA6) must not be able to publish an app into ``#alerts-prod`` or
 mint a bearer credential on its own. The server enforces half of that: for a
 Local Operator caller (JWT ``aud`` in ``BRIDGE_LOP_AUDIENCES``) a publish, mint,
-rotate, hook create or install carries a single-use, 15-minute
+rotate, hook create, hook enable or install carries a single-use, 15-minute
 ``confirmation_commitment`` bound to ``(tenant, app, revision, action, target,
 payload hash, preparing account, surface)`` plus an ``ask_ref``. The harness
 enforces the other half: the commitment is only ever sent after a PERSON
@@ -86,8 +86,12 @@ BILLING_URL = "https://console.radienthq.com/dashboard/billing"
 
 #: The closed v1 scope vocabulary (RFC §4.2, CR-2). Checked locally so an
 #: unknown scope is refused before any request, matching the server's
-#: ``400 invalid_scope``.
-SCOPES: tuple[str, ...] = ("alerts:ingest", "chat:write", "chat:write.thread")
+#: ``400 invalid_scope``. ``chat:history`` is the one READ-ONLY member: it
+#: lets a token fetch the last 50 admitted messages of a channel the app is
+#: installed in (``GET /v1/integrations/conversations/<bcv>/messages``) so a
+#: job can look for an open START/HOLD before posting its own. It never
+#: implies ``chat:write``, wakes nobody and posts nothing.
+SCOPES: tuple[str, ...] = ("alerts:ingest", "chat:write", "chat:write.thread", "chat:history")
 
 #: Sources (wire field ``vendor``) the server accepts for an automation.
 HOOK_VENDORS: tuple[str, ...] = ("datadog", "grafana", "alertmanager", "incidentio", "generic")
@@ -268,13 +272,29 @@ class IntegrationsClient:
         self, tenant_id: str, op: str, target: Mapping[str, str], body: Mapping[str, Any]
     ) -> dict[str, Any]:
         """One gated mutation: ``prepare`` or the confirmed call (same path)."""
-        return await self._call("POST", gated_path(tenant_id, op, target), body)
+        return await self._call(gated_method(op), gated_path(tenant_id, op, target), body)
+
+    async def disable_hook(self, tenant_id: str, app_id: str, hook_id: str) -> dict[str, Any]:
+        """Turn an automation off immediately (narrows reach; server ungates it)."""
+        return await self._call(
+            "PATCH",
+            f"/tenants/{tenant_id}/integrations/apps/{app_id}/hooks/{hook_id}",
+            {"status": "off"},
+        )
 
     async def revoke(self, tenant_id: str, app_id: str, kind: str, target_id: str) -> None:
         segment = "tokens" if kind == "token" else "hooks"
         await self._call(
             "DELETE", f"/tenants/{tenant_id}/integrations/apps/{app_id}/{segment}/{target_id}"
         )
+
+
+def gated_method(op: str) -> str:
+    if op == "enable_hook":
+        return "PATCH"
+    if op in ("publish_app", "mint_token", "rotate_token", "create_hook", "add_to_channel"):
+        return "POST"
+    raise IntegrationRefusal("invalid", f"op {op!r} is not a gated op.")
 
 
 def gated_path(tenant_id: str, op: str, target: Mapping[str, str]) -> str:
@@ -287,6 +307,8 @@ def gated_path(tenant_id: str, op: str, target: Mapping[str, str]) -> str:
         return f"{base}/tokens/{target['token_id']}/rotate"
     if op == "create_hook":
         return f"{base}/hooks"
+    if op == "enable_hook":
+        return f"{base}/hooks/{target['hook_id']}"
     if op == "add_to_channel":
         return f"{base}/installations"
     raise IntegrationRefusal("invalid", f"op {op!r} is not a gated op.")
@@ -472,6 +494,7 @@ class AskCopy:
     credential: str = ""  # "" | "app_token" | "hook_secret"
     secret_name: str = ""
     detail: str = ""  # op-specific subject: channel name, token id, source
+    hook_name: str = ""  # enable_hook: automation name shown in the ask heading
 
 
 def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
@@ -490,15 +513,29 @@ def ask_question(copy: AskCopy) -> tuple[dict[str, Any], str, str]:
         head = _t(k.ask_rotate_token_question(app_name=app, org_name=org, token_id=copy.detail))
     elif copy.op == "create_hook":
         head = _t(k.ask_create_hook_question(app_name=app, org_name=org, source=copy.detail))
+    elif copy.op == "enable_hook":
+        head = _t(
+            k.ask_enable_hook_question(
+                source=copy.detail, hook_name=copy.hook_name, app_name=app, org_name=org
+            )
+        )
     else:
         head = _t(k.ask_add_to_channel_question(app_name=app, org_name=org, channel=copy.detail))
     scope_words = {
         "alerts:ingest": _t(k.scope_alerts_ingest()),
         "chat:write": _t(k.scope_chat_write()),
         "chat:write.thread": _t(k.scope_chat_write_thread()),
+        "chat:history": _t(k.scope_chat_history()),
     }
     lines = [head]
-    if copy.op in ("publish_app", "add_to_channel", "create_hook", "mint_token", "rotate_token"):
+    if copy.op in (
+        "publish_app",
+        "add_to_channel",
+        "create_hook",
+        "enable_hook",
+        "mint_token",
+        "rotate_token",
+    ):
         channels = ", ".join(f"#{c}" for c in copy.channels) or _t(k.ask_details_none())
         lines.append(_t(k.ask_details_channels(channels=channels)))
     if copy.scopes:
@@ -554,6 +591,8 @@ __all__ = [
     "ask_ref_for",
     "check_id",
     "check_scopes",
+    "gated_method",
+    "gated_path",
     "map_refusal",
     "preflight_secret_name",
     "seal_from_response",

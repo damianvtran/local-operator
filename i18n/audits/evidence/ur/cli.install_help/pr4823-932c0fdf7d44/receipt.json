@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "audit_id": "pr4823-932c0fdf7d44",
+  "locale": "ur",
+  "namespace": "cli.install_help",
+  "record": "i18n/audits/evidence/ur/cli.install_help/pr4823-932c0fdf7d44/record.json",
+  "record_sha256": "a4e721144825777acd90968703f97462921bc1b800cf10174e91b354c1115e01",
+  "source_sha256": "1a15fad60551b0db6c86a4771292b97a87d0552e367794c8640c48d1207a1003",
+  "target_sha256": "d5e3d87a544a794210ef9e0171dc86c33c9c3b019f932579985cf3b4b811d431",
+  "verdict": "passed",
+  "ledger_receipt": {
+    "locale": "ur",
+    "namespace": "cli.install_help",
+    "source_sha256": "1a15fad60551b0db6c86a4771292b97a87d0552e367794c8640c48d1207a1003",
+    "context_sha256": "8967c4315e08afd527e7c58a68acaed1b33a0a6b9716ee274ea9bcb74f703979",
+    "target_sha256": "d5e3d87a544a794210ef9e0171dc86c33c9c3b019f932579985cf3b4b811d431",
+    "translator": {
+      "agent": "coder (lopdev, session f9dadb87a728)",
+      "session": "f9dadb87a728",
+      "model": "google-vertex/gemini-4-neon",
+      "date": "2026-12-04"
+    },
+    "auditor": {
+      "agent": "reviewer acting as independent i18n auditor (lopdev, session 932c0fdf7d44; wrote no locale values)",
+      "session": "932c0fdf7d44",
+      "model": "google-vertex/gemini-4-neon",
+      "fallback": "none observed in this session",
+      "date": "2026-12-04",
+      "result": "passed",
+      "findings": 0,
+      "unresolved_blocker_major": 0,
+      "minor": 0,
+      "nit": 0
+    },
+    "status": "passed",
+    "keys_audited": 11,
+    "round": "pr4823-932c0fdf7d44",
+    "evidence": "i18n/audits/evidence/ur/cli.install_help/pr4823-932c0fdf7d44/record.json",
+    "note": "pr4823-932c0fdf7d44: evidence binding of the passed PR #4823 independent audit row (auditor session 932c0fdf7d44, translator session f9dadb87a728, model google-vertex/gemini-4-neon, 0 findings); same audit, same verdict, re-appended so the cg1 byte pin moves to a committed record. Source 1a15fad60551b0db6c86a4771292b97a87d0552e367794c8640c48d1207a1003 and target d5e3d87a544a794210ef9e0171dc86c33c9c3b019f932579985cf3b4b811d431 recomputed from the shipped files at e104c65e6e67 (byte-identical to the prior row). No new verdict, no catalogue change. No native-speaker review or rendered terminal RTL capture claimed. Evidence: i18n/audits/evidence/ur/cli.install_help/pr4823-932c0fdf7d44/record.json"
+  }
+}

@@ -7,6 +7,7 @@
   "wire.team_integrations.ask.details.credential_token": "Учётные данные: токен приложения, сохраняется в хранилище секретов этого компьютера как {secret_name} (никогда не показывается в чате).",
   "wire.team_integrations.ask.details.none": "нет",
   "wire.team_integrations.ask.details.permissions": "Разрешения: {permissions}",
+  "wire.team_integrations.ask.enable_hook.question": "Включить автоматизацию {source} «{hook_name}» для «{app_name}» в {org_name}?",
   "wire.team_integrations.ask.mint_token.question": "Создать токен приложения для «{app_name}» в {org_name}?",
   "wire.team_integrations.ask.publish.question": "Опубликовать приложение интеграции «{app_name}» в {org_name}?",
   "wire.team_integrations.ask.rotate_token.question": "Заменить токен приложения {token_id} у «{app_name}» в {org_name}?",
@@ -19,6 +20,7 @@
   "wire.team_integrations.option.cancel.description": "Ничего не меняет; учётные данные не создаются.",
   "wire.team_integrations.option.cancel_draft.description": "Черновик остаётся неактивным; учётные данные не создаются.",
   "wire.team_integrations.scope.alerts_ingest": "публиковать карточки оповещений, которые могут будить отвечающих агентов",
+  "wire.team_integrations.scope.chat_history": "читать недавние сообщения в своих каналах (только чтение; публиковать не может)",
   "wire.team_integrations.scope.chat_write": "публиковать сообщения",
   "wire.team_integrations.scope.chat_write_thread": "отвечать в собственных ветках"
 }

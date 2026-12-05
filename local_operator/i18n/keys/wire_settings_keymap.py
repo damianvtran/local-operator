@@ -105,6 +105,30 @@ def resume_label() -> Msg:
     return Msg("wire.settings.keymap.resume.label", {})
 
 
+def send_both_help() -> Msg:
+    return Msg("wire.settings.keymap.send_both.help", {})
+
+
+def send_both_label() -> Msg:
+    return Msg("wire.settings.keymap.send_both.label", {})
+
+
+def send_queue_help() -> Msg:
+    return Msg("wire.settings.keymap.send_queue.help", {})
+
+
+def send_queue_label() -> Msg:
+    return Msg("wire.settings.keymap.send_queue.label", {})
+
+
+def send_steer_help() -> Msg:
+    return Msg("wire.settings.keymap.send_steer.help", {})
+
+
+def send_steer_label() -> Msg:
+    return Msg("wire.settings.keymap.send_steer.label", {})
+
+
 def start_recording_help() -> Msg:
     return Msg("wire.settings.keymap.start_recording.help", {})
 
@@ -151,3 +175,35 @@ def toggle_todos_help() -> Msg:
 
 def toggle_todos_label() -> Msg:
     return Msg("wire.settings.keymap.toggle_todos.label", {})
+
+
+def transcript_down_help() -> Msg:
+    return Msg("wire.settings.keymap.transcript_down.help", {})
+
+
+def transcript_down_label() -> Msg:
+    return Msg("wire.settings.keymap.transcript_down.label", {})
+
+
+def transcript_half_down_help() -> Msg:
+    return Msg("wire.settings.keymap.transcript_half_down.help", {})
+
+
+def transcript_half_down_label() -> Msg:
+    return Msg("wire.settings.keymap.transcript_half_down.label", {})
+
+
+def transcript_half_up_help() -> Msg:
+    return Msg("wire.settings.keymap.transcript_half_up.help", {})
+
+
+def transcript_half_up_label() -> Msg:
+    return Msg("wire.settings.keymap.transcript_half_up.label", {})
+
+
+def transcript_up_help() -> Msg:
+    return Msg("wire.settings.keymap.transcript_up.help", {})
+
+
+def transcript_up_label() -> Msg:
+    return Msg("wire.settings.keymap.transcript_up.label", {})

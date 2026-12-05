@@ -10,7 +10,15 @@ from typing import Any
 
 import pytest
 
-from tests.unit.team_bridge.test_integrations_tool import APP, CHANNEL, Rig, _draft
+from tests.unit.team_bridge.test_integrations_tool import (
+    APP,
+    CHANNEL,
+    CHANNEL_CANARY,
+    HOOK,
+    Rig,
+    _draft,
+    _seed_hook,
+)
 
 TOKEN = "itk_" + "7" * 32
 
@@ -161,3 +169,149 @@ def test_rotation_without_inherited_grant_never_files_approval(rig):
     assert result["state"] == "refused"
     assert not rig.queue.records()
     assert not rig.server.minted
+
+
+def test_enable_hook_card_discloses_all_routes_canary_and_scopes_in_snapshot(rig):
+    _seed_hook(
+        rig,
+        status="off",
+        routes=[
+            {"match_labels": {"env": "prod"}, "target_conversation_id": CHANNEL},
+            {"match_labels": {"env": "staging"}, "target_conversation_id": CHANNEL_CANARY},
+            {"match_labels": {"env": "dup"}, "target_conversation_id": CHANNEL},
+        ],
+        canary=CHANNEL_CANARY,
+    )
+    result = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert result["state"] == "queued", result
+    record = rig.queue.find(result["ask_id"])
+    assert record is not None
+    question = record["questions"][0]["question"]
+    assert "#alerts-prod, #alerts-canary" in question
+    assert "alerts:ingest" in question and "chat:write" in question
+    assert "Credential: none." in question
+    snapshot = record["consent"]["review_snapshot"]
+    assert snapshot == {
+        "revision": 1,
+        "channel_ids": [CHANNEL, CHANNEL_CANARY],
+        "scopes": ["alerts:ingest", "chat:write"],
+        "hook_id": HOOK,
+        "hook_revision": 2,
+    }
+
+
+@pytest.mark.parametrize("side", ["app", "commitment"])
+@pytest.mark.parametrize("revision", [None, 0, True, "1", 1.0, 2])
+def test_enable_hook_refuses_missing_invalid_or_changed_revision_before_filing(rig, side, revision):
+    _seed_hook(rig, status="off")
+    original = rig.server.handle
+
+    def handle(method, path, body):
+        status, result = original(method, path, body)
+        if side == "app" and path.endswith(f"/apps/{APP}") and method == "GET":
+            result["app"]["revision"] = revision
+        if (
+            side == "commitment"
+            and method == "PATCH"
+            and path.endswith(f"/hooks/{HOOK}")
+            and (body or {}).get("prepare")
+        ):
+            result["commitment"]["revision"] = revision
+        return status, result
+
+    rig.server.handle = handle
+    result = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert result["state"] == "refused", result
+    assert "revision" in result["message"]
+    assert not rig.queue.records()
+    assert rig.server.hooks[0]["status"] == "off"
+
+
+def test_enable_hook_refuses_wrong_server_commitment_action(rig):
+    _seed_hook(rig, status="off")
+    original = rig.server.handle
+
+    def handle(method, path, body):
+        status, result = original(method, path, body)
+        if method == "PATCH" and path.endswith(f"/hooks/{HOOK}") and (body or {}).get("prepare"):
+            result["commitment"]["action"] = "create_hook"
+        return status, result
+
+    rig.server.handle = handle
+    result = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert result["state"] == "refused", result
+    assert not rig.queue.records()
+    assert rig.server.hooks[0]["status"] == "off"
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_unsafe_or_inconsistent_approved_enable_hook_card_cannot_execute(rig, legacy):
+    _seed_hook(rig, status="off")
+    args = {"op": "enable_hook", "app_id": APP, "hook_id": HOOK}
+    first = rig.call(**args)
+    frozen = rig.consent(first["ask_id"])
+    rig.answer(first["ask_id"], "Cancel")
+    if legacy:
+        frozen.pop("review_version", None)
+        frozen.pop("review_snapshot", None)
+        frozen.pop("commitment_revision", None)
+    else:
+        frozen["commitment_revision"] = frozen["review_snapshot"]["revision"] + 1
+    rig.now[0] += 1
+    old = rig.seam.file(
+        {
+            "id": "team_integration",
+            "question": "Turn on automation?",
+            "options": [{"label": "Cancel"}, {"label": "Approve"}],
+        },
+        frozen,
+        tool_call_id="synthetic-old-enable-hook-card",
+    )
+    assert old.state == "queued"
+    rig.answer(old.ask_id, "Approve")
+    result = rig.call(**args)
+    assert result["state"] == "refused", result
+    assert rig.server.hooks[0]["status"] == "off"
+    assert not rig.mutating_calls()
+    fresh = rig.call(**args, reask=True)
+    assert fresh["state"] == "queued" and fresh["ask_id"] != old.ask_id
+    assert rig.server.hooks[0]["status"] == "off"
+
+
+@pytest.mark.parametrize("visibility", ["member", "full"])
+def test_enable_hook_fails_closed_if_prepare_succeeds_without_hook_metadata(rig, visibility):
+    """If prepare: true unexpectedly returns 200 while GET /apps/:id omitted the hook
+    (redacted member view, race, or broken server), refuse fail-closed with zero ask cards.
+    """
+
+    original = rig.server.handle
+
+    def handle(method, path, body):
+        if method == "GET" and path.endswith(f"/apps/{APP}"):
+            if visibility == "member":
+                return 200, {
+                    "visibility": "member",
+                    "summary": {
+                        "id": APP,
+                        "name": "Alertmanager",
+                        "icon_preset": "bell",
+                        "status": "active",
+                    },
+                    "installations": [],
+                    "tokens": [],
+                    "hooks": [],
+                }
+            status, payload = original(method, path, body)
+            payload["hooks"] = []
+            return status, payload
+        if method == "PATCH" and path.endswith(f"/hooks/{HOOK}") and (body or {}).get("prepare"):
+            return 200, {"prepared": True, "commitment": rig.server._commit("patch_hook")}
+        return original(method, path, body)
+
+    rig.server.handle = handle
+    result = rig.call(op="enable_hook", app_id=APP, hook_id=HOOK)
+    assert result["ok"] is False
+    assert result["state"] == "refused", result
+    assert "automation details" in result["message"]
+    assert rig.queue.records() == []
+    assert rig.mutating_calls() == []

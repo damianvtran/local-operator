@@ -116,8 +116,12 @@ from local_operator.team_bridge.types import (
     _CONVERSATION_MESSAGE_ID,
     ATTACHMENT_ID_PATTERN,
     CONVERSATION_ID_PATTERN,
+    VAULT_ID_PATTERN,
+    VAULT_ITEM_ID_PATTERN,
+    VAULT_ITEMS_MAX_PER_MESSAGE,
     is_account_id,
     reply_window_params,
+    validate_vault_items,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
@@ -189,6 +193,27 @@ _ENDPOINT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 #: ``attachment_ids`` on a send or schedule: the hub's per-message bound and id
 #: grammar, enforced before the request leaves the machine.
 _ATTACHMENT_IDS = Field(default=None, min_length=1, max_length=4)
+#: Vault item references on a message send/schedule and path/query validation
+#: on the three metadata-only desktop Vault proxy routes (S-10). Strict regexes
+#: reject path traversal, stray segments and malformed ids before any upstream
+#: URL is constructed.
+_VAULT_ID = re.compile(VAULT_ID_PATTERN)
+_VAULT_ITEM_ID = re.compile(VAULT_ITEM_ID_PATTERN)
+_VAULT_TENANT_UUID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_VAULT_CURSOR = re.compile(r"^[A-Za-z0-9._~:/+=-]{1,256}$")
+_VAULT_ITEMS = Field(default=None, min_length=1, max_length=VAULT_ITEMS_MAX_PER_MESSAGE)
+
+
+def _normalize_vault_items_field(
+    vault_items: list[dict[str, str]] | None,
+) -> list[dict[str, str]] | None:
+    if vault_items is None:
+        return None
+    if not vault_items:
+        return []
+    return validate_vault_items(vault_items)
 
 
 # -- access-log redaction ----------------------------------------------------
@@ -1830,12 +1855,13 @@ class ScheduledCreateIn(_Strict):
     tenant_id: str = Field(min_length=1, max_length=128)
     conversation_id: str = Field(pattern=CONVERSATION_ID_PATTERN)
     client_ref: str = Field(min_length=1, max_length=128)
-    #: May be empty only when ``attachment_ids`` carries at least one image
-    #: (an image-only message); the hub applies the same rule.
+    #: May be empty only when ``attachment_ids`` or ``vault_items`` carries at
+    #: least one entry; the hub applies the same rule.
     body: str = ""
     send_at: str
     mentions: list[ScheduledMentionIn] = Field(default_factory=list)
     attachment_ids: list[str] | None = _ATTACHMENT_IDS
+    vault_items: list[dict[str, str]] | None = _VAULT_ITEMS
     #: Reply in this root message's thread once the schedule fires. SAME
     #: spelling and SAME canonical grammar as ``ConversationSendIn`` — the hub
     #: receives one wire field name, so a scheduled message and an immediate
@@ -1847,8 +1873,10 @@ class ScheduledCreateIn(_Strict):
     def _date(self) -> "ScheduledCreateIn":
         _validate_schedule_time(self.send_at)
         _validate_attachment_ids(self.attachment_ids)
-        if not self.body and not self.attachment_ids:
-            raise ValueError("a scheduled message needs body or attachment_ids")
+        if self.vault_items is not None:
+            self.vault_items = _normalize_vault_items_field(self.vault_items)
+        if not self.body and not self.attachment_ids and not self.vault_items:
+            raise ValueError("a scheduled message needs body, attachment_ids or vault_items")
         return self
 
 
@@ -1860,6 +1888,9 @@ class ScheduledUpdateIn(_Strict):
     #: The schedule's COMPLETE replacement image set; ``[]`` removes every
     #: image (the hub releases them). Omitted = images unchanged.
     attachment_ids: list[str] | None = Field(default=None, max_length=4)
+    vault_items: list[dict[str, str]] | None = Field(
+        default=None, max_length=VAULT_ITEMS_MAX_PER_MESSAGE
+    )
     #: The ``version`` of the schedule view this edit was derived from, echoed
     #: back so the hub (agent-server #223) applies it only to THAT version and
     #: otherwise answers 409 ``invalid_transition`` ``{rule: concurrent_edit}``
@@ -1886,16 +1917,23 @@ class ScheduledUpdateIn(_Strict):
         if not (self.model_fields_set - {"expected_version"}) or any(
             getattr(self, name) is None for name in self.model_fields_set
         ):
-            raise ValueError("a schedule edit requires body, send_at or attachment_ids")
+            raise ValueError(
+                "a schedule edit requires body, send_at, attachment_ids or vault_items"
+            )
         if self.send_at is not None:
             _validate_schedule_time(self.send_at)
         _validate_attachment_ids(self.attachment_ids)
+        if self.vault_items is not None:
+            self.vault_items = _normalize_vault_items_field(self.vault_items)
+        cleared_attachments = "attachment_ids" in self.model_fields_set and not self.attachment_ids
+        cleared_vault = "vault_items" in self.model_fields_set and not self.vault_items
         if (
             self.body == ""
-            and "attachment_ids" in self.model_fields_set
+            and (cleared_attachments or cleared_vault)
             and not self.attachment_ids
+            and not self.vault_items
         ):
-            raise ValueError("a schedule edit cannot clear both body and images")
+            raise ValueError("a schedule edit cannot clear body along with attachments/vault_items")
         return self
 
 
@@ -2066,6 +2104,9 @@ class ConversationSendIn(ConversationOwnerIn):
     #: the hub's schedule ``Reserve`` is image-only, so ``_Strict`` refuses a
     #: scheduled ``files`` here rather than letting it fire as text alone.
     files: list[str] | None = _FILE_IDS
+    #: Vault item reference pills to attach to this message (S-10). Forwarded
+    #: only when non-empty so ordinary sends keep the unchanged wire payload.
+    vault_items: list[dict[str, str]] | None = _VAULT_ITEMS
     #: Reply in this root message's thread (agent-server threads). Held to the
     #: minted message-id grammar here so a malformed id never reaches the hub;
     #: the hub owns the real rule (same conversation, root not a reply).
@@ -2083,8 +2124,10 @@ class ConversationSendIn(ConversationOwnerIn):
         _validate_attachment_ids(self.attachment_ids)
         _validate_file_ids(self.files, self.attachment_ids)
         _validate_mentions(self.mentions)
-        if not self.body and not self.attachment_ids and not self.files:
-            raise ValueError("a message needs body, attachment_ids or files")
+        if self.vault_items is not None:
+            self.vault_items = _normalize_vault_items_field(self.vault_items)
+        if not self.body and not self.attachment_ids and not self.files and not self.vault_items:
+            raise ValueError("a message needs body, attachment_ids, files or vault_items")
         # A THREADED send (``thread_root_id`` present) REQUIRES the captured-owner
         # receipt, because it is a thread MUTATION and ``team_bridge_threads``
         # promises the guard on the thread surface, the same promise the replies
@@ -3225,23 +3268,23 @@ async def send_conversation_message(
     _refuse_write_scope(request)
 
     client = _conversation_client(config_manager)
+    send_kwargs: dict[str, Any] = {
+        "client_ref": body.client_ref,
+        "text": body.body,
+        "tenant_id": body.tenant_id,
+        "expected_account_id": body.expected_account_id,
+        "agent_label": body.agent_label,
+        "thread_root_id": body.thread_root_id,
+        "attachment_ids": body.attachment_ids,
+        "files": body.files,
+        # ``or None``: the client adds the key only for a non-empty
+        # list, so an undirected send keeps today's exact wire.
+        "mentions": [m.model_dump(exclude_none=True) for m in body.mentions] or None,
+    }
+    if body.vault_items:
+        send_kwargs["vault_items"] = body.vault_items
     return reply(
-        await _conversation_reply(
-            client.conversation_send(
-                conversation_id,
-                client_ref=body.client_ref,
-                text=body.body,
-                tenant_id=body.tenant_id,
-                expected_account_id=body.expected_account_id,
-                agent_label=body.agent_label,
-                thread_root_id=body.thread_root_id,
-                attachment_ids=body.attachment_ids,
-                files=body.files,
-                # ``or None``: the client adds the key only for a non-empty
-                # list, so an undirected send keeps today's exact wire.
-                mentions=[m.model_dump(exclude_none=True) for m in body.mentions] or None,
-            )
-        )
+        await _conversation_reply(client.conversation_send(conversation_id, **send_kwargs))
     )
 
 
@@ -4722,7 +4765,9 @@ def _raise_hold(code: str) -> NoReturn:
     raise HTTPException(status, {"code": code, "message": message})
 
 
-async def _hold_owner(config_manager: ConfigManager, expected_account_id: str) -> Any:
+async def _hold_owner(
+    config_manager: ConfigManager, expected_account_id: str, *, wire: Any = None
+) -> Any:
     """The committed owner the captured account names, or the read slice's refusal."""
 
     from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
@@ -4733,7 +4778,7 @@ async def _hold_owner(config_manager: ConfigManager, expected_account_id: str) -
 
     try:
         context = await resolve_read_context(
-            config_manager.config_dir, expected_account_id=expected_account_id
+            config_manager.config_dir, expected_account_id=expected_account_id, wire=wire
         )
     except BridgeSignInRequired as exc:
         _raise_sign_in(exc)
@@ -4762,10 +4807,25 @@ async def list_holds(
         expected_account_id or ""
     ):
         _raise_read("invalid_request")
-    owner = await _hold_owner(config_manager, str(expected_account_id))
     from local_operator.server.utils import desktop_team_bridge_holds as holds
+    from local_operator.team_bridge.client import BridgeRefusal, BridgeSignInRequired
+    from local_operator.team_bridge.read_context import (
+        ReadRefused,
+        recheck_read_owner,
+        wire_for,
+    )
 
+    wire = wire_for(config_manager.config_dir)
+    owner = await _hold_owner(config_manager, str(expected_account_id), wire=wire)
     payload = await asyncio.to_thread(holds.list_holds, config_manager.config_dir, owner)
+    try:
+        await recheck_read_owner(config_manager.config_dir, owner, wire=wire)
+    except BridgeSignInRequired as exc:
+        _raise_sign_in(exc)
+    except BridgeRefusal as exc:
+        _raise_bridge(exc)
+    except ReadRefused as exc:
+        _raise_read(exc.code)
     return reply(payload)
 
 
@@ -5407,3 +5467,195 @@ async def list_decisions(
             "next_cursor": page.get("next_cursor"),
         }
     )
+
+
+# -- Desktop Vault metadata proxy (S-10) -------------------------------------
+#
+# Four authenticated metadata-only endpoints for the desktop renderer's Vault
+# pills, Vault picker, and entitlement status. NEVER expose reveal or item-write
+# endpoints here: secret plaintext stays out of the desktop backend, and human
+# reveals happen in the signed-in Radient Console. Every route pins
+# ``Depends(require_desktop)`` explicitly and validates path/query parameters
+# against strict regexes before touching ``VaultClient`` (imported
+# function-locally to preserve boot time).
+
+
+def _vault_bad_request(message: str = "invalid Vault request parameter") -> NoReturn:
+    raise HTTPException(400, {"code": "invalid_request", "message": message})
+
+
+def _parse_vault_paging(
+    request: Request, *, allowed_keys: frozenset[str]
+) -> tuple[str | None, int | None]:
+    if set(request.query_params) - allowed_keys:
+        _vault_bad_request("unexpected query parameter")
+    cursor: str | None = None
+    cursors = request.query_params.getlist("cursor")
+    if len(cursors) > 1:
+        _vault_bad_request("duplicate cursor parameter")
+    if cursors:
+        raw_cursor = cursors[0]
+        if _VAULT_CURSOR.fullmatch(raw_cursor) is None:
+            _vault_bad_request("invalid cursor")
+        cursor = raw_cursor
+    limit: int | None = None
+    limits = request.query_params.getlist("limit")
+    if len(limits) > 1:
+        _vault_bad_request("duplicate limit parameter")
+    if limits:
+        try:
+            parsed = int(limits[0])
+        except ValueError:
+            _vault_bad_request("invalid limit")
+        if not 1 <= parsed <= 100:
+            _vault_bad_request("limit must be between 1 and 100")
+        limit = parsed
+    return cursor, limit
+
+
+def _desktop_vault_client(config_manager: ConfigManager) -> Any:
+    """Resolve the signed-in person's ``VaultClient`` lazily (no module-scope httpx)."""
+
+    from local_operator.vault_agent.resolve import default_client_factory
+
+    client = default_client_factory(config_manager.config_dir)
+    if client is None:
+        raise HTTPException(
+            401,
+            {
+                "code": "signin_required",
+                "message": "sign in to Radient to read Vault metadata",
+            },
+        )
+    return client
+
+
+async def _desktop_vault_call(
+    config_manager: ConfigManager, fn: Callable[[Any], dict[str, Any]]
+) -> dict[str, Any]:
+    """Resolve ``VaultClient`` and run one blocking metadata read off the event loop.
+
+    ``default_client_factory`` delegates to ``hub_org.eligibility.person_client``,
+    which calls ``asyncio.run(...)`` internally and must never be invoked directly
+    on FastAPI's running event loop.
+    """
+
+    from local_operator.clients._http import APIError
+
+    def _run() -> dict[str, Any]:
+        client = _desktop_vault_client(config_manager)
+        return fn(client)
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
+    except APIError as exc:
+        status = (
+            exc.status_code
+            if isinstance(exc.status_code, int) and 400 <= exc.status_code < 600
+            else 502
+        )
+        code = str(exc.code or "vault_error")
+        raise HTTPException(
+            status,
+            {"code": code, "message": str(exc) or code},
+        ) from None
+    except ValueError:
+        _vault_bad_request()
+    except Exception:  # noqa: BLE001 - transport or client fault never leaks tracebacks
+        raise HTTPException(
+            502,
+            {"code": "vault_unreachable", "message": "could not reach Radient Vault"},
+        ) from None
+
+
+@router.get(
+    "/v1/desktop/vault/status",
+    response_model=CRUDResponse[Any],
+    dependencies=[Depends(require_desktop)],
+)
+async def desktop_vault_status(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Metadata-only Vault entitlement and status for one tenant (S-10)."""
+
+    if set(request.query_params) - {"tenant_id"}:
+        _vault_bad_request("unexpected query parameter")
+    tenants = request.query_params.getlist("tenant_id")
+    if len(tenants) != 1 or _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None:
+        _vault_bad_request("tenant_id must be a valid UUID")
+    tenant_id = tenants[0]
+    result = await _desktop_vault_call(config_manager, lambda client: client.status(tenant_id))
+    return reply(result)
+
+
+@router.get(
+    "/v1/desktop/vault/items/{vault_id}/{item_id}/status",
+    response_model=CRUDResponse[Any],
+    dependencies=[Depends(require_desktop)],
+)
+async def desktop_vault_item_status(
+    vault_id: str,
+    item_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Metadata-only status for one Vault item pill (never reveals plaintext)."""
+
+    if request.query_params:
+        _vault_bad_request("unexpected query parameter")
+    if _VAULT_ID.fullmatch(vault_id) is None or _VAULT_ITEM_ID.fullmatch(item_id) is None:
+        _vault_bad_request("invalid vault_id or item_id")
+    result = await _desktop_vault_call(
+        config_manager, lambda client: client.item_status(vault_id=vault_id, item_id=item_id)
+    )
+    return reply(result)
+
+
+@router.get(
+    "/v1/desktop/vault/vaults",
+    response_model=CRUDResponse[Any],
+    dependencies=[Depends(require_desktop)],
+)
+async def desktop_vault_list_vaults(
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Metadata-only list of Vaults in one tenant for the desktop picker."""
+
+    cursor, limit = _parse_vault_paging(
+        request, allowed_keys=frozenset({"tenant_id", "cursor", "limit"})
+    )
+    tenants = request.query_params.getlist("tenant_id")
+    if len(tenants) != 1 or _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None:
+        _vault_bad_request("tenant_id must be a valid UUID")
+    tenant_id = tenants[0]
+    result = await _desktop_vault_call(
+        config_manager,
+        lambda client: client.list_vaults(tenant_id=tenant_id, cursor=cursor, limit=limit),
+    )
+    return reply(result)
+
+
+@router.get(
+    "/v1/desktop/vault/vaults/{vault_id}/items",
+    response_model=CRUDResponse[Any],
+    dependencies=[Depends(require_desktop)],
+)
+async def desktop_vault_list_items(
+    vault_id: str,
+    request: Request,
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Metadata-only list of items inside one Vault (never returns secret values)."""
+
+    if _VAULT_ID.fullmatch(vault_id) is None:
+        _vault_bad_request("invalid vault_id")
+    cursor, limit = _parse_vault_paging(request, allowed_keys=frozenset({"cursor", "limit"}))
+    result = await _desktop_vault_call(
+        config_manager,
+        lambda client: client.list_items(vault_id=vault_id, cursor=cursor, limit=limit),
+    )
+    return reply(result)

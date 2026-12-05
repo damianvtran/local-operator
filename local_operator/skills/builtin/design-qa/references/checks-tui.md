@@ -1,37 +1,44 @@
 # Terminal UI checks
 
-Run against the real terminal app (the build that loads the shipped styles), not a bare test host. Record the terminal size and paste actual text in every finding.
+Run against the real terminal app (the build loading the shipped stylesheet), not a bare test host. Record terminal size (`cols x rows`) and exact captured output in every finding.
 
-## Resize
+## Resize and geometry
 
-- Resize through the supported range: smallest promised width, standard, very wide, very short. Watch for wrapped borders, duplicated headers, content jumping, and lost scrollback.
-- Capture before and after frames per size. The first frame after a resize is not settled until the redraw completes; wait for it.
+- Resize through the supported matrix (for example 60x20, 80x24, 150x40, plus narrowest promised width and very short height). Watch for wrapped borders, duplicated headers, content jumping, and lost scrollback.
+- Capture before and after frames per size after the redraw settles; compare consecutive frames for flicker or shift.
+- Measure widget geometry explicitly: content box vs pinned height, virtual size vs actual size, unexpected scrollbars, and clipped lines.
+
+## Box restraint and progressive disclosure in small viewports
+
+- **Restraint over box borders:** whitespace, alignment, and typographic weight beat nested boxes and card borders in 80x24. Flag nested frames, decorative dividers, or padded boxes that steal scarce columns/rows from real data.
+- **Progressive disclosure over scrolling dumps:** verify the primary answer, status, and primary key action fit in the first viewport without forcing long scrolls through every option or log line. Flag exposed-everything settings screens or uncollapsed multi-page dumps that should use expanders, tabs/modes, detail panes, or declared default filters with current/total counts.
+- **Relational spacing and quantity vs intensity:** verify consistent blank-line rhythm (headings sit closer to their content than to prior blocks). Diagnose busy (too many rows/fields -> cut or progressively disclose) separately from loud (too many accent colors, bold spans, badges, or rules -> dial back while keeping one focal anchor).
 
 ## Width and encoding
 
-- Long lines: do they truncate with an affordance, wrap, or overflow the pane? Where does it break?
-- Double-width glyphs (CJK, emoji) at the pane edge: check for a one-column gap or a broken border.
-- Test the narrowest width the product promises (for example 40, 50, 60 columns) and one below it to see the failure mode.
+- Long lines: verify whether they truncate with a clear affordance, wrap cleanly at word boundaries, or overflow/clip the pane.
+- Double-width glyphs (CJK, emoji) at pane edges: check for one-column gaps or misaligned borders.
+- Test the narrowest promised column width and one step below it to observe the degradation mode.
 
-## Input and latency
+## Input, keyboard, and latency
 
-- Every action reachable by keyboard; tab and arrow order follows the visual order.
-- Latency on the heaviest screen: time from keypress to visible change. Over 100ms starts to feel laggy; over 200ms is a defect worth reporting.
-- Key repeat, paste of multi-line text, and terminal-resize during a prompt.
+- Every action reachable by keyboard with visible key hints; tab/arrow order matches visual order; escape/cancel routes work everywhere with no trapped modes.
+- Measure keypress-to-visible-change latency on the heaviest screen (> 100ms feels laggy; > 200ms is a defect). Verify async work never freezes the input loop.
+- Test key repeat, multi-line paste, and terminal resize mid-prompt.
 
-## Colour and themes
+## Colour, themes, and monochrome fallback
 
-- Run every supported theme, including a no-colour terminal: text stays readable, semantic colours keep their meaning.
-- Never colour-only encoding: state changes carry a glyph or label too, so they survive colour-blindness and monochrome.
-- NO_COLOR and dumb-terminal fallback: layout must not collapse.
+- Test every supported theme plus `NO_COLOR` / monochrome / dumb-terminal fallback: text remains legible and layout does not collapse.
+- Never rely on color alone: pair every state color with a glyph, label, or ASCII fallback. Flag decorative color noise (for example coloring text green merely because a figure is favorable).
 
-## States
+## States and copy
 
-- Loading: shown, or is the pane blank? Blank is a finding.
-- Empty: does it say what to do next?
-- Error: visible, actionable, not swallowed by an alternate screen.
-- Dialogs and prompts: cancel path works; destructive confirmations exist and read clearly.
+- **Loading:** visible progress indicator, never a blank pane.
+- **Empty:** explains the state and names the next action.
+- **Error:** visible, exit-guiding (cause + recovery), never swallowed by an alternate screen.
+- **Dialogs and destructive prompts:** clear cancel path and explicit `Verb + Noun` confirmation.
+- **Copy hygiene:** sentence-case claim headings, concrete nouns, zero decorative chrome, no placeholders or AI copy tells (see `references/checks-copy.md`).
 
 ## Evidence format
 
-Per check: terminal size (cols x rows), the command, the actual output text, and the exported frame path where the app can produce one. Example: `120x40 | resize to 60 cols: header wraps to two lines, border breaks | frames/tui-60.svg`.
+Per check: terminal size (`cols x rows`), command, actual output or geometry numbers, and exported frame path. Example: `80x24 | settings pane: 3 nested border boxes consume 12 cols, clipping option labels (virtual 86 > actual 74) | frames/settings-80x24.svg`.

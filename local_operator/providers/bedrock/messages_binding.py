@@ -150,10 +150,10 @@ class Prefix:
         original._native_count = self._native_count
         return original
 
-    def bind_assistant(self, payload: dict[str, Any], calls: list[dict[str, Any]]) -> None:
+    def bind_assistant(self, payload: dict[str, Any], calls: list[dict[str, Any]]) -> bool:
         args = {call["id"]: call["args"] for call in calls}
         if len(args) != len(calls):
-            return  # Cannot reconstruct ambiguous tool inputs by ID.
+            return False  # Cannot reconstruct ambiguous tool inputs by ID.
         self.begin("assistant")
         witnesses = {}
         for index, block in enumerate(payload["items"]):
@@ -168,6 +168,7 @@ class Prefix:
                 block = {**block, "input": args[block["id"]]}
             self.block(block)
         payload[FIELD] = witnesses
+        return True
 
 
 def read_witnesses(payload: dict[str, Any]) -> dict[str, Witness]:
