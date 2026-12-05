@@ -1310,8 +1310,8 @@ def _compare_with_approved_instructions(
 
     The runtime still attaches the exact NEW snapshot. Every identity, tool,
     delegation, shell and roster check runs unchanged against it. Proposals
-    still require one direct instruction edge; Desktop can prove a contiguous
-    chain of exact prose saves, never an unapproved gap in the history.
+    still require one direct instruction edge; Desktop and host-authorized
+    account saves can prove a contiguous chain, never an unapproved gap.
     """
     from local_operator.agent_profiles import (
         MAX_INSTRUCTIONS_CHARS,
@@ -1325,13 +1325,13 @@ def _compare_with_approved_instructions(
     )
     from local_operator.profile_approval import project_agent_image
     from local_operator.profile_proposals import (
+        LocalRoleProseReceipts,
         approved_instruction_preimages,
-        desktop_prose_preimages,
     )
     from local_operator.profile_scope import scope_agent_registry, scope_dir_for
 
     prior_roles = expected["delegation"]["roles"]
-    registry = scoped = None
+    registry = scoped = receipts = None
     preimages: dict[
         tuple[str, str], tuple[AgentProfile, str, tuple[tuple[str, str], ...]] | None
     ] = {}
@@ -1339,7 +1339,7 @@ def _compare_with_approved_instructions(
     def compare_entry(
         old: Any, entry: tuple[dict[str, Any], AgentProfile | None, str]
     ) -> dict[str, Any]:
-        nonlocal registry, scoped
+        nonlocal registry, scoped, receipts
         meta, profile, prompt = entry
         if (
             profile is None
@@ -1387,12 +1387,14 @@ def _compare_with_approved_instructions(
                             current["row"], current["instructions"]
                         )
                         proposed = approved_instruction_preimages(root, proposal_image)
+                        if receipts is None:
+                            receipts = LocalRoleProseReceipts(root)
                         preimages[key] = (
                             live,
                             live_prompt,
                             (
                                 *((text, live.description) for text in proposed),
-                                *desktop_prose_preimages(root, current),
+                                *receipts.preimages(current),
                             ),
                         )
             except (OSError, ValueError, KeyError):

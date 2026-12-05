@@ -1,5 +1,6 @@
 """Real Session/registry receipt actions; synthetic keys, no OS signing."""
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,216 @@ async def saved(stores, kind="agent", *, receipt=False):
     assert result.details is not None
     value = (session, result.details["profile_action"], result.details["backup_id"])
     return (*value, result) if receipt else value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "current",
+        "legacy",
+        "missing-action",
+        "changed-backup",
+        "wrong-origin",
+        "wrong-cas",
+        "prepared-save",
+        "prose-gap",
+        "widened-role",
+        "detached",
+    ],
+)
+async def test_cold_team_continues_after_clean_account_role_saves(tmp_path, case):
+    from local_operator.agents import AgentEditFields, AgentRegistry
+    from local_operator.definition_transaction import commitment
+    from local_operator.harness.types import ToolContext
+    from local_operator.network import move_team
+    from local_operator.session.errors import AttachmentUnavailable
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from local_operator.teams import TeamEditFields, TeamMember, TeamRegistry
+    from tests.unit.network.test_move_parity import _session_with_stored_attachment
+
+    agents = AgentRegistry(tmp_path)
+    lead, peer = [
+        agents.create_agent(
+            AgentEditFields(
+                name=name,
+                tags=["role", "tools:read"],
+                categories=[] if case == "current" else ["role"],
+            )
+        )
+        for name in ("continuity-lead", "continuity-peer")
+    ]
+    for member in (lead, peer):
+        agents.set_agent_system_prompt(member.id, f"Original brief for {member.name}.")
+    team = TeamRegistry(tmp_path).create_team(
+        TeamEditFields(
+            name="continuity-team",
+            manager=lead.name,
+            members=[TeamMember(role=member.name) for member in (lead, peer)],
+        )
+    )
+    owner, stream = _session_with_stored_attachment(tmp_path, scoped_profiles=True)
+    try:
+        owner.attach_team(team)
+        await owner.prompt("An earlier team turn")
+        assert "Original brief for continuity-lead." in stream.requests[0].model_dump_json()
+        binding = tmp_path / "sessions" / owner.session_id / move_team.LOCAL_BINDING_NAME
+        original = json.loads(binding.read_bytes())[move_team.KEY]
+    finally:
+        await owner.dispose()
+
+    editor, _ = _session_with_stored_attachment(
+        tmp_path, session_id="abcdef123456", scoped_profiles=True
+    )
+    try:
+        context = ToolContext(
+            cwd=str(tmp_path),
+            agent_registry=editor.agent_registry,
+            authorize_durable_write=editor._authorize_account_profile_write,
+            session_dir=str(tmp_path / "sessions" / editor.session_id),
+            # New completion receipts must not depend on the source session's
+            # retention or on its optional receipt UI. Legacy records have both.
+            register_profile_action=(
+                None if case == "current" else editor._profile_actions.register
+            ),
+        )
+        actions = []
+        for number, (member, fields) in enumerate(
+            (
+                (lead, {"instructions": "Intermediate lead briefing."}),
+                (peer, {"instructions": "Current peer briefing."}),
+                (
+                    lead,
+                    {"instructions": "Current lead briefing.", "description": "New routing prose."},
+                ),
+            )
+        ):
+            if case == "widened-role" and number == 1:
+                fields = {**fields, "tools": ["read", "grep"]}
+            result = await execute_agent(
+                f"save-{number}",
+                {
+                    "op": "update",
+                    "name": member.name,
+                    **fields,
+                    **await deliberate_rewrite(execute_agent, member.name, context),
+                },
+                None,
+                None,
+                context,
+            )
+            assert not result.is_error, result.content
+            assert result.details is not None and result.details["authorized_by"].startswith(
+                "local-agent:"
+            )
+            if case == "current":
+                assert "profile_action" not in result.details
+                assert not AgentRegistry(tmp_path).get_agent(member.id).categories
+            else:
+                action = result.details["profile_action"]
+                assert action["profile_kind"] == "agent"
+                actions.append(action)
+    finally:
+        await editor.dispose()
+
+    transactions = tmp_path / "profile-transactions"
+    saves = {path: json.loads(path.read_bytes()) for path in transactions.glob("save-*.json")}
+    assert len(saves) == 3
+    if case == "widened-role":
+        assert sum("binding" in row for row in saves.values()) == 2
+    else:
+        assert all(row["binding"]["actor"] == "local-agent" for row in saves.values())
+
+    if case in {"legacy", "missing-action", "changed-backup", "wrong-origin", "wrong-cas"}:
+        # Match the old release: no typed completion binding, only a generic
+        # save + independent prepared inverse + committed source backup.
+        for path, row in saves.items():
+            del row["binding"]
+            path.write_text(json.dumps(row))
+        action = actions[0]  # Break the first leg; the last lead edit remains valid.
+        action_path = transactions / ("revert_" + action["action_id"] + ".json")
+        if case == "missing-action":
+            hidden_action = action_path.with_suffix(".hidden")
+            action_path.rename(hidden_action)
+        elif case != "legacy":
+            assert context.session_dir
+            backup_path = (
+                Path(context.session_dir) / "profile-backups" / (action["receipt_id"] + ".json")
+            )
+            backup = json.loads(backup_path.read_bytes())
+            if case == "wrong-cas":
+                backup["saved_revision"] = backup["base_revision"]
+            else:
+                backup["authorized_by"] = "local-agent:another-session@0"
+            backup_path.write_text(json.dumps(backup))
+            if case != "changed-backup":
+                action_row = json.loads(action_path.read_bytes())
+                action_row["binding"]["backup_commitment"] = commitment(backup)
+                action_path.write_text(json.dumps(action_row))
+    elif case == "prepared-save":
+        for path, row in saves.items():
+            if row["before_image"]["row"]["name"] == peer.name:
+                row["state"] = "prepared"
+                path.write_text(json.dumps(row))
+    elif case == "prose-gap":
+        agents.set_agent_system_prompt(peer.id, "Neither writer attested this briefing.")
+
+    if case == "detached":
+        closing, _ = _session_with_stored_attachment(tmp_path, team=team.name, scoped_profiles=True)
+        try:
+            assert closing.active_team_name == team.name
+            closing.attach_team(None)  # /team clear uses this path.
+        finally:
+            await closing.dispose()
+    resumed, stream = _session_with_stored_attachment(
+        tmp_path, team="" if case == "detached" else team.name, scoped_profiles=True
+    )
+    handle = ServingSessionHandle(resumed, asyncio.get_running_loop(), cwd=str(tmp_path))
+    command_id = "00000000-0000-4000-8000-000000004667"
+
+    async def send():
+        return await handle.prompt(
+            "A later team turn", command_id=command_id, input_surface="mobile", wait_complete=True
+        )
+
+    try:
+        if case == "detached":
+            assert resumed.active_team is None and not resumed.attachment_restore_notice
+            assert await send()
+            assert stream.requests and not any(
+                "Current lead briefing." in request.model_dump_json() for request in stream.requests
+            )
+            return
+        if case not in {"current", "legacy"}:
+            assert resumed.active_team is None and resumed.attachment_restore_notice
+            with pytest.raises(AttachmentUnavailable):
+                await send()
+            assert not handle.has_admitted_command(command_id) and not stream.requests
+            assert json.loads(binding.read_bytes())[move_team.KEY] == original
+            if case != "missing-action":
+                return
+            # Publishing the missing evidence changes the transaction generation;
+            # the same already-open owner must recover on its next send.
+            hidden_action.rename(action_path)
+        else:
+            assert resumed.active_team_name == team.name, resumed.attachment_restore_notice
+        assert await send() and handle.has_admitted_command(command_id)
+        assert resumed.active_team_name == team.name and not resumed.attachment_restore_notice
+        assert any(
+            "Current lead briefing." in request.model_dump_json()
+            for request in stream.requests
+            if not request.isolated
+        )
+        current = json.loads(binding.read_bytes())[move_team.KEY]
+        assert current["id"] == original["id"] == team.id
+        assert current["digest"] == original["digest"]
+        for member in (lead, peer):
+            before = original["delegation"]["roles"][member.name]
+            after = current["delegation"]["roles"][member.name]
+            assert before["digest"] != after["digest"]
+            assert before == {**after, "digest": before["digest"]}
+    finally:
+        await resumed.dispose()
 
 
 def identity(descriptor, call="trusted-call"):

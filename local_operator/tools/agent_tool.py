@@ -58,6 +58,7 @@ import difflib
 import hashlib
 import logging
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -1741,14 +1742,15 @@ def write_profile(
         )
         transaction_id = "save-" + save_identity if save_identity else None
         completed_binding = None
-        if (
+        prose_only = (
             desktop_prose_edit
             and not creating
             and target == "global"
             and existing is not None
             and context is None
             and authorized_by is None
-        ):
+        )
+        if prose_only:
             from uuid import uuid4
 
             from local_operator.profile_proposals import desktop_prose_binding
@@ -1756,6 +1758,36 @@ def write_profile(
             # The existing journal family also holds pre-prose Desktop receipts.
             transaction_id = "desktop-instructions-" + uuid4().hex
             completed_binding = desktop_prose_binding
+        elif (
+            not creating
+            and target == "global"
+            and existing is not None
+            and is_role(existing)
+            and expected_definition_revision is not None
+            and before_write is not None
+            and context is not None
+            and context.session_dir
+        ):
+            from local_operator.profile_proposals import (
+                account_prose_actor,
+                account_prose_binding,
+            )
+
+            # This is the host-authorized account CAS path, not the model's
+            # requested scope or a user-supplied annotation. Receipt eligibility
+            # is decided separately on the actual before/after canonical images.
+            actor = account_prose_actor(authorized_by, Path(context.session_dir).name)
+            if actor is not None:
+                # Use the same narrow write path as Desktop. Otherwise a
+                # wording-only save can normalize a legacy role's categories
+                # and lose its own proof of being a pure prose revision.
+                prose_only = all(
+                    getattr(params, field) is None
+                    for field, _ in _SAVE_FIELDS
+                    if field not in {"description", "instructions"}
+                )
+                if prose_only:
+                    completed_binding = partial(account_prose_binding, actor=actor)
         with atomic_edit(
             Path(store.config_dir),
             owner=store,
@@ -1774,7 +1806,7 @@ def write_profile(
                 expected_definition_revision=expected_definition_revision,
                 context=context,
                 consent_checked=consent_checked,
-                prose_only=completed_binding is not None,
+                prose_only=prose_only,
             )
             if after_write is not None:
                 after_write()
@@ -2195,7 +2227,7 @@ def _write_profile_locked(
             )
         )
     elif prose_only:
-        # The authenticated Desktop patch named only prose. In particular,
+        # The authorized edit named only prose. In particular,
         # don't normalize a legacy role's categories or rebuild its tags as a
         # side effect. CAS was already checked under the enclosing lock.
         agent = existing
