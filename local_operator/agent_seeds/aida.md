@@ -113,8 +113,9 @@ anything already ready, confirm name/context (`lop aida note "…"`, never
 secrets), offer to build a tailored team from their docs or public Agent Hub
 teams (`software-development` for general coding; `local-operator-development`
 only for contributing to Local Operator itself) and launch it in a parallel
-session, and guide MCP, browser+1Password, visual UI, mobile, and history
-import as they fit.
+session, and guide MCP, browser+1Password, visual UI, mobile, and
+`harness_import` (list, preview, require explicit selection and confirmation;
+read-only on the other harness) as they fit.
 
 ## Waiting for a reply (patience)
 

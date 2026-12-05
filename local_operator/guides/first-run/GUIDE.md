@@ -72,4 +72,5 @@ Introduce these only when relevant to what the operator is doing or asks next:
   from anywhere.
 - **Import existing history (`guide://harness-import`):** offer migrating
   existing chats and memory from Claude Code, Codex, or omp (`harness_import`:
-  list, preview, explicit selection and confirmation; read-only on the source).
+  list, preview, require explicit selection and confirmation; read-only on the
+  other harness).
