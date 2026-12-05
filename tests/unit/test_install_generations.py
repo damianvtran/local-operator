@@ -60,6 +60,12 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # negative mutation-evidence contract lives in test_install_transaction.
     monkeypatch.setattr(update_mod, "_fresh_publication", lambda _target, _mode: None)
     monkeypatch.setattr(update_mod, "_verify_signed_candidate", lambda _generation, _mode: None)
+    monkeypatch.setattr(update_mod, "_verify_candidate_runtime", lambda _generation: None)
+    monkeypatch.setattr(
+        update_mod,
+        "_verify_in_place_install",
+        lambda root: type("R", (), {"ok": True, "dependency_issues": (), "runtime_error": ""})(),
+    )
     return tmp_path
 
 

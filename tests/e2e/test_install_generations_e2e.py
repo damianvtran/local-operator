@@ -167,6 +167,7 @@ def layout_home(headless_tui_env: Path, tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(update_mod, "_pypi_release_document", _fixture_publication)
     monkeypatch.setattr(httpx, "stream", stream)
     monkeypatch.setattr(update_mod, "_verify_signed_candidate", lambda generation, mode: None)
+    monkeypatch.setattr(update_mod, "_verify_candidate_runtime", lambda generation: None)
     return headless_tui_env
 
 

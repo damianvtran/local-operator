@@ -2650,6 +2650,46 @@ def build_cli_parser() -> LocalizedArgumentParser:
         help=_in.status().envelope(locale=help_locale)["text"],
         parents=[parent_parser],
     )
+    install_subparsers.add_parser(
+        "check",
+        help=_in.check().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser = install_subparsers.add_parser(
+        "repair",
+        help=_in.repair().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    repair_parser.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help=_in.force().envelope(locale=help_locale)["text"],
+    )
+    repair_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser = install_subparsers.add_parser(
+        "rollback",
+        help=_in.rollback().envelope(locale=help_locale)["text"],
+        parents=[parent_parser],
+    )
+    rollback_parser.add_argument(
+        "generation",
+        nargs="?",
+        default=None,
+        metavar="GENERATION",
+        help=_in.generation().envelope(locale=help_locale)["text"],
+    )
+    rollback_parser.add_argument(
+        "--no-services",
+        action="store_true",
+        default=False,
+        help=_in.no_services().envelope(locale=help_locale)["text"],
+    )
 
     # wire.exec is deferred from client bundles: render these plain-string
     # argparse consumers in-process, using the parser build's locale snapshot.
@@ -20263,8 +20303,11 @@ def main() -> int:
             # they install nothing from a network, so they never consult PyPI.
             from local_operator.update import (
                 DEFAULT_KEEP_GENERATIONS,
+                install_check_command,
                 install_migrate_command,
                 install_prune_command,
+                install_repair_command,
+                install_rollback_command,
                 install_status_command,
             )
 
@@ -20280,7 +20323,22 @@ def main() -> int:
                 return install_migrate_command()
             if action == "status":
                 return install_status_command()
-            print("usage: lop install {status, prune, migrate}", file=sys.stderr)
+            if action == "check":
+                return install_check_command()
+            if action == "repair":
+                return install_repair_command(
+                    force=bool(getattr(args, "force", False)),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            if action == "rollback":
+                return install_rollback_command(
+                    generation=getattr(args, "generation", None),
+                    services=not bool(getattr(args, "no_services", False)),
+                )
+            print(
+                "usage: lop install {status, check, repair, rollback, prune, migrate}",
+                file=sys.stderr,
+            )
             return 1
         elif args.subcommand == "exec":
             # The positional refusal lives in one helper because the remote
