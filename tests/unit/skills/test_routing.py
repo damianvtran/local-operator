@@ -425,5 +425,65 @@ class TestEcosystemRootsAndCollision:
         assert tmp_path / "nope" not in roots  # nonexistent entries dropped
 
 
+class TestEligibilityPredicate:
+    """Eligibility runs BEFORE top-k truncation and on static degradation so
+    suppressed guides/skills never consume top-k slots."""
+
+    @pytest.mark.asyncio
+    async def test_eligible_filters_before_top_k_cutoff(self, tmp_path: Path) -> None:
+        suppressed = _make_skill(
+            tmp_path,
+            "inline-ui",
+            "Render charts and tables inline in a desktop dashboard view.",
+        )
+        valid_a = _make_skill(
+            tmp_path,
+            "chart-helper",
+            "Render charts and tables for summary reporting.",
+        )
+        valid_b = _make_skill(
+            tmp_path,
+            "table-helper",
+            "Render tables and charts for data output.",
+        )
+        index = SkillIndex(
+            [suppressed, valid_a, valid_b],
+            LocalEmbedder(),
+            cache_dir=tmp_path / "cache",
+        )
+        matches = await index.select(
+            "render charts and tables inline in desktop dashboard",
+            k=2,
+            threshold=0.0,
+            eligible=lambda skill: skill.name != "inline-ui",
+        )
+        assert [s.name for s in matches] == ["chart-helper", "table-helper"]
+
+    @pytest.mark.asyncio
+    async def test_eligible_applies_on_static_degradation_fallback(self, tmp_path: Path) -> None:
+        class BrokenBackend:
+            dim = 2
+            default_threshold = 0.0
+
+            async def embed(self, texts: list[str]) -> list[list[float]]:
+                del texts
+                raise RuntimeError("embed failed")
+
+        suppressed = _make_skill(tmp_path, "inline-ui", "Inline charts.")
+        kept = _make_skill(tmp_path, "credentials", "Credential hygiene.")
+        index = SkillIndex(
+            [suppressed, kept],
+            BrokenBackend(),  # type: ignore[arg-type]
+            cache_dir=tmp_path / "cache",
+        )
+        index._local_fallback = BrokenBackend()  # type: ignore[assignment]
+        matches = await index.select(
+            "anything",
+            eligible=lambda skill: skill.name != "inline-ui",
+        )
+        assert index.degraded is True
+        assert [s.name for s in matches] == ["credentials"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -4594,6 +4594,10 @@ class LoopConfig(BaseModel):
     max_follow_up_continuations: int = 64
     # Bound live tool work even when the model emits a very wide batch.
     max_parallel_tools: int = Field(default=DEFAULT_MAX_PARALLEL_TOOLS, ge=1)
+    # Optional synchronous pre-execution gate (e.g. an active ScopedRequestBudget
+    # reserving the final request for a concise handoff). Returning a string
+    # refuses the call with that cue instead of executing the tool.
+    tool_gate: Callable[[], str | None] | None = Field(default=None, exclude=True)
 
 
 # ---------------------------------------------------------------------------
